@@ -1,0 +1,17 @@
+Subject: hyper-transport takes hyper-quic without qlog
+Why: hyper-quic's default qlog feature turns on serde_json's preserve_order for every build hyper-transport is in, so a consumer that keeps serde_json's sorted maps across its build (Amphora) cannot link the transport; the transport never writes qlog (Amphora lane P14-0b, DISTRIBUTED.md item 14.5)
+
+diff --git a/crates/hyper-transport/Cargo.toml b/crates/hyper-transport/Cargo.toml
+--- a/crates/hyper-transport/Cargo.toml
++++ b/crates/hyper-transport/Cargo.toml
+@@ -8,7 +8,9 @@
+ repository.workspace = true
+ 
+ [dependencies]
+-hyper-quic = { path = "../hyper-quic" }
++# hyper-quic's `qlog` turns on serde_json's `preserve_order` for every build this crate is in
++# (hyper-quic's Cargo.toml); the transport never writes qlog, so it takes hyper-quic without it.
++hyper-quic = { path = "../hyper-quic", default-features = false }
+ hyper-timing = { path = "../hyper-timing" }
+ # The key an endpoint keeps across its restarts is expanded by HKDF into its reset key, an HMAC key
+ # (`RestartKey`), the provider hyper-quic's reset tokens are made with.

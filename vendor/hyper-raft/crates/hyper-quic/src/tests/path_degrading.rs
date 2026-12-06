@@ -1,5 +1,5 @@
-//! A client's path degrading (VENDORED.md §45): nothing it sent acknowledged for four probe
-//! timeouts, quiche's rule.
+//! A path degrading (VENDORED.md §45): nothing a side sent acknowledged for four probe
+//! timeouts, quiche's rule, told to either side of a connection, the client's or the server's.
 
 use super::*;
 
@@ -83,7 +83,7 @@ fn a_client_whose_server_stops_answering_is_told_its_path_degrading_then_progres
     pair.drive();
     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 1));
     assert_eq!(stream_chunks(pair.server_recv(server_ch, s)), b"hello");
-    // The server, the side that cannot go elsewhere, was told nothing.
+    // The server, with nothing of its own unacknowledged, was told nothing.
     assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
 
     // A second silence is a second degrading path.
@@ -129,10 +129,11 @@ fn a_client_whose_server_answers_is_never_told_its_path_degrading() {
     );
 }
 
-/// A server whose client stops answering is told nothing of its path: only the side that dialed,
-/// which can go elsewhere, detects it (quiche's `ShouldDetectPathDegrading`).
+/// A server whose client stops answering is told its path is degrading, once, as a client is:
+/// between peers the side that accepted can go elsewhere too, by another transport to the same
+/// peer. quiche tells a client alone, the side that can migrate (`ShouldDetectPathDegrading`).
 #[test]
-fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
+fn a_server_whose_client_stops_answering_is_told_its_path_degrading() {
     let _guard = subscribe();
     let mut pair = Pair::default();
     pair.latency = Duration::from_millis(10);
@@ -143,10 +144,12 @@ fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
     pair.server_send(server_ch, s).write(b"hello").unwrap();
     let pto = pair.server_conn_mut(server_ch).data_pto();
     let until = pair.time + pto * PATH_DEGRADING_PROBE_TIMEOUTS * 4;
+    let mut told = (0, 0);
     for _ in 0..1_000 {
         pair.drive_server();
         pair.client.inbound.clear();
-        assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
+        let (degrading, progress) = path_events(pair.server_conn_mut(server_ch));
+        told = (told.0 + degrading, told.1 + progress);
         if pair.time >= until {
             break;
         }
@@ -154,6 +157,11 @@ fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
         pair.time = pair.time.max(next);
     }
     assert!(pair.time >= until, "the silence never lasted");
+    assert_eq!(told, (1, 0));
+    assert_eq!(
+        pair.server_conn_mut(server_ch).stats().path.path_degradings,
+        1
+    );
     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 0));
 }
 

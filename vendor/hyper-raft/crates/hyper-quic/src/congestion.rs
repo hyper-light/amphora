@@ -160,7 +160,7 @@ pub enum Congestion {
     Cubic(CubicConfig),
     /// NewReno (RFC 9002 §7)
     NewReno(NewRenoConfig),
-    /// BBR (version 1)
+    /// BBR, its ProbeBW BBRv3's (draft-ietf-ccwg-bbr; `congestion::bbr`)
     Bbr(BbrConfig),
     /// Copa (Arun and Balakrishnan, NSDI 2018), with slates' and focal's measured changes
     Copa(CopaConfig),

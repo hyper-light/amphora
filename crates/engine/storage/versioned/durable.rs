@@ -3764,8 +3764,8 @@ impl Database {
     /// sealed epoch's records stay in the parity the flusher drains and post-seal records go to
     /// the other one (`no-shared-writes`, `T-T1.3.1`).
     fn reserve_seal(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
-        self.v.clock.seal_for_durable_flush(|| {
-            let _ = self.redo.flip_epoch_parity();
+        self.v.clock.seal_for_durable_flush(|seal_ts| {
+            let _ = self.redo.flip_epoch_parity(seal_ts);
         })
     }
 
@@ -3886,7 +3886,8 @@ impl Database {
             };
             let epoch = self.v.pool.begin_copy().map_err(Unfinished::Refused)?;
             // Every commit publishes under the gate held shared, so none published since `ts`.
-            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch()));
+            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch(now)));
+            let from = from.map_err(Unfinished::Failed)?;
             if now != ts {
                 return Err(Unfinished::Failed(LimboError::InternalError(format!(
                     "versioned storage: commit {now} published during checkpoint {seq}'s pause at \
@@ -3909,6 +3910,9 @@ impl Database {
         })?;
         let finish = || -> Result<Checkpointed> {
             Journal::apply(&*self.disk, &stamp, &pages)?;
+            self.v
+                .clock
+                .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
             self.v.pool.settle(epoch, stamp.allocated)?;
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
@@ -5848,7 +5852,7 @@ mod tests {
     /// durable (T-T1.3.1).
     #[test]
     fn a_crash_at_any_operation_recovers_a_prefix_of_commits() {
-        crash_recovers_prefixes((5..400).step_by(7), |_| 30);
+        crash_recovers_prefixes((5..400).step_by(7), |_| 30, 10);
     }
 
     /// Do: the crash workload above with values from a few bytes to several pages, so rows'
@@ -5858,19 +5862,137 @@ mod tests {
     #[test]
     fn ns2_4_large_values_recover_a_prefix_at_any_crash() {
         let room = overflow::inline_len(&[0]).unwrap();
-        crash_recovers_prefixes((5..800).step_by(13), move |seed| match seed % 4 {
-            0 => 30,
-            1 => room,
-            2 => room + 1 + usize::try_from(seed % 64).unwrap(),
-            _ => 3 * PAGE_SIZE + usize::try_from(seed % 997).unwrap(),
+        crash_recovers_prefixes(
+            (5..800).step_by(13),
+            move |seed| match seed % 4 {
+                0 => 30,
+                1 => room,
+                2 => room + 1 + usize::try_from(seed % 64).unwrap(),
+                _ => 3 * PAGE_SIZE + usize::try_from(seed % 997).unwrap(),
+            },
+            10,
+        );
+    }
+
+    /// Do: the crash workload with a checkpoint every third commit, so each lane's two redo turns
+    /// are cut and reused ten times over, the power cut keeping or undoing each cut (none takes a
+    /// barrier) and tearing unsynced writes at sector grain. Expect: each reopen's rows exactly a
+    /// prefix of the commits at least as long as the last acknowledged (T-T1.3.1).
+    #[test]
+    fn t3_reused_redo_turns_recover_a_prefix_at_any_crash() {
+        crash_recovers_prefixes((5..600).step_by(11), |_| 30, 3);
+    }
+
+    /// A disk that counts the truncates and barriers its redo files take.
+    struct RedoCounting {
+        inner: Simulated,
+        truncates: std::sync::atomic::AtomicU64,
+        barriers: std::sync::atomic::AtomicU64,
+    }
+
+    impl RedoCounting {
+        fn note(&self, file: File, n: &std::sync::atomic::AtomicU64) {
+            if matches!(file, File::Redo { .. }) {
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        fn counts(&self) -> (u64, u64) {
+            (
+                self.truncates.load(std::sync::atomic::Ordering::Relaxed),
+                self.barriers.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl Disk for RedoCounting {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+        fn reads_runs(&self) -> bool {
+            self.inner.reads_runs()
+        }
+        fn read_run(&self, file: File, offset: u64, bufs: &mut [&mut [u8]]) -> Result<usize> {
+            self.inner.read_run(file, offset, bufs)
+        }
+        fn sync(&self, file: File) -> Result<()> {
+            self.note(file, &self.barriers);
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.note(file, &self.truncates);
+            self.inner.truncate(file, len)
+        }
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.note(file, &self.barriers);
+            self.inner.write_sync(file, offset, data)
+        }
+        fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+            self.note(file, &self.barriers);
+            self.inner.write_vectored_sync(file, offset, slices)
+        }
+        fn preallocate(&self, file: File, min_end: u64) -> Result<()> {
+            self.inner.preallocate(file, min_end)
+        }
+    }
+
+    /// Do: on two lanes, twelve rounds of durable commits each followed by a checkpoint, so each
+    /// redo turn is cut six times holding records; then a power cut and a reopen. Expect: no
+    /// checkpoint takes a barrier on a redo file (its cut needs none), each cuts the turn it
+    /// switched from, and the reopened database holds every committed row (T-T1.3.1).
+    #[test]
+    fn t3_a_checkpoint_cuts_redo_turns_with_no_barrier() {
+        let disk = Arc::new(RedoCounting {
+            inner: Simulated::new(29, 2).unwrap(),
+            truncates: std::sync::atomic::AtomicU64::new(0),
+            barriers: std::sync::atomic::AtomicU64::new(0),
         });
+        let mut want = BTreeMap::new();
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let lanes = [db.lane(), db.lane()];
+            let mut d = Descender::new();
+            for round in 0..12u8 {
+                for (i, lane) in lanes.into_iter().enumerate() {
+                    let mut t = db.begin().unwrap();
+                    for k in 0..4u8 {
+                        let key = [u8::try_from(i).unwrap(), k];
+                        db.put(&mut d, &mut t, 0, &key, &[round]).unwrap();
+                        want.insert(key.to_vec(), vec![round]);
+                    }
+                    db.commit(t, &mut d, lane, true).unwrap();
+                }
+                let (truncates, barriers) = disk.counts();
+                db.checkpoint().unwrap();
+                let (cut, synced) = disk.counts();
+                assert_eq!(synced, barriers, "round {round}: barriers on redo files");
+                assert!(cut > truncates, "round {round}: the turn left is cut");
+            }
+        }
+        disk.inner.power_cut().unwrap();
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        assert_eq!(rows(&db), want);
     }
 
     /// The crash workload: for each crash point, on one log and on three lanes, commits of puts
-    /// (values of `len(seed)` bytes) and removals, some durable, and checkpoints, on a disk that
-    /// crashes after that many operations; then a power cut and a reopen, whose rows must be a
-    /// prefix of the commits at least as long as the last acknowledged.
-    fn crash_recovers_prefixes(crashes: impl Iterator<Item = u64>, len: impl Fn(u64) -> usize) {
+    /// (values of `len(seed)` bytes) and removals, some durable, and a checkpoint after every
+    /// `every` commits, on a disk that crashes after that many operations; then a power cut and a
+    /// reopen, whose rows must be a prefix of the commits at least as long as the last
+    /// acknowledged.
+    fn crash_recovers_prefixes(
+        crashes: impl Iterator<Item = u64>,
+        len: impl Fn(u64) -> usize,
+        every: u64,
+    ) {
         let mut checked = 0;
         for (crash, lanes) in crashes.flat_map(|c| [(c, 1), (c, 3)]) {
             let disk = Arc::new(Simulated::new(crash, lanes).unwrap());
@@ -5910,7 +6032,7 @@ mod tests {
                         Ok(_) => {}
                         Err(_) => break 'run,
                     }
-                    if i % 10 == 9 && db.checkpoint().is_err() {
+                    if i % every == every - 1 && db.checkpoint().is_err() {
                         break 'run;
                     }
                 }

@@ -7,6 +7,7 @@ mod common;
 mod endpoint;
 pub mod network;
 mod peer;
+pub mod quic;
 mod watch;
 mod wire;
 pub use common::{Client, Namespace, Node, Nodes, Owner};

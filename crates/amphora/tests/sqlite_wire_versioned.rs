@@ -1,0 +1,1591 @@
+//! SQLITE-W2: a standalone `amphora start` serves `state.db` on the versioned engine, each `Q`
+//! connection a session on its shard (T-T1.3.1 for every acknowledged write surviving a kill;
+//! AC-NS.2.1 for the versioned storage). Each test drives a real server and real connections.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+#[path = "../examples/sqlite_wire_bench.rs"]
+pub mod wire;
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use amphora::daemon::{ClusterMode, Daemon, LocalEndpoint, PgTlsMode, ServerSpec};
+use amphora::serve::{Keys, SqlAnswer, SqlClient, SqlRequest};
+use amphora::sqlite_wire::SqliteVersionedDb;
+use amphora_api::{Refusal, Statement, Value};
+use wire::{Client, Server, Transport};
+
+const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef-sqlite-w2-secret";
+
+fn amphora_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_amphora"))
+}
+
+fn st(sql: &str, params: Vec<Value>) -> Statement {
+    Statement {
+        sql: sql.to_owned(),
+        params,
+    }
+}
+
+fn spec(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        data_dir: dir.to_path_buf(),
+        pg_listen: None,
+        native_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        local_owner: Some(LocalEndpoint {
+            path: dir.join("amphora.sock"),
+        }),
+        metrics_listen: None,
+        cluster: ClusterMode::SingleVoterLocal,
+        tls: None,
+        pg_tls_mode: PgTlsMode::Require,
+        pg_roles: None,
+        session_budget_override: None,
+        cluster_secret: Some(SECRET.to_vec()),
+        deadline: Duration::from_secs(10),
+        cores: Some(4),
+        install_signals: false,
+        budget: None,
+    }
+}
+
+fn tcp(daemon: &Daemon<std::sync::Arc<SqliteVersionedDb>>) -> SqlClient {
+    SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(10),
+    )
+    .unwrap()
+}
+
+/// T-T1.3.1: a folder whose `state.db` is on the versioned storage, served by a real
+/// `amphora start` (which serves such a folder on the versioned engine); 8 TCP and 8 local-socket
+/// clients each insert 25 rows of their own and read each back while the others write; then the
+/// server is killed (`SIGKILL` on Unix) and restarted. Expect every acknowledged row, with exactly
+/// its value, before and after the kill, and no row that was not acknowledged.
+#[test]
+fn sixteen_tcp_and_uds_clients_keep_every_acknowledged_write_across_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    drop(SqliteVersionedDb::open(&data.join("state.db"), amphora::memory::process()).unwrap());
+    let server = Server::start(&amphora_bin(), &data).unwrap();
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, client INTEGER NOT NULL, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    assert!(
+        data.join("state.db-versioned").is_dir(),
+        "a fresh standalone state.db is on the versioned storage"
+    );
+
+    const CLIENTS: i64 = 16;
+    const ROWS: i64 = 25;
+    let acknowledged: BTreeMap<i64, String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let transport = if client % 2 == 0 {
+                    Transport::Tcp
+                } else {
+                    Transport::Uds
+                };
+                let server = &server;
+                scope.spawn(move || {
+                    let mut conn: Client = server.connect(transport).unwrap();
+                    let mut mine = BTreeMap::new();
+                    for row in 0..ROWS {
+                        let id = client * ROWS + row + 1;
+                        let v = format!("c{client}-r{row}");
+                        let tables = conn
+                            .write(vec![st(
+                                "INSERT INTO ledger (id, client, v) VALUES (?1, ?2, ?3)",
+                                vec![
+                                    Value::Integer(id),
+                                    Value::Integer(client),
+                                    Value::Text(v.clone()),
+                                ],
+                            )])
+                            .unwrap();
+                        assert_eq!(tables[0].affected, 1);
+                        let seen = conn
+                            .read(st(
+                                "SELECT v FROM ledger WHERE id = ?1",
+                                vec![Value::Integer(id)],
+                            ))
+                            .unwrap();
+                        assert_eq!(seen.rows, vec![vec![Value::Text(v.clone())]]);
+                        mine.insert(id, v);
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(acknowledged.len(), usize::try_from(CLIENTS * ROWS).unwrap());
+
+    let check = |client: &mut Client| {
+        let table = client
+            .read(st("SELECT id, v FROM ledger ORDER BY id", vec![]))
+            .unwrap();
+        let held: BTreeMap<i64, String> = table
+            .rows
+            .iter()
+            .map(|row| match &row[..] {
+                [Value::Integer(id), Value::Text(v)] => (*id, v.clone()),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            held, acknowledged,
+            "the database holds exactly the acknowledged rows"
+        );
+    };
+    check(&mut setup);
+    drop(setup);
+    let server = server.kill_and_restart().unwrap();
+    let mut after = server.connect(Transport::Uds).unwrap();
+    check(&mut after);
+}
+
+/// A session keeps `SELECT *` compiled across requests; an `ALTER TABLE ... ADD COLUMN` from the
+/// same connection and from another one between two runs of it. Expect each run's columns and rows
+/// to be the schema's at that run, never the compiled shape of an earlier one.
+#[test]
+fn a_kept_select_answers_with_the_schema_after_each_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut a = tcp(&daemon);
+    let mut b = tcp(&daemon);
+    a.write(vec![
+        st("CREATE TABLE t (x INTEGER)", vec![]),
+        st("INSERT INTO t VALUES (1)", vec![]),
+    ])
+    .unwrap();
+    let first = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(first.columns, vec!["x".to_owned()]);
+    assert_eq!(first.rows, vec![vec![Value::Integer(1)]]);
+
+    a.write(vec![st(
+        "ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 7",
+        vec![],
+    )])
+    .unwrap();
+    let second = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(second.columns, vec!["x".to_owned(), "y".to_owned()]);
+    assert_eq!(
+        second.rows,
+        vec![vec![Value::Integer(1), Value::Integer(7)]]
+    );
+
+    b.write(vec![st(
+        "ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'z'",
+        vec![],
+    )])
+    .unwrap();
+    let third = a.read(st("SELECT * FROM t", vec![])).unwrap();
+    assert_eq!(
+        third.columns,
+        vec!["x".to_owned(), "y".to_owned(), "z".to_owned()]
+    );
+    assert_eq!(
+        third.rows,
+        vec![vec![
+            Value::Integer(1),
+            Value::Integer(7),
+            Value::Text("z".into())
+        ]]
+    );
+}
+
+/// AC-T1.8.R2, AC-NS.2.1: write skew over the wire. Two balances; 8 TCP clients on 4 shards each
+/// send 40 two-statement writes that read one balance and add 1 to the other, so two overlapping
+/// writes skew and the versioned engine's serializable validation refuses one of them at `COMMIT`.
+/// Expect every write acknowledged (a write refused at `COMMIT` for another's commit is run again
+/// on the newer state, as one refused at a statement is) and the balances to sum to exactly the
+/// writes sent.
+#[test]
+fn a_write_refused_at_commit_for_skew_is_run_again_until_it_commits() {
+    const CLIENTS: i64 = 8;
+    const WRITES: i64 = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![
+            st(
+                "CREATE TABLE balance (k INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                vec![],
+            ),
+            st("INSERT INTO balance VALUES (1, 0), (2, 0)", vec![]),
+        ])
+        .unwrap();
+    let refusals: Vec<String> = std::thread::scope(|scope| {
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let mut conn = tcp(&daemon);
+                scope.spawn(move || {
+                    let (read, add) = if client % 2 == 0 { (1, 2) } else { (2, 1) };
+                    (0..WRITES)
+                        .filter_map(|_| {
+                            conn.write(vec![
+                                st(
+                                    "SELECT v FROM balance WHERE k = ?1",
+                                    vec![Value::Integer(read)],
+                                ),
+                                st(
+                                    "UPDATE balance SET v = v + 1 WHERE k = ?1",
+                                    vec![Value::Integer(add)],
+                                ),
+                            ])
+                            .err()
+                            .map(|error| format!("{error:#}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        clients
+            .into_iter()
+            .flat_map(|client| client.join().unwrap())
+            .collect()
+    });
+    assert!(
+        refusals.is_empty(),
+        "{} of {} writes refused, first: {:?}",
+        refusals.len(),
+        CLIENTS * WRITES,
+        refusals.first()
+    );
+    let sum = setup
+        .read(st("SELECT sum(v) FROM balance", vec![]))
+        .unwrap();
+    assert_eq!(sum.rows, vec![vec![Value::Integer(CLIENTS * WRITES)]]);
+}
+
+/// AC-NS.2.1: a connection's multi-statement writes (its transaction control compiled once for the
+/// connection) on either side of schema changes, its own and another connection's. Expect each
+/// write acknowledged and every row written, with the new columns' values.
+#[test]
+fn multi_statement_writes_go_on_across_schema_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut a = tcp(&daemon);
+    let mut b = tcp(&daemon);
+    a.write(vec![
+        st("CREATE TABLE t (x INTEGER PRIMARY KEY)", vec![]),
+        st("INSERT INTO t VALUES (1)", vec![]),
+    ])
+    .unwrap();
+    b.write(vec![
+        st("ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 0", vec![]),
+        st("INSERT INTO t VALUES (2, 2)", vec![]),
+    ])
+    .unwrap();
+    a.write(vec![
+        st("INSERT INTO t VALUES (3, 3)", vec![]),
+        st("UPDATE t SET y = 10 WHERE x = 1", vec![]),
+    ])
+    .unwrap();
+    a.write(vec![
+        st("ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'z'", vec![]),
+        st("INSERT INTO t VALUES (4, 4, 'four')", vec![]),
+    ])
+    .unwrap();
+    b.write(vec![
+        st("INSERT INTO t VALUES (5, 5, 'five')", vec![]),
+        st("UPDATE t SET z = 'two' WHERE x = 2", vec![]),
+    ])
+    .unwrap();
+    let all = a
+        .read(st("SELECT x, y, z FROM t ORDER BY x", vec![]))
+        .unwrap();
+    let row = |x: i64, y: i64, z: &str| {
+        vec![
+            Value::Integer(x),
+            Value::Integer(y),
+            Value::Text(z.to_owned()),
+        ]
+    };
+    assert_eq!(
+        all.rows,
+        vec![
+            row(1, 10, "z"),
+            row(2, 2, "two"),
+            row(3, 3, "z"),
+            row(4, 4, "four"),
+            row(5, 5, "five"),
+        ]
+    );
+}
+
+fn refused(result: anyhow::Result<impl std::fmt::Debug>) -> Refusal {
+    let error = result.expect_err("the statement is refused");
+    error
+        .downcast_ref::<Refusal>()
+        .cloned()
+        .unwrap_or_else(|| panic!("not a typed refusal: {error:#}"))
+}
+
+/// The wire's SQL boundary (`sql::validate`): `VACUUM`, `ATTACH`, `PRAGMA`, and bare
+/// `BEGIN`/`COMMIT`/`ROLLBACK`, read or written. Expect each refused `Invalid`, the connection
+/// going on, and a refused multi-statement write leaving none of its statements written.
+#[test]
+fn connection_control_stays_refused_typed_and_a_refused_write_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut c = tcp(&daemon);
+    c.write(vec![st("CREATE TABLE t (x INTEGER PRIMARY KEY)", vec![])])
+        .unwrap();
+    for sql in [
+        "VACUUM",
+        "ATTACH DATABASE 'other.db' AS other",
+        "PRAGMA journal_mode = DELETE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        assert!(
+            matches!(refused(c.read(st(sql, vec![]))), Refusal::Invalid { .. }),
+            "read {sql}"
+        );
+        assert!(
+            matches!(
+                refused(c.write(vec![st(sql, vec![])])),
+                Refusal::Invalid { .. }
+            ),
+            "write {sql}"
+        );
+    }
+    assert!(matches!(
+        refused(c.write(vec![
+            st("INSERT INTO t VALUES (1)", vec![]),
+            st("VACUUM", vec![]),
+        ])),
+        Refusal::Invalid { .. }
+    ));
+    assert!(matches!(
+        refused(c.write(vec![
+            st("INSERT INTO t VALUES (2)", vec![]),
+            st("INSERT INTO t VALUES (2)", vec![]),
+        ])),
+        Refusal::Invalid { .. }
+    ));
+    let count = c.read(st("SELECT count(*) FROM t", vec![])).unwrap();
+    assert_eq!(count.rows, vec![vec![Value::Integer(0)]]);
+}
+
+/// B1: `amphora sql FILE` reading statements from stdin, `FILE` on the versioned storage (one
+/// session, one connection). A `TEMP` table lives only as long as the connection that made it, so
+/// expect the temp table made on one line to be read on a later one (one database opened for the
+/// whole command), and the persistent rows to be there on a later command.
+#[test]
+fn cli_sql_runs_every_stdin_line_on_one_opened_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("cli.db");
+    drop(SqliteVersionedDb::open(&db, amphora::memory::process()).unwrap());
+    let mut child = Command::new(amphora_bin())
+        .args(["sql", db.to_str().unwrap(), "--dialect", "sqlite"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"CREATE TABLE kept (x INTEGER);\n\
+              INSERT INTO kept VALUES (41);\n\
+              CREATE TEMP TABLE scratch (y INTEGER);\n\
+              INSERT INTO scratch VALUES (5);\n\
+              SELECT y + 1000 FROM scratch;\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("1005"), "{stdout}");
+
+    let again = Command::new(amphora_bin())
+        .args([
+            "sql",
+            db.to_str().unwrap(),
+            "--dialect",
+            "sqlite",
+            "SELECT x + 1000 FROM kept",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        again.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(String::from_utf8(again.stdout).unwrap().contains("1041"));
+}
+
+/// `amphora start --sqlite-engine`: `versioned` on a new folder serves it on the versioned storage
+/// (`state.db-versioned/` made); `versioned` on a folder whose `state.db` the store wrote, and an
+/// unknown engine, are refused before anything is served, the store's file left as it was.
+#[test]
+fn sqlite_engine_versioned_serves_a_new_folder_and_refuses_a_store_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |data: &Path, engine: &str| {
+        Command::new(amphora_bin())
+            .arg("start")
+            .arg("--data")
+            .arg(data)
+            .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local", "off"])
+            .args(["--sqlite-engine", engine])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let fresh = dir.path().join("fresh");
+    let mut child = start(&fresh, "versioned");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stderr.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(line.contains("amphora: serving"), "{line}");
+    assert!(fresh.join("state.db-versioned").is_dir());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    drop(amphora::database::Database::open(&store.join("state.db"), until).unwrap());
+    for engine in ["versioned", "bogus"] {
+        let out = start(&store, engine).wait_with_output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "{engine}");
+        assert!(!store.join("state.db-versioned").exists(), "{engine}");
+    }
+}
+
+/// SQLite's `WITHOUT ROWID` tables, as speedtest1 makes them, over the versioned engine's wire: do
+/// create one, write two rows and read them back by key; expect the rows in key order, as on the
+/// store's engine.
+#[test]
+fn without_rowid_tables_work_over_the_versioned_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut c = tcp(&daemon);
+    c.write(vec![
+        st(
+            "CREATE TABLE w (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
+            vec![],
+        ),
+        st("INSERT INTO w VALUES ('b', 2), ('a', 1)", vec![]),
+    ])
+    .unwrap();
+    let rows = c.read(st("SELECT k, v FROM w ORDER BY k", vec![])).unwrap();
+    assert_eq!(
+        rows.rows,
+        vec![
+            vec![Value::Text("a".into()), Value::Integer(1)],
+            vec![Value::Text("b".into()), Value::Integer(2)],
+        ]
+    );
+}
+
+/// A server on a fresh folder whose `state.db` is on the versioned storage, with `t (id INTEGER
+/// PRIMARY KEY, v INTEGER NOT NULL)` made.
+fn versioned_server(data: &Path) -> Server {
+    std::fs::create_dir_all(data).unwrap();
+    drop(SqliteVersionedDb::open(&data.join("state.db"), amphora::memory::process()).unwrap());
+    let server = Server::start(&amphora_bin(), data).unwrap();
+    server
+        .connect(Transport::Tcp)
+        .unwrap()
+        .write(vec![st(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    server
+}
+
+/// The one table an answer holds.
+fn table_of(answer: SqlAnswer) -> amphora::serve::Table {
+    answer.into_table().unwrap()
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): 64 prepared reads and 2 reads by SQL sent in one write over
+/// TCP and over the local socket, before any answer is read, keys in a scattered order. Expect 66
+/// answers, each in the order asked and each with exactly its key's row.
+#[test]
+fn pipelined_reads_over_tcp_and_uds_answer_each_in_the_order_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    let rows: Vec<Statement> = (1..=200)
+        .map(|id| {
+            st(
+                "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Integer(id * 7)],
+            )
+        })
+        .collect();
+    for chunk in rows.chunks(50) {
+        setup.write(chunk.to_vec()).unwrap();
+    }
+    for transport in [Transport::Tcp, Transport::Uds] {
+        let mut conn = server.connect(transport).unwrap();
+        let (select, columns) = conn
+            .pipe()
+            .prepare("SELECT id, v FROM t WHERE id = ?1")
+            .unwrap();
+        assert_eq!(columns, ["id", "v"]);
+        let keys: Vec<i64> = (0..64).map(|i| (i * 37) % 200 + 1).collect();
+        let mut requests: Vec<SqlRequest> = keys
+            .iter()
+            .map(|&id| SqlRequest::ExecRead {
+                id: select,
+                params: vec![Value::Integer(id)],
+            })
+            .collect();
+        requests.insert(
+            10,
+            SqlRequest::Read(st("SELECT v FROM t WHERE id = ?1", vec![Value::Integer(3)])),
+        );
+        requests.push(SqlRequest::Read(st("SELECT count(*) FROM t", vec![])));
+        let answers = conn.pipe().pipeline(&requests).unwrap();
+        assert_eq!(answers.len(), 66, "{transport:?}");
+        let mut answers = answers.into_iter();
+        for (i, id) in keys.iter().enumerate() {
+            if i == 10 {
+                let by_sql = table_of(answers.next().unwrap());
+                assert_eq!(by_sql.rows, [[Value::Integer(21)]], "{transport:?}");
+            }
+            let table = table_of(answers.next().unwrap());
+            assert_eq!(table.columns, ["id", "v"]);
+            assert_eq!(
+                table.rows,
+                [[Value::Integer(*id), Value::Integer(id * 7)]],
+                "{transport:?}: answer {i} is key {id}'s"
+            );
+        }
+        let count = table_of(answers.next().unwrap());
+        assert_eq!(count.rows, [[Value::Integer(200)]]);
+        conn.pipe().close_prepared(select).unwrap();
+    }
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): 8 clients (4 TCP, 4 local socket) each send 4 pipelines of
+/// 64 prepared inserts (`P = 64`), each pipeline in one write, then the server is killed
+/// (`SIGKILL`) the moment the last answer is read, and restarted. Expect every insert answered
+/// with one row changed, and after the restart exactly the acknowledged rows, each with its value:
+/// no acknowledged write lost, no row mismatched.
+#[test]
+fn pipelined_writes_from_tcp_and_uds_clients_keep_every_acknowledged_row_across_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    const CLIENTS: i64 = 8;
+    const PIPELINES: i64 = 4;
+    const DEPTH: i64 = 64;
+    let acknowledged: BTreeMap<i64, i64> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                let server = &server;
+                scope.spawn(move || {
+                    let transport = if client % 2 == 0 {
+                        Transport::Tcp
+                    } else {
+                        Transport::Uds
+                    };
+                    let mut conn = server.connect(transport).unwrap();
+                    let (insert, _) = conn
+                        .pipe()
+                        .prepare("INSERT INTO t (id, v) VALUES (?1, ?2)")
+                        .unwrap();
+                    let mut mine = BTreeMap::new();
+                    for pipeline in 0..PIPELINES {
+                        let ids: Vec<i64> = (0..DEPTH)
+                            .map(|k| (client * PIPELINES + pipeline) * DEPTH + k + 1)
+                            .collect();
+                        let requests: Vec<SqlRequest> = ids
+                            .iter()
+                            .map(|&id| SqlRequest::ExecWrite {
+                                id: insert,
+                                params: vec![Value::Integer(id), Value::Integer(id * 3 + client)],
+                            })
+                            .collect();
+                        let answers = conn.pipe().pipeline(&requests).unwrap();
+                        assert_eq!(answers.len(), ids.len());
+                        for (id, answer) in ids.iter().zip(answers) {
+                            assert_eq!(table_of(answer).affected, 1, "{transport:?} id {id}");
+                            mine.insert(*id, id * 3 + client);
+                        }
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(
+        acknowledged.len(),
+        usize::try_from(CLIENTS * PIPELINES * DEPTH).unwrap()
+    );
+    let server = server.kill_and_restart().unwrap();
+    let mut check = server.connect(Transport::Tcp).unwrap();
+    let all = check
+        .read(st("SELECT id, v FROM t ORDER BY id", vec![]))
+        .unwrap();
+    let after: BTreeMap<i64, i64> = all
+        .rows
+        .iter()
+        .map(|row| match row.as_slice() {
+            [Value::Integer(id), Value::Integer(v)] => (*id, *v),
+            other => panic!("a row of other shape: {other:?}"),
+        })
+        .collect();
+    let lost = acknowledged
+        .keys()
+        .filter(|id| !after.contains_key(id))
+        .count();
+    let mismatched = acknowledged
+        .iter()
+        .filter(|(id, v)| after.get(id).is_some_and(|got| got != *v))
+        .count();
+    assert_eq!(
+        (lost, mismatched),
+        (0, 0),
+        "lost and mismatched acknowledged rows"
+    );
+    assert_eq!(
+        after.len(),
+        acknowledged.len(),
+        "no row that was not acknowledged"
+    );
+}
+
+/// V2 P1 #3 (protocol 4, T-T1.3.1): 256 prepared reads over the local socket, each sent with a
+/// 256-byte text parameter and answered with a 256-byte text row, sent in one pipeline: about
+/// 70 KiB each way, several times what an `AF_UNIX` socket buffers either way (8 KiB on macOS), so
+/// a client that writes every request before reading any answer waits on a server that waits on
+/// it. Expect all 256 answers in order, each with exactly its key's row; the 60 s receive only
+/// guards the test against that hang.
+#[test]
+fn a_local_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let pad = |id: i64| format!("{id:0>256}");
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let rows: Vec<Statement> = (1..=64)
+        .map(|id| {
+            st(
+                "INSERT INTO wide (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Text(pad(id))],
+            )
+        })
+        .collect();
+    setup.write(rows).unwrap();
+    let socket = data.join("amphora.sock");
+    let (sent, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || -> anyhow::Result<Vec<SqlAnswer>> {
+            let mut conn =
+                amphora::daemon::LocalOwnerClient::connect(&socket, Duration::from_secs(30))?;
+            let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+            let (select, _) = pipe.prepare("SELECT v FROM wide WHERE id = ?1 AND v = ?2")?;
+            let requests: Vec<SqlRequest> = (0..256)
+                .map(|i| SqlRequest::ExecRead {
+                    id: select,
+                    params: vec![Value::Integer(i % 64 + 1), Value::Text(pad(i % 64 + 1))],
+                })
+                .collect();
+            pipe.pipeline(&requests)
+        };
+        let _ = sent.send(run());
+    });
+    let answers = answered
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the pipeline was never answered")
+        .unwrap();
+    assert_eq!(answers.len(), 256);
+    for (i, answer) in (0..256).zip(answers) {
+        let id = i % 64 + 1;
+        assert_eq!(
+            table_of(answer).rows,
+            [[Value::Text(pad(id))]],
+            "answer {i} is key {id}'s row"
+        );
+    }
+}
+
+/// V2 P1 #3 over TCP (protocol 4, T-T1.3.1): 256 prepared reads, each sent with a 128 KiB text
+/// parameter and answered with a 128 KiB text row, in one pipeline over loopback TCP: 32 MiB each
+/// way, past what loopback TCP buffers either way even once the kernel grows them (macOS
+/// `net.inet.tcp.autorcvbufmax`, 4 MiB; Linux's `tcp_rmem` and `tcp_wmem` maxima, 6 and 4 MiB by
+/// default; 512 KiB each way fits them on macOS), so a client that writes every request before
+/// reading any answer waits on a server that waits on it. Expect all 256 answers in order, each
+/// with exactly its key's row; the 60 s receive only guards the test against that hang.
+#[test]
+fn a_tcp_pipeline_larger_than_the_socket_buffers_is_answered_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let pad = |id: i64| format!("{id:0>8}").repeat(16 << 10);
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE wide (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let rows: Vec<Statement> = (1..=64)
+        .map(|id| {
+            st(
+                "INSERT INTO wide (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Text(pad(id))],
+            )
+        })
+        .collect();
+    setup.write(rows).unwrap();
+    let Client::Tcp(mut conn) = server.connect(Transport::Tcp).unwrap() else {
+        panic!("a TCP connection")
+    };
+    let (sent, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut run = || -> anyhow::Result<Vec<SqlAnswer>> {
+            let pipe: &mut dyn amphora::serve::SqlPipe = conn.as_mut();
+            let (select, _) = pipe.prepare("SELECT v FROM wide WHERE id = ?1 AND v = ?2")?;
+            let requests: Vec<SqlRequest> = (0..256)
+                .map(|i| SqlRequest::ExecRead {
+                    id: select,
+                    params: vec![Value::Integer(i % 64 + 1), Value::Text(pad(i % 64 + 1))],
+                })
+                .collect();
+            pipe.pipeline(&requests)
+        };
+        let _ = sent.send(run());
+    });
+    let answers = answered
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the pipeline was never answered")
+        .unwrap();
+    assert_eq!(answers.len(), 256);
+    for (i, answer) in (0..256).zip(answers) {
+        let id = i % 64 + 1;
+        assert_eq!(
+            table_of(answer).rows,
+            [[Value::Text(pad(id))]],
+            "answer {i} is key {id}'s row"
+        );
+    }
+}
+
+/// A budget's readings: the limit the test sets as it goes, nothing resident beyond what is charged.
+struct Limit(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl amphora::memory::Readings for Limit {
+    fn read(&self) -> amphora::memory::Reading {
+        amphora::memory::Reading {
+            limit: Some(self.0.load(std::sync::atomic::Ordering::SeqCst)),
+            resident: None,
+        }
+    }
+}
+
+/// CLAUDE.md §2/§3 (AC-MB.1.1, T-T1.3.1): a request's decoded memory is charged before it runs.
+/// A daemon on a budget whose limit is then set 8 MiB past every charge held; one pipeline of
+/// three requests: a read, a write of 1000 statements each with 1000 NULL parameters (about 1 MB
+/// on the wire, tens of MB once decoded, each NULL a whole `Value`), and a read. Expect three
+/// answers in order: both reads' rows, and between them the write refused `TooLarge` for memory,
+/// nothing dropped and the connection still serving.
+#[test]
+fn a_request_past_the_memory_budget_once_decoded_is_refused_between_answered_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = tcp(&daemon);
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    assert_eq!(
+        table_of(pipe.ask(&SqlRequest::Read(st("SELECT 0", vec![]))).unwrap()).rows,
+        [[Value::Integer(0)]]
+    );
+    let held = [
+        amphora::memory::Use::Queues,
+        amphora::memory::Use::Images,
+        amphora::memory::Use::Caches,
+        amphora::memory::Use::Chunks,
+        amphora::memory::Use::Sessions,
+    ]
+    .into_iter()
+    .map(|used| budget.held(used))
+    .sum::<u64>();
+    limit.store(held + (8 << 20), std::sync::atomic::Ordering::SeqCst);
+    let wide: Vec<Statement> = (0..1000)
+        .map(|_| st("SELECT 1", vec![Value::Null; 1000]))
+        .collect();
+    let answers = pipe
+        .pipeline(&[
+            SqlRequest::Read(st("SELECT 1", vec![])),
+            SqlRequest::Write(wide),
+            SqlRequest::Read(st("SELECT 2", vec![])),
+        ])
+        .unwrap();
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let [first, refused, last]: [SqlAnswer; 3] = answers.try_into().unwrap();
+    assert_eq!(table_of(first).rows, [[Value::Integer(1)]]);
+    assert!(
+        matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(table_of(last).rows, [[Value::Integer(2)]]);
+    assert_eq!(
+        table_of(pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![]))).unwrap()).rows,
+        [[Value::Integer(3)]]
+    );
+}
+
+/// R2 P2 #7 (T-T1.3.1, CLAUDE.md §3): a local client's pipeline of a read and an 8 MiB write,
+/// to a daemon whose budget is then set 1 MiB past every charge held: the daemon answers the
+/// read, refuses the write's frame for memory before it is read whole, and ends the connection
+/// while the client is still sending it. Expect both answers (the read's rows, the write refused
+/// `TooLarge`), and the client's next request, the budget restored, answered on a new connection
+/// rather than written to the one left part written.
+#[test]
+fn a_local_client_answered_before_it_sent_everything_asks_again_on_a_new_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = amphora::daemon::LocalOwnerClient::connect(
+        daemon.local_path().unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let held = [
+        amphora::memory::Use::Queues,
+        amphora::memory::Use::Images,
+        amphora::memory::Use::Caches,
+        amphora::memory::Use::Chunks,
+        amphora::memory::Use::Sessions,
+    ]
+    .into_iter()
+    .map(|used| budget.held(used))
+    .sum::<u64>();
+    limit.store(held + (1 << 20), std::sync::atomic::Ordering::SeqCst);
+    let answers = pipe
+        .pipeline(&[
+            SqlRequest::Read(st("SELECT 1", vec![])),
+            SqlRequest::Write(vec![st(
+                "SELECT ?1",
+                vec![Value::Text("x".repeat(8 << 20))],
+            )]),
+        ])
+        .unwrap();
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+    assert_eq!(table_of(first).rows, [[Value::Integer(1)]]);
+    assert!(
+        matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "{refused:?}"
+    );
+    let again = pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![])));
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(table_of(again.unwrap()).rows, [[Value::Integer(3)]]);
+}
+
+/// Protocol 4 (SQLITE-W3B, T-T1.3.1): over TCP and the local socket, one pipeline of 32 pairs, a
+/// prepared insert then a prepared read of the row it inserts, sent in one write; the server is
+/// killed the moment the last answer is read and restarted. Expect each read answered after its
+/// insert with exactly the inserted row (the read runs behind the undurable write, its answer
+/// held behind the write's), and every row a read showed still there after the kill.
+#[test]
+fn a_pipelined_read_behind_a_write_is_answered_only_once_the_write_is_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut server = versioned_server(&data);
+    let mut shown = BTreeMap::new();
+    for (round, transport) in [Transport::Tcp, Transport::Uds].into_iter().enumerate() {
+        let mut conn = server.connect(transport).unwrap();
+        let (insert, _) = conn
+            .pipe()
+            .prepare("INSERT INTO t (id, v) VALUES (?1, ?2)")
+            .unwrap();
+        let (select, _) = conn
+            .pipe()
+            .prepare("SELECT v FROM t WHERE id = ?1")
+            .unwrap();
+        let base = i64::try_from(round).unwrap() * 1000;
+        let requests: Vec<SqlRequest> = (1..=32)
+            .flat_map(|k| {
+                let id = base + k;
+                [
+                    SqlRequest::ExecWrite {
+                        id: insert,
+                        params: vec![Value::Integer(id), Value::Integer(id * 11)],
+                    },
+                    SqlRequest::ExecRead {
+                        id: select,
+                        params: vec![Value::Integer(id)],
+                    },
+                ]
+            })
+            .collect();
+        let answers = conn.pipe().pipeline(&requests).unwrap();
+        assert_eq!(answers.len(), 64);
+        let mut answers = answers.into_iter();
+        for k in 1..=32 {
+            let id = base + k;
+            assert_eq!(
+                table_of(answers.next().unwrap()).affected,
+                1,
+                "{transport:?}"
+            );
+            let read = table_of(answers.next().unwrap());
+            assert_eq!(
+                read.rows,
+                [[Value::Integer(id * 11)]],
+                "{transport:?}: read {id} after its write"
+            );
+            shown.insert(id, id * 11);
+        }
+        drop(conn);
+        server = server.kill_and_restart().unwrap();
+        let mut check = server.connect(Transport::Tcp).unwrap();
+        for (id, v) in &shown {
+            let got = check
+                .read(st(
+                    "SELECT v FROM t WHERE id = ?1",
+                    vec![Value::Integer(*id)],
+                ))
+                .unwrap();
+            assert_eq!(
+                got.rows,
+                [[Value::Integer(*v)]],
+                "row {id} a read showed survives the kill"
+            );
+        }
+    }
+}
+
+/// `requests` as `Q` frames behind the local socket's `Q` tag, as a client sends them.
+#[cfg(unix)]
+fn local_frames(requests: &[SqlRequest]) -> Vec<u8> {
+    let mut bytes = vec![b'Q'];
+    for request in requests {
+        let payload = postcard::to_allocvec(request).unwrap();
+        bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&payload);
+    }
+    bytes
+}
+
+/// Every answer frame `raw` receives until the server ends the connection (or the guard expires).
+#[cfg(unix)]
+fn answers_until_closed(raw: &mut std::os::unix::net::UnixStream) -> Vec<SqlAnswer> {
+    use std::io::Read as _;
+    let mut answers = Vec::new();
+    loop {
+        let mut head = [0u8; 4];
+        if raw.read_exact(&mut head).is_err() {
+            return answers;
+        }
+        let mut payload = vec![0u8; u32::from_le_bytes(head) as usize];
+        raw.read_exact(&mut payload).unwrap();
+        answers.push(postcard::from_bytes::<SqlAnswer>(&payload).unwrap());
+    }
+}
+
+/// R2 P2 #3 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms; a local
+/// client agrees its version, then sends a `Read` frame one byte at a time, each after waiting up
+/// to 200 ms on the server's answers or its end of the connection: each byte well inside the
+/// deadline, the frame whole only seconds later. Expect the connection ended with only the
+/// `Hello` answered: the deadline bounds the whole frame, not each read, so a client can't hold a
+/// frame's buffer by trickling it. The 500 ms and 200 ms are inputs; every read waits at most
+/// 200 ms, so a server that never ends the connection fails the test rather than hangs it.
+#[cfg(unix)]
+#[test]
+fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
+    use std::io::Read as _;
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(ServerSpec {
+        deadline: Duration::from_millis(500),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.write_all(&local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]))
+    .unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let frame = local_frames(&[SqlRequest::Read(st("SELECT 7", vec![]))]);
+    let waited = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
+    let mut received = Vec::new();
+    let mut buf = [0u8; 256];
+    let mut closed = false;
+    for byte in &frame[1..] {
+        if raw.write_all(std::slice::from_ref(byte)).is_err() {
+            closed = true;
+            break;
+        }
+        match raw.read(&mut buf) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(read) => received.extend_from_slice(&buf[..read]),
+            Err(e) if waited(&e) => {}
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    if !closed {
+        closed = match raw.read_to_end(&mut received) {
+            Ok(_) => true,
+            Err(e) => !waited(&e),
+        };
+    }
+    assert!(
+        closed,
+        "the server must end the connection once the frame's deadline passes"
+    );
+    let answers = decode_answers(&received);
+    assert!(
+        matches!(answers.as_slice(), [SqlAnswer::Agreed(4)]),
+        "{answers:?}"
+    );
+}
+
+/// The whole answer frames in `bytes`, in order.
+fn decode_answers(mut bytes: &[u8]) -> Vec<SqlAnswer> {
+    let mut answers = Vec::new();
+    while bytes.len() >= 4 {
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let Some(payload) = bytes.get(4..4 + len) else {
+            break;
+        };
+        answers.push(postcard::from_bytes::<SqlAnswer>(payload).unwrap());
+        bytes = &bytes[4 + len..];
+    }
+    answers
+}
+
+/// V1 P2 #9 / V2 P1 #6 (T-T1.3.1): with the daemon's one session taken, a second local
+/// connection sends only a frame's 4-byte length naming `REQUEST_MAX` bytes and nothing more.
+/// Expect its admission refused (`Full`) at once, the server reading no frame that size; the 30 s
+/// receive only guards the test against a server waiting on 32 MiB that never come.
+#[cfg(unix)]
+#[test]
+fn a_refused_connection_is_answered_without_reading_a_whole_request_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.cores = Some(1);
+    spec.session_budget_override = Some(1);
+    let daemon = Daemon::start_versioned(spec).unwrap();
+    let _taken = tcp(&daemon);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut bytes = local_frames(&[]);
+    bytes.extend_from_slice(
+        &u32::try_from(amphora_api::REQUEST_MAX)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    raw.write_all(&bytes).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Full { .. })]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// V1 P3 (T-T1.3.1): one pipeline of a Hello, a read, then a frame's length past `REQUEST_MAX`.
+/// Expect the Hello and the read answered, in order, then the bad frame refused `TooLarge`, before
+/// the connection ends: answers already made are never dropped with the connection.
+#[cfg(unix)]
+#[test]
+fn answers_before_a_frame_past_the_request_bound_leave_before_the_connection_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut bytes = local_frames(&[
+        SqlRequest::Hello {
+            oldest: 1,
+            newest: 4,
+        },
+        SqlRequest::Read(st("SELECT 7", vec![])),
+    ]);
+    bytes.extend_from_slice(
+        &u32::try_from(amphora_api::REQUEST_MAX + 1)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    raw.write_all(&bytes).unwrap();
+    let mut answers = answers_until_closed(&mut raw).into_iter();
+    assert!(matches!(answers.next(), Some(SqlAnswer::Agreed(4))));
+    assert_eq!(
+        table_of(answers.next().unwrap()).rows,
+        [[Value::Integer(7)]]
+    );
+    assert!(matches!(
+        answers.next(),
+        Some(SqlAnswer::Refused(Refusal::TooLarge { .. }))
+    ));
+    assert!(answers.next().is_none());
+}
+
+/// P3 (protocol 4, T-T1.3.1): a second Hello on a connection that agreed version 4 and prepared a
+/// statement. Expect it refused `Invalid`, and the connection still on version 4: its prepared
+/// statement still runs.
+#[test]
+fn a_second_hello_is_refused_and_the_agreed_version_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut conn = tcp(&daemon);
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let (id, _) = pipe.prepare("SELECT 5").unwrap();
+    let again = pipe
+        .ask(&SqlRequest::Hello {
+            oldest: 1,
+            newest: 1,
+        })
+        .unwrap();
+    assert!(
+        matches!(again, SqlAnswer::Refused(Refusal::Invalid { .. })),
+        "{again:?}"
+    );
+    assert_eq!(
+        pipe.exec_read(id, vec![]).unwrap().rows,
+        [[Value::Integer(5)]]
+    );
+}
+
+/// Every charge `budget` holds, summed across its uses.
+fn held_total(budget: &amphora::memory::Budget) -> u64 {
+    [
+        amphora::memory::Use::Queues,
+        amphora::memory::Use::Images,
+        amphora::memory::Use::Caches,
+        amphora::memory::Use::Chunks,
+        amphora::memory::Use::Sessions,
+    ]
+    .into_iter()
+    .map(|used| budget.held(used))
+    .sum::<u64>()
+}
+
+/// REV-SQLITE-W3B-R3 P1 #1 (T-T1.3.1, CLAUDE.md §3): a daemon whose memory budget's limit is then
+/// set to one byte, leaving no room for a session or a frame's buffer; a local client sends `Q`
+/// and its Hello. Expect its admission refused typed (`Unavailable`: the memory budget), not the
+/// connection ended unanswered; the 30 s receive only guards the test against a server that never
+/// ends the connection.
+#[cfg(unix)]
+#[test]
+fn a_connection_refused_for_memory_is_answered_typed_with_no_room_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.write_all(&local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]))
+    .unwrap();
+    let answers = answers_until_closed(&mut raw);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Unavailable(_))]
+        ),
+        "{answers:?}"
+    );
+    // REV-SQLITE-W3B-R4 P2 #3: the same over TCP, where a refusal sent before the client's
+    // Hello is read could be lost to the reset that closing on unread bytes sends.
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let over_tcp = SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(30),
+    );
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let Err(error) = over_tcp else {
+        panic!("a TCP connection admitted with no room left");
+    };
+    assert!(
+        matches!(
+            error.downcast_ref::<Refusal>(),
+            Some(Refusal::Unavailable(_))
+        ),
+        "{error:#}"
+    );
+    // The Hello sent in two parts: nothing is answered before its last byte is read, so the
+    // connection never ends on bytes the server left unread. The 200 ms wait can only let an
+    // early answer go unseen, never fail a server that waits.
+    use std::io::Read as _;
+    limit.store(1, std::sync::atomic::Ordering::SeqCst);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    let hello = local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]);
+    let (part, last) = hello.split_at(hello.len() - 1);
+    raw.write_all(part).unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let early = raw.read(&mut [0u8; 64]);
+    assert!(
+        matches!(&early, Err(e) if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )),
+        "answered before the Hello was whole: {early:?}"
+    );
+    raw.write_all(last).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Unavailable(_))]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// REV-SQLITE-W3B-R4 P1 #1 (T-T1.3.1, CLAUDE.md §3): a table whose 64 columns' names take 4 KiB
+/// each; then a daemon whose budget is set 64 KiB past every charge held, and one TCP pipeline
+/// of a read and a `Prepare` of `SELECT *` on that table, whose answer (its columns' names, about
+/// 256 KiB) is past that room. Expect both answered in order, the read's rows then the prepare
+/// refused `TooLarge`, rather than the connection ended with neither; and, the budget restored,
+/// the connection still serving.
+#[test]
+fn a_prepare_whose_answer_is_past_the_memory_budget_is_refused_behind_the_answers_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = tcp(&daemon);
+    let columns: Vec<String> = (0..64)
+        .map(|i| format!("c{i}_{}", "x".repeat(4 << 10)))
+        .collect();
+    conn.write(vec![st(
+        &format!("CREATE TABLE wide ({})", columns.join(", ")),
+        vec![],
+    )])
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    limit.store(
+        held_total(&budget) + (64 << 10),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let answers = pipe.pipeline(&[
+        SqlRequest::Read(st("SELECT 1", vec![])),
+        SqlRequest::Prepare {
+            sql: "SELECT * FROM wide".to_owned(),
+        },
+    ]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let answers = answers.unwrap_or_else(|e| panic!("{e:#}"));
+    let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+    assert_eq!(table_of(first).rows, [[Value::Integer(1)]]);
+    assert!(
+        matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        table_of(pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![]))).unwrap()).rows,
+        [[Value::Integer(3)]]
+    );
+}
+
+/// REV-SQLITE-W3B-R5 P2 (T-T1.3.1, CLAUDE.md §3): a store daemon (`Daemon::start`) with a table
+/// `t` and a table `wide` of one 256 KiB row; then its budget set 64 KiB past every charge held,
+/// and one write that inserts into `t` and selects `wide`'s row, whose answer is past that room.
+/// Expect the write refused `UnknownOutcome`, since it committed though its answer can't be held,
+/// never `TooLarge`, which says nothing was written; and, the budget restored, its row read back.
+#[test]
+fn a_committed_store_write_whose_answer_is_past_the_memory_budget_is_refused_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    conn.write(vec![
+        st("CREATE TABLE t (id INTEGER PRIMARY KEY)", vec![]),
+        st("CREATE TABLE wide (v TEXT)", vec![]),
+        st(
+            "INSERT INTO wide VALUES (?)",
+            vec![Value::Text("x".repeat(256 << 10))],
+        ),
+    ])
+    .unwrap();
+    limit.store(
+        held_total(&budget) + (64 << 10),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let written = conn.write(vec![
+        st("INSERT INTO t VALUES (1)", vec![]),
+        st("SELECT v FROM wide", vec![]),
+    ]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let refusal = refused(written);
+    assert_eq!(
+        conn.read(st("SELECT count(*) FROM t", vec![]))
+            .unwrap()
+            .rows,
+        [[Value::Integer(1)]]
+    );
+    assert!(matches!(refusal, Refusal::UnknownOutcome), "{refusal:?}");
+}
+
+/// REV-SQLITE-W3B-R4 P2 #2 (T-T1.3.1, CLAUDE.md §3): three TCP clients in turn, each sending one
+/// 8 MiB write to a daemon whose budget is then set 1 MiB past every charge held: the daemon
+/// refuses the write's frame for memory from its length alone and ends the connection while the
+/// client is still sending it. Expect every client its one answer, the write refused `TooLarge`,
+/// read though its send failed, rather than the send's failure (a broken pipe or a reset).
+#[test]
+fn a_tcp_client_refused_before_it_sent_its_one_request_reads_the_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    for round in 0..3 {
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        limit.store(
+            held_total(&budget) + (1 << 20),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let answers = pipe.pipeline(&[SqlRequest::Write(vec![st(
+            "SELECT ?1",
+            vec![Value::Text("x".repeat(8 << 20))],
+        )])]);
+        limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+        let answers = answers.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [SqlAnswer::Refused(Refusal::TooLarge { .. })]
+            ),
+            "round {round}: {answers:?}"
+        );
+    }
+}
+
+/// REV-SQLITE-W3B-R3 P2 #2 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms,
+/// its one session taken; a second local connection sends only its `Q` tag, then nothing. Expect
+/// its admission refused (`Full`) and the connection ended at the deadline rather than held open
+/// on a Hello that never comes; the 30 s receive only guards the test against a server that never
+/// ends it.
+#[cfg(unix)]
+#[test]
+fn a_refused_connection_that_sends_nothing_is_answered_by_the_request_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.cores = Some(1);
+    spec.session_budget_override = Some(1);
+    spec.deadline = Duration::from_millis(500);
+    let daemon = Daemon::start_versioned(spec).unwrap();
+    let _taken = tcp(&daemon);
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.write_all(&local_frames(&[])).unwrap();
+    let answers = answers_until_closed(&mut raw);
+    assert!(
+        matches!(
+            answers.as_slice(),
+            [SqlAnswer::Refused(Refusal::Full { .. })]
+        ),
+        "{answers:?}"
+    );
+}
+
+/// REV-SQLITE-W3B-R3 P2 #3 (T-T1.3.1): three TCP clients in turn, each pipelining a read and an
+/// 8 MiB write to a daemon whose budget is then set 1 MiB past every charge held: the daemon
+/// answers the read, refuses the write's frame for memory before it is read whole, and ends the
+/// connection while the client is still sending it. Expect every client both answers, the read's
+/// rows then the write refused `TooLarge` (its failed send never discards answers already sent),
+/// and its next request refused rather than written to a connection left part written.
+#[test]
+fn a_tcp_client_answered_before_it_sent_everything_keeps_its_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    for round in 0..3 {
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        limit.store(
+            held_total(&budget) + (1 << 20),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let answers = pipe.pipeline(&[
+            SqlRequest::Read(st("SELECT 1", vec![])),
+            SqlRequest::Write(vec![st(
+                "SELECT ?1",
+                vec![Value::Text("x".repeat(8 << 20))],
+            )]),
+        ]);
+        limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+        let answers = answers.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+        assert_eq!(table_of(first).rows, [[Value::Integer(1)]], "round {round}");
+        assert!(
+            matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+            "round {round}: {refused:?}"
+        );
+        let again = pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![])));
+        assert!(again.is_err(), "round {round}: {again:?}");
+    }
+}
+
+/// REV-SQLITE-W3B-R3 P2 #4 (T-T1.3.1): a local client prepares `SELECT 1`, then its pipeline of an
+/// 8 MiB write is refused early and the owner ends the connection. Expect the client's next
+/// `prepare` and its run of the first statement's id both refused: on a new connection `SELECT 2`
+/// would take the same id, and that id would silently run it.
+#[test]
+fn a_local_client_that_prepared_opens_no_new_connection_once_its_own_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = amphora::daemon::LocalOwnerClient::connect(
+        daemon.local_path().unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let (one, _) = pipe.prepare("SELECT 1").unwrap();
+    limit.store(
+        held_total(&budget) + (1 << 20),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let _ = pipe.pipeline(&[SqlRequest::Write(vec![st(
+        "SELECT ?1",
+        vec![Value::Text("x".repeat(8 << 20))],
+    )])]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let two = pipe.prepare("SELECT 2");
+    assert!(two.is_err(), "{two:?}");
+    let aliased = pipe.exec_read(one, vec![]);
+    assert!(aliased.is_err(), "{aliased:?}");
+}
+
+/// REV-SQLITE-W3B-R3 P2 #5 (T-T1.3.1): a control `exec` of two inserts of one key, the second
+/// refused for the key's uniqueness when it runs. Expect the exec refused and the first insert's
+/// row not there: the statements run as one transaction, as they do on the store.
+#[test]
+fn a_control_exec_whose_second_statement_fails_leaves_nothing_of_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let path = daemon.local_path().unwrap();
+    let ask = |line: &str| {
+        amphora::daemon::LocalOwnerClient::ask_control(path, line, Duration::from_secs(10))
+    };
+    ask("exec CREATE TABLE r5 (id INTEGER PRIMARY KEY)").unwrap();
+    let refused = ask("exec INSERT INTO r5 (id) VALUES (1); INSERT INTO r5 (id) VALUES (1)");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(ask("count SELECT count(*) FROM r5").unwrap(), "0");
+    ask("exec INSERT INTO r5 (id) VALUES (1); INSERT INTO r5 (id) VALUES (2)").unwrap();
+    assert_eq!(ask("count SELECT count(*) FROM r5").unwrap(), "2");
+}

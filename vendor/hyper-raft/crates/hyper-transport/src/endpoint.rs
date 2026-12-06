@@ -20,7 +20,9 @@
 //!   connection carried; its entry in the peer table is held until the owner polls it;
 //! - so does the path of a peer's newest connection, degrading or progressing again
 //!   ([`Event::Degrading`], [`Event::Progressing`]): a change while it waits replaces it, one back
-//!   to what the owner was told takes it away, and the connection's close takes it away.
+//!   to what the owner was told takes it away, and so do the connection's close by either side and
+//!   a newer connection to the peer; a connection that lost its path, timed out (RFC 9000 §10.1)
+//!   or reset statelessly (§10.3), leaves its owner told its path degrading.
 //!
 //! A table at its bound refuses, typed, the stream, the connection or the dial that would need one
 //! more seat ([`Refusal::Exchanges`], [`Refusal::Events`]); no event is ever dropped, and nothing
@@ -76,7 +78,9 @@ pub struct Limits {
     /// Admission of connections by identity.
     pub admission: AdmissionLimits,
     /// The exchanges a peer may have open on one connection at once (QUIC's bidirectional stream
-    /// limit, RFC 9000 §4.6). An exchange this side opens past the peer's limit waits its turn.
+    /// limit, RFC 9000 §4.6). An exchange this side opens past the peer's limit waits its turn, as
+    /// does one past what its class may hold of it: each class leaves a stream unopened for each
+    /// class more urgent than it, of a grant larger than the classes (`stream_reserve`).
     pub streams_per_connection: u32,
     /// How a connection is given the exchanges its peer may open at once: every one from its
     /// handshake, or as its peer wants them from a pool the owner sizes.
@@ -884,6 +888,13 @@ fn refusal_of(reason: &ConnectionError) -> Option<Refusal> {
         }
         _ => None,
     }
+}
+
+/// Whether a connection's loss says its path was lost, neither side having closed it: nothing was
+/// heard from the peer for the idle timeout (RFC 9000 §10.1), which can end a blackholed
+/// connection before its path-degrading delay does, or the peer reset it statelessly (§10.3).
+fn path_lost(reason: &ConnectionError) -> bool {
+    matches!(reason, ConnectionError::TimedOut | ConnectionError::Reset)
 }
 
 /// The configuration slots an endpoint under `admission` needs, so that replacing its TLS
@@ -1885,16 +1896,31 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C, 
         hyper_quic::rustls::CipherSuite,
         Option<hyper_quic::rustls::NamedGroup>,
     )> {
-        let key = self.core.connection_of(peer)?;
-        let conn = self.conns.get(key)?.as_ref()?;
-        let data = conn.quic.crypto_session().handshake_data()?;
-        let data = data
-            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
-            .ok()?;
+        let data = self.handshake_data(peer)?;
         Some((
             data.negotiated_cipher_suite?,
             data.negotiated_key_exchange_group,
         ))
+    }
+
+    /// Whether the handshake of the connection to `peer` was full or resumed a session (RFC 8446
+    /// §2.2): what an owner asserts of a reconnect, at each end of a connection. `None` without a
+    /// connection to `peer`, or before its handshake has decided.
+    pub fn handshake_kind(&self, peer: PeerId) -> Option<hyper_quic::rustls::HandshakeKind> {
+        self.handshake_data(peer)?.handshake_kind
+    }
+
+    fn handshake_data(
+        &self,
+        peer: PeerId,
+    ) -> Option<Box<hyper_quic::crypto::rustls::HandshakeData>> {
+        let key = self.core.connection_of(peer)?;
+        let conn = self.conns.get(key)?.as_ref()?;
+        conn.quic
+            .crypto_session()
+            .handshake_data()?
+            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
+            .ok()
     }
 
     /// Keying material from exactly the live connection named by `peer` and `epoch`.
@@ -2908,7 +2934,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             return;
         };
         let state = entry.degrading;
-        if entry.path_waiting == Some(state) {
+        if entry.path_waiting == Some(state) && state != entry.path_reported {
             return;
         }
         if entry.path_waiting.take().is_some()
@@ -2985,7 +3011,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             QuicEvent::Connected => return self.connected(now, key, conn),
             QuicEvent::ConnectionLost { reason } => {
                 let refusal = refusal_of(&reason);
-                self.lost_for(key, conn, refusal);
+                self.lost_for(key, conn, refusal, path_lost(&reason));
             }
             QuicEvent::Stream(event) => self.on_stream(now, key, conn, event),
             QuicEvent::PathDegrading => self.path_changed(key, conn, true),
@@ -3140,6 +3166,9 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         });
         conn.epoch = epoch;
         self.generation = self.generation.wrapping_add(1);
+        // A path event of the connection this one follows, still waiting, goes with it: polled
+        // later, it would stand for what the owner was told of this connection's path.
+        self.report_path(peer);
         self.report_lifecycle(peer);
         self.accept_streams(now, key, conn, Dir::Bi);
         self.accept_streams(now, key, conn, Dir::Uni);
@@ -3182,12 +3211,19 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
 
     /// The connection was lost: every exchange on it is refused and its owner told, once.
     fn lost(&mut self, key: usize, conn: &mut Conn<C::Role>) {
-        self.lost_for(key, conn, None);
+        self.lost_for(key, conn, None, false);
     }
 
-    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`): a
-    /// dial that ends before its peer is identified reports it.
-    fn lost_for(&mut self, key: usize, conn: &mut Conn<C::Role>, refusal: Option<Refusal>) {
+    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`) and
+    /// whether its path was lost (`path_lost`): a dial that ends before its peer is identified
+    /// reports it.
+    fn lost_for(
+        &mut self,
+        key: usize,
+        conn: &mut Conn<C::Role>,
+        refusal: Option<Refusal>,
+        path_lost: bool,
+    ) {
         if conn.lost {
             return;
         }
@@ -3206,17 +3242,29 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         match (conn.peer, conn.dialed) {
             (Some((peer, _)), _) => {
                 self.admission.release(peer, key);
+                let mut newest = false;
                 if let Some(entry) = self.peer_entry_mut(peer) {
                     entry.held = entry.held.saturating_sub(1);
-                    if entry.connection == Some(key) {
+                    newest = entry.connection == Some(key);
+                    if newest {
                         entry.connection = None;
                         entry.closed = refusal;
-                        // Its close says more than its path did: no path event of it waits.
-                        entry.degrading = false;
-                        entry.path_reported = false;
+                        if path_lost {
+                            // Its path is lost, which the owner is told (`Event::Degrading`) if it
+                            // was not already, a degrading event of it still waiting kept: an
+                            // owner with another path to the peer goes there.
+                            entry.degrading = true;
+                        } else {
+                            // Its close says more than its path did: no path event of it waits.
+                            entry.degrading = false;
+                            entry.path_reported = false;
+                        }
                     }
                 }
-                self.report_path(peer);
+                // A replaced connection's loss says nothing of the newest one's path.
+                if newest {
+                    self.report_path(peer);
+                }
                 self.report_lifecycle(peer);
             }
             (None, Some(peer)) => {
@@ -3801,6 +3849,40 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         queued >= credit.max(1)
     }
 
+    /// Whether an exchange of `rank` this side asked may open a stream on `conn` now: the peer's
+    /// grant has one left past those its class leaves for the classes above ([`stream_reserve`]).
+    /// A class its reserve holds back is blocked at the peer's grant as surely as one past it, and
+    /// says so (`Streams::want`), so a peer that grants streams as they are wanted
+    /// ([`StreamCredit::Pooled`]) grants more; with none left, `open` is refused and says so.
+    fn stream_room(&mut self, conn: &mut Conn<C::Role>, rank: u8) -> bool {
+        let (streamed, _) = self
+            .exchanges
+            .tally(conn.key)
+            .map_or((0, 0), crate::tally::Tally::asked);
+        #[cfg(feature = "oracle")]
+        self.check(streamed, |core| {
+            conn.exchanges
+                .iter()
+                .filter_map(|id| core.exchanges.get(*id))
+                .filter(|exchange| exchange.opened && exchange.stream.is_some())
+                .fold(0u64, |held, _| held.saturating_add(1))
+        });
+        let remaining = conn.quic.streams().remaining(Dir::Bi);
+        // The peer's grant: what its handshake gave, which a peer holding it raises its limit to
+        // keep as each stream ends, or what it grants past that (`StreamCredit::Pooled`).
+        // `streamed + remaining` alone falls short of it while a MAX_STREAMS for an ended stream
+        // is on its way.
+        let granted = conn
+            .quic
+            .peer_initial_streams(Dir::Bi)
+            .max(streamed.saturating_add(remaining));
+        if remaining == 0 || remaining > stream_reserve::<C>(rank, granted) {
+            return true;
+        }
+        conn.quic.streams().want(Dir::Bi);
+        false
+    }
+
     /// What the exchanges on `conn` have to send.
     fn held(&mut self, conn: &Conn<C::Role>) -> u64 {
         let held = self.exchanges.tally(conn.key).map_or(0, Tally::held);
@@ -3896,8 +3978,16 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         }
     }
 
-    /// Give exchange `id` a stream if it has none and one is free, then write what it can.
+    /// Give exchange `id` a stream if it has none and one is free for its class, then write what it
+    /// can.
     fn start(&mut self, conn: &mut Conn<C::Role>, id: u64) {
+        let queued = match self.exchanges.get(id) {
+            None => return,
+            Some(exchange) => exchange.stream.is_none().then_some(exchange.rank),
+        };
+        if queued.is_some_and(|rank| !self.stream_room(conn, rank)) {
+            return;
+        }
         let Some(exchange) = self.exchanges.get_mut(id) else {
             return;
         };
@@ -4310,20 +4400,26 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
         self.exchanges.active(conn.key, &mut ids);
         #[cfg(feature = "oracle")]
         self.check_visits(conn, &ids);
-        // Streams are given in that order: once one is refused, every later one would be.
-        let mut streams_left = true;
+        // Streams are given in that order: once one is refused an exchange of a class, every later
+        // one of that class or a less urgent one would be, its reserve no smaller
+        // (`stream_reserve`); a more urgent one may still take a stream kept for it.
+        let mut refused_from: Option<u8> = None;
         for id in &ids {
             let queued = |core: &Self| {
                 core.exchanges
                     .get(*id)
-                    .is_some_and(|exchange| exchange.stream.is_none())
+                    .filter(|exchange| exchange.stream.is_none())
+                    .map(|exchange| exchange.rank)
             };
-            if !streams_left && queued(self) {
+            if queued(self)
+                .zip(refused_from)
+                .is_some_and(|(rank, from)| rank >= from)
+            {
                 continue;
             }
             self.start(conn, *id);
-            if queued(self) {
-                streams_left = false;
+            if let Some(rank) = queued(self) {
+                refused_from = Some(refused_from.map_or(rank, |from| from.min(rank)));
             }
             self.wake(conn, *id);
         }
@@ -5597,6 +5693,21 @@ fn credit(connection: &mut Connection, rank: u8) -> u64 {
         .streams()
         .write_limit()
         .saturating_sub(class_reserve(rank))
+}
+
+/// The streams a class of `rank` leaves unopened, of the `granted` its peer grants a connection,
+/// for the classes more urgent than it: one for each, as the connection credit leaves one packet's
+/// bytes for each ([`class_reserve`]), so no class's flood holds every stream a more urgent
+/// exchange needs to open (16 snapshots on a connection granted 16 streams held a vote and a query
+/// until the last snapshot ended, Amphora's lane P14-5-fix-r2; 13 snapshots and 3 appends held a
+/// vote, as did 16 appends, while only the least urgent class kept any, lane P14-5-fix-r4). A
+/// grant no larger than the classes has no stream to keep for each class above beside one of each
+/// class's own, and every class takes what is free.
+fn stream_reserve<C: Classes>(rank: u8, granted: u64) -> u64 {
+    if granted <= u64::from(C::RANKS) {
+        return 0;
+    }
+    u64::from(rank)
 }
 
 /// QUIC's stream priority for a class of `rank`: higher is sent first, so the most urgent class

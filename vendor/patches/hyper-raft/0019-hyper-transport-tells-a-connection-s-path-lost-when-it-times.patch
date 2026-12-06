@@ -1,0 +1,285 @@
+Subject: hyper-transport tells a connection's path lost when it times out or is reset
+Why: A connection whose idle timeout passed before its path-degrading delay, or that closed with a path-degrading event its owner had not yet polled, ended with no path event: the close erased the waiting event, so an owner moving its peer to another path on it never moved (Amphora lane P14-5-fix-r4, REV-P14-5-R2 P1 #4). A connection that timed out (RFC 9000 section 10.1) or was reset statelessly (section 10.3), neither side having closed it, now reports its path degrading if it was not already, a waiting event kept. A path event of a connection still waiting unpolled outlived it, and polled after its peer's next connection came up stood for what the owner was told of that connection's path, so its degrading was never told (lane P14-5-fix-r6, REV-P14-5-R3 P1 #1)
+
+diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
+index f26f8ff2619cfd8de7fe1b07a7827271c45813ce..d9ef0467b6bfdefe4f96c630321a65ae70306662 100644
+--- a/crates/hyper-transport/src/endpoint.rs
++++ b/crates/hyper-transport/src/endpoint.rs
+@@ -20,7 +20,9 @@
+ //!   connection carried; its entry in the peer table is held until the owner polls it;
+ //! - so does the path of a peer's newest connection, degrading or progressing again
+ //!   ([`Event::Degrading`], [`Event::Progressing`]): a change while it waits replaces it, one back
+-//!   to what the owner was told takes it away, and the connection's close takes it away.
++//!   to what the owner was told takes it away, and so do the connection's close by either side and
++//!   a newer connection to the peer; a connection that lost its path, timed out (RFC 9000 §10.1)
++//!   or reset statelessly (§10.3), leaves its owner told its path degrading.
+ //!
+ //! A table at its bound refuses, typed, the stream, the connection or the dial that would need one
+ //! more seat ([`Refusal::Exchanges`], [`Refusal::Events`]); no event is ever dropped, and nothing
+@@ -888,6 +890,13 @@ fn refusal_of(reason: &ConnectionError) -> Option<Refusal> {
+     }
+ }
+ 
++/// Whether a connection's loss says its path was lost, neither side having closed it: nothing was
++/// heard from the peer for the idle timeout (RFC 9000 §10.1), which can end a blackholed
++/// connection before its path-degrading delay does, or the peer reset it statelessly (§10.3).
++fn path_lost(reason: &ConnectionError) -> bool {
++    matches!(reason, ConnectionError::TimedOut | ConnectionError::Reset)
++}
++
+ /// The configuration slots an endpoint under `admission` needs, so that replacing its TLS
+ /// ([`Endpoint::set_tls`]) is never refused for the configurations it still holds: one current
+ /// server and one current client configuration, and while they are replaced their replacements,
+@@ -2925,7 +2934,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+             return;
+         };
+         let state = entry.degrading;
+-        if entry.path_waiting == Some(state) {
++        if entry.path_waiting == Some(state) && state != entry.path_reported {
+             return;
+         }
+         if entry.path_waiting.take().is_some()
+@@ -3002,7 +3011,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+             QuicEvent::Connected => return self.connected(now, key, conn),
+             QuicEvent::ConnectionLost { reason } => {
+                 let refusal = refusal_of(&reason);
+-                self.lost_for(key, conn, refusal);
++                self.lost_for(key, conn, refusal, path_lost(&reason));
+             }
+             QuicEvent::Stream(event) => self.on_stream(now, key, conn, event),
+             QuicEvent::PathDegrading => self.path_changed(key, conn, true),
+@@ -3157,6 +3166,9 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+         });
+         conn.epoch = epoch;
+         self.generation = self.generation.wrapping_add(1);
++        // A path event of the connection this one follows, still waiting, goes with it: polled
++        // later, it would stand for what the owner was told of this connection's path.
++        self.report_path(peer);
+         self.report_lifecycle(peer);
+         self.accept_streams(now, key, conn, Dir::Bi);
+         self.accept_streams(now, key, conn, Dir::Uni);
+@@ -3199,12 +3211,19 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+ 
+     /// The connection was lost: every exchange on it is refused and its owner told, once.
+     fn lost(&mut self, key: usize, conn: &mut Conn<C::Role>) {
+-        self.lost_for(key, conn, None);
++        self.lost_for(key, conn, None, false);
+     }
+ 
+-    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`): a
+-    /// dial that ends before its peer is identified reports it.
+-    fn lost_for(&mut self, key: usize, conn: &mut Conn<C::Role>, refusal: Option<Refusal>) {
++    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`) and
++    /// whether its path was lost (`path_lost`): a dial that ends before its peer is identified
++    /// reports it.
++    fn lost_for(
++        &mut self,
++        key: usize,
++        conn: &mut Conn<C::Role>,
++        refusal: Option<Refusal>,
++        path_lost: bool,
++    ) {
+         if conn.lost {
+             return;
+         }
+@@ -3223,17 +3242,29 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
+         match (conn.peer, conn.dialed) {
+             (Some((peer, _)), _) => {
+                 self.admission.release(peer, key);
++                let mut newest = false;
+                 if let Some(entry) = self.peer_entry_mut(peer) {
+                     entry.held = entry.held.saturating_sub(1);
+-                    if entry.connection == Some(key) {
++                    newest = entry.connection == Some(key);
++                    if newest {
+                         entry.connection = None;
+                         entry.closed = refusal;
+-                        // Its close says more than its path did: no path event of it waits.
+-                        entry.degrading = false;
+-                        entry.path_reported = false;
++                        if path_lost {
++                            // Its path is lost, which the owner is told (`Event::Degrading`) if it
++                            // was not already, a degrading event of it still waiting kept: an
++                            // owner with another path to the peer goes there.
++                            entry.degrading = true;
++                        } else {
++                            // Its close says more than its path did: no path event of it waits.
++                            entry.degrading = false;
++                            entry.path_reported = false;
++                        }
+                     }
+                 }
+-                self.report_path(peer);
++                // A replaced connection's loss says nothing of the newest one's path.
++                if newest {
++                    self.report_path(peer);
++                }
+                 self.report_lifecycle(peer);
+             }
+             (None, Some(peer)) => {
+diff --git a/crates/hyper-transport/tests/exchange.rs b/crates/hyper-transport/tests/exchange.rs
+index 229555c0f33125b9879828c3e5abb76a7fb1deb3..879a6680b4ac14bbd65a690fcf5cec7769b1308f 100644
+--- a/crates/hyper-transport/tests/exchange.rs
++++ b/crates/hyper-transport/tests/exchange.rs
+@@ -3282,7 +3282,8 @@ fn a_dial_failing_as_the_last_one_did_is_told_all_the_same() {
+ /// A dialer is told its peer's path is degrading once nothing it sent has been acknowledged for four
+ /// probe timeouts (hyper-quic's `PathDegrading`, quiche's rule; docs/transport.md §4ai), long before
+ /// its idle timeout ends the connection, and progressing once the peer answers again; a path event
+-/// the owner has not polled is taken away by the connection's close, which says more. Before it, an
++/// the owner has not polled stays through the connection's idle timeout, which says no more of the
++/// path than it did, and the close follows it (Amphora lane P14-5-fix-r4). Before it, an
+ /// owner heard nothing of a peer that went until the idle timeout: focal's bus client kept sending
+ /// to a leader killed with kill -9 for two minutes, while the group had elected another in a second
+ /// (found by focal).
+@@ -3325,7 +3326,7 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
+         "{told:?}"
+     );
+     // Node 2 goes again, and node 1 polls nothing until the connection idles out: the path event
+-    // that waited is taken away by the close.
++    // that waited stays, and the close follows it.
+     net.b_dead = true;
+     net.a.send_frame(2, 0, Kind::Append, b"two").unwrap();
+     net.until(TURNS, |net| net.a.stats().connections == 0);
+@@ -3333,11 +3334,14 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
+     assert!(
+         matches!(
+             told[..],
+-            [Event::Closed {
+-                peer: 2,
+-                epoch: 1,
+-                refusal: None
+-            }]
++            [
++                Event::Degrading { peer: 2, epoch: 1 },
++                Event::Closed {
++                    peer: 2,
++                    epoch: 1,
++                    refusal: None
++                }
++            ]
+         ),
+         "{told:?}"
+     );
+@@ -3412,14 +3416,18 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
+         });
+         let took = net.now - restarted;
+         if reset {
++            // Reset with neither side closing it, the connection's path is told lost first.
+             assert!(
+                 matches!(
+                     told[..],
+-                    [Event::Closed {
+-                        peer: 2,
+-                        epoch: 1,
+-                        ..
+-                    }]
++                    [
++                        Event::Degrading { peer: 2, epoch: 1 },
++                        Event::Closed {
++                            peer: 2,
++                            epoch: 1,
++                            ..
++                        }
++                    ]
+                 ),
+                 "{told:?}"
+             );
+@@ -3468,6 +3476,98 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
+     }
+ }
+ 
++/// A connection reset with its owner polling nothing, its path lost told and unread, leaves nothing
++/// of that path to its peer's next connection: the owner, polling once it is up, is told it
++/// connected, and is told the new connection's path degrading when it goes unacknowledged (Amphora
++/// lane P14-5-fix-r6, REV-P14-5-R3 #1). Before it, the first connection's `Degrading` waited
++/// through the second's handshake, and polled, stood for what the owner was told of the second's
++/// path: its degrading was never told, and the owner heard nothing until the idle timeout.
++#[test]
++fn a_reconnected_peers_path_is_told_afresh_though_its_last_one_waited_unpolled() {
++    let pair = Pair::new();
++    let kept = RestartKey::from_secret(&[1; 32]).unwrap();
++    let limits = limits();
++    let now = hyper_sim::Anchor::new().instant(0).unwrap();
++    let node_2 = |now| {
++        pair.restartable::<Mantle>(
++            2,
++            Role::Node,
++            pair.book(Role::Node, Role::Node),
++            limits,
++            256 << 20,
++            now,
++            &kept,
++        )
++    };
++    let node_1 = pair.node::<Mantle>(
++        1,
++        Role::Node,
++        pair.book(Role::Node, Role::Node),
++        limits,
++        256 << 20,
++        now,
++    );
++    let mut net = Net::new(now, node_1, node_2(now));
++    let address = net.b_address;
++    net.a.connect(now, 2, address).unwrap();
++    net.until(TURNS, |net| {
++        events(&mut net.b);
++        events(&mut net.a).iter().any(|event| {
++            matches!(
++                event,
++                Event::Connected {
++                    peer: 2,
++                    epoch: 1,
++                    ..
++                }
++            )
++        })
++    });
++    // Node 2 restarts with the key it keeps: node 1's connection is reset, its path told lost,
++    // and node 1 polls nothing.
++    net.b = node_2(net.now);
++    net.until(TURNS, |net| net.a.stats().connections == 0);
++    // Node 1 dials again, still polling nothing, until node 2 holds the new connection.
++    net.a.connect(net.now, 2, address).unwrap();
++    net.until(TURNS, |net| {
++        events(&mut net.b)
++            .iter()
++            .any(|event| matches!(event, Event::Connected { peer: 1, .. }))
++    });
++    let told = events(&mut net.a);
++    assert!(
++        matches!(
++            told[..],
++            [Event::Connected {
++                peer: 2,
++                epoch: 2,
++                ..
++            }]
++        ),
++        "{told:?}"
++    );
++    // Node 2 goes, saying nothing; node 1 sends it a frame and is told the path degrading, with
++    // the connection still open.
++    net.b_dead = true;
++    let gone = net.now;
++    net.a.send_frame(2, 0, Kind::Append, b"one").unwrap();
++    let mut told = Vec::new();
++    net.until(TURNS, |net| {
++        told.extend(events(&mut net.a));
++        !told.is_empty()
++    });
++    assert!(
++        matches!(told[..], [Event::Degrading { peer: 2, epoch: 2 }]),
++        "{told:?}"
++    );
++    let took = net.now - gone;
++    assert!(
++        took < limits.keep_alive.unwrap(),
++        "told {took:?} after the peer went"
++    );
++    assert_eq!(net.a.stats().connections, 1, "the connection stays open");
++}
++
+ /// A dial that ends after its peer connected in, and went, while the owner polled nothing is told:
+ /// the peer's state that came and went is not, and the dial's end is, though it is the state the
+ /// owner was told last.

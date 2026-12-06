@@ -16,7 +16,7 @@ fn failed(e: impl std::fmt::Display) -> Error {
     Error::Database(format!("{e:#}"))
 }
 
-fn native(value: Value) -> Result<Native> {
+pub(crate) fn native(value: Value) -> Result<Native> {
     Ok(match value {
         Value::Null => Native::Null,
         Value::Integer(n) => Native::from_i64(n),
@@ -25,7 +25,7 @@ fn native(value: Value) -> Result<Native> {
         Value::Blob(bytes) => Native::from_slice(&bytes).map_err(failed)?,
     })
 }
-fn owned(value: &Native) -> Value {
+pub(crate) fn owned(value: &Native) -> Value {
     match value {
         Native::Null => Value::Null,
         Native::Numeric(Numeric::Integer(n)) => Value::Integer(*n),
@@ -33,6 +33,16 @@ fn owned(value: &Native) -> Value {
         Native::Text(value) => Value::Text(value.as_str().to_owned()),
         Native::Blob(value) => Value::Blob(value.to_vec()),
     }
+}
+
+/// Whether `sql`'s one statement is a `SELECT`: the only kind whose columns the store's read-only
+/// connections can name before it runs (they refuse to compile a write).
+pub(crate) fn selects(sql: &str) -> Result<bool> {
+    let mut parser = Parser::new(sql.as_bytes());
+    Ok(matches!(
+        parser.next_cmd().map_err(failed)?,
+        Some(Cmd::Stmt(Stmt::Select(_)))
+    ))
 }
 
 /// Reserve product metadata names at the public SQL boundary. Using the parsed token
@@ -114,7 +124,26 @@ fn parses(sql: &str) -> usize {
         .unwrap_or(0)
 }
 
-fn validate(sql: &str, batch: bool) -> Result<()> {
+pub(crate) fn validate(sql: &str, batch: bool) -> Result<()> {
+    validate_in(sql, batch, Savepoints::Nested)
+}
+
+/// `sql` validated as one statement for a session that runs each request in autocommit
+/// (`sqlite_wire::Session`): beside what [`validate`] refuses, a savepoint, its release and a
+/// rollback to it, which would open or end a transaction no request ends, as `database.rs`'s
+/// `validate_sql` refuses them.
+pub(crate) fn validate_autocommit(sql: &str) -> Result<()> {
+    validate_in(sql, false, Savepoints::Refused)
+}
+
+/// Whether a request's savepoints have a transaction of Amphora's to nest in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Savepoints {
+    Nested,
+    Refused,
+}
+
+fn validate_in(sql: &str, batch: bool, savepoints: Savepoints) -> Result<()> {
     #[cfg(test)]
     {
         *PARSED
@@ -151,11 +180,18 @@ fn validate(sql: &str, batch: bool) -> Result<()> {
                     | Stmt::Detach { .. }
                     | Stmt::Vacuum { .. }
                     | Stmt::Pragma { .. }
-            );
-            if prohibited {
-                return Err(failed(
-                    "transaction and connection control belongs to Amphora; nested savepoints are supported",
+            ) || (savepoints == Savepoints::Refused
+                && matches!(
+                    statement,
+                    Stmt::Savepoint { .. } | Stmt::Release { .. } | Stmt::Rollback { .. }
                 ));
+            if prohibited {
+                return Err(failed(match savepoints {
+                    Savepoints::Nested => {
+                        "transaction and connection control belongs to Amphora; nested savepoints are supported"
+                    }
+                    Savepoints::Refused => "transaction and connection control belongs to Amphora",
+                }));
             }
         }
     }

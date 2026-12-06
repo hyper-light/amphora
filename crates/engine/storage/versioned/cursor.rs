@@ -1851,7 +1851,12 @@ impl VersionedCursor {
             {
                 return self.seek_values_unique_exact(values, &info, compare);
             }
-            if info.num_cols == info.key_info.len()
+            // A unique key without a rowid also describes a WITHOUT ROWID table's tree
+            // (`BTreeCursor::new_without_rowid_table`), whose records carry the row's other
+            // columns after the key: a lookup of the key's bytes alone matches none of them.
+            let records_are_keys = info.has_rowid || !info.is_unique;
+            if records_are_keys
+                && info.num_cols == info.key_info.len()
                 && values.len() == info.key_info.len()
                 && info
                     .key_info

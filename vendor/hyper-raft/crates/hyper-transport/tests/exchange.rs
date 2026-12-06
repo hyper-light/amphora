@@ -364,6 +364,72 @@ fn a_class_reserve_keeps_control_moving_under_bulk_load() {
     );
 }
 
+/// The stream reserve: bulk exchanges asked for every stream the connection is granted, their
+/// bodies held unread by the peer, leave a stream for each more urgent class, so a vote and a get
+/// asked after them each open one and are answered while every bulk exchange is held; released,
+/// the bulk completes. Without it the bulk took every stream and the vote and the get waited for
+/// one to end (Amphora's lane P14-5-fix-r2).
+#[test]
+fn bulk_asked_for_every_stream_leaves_one_for_each_more_urgent_class() {
+    let pair = Pair::new();
+    let mut net = connected::<Mantle, Mantle>(&pair, limits(), 256 << 20);
+    let (mut asker, mut server) = (Asker::new(), Server::new());
+    server.hold_bulk = true;
+    let now = net.now;
+    for seed in 0..u8::try_from(limits().streams_per_connection).unwrap() {
+        asker
+            .ask(
+                &mut net.a,
+                now,
+                2,
+                (Kind::Snapshot, Class::Bulk),
+                seed,
+                Some(1 << 20),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+    }
+    for _ in 0..50 {
+        net.exchange();
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+    }
+    let asked = [
+        (Kind::Vote, Class::Control, 100),
+        (Kind::Get, Class::Request, 101),
+    ]
+    .map(|(kind, class, seed)| {
+        asker
+            .ask(&mut net.a, net.now, 2, (kind, class), seed, None, PERIOD)
+            .unwrap()
+    });
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.drive(&mut net.a);
+        asked.iter().all(|at| asker.asked[*at].done)
+    });
+    for at in asked {
+        assert_eq!(asker.asked[at].refused, None);
+    }
+    assert!(
+        asker
+            .asked
+            .iter()
+            .filter(|asked| asked.class == Class::Bulk)
+            .all(|asked| !asked.done),
+        "every bulk exchange was still held"
+    );
+    server.hold_bulk = false;
+    run(&mut net, &mut asker, &mut server);
+    assert!(
+        asker
+            .asked
+            .iter()
+            .all(|asked| asked.refused.is_none() && asked.read == asked.body)
+    );
+}
+
 /// The frame bound is checked from the prefix, before any byte of the body: a receiver whose
 /// bound is below the sender's refuses, and the sender hears which bound.
 #[test]
@@ -3216,7 +3282,8 @@ fn a_dial_failing_as_the_last_one_did_is_told_all_the_same() {
 /// A dialer is told its peer's path is degrading once nothing it sent has been acknowledged for four
 /// probe timeouts (hyper-quic's `PathDegrading`, quiche's rule; docs/transport.md §4ai), long before
 /// its idle timeout ends the connection, and progressing once the peer answers again; a path event
-/// the owner has not polled is taken away by the connection's close, which says more. Before it, an
+/// the owner has not polled stays through the connection's idle timeout, which says no more of the
+/// path than it did, and the close follows it (Amphora lane P14-5-fix-r4). Before it, an
 /// owner heard nothing of a peer that went until the idle timeout: focal's bus client kept sending
 /// to a leader killed with kill -9 for two minutes, while the group had elected another in a second
 /// (found by focal).
@@ -3259,7 +3326,7 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
         "{told:?}"
     );
     // Node 2 goes again, and node 1 polls nothing until the connection idles out: the path event
-    // that waited is taken away by the close.
+    // that waited stays, and the close follows it.
     net.b_dead = true;
     net.a.send_frame(2, 0, Kind::Append, b"two").unwrap();
     net.until(TURNS, |net| net.a.stats().connections == 0);
@@ -3267,11 +3334,14 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
     assert!(
         matches!(
             told[..],
-            [Event::Closed {
-                peer: 2,
-                epoch: 1,
-                refusal: None
-            }]
+            [
+                Event::Degrading { peer: 2, epoch: 1 },
+                Event::Closed {
+                    peer: 2,
+                    epoch: 1,
+                    refusal: None
+                }
+            ]
         ),
         "{told:?}"
     );
@@ -3346,14 +3416,18 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
         });
         let took = net.now - restarted;
         if reset {
+            // Reset with neither side closing it, the connection's path is told lost first.
             assert!(
                 matches!(
                     told[..],
-                    [Event::Closed {
-                        peer: 2,
-                        epoch: 1,
-                        ..
-                    }]
+                    [
+                        Event::Degrading { peer: 2, epoch: 1 },
+                        Event::Closed {
+                            peer: 2,
+                            epoch: 1,
+                            ..
+                        }
+                    ]
                 ),
                 "{told:?}"
             );
@@ -3400,6 +3474,98 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
             })
         });
     }
+}
+
+/// A connection reset with its owner polling nothing, its path lost told and unread, leaves nothing
+/// of that path to its peer's next connection: the owner, polling once it is up, is told it
+/// connected, and is told the new connection's path degrading when it goes unacknowledged (Amphora
+/// lane P14-5-fix-r6, REV-P14-5-R3 #1). Before it, the first connection's `Degrading` waited
+/// through the second's handshake, and polled, stood for what the owner was told of the second's
+/// path: its degrading was never told, and the owner heard nothing until the idle timeout.
+#[test]
+fn a_reconnected_peers_path_is_told_afresh_though_its_last_one_waited_unpolled() {
+    let pair = Pair::new();
+    let kept = RestartKey::from_secret(&[1; 32]).unwrap();
+    let limits = limits();
+    let now = hyper_sim::Anchor::new().instant(0).unwrap();
+    let node_2 = |now| {
+        pair.restartable::<Mantle>(
+            2,
+            Role::Node,
+            pair.book(Role::Node, Role::Node),
+            limits,
+            256 << 20,
+            now,
+            &kept,
+        )
+    };
+    let node_1 = pair.node::<Mantle>(
+        1,
+        Role::Node,
+        pair.book(Role::Node, Role::Node),
+        limits,
+        256 << 20,
+        now,
+    );
+    let mut net = Net::new(now, node_1, node_2(now));
+    let address = net.b_address;
+    net.a.connect(now, 2, address).unwrap();
+    net.until(TURNS, |net| {
+        events(&mut net.b);
+        events(&mut net.a).iter().any(|event| {
+            matches!(
+                event,
+                Event::Connected {
+                    peer: 2,
+                    epoch: 1,
+                    ..
+                }
+            )
+        })
+    });
+    // Node 2 restarts with the key it keeps: node 1's connection is reset, its path told lost,
+    // and node 1 polls nothing.
+    net.b = node_2(net.now);
+    net.until(TURNS, |net| net.a.stats().connections == 0);
+    // Node 1 dials again, still polling nothing, until node 2 holds the new connection.
+    net.a.connect(net.now, 2, address).unwrap();
+    net.until(TURNS, |net| {
+        events(&mut net.b)
+            .iter()
+            .any(|event| matches!(event, Event::Connected { peer: 1, .. }))
+    });
+    let told = events(&mut net.a);
+    assert!(
+        matches!(
+            told[..],
+            [Event::Connected {
+                peer: 2,
+                epoch: 2,
+                ..
+            }]
+        ),
+        "{told:?}"
+    );
+    // Node 2 goes, saying nothing; node 1 sends it a frame and is told the path degrading, with
+    // the connection still open.
+    net.b_dead = true;
+    let gone = net.now;
+    net.a.send_frame(2, 0, Kind::Append, b"one").unwrap();
+    let mut told = Vec::new();
+    net.until(TURNS, |net| {
+        told.extend(events(&mut net.a));
+        !told.is_empty()
+    });
+    assert!(
+        matches!(told[..], [Event::Degrading { peer: 2, epoch: 2 }]),
+        "{told:?}"
+    );
+    let took = net.now - gone;
+    assert!(
+        took < limits.keep_alive.unwrap(),
+        "told {took:?} after the peer went"
+    );
+    assert_eq!(net.a.stats().connections, 1, "the connection stays open");
 }
 
 /// A dial that ends after its peer connected in, and went, while the owner polled nothing is told:

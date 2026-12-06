@@ -78,6 +78,7 @@ fn base_spec(data_dir: &Path) -> ServerSpec {
         deadline: Duration::from_secs(10),
         cores: Some(2),
         install_signals: false,
+        budget: None,
     }
 }
 

@@ -33,6 +33,11 @@ test = true
 name = "sqlite_wire_bench_smoke"
 required-features = ["cli"]
 
+# Runs the `amphora` binary and its daemon over the SQLite wire, as the smoke test does.
+[[test]]
+name = "sqlite_wire_versioned"
+required-features = ["cli"]
+
 # The command line's tests run the `amphora` binary or its `reply`, and the native listener's tests
 # its `serve::command`: each the cli feature's.
 [[test]]
@@ -51,7 +56,9 @@ required-features = ["cli"]
 amphora-api = { path = "../api" }
 # The chunk mesh's codecs: LRC(12,2,2), LRC(4,2,1) and Clay(14,10) over GF(2^8) (chunk/).
 amphora-erasure = { path = "../erasure" }
-# The chunk mesh seals each segment under a key of its own, wrapped by the cell's (chunk/).
+# Sealing (its crate docs, vendor/hyper-raft/crates/hyper-seal/src/lib.rs): files and logs sealed at
+# rest by AES-256-GCM under a key hierarchy, keys wrapped to another machine's ML-KEM-1024 key, and
+# each of the chunk mesh's segments under a key of its own, wrapped by the cell's (chunk/).
 hyper-seal = "0.1.0"
 amphora-engine-parser.workspace = true
 # PostgreSQL 19's parser, analysis and catalog: what a session's statements are lowered by
@@ -87,6 +94,18 @@ hyper-timing = "0.1.0"
 hyper-tls = "0.1.0"
 hyper-log = "0.1.0"
 hyper-block = "0.1.0"
+# QUIC as a sans-io state machine, for the transport between nodes. Its default `qlog` feature
+# turns on serde_json's `preserve_order` for the whole build (hyper-quic's Cargo.toml), so it stays
+# off.
+hyper-quic = { version = "0.1.0", default-features = false }
+# The application layer over hyper-quic between nodes: exchanges in priority classes P0..P3, the class
+# decided by the message kind and the sender's directory role (transport/quic.rs, item 14.5).
+hyper-transport = "0.1.0"
+# Drives a hyper-transport endpoint on a hyper-rt shard, owning its batched UDP sockets and timers.
+hyper-rt-transport = "0.1.0"
+# Liveness judged per node pair from heartbeats over the sealed datagram plane.
+hyper-liveness = "0.1.0"
+hyper-datagram = "0.1.0"
 # The filesystem's free bytes a replica's database log may grow into (statvfs, GetDiskFreeSpaceExW):
 # the version tantivy already brings.
 fs4 = { version = "=0.13.1", default-features = false, features = ["sync"] }
@@ -113,6 +132,10 @@ tempfile = "3"
 # The network endpoint's tests issue certificates from a test authority, as hyper-transport's do.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tracing-subscriber.workspace = true
+# The transport's chaos tests: a seeded world with virtual time and a lossy network, and the
+# allocator's counts of what a run cost.
+hyper-sim = "0.1.0"
+hyper-measure = "0.1.0"
 
 [lints]
 workspace = true

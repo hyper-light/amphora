@@ -1,0 +1,117 @@
+Subject: hyper-quic and hyper-transport tell each end of a connection whether its handshake resumed
+Why: S14.5.2 asserted a QUIC reconnect resumed only through a proxy, the handshake's byte count; rustls's handshake_kind was not reachable through hyper-quic's HandshakeData (lane P14-5-fix-r3, REV-P14-5-QUIC P2 #8)
+
+diff --git a/crates/hyper-quic/src/crypto/rustls.rs b/crates/hyper-quic/src/crypto/rustls.rs
+index 7d004e9f1e1b6f5229da34a988dd604d1eb1a3e8..66a39a2ebb42cf202d16803d1cbb279be49dfb9d 100644
+--- a/crates/hyper-quic/src/crypto/rustls.rs
++++ b/crates/hyper-quic/src/crypto/rustls.rs
+@@ -70,6 +70,7 @@ impl crypto::Session for TlsSession {
+                 .inner
+                 .negotiated_cipher_suite()
+                 .map(|suite| suite.suite()),
++            handshake_kind: self.inner.handshake_kind(),
+         }))
+     }
+ 
+@@ -293,6 +294,9 @@ pub struct HandshakeData {
+     pub negotiated_key_exchange_group: Option<NamedGroup>,
+     /// The TLS 1.3 cipher suite negotiated with the peer, once the handshake has chosen one
+     pub negotiated_cipher_suite: Option<CipherSuite>,
++    /// Whether the handshake was full or resumed a session (RFC 8446 §2.2), once the server's
++    /// hello has decided it: the server's as it sends it, the client's as it reads it
++    pub handshake_kind: Option<rustls::HandshakeKind>,
+ }
+ 
+ /// A QUIC-compatible TLS client configuration
+diff --git a/crates/hyper-quic/src/tests/mod.rs b/crates/hyper-quic/src/tests/mod.rs
+index 6aae13d4f71b829b43749fe290817728d8f50ce7..947938b91aebfe3baef36676c636ccfbea0b1c12 100644
+--- a/crates/hyper-quic/src/tests/mod.rs
++++ b/crates/hyper-quic/src/tests/mod.rs
+@@ -1118,6 +1118,43 @@ fn zero_rtt_happypath() {
+     assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
+ }
+ 
++fn handshake_kind(conn: &mut Connection) -> Option<rustls::HandshakeKind> {
++    conn.crypto_session()
++        .handshake_data()?
++        .downcast::<crate::crypto::rustls::HandshakeData>()
++        .ok()?
++        .handshake_kind
++}
++
++/// Do: connect, close, and connect again under the same client configuration. Expect: both ends
++/// of the first connection report a full handshake, and both ends of the second a resumed one.
++#[test]
++fn a_reconnect_reports_its_handshake_resumed_at_both_ends() {
++    let _guard = subscribe();
++    let mut pair = Pair::default();
++    let config = pair.add_client_config(client_config());
++    let mut kinds = Vec::new();
++    for _ in 0..2 {
++        pair.client.addr = pair.fresh_client_addr();
++        let client_ch = pair.begin_connect_shared(config);
++        pair.drive();
++        let server_ch = pair.server.assert_accept();
++        kinds.push((
++            handshake_kind(pair.client_conn_mut(client_ch)),
++            handshake_kind(pair.server_conn_mut(server_ch)),
++        ));
++        let now = pair.time;
++        pair.client_conn_mut(client_ch)
++            .close(now, VarInt(0), [][..].into());
++        pair.drive();
++    }
++    let (full, resumed) = (
++        Some(rustls::HandshakeKind::Full),
++        Some(rustls::HandshakeKind::Resumed),
++    );
++    assert_eq!(kinds, [(full, full), (resumed, resumed)]);
++}
++
+ /// RFC 9000 §13.2.1: 0-RTT packets are acknowledged within max_ack_delay. The server's first
+ /// flight acknowledges the client's 0-RTT packet: its Data packets have room for the ACK frame,
+ /// and a bundled or delayed ACK in the Data space is not held back by the ACK the same flight
+diff --git a/crates/hyper-transport/src/endpoint.rs b/crates/hyper-transport/src/endpoint.rs
+index 09f61693a7dafb31702bf0ae5266062f3e4439a0..f26f8ff2619cfd8de7fe1b07a7827271c45813ce 100644
+--- a/crates/hyper-transport/src/endpoint.rs
++++ b/crates/hyper-transport/src/endpoint.rs
+@@ -1887,18 +1887,33 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Endpoint<C,
+         hyper_quic::rustls::CipherSuite,
+         Option<hyper_quic::rustls::NamedGroup>,
+     )> {
+-        let key = self.core.connection_of(peer)?;
+-        let conn = self.conns.get(key)?.as_ref()?;
+-        let data = conn.quic.crypto_session().handshake_data()?;
+-        let data = data
+-            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
+-            .ok()?;
++        let data = self.handshake_data(peer)?;
+         Some((
+             data.negotiated_cipher_suite?,
+             data.negotiated_key_exchange_group,
+         ))
+     }
+ 
++    /// Whether the handshake of the connection to `peer` was full or resumed a session (RFC 8446
++    /// §2.2): what an owner asserts of a reconnect, at each end of a connection. `None` without a
++    /// connection to `peer`, or before its handshake has decided.
++    pub fn handshake_kind(&self, peer: PeerId) -> Option<hyper_quic::rustls::HandshakeKind> {
++        self.handshake_data(peer)?.handshake_kind
++    }
++
++    fn handshake_data(
++        &self,
++        peer: PeerId,
++    ) -> Option<Box<hyper_quic::crypto::rustls::HandshakeData>> {
++        let key = self.core.connection_of(peer)?;
++        let conn = self.conns.get(key)?.as_ref()?;
++        conn.quic
++            .crypto_session()
++            .handshake_data()?
++            .downcast::<hyper_quic::crypto::rustls::HandshakeData>()
++            .ok()
++    }
++
+     /// Keying material from exactly the live connection named by `peer` and `epoch`.
+     /// Unlike [`Self::export_keying_material`], this never selects the peer's current connection:
+     /// an owner authenticating a queued [`Event::Frame`] must use that frame's origin.

@@ -274,10 +274,14 @@ impl ClientSessionCommon {
         }
     }
 
-    /// Whether the session's lifetime has run out at `now`; a lifetime of zero never does.
+    /// Whether the session's lifetime has run out at `now`, or `now` is before it was issued (a
+    /// clock stepped back past its issue leaves its age unknown); a lifetime of zero, a TLS 1.2
+    /// ticket's unspecified one (RFC 5077 §3.3), never runs out.
     pub(crate) fn has_expired(&self, now: UnixTime) -> bool {
-        self.lifetime_secs != 0
-            && self.epoch.saturating_add(u64::from(self.lifetime_secs)) < now.as_secs()
+        let Some(age) = now.as_secs().checked_sub(self.epoch) else {
+            return true;
+        };
+        self.lifetime_secs != 0 && age > u64::from(self.lifetime_secs)
     }
 
     pub(crate) fn compatible_config(

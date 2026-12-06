@@ -98,8 +98,10 @@ const FRAMING_BYTES: usize = RECORD_BYTES
     .saturating_add(CONTEXT_BYTES)
     .saturating_add(crate::replication::closed::STAMP_BYTES)
     .saturating_add(crate::replication::COMMAND_ENVELOPE);
-/// A message record that carries one command whole.
-const MESSAGE_BYTES: usize = crate::replication::COMMAND_BYTES.saturating_add(FRAMING_BYTES);
+/// A message record that carries one command whole: the bound of the transport's replication
+/// class (transport/quic.rs, P2 `Class::Replication`).
+pub(crate) const MESSAGE_BYTES: usize =
+    crate::replication::COMMAND_BYTES.saturating_add(FRAMING_BYTES);
 /// Format (hyper-raft `wire.rs`, `Snapshot` and `ConfState`): what a wire record adds past an
 /// image's data, at the most: the record's; the snapshot's presence, data length, index and term;
 /// and its configuration's auto-leave flag, four set lengths and at most `members` ids of eight

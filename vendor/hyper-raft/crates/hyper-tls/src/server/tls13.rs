@@ -435,7 +435,8 @@ mod client_hello {
                         })
                         .filter(|resumedata| {
                             hs::can_resume(self.suite.into(), &cx.data.sni, false, resumedata)
-                        });
+                        })
+                        .filter(|resumedata| still_valid(cx, resumedata, now));
 
                 let Some(resume) = maybe_resume_data else {
                     continue;
@@ -1335,6 +1336,49 @@ impl State<ServerConnectionData> for ExpectEarlyData {
     }
 }
 
+/// The lifetime a stateful ticket is issued with, in seconds, which a resumption is held to:
+/// upstream rustls's, a day. RFC 8446 §4.6.1: "Servers MUST NOT use any value greater than 604800
+/// seconds (7 days)."
+const STATEFUL_TICKET_LIFETIME: u32 = 86_400;
+
+/// Whether a session a client offers is one to resume at `now`: issued no later than `now` (a
+/// clock stepped back past its issue leaves its age unknown) and no earlier than the lifetime its
+/// ticket was issued with; its client's certificate chain, where it had one, verified by the
+/// server's client verifier at `now` as a full handshake's would be, so a session whose client
+/// certificate expired or is no longer trusted is never resumed, nor a ticket minted from it; and,
+/// where it had none, a verifier that lets a client connect without one (RFC 8446 §4.6.1: "A
+/// server MAY treat a ticket as valid for a shorter period of time than what is stated in the
+/// ticket_lifetime"). A session that fails any is not resumed: the handshake goes on in full,
+/// checking the certificate the client presents then.
+fn still_valid(
+    cx: &ServerContext<'_>,
+    resume: &persist::ServerSessionValue,
+    now: UnixTime,
+) -> bool {
+    let lifetime = if cx.stores.ticketer.enabled() {
+        cx.stores.ticketer.lifetime()
+    } else {
+        STATEFUL_TICKET_LIFETIME
+    };
+    let Some(age) = now.as_secs().checked_sub(resume.creation_time_sec) else {
+        return false;
+    };
+    if age > u64::from(lifetime) {
+        return false;
+    }
+    let Some((end_entity, intermediates)) = resume
+        .client_cert_chain
+        .as_ref()
+        .and_then(|chain| chain.split_first())
+    else {
+        return !cx.config.verifier.client_auth_mandatory();
+    };
+    cx.config
+        .verifier
+        .verify_client_cert(end_entity, intermediates, now)
+        .is_ok()
+}
+
 // --- Process client's Finished ---
 fn get_server_session_value(
     suite: &'static Tls13CipherSuite,
@@ -1398,8 +1442,7 @@ impl ExpectFinished {
                 trace!("resumption not available; not issuing ticket");
                 return Ok(());
             }
-            let stateful_lifetime = 24 * 60 * 60; // this is a bit of a punt
-            (id, stateful_lifetime)
+            (id, STATEFUL_TICKET_LIFETIME)
         };
 
         let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);

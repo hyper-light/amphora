@@ -1,0 +1,90 @@
+Subject: hyper-quic tells either side of a connection its path is degrading
+Why: Between peers, as hyper-transport's nodes are, the side that accepted a connection can go elsewhere too, by another transport to the same peer. quiche tells a client alone, the side that can migrate (RFC 9000 section 9), so a UDP path lost both ways moved only the dialer to TCP, and the acceptor's own exchanges waited out the idle timeout (Amphora lane P14-5-fix, S14.5.3, REV-P14-5-QUIC P1 #4)
+
+diff --git a/crates/hyper-quic/src/connection/mod.rs b/crates/hyper-quic/src/connection/mod.rs
+index 7404e62dbfba88f945045d04107c4819084c02a3..eedf62682d3dd628a9c31329a07dd4f5a8dd9d2e 100644
+--- a/crates/hyper-quic/src/connection/mod.rs
++++ b/crates/hyper-quic/src/connection/mod.rs
+@@ -3142,13 +3142,14 @@ impl Connection {
+         self.path.rtt.pto_base().saturating_add(max_ack_delay)
+     }
+ 
+-    /// Whether the path-degrading detection may run (quiche's `ShouldDetectPathDegrading`): on a
+-    /// client, the side that can go elsewhere, once its handshake is confirmed (its Handshake keys
+-    /// discarded on HANDSHAKE_DONE, RFC 9001 §4.1.2 and §4.9.2), while no degrading path told waits
+-    /// for the peer's next acknowledgement
++    /// Whether the path-degrading detection may run (quiche's `ShouldDetectPathDegrading`): on
++    /// either side once its handshake is confirmed (its Handshake keys discarded, RFC 9001 §4.1.2
++    /// and §4.9.2), while no degrading path told waits for the peer's next acknowledgement. quiche
++    /// runs it on a client alone, the side that can migrate (RFC 9000 §9); between peers, as
++    /// hyper-transport's nodes are, the side that accepted can go elsewhere too, by another
++    /// transport to the same peer, and a UDP path lost both ways is lost to both
+     fn detects_path_degrading(&self) -> bool {
+-        self.side.is_client()
+-            && !self.state.is_closed()
++        !self.state.is_closed()
+             && !self.path_degrading
+             && self.spaces.get(SpaceId::Handshake).crypto.is_none()
+             && self.spaces.get(SpaceId::Data).crypto.is_some()
+diff --git a/crates/hyper-quic/src/tests/path_degrading.rs b/crates/hyper-quic/src/tests/path_degrading.rs
+index 8c76414c9a5aaf3df11e50b650565fd3eb6e9184..ed87f686c63bd38b0e76fd583ca5a09db9eba815 100644
+--- a/crates/hyper-quic/src/tests/path_degrading.rs
++++ b/crates/hyper-quic/src/tests/path_degrading.rs
+@@ -1,5 +1,5 @@
+-//! A client's path degrading (VENDORED.md §45): nothing it sent acknowledged for four probe
+-//! timeouts, quiche's rule.
++//! A path degrading (VENDORED.md §45): nothing a side sent acknowledged for four probe
++//! timeouts, quiche's rule, told to either side of a connection, the client's or the server's.
+ 
+ use super::*;
+ 
+@@ -83,7 +83,7 @@ fn a_client_whose_server_stops_answering_is_told_its_path_degrading_then_progres
+     pair.drive();
+     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 1));
+     assert_eq!(stream_chunks(pair.server_recv(server_ch, s)), b"hello");
+-    // The server, the side that cannot go elsewhere, was told nothing.
++    // The server, with nothing of its own unacknowledged, was told nothing.
+     assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
+ 
+     // A second silence is a second degrading path.
+@@ -129,10 +129,11 @@ fn a_client_whose_server_answers_is_never_told_its_path_degrading() {
+     );
+ }
+ 
+-/// A server whose client stops answering is told nothing of its path: only the side that dialed,
+-/// which can go elsewhere, detects it (quiche's `ShouldDetectPathDegrading`).
++/// A server whose client stops answering is told its path is degrading, once, as a client is:
++/// between peers the side that accepted can go elsewhere too, by another transport to the same
++/// peer. quiche tells a client alone, the side that can migrate (`ShouldDetectPathDegrading`).
+ #[test]
+-fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
++fn a_server_whose_client_stops_answering_is_told_its_path_degrading() {
+     let _guard = subscribe();
+     let mut pair = Pair::default();
+     pair.latency = Duration::from_millis(10);
+@@ -143,10 +144,12 @@ fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
+     pair.server_send(server_ch, s).write(b"hello").unwrap();
+     let pto = pair.server_conn_mut(server_ch).data_pto();
+     let until = pair.time + pto * PATH_DEGRADING_PROBE_TIMEOUTS * 4;
++    let mut told = (0, 0);
+     for _ in 0..1_000 {
+         pair.drive_server();
+         pair.client.inbound.clear();
+-        assert_eq!(path_events(pair.server_conn_mut(server_ch)), (0, 0));
++        let (degrading, progress) = path_events(pair.server_conn_mut(server_ch));
++        told = (told.0 + degrading, told.1 + progress);
+         if pair.time >= until {
+             break;
+         }
+@@ -154,6 +157,11 @@ fn a_server_whose_client_stops_answering_is_told_nothing_of_its_path() {
+         pair.time = pair.time.max(next);
+     }
+     assert!(pair.time >= until, "the silence never lasted");
++    assert_eq!(told, (1, 0));
++    assert_eq!(
++        pair.server_conn_mut(server_ch).stats().path.path_degradings,
++        1
++    );
+     assert_eq!(path_events(pair.client_conn_mut(client_ch)), (0, 0));
+ }
+ 

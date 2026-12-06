@@ -102,3 +102,10 @@ hyper-seal = { path = "vendor/hyper-raft/crates/hyper-seal" }
 hyper-block = { path = "vendor/hyper-raft/crates/hyper-block" }
 hyper-timing = { path = "vendor/hyper-raft/crates/hyper-timing" }
 hyper-tls = { path = "vendor/hyper-raft/crates/hyper-tls" }
+hyper-quic = { path = "vendor/hyper-raft/crates/hyper-quic" }
+hyper-sim = { path = "vendor/hyper-raft/crates/hyper-sim" }
+hyper-liveness = { path = "vendor/hyper-raft/crates/hyper-liveness" }
+hyper-datagram = { path = "vendor/hyper-raft/crates/hyper-datagram" }
+hyper-measure = { path = "vendor/hyper-raft/crates/hyper-measure" }
+hyper-transport = { path = "vendor/hyper-raft/crates/hyper-transport" }
+hyper-rt-transport = { path = "vendor/hyper-raft/crates/hyper-rt-transport" }

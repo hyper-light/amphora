@@ -1198,7 +1198,19 @@ impl ClientSessionValue {
                 .current_time()
                 .map_err(|_err| debug!("Could not get current time: {_err}"))
                 .ok()?;
-            (!common.has_expired(now)).then_some(now)
+            if common.has_expired(now) {
+                return None;
+            }
+            // The server's certificate chain verified again at `now`, as a full handshake's
+            // would be: a session whose server certificate has expired or is no longer trusted
+            // is not offered, and the full handshake checks the chain the server presents then.
+            let (end_entity, intermediates) = common.server_cert_chain().split_first()?;
+            config
+                .verifier
+                .verify_server_cert(end_entity, intermediates, server_name, &[], now)
+                .map_err(|_err| debug!("Not resuming: {_err}"))
+                .ok()?;
+            Some(now)
         };
         let store = &mut cx.stores.resumption.store;
 
