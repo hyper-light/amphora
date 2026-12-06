@@ -499,7 +499,7 @@ fn t_pg_9_3_a_foreign_key_added_by_alter_table_is_enforced_over_the_wire() {
         let answer = client.query("TRUNCATE parent").await;
         assert_eq!(
             refused_with(&answer).as_deref(),
-            Some("23503"),
+            Some("0A000"),
             "{answer:?}"
         );
         let answer = client.query("SELECT count(*) FROM parent").await;

@@ -17,9 +17,11 @@ use amphora_engine::{LimboError, Statement, StepResult, Value as Stored};
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
+use amphora_pg_analysis::expr::{Series, Table};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
-    ExprKind, Field, Lowered, Query, Value, analyze, binary, fields, input, lower,
+    Array, Column, Expr, ExprKind, Field, Lowered, Query, Target, Value, analyze, binary, fields,
+    input, lower,
 };
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
@@ -149,6 +151,8 @@ struct Analyzed {
     query: Rc<Query>,
     /// Its result's columns as that schema has them, which a portal's RowDescription sends.
     fields: Option<Vec<Field>>,
+    /// Declared last so `query` and `fields` drop before their charge refunds to the budget.
+    _held: Option<Charge>,
 }
 
 /// An engine program, ready to run, and what it was compiled from: the lowered text and the
@@ -235,6 +239,11 @@ fn compiled_bytes(statement: &Statement) -> usize {
 
 /// The bytes `items`' buffer holds, used or not.
 fn buffer_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Like [`buffer_bytes`], constrained to `Copy` elements so any future heap field fails compilation.
+fn copy_buffer_bytes<T: Copy>(items: &Vec<T>) -> usize {
     items.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
@@ -395,15 +404,173 @@ impl Portals {
     }
 }
 
-/// What the analysis a statement keeps (from its Parse or a Bind, one at a time) is charged with
-/// the statement: its own size, the tree it analyzed (it holds an entry for each expression of that
-/// tree at most) and the result's columns (what a `*` expands to, beyond the tree), until the
-/// engine reports a statement's footprint itself.
-fn analyzed_bytes(tree: &Tree, fields: Option<&[Field]>) -> usize {
-    std::mem::size_of::<Analyzed>()
-        .saturating_add(std::mem::size_of::<Query>())
-        .saturating_add(tree.bytes())
-        .saturating_add(fields.map_or(0, field_bytes))
+/// Heap bytes owned by `root` (excluding `size_of::<Value>()`), walked iteratively with no
+/// recursion (CLAUDE.md section 11).
+fn value_heap_bytes(root: &Value) -> usize {
+    match root {
+        Value::Bool(_)
+        | Value::Char(_)
+        | Value::Int4(_)
+        | Value::Int8(_)
+        | Value::Oid(_)
+        | Value::Timestamp(_) => 0,
+        Value::Text(s) | Value::Numeric(s) | Value::Unknown(s) => s.capacity(),
+        Value::Array(array) => {
+            let mut bytes = 0usize;
+            let mut stack = vec![array];
+            while let Some(array) = stack.pop() {
+                let Array {
+                    element: _,
+                    dimensions,
+                    elements,
+                } = array;
+                bytes = bytes
+                    .saturating_add(copy_buffer_bytes(dimensions))
+                    .saturating_add(buffer_bytes(elements));
+                for elem in elements.iter().flatten() {
+                    match elem {
+                        Value::Bool(_)
+                        | Value::Char(_)
+                        | Value::Int4(_)
+                        | Value::Int8(_)
+                        | Value::Oid(_)
+                        | Value::Timestamp(_) => {}
+                        Value::Text(s) | Value::Numeric(s) | Value::Unknown(s) => {
+                            bytes = bytes.saturating_add(s.capacity());
+                        }
+                        Value::Array(inner) => stack.push(inner),
+                    }
+                }
+            }
+            bytes
+        }
+    }
+}
+
+/// Heap bytes retained inside `query`, summed iteratively with no recursion (CLAUDE.md section 11).
+fn query_held_bytes(query: &Query) -> usize {
+    let Query {
+        command: _,
+        exprs,
+        tables,
+        joins,
+        from: _,
+        targets,
+        filter: _,
+        group,
+        sort,
+        limit: _,
+        locking: _,
+        params,
+    } = query;
+
+    let mut bytes = std::mem::size_of::<Query>()
+        .saturating_add(buffer_bytes(tables))
+        .saturating_add(copy_buffer_bytes(joins))
+        .saturating_add(buffer_bytes(targets))
+        .saturating_add(copy_buffer_bytes(group))
+        .saturating_add(copy_buffer_bytes(sort))
+        .saturating_add(copy_buffer_bytes(params));
+
+    for expr in exprs.iter() {
+        let Expr {
+            kind,
+            type_oid: _,
+            typmod: _,
+            location: _,
+        } = expr;
+        let kind_heap = match kind {
+            ExprKind::Const(None)
+            | ExprKind::Param(_)
+            | ExprKind::Var { .. }
+            | ExprKind::Relabel { .. }
+            | ExprKind::ViaIo { .. }
+            | ExprKind::NullTest { .. }
+            | ExprKind::CurrentTimestamp => 0,
+            ExprKind::Const(Some(value)) => value_heap_bytes(value),
+            ExprKind::Agg { args, .. }
+            | ExprKind::Op { args, .. }
+            | ExprKind::Func { args, .. }
+            | ExprKind::Bool { args, .. } => copy_buffer_bytes(args),
+        };
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<Expr>())
+            .saturating_add(kind_heap);
+    }
+
+    for table in tables {
+        let Table {
+            oid: _,
+            refname,
+            aliased: _,
+            columns,
+            series,
+            outputs,
+        } = table;
+        if let Some(Series {
+            start: _,
+            stop: _,
+            step: _,
+            location: _,
+        }) = series
+        {}
+        bytes = bytes
+            .saturating_add(refname.capacity())
+            .saturating_add(buffer_bytes(columns))
+            .saturating_add(outputs.as_ref().map_or(0, copy_buffer_bytes));
+        for column in columns {
+            let Column {
+                name,
+                type_oid: _,
+                typmod: _,
+                not_null: _,
+            } = column;
+            bytes = bytes.saturating_add(name.capacity());
+        }
+    }
+
+    for target in targets {
+        let Target {
+            name,
+            attnum: _,
+            expr: _,
+            junk: _,
+        } = target;
+        bytes = bytes.saturating_add(name.capacity());
+    }
+
+    bytes
+}
+
+/// Heap bytes retained by an owned `Vec<Field>`.
+fn fields_held_bytes(fields: &Vec<Field>) -> usize {
+    fields
+        .iter()
+        .map(|field| {
+            let Field {
+                name,
+                table: _,
+                attnum: _,
+                type_oid: _,
+                typmod: _,
+            } = field;
+            name.capacity()
+        })
+        .fold(
+            fields
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Field>()),
+            usize::saturating_add,
+        )
+}
+
+/// Exact heap bytes retained by a kept [`Analyzed`]: its `Rc<Query>` allocation (two refcounts +
+/// `Query` and every heap buffer inside it) plus its revalidated result columns.
+fn analyzed_bytes(query: &Query, fields: Option<&Vec<Field>>) -> usize {
+    std::mem::size_of::<usize>()
+        .saturating_mul(2)
+        .saturating_add(query_held_bytes(query))
+        .saturating_add(fields.map_or(0, fields_held_bytes))
 }
 
 /// Whether two results' columns are one row type (`equalRowTypes`, src/backend/access/common/
@@ -629,7 +796,7 @@ impl Executor {
         let mut params = types.to_vec();
         let mut columns = None;
         let mut fused = None;
-        let mut analyzed = None;
+        let mut pending_analyzed = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
@@ -653,11 +820,9 @@ impl Executor {
                     // is that one only where the client gave them all, and only while the schema
                     // it read stood until it ended.
                     let stood = self.schema_generation_now()? == generation;
-                    analyzed = (stood && types == query.params.as_slice()).then(|| Analyzed {
-                        generation,
-                        query: Rc::new(query),
-                        fields: columns.clone(),
-                    });
+                    if stood && types == query.params.as_slice() {
+                        pending_analyzed = Some((generation, query));
+                    }
                 }
                 (
                     _,
@@ -692,13 +857,21 @@ impl Executor {
             std::mem::size_of_val(params.as_slice()),
             columns.as_deref().map_or(0, field_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
-            if what == What::Optimizable {
-                analyzed_bytes(&tree, columns.as_deref())
-            } else {
-                0
-            },
         ];
         let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
+        let analyzed = match pending_analyzed {
+            Some((generation, query)) => {
+                let kept_fields = columns.clone();
+                let analyzed_held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+                Some(Analyzed {
+                    generation,
+                    query: Rc::new(query),
+                    fields: kept_fields,
+                    _held: analyzed_held,
+                })
+            }
+            None => None,
+        };
         Ok(Prepared {
             sql: sql.to_owned(),
             tree,
@@ -1003,10 +1176,19 @@ impl Executor {
         session: &amphora_pg_analysis::Session<'_>,
     ) -> Result<(Rc<Query>, Option<Vec<Field>>), PgError> {
         let generation = self.schema_generation_now()?;
-        if let Ok(kept) = prepared.analyzed.try_borrow()
-            && let Some(kept) = kept.as_ref().filter(|kept| kept.generation == generation)
+        if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+            if let Some(current) = kept.as_ref().filter(|kept| kept.generation == generation) {
+                return Ok((Rc::clone(&current.query), current.fields.clone()));
+            }
+            // Schema moved (or nothing kept): drop stale analysis and refund its charge before
+            // charging the replacement so old and new are never double-held and a refusal leaves
+            // no stale entry cached.
+            *kept = None;
+        }
+        if let Ok(mut kept) = prepared.compiled.try_borrow_mut()
+            && kept.as_ref().is_some_and(|c| c.generation != generation)
         {
-            return Ok((Rc::clone(&kept.query), kept.fields.clone()));
+            *kept = None;
         }
         let sql = prepared.sql.as_str();
         self.analyses.set(self.analyses.get().saturating_add(1));
@@ -1022,17 +1204,21 @@ impl Executor {
                 "cached plan must not change result type",
             ));
         }
-        let query = Rc::new(query);
-        if self.schema_generation_now()? == generation
-            && let Ok(mut kept) = prepared.analyzed.try_borrow_mut()
-        {
-            *kept = Some(Analyzed {
-                generation,
-                query: Rc::clone(&query),
-                fields: columns.clone(),
-            });
+        if self.schema_generation_now()? == generation {
+            let kept_fields = columns.clone();
+            let held = self.charge(analyzed_bytes(&query, kept_fields.as_ref()))?;
+            let query = Rc::new(query);
+            if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+                *kept = Some(Analyzed {
+                    generation,
+                    query: Rc::clone(&query),
+                    fields: kept_fields,
+                    _held: held,
+                });
+            }
+            return Ok((query, columns));
         }
-        Ok((query, columns))
+        Ok((Rc::new(query), columns))
     }
 
     /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program

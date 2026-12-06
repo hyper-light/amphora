@@ -532,24 +532,44 @@ fn a_kept_analysis_is_charged_with_its_statement_53200() {
         "nothing held once it is closed"
     );
 
-    // The same statement with its parameter's type given keeps its Parse's analysis; one whose
-    // type analysis infers keeps its first Bind's. Each is charged the same, at its Parse.
-    let untyped = ample.held(Use::Sessions);
+    // The same statement with its parameter's type given keeps its Parse's analysis (charging it
+    // at Parse); one whose type analysis infers keeps its analysis on its first Bind, after which
+    // both hold the exact same bytes.
+    let untyped_start = ample.held(Use::Sessions);
     assert_eq!(
         parse(&mut session, "u", "SELECT v FROM t WHERE k = $1"),
         None
     );
-    let untyped = ample.held(Use::Sessions) - untyped;
-    let typed = ample.held(Use::Sessions);
+    let untyped_parsed = ample.held(Use::Sessions) - untyped_start;
+    let typed_start = ample.held(Use::Sessions);
     assert_eq!(
         parse_typed(&mut session, "g", "SELECT v FROM t WHERE k = $1", &[23]),
         None
     );
-    let typed = ample.held(Use::Sessions) - typed;
-    assert_eq!(
-        untyped, typed,
-        "a kept analysis is charged whether its Parse or its first Bind keeps it"
+    let typed_parsed = ample.held(Use::Sessions) - typed_start;
+    assert!(
+        typed_parsed > untyped_parsed,
+        "a typed Parse keeps and charges its analysis immediately while an untyped Parse defers caching to Bind"
     );
+    let before_u_bind = ample.held(Use::Sessions);
+    assert_eq!(
+        bind_execute(&mut session, "u", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    let untyped_total = untyped_parsed + (ample.held(Use::Sessions) - before_u_bind);
+    let before_g_bind = ample.held(Use::Sessions);
+    assert_eq!(
+        bind_execute(&mut session, "g", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    let typed_total = typed_parsed + (ample.held(Use::Sessions) - before_g_bind);
+    assert_eq!(
+        untyped_total, typed_total,
+        "a kept analysis is charged identically whether its Parse or its first Bind keeps it"
+    );
+    close_statement(&mut session, "u");
+    close_statement(&mut session, "g");
+    assert_eq!(ample.held(Use::Sessions), before);
 }
 
 /// AC-MB.1.2 (as above: refused `out_of_memory` `53200` where there is no room, and nothing kept
@@ -824,4 +844,205 @@ fn a_table_made_again_with_the_same_columns_serves_the_next_bind() {
         bind_execute(&mut session, "s", &["1"]),
         Ok(vec!["20".to_owned()])
     );
+}
+
+/// Closes prepared statement `name` and syncs.
+fn close_statement(executor: &mut Executor, name: &str) {
+    let mut body = vec![b'S'];
+    cstring(&mut body, name);
+    assert_eq!(send(executor, b'C', &body, &mut Vec::new()), None);
+    executor.sync(&mut Vec::new()).unwrap();
+}
+
+/// DDL creating `table` with `(k integer primary key, v integer)` plus `extra` wide text columns
+/// whose names are 51 bytes each (under PostgreSQL's 63-byte `NAMEDATALEN - 1`).
+fn wide_table_ddl(table: &str, extra: usize) -> String {
+    let mut ddl = format!("CREATE TABLE {table} (k integer primary key, v integer");
+    for i in 0..extra {
+        ddl.push_str(&format!(
+            ", c_{i:03}_padding_column_name_for_exact_query_memory_xx text"
+        ));
+    }
+    ddl.push(')');
+    ddl
+}
+
+struct DynamicLimit(Arc<std::sync::atomic::AtomicU64>);
+
+impl Readings for DynamicLimit {
+    fn read(&self) -> Reading {
+        Reading {
+            limit: Some(self.0.load(std::sync::atomic::Ordering::Relaxed)),
+            resident: None,
+        }
+    }
+}
+
+/// AC-MB.1.2, T-PG.10.1 (REV-W2-4A P2 #2): a prepared statement's kept analysis charges the exact
+/// heap bytes retained inside `amphora_pg_analysis::Query` (every table's columns and names,
+/// expressions, targets, joins, group/sort/params) and its revalidated result columns, and checks
+/// the budget again on post-DDL re-analysis (`53200` when widened past room, leaving no stale
+/// over-budget analysis and zero leaked bytes). Do: Parse `SELECT v FROM <t> WHERE k = $1` on a
+/// 2-column table, a 202-column table, and a self-join of the 202-column table; Parse the wide
+/// query under budgets 1 byte short and exact (accounting for relcache in `Use::Caches`). Expect:
+/// the wide query charges at least 10,000 more bytes than the narrow one, the self-join at least
+/// 20,000 more, 1 byte short refuses `53200` with 0 held, and exact succeeds and drops to 0 after
+/// Close. Do: Parse and Bind on a 2-column table under a budget 1 byte short of the widened
+/// statement, widen the table to 202 columns via DDL, and Bind again. Expect: `10`, then `53200`
+/// with stale analysis evicted, and 0 held after Close and session drop.
+#[test]
+fn a_kept_analysis_charges_query_tables_and_refuses_widened_reanalysis_53200() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const EXTRA_COLS: usize = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("wide.db"));
+    conn.execute("CREATE TABLE t_narrow (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute(wide_table_ddl("t_wide", EXTRA_COLS)).unwrap();
+
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynamicLimit(Arc::clone(&limit))));
+    let mut session = executor(&conn).charged_to(Arc::clone(&budget));
+
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "n",
+            "SELECT v FROM t_narrow WHERE k = $1",
+            &[23]
+        ),
+        None
+    );
+    let narrow_held = budget.held(Use::Sessions);
+    close_statement(&mut session, "n");
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    let wide_sql = "SELECT v FROM t_wide WHERE k = $1";
+    assert_eq!(parse_typed(&mut session, "w", wide_sql, &[23]), None);
+    let wide_held = budget.held(Use::Sessions);
+    close_statement(&mut session, "w");
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    let join_sql = "SELECT a.v FROM t_wide AS a JOIN t_wide AS b ON a.k = b.k WHERE a.k = $1";
+    assert_eq!(parse_typed(&mut session, "j", join_sql, &[23]), None);
+    let join_held = budget.held(Use::Sessions);
+    close_statement(&mut session, "j");
+    assert_eq!(budget.held(Use::Sessions), 0);
+
+    // 200 extra columns * 51-byte names = 10,200 bytes of column-name strings alone.
+    assert!(
+        wide_held >= narrow_held + 10_000,
+        "wide table columns in Query.tables must be charged: narrow={narrow_held}, wide={wide_held}"
+    );
+    assert!(
+        join_held >= narrow_held + 20_000,
+        "self-join retains two Table entries in Query.tables: narrow={narrow_held}, join={join_held}"
+    );
+
+    // Relcache for t_wide is already warm in Use::Caches; tighten budget to 1 byte short of
+    // wide_held for Use::Sessions, then exact.
+    let caches = budget.held(Use::Caches);
+    limit.store(caches + wide_held - 1, Relaxed);
+    assert_eq!(
+        parse_typed(&mut session, "w", wide_sql, &[23]),
+        Some("53200".to_owned()),
+        "1 byte short of wide Query charge must refuse 53200"
+    );
+    session.sync(&mut Vec::new()).unwrap();
+    assert_eq!(
+        budget.held(Use::Sessions),
+        0,
+        "53200 on Parse leaks nothing"
+    );
+
+    limit.store(caches + wide_held, Relaxed);
+    assert_eq!(parse_typed(&mut session, "w", wide_sql, &[23]), None);
+    assert_eq!(budget.held(Use::Sessions), wide_held);
+    close_statement(&mut session, "w");
+    assert_eq!(budget.held(Use::Sessions), 0);
+    drop(session);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
+
+    // Post-DDL widening: measure exact widened Parse and Bound charges on ample budget.
+    let ample = Budget::new(Box::new(FixedLimit(64 * 1024 * 1024)));
+    let (_db2, conn2) = open_pg_engine(&dir.path().join("widen_measure.db"));
+    conn2
+        .execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn2.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let sql = "SELECT v FROM t WHERE k = $1";
+    let mut session = executor(&conn2).charged_to(Arc::clone(&ample));
+    assert_eq!(parse_typed(&mut session, "s", sql, &[23]), None);
+    let narrow_parsed = ample.held(Use::Sessions);
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    let narrow_bound = ample.held(Use::Sessions);
+    conn2.execute("DROP TABLE t").unwrap();
+    conn2.execute(wide_table_ddl("t", EXTRA_COLS)).unwrap();
+    conn2
+        .execute("INSERT INTO t (k, v) VALUES (1, 20)")
+        .unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["20".to_owned()])
+    );
+    let wide_bound = ample.held(Use::Sessions);
+    assert!(
+        wide_bound >= narrow_bound + 10_000,
+        "post-DDL re-analysis must charge widened table columns: narrow_bound={narrow_bound}, wide_bound={wide_bound}"
+    );
+    close_statement(&mut session, "s");
+    assert_eq!(ample.held(Use::Sessions), 0);
+    assert_eq!(parse_typed(&mut session, "s", sql, &[23]), None);
+    let wide_parsed = ample.held(Use::Sessions);
+    close_statement(&mut session, "s");
+    drop(session);
+    assert_eq!(ample.held(Use::Sessions), 0);
+    assert_eq!(ample.held(Use::Caches), 0);
+    assert!(
+        wide_parsed > narrow_bound + 4096,
+        "widened Parse ({wide_parsed}) must exceed narrow Bound ({narrow_bound}) for tight-budget check"
+    );
+
+    // Under a budget 1 byte short of the widened statement (`wide_parsed - 1`), initial narrow
+    // Parse+Bind succeeds, then post-DDL widening refuses re-analysis inside `analysis_of` with
+    // 53200, evicts the stale analysis and program, and returns to 0 held bytes on Close / drop.
+    let (_db3, conn3) = open_pg_engine(&dir.path().join("widen_tight.db"));
+    conn3
+        .execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn3.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    let tight = Budget::new(Box::new(FixedLimit(wide_parsed - 1)));
+    let mut tight_s = executor(&conn3).charged_to(Arc::clone(&tight));
+    assert_eq!(parse_typed(&mut tight_s, "s", sql, &[23]), None);
+    assert_eq!(tight.held(Use::Sessions), narrow_parsed);
+    assert_eq!(
+        bind_execute(&mut tight_s, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    assert_eq!(tight.held(Use::Sessions), narrow_bound);
+
+    conn3.execute("DROP TABLE t").unwrap();
+    conn3.execute(wide_table_ddl("t", EXTRA_COLS)).unwrap();
+    conn3
+        .execute("INSERT INTO t (k, v) VALUES (1, 20)")
+        .unwrap();
+    assert_eq!(
+        bind_execute(&mut tight_s, "s", &["1"]),
+        Err("53200".to_owned()),
+        "widened post-DDL re-analysis 1 byte over budget must refuse 53200"
+    );
+    assert!(
+        tight.held(Use::Sessions) < narrow_parsed,
+        "stale analysis and program must be evicted on 53200 re-analysis: held={}, narrow_parsed={narrow_parsed}",
+        tight.held(Use::Sessions)
+    );
+    close_statement(&mut tight_s, "s");
+    assert_eq!(tight.held(Use::Sessions), 0, "0 held after Close");
+    drop(tight_s);
+    assert_eq!(tight.held(Use::Sessions), 0, "0 held after session drop");
+    assert_eq!(tight.held(Use::Caches), 0, "0 cached after session drop");
 }
