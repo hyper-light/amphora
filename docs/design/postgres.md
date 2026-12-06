@@ -408,7 +408,11 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   (`enforce_generic_type_consistency`, the anycompatible family only).
 - Checked by T-PG.12.1 (237 steps, message by message), T-PG.12.2, and by `scripts/postgres-clients.sh`, where the postgres:19 image's own
   pgbench runs each built-in script at `-M simple`, `extended` and `prepared`, `-c 1` and `-c 8`, its start-up vacuum and truncate with it, on both servers.
-- Step `f` of `pgbench -i` (`ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`) is refused `0A000`.
+- `ALTER TABLE ... ADD [CONSTRAINT ...] FOREIGN KEY`, step `f` of `pgbench -i` among them, lowers to the engine's key
+  (PG-W3A), and a session's keys are enforced from its start: an orphan row and a change of a referenced key are refused
+  `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE has no ported grammar
+  action yet, so it refuses `0A000` and `ON DELETE` actions are reached only through the engine. TRUNCATE of a
+  referenced table is refused `23503` by the engine's key check, where 19 refuses `0A000` (`heap_truncate_check_FKs`).
 
 **Against the 10x bar.** Arithmetic and comparison on the hot path lower to the engine's own
 instructions (integer add with an overflow check that raises `22003`; comparisons of stored keys,
@@ -657,8 +661,9 @@ isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, 
   fails with `40001` if the holder commits, and proceeds if the holder rolls back.
 - **READ COMMITTED** (PostgreSQL's default, and `READ UNCOMMITTED`'s execution level) validates per
   transaction with `Validation::Snapshot` (`waits: true`, `follows: true` in `Level::rules`). Each
-  statement renews its snapshot (`Clock::renew`); a writer or `SELECT ... FOR UPDATE` hitting a row
-  held by an open transaction waits on the holder's end event, and when the holder commits re-reads
+  statement renews its snapshot (`Clock::renew`), and takes its schema again only when a commit changed the catalog
+  after its pager read began (`Switch::catalog_moved`, `catalog_changed_at` against `header_at`); a writer or
+  `SELECT ... FOR UPDATE` hitting a row held by an open transaction waits on the holder's end event, and when the holder commits re-reads
   the newest version and re-tests `WHERE` (EvalPlanQual via `Clock::follow` and `Insn::LockRow`),
   applying or skipping without `40001`. Remaining gaps vs PostgreSQL 19: `DELETE`, `LOCK TABLE`, and
   advisory locks are not yet wired on this path.
