@@ -4391,10 +4391,12 @@ impl Program {
                     // storage's verdict is in and before its rows are published, as the main
                     // database's does (`Program::commit_versioned_with_header`): a refusal comes
                     // before the pager commits, and the pager's failure rolls the storage's back.
-                    // Its schema is published once its rows are.
+                    // Its schema is published once its rows are, under the header write a pager
+                    // read waits out (`Storage::hold_schema`), as the main database's is.
                     if let Some(switch) = connection.versioned_for(db_id) {
                         use crate::util::IOExt;
                         let sync_mode = connection.get_sync_mode_for_database(db_id)?;
+                        let _header_guard = switch.storage().begin_schema_header_write();
                         switch.commit_with(|| {
                             attached_pager.io.block(|| {
                                 attached_pager.commit_wal(
