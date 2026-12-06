@@ -581,11 +581,14 @@ const BRANCH: &[u8] = b"bid=1";
 const BBALANCE: u16 = 1;
 
 fn escrowed_branch(initial: Option<i64>) -> Arc<Versioned> {
-    let v = Arc::new(Versioned::new(64, 1, |_| cmp()).unwrap());
+    escrowed_branch_in(Versioned::new(64, 1, |_| cmp()).unwrap(), initial)
+}
+
+fn escrowed_branch_in(v: Versioned, initial: Option<i64>) -> Arc<Versioned> {
     v.enable_escrow(4).unwrap();
     v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int4, initial)
         .unwrap();
-    v
+    Arc::new(v)
 }
 
 fn read_branch(v: &Versioned) -> i64 {
@@ -607,7 +610,16 @@ fn read_branch(v: &Versioned) -> i64 {
 fn escrow_transactions_on_one_hot_row_conserve_the_balance_across_32_threads() {
     const THREADS: i64 = 32;
     const ROUNDS: i64 = 200;
-    let v = escrowed_branch(Some(0));
+    // A snapshot that lags keeps every commit after it, and its deltas, for validation. One open
+    // across the whole run keeps 1,053,309 B (measured: aarch64 macOS, ede2ed01), four times the
+    // 262,144 B of 64 pages; the budget is about twice that, so no schedule fills it.
+    const BUDGET: u64 = 2 << 20;
+    let v = escrowed_branch_in(
+        Versioned::new(64, 1, |_| cmp())
+            .unwrap()
+            .with_budget(BUDGET),
+        Some(0),
+    );
     let committed: i64 = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..THREADS)
             .map(|thread| {
