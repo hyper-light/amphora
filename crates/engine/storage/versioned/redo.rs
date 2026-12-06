@@ -739,14 +739,29 @@ pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
 /// The `MAGIC_V2` records of an unframed redo turn file, in order, up to the first torn tail,
 /// each with the byte offset it ends at (`docs/design/engine.md §16.1`).
 ///
-/// Fails closed (`Err(LimboError::Corrupt)`) on retired v1 `MAGIC` (`b"ARDO"`) at any offset,
-/// unrecognized/non-prefix magic at offset `0`, authenticated header structural corruption, or
-/// payload decode errors after both checksums pass.
+/// Fails closed (`Err(LimboError::Corrupt)`) on retired v1 `MAGIC` (`b"ARDO"`) at offset `0` or
+/// an authenticated retired v1 record past it, unrecognized/non-prefix magic at offset `0`,
+/// authenticated header structural corruption, or payload decode errors after both checksums
+/// pass.
 pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
     Ok(decode_spans_flagged(bytes)?
         .into_iter()
         .map(|(record, end, _)| (record, end))
         .collect())
+}
+
+/// True iff `rest` starts with a whole retired v1 record (`b"ARDO"`, `body_len: u32`,
+/// `body_hash: u64` XXH3 over `body`, then `body`) whose body hash checks. Past offset `0`, stale
+/// bytes of an older turn (a user value holding `"RICARDO"`, or a torn `b"ARD2"` over a stale
+/// `b'O'`) can spell the magic; only an authenticated record is the retired format.
+fn is_authenticated_retired_v1(rest: &[u8]) -> bool {
+    let mut r = Reader { rest };
+    let (Some(_magic), Some(body_len), Some(body_hash)) = (r.u32_raw(), r.u32_usize(), r.u64())
+    else {
+        return false;
+    };
+    r.take(body_len)
+        .is_some_and(|body| twox_hash::XxHash3_64::oneshot(body) == body_hash)
 }
 
 fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, bool)>> {
@@ -788,7 +803,7 @@ fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, bool)>> {
                 .try_into()
                 .map_err(|_| corrupt("redo prefix slice failed"))?;
             let magic = u32::from_le_bytes(prefix);
-            if magic == RETIRED_MAGIC_V1 {
+            if magic == RETIRED_MAGIC_V1 && is_authenticated_retired_v1(rest) {
                 return Err(corrupt("redo file contains retired format v1 record"));
             }
             if magic != MAGIC_V2 {
@@ -4064,11 +4079,13 @@ enum MergeRecordKind {
 /// both legacy gap-free commits (`ts == prev + 1`) and sealed parallel epochs (`Op::EpochSeal`),
 /// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`).
 ///
-/// A record at or below `t` is skipped wherever it lies in its file: the durable checkpoint holds
-/// it, and a power cut may undo a [`Redo::cut`] (which takes no barrier), so such records may
-/// follow newer ones the turn's next appends wrote over them. Every record a cut removes is at or
-/// below a checkpoint that was durable before the cut, and the durable checkpoint only moves
-/// forward.
+/// A file's leading records at or below `t` are skipped: the durable checkpoint holds them. The
+/// first record at or below `t` after one past `t` ends the file: a turn's appends after `t` are
+/// contiguous, so it and everything after it are stale bytes of an older turn, there because a
+/// power cut undid a [`Redo::cut`] (which takes no barrier) or dropped the sector a newer record
+/// went to. Reading past it could admit an [`Op::EpochSeal`] whose members the dropped sector
+/// held. Every record a cut removes is at or below a checkpoint that was durable before the cut,
+/// and the durable checkpoint only moves forward.
 ///
 /// Legacy `!FLAG_EPOCH_MEMBER` records must remain strictly ascending per file (`ts > floor`).
 /// `FLAG_EPOCH_MEMBER` records may drop `ts` across thread-local stripe boundaries inside an
@@ -4083,7 +4100,12 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         let mut pending_epoch: Vec<u64> = Vec::new();
         let mut pending_epoch_max = 0u64;
         let mut file_seen: FxHashSet<u64> = FxHashSet::default();
-        for (record, _, is_epoch_member) in f.records.iter().filter(|(r, _, _)| r.ts > t) {
+        let fresh = f
+            .records
+            .iter()
+            .skip_while(|(r, _, _)| r.ts <= t)
+            .take_while(|(r, _, _)| r.ts > t);
+        for (record, _, is_epoch_member) in fresh {
             let seal_from = extract_epoch_seal(record)?;
             match (*is_epoch_member, seal_from) {
                 (true, Some(_)) => {
@@ -4227,7 +4249,12 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     for f in found {
         let mut keep = 0u64;
         let mut saw_unsealed_tail = false;
-        for (record, end, _) in f.records.into_iter().filter(|(r, _, _)| r.ts > t) {
+        let fresh = f
+            .records
+            .into_iter()
+            .skip_while(|(r, _, _)| r.ts <= t)
+            .take_while(|(r, _, _)| r.ts > t);
+        for (record, end, _) in fresh {
             if record.ts > newest {
                 saw_unsealed_tail = true;
                 continue;
@@ -4860,5 +4887,110 @@ mod tests {
             replay2.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
             vec![2, 3, 6]
         );
+    }
+
+    /// One `Put` of key `k` on tree 0 whose encoded record at `ts` is exactly `len` bytes.
+    fn record_of_len(ts: u64, len: usize) -> (Vec<u8>, Vec<Op>) {
+        let base = encode(
+            ts,
+            &[Op::Put {
+                tree: 0,
+                key: b"k".to_vec(),
+                value: Vec::new(),
+            }],
+        )
+        .unwrap()
+        .len();
+        let ops = vec![Op::Put {
+            tree: 0,
+            key: b"k".to_vec(),
+            value: vec![b'n'; len - base],
+        }];
+        let bytes = encode(ts, &ops).unwrap();
+        assert_eq!(bytes.len(), len);
+        (bytes, ops)
+    }
+
+    /// Do: lane 0's turn 0 holds a stale record whose value spells `"RICARDO"`, and the turn's
+    /// next append writes a record of exactly the length that ends where the stale `b"ARDO"`
+    /// begins, without a truncate. Expect: `read` recovers the new record alone, never
+    /// `Corrupt` (`T-T1.3.1`: stale bytes past a record are a torn tail, not the retired format).
+    #[test]
+    fn p1_stale_ardo_bytes_after_a_record_are_a_torn_tail() {
+        let disk = Simulated::new(47, 1).unwrap();
+        let file = File::Redo { lane: 0, turn: 0 };
+        let stale = encode(
+            3,
+            &[Op::Put {
+                tree: 0,
+                key: b"k".to_vec(),
+                value: [vec![b'x'; 100], b"RICARDO".to_vec()].concat(),
+            }],
+        )
+        .unwrap();
+        let k = stale.windows(4).position(|w| w == b"ARDO").unwrap();
+        disk.write_sync(file, 0, &stale).unwrap();
+        let (fresh, fresh_ops) = record_of_len(9, k);
+        disk.write_sync(file, 0, &fresh).unwrap();
+        let found = read(&disk).unwrap();
+        let lane0 = found.iter().find(|f| f.lane == 0 && f.turn == 0).unwrap();
+        let got: Vec<&Record> = lane0.records.iter().map(|(r, _, _)| r).collect();
+        assert_eq!(
+            got,
+            vec![&Record {
+                ts: 9,
+                ops: fresh_ops
+            }]
+        );
+    }
+
+    /// Do: lane 0's turn 0 holds a stale `b'O'` at byte 512; the turn's next append writes a
+    /// 509-byte record and a second one, and a power cut keeps only the first sector, so bytes
+    /// 509..513 read `b"ARD"` + the stale `b'O'`. Expect: `read` recovers the first record alone,
+    /// never `Corrupt`.
+    #[test]
+    fn p1_a_torn_magic_over_a_stale_o_is_a_torn_tail() {
+        let disk = Simulated::new(53, 1).unwrap();
+        let file = File::Redo { lane: 0, turn: 0 };
+        let mut stale = vec![0u8; 1024];
+        stale[512] = b'O';
+        disk.write_sync(file, 0, &stale).unwrap();
+        let (first, first_ops) = record_of_len(5, 509);
+        let second = encode(6, &ops(6)).unwrap();
+        let both = [first, second].concat();
+        disk.write_sync(file, 0, &both[..512]).unwrap();
+        let found = read(&disk).unwrap();
+        let lane0 = found.iter().find(|f| f.lane == 0 && f.turn == 0).unwrap();
+        let got: Vec<&Record> = lane0.records.iter().map(|(r, _, _)| r).collect();
+        assert_eq!(
+            got,
+            vec![&Record {
+                ts: 5,
+                ops: first_ops
+            }]
+        );
+    }
+
+    /// Do: after checkpoint 7, lane 0's turn 0 holds epoch member 8 (bytes `0..512`), then a
+    /// stale checkpointed commit 3 where member 9 was dropped (`512..1024`), then
+    /// `EpochSeal(7, 11)` (`1024..1086`); merge after 7. Expect: the merge stops at the stale
+    /// record, so the seal is never admitted: nothing replayed, `newest` stays 7 and the file is
+    /// cut to nothing (`T-T1.3.1`).
+    #[test]
+    fn p1_a_stale_record_after_a_fresh_one_ends_the_file_before_a_seal() {
+        let disk = Simulated::new(59, 1).unwrap();
+        let file = File::Redo { lane: 0, turn: 0 };
+        let (_, member8_ops) = record_of_len(8, 512);
+        let member8 = encode_epoch_member(8, &member8_ops).unwrap();
+        assert_eq!(member8.len(), 512);
+        let (stale3, _) = record_of_len(3, 512);
+        let seal = encode(11, &[Op::EpochSeal { from_ts: 7 }]).unwrap();
+        let bytes = [member8, stale3, seal].concat();
+        disk.write_sync(file, 0, &bytes).unwrap();
+        assert_eq!(held(&disk, 0, 0), vec![8, 3, 11]);
+        let replay = merge(read(&disk).unwrap(), 1, 7).unwrap();
+        assert_eq!(replay.newest, 7);
+        assert!(replay.records.is_empty());
+        assert_eq!(replay.ends, vec![[0, 0]]);
     }
 }
