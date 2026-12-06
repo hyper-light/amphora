@@ -10,13 +10,14 @@
 use std::num::NonZero;
 
 use crate::error::LimboError;
+use crate::numeric::{nonnan::NonNan, Numeric};
 use crate::translate::emitter::TransactionMode;
 use crate::types::ValueIterator;
 use crate::vdbe::builder::{CursorKey, CursorType};
 use crate::vdbe::execute::{apply_column_default, apply_real_affinity};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, Register, ValueIteratorExt};
-use crate::{Result, Value, MAIN_DB_ID};
+use crate::{Result, Value, ValueRef, MAIN_DB_ID};
 
 /// Source of the integer rowid probed by [`RowidPointLookupPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +459,90 @@ impl RowidPointLookupPlan {
                     apply_real_affinity(reg);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Hands `visit` each result column of the row `rowid` whose record is `record_bytes`, in
+    /// result order, borrowed from the record (or from the plan, for a column's default): the
+    /// values [`RowidPointLookupPlan::decode_row`] leaves in the result registers, with nothing
+    /// allocated.
+    pub(crate) fn visit_row(
+        &self,
+        rowid: i64,
+        record_bytes: &[u8],
+        mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut iter: Option<(ValueIterator<'_>, usize)> = None;
+        for index in 0..self.count {
+            let dest = self
+                .start_reg
+                .checked_add(index)
+                .ok_or(LimboError::IntegerOverflow)?;
+            // The register ends as the last op writing it leaves it, converted by a REAL
+            // affinity that follows that op.
+            let mut source = None;
+            let mut real = false;
+            for op in self.outputs.iter() {
+                match op {
+                    RowidOutputOp::RowId { dest: written }
+                    | RowidOutputOp::Column { dest: written, .. }
+                        if *written == dest =>
+                    {
+                        source = Some(op);
+                        real = false;
+                    }
+                    RowidOutputOp::RealAffinity { dest: written } if *written == dest => {
+                        real = true;
+                    }
+                    _ => {}
+                }
+            }
+            let value = match source {
+                Some(RowidOutputOp::RowId { .. }) => ValueRef::Numeric(Numeric::Integer(rowid)),
+                Some(RowidOutputOp::Column {
+                    column, default, ..
+                }) => {
+                    let needs_fresh = match &iter {
+                        Some((_, next_col)) => *column < *next_col,
+                        None => true,
+                    };
+                    if needs_fresh {
+                        iter = Some((ValueIterator::new(record_bytes)?, 0));
+                    }
+                    let Some((it, next_col)) = iter.as_mut() else {
+                        return Err(LimboError::InternalError(
+                            "rowid point lookup: missing record iterator".into(),
+                        ));
+                    };
+                    match it.nth(column.saturating_sub(*next_col)) {
+                        Some(value) => {
+                            *next_col = column.saturating_add(1);
+                            value?
+                        }
+                        None => {
+                            *next_col = usize::MAX;
+                            default.as_ref().map_or(ValueRef::Null, Value::as_ref)
+                        }
+                    }
+                }
+                Some(RowidOutputOp::RealAffinity { .. }) | None => {
+                    return Err(LimboError::InternalError(
+                        "rowid point lookup: a result column no output op writes".into(),
+                    ))
+                }
+            };
+            let value = match value {
+                ValueRef::Numeric(Numeric::Integer(i)) if real => {
+                    ValueRef::Numeric(Numeric::Float(NonNan::new(i as f64).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "rowid point lookup: an integer's REAL affinity is not a number".into(),
+                        )
+                    })?))
+                }
+                other => other,
+            };
+            visit(index, value)?;
         }
         Ok(())
     }

@@ -28,7 +28,7 @@ use crate::{
         ProgramStep,
     },
     Connection, EqpFormat, LimboError, MvStore, Pager, QueryMode, Result, TransactionState, Value,
-    EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
+    ValueRef, EXPLAIN_COLUMNS, EXPLAIN_QUERY_PLAN_COLUMNS, EXPLAIN_QUERY_PLAN_JSON_COLUMNS,
 };
 
 type ProgramExecutionState = vdbe::ProgramExecutionState;
@@ -408,6 +408,9 @@ pub struct Statement {
     fast_rowid_registers_dirty: bool,
     /// Cached `(catalog_epoch, VTree, Descender, scratch)` for the direct `SeekRowid` fast path.
     fast_rowid_cache: Option<Box<crate::storage::versioned::switch::FastRowidCache>>,
+    /// The record [`Statement::try_stream_point_fast`] last read, kept for the next read's bytes:
+    /// at most one leaf cell's value (a row spilling past its leaf is the VDBE's).
+    fast_point_row: Vec<u8>,
     /// Explicit post-commit group-commit `F_FULLFSYNC` wait state for `step_with_waker`
     /// (`no-implicit-states`): `Statement` returns `StepResult::IO` while waiting and only
     /// acknowledges `StepResult::Done` once `durable_published >= commit_ts`.
@@ -551,6 +554,7 @@ impl Statement {
             fast_rowid_state: FastRowidState::Inactive,
             fast_rowid_registers_dirty: false,
             fast_rowid_cache: None,
+            fast_point_row: Vec::new(),
             durable_wait: DurableWaitState::None,
         }
     }
@@ -952,14 +956,15 @@ impl Statement {
         }
     }
 
+    /// The rowid this statement's run looks up without the VDBE ([`crate::vdbe::rowid_point_lookup`]),
+    /// or `None` when any condition under which the fast path answers exactly as the VDBE does
+    /// fails: an explicit transaction, a connection or statement state the VDBE alone handles, a
+    /// reached deadline, or a key that is not an integer.
     #[inline]
-    fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
-        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+    fn fast_point_rowid(&mut self) -> Option<i64> {
         use crate::vdbe::rowid_point_lookup::RowidKeySource;
 
-        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
-            return Ok(None);
-        };
+        let plan = self.program.rowid_point_lookup.as_ref()?;
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
             || self.is_blob_handle
@@ -971,12 +976,10 @@ impl Statement {
             || self.cost_sample.is_some()
             || self.program.reads_parameter_values
         {
-            return Ok(None);
+            return None;
         }
         let conn = &self.program.connection;
-        let Some(switch) = conn.main_versioned() else {
-            return Ok(None);
-        };
+        conn.main_versioned()?;
         if !conn.get_auto_commit()
             || !matches!(conn.get_tx_state(), TransactionState::None)
             || conn.is_closed()
@@ -987,7 +990,7 @@ impl Statement {
             || self.statistics_moved()
             || self.state.db_mv_store(conn).is_some()
         {
-            return Ok(None);
+            return None;
         }
         // The VDBE checks its deadline as its run arms it, before its first instruction, and not
         // again within a lookup (one check per `MAX_CHECK_INTERVAL` instructions, no progress
@@ -997,15 +1000,120 @@ impl Statement {
             let io = &self.pager.io;
             let armed = io.current_time_monotonic();
             if io.current_time_monotonic().duration_since(armed) >= timeout {
-                return Ok(None);
+                return None;
             }
         }
-        let rowid = match plan.key {
-            RowidKeySource::Const(v) => v,
+        match plan.key {
+            RowidKeySource::Const(v) => Some(v),
             RowidKeySource::Param(index) => match self.state.get_parameter_ref(index) {
-                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
-                _ => return Ok(None),
+                Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => Some(*v),
+                _ => None,
             },
+        }
+    }
+
+    /// Counts a fast point lookup's run as the VDBE's run of the plan counts it: one table seek,
+    /// and one row read when it found one.
+    #[inline]
+    fn count_fast_point(&mut self, found: bool) {
+        self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+        if found {
+            self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
+        }
+        self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+        self.state.metrics.btree_table_seeks = self.state.metrics.btree_table_seeks.wrapping_add(1);
+    }
+
+    /// Runs this statement's point lookup without the VDBE when the fast path serves it (a
+    /// single-table rowid lookup on versioned storage, under the conditions [`Statement::step`]'s
+    /// fast path keeps), handing `visit` each column of the row it finds, in result order,
+    /// borrowed from the row: once warm, nothing is allocated.
+    ///
+    /// - `Ok(None)`: not served here; the statement is untouched, so run it with
+    ///   [`Statement::step`].
+    /// - `Ok(Some(found))`: the run is complete (`visit` saw the row when `found`), and the
+    ///   statement is ready for its next run, its bindings kept.
+    /// - `Err`: the read failed (a serialization failure under SERIALIZABLE, for one) or `visit`
+    ///   refused; the statement is reset before its next run, as after a failed step.
+    pub fn try_stream_point_fast(
+        &mut self,
+        mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+
+        if !matches!(self.state.execution_state, ProgramExecutionState::Init)
+            || self.fast_rowid_state != FastRowidState::Inactive
+            || !matches!(self.durable_wait, DurableWaitState::None)
+            || self.analyze_refresh.is_some()
+            || self.counted_as_active_root
+        {
+            return Ok(None);
+        }
+        let Some(rowid) = self.fast_point_rowid() else {
+            return Ok(None);
+        };
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
+        };
+        conn.start_root_statement()?;
+        self.counted_as_active_root = true;
+        let cache = self
+            .fast_rowid_cache
+            .get_or_insert_with(|| Box::new(FastRowidCache::default()));
+        // A read retried over a concurrent change hands its bytes again: `visit` sees only the
+        // last, once the read is done.
+        let row = &mut self.fast_point_row;
+        let read = switch.read_rowid_point_fast(
+            plan.root_page,
+            plan.schema_cookie,
+            rowid,
+            cache,
+            |record_bytes| {
+                row.clear();
+                row.extend_from_slice(record_bytes);
+                Ok(())
+            },
+        );
+        let visited = match read {
+            Ok(FastRowidOutcome::Found) => plan
+                .visit_row(rowid, &self.fast_point_row, &mut visit)
+                .map(|()| Some(true)),
+            Ok(FastRowidOutcome::NotFound) => Ok(Some(false)),
+            Ok(FastRowidOutcome::Fallback) => Ok(None),
+            Err(err) => Err(err),
+        };
+        match visited {
+            Ok(Some(found)) => {
+                self.count_fast_point(found);
+                self.program
+                    .connection
+                    .metrics
+                    .record_fast_rowid_point(found);
+            }
+            Ok(None) => {}
+            Err(_) => self.state.execution_state = ProgramExecutionState::Failed,
+        }
+        self.release_active_root_if_counted();
+        visited
+    }
+
+    #[inline]
+    fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
+        use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
+
+        let Some(rowid) = self.fast_point_rowid() else {
+            return Ok(None);
+        };
+        let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
+            return Ok(None);
+        };
+        let conn = &self.program.connection;
+        let Some(switch) = conn.main_versioned() else {
+            return Ok(None);
         };
         if !self.counted_as_active_root {
             conn.start_root_statement()?;
@@ -1043,26 +1151,19 @@ impl Statement {
                     self.clear_fast_rowid_registers();
                     return Ok(None);
                 }
-                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                self.count_fast_point(true);
                 self.fast_rowid_registers_dirty = true;
                 self.fast_rowid_state = FastRowidState::YieldedRow;
                 self.busy = true;
                 self.has_returned_row = true;
                 self.state.execution_state = ProgramExecutionState::Running;
-                self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
-                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                self.state.metrics.btree_table_seeks =
-                    self.state.metrics.btree_table_seeks.wrapping_add(1);
                 Ok(Some(StepResult::Row))
             }
             FastRowidOutcome::NotFound => {
-                self.runs_since_planned = self.runs_since_planned.saturating_add(1);
+                self.count_fast_point(false);
                 self.fast_rowid_state = FastRowidState::Done;
                 self.busy = false;
                 self.state.execution_state = ProgramExecutionState::Done;
-                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-                self.state.metrics.btree_table_seeks =
-                    self.state.metrics.btree_table_seeks.wrapping_add(1);
                 let conn = &self.program.connection;
                 conn.metrics.record_fast_rowid_point(false);
                 self.release_active_root_if_counted();
