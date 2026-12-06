@@ -130,7 +130,9 @@ impl Database {
     }
 
     /// A session of `role`, `process_id` its backend's: an executor on a connection of its own. A
-    /// refusal ends the session, as PostgreSQL's does one it can't open a database for.
+    /// refusal ends the session, as PostgreSQL's does one it can't open a database for. Its
+    /// foreign keys are enforced, as 19 enforces every one (`RI_FKey_check`,
+    /// src/backend/utils/adt/ri_triggers.c), refused `23503`.
     pub fn session(
         &self,
         role: SessionRole<'_>,
@@ -144,6 +146,7 @@ impl Database {
         let zone = amphora_pg_analysis::tz::time_zone(time_zone)
             .map_err(|error| fatal(refusal(error, "")))?;
         let conn = self.connect().map_err(|error| fatal(engine(error)))?;
+        conn.set_foreign_keys_enabled(true);
         let mut executor = Executor::new(conn, role.name, zone, Box::new(system_clock));
         executor.process_id = process_id;
         executor.waiting = Arc::clone(&self.waiting);
@@ -5351,6 +5354,54 @@ mod tests {
             run(&mut b, "SELECT a FROM u ORDER BY a").0,
             vec![Some("1".to_owned()), Some("2".to_owned())]
         );
+    }
+
+    /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's
+    /// always are (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), each refusal
+    /// `foreign_key_violation` (`23503`, src/backend/utils/errcodes.txt). The keys are made on the
+    /// engine's own connection: the PG layer of this tree refuses a key `0A000` until PG-W3A's
+    /// `ALTER TABLE ADD FOREIGN KEY` lands (and a DELETE of a referenced table `0A000` until its
+    /// actions do). Do: make `p` and `c` referencing it; in a session, add a row of `c` naming no
+    /// row of `p`. Expect: `23503`, nothing added. Do: add the row of `p`, then the row of `c`.
+    /// Expect: both added.
+    #[test]
+    fn a_sessions_foreign_keys_are_enforced_23503() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fk.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let keys = database.connect().unwrap();
+        for sql in [
+            "CREATE TABLE p (id int4 PRIMARY KEY)",
+            "CREATE TABLE c (pid int4 REFERENCES p (id))",
+        ] {
+            keys.execute(sql).unwrap();
+        }
+        let mut a = database.session(role, "UTC", 1).unwrap();
+        let mut run = |sql: &str| {
+            let mut out = Vec::new();
+            a.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let none = Vec::<String>::new();
+        let fk = vec!["23503".to_owned()];
+        assert_eq!(run("INSERT INTO c (pid) VALUES (1)").1, fk, "an orphan row");
+        assert_eq!(run("SELECT count(*) FROM c").0, vec![Some("0".to_owned())]);
+        for sql in [
+            "INSERT INTO p (id) VALUES (1)",
+            "INSERT INTO c (pid) VALUES (1)",
+        ] {
+            assert_eq!(run(sql).1, none, "{sql}");
+        }
+        assert_eq!(run("SELECT pid FROM c").0, vec![Some("1".to_owned())]);
     }
 
     /// Item 2.2 (`docs/CONCURRENCY_DESIGN.md`): a row lock's refusals and the engine's write
