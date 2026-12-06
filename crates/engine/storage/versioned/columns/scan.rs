@@ -111,6 +111,7 @@ fn whole(r: f64) -> Option<i128> {
 }
 
 /// Two reals by value (-0 equals 0); the engine stores no NaN (`NonNan`), and one would equal all.
+#[inline(always)]
 fn reals(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
 }
@@ -240,6 +241,14 @@ impl Offsets {
         }
     }
 
+    /// Number of stored offsets (`rows + 1`).
+    fn len(&self) -> usize {
+        match self {
+            Offsets::Narrow(v) => v.len(),
+            Offsets::Wide(v) => v.len(),
+        }
+    }
+
     /// Offset `i`.
     fn get(&self, i: usize) -> Option<usize> {
         match self {
@@ -260,34 +269,6 @@ impl Offsets {
     fn text<'a>(&self, bytes: &'a [u8], i: usize) -> Option<&'a [u8]> {
         bytes.get(self.get(i)?..self.get(i.checked_add(1)?)?)
     }
-
-    /// Values `range` of `bytes`, each handed to `f` in order (none when `range` is past them).
-    fn each(&self, bytes: &[u8], range: Range<usize>, mut f: impl FnMut(&[u8])) {
-        fn run<T: Copy>(
-            offs: &[T],
-            bytes: &[u8],
-            range: Range<usize>,
-            at: impl Fn(T) -> Option<usize>,
-            f: &mut impl FnMut(&[u8]),
-        ) {
-            if let Some(offs) = offs.get(range.start..range.end.saturating_add(1)) {
-                for w in offs.windows(2) {
-                    let x = match w {
-                        [a, b] => at(*a)
-                            .zip(at(*b))
-                            .and_then(|(a, b)| bytes.get(a..b))
-                            .unwrap_or(&[]),
-                        _ => &[],
-                    };
-                    f(x);
-                }
-            }
-        }
-        match self {
-            Offsets::Narrow(v) => run(v, bytes, range, |x| usize::try_from(x).ok(), &mut f),
-            Offsets::Wide(v) => run(v, bytes, range, Some, &mut f),
-        }
-    }
 }
 
 /// Which of a vector's values are valid, one bit each: value `i` is bit `i % 64` of word `i / 64`.
@@ -300,6 +281,22 @@ pub struct Valid {
 /// The bits a word holds.
 fn word_bits() -> usize {
     usize::try_from(u64::BITS).unwrap_or(usize::MAX)
+}
+
+/// Bitmask keeping the low `len % 64` bits (or `u64::MAX` when `len > 0 && len % 64 == 0`,
+/// `0` when `len == 0`).
+#[inline]
+fn tail_mask(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let rem = len.checked_rem(word_bits()).unwrap_or(0);
+    if rem == 0 {
+        u64::MAX
+    } else {
+        1u64.checked_shl(u32::try_from(rem).unwrap_or(0))
+            .map_or(u64::MAX, |m| m.saturating_sub(1))
+    }
 }
 
 impl Valid {
@@ -324,9 +321,79 @@ impl Valid {
         }
     }
 
+    /// Underlying packed 64-bit validity words.
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// Number of rows covered by this validity bitmap.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this validity bitmap covers zero rows.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the 64-bit validity word beginning at `start_bit`, zero-padded past `self.len`.
+    #[inline]
+    pub fn word_at(&self, start_bit: usize) -> u64 {
+        let bits = word_bits();
+        let avail = self.len.saturating_sub(start_bit);
+        if avail == 0 {
+            return 0;
+        }
+        let w_idx = start_bit.checked_div(bits).unwrap_or(0);
+        let shift = start_bit.checked_rem(bits).unwrap_or(0);
+        let lo = self.words.get(w_idx).copied().unwrap_or(0);
+        let raw = if shift == 0 {
+            lo
+        } else {
+            let hi = w_idx
+                .checked_add(1)
+                .and_then(|i| self.words.get(i))
+                .copied()
+                .unwrap_or(0);
+            let s = u32::try_from(shift).unwrap_or(0);
+            let inv = u64::BITS.saturating_sub(s);
+            let lo_part = lo.checked_shr(s).unwrap_or(0);
+            let hi_part = hi.checked_shl(inv).unwrap_or(0);
+            lo_part | hi_part
+        };
+        if avail >= bits {
+            raw
+        } else {
+            raw & tail_mask(avail)
+        }
+    }
+
+    /// Counts valid rows in `range` in O(len / 64) POPCNT instructions.
+    pub fn count_ones_in(&self, range: Range<usize>) -> usize {
+        if range.start >= range.end || range.end > self.len {
+            return 0;
+        }
+        let bits = word_bits();
+        let total = range.len();
+        let mut off = 0usize;
+        let mut ones = 0usize;
+        while off < total {
+            let rem = total.saturating_sub(off);
+            let w = self.word_at(range.start.saturating_add(off));
+            let masked = if rem >= bits { w } else { w & tail_mask(rem) };
+            ones = ones.saturating_add(usize::try_from(masked.count_ones()).unwrap_or(0));
+            off = off.saturating_add(bits);
+        }
+        ones
+    }
+
     /// Value `i` is valid (false past the end).
+    #[inline]
     fn bit(&self, i: usize) -> bool {
-        i < self.len && Bits::new(&self.words, i, i.saturating_add(1)).next() == Some(&true)
+        i < self.len && valid_bit_in(&self.words, i)
     }
 
     /// Bits `range` in order; None when `range` runs past them, as a slice's `get` is.
@@ -419,6 +486,53 @@ pub struct Vector {
 }
 
 impl Vector {
+    /// Contiguous `i64` slice when this vector stores homogeneous integers.
+    #[inline]
+    pub fn as_i64_slice(&self) -> Option<&[i64]> {
+        match &self.data {
+            Data::Int(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Contiguous `f64` slice when this vector stores homogeneous floats.
+    #[inline]
+    pub fn as_f64_slice(&self) -> Option<&[f64]> {
+        match &self.data {
+            Data::Real(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Whether every row in this vector is non-null.
+    #[inline]
+    pub fn all_valid(&self) -> bool {
+        self.valid.is_none()
+    }
+
+    /// Bitpacked 64-bit validity words (empty when [`Self::all_valid`] is true).
+    #[inline]
+    pub fn valid_words(&self) -> &[u64] {
+        self.valid.as_ref().map_or(&[], Valid::words)
+    }
+
+    /// Number of rows stored in this vector.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.data {
+            Data::Int(v) => v.len(),
+            Data::Real(v) => v.len(),
+            Data::Text { offsets, .. } => offsets.len().saturating_sub(1),
+            Data::Mixed(v) => v.len(),
+        }
+    }
+
+    /// Whether this vector stores zero rows.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn is_valid(&self, i: usize) -> bool {
         self.valid.as_ref().is_none_or(|v| v.bit(i))
     }
@@ -1551,9 +1665,176 @@ impl Filter {
             Filter::NotNull(c) => summary(*c).is_none_or(|s| s.nulls == g.rows),
         }
     }
+}
 
-    /// Clears `sel` where the filter fails over rows `range` (`sel.len() == range.len()`).
-    fn apply_range(&self, g: &Granule, range: Range<usize>, sel: &mut [bool]) {
+/// `2^63` as exact binary64: every `i64` is strictly less than this bound.
+const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
+/// `-2^63` as exact binary64 (`i64::MIN as f64`): every `i64` is greater than or equal to this.
+const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+
+#[inline(always)]
+fn pack_8_i64(&[x0, x1, x2, x3, x4, x5, x6, x7]: &[i64; 8], pred: impl Fn(i64) -> bool) -> u8 {
+    (if pred(x0) { 1u8 } else { 0 })
+        | (if pred(x1) { 2u8 } else { 0 })
+        | (if pred(x2) { 4u8 } else { 0 })
+        | (if pred(x3) { 8u8 } else { 0 })
+        | (if pred(x4) { 16u8 } else { 0 })
+        | (if pred(x5) { 32u8 } else { 0 })
+        | (if pred(x6) { 64u8 } else { 0 })
+        | (if pred(x7) { 128u8 } else { 0 })
+}
+
+#[inline(always)]
+fn pack_8_f64(&[x0, x1, x2, x3, x4, x5, x6, x7]: &[f64; 8], pred: impl Fn(f64) -> bool) -> u8 {
+    (if pred(x0) { 1u8 } else { 0 })
+        | (if pred(x1) { 2u8 } else { 0 })
+        | (if pred(x2) { 4u8 } else { 0 })
+        | (if pred(x3) { 8u8 } else { 0 })
+        | (if pred(x4) { 16u8 } else { 0 })
+        | (if pred(x5) { 32u8 } else { 0 })
+        | (if pred(x6) { 64u8 } else { 0 })
+        | (if pred(x7) { 128u8 } else { 0 })
+}
+
+/// Evaluates `pred` across contiguous `xs` into packed 64-bit `mask_words` (skipping zero words
+/// in 1 cycle and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
+#[inline(always)]
+fn cmp_words_i64(xs: &[i64], mask_words: &mut [u64], pred: impl Fn(i64) -> bool) {
+    let bits = word_bits();
+    let full = xs.chunks_exact(bits);
+    let rem = full.remainder();
+    let mut wi = 0usize;
+    for block in full {
+        if let Some(w) = mask_words.get_mut(wi) {
+            if *w != 0 {
+                let mut bytes = [0u8; 8];
+                for (out_b, lane8) in bytes.iter_mut().zip(block.as_chunks::<8>().0) {
+                    *out_b = pack_8_i64(lane8, &pred);
+                }
+                *w &= u64::from_le_bytes(bytes);
+            }
+        }
+        wi = wi.saturating_add(1);
+    }
+    if !rem.is_empty() {
+        if let Some(w) = mask_words.get_mut(wi) {
+            if *w != 0 {
+                let mut out = 0u64;
+                let mut bit = 1u64;
+                for &x in rem {
+                    if pred(x) {
+                        out |= bit;
+                    }
+                    bit = bit.wrapping_shl(1);
+                }
+                *w &= out;
+            }
+        }
+    }
+}
+
+/// Evaluates `pred` across contiguous `xs: &[f64]` into packed 64-bit `mask_words` (skipping
+/// zero words in 1 cycle and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
+#[inline(always)]
+fn cmp_words_f64(xs: &[f64], mask_words: &mut [u64], pred: impl Fn(f64) -> bool) {
+    let bits = word_bits();
+    let full = xs.chunks_exact(bits);
+    let rem = full.remainder();
+    let mut wi = 0usize;
+    for block in full {
+        if let Some(w) = mask_words.get_mut(wi) {
+            if *w != 0 {
+                let mut bytes = [0u8; 8];
+                for (out_b, lane8) in bytes.iter_mut().zip(block.as_chunks::<8>().0) {
+                    *out_b = pack_8_f64(lane8, &pred);
+                }
+                *w &= u64::from_le_bytes(bytes);
+            }
+        }
+        wi = wi.saturating_add(1);
+    }
+    if !rem.is_empty() {
+        if let Some(w) = mask_words.get_mut(wi) {
+            if *w != 0 {
+                let mut out = 0u64;
+                let mut bit = 1u64;
+                for &x in rem {
+                    if pred(x) {
+                        out |= bit;
+                    }
+                    bit = bit.wrapping_shl(1);
+                }
+                *w &= out;
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_cmp_i64_words(xs: &[i64], op: Op, y: i64, mask_words: &mut [u64]) {
+    match op {
+        Op::Eq => cmp_words_i64(xs, mask_words, |x| x == y),
+        Op::Ne => cmp_words_i64(xs, mask_words, |x| x != y),
+        Op::Lt => cmp_words_i64(xs, mask_words, |x| x < y),
+        Op::Le => cmp_words_i64(xs, mask_words, |x| x <= y),
+        Op::Gt => cmp_words_i64(xs, mask_words, |x| x > y),
+        Op::Ge => cmp_words_i64(xs, mask_words, |x| x >= y),
+    }
+}
+
+#[inline]
+fn apply_cmp_f64_words(xs: &[f64], op: Op, y: f64, mask_words: &mut [u64]) {
+    // Matches `reals(x, y)` bit-for-bit across finite values, -0.0/+0.0, +/-Inf, and NaN.
+    match op {
+        Op::Eq => cmp_words_f64(xs, mask_words, |x| reals(x, y) == Ordering::Equal),
+        Op::Ne => cmp_words_f64(xs, mask_words, |x| reals(x, y) != Ordering::Equal),
+        Op::Lt => cmp_words_f64(xs, mask_words, |x| x < y),
+        Op::Le => cmp_words_f64(xs, mask_words, |x| reals(x, y) != Ordering::Greater),
+        Op::Gt => cmp_words_f64(xs, mask_words, |x| x > y),
+        Op::Ge => cmp_words_f64(xs, mask_words, |x| reals(x, y) != Ordering::Less),
+    }
+}
+
+/// Evaluates `filters` over `g`'s rows in `range`, writing a packed 64-bit selection mask into
+/// reusable `mask_words` (zero per-granule heap allocation once warmed, trailing bits past
+/// `range.len()` always cleared to 0). Returns `(selected_count, used_simd)`.
+pub fn eval_filter_mask_u64(
+    filters: &[Filter],
+    g: &Granule,
+    range: Range<usize>,
+    mask_words: &mut Vec<u64>,
+) -> (usize, bool) {
+    let n = range.len();
+    let words_len = n.div_ceil(word_bits());
+    mask_words.clear();
+    mask_words.resize(words_len, u64::MAX);
+    if n == 0 {
+        return (0, false);
+    }
+    if let Some(last) = mask_words.last_mut() {
+        *last = tail_mask(n);
+    }
+    let mut used_simd = false;
+    for f in filters {
+        if f.apply_mask_u64(g, range.clone(), mask_words) {
+            used_simd = true;
+        }
+    }
+    let selected = mask_words.iter().fold(0usize, |acc, &w| {
+        acc.saturating_add(usize::try_from(w.count_ones()).unwrap_or(0))
+    });
+    (selected, used_simd)
+}
+
+impl Filter {
+    /// Clears bits in `mask_words` where `self` fails over `range`. Trailing bits above
+    /// `range.len()` remain 0. Returns `true` when a contiguous typed/word-level SIMD pass ran.
+    fn apply_mask_u64(&self, g: &Granule, range: Range<usize>, mask_words: &mut [u64]) -> bool {
+        let bits = word_bits();
+        let n = range.len();
+        if n == 0 {
+            return false;
+        }
         let (col, test): (usize, Option<(Op, &Cell)>) = match self {
             Filter::Cmp { col, op, lit } => (*col, Some((*op, lit))),
             Filter::IsNull(c) | Filter::NotNull(c) => (*c, None),
@@ -1561,114 +1842,163 @@ impl Filter {
         let Some(v) = g.column(col) else {
             let keep = matches!(self, Filter::IsNull(_));
             if !keep {
-                sel.fill(false);
+                mask_words.fill(0);
             }
-            return;
+            return false;
         };
         let Some((op, lit)) = test else {
-            let want = matches!(self, Filter::IsNull(_));
+            let want_null = matches!(self, Filter::IsNull(_));
             match &v.valid {
                 Some(valid) => {
-                    if let Some(slice) = valid.get(range) {
-                        sel.iter_mut()
-                            .zip(slice)
-                            .for_each(|(s, ok)| *s &= *ok != want);
+                    for (wi, w) in mask_words.iter_mut().enumerate() {
+                        if *w == 0 {
+                            continue;
+                        }
+                        let vw = valid.word_at(range.start.saturating_add(wi.saturating_mul(bits)));
+                        if want_null {
+                            *w &= !vw;
+                        } else {
+                            *w &= vw;
+                        }
+                    }
+                    if let Some(last) = mask_words.last_mut() {
+                        *last &= tail_mask(n);
                     }
                 }
                 None => {
-                    if want {
-                        sel.fill(false);
+                    if want_null {
+                        mask_words.fill(0);
                     }
                 }
             }
-            return;
+            return v.as_i64_slice().is_some() || v.as_f64_slice().is_some();
         };
         if *lit == Cell::Null {
-            sel.fill(false);
-            return;
+            mask_words.fill(0);
+            return false;
+        }
+        // Intersect column validity first so all-NULL 64-row blocks skip data comparison in 1 cycle.
+        if let Some(valid) = &v.valid {
+            for (wi, w) in mask_words.iter_mut().enumerate() {
+                if *w != 0 {
+                    *w &= valid.word_at(range.start.saturating_add(wi.saturating_mul(bits)));
+                }
+            }
         }
         match (&v.data, lit) {
             (Data::Int(xs), Cell::Int(y)) => {
-                if let Some(xs) = xs.get(range.clone()) {
-                    let y = *y;
-                    match op {
-                        Op::Eq => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x == y),
-                        Op::Ne => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x != y),
-                        Op::Lt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x < y),
-                        Op::Le => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x <= y),
-                        Op::Gt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x > y),
-                        Op::Ge => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x >= y),
-                    }
+                if let Some(xs) = xs.get(range) {
+                    apply_cmp_i64_words(xs, op, *y, mask_words);
+                    return true;
                 }
+                false
             }
             (Data::Real(xs), Cell::Real(y)) => {
-                if let Some(xs) = xs.get(range.clone()) {
-                    let y = *y;
-                    match op {
-                        Op::Eq => sel
-                            .iter_mut()
-                            .zip(xs)
-                            .for_each(|(s, &x)| *s &= reals(x, y) == Ordering::Equal),
-                        Op::Ne => sel
-                            .iter_mut()
-                            .zip(xs)
-                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Equal),
-                        Op::Lt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x < y),
-                        Op::Le => sel
-                            .iter_mut()
-                            .zip(xs)
-                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Greater),
-                        Op::Gt => sel.iter_mut().zip(xs).for_each(|(s, &x)| *s &= x > y),
-                        Op::Ge => sel
-                            .iter_mut()
-                            .zip(xs)
-                            .for_each(|(s, &x)| *s &= reals(x, y) != Ordering::Less),
-                    }
+                if let Some(xs) = xs.get(range) {
+                    apply_cmp_f64_words(xs, op, *y, mask_words);
+                    return true;
                 }
+                false
             }
             (Data::Int(xs), Cell::Real(y)) => {
-                if let Some(xs) = xs.get(range.clone()) {
-                    sel.iter_mut()
-                        .zip(xs)
-                        .for_each(|(s, x)| *s &= op.holds(int_real(*x, *y)));
+                let y = *y;
+                if let Some(xs) = xs.get(range) {
+                    if y.is_nan() || y < I64_MIN_F64 {
+                        if !op.holds(Ordering::Greater) {
+                            mask_words.fill(0);
+                        }
+                    } else if y >= I64_MAX_PLUS_ONE_F64 {
+                        if !op.holds(Ordering::Less) {
+                            mask_words.fill(0);
+                        }
+                    } else if let Some(yi) = whole(y).and_then(|w| i64::try_from(w).ok()) {
+                        apply_cmp_i64_words(xs, op, yi, mask_words);
+                    } else if let Some(fl) = whole(y.floor()).and_then(|w| i64::try_from(w).ok()) {
+                        // Exact integer floor `fl < y < fl + 1`.
+                        match op {
+                            Op::Eq => mask_words.fill(0),
+                            Op::Ne => {}
+                            Op::Lt | Op::Le => apply_cmp_i64_words(xs, Op::Le, fl, mask_words),
+                            Op::Gt | Op::Ge => apply_cmp_i64_words(xs, Op::Gt, fl, mask_words),
+                        }
+                    } else {
+                        cmp_words_i64(xs, mask_words, |x| op.holds(int_real(x, y)));
+                    }
+                    return true;
                 }
+                false
             }
             (Data::Real(xs), Cell::Int(y)) => {
-                if let Some(xs) = xs.get(range.clone()) {
-                    sel.iter_mut()
-                        .zip(xs)
-                        .for_each(|(s, x)| *s &= op.holds(int_real(*y, *x).reverse()));
+                let y = *y;
+                if let Some(xs) = xs.get(range) {
+                    if u128::from(y.unsigned_abs()) <= crate::vdbe::morsel::DOUBLE_EXACT {
+                        apply_cmp_f64_words(xs, op, y as f64, mask_words);
+                    } else {
+                        cmp_words_f64(xs, mask_words, |x| op.holds(int_real(y, x).reverse()));
+                    }
+                    return true;
                 }
+                false
             }
             (Data::Text { bytes, offsets }, Cell::Text(y)) => {
-                let mut sel = sel.iter_mut();
-                offsets.each(bytes, range.clone(), |x| {
-                    if let Some(s) = sel.next() {
-                        *s &= op.holds(x.cmp(y.as_slice()));
+                let target = y.as_slice();
+                for (wi, w) in mask_words.iter_mut().enumerate() {
+                    let mut m = *w;
+                    if m == 0 {
+                        continue;
                     }
-                });
+                    let base = range.start.saturating_add(wi.saturating_mul(bits));
+                    let mut kept = 0u64;
+                    while m != 0 {
+                        let tz_u32 = m.trailing_zeros();
+                        let tz = usize::try_from(tz_u32).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        let row = base.saturating_add(tz);
+                        if offsets
+                            .text(bytes, row)
+                            .is_some_and(|x| op.holds(x.cmp(target)))
+                        {
+                            kept |= 1u64.wrapping_shl(tz_u32);
+                        }
+                    }
+                    *w = kept;
+                }
+                false
             }
             (Data::Mixed(xs), lit) => {
-                if let Some(xs) = xs.get(range.clone()) {
-                    sel.iter_mut()
-                        .zip(xs)
-                        .for_each(|(s, x)| *s &= *x != Cell::Null && op.holds(order(x, lit)));
+                for (wi, w) in mask_words.iter_mut().enumerate() {
+                    let mut m = *w;
+                    if m == 0 {
+                        continue;
+                    }
+                    let base = range.start.saturating_add(wi.saturating_mul(bits));
+                    let mut kept = 0u64;
+                    while m != 0 {
+                        let tz_u32 = m.trailing_zeros();
+                        let tz = usize::try_from(tz_u32).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        let row = base.saturating_add(tz);
+                        if xs
+                            .get(row)
+                            .is_some_and(|x| *x != Cell::Null && op.holds(order(x, lit)))
+                        {
+                            kept |= 1u64.wrapping_shl(tz_u32);
+                        }
+                    }
+                    *w = kept;
                 }
+                false
             }
-            // Typed values of another class than the literal's: one answer for all of them.
+            // Typed values of another class than the literal's: one answer for all non-null rows.
             (Data::Int(_) | Data::Real(_) | Data::Text { .. }, lit) => {
                 let one = match &v.data {
                     Data::Text { .. } => Cell::Text(Vec::new()),
                     _ => Cell::Int(0),
                 };
                 if !op.holds(class(&one).cmp(&class(lit))) {
-                    sel.fill(false);
+                    mask_words.fill(0);
                 }
-            }
-        }
-        if let Some(valid) = &v.valid {
-            if let Some(slice) = valid.get(range) {
-                sel.iter_mut().zip(slice).for_each(|(s, ok)| *s &= *ok);
+                v.as_i64_slice().is_some() || v.as_f64_slice().is_some()
             }
         }
     }
@@ -2562,6 +2892,10 @@ pub struct Counts {
     pub rows: u64,
     /// Rows that passed the filters.
     pub selected: u64,
+    /// Granules where contiguous typed SIMD filter or aggregate kernels ran.
+    pub simd_granules: u64,
+    /// Rows processed by contiguous typed SIMD filter or aggregate kernels.
+    pub simd_rows: u64,
 }
 
 impl Counts {
@@ -2570,6 +2904,8 @@ impl Counts {
         self.skipped = self.skipped.saturating_add(o.skipped);
         self.rows = self.rows.saturating_add(o.rows);
         self.selected = self.selected.saturating_add(o.selected);
+        self.simd_granules = self.simd_granules.saturating_add(o.simd_granules);
+        self.simd_rows = self.simd_rows.saturating_add(o.simd_rows);
     }
 }
 
@@ -3303,10 +3639,11 @@ fn finish(q: &Query, p: Partial) -> Result<Vec<Vec<Cell>>> {
 enum Selection<'a> {
     /// Every row in `range` (`range.end <= g.rows`) is selected — zero mask allocation.
     Range(Range<usize>),
-    /// Row `range.start + off` is selected iff `mask[off]` is true.
-    Mask {
+    /// Packed 64-bit selection bitmap over `range`: bit `off % 64` of `words[off / 64]` is 1
+    /// iff row `range.start + off` is selected; trailing bits past `range.len()` are 0.
+    BitMask {
         range: Range<usize>,
-        mask: &'a [bool],
+        words: &'a [u64],
     },
 }
 
@@ -3314,7 +3651,27 @@ impl<'a> Selection<'a> {
     fn range(&self) -> Range<usize> {
         match self {
             Selection::Range(r) => r.clone(),
-            Selection::Mask { range, .. } => range.clone(),
+            Selection::BitMask { range, .. } => range.clone(),
+        }
+    }
+
+    /// First selected row index within the granule (or `range.start` when empty).
+    fn first_row(&self) -> usize {
+        match self {
+            Selection::Range(r) => r.start,
+            Selection::BitMask { range, words } => {
+                let bits = word_bits();
+                for (wi, &w) in words.iter().enumerate() {
+                    if w != 0 {
+                        let tz = usize::try_from(w.trailing_zeros()).unwrap_or(0);
+                        return range
+                            .start
+                            .saturating_add(wi.saturating_mul(bits))
+                            .saturating_add(tz);
+                    }
+                }
+                range.start
+            }
         }
     }
 }
@@ -3333,7 +3690,7 @@ fn fold_selected_granule(
     p: &mut Partial,
     row_slots: &mut Vec<u32>,
     charge: &mut Charge<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let FoldGranule {
         granule: g,
         selection,
@@ -3361,15 +3718,18 @@ fn fold_selected_granule(
         } else {
             promote_to_generic(p);
             if q.in_row_order() {
-                fold_in_order_generic(q, g, selection, at, p, charge)
+                fold_in_order_generic(q, g, selection, at, p, charge)?;
             } else {
-                fold_groups_generic(q, g, selection, at, p, charge)
+                fold_groups_generic(q, g, selection, at, p, charge)?;
             }
+            Ok(false)
         }
     } else if q.in_row_order() {
-        fold_in_order_generic(q, g, selection, at, p, charge)
+        fold_in_order_generic(q, g, selection, at, p, charge)?;
+        Ok(false)
     } else {
-        fold_groups_generic(q, g, selection, at, p, charge)
+        fold_groups_generic(q, g, selection, at, p, charge)?;
+        Ok(false)
     }
 }
 
@@ -3421,7 +3781,7 @@ impl Plan<'_> {
                 .saturating_add(u64::try_from(skipped).unwrap_or(u64::MAX));
             tail.get(..g_hi).unwrap_or(&[])
         };
-        let mut sel = Vec::new();
+        let mut mask_words: Vec<u64> = Vec::new();
         let mut row_slots = Vec::new();
         for placed in granules {
             let g = &*placed.granule;
@@ -3438,47 +3798,50 @@ impl Plan<'_> {
             if row_range.is_empty() {
                 continue;
             }
-            let (selection, selected) = if q.filters.is_empty() {
-                let n = row_range.len();
-                (Selection::Range(row_range), n)
+            let range_len = row_range.len();
+            let (selection, selected, filter_simd) = if q.filters.is_empty() {
+                (Selection::Range(row_range), range_len, false)
             } else {
-                sel.clear();
-                sel.resize(row_range.len(), true);
-                for f in &q.filters {
-                    f.apply_range(g, row_range.clone(), &mut sel);
-                }
-                let n = sel
-                    .iter()
-                    .fold(0usize, |acc, &b| acc.saturating_add(usize::from(b)));
+                let (n, used_simd) =
+                    eval_filter_mask_u64(&q.filters, g, row_range.clone(), &mut mask_words);
                 (
-                    Selection::Mask {
+                    Selection::BitMask {
                         range: row_range,
-                        mask: &sel,
+                        words: &mask_words,
                     },
                     n,
+                    used_simd,
                 )
             };
             p.counts.selected = p
                 .counts
                 .selected
                 .saturating_add(u64::try_from(selected).unwrap_or(u64::MAX));
-            if selected == 0 {
-                continue;
+            let fold_simd = if selected == 0 {
+                false
+            } else {
+                let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
+                fold_selected_granule(
+                    q,
+                    FoldGranule {
+                        granule: g,
+                        selection: &selection,
+                        selected,
+                        at,
+                        shared_budget,
+                    },
+                    p,
+                    &mut row_slots,
+                    charge,
+                )?
+            };
+            if filter_simd || fold_simd {
+                p.counts.simd_granules = p.counts.simd_granules.saturating_add(1);
+                p.counts.simd_rows = p
+                    .counts
+                    .simd_rows
+                    .saturating_add(u64::try_from(range_len).unwrap_or(u64::MAX));
             }
-            let at = u64::try_from(placed.at).unwrap_or(u64::MAX);
-            fold_selected_granule(
-                q,
-                FoldGranule {
-                    granule: g,
-                    selection: &selection,
-                    selected,
-                    at,
-                    shared_budget,
-                },
-                p,
-                &mut row_slots,
-                charge,
-            )?;
         }
         Ok(())
     }
@@ -3718,6 +4081,959 @@ struct IntFoldCtx<'a> {
     shared_budget: Option<&'a MemoryBudget>,
 }
 
+/// IEEE 754-2019 table 3.5 (`emax = 1023`): `2^1021`, matching `ExactSum::CARRY_UNIT` so
+/// TwoSum intermediate sums stay strictly below `2^1023 < f64::MAX`.
+const EXACT_CARRY_UNIT: f64 = f64::from_bits(0x7FC0_0000_0000_0000);
+
+/// Checks via `i128` prefix bounds whether summing at most `max_n` integers in `[lo, hi]`
+/// starting from `cur` in ANY order stays strictly inside `[i64::MIN, i64::MAX]` for every
+/// prefix, lane accumulator, and positive/negative partial sum.
+#[inline]
+fn safe_int_bounds(cur: i64, lo: i64, hi: i64, max_n: usize) -> bool {
+    if lo > hi {
+        return false;
+    }
+    let Ok(n128) = i128::try_from(max_n) else {
+        return false;
+    };
+    let hi_pos = i128::from(hi.max(0));
+    let lo_neg = i128::from(lo.min(0));
+    let Some(max_pos) = hi_pos.checked_mul(n128) else {
+        return false;
+    };
+    let Some(min_neg) = lo_neg.checked_mul(n128) else {
+        return false;
+    };
+    let cur128 = i128::from(cur);
+    let Some(max_reach) = cur128.checked_add(max_pos) else {
+        return false;
+    };
+    let Some(min_reach) = cur128.checked_add(min_neg) else {
+        return false;
+    };
+    max_pos <= i128::from(i64::MAX)
+        && min_neg >= i128::from(i64::MIN)
+        && max_reach <= i128::from(i64::MAX)
+        && min_reach >= i128::from(i64::MIN)
+}
+
+/// 8-wide lane-unrolled `i64` sum (LLVM lowers straight to NEON `add.2d` / AVX2 `vpaddq`).
+/// Caller must have proven via [`safe_int_bounds`] that no partial sum overflows `i64`.
+#[inline]
+fn simd_sum_i64_slice(xs: &[i64]) -> i64 {
+    let mut a = [0i64; 8];
+    let (chunks, rem) = xs.as_chunks::<8>();
+    for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = &mut a;
+        *a0 = a0.wrapping_add(x0);
+        *a1 = a1.wrapping_add(x1);
+        *a2 = a2.wrapping_add(x2);
+        *a3 = a3.wrapping_add(x3);
+        *a4 = a4.wrapping_add(x4);
+        *a5 = a5.wrapping_add(x5);
+        *a6 = a6.wrapping_add(x6);
+        *a7 = a7.wrapping_add(x7);
+    }
+    let mut total = 0i64;
+    for lane in a {
+        total = total.wrapping_add(lane);
+    }
+    for &x in rem {
+        total = total.wrapping_add(x);
+    }
+    total
+}
+
+/// 8-wide lane-unrolled `(sum_all, sum_positive)` for mixed-sign `i64` slices.
+/// Caller must have proven via [`safe_int_bounds`] that neither overflows `i64`.
+#[inline]
+fn simd_sum_and_pos_i64_slice(xs: &[i64]) -> (i64, i64) {
+    let mut s = [0i64; 8];
+    let mut p = [0i64; 8];
+    let (chunks, rem) = xs.as_chunks::<8>();
+    for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+        let [s0, s1, s2, s3, s4, s5, s6, s7] = &mut s;
+        let [p0, p1, p2, p3, p4, p5, p6, p7] = &mut p;
+        *s0 = s0.wrapping_add(x0);
+        *s1 = s1.wrapping_add(x1);
+        *s2 = s2.wrapping_add(x2);
+        *s3 = s3.wrapping_add(x3);
+        *s4 = s4.wrapping_add(x4);
+        *s5 = s5.wrapping_add(x5);
+        *s6 = s6.wrapping_add(x6);
+        *s7 = s7.wrapping_add(x7);
+        *p0 = p0.wrapping_add(x0.max(0));
+        *p1 = p1.wrapping_add(x1.max(0));
+        *p2 = p2.wrapping_add(x2.max(0));
+        *p3 = p3.wrapping_add(x3.max(0));
+        *p4 = p4.wrapping_add(x4.max(0));
+        *p5 = p5.wrapping_add(x5.max(0));
+        *p6 = p6.wrapping_add(x6.max(0));
+        *p7 = p7.wrapping_add(x7.max(0));
+    }
+    let mut sum = 0i64;
+    let mut pos = 0i64;
+    for (&sv, &pv) in s.iter().zip(&p) {
+        sum = sum.wrapping_add(sv);
+        pos = pos.wrapping_add(pv);
+    }
+    for &x in rem {
+        sum = sum.wrapping_add(x);
+        pos = pos.wrapping_add(x.max(0));
+    }
+    (sum, pos)
+}
+
+/// 8-wide lane-unrolled `MIN` / `MAX` on `&[i64]`.
+#[inline]
+fn simd_extreme_i64_slice(xs: &[i64], want_min: bool) -> Option<i64> {
+    let (&first, _) = xs.split_first()?;
+    let mut m = [first; 8];
+    let (chunks, rem) = xs.as_chunks::<8>();
+    if want_min {
+        for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+            let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut m;
+            *m0 = (*m0).min(x0);
+            *m1 = (*m1).min(x1);
+            *m2 = (*m2).min(x2);
+            *m3 = (*m3).min(x3);
+            *m4 = (*m4).min(x4);
+            *m5 = (*m5).min(x5);
+            *m6 = (*m6).min(x6);
+            *m7 = (*m7).min(x7);
+        }
+        let mut best = m.into_iter().fold(first, i64::min);
+        for &x in rem {
+            best = best.min(x);
+        }
+        Some(best)
+    } else {
+        for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+            let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut m;
+            *m0 = (*m0).max(x0);
+            *m1 = (*m1).max(x1);
+            *m2 = (*m2).max(x2);
+            *m3 = (*m3).max(x3);
+            *m4 = (*m4).max(x4);
+            *m5 = (*m5).max(x5);
+            *m6 = (*m6).max(x6);
+            *m7 = (*m7).max(x7);
+        }
+        let mut best = m.into_iter().fold(first, i64::max);
+        for &x in rem {
+            best = best.max(x);
+        }
+        Some(best)
+    }
+}
+
+/// 8-wide lane-unrolled `MIN` / `MAX` on `&[f64]`, matching `reals` bit-for-bit across `NaN`,
+/// `±Inf`, and earliest `-0.0` vs `+0.0` sign bit.
+#[inline]
+fn simd_extreme_f64_slice(xs: &[f64], want_min: bool) -> Option<f64> {
+    let (&first, _) = xs.split_first()?;
+    if first.is_nan() {
+        return Some(first);
+    }
+    let mut m = [first; 8];
+    let (chunks, rem) = xs.as_chunks::<8>();
+    let mut best = first;
+    if want_min {
+        for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+            let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut m;
+            if x0 < *m0 {
+                *m0 = x0;
+            }
+            if x1 < *m1 {
+                *m1 = x1;
+            }
+            if x2 < *m2 {
+                *m2 = x2;
+            }
+            if x3 < *m3 {
+                *m3 = x3;
+            }
+            if x4 < *m4 {
+                *m4 = x4;
+            }
+            if x5 < *m5 {
+                *m5 = x5;
+            }
+            if x6 < *m6 {
+                *m6 = x6;
+            }
+            if x7 < *m7 {
+                *m7 = x7;
+            }
+        }
+        for v in m {
+            if v < best {
+                best = v;
+            }
+        }
+        for &x in rem {
+            if x < best {
+                best = x;
+            }
+        }
+    } else {
+        for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+            let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut m;
+            if x0 > *m0 {
+                *m0 = x0;
+            }
+            if x1 > *m1 {
+                *m1 = x1;
+            }
+            if x2 > *m2 {
+                *m2 = x2;
+            }
+            if x3 > *m3 {
+                *m3 = x3;
+            }
+            if x4 > *m4 {
+                *m4 = x4;
+            }
+            if x5 > *m5 {
+                *m5 = x5;
+            }
+            if x6 > *m6 {
+                *m6 = x6;
+            }
+            if x7 > *m7 {
+                *m7 = x7;
+            }
+        }
+        for v in m {
+            if v > best {
+                best = v;
+            }
+        }
+        for &x in rem {
+            if x > best {
+                best = x;
+            }
+        }
+    }
+    if best == 0.0 {
+        if let Some(&earliest_zero) = xs.iter().find(|&&x| x == 0.0) {
+            return Some(earliest_zero);
+        }
+    }
+    Some(best)
+}
+
+/// 4-wide error-free Knuth TwoSum accumulator step on one lane.
+#[inline(always)]
+fn two_sum_lane(sk: &mut f64, ck: &mut f64, e2_acc: &mut u64, x: f64) {
+    const MAG_MASK: u64 = !(1u64 << 63);
+    let s_new = *sk + x;
+    let v = s_new - *sk;
+    let e = (*sk - (s_new - v)) + (x - v);
+    *sk = s_new;
+    let c_new = *ck + e;
+    let v2 = c_new - *ck;
+    let e2 = (*ck - (c_new - v2)) + (e - v2);
+    *ck = c_new;
+    *e2_acc |= e2.to_bits() & MAG_MASK;
+}
+
+/// 4-wide TwoSum update over a contiguous `&[f64]` slice.
+#[inline]
+fn simd_two_sum_f64_slice(xs: &[f64], s: &mut [f64; 4], c1: &mut [f64; 4], any_e2: &mut [u64; 4]) {
+    let (chunks, rem) = xs.as_chunks::<4>();
+    for &[x0, x1, x2, x3] in chunks {
+        let [s0, s1, s2, s3] = s;
+        let [c0, c1_1, c2, c3] = c1;
+        let [e0, e1, e2, e3] = any_e2;
+        two_sum_lane(s0, c0, e0, x0);
+        two_sum_lane(s1, c1_1, e1, x1);
+        two_sum_lane(s2, c2, e2, x2);
+        two_sum_lane(s3, c3, e3, x3);
+    }
+    for &x in rem {
+        let [s0, ..] = s;
+        let [c0, ..] = c1;
+        let [e0, ..] = any_e2;
+        two_sum_lane(s0, c0, e0, x);
+    }
+}
+
+/// Visits every selected, valid element of `xs` (`xs.len() == range.len()`) in exact ascending
+/// row order:
+/// - All-zero 64-row words skip in 1 cycle.
+/// - All-ones 64-row words (or unfiltered all-valid ranges) call `on_full_block(base_off, slice)`.
+/// - Partial words iterate only set bits via `trailing_zeros()`, calling `on_one(off, val)`.
+#[inline(always)]
+fn visit_masked_slice<T: Copy, S>(
+    xs: &[T],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    state: &mut S,
+    mut on_full_block: impl FnMut(&mut S, usize, &[T]) -> Result<()>,
+    mut on_one: impl FnMut(&mut S, usize, T) -> Result<()>,
+) -> Result<()> {
+    let n = xs.len();
+    if n == 0 {
+        return Ok(());
+    }
+    match (sel, valid) {
+        (Selection::Range(_), None) => on_full_block(state, 0, xs),
+        (Selection::Range(_), Some(val)) => {
+            let bits = word_bits();
+            let full_chunks = xs.chunks_exact(bits);
+            let rem = full_chunks.remainder();
+            let mut base = 0usize;
+            for block in full_chunks {
+                let w = val.word_at(range_start.saturating_add(base));
+                if w == u64::MAX {
+                    on_full_block(state, base, block)?;
+                } else {
+                    let mut m = w;
+                    while m != 0 {
+                        let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        if let Some(&v) = block.get(tz) {
+                            on_one(state, base.saturating_add(tz), v)?;
+                        }
+                    }
+                }
+                base = base.saturating_add(bits);
+            }
+            if !rem.is_empty() {
+                let w = val.word_at(range_start.saturating_add(base)) & tail_mask(rem.len());
+                let mut m = w;
+                while m != 0 {
+                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                    m &= m.wrapping_sub(1);
+                    if let Some(&v) = rem.get(tz) {
+                        on_one(state, base.saturating_add(tz), v)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        (Selection::BitMask { words, .. }, valid_opt) => {
+            let bits = word_bits();
+            let mut base = 0usize;
+            for &sel_w in *words {
+                let Some(rem_n) = n.checked_sub(base).filter(|&r| r > 0) else {
+                    break;
+                };
+                if sel_w == 0 {
+                    base = base.saturating_add(bits);
+                    continue;
+                }
+                let w = match valid_opt {
+                    None => sel_w,
+                    Some(val) => sel_w & val.word_at(range_start.saturating_add(base)),
+                };
+                if w == 0 {
+                    base = base.saturating_add(bits);
+                    continue;
+                }
+                let take = rem_n.min(bits);
+                if let Some(block) = xs.get(base..base.saturating_add(take)) {
+                    if take == bits && w == u64::MAX {
+                        on_full_block(state, base, block)?;
+                    } else {
+                        let mut m = w;
+                        while m != 0 {
+                            let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                            m &= m.wrapping_sub(1);
+                            if let Some(&v) = block.get(tz) {
+                                on_one(state, base.saturating_add(tz), v)?;
+                            }
+                        }
+                    }
+                }
+                base = base.saturating_add(bits);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Visits every selected row index in `sel` in ascending order, skipping all-zero 64-row words.
+#[inline(always)]
+fn visit_selected_rows(sel: &Selection<'_>, mut f: impl FnMut(usize) -> Result<()>) -> Result<()> {
+    match sel {
+        Selection::Range(range) => {
+            for i in range.clone() {
+                f(i)?;
+            }
+        }
+        Selection::BitMask { range, words } => {
+            let bits = word_bits();
+            let mut base = 0usize;
+            for &w in *words {
+                let mut m = w;
+                while m != 0 {
+                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                    m &= m.wrapping_sub(1);
+                    f(range.start.saturating_add(base).saturating_add(tz))?;
+                }
+                base = base.saturating_add(bits);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Context for folding a typed contiguous slice over a granule selection.
+#[derive(Clone, Copy)]
+struct SliceCtx<'a, T> {
+    xs: &'a [T],
+    range_start: usize,
+    valid: Option<&'a Valid>,
+    sel: &'a Selection<'a>,
+    summary: Option<&'a Summary>,
+    max_n: usize,
+}
+
+/// Folds `ctx.xs: &[i64]` into `sum` (and optional `avg_magnitude`) using 8-wide SIMD when
+/// granule `[lo, hi]` bounds prove zero possibility of intermediate `i64` overflow, falling back
+/// to exact per-row `fold_int` otherwise (still skipping empty 64-row blocks).
+fn fold_sum_int_simd(
+    sum: &mut SumState,
+    mut avg_magnitude: Option<&mut u128>,
+    ctx: SliceCtx<'_, i64>,
+) -> Result<()> {
+    let SliceCtx {
+        xs,
+        range_start,
+        valid,
+        sel,
+        summary,
+        max_n,
+    } = ctx;
+    if let (
+        false,
+        Some(ExactInt::Exact(cur)),
+        Some(Summary {
+            min: Some(Cell::Int(lo)),
+            max: Some(Cell::Int(hi)),
+            ..
+        }),
+    ) = (sum.any_real, sum.in_order, summary)
+    {
+        let (lo, hi) = (*lo, *hi);
+        if safe_int_bounds(cur, lo, hi, max_n) {
+            let mut state = (0i64, 0i64, 0usize);
+            let mixed_sign = lo < 0 && hi > 0;
+            if mixed_sign {
+                visit_masked_slice(
+                    xs,
+                    range_start,
+                    valid,
+                    sel,
+                    &mut state,
+                    |st, _, block| {
+                        let (s, p) = simd_sum_and_pos_i64_slice(block);
+                        st.0 = st.0.wrapping_add(s);
+                        st.1 = st.1.wrapping_add(p);
+                        st.2 = st.2.saturating_add(block.len());
+                        Ok(())
+                    },
+                    |st, _, x| {
+                        st.0 = st.0.wrapping_add(x);
+                        st.1 = st.1.wrapping_add(x.max(0));
+                        st.2 = st.2.saturating_add(1);
+                        Ok(())
+                    },
+                )?;
+            } else {
+                visit_masked_slice(
+                    xs,
+                    range_start,
+                    valid,
+                    sel,
+                    &mut state,
+                    |st, _, block| {
+                        st.0 = st.0.wrapping_add(simd_sum_i64_slice(block));
+                        st.2 = st.2.saturating_add(block.len());
+                        Ok(())
+                    },
+                    |st, _, x| {
+                        st.0 = st.0.wrapping_add(x);
+                        st.2 = st.2.saturating_add(1);
+                        Ok(())
+                    },
+                )?;
+            }
+            let (local_sum, local_pos, local_count) = state;
+            if local_count == 0 {
+                return Ok(());
+            }
+            let (pos_add, neg_add) = if mixed_sign {
+                let p = u128::from(local_pos.unsigned_abs());
+                let n = i128::from(local_pos)
+                    .checked_sub(i128::from(local_sum))
+                    .map_or(0u128, i128::unsigned_abs);
+                (p, n)
+            } else if lo >= 0 {
+                (u128::from(local_sum.unsigned_abs()), 0u128)
+            } else {
+                (0u128, u128::from(local_sum.unsigned_abs()))
+            };
+            let next_cur = i64::try_from(
+                i128::from(cur)
+                    .checked_add(i128::from(local_sum))
+                    .ok_or_else(overflow)?,
+            )
+            .map_err(|_| overflow())?;
+            let n_u64 = u64::try_from(local_count).map_err(|_| overflow())?;
+            if let Some(mag) = avg_magnitude.as_mut() {
+                let total_mag = pos_add.checked_add(neg_add).ok_or_else(overflow)?;
+                **mag = mag.checked_add(total_mag).ok_or_else(overflow)?;
+            }
+            sum.ints = sum
+                .ints
+                .checked_add(i128::from(local_sum))
+                .ok_or_else(overflow)?;
+            sum.numbers = sum.numbers.checked_add(n_u64).ok_or_else(overflow)?;
+            sum.pos_sum = sum.pos_sum.saturating_add(pos_add);
+            sum.neg_sum = sum.neg_sum.saturating_add(neg_add);
+            sum.in_order = Some(ExactInt::Exact(next_cur));
+            return Ok(());
+        }
+    }
+    let mut st = (sum, avg_magnitude);
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        &mut st,
+        |(sum, mag), _, block| {
+            for &x in block {
+                if let Some(m) = mag.as_mut() {
+                    **m = m
+                        .checked_add(u128::from(x.unsigned_abs()))
+                        .ok_or_else(overflow)?;
+                }
+                sum.fold_int(x)?;
+            }
+            Ok(())
+        },
+        |(sum, mag), _, x| {
+            if let Some(m) = mag.as_mut() {
+                **m = m
+                    .checked_add(u128::from(x.unsigned_abs()))
+                    .ok_or_else(overflow)?;
+            }
+            sum.fold_int(x)
+        },
+    )
+}
+
+/// Folds `xs: &[f64]` into `sum` (`RealSums::Exact`) using 4-wide error-free TwoSum when
+/// granule bounds prove no overflow and every second-order error `e2` is identically zero;
+/// falls back seamlessly to `ExactSum::add` otherwise.
+fn fold_exact_real_simd(
+    sum: &mut SumState,
+    xs: &[f64],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    summary: Option<&Summary>,
+    max_n: usize,
+) -> Result<()> {
+    let finite_bound = match summary {
+        Some(Summary {
+            min: Some(Cell::Real(lo)),
+            max: Some(Cell::Real(hi)),
+            ..
+        }) if lo.is_finite() && hi.is_finite() => {
+            let max_abs = lo.abs().max(hi.abs());
+            let span = (max_n as f64) * 2.0 + 2.0;
+            max_abs.is_finite() && (span * max_abs) < EXACT_CARRY_UNIT
+        }
+        _ => false,
+    };
+    if finite_bound {
+        let mut st = ([0.0f64; 4], [0.0f64; 4], [0u64; 4], 0usize);
+        visit_masked_slice(
+            xs,
+            range_start,
+            valid,
+            sel,
+            &mut st,
+            |(s, c1, any_e2, cnt), _, block| {
+                simd_two_sum_f64_slice(block, s, c1, any_e2);
+                *cnt = cnt.saturating_add(block.len());
+                Ok(())
+            },
+            |(s, c1, any_e2, cnt), _, x| {
+                let [s0, ..] = s;
+                let [c0, ..] = c1;
+                let [e0, ..] = any_e2;
+                two_sum_lane(s0, c0, e0, x);
+                *cnt = cnt.saturating_add(1);
+                Ok(())
+            },
+        )?;
+        let (s, c1, any_e2, local_count) = st;
+        if local_count == 0 {
+            return Ok(());
+        }
+        let [e0, e1, e2, e3] = any_e2;
+        if (e0 | e1 | e2 | e3) == 0
+            && s.iter().all(|v| v.is_finite())
+            && c1.iter().all(|v| v.is_finite())
+        {
+            for (&sv, &cv) in s.iter().zip(&c1) {
+                if sv != 0.0 {
+                    sum.reals.add(sv).map_err(exact)?;
+                }
+                if cv != 0.0 {
+                    sum.reals.add(cv).map_err(exact)?;
+                }
+            }
+            let n_u64 = u64::try_from(local_count).map_err(|_| overflow())?;
+            sum.any_real = true;
+            sum.numbers = sum.numbers.checked_add(n_u64).ok_or_else(overflow)?;
+            if matches!(sum.in_order, Some(ExactInt::Overflowed)) {
+                sum.in_order = Some(ExactInt::Exact(0));
+            }
+            return Ok(());
+        }
+    }
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        sum,
+        |sum, _, block| {
+            for &x in block {
+                sum.fold_real(x)?;
+            }
+            Ok(())
+        },
+        |sum, _, x| sum.fold_real(x),
+    )
+}
+
+/// Folds `xs: &[i64]` into `KbnSum` (`RealSums::Serial`) using 8-wide SIMD when `safe_int_bounds`
+/// proves zero overflow across the granule, else exact row-order `KbnSum::step_int`.
+fn fold_kbn_sum_int_simd(
+    kbn: &mut KbnSum,
+    xs: &[i64],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    summary: Option<&Summary>,
+    max_n: usize,
+) -> Result<()> {
+    let cur_opt = match kbn.kind {
+        KbnSumKind::Empty => Some(0i64),
+        KbnSumKind::Int(x) => Some(x),
+        KbnSumKind::Float { .. } | KbnSumKind::Poisoned { .. } => None,
+    };
+    if let (
+        Some(cur),
+        Some(Summary {
+            min: Some(Cell::Int(lo)),
+            max: Some(Cell::Int(hi)),
+            ..
+        }),
+    ) = (cur_opt, summary)
+    {
+        if safe_int_bounds(cur, *lo, *hi, max_n) {
+            let mut st = (0i64, 0usize);
+            visit_masked_slice(
+                xs,
+                range_start,
+                valid,
+                sel,
+                &mut st,
+                |(ls, lc), _, block| {
+                    *ls = ls.wrapping_add(simd_sum_i64_slice(block));
+                    *lc = lc.saturating_add(block.len());
+                    Ok(())
+                },
+                |(ls, lc), _, x| {
+                    *ls = ls.wrapping_add(x);
+                    *lc = lc.saturating_add(1);
+                    Ok(())
+                },
+            )?;
+            let (local_sum, local_count) = st;
+            if local_count > 0 {
+                let next = i64::try_from(
+                    i128::from(cur)
+                        .checked_add(i128::from(local_sum))
+                        .ok_or_else(overflow)?,
+                )
+                .map_err(|_| overflow())?;
+                let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
+                kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
+                kbn.kind = KbnSumKind::Int(next);
+            }
+            return Ok(());
+        }
+    }
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        kbn,
+        |kbn, _, block| {
+            for &x in block {
+                kbn.step_int(x)?;
+            }
+            Ok(())
+        },
+        |kbn, _, x| kbn.step_int(x),
+    )
+}
+
+/// Folds `xs: &[i64]` into `KbnAvg` (`RealSums::Serial`) using 8-wide SIMD when every running
+/// integer sum stays strictly below `KBN_EXACT_INTEGER_LIMIT` (`2^52`), where binary64 addition
+/// is provably exact (`corr == 0.0` at every step).
+fn fold_kbn_avg_int_simd(
+    kbn: &mut KbnAvg,
+    xs: &[i64],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    summary: Option<&Summary>,
+    max_n: usize,
+) -> Result<()> {
+    let neg_zero_bits = (-0.0f64).to_bits();
+    let exact_int_state = !kbn.poisoned
+        && kbn.err == 0.0
+        && kbn.sum.is_finite()
+        && kbn.sum.to_bits() != neg_zero_bits
+        && kbn.sum.fract() == 0.0;
+    if exact_int_state {
+        if let (
+            Some(cur_i),
+            Some(Summary {
+                min: Some(Cell::Int(lo)),
+                max: Some(Cell::Int(hi)),
+                ..
+            }),
+        ) = (whole(kbn.sum).and_then(|w| i64::try_from(w).ok()), summary)
+        {
+            let max_abs = lo.unsigned_abs().max(hi.unsigned_abs());
+            let within_exact = u128::try_from(max_n)
+                .ok()
+                .and_then(|n| n.checked_mul(u128::from(max_abs)))
+                .and_then(|span| span.checked_add(u128::from(cur_i.unsigned_abs())))
+                .is_some_and(|bound| bound < u128::from(KBN_EXACT_INTEGER_LIMIT));
+            if within_exact {
+                let mut st = (0i64, 0usize);
+                visit_masked_slice(
+                    xs,
+                    range_start,
+                    valid,
+                    sel,
+                    &mut st,
+                    |(ls, lc), _, block| {
+                        *ls = ls.wrapping_add(simd_sum_i64_slice(block));
+                        *lc = lc.saturating_add(block.len());
+                        Ok(())
+                    },
+                    |(ls, lc), _, x| {
+                        *ls = ls.wrapping_add(x);
+                        *lc = lc.saturating_add(1);
+                        Ok(())
+                    },
+                )?;
+                let (local_sum, local_count) = st;
+                if local_count > 0 {
+                    let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
+                    kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
+                    kbn.sum = cur_i.wrapping_add(local_sum) as f64;
+                }
+                return Ok(());
+            }
+        }
+    }
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        kbn,
+        |kbn, _, block| {
+            for &x in block {
+                kbn.step_int(x)?;
+            }
+            Ok(())
+        },
+        |kbn, _, x| kbn.step_int(x),
+    )
+}
+
+/// Branchless KBN step over a finite `f64` where `s + r` is proven finite (bit-identical to
+/// `kbn_step_f64` with `is_nan`/`is_finite` branches hoisted out of the loop).
+#[inline(always)]
+fn kbn_step_finite(s: &mut f64, err: &mut f64, r: f64) {
+    let prev = *s;
+    let t = prev + r;
+    let corr = if prev.abs() > r.abs() {
+        (prev - t) + r
+    } else {
+        (r - t) + prev
+    };
+    *err += corr;
+    *s = t;
+}
+
+/// Folds `xs: &[f64]` into `KbnSum` in exact row order, hoisting `KbnSumKind`/`is_finite`
+/// checks out of the inner loop whenever granule bounds prove every partial sum stays finite.
+fn fold_kbn_sum_real_simd(
+    kbn: &mut KbnSum,
+    xs: &[f64],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    summary: Option<&Summary>,
+    max_n: usize,
+) -> Result<()> {
+    let init = match kbn.kind {
+        KbnSumKind::Empty => Some((0.0f64, 0.0f64)),
+        KbnSumKind::Int(prev) => Some(kbn_split_int(prev)),
+        KbnSumKind::Float { sum, err, .. } if sum.is_finite() => Some((sum, err)),
+        KbnSumKind::Float { .. } | KbnSumKind::Poisoned { .. } => None,
+    };
+    if let (
+        Some((s, err)),
+        Some(Summary {
+            min: Some(Cell::Real(lo)),
+            max: Some(Cell::Real(hi)),
+            ..
+        }),
+    ) = (init, summary)
+    {
+        if lo.is_finite() && hi.is_finite() {
+            let max_abs = lo.abs().max(hi.abs());
+            let bound = s.abs() + (max_n as f64) * max_abs;
+            if bound.is_finite() && bound < f64::MAX * 0.5 {
+                let mut st = (s, err, 0usize);
+                visit_masked_slice(
+                    xs,
+                    range_start,
+                    valid,
+                    sel,
+                    &mut st,
+                    |(sv, ev, lc), _, block| {
+                        for &r in block {
+                            kbn_step_finite(sv, ev, r);
+                        }
+                        *lc = lc.saturating_add(block.len());
+                        Ok(())
+                    },
+                    |(sv, ev, lc), _, r| {
+                        kbn_step_finite(sv, ev, r);
+                        *lc = lc.saturating_add(1);
+                        Ok(())
+                    },
+                )?;
+                let (s_fin, err_fin, local_count) = st;
+                if local_count > 0 {
+                    let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
+                    kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
+                    kbn.kind = KbnSumKind::Float {
+                        sum: s_fin,
+                        err: err_fin,
+                        ovrfl: false,
+                    };
+                }
+                return Ok(());
+            }
+        }
+    }
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        kbn,
+        |kbn, _, block| {
+            for &x in block {
+                kbn.step_real(x)?;
+            }
+            Ok(())
+        },
+        |kbn, _, x| kbn.step_real(x),
+    )
+}
+
+/// Folds `xs: &[f64]` into `KbnAvg` in exact row order with finite-bound branch hoisting.
+fn fold_kbn_avg_real_simd(
+    kbn: &mut KbnAvg,
+    xs: &[f64],
+    range_start: usize,
+    valid: Option<&Valid>,
+    sel: &Selection<'_>,
+    summary: Option<&Summary>,
+    max_n: usize,
+) -> Result<()> {
+    if !kbn.poisoned && kbn.sum.is_finite() {
+        if let Some(Summary {
+            min: Some(Cell::Real(lo)),
+            max: Some(Cell::Real(hi)),
+            ..
+        }) = summary
+        {
+            if lo.is_finite() && hi.is_finite() {
+                let max_abs = lo.abs().max(hi.abs());
+                let bound = kbn.sum.abs() + (max_n as f64) * max_abs;
+                if bound.is_finite() && bound < f64::MAX * 0.5 {
+                    let mut st = (kbn.sum, kbn.err, 0usize);
+                    visit_masked_slice(
+                        xs,
+                        range_start,
+                        valid,
+                        sel,
+                        &mut st,
+                        |(sv, ev, lc), _, block| {
+                            for &r in block {
+                                kbn_step_finite(sv, ev, r);
+                            }
+                            *lc = lc.saturating_add(block.len());
+                            Ok(())
+                        },
+                        |(sv, ev, lc), _, r| {
+                            kbn_step_finite(sv, ev, r);
+                            *lc = lc.saturating_add(1);
+                            Ok(())
+                        },
+                    )?;
+                    let (s_fin, err_fin, local_count) = st;
+                    if local_count > 0 {
+                        let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
+                        kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
+                        kbn.sum = s_fin;
+                        kbn.err = err_fin;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    visit_masked_slice(
+        xs,
+        range_start,
+        valid,
+        sel,
+        kbn,
+        |kbn, _, block| {
+            for &x in block {
+                kbn.step_real(x)?;
+            }
+            Ok(())
+        },
+        |kbn, _, x| kbn.step_real(x),
+    )
+}
+
 #[inline(always)]
 fn cmp_int_when(op: CmpOp, x: i64, value: i64) -> bool {
     match op {
@@ -3730,151 +5046,267 @@ fn cmp_int_when(op: CmpOp, x: i64, value: i64) -> bool {
     }
 }
 
+#[inline(always)]
+fn eval_when_int(when: When, w: i64) -> bool {
+    match when {
+        When::Truthy(_) => w != 0,
+        When::Compare { op, value, .. } => cmp_int_when(op, w, value),
+    }
+}
+
+/// 8-wide lane-unrolled count of rows in `ws` matching `pred`.
+#[inline(always)]
+fn simd_count_pred_i64(ws: &[i64], pred: impl Fn(i64) -> bool) -> usize {
+    let mut c = [0usize; 8];
+    let (chunks, rem) = ws.as_chunks::<8>();
+    for &[x0, x1, x2, x3, x4, x5, x6, x7] in chunks {
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = &mut c;
+        *c0 = c0.saturating_add(usize::from(pred(x0)));
+        *c1 = c1.saturating_add(usize::from(pred(x1)));
+        *c2 = c2.saturating_add(usize::from(pred(x2)));
+        *c3 = c3.saturating_add(usize::from(pred(x3)));
+        *c4 = c4.saturating_add(usize::from(pred(x4)));
+        *c5 = c5.saturating_add(usize::from(pred(x5)));
+        *c6 = c6.saturating_add(usize::from(pred(x6)));
+        *c7 = c7.saturating_add(usize::from(pred(x7)));
+    }
+    let mut total = c.into_iter().fold(0usize, usize::saturating_add);
+    for &x in rem {
+        total = total.saturating_add(usize::from(pred(x)));
+    }
+    total
+}
+
 fn count_when_int(ws: &[i64], when: When) -> usize {
     match when {
-        When::Truthy(_) => ws
-            .iter()
-            .fold(0usize, |n, &x| n.saturating_add(usize::from(x != 0))),
+        When::Truthy(_) => simd_count_pred_i64(ws, |x| x != 0),
         When::Compare { op, value, .. } => match op {
-            CmpOp::Lt => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x < value))),
-            CmpOp::Le => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x <= value))),
-            CmpOp::Eq => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x == value))),
-            CmpOp::Ne => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x != value))),
-            CmpOp::Gt => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x > value))),
-            CmpOp::Ge => ws
-                .iter()
-                .fold(0usize, |n, &x| n.saturating_add(usize::from(x >= value))),
+            CmpOp::Lt => simd_count_pred_i64(ws, |x| x < value),
+            CmpOp::Le => simd_count_pred_i64(ws, |x| x <= value),
+            CmpOp::Eq => simd_count_pred_i64(ws, |x| x == value),
+            CmpOp::Ne => simd_count_pred_i64(ws, |x| x != value),
+            CmpOp::Gt => simd_count_pred_i64(ws, |x| x > value),
+            CmpOp::Ge => simd_count_pred_i64(ws, |x| x >= value),
         },
     }
 }
 
-/// Folds a single ungrouped `SUM(CASE ...)` over `sel` using typed column slices when the `WHEN`
-/// and `THEN`/`ELSE` arms are non-null `Int`/`Real` columns, falling back to `case_value`.
+/// Folds a single ungrouped `SUM(CASE ...)` over `sel` using contiguous typed column slices
+/// when the `WHEN` and `THEN`/`ELSE` arms are non-null `Int`/`Real` columns, falling back to
+/// `case_value`. Returns `true` when a contiguous typed path ran.
 fn fold_case_ungrouped(
     acc: &mut Acc,
     k: Case,
     g: &Granule,
     sel: &Selection<'_>,
     at: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let when_col = match k.when {
         When::Truthy(c) | When::Compare { column: c, .. } => c,
     };
-    if let Selection::Range(range) = sel {
-        if let Some(wv) = g.column(when_col) {
-            if wv.valid.is_none() {
-                if let Data::Int(ws_all) = &wv.data {
-                    if let Some(ws) = ws_all.get(range.clone()) {
-                        match (k.then, k.otherwise) {
-                            (Arm::Integer(a), Arm::Integer(b)) => {
-                                let hits = count_when_int(ws, k.when);
-                                let misses = ws.len().saturating_sub(hits);
-                                let fast_done = match acc {
-                                    Acc::SumInOrder(kbn) => {
-                                        kbn.try_add_int_counts(hits, misses, a, b)?
-                                    }
-                                    Acc::Sum(sum) => sum.try_add_int_counts(hits, misses, a, b)?,
-                                    _ => false,
-                                };
-                                if fast_done {
-                                    return Ok(());
-                                }
-                                for &w in ws {
-                                    let holds = match k.when {
-                                        When::Truthy(_) => w != 0,
-                                        When::Compare { op, value, .. } => {
-                                            cmp_int_when(op, w, value)
-                                        }
-                                    };
-                                    let val = if holds { a } else { b };
+    let range = sel.range();
+    if let Some(wv) = g.column(when_col).filter(|v| v.all_valid()) {
+        if let Some(ws_all) = wv.as_i64_slice() {
+            if let Some(ws) = ws_all.get(range.clone()) {
+                match (k.then, k.otherwise) {
+                    (Arm::Integer(a), Arm::Integer(b)) => {
+                        let mut st = (0usize, 0usize);
+                        visit_masked_slice(
+                            ws,
+                            range.start,
+                            None,
+                            sel,
+                            &mut st,
+                            |(hits, total_rows), _, block| {
+                                *hits = hits.saturating_add(count_when_int(block, k.when));
+                                *total_rows = total_rows.saturating_add(block.len());
+                                Ok(())
+                            },
+                            |(hits, total_rows), _, w| {
+                                *hits = hits.saturating_add(usize::from(eval_when_int(k.when, w)));
+                                *total_rows = total_rows.saturating_add(1);
+                                Ok(())
+                            },
+                        )?;
+                        let (hits, total_rows) = st;
+                        let misses = total_rows.saturating_sub(hits);
+                        let fast_done = match acc {
+                            Acc::SumInOrder(kbn) => kbn.try_add_int_counts(hits, misses, a, b)?,
+                            Acc::Sum(sum) => sum.try_add_int_counts(hits, misses, a, b)?,
+                            _ => false,
+                        };
+                        if fast_done {
+                            return Ok(true);
+                        }
+                        visit_masked_slice(
+                            ws,
+                            range.start,
+                            None,
+                            sel,
+                            acc,
+                            |acc, _, block| {
+                                for &w in block {
+                                    let val = if eval_when_int(k.when, w) { a } else { b };
                                     match acc {
                                         Acc::SumInOrder(kbn) => kbn.step_int(val)?,
                                         Acc::Sum(sum) => sum.fold_int(val)?,
                                         _ => acc.fold(&Cell::Int(val), at)?,
                                     }
                                 }
-                                return Ok(());
-                            }
-                            (Arm::Column(tc), Arm::Integer(b)) => {
-                                if let Some(tv) = g.column(tc).filter(|v| v.valid.is_none()) {
-                                    match &tv.data {
-                                        Data::Real(rs_all) => {
-                                            if let Some(rs) = rs_all.get(range.clone()) {
-                                                fold_case_int_when_real_then(
-                                                    acc, k.when, ws, rs, b, true,
-                                                )?;
-                                                return Ok(());
-                                            }
-                                        }
-                                        Data::Int(is_all) => {
-                                            if let Some(is) = is_all.get(range.clone()) {
-                                                fold_case_int_when_int_then(
-                                                    acc, k.when, ws, is, b, true,
-                                                )?;
-                                                return Ok(());
-                                            }
-                                        }
-                                        _ => {}
-                                    }
+                                Ok(())
+                            },
+                            |acc, _, w| {
+                                let val = if eval_when_int(k.when, w) { a } else { b };
+                                match acc {
+                                    Acc::SumInOrder(kbn) => kbn.step_int(val),
+                                    Acc::Sum(sum) => sum.fold_int(val),
+                                    _ => acc.fold(&Cell::Int(val), at),
+                                }
+                            },
+                        )?;
+                        return Ok(true);
+                    }
+                    (Arm::Column(tc), Arm::Integer(b)) => {
+                        if let Some(tv) = g.column(tc).filter(|v| v.all_valid()) {
+                            if let Some(rs_all) = tv.as_f64_slice() {
+                                if let Some(rs) = rs_all.get(range) {
+                                    fold_case_int_when_real_then_sel(
+                                        acc, k.when, ws, rs, b, true, sel,
+                                    )?;
+                                    return Ok(true);
+                                }
+                            } else if let Some(is_all) = tv.as_i64_slice() {
+                                if let Some(is) = is_all.get(range) {
+                                    fold_case_int_when_int_then_sel(
+                                        acc, k.when, ws, is, b, true, sel,
+                                    )?;
+                                    return Ok(true);
                                 }
                             }
-                            (Arm::Integer(a), Arm::Column(oc)) => {
-                                if let Some(ov) = g.column(oc).filter(|v| v.valid.is_none()) {
-                                    match &ov.data {
-                                        Data::Real(rs_all) => {
-                                            if let Some(rs) = rs_all.get(range.clone()) {
-                                                fold_case_int_when_real_then(
-                                                    acc, k.when, ws, rs, a, false,
-                                                )?;
-                                                return Ok(());
-                                            }
-                                        }
-                                        Data::Int(is_all) => {
-                                            if let Some(is) = is_all.get(range.clone()) {
-                                                fold_case_int_when_int_then(
-                                                    acc, k.when, ws, is, a, false,
-                                                )?;
-                                                return Ok(());
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            (Arm::Column(_), Arm::Column(_)) => {}
                         }
                     }
+                    (Arm::Integer(a), Arm::Column(oc)) => {
+                        if let Some(ov) = g.column(oc).filter(|v| v.all_valid()) {
+                            if let Some(rs_all) = ov.as_f64_slice() {
+                                if let Some(rs) = rs_all.get(range) {
+                                    fold_case_int_when_real_then_sel(
+                                        acc, k.when, ws, rs, a, false, sel,
+                                    )?;
+                                    return Ok(true);
+                                }
+                            } else if let Some(is_all) = ov.as_i64_slice() {
+                                if let Some(is) = is_all.get(range) {
+                                    fold_case_int_when_int_then_sel(
+                                        acc, k.when, ws, is, a, false, sel,
+                                    )?;
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                    (Arm::Column(_), Arm::Column(_)) => {}
                 }
             }
         }
     }
     let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
-    match sel {
-        Selection::Range(range) => {
-            for i in range.clone() {
-                acc.fold(&case_value(k, |c| g.cell(c, i))?, pos(i))?;
-            }
-        }
-        Selection::Mask { range, mask } => {
-            for (off, &keep) in mask.iter().enumerate() {
-                if keep {
-                    let i = range.start.saturating_add(off);
-                    acc.fold(&case_value(k, |c| g.cell(c, i))?, pos(i))?;
+    visit_selected_rows(sel, |i| acc.fold(&case_value(k, |c| g.cell(c, i))?, pos(i)))?;
+    Ok(false)
+}
+
+fn fold_case_int_when_real_then_sel(
+    acc: &mut Acc,
+    when: When,
+    ws: &[i64],
+    rs: &[f64],
+    int_arm: i64,
+    col_on_true: bool,
+    sel: &Selection<'_>,
+) -> Result<()> {
+    let range_start = sel.range().start;
+    visit_masked_slice(
+        ws,
+        range_start,
+        None,
+        sel,
+        acc,
+        |acc, base, block| {
+            let Some(r_block) = rs.get(base..base.saturating_add(block.len())) else {
+                return Ok(());
+            };
+            fold_case_int_when_real_then(acc, when, block, r_block, int_arm, col_on_true)
+        },
+        |acc, off, w| {
+            let Some(&r) = rs.get(off) else {
+                return Ok(());
+            };
+            let holds = eval_when_int(when, w);
+            match acc {
+                Acc::SumInOrder(kbn) => {
+                    if holds == col_on_true {
+                        kbn.step_real(r)
+                    } else {
+                        kbn.step_int(int_arm)
+                    }
+                }
+                Acc::Sum(sum) => {
+                    if holds == col_on_true {
+                        sum.fold_real(r)
+                    } else {
+                        sum.fold_int(int_arm)
+                    }
+                }
+                _ => {
+                    let cell = if holds == col_on_true {
+                        Cell::Real(r)
+                    } else {
+                        Cell::Int(int_arm)
+                    };
+                    acc.fold(&cell, 0)
                 }
             }
-        }
-    }
-    Ok(())
+        },
+    )
+}
+
+fn fold_case_int_when_int_then_sel(
+    acc: &mut Acc,
+    when: When,
+    ws: &[i64],
+    is: &[i64],
+    int_arm: i64,
+    col_on_true: bool,
+    sel: &Selection<'_>,
+) -> Result<()> {
+    let range_start = sel.range().start;
+    visit_masked_slice(
+        ws,
+        range_start,
+        None,
+        sel,
+        acc,
+        |acc, base, block| {
+            let Some(i_block) = is.get(base..base.saturating_add(block.len())) else {
+                return Ok(());
+            };
+            fold_case_int_when_int_then(acc, when, block, i_block, int_arm, col_on_true)
+        },
+        |acc, off, w| {
+            let Some(&x) = is.get(off) else {
+                return Ok(());
+            };
+            let val = if eval_when_int(when, w) == col_on_true {
+                x
+            } else {
+                int_arm
+            };
+            match acc {
+                Acc::SumInOrder(kbn) => kbn.step_int(val),
+                Acc::Sum(sum) => sum.fold_int(val),
+                _ => acc.fold(&Cell::Int(val), 0),
+            }
+        },
+    )
 }
 
 fn fold_case_int_when_real_then(
@@ -3974,7 +5406,8 @@ fn fold_case_int_when_int_then(
 }
 
 /// Folds all aggregates of an ungrouped query (`q.group.is_empty()`) over one granule: resolves
-/// the global accumulator ONCE per granule and folds typed slices directly in exact row order.
+/// the global accumulator ONCE per granule and folds contiguous typed slices directly with
+/// 4-wide/8-wide safe SIMD kernels in exact row order. Returns `true` if any SIMD kernel ran.
 fn fold_ungrouped(
     q: &Query,
     g: &Granule,
@@ -3983,19 +5416,17 @@ fn fold_ungrouped(
     at: u64,
     p: &mut Partial,
     charge: &mut Charge<'_>,
-) -> Result<()> {
-    let first_row = match sel {
-        Selection::Range(r) => r.start,
-        Selection::Mask { range, mask } => range
-            .start
-            .saturating_add(mask.iter().position(|&b| b).unwrap_or(0)),
-    };
+) -> Result<bool> {
+    let first_row = sel.first_row();
     let first_pos = at.saturating_add(u64::try_from(first_row).unwrap_or(u64::MAX));
     let accs = ungrouped(q, p, first_pos, charge)?;
+    let mut used_simd = false;
     for (acc, &a) in accs.iter_mut().zip(&q.aggs) {
-        fold_ungrouped_agg(acc, a, g, sel, selected, at)?;
+        if fold_ungrouped_agg(acc, a, g, sel, selected, at)? {
+            used_simd = true;
+        }
     }
-    Ok(())
+    Ok(used_simd)
 }
 
 fn fold_ungrouped_agg(
@@ -4005,7 +5436,7 @@ fn fold_ungrouped_agg(
     sel: &Selection<'_>,
     selected: usize,
     at: u64,
-) -> Result<()> {
+) -> Result<bool> {
     match a {
         Agg::Count => {
             if let Acc::Count(n) = acc {
@@ -4013,7 +5444,7 @@ fn fold_ungrouped_agg(
                     .checked_add(u64::try_from(selected).map_err(|_| overflow())?)
                     .ok_or_else(overflow)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         Agg::SumCase(k) | Agg::SumCaseInOrder(k) => {
             return fold_case_ungrouped(acc, k, g, sel, at);
@@ -4021,11 +5452,16 @@ fn fold_ungrouped_agg(
         _ => {}
     }
     let Some(c) = a.col() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(v) = g.column(c) else {
-        return Ok(());
+        return Ok(false);
     };
+    let summary = g.summary(c);
+    // All-NULL granule shortcut in O(1): COUNT(col)/SUM/AVG/MIN/MAX all ignore NULLs.
+    if summary.is_some_and(|s| s.nulls >= g.rows) {
+        return Ok(v.as_i64_slice().is_some() || v.as_f64_slice().is_some());
+    }
     let range = sel.range();
     let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
     match (acc, &v.data) {
@@ -4033,388 +5469,233 @@ fn fold_ungrouped_agg(
             let k = match (&v.valid, sel) {
                 (None, _) => selected,
                 (Some(_), Selection::Range(r)) if r.start == 0 && r.end == g.rows => {
-                    g.summary(c).map_or(0, |s| g.rows.saturating_sub(s.nulls))
+                    summary.map_or(0, |s| g.rows.saturating_sub(s.nulls))
                 }
-                (Some(valid), Selection::Range(r)) => valid.get(r.clone()).map_or(0, |vs| {
-                    vs.iter()
-                        .fold(0usize, |acc, &ok| acc.saturating_add(usize::from(ok)))
-                }),
-                (Some(valid), Selection::Mask { range: r, mask }) => {
-                    valid.get(r.clone()).map_or(0, |vs| {
-                        mask.iter().zip(vs).fold(0usize, |acc, (&s, &ok)| {
-                            acc.saturating_add(usize::from(s && ok))
-                        })
-                    })
+                (Some(valid), Selection::Range(r)) => valid.count_ones_in(r.clone()),
+                (Some(valid), Selection::BitMask { range: r, words }) => {
+                    let bits = word_bits();
+                    let mut ones = 0usize;
+                    for (wi, &sw) in words.iter().enumerate() {
+                        if sw != 0 {
+                            let vw = valid.word_at(r.start.saturating_add(wi.saturating_mul(bits)));
+                            ones = ones.saturating_add(
+                                usize::try_from((sw & vw).count_ones()).unwrap_or(0),
+                            );
+                        }
+                    }
+                    ones
                 }
             };
             *n = n
                 .checked_add(u64::try_from(k).map_err(|_| overflow())?)
                 .ok_or_else(overflow)?;
+            return Ok(true);
         }
         (Acc::SumInOrder(kbn), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            kbn.step_real(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    kbn.step_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                kbn.step_real(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    kbn.step_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_kbn_sum_real_simd(
+                    kbn,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::SumInOrder(kbn), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            kbn.step_int(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    kbn.step_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                kbn.step_int(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    kbn.step_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_kbn_sum_int_simd(
+                    kbn,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::AvgInOrder(kbn), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            kbn.step_real(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    kbn.step_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                kbn.step_real(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    kbn.step_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_kbn_avg_real_simd(
+                    kbn,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::AvgInOrder(kbn), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            kbn.step_int(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    kbn.step_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                kbn.step_int(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    kbn.step_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_kbn_avg_int_simd(
+                    kbn,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::Sum(sum), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            sum.fold_int(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    sum.fold_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                sum.fold_int(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    sum.fold_int(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_sum_int_simd(
+                    sum,
+                    None,
+                    SliceCtx {
+                        xs,
+                        range_start: range.start,
+                        valid: v.valid.as_ref(),
+                        sel,
+                        summary,
+                        max_n: selected,
+                    },
+                )?;
+                return Ok(true);
             }
         }
         (Acc::Sum(sum), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            sum.fold_real(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    sum.fold_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                sum.fold_real(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    sum.fold_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_exact_real_simd(
+                    sum,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::Sum(_), Data::Text { .. }) => {}
         (Acc::Avg { sum, magnitude }, Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                let mut add = |x: i64| -> Result<()> {
-                    *magnitude = magnitude
-                        .checked_add(u128::from(x.unsigned_abs()))
-                        .ok_or_else(overflow)?;
-                    sum.fold_int(x)
-                };
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            add(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    add(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                add(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    add(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_sum_int_simd(
+                    sum,
+                    Some(magnitude),
+                    SliceCtx {
+                        xs,
+                        range_start: range.start,
+                        valid: v.valid.as_ref(),
+                        sel,
+                        summary,
+                        max_n: selected,
+                    },
+                )?;
+                return Ok(true);
             }
         }
         (Acc::Avg { sum, .. }, Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                match (&v.valid, sel) {
-                    (None, Selection::Range(_)) => {
-                        for &x in xs {
-                            sum.fold_real(x)?;
-                        }
-                    }
-                    (Some(valid), Selection::Range(_)) => {
-                        if let Some(vs) = valid.get(range) {
-                            for (&x, &ok) in xs.iter().zip(vs) {
-                                if ok {
-                                    sum.fold_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                    (None, Selection::Mask { mask, .. }) => {
-                        for (&x, &keep) in xs.iter().zip(*mask) {
-                            if keep {
-                                sum.fold_real(x)?;
-                            }
-                        }
-                    }
-                    (Some(valid), Selection::Mask { mask, .. }) => {
-                        if let Some(vs) = valid.get(range) {
-                            for ((&x, &keep), &ok) in xs.iter().zip(*mask).zip(vs) {
-                                if keep && ok {
-                                    sum.fold_real(x)?;
-                                }
-                            }
-                        }
-                    }
-                }
+                fold_exact_real_simd(
+                    sum,
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    summary,
+                    selected,
+                )?;
+                return Ok(true);
             }
         }
         (Acc::Avg { .. }, Data::Text { .. }) => {}
-        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Int(xs)) if v.valid.is_none() => {
+        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Int(xs)) => {
             let want_min = matches!(acc, Acc::Min(_));
-            if let Some(xs) = xs.get(range.clone()) {
-                let mut best: Option<(i64, usize)> = None;
-                match sel {
-                    Selection::Range(_) => {
-                        if want_min {
-                            for (off, &x) in xs.iter().enumerate() {
-                                if best.is_none_or(|(b, _)| x < b) {
-                                    best = Some((x, range.start.saturating_add(off)));
-                                }
-                            }
-                        } else {
-                            for (off, &x) in xs.iter().enumerate() {
-                                if best.is_none_or(|(b, _)| x > b) {
-                                    best = Some((x, range.start.saturating_add(off)));
-                                }
-                            }
-                        }
+            if let (Selection::Range(r), Some(s)) = (sel, summary) {
+                if r.start == 0 && r.end == g.rows {
+                    if let Some(val) = if want_min { &s.min } else { &s.max } {
+                        acc.fold(val, at)?;
                     }
-                    Selection::Mask { mask, .. } => {
-                        if want_min {
-                            for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
-                                if keep && best.is_none_or(|(b, _)| x < b) {
-                                    best = Some((x, range.start.saturating_add(off)));
-                                }
-                            }
-                        } else {
-                            for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
-                                if keep && best.is_none_or(|(b, _)| x > b) {
-                                    best = Some((x, range.start.saturating_add(off)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some((val, idx)) = best {
-                    acc.fold(&Cell::Int(val), pos(idx))?;
+                    return Ok(true);
                 }
             }
+            if let Some(xs) = xs.get(range.clone()) {
+                let mut best: Option<i64> = None;
+                visit_masked_slice(
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    &mut best,
+                    |best, _, block| {
+                        if let Some(b) = simd_extreme_i64_slice(block, want_min) {
+                            *best = Some(match *best {
+                                None => b,
+                                Some(cur) if want_min => cur.min(b),
+                                Some(cur) => cur.max(b),
+                            });
+                        }
+                        Ok(())
+                    },
+                    |best, _, x| {
+                        *best = Some(match *best {
+                            None => x,
+                            Some(cur) if want_min => cur.min(x),
+                            Some(cur) => cur.max(x),
+                        });
+                        Ok(())
+                    },
+                )?;
+                if let Some(val) = best {
+                    acc.fold(&Cell::Int(val), pos(range.start))?;
+                }
+                return Ok(true);
+            }
         }
-        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Real(xs)) if v.valid.is_none() => {
-            let want = if matches!(acc, Acc::Min(_)) {
+        (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Real(xs)) => {
+            let want_min = matches!(acc, Acc::Min(_));
+            if let (Selection::Range(r), Some(s)) = (sel, summary) {
+                if r.start == 0 && r.end == g.rows {
+                    if let Some(val) = if want_min { &s.min } else { &s.max } {
+                        acc.fold(val, at)?;
+                    }
+                    return Ok(true);
+                }
+            }
+            let want = if want_min {
                 Ordering::Less
             } else {
                 Ordering::Greater
             };
             if let Some(xs) = xs.get(range.clone()) {
-                let mut best: Option<(f64, usize)> = None;
-                match sel {
-                    Selection::Range(_) => {
-                        for (off, &x) in xs.iter().enumerate() {
-                            if best.is_none_or(|(b, _)| reals(x, b) == want) {
-                                best = Some((x, range.start.saturating_add(off)));
+                let mut best: Option<f64> = None;
+                visit_masked_slice(
+                    xs,
+                    range.start,
+                    v.valid.as_ref(),
+                    sel,
+                    &mut best,
+                    |best, _, block| {
+                        if let Some(b) = simd_extreme_f64_slice(block, want_min) {
+                            if best.is_none_or(|cur| reals(b, cur) == want) {
+                                *best = Some(b);
                             }
                         }
-                    }
-                    Selection::Mask { mask, .. } => {
-                        for (off, (&x, &keep)) in xs.iter().zip(*mask).enumerate() {
-                            if keep && best.is_none_or(|(b, _)| reals(x, b) == want) {
-                                best = Some((x, range.start.saturating_add(off)));
-                            }
+                        Ok(())
+                    },
+                    |best, _, x| {
+                        if best.is_none_or(|cur| reals(x, cur) == want) {
+                            *best = Some(x);
                         }
-                    }
+                        Ok(())
+                    },
+                )?;
+                if let Some(val) = best {
+                    acc.fold(&Cell::Real(val), pos(range.start))?;
                 }
-                if let Some((val, idx)) = best {
-                    acc.fold(&Cell::Real(val), pos(idx))?;
-                }
+                return Ok(true);
             }
         }
         (acc @ (Acc::Min(_) | Acc::Max(_)), _) => {
@@ -4427,19 +5708,26 @@ fn fold_ungrouped_agg(
                     1,
                     want_min,
                 ),
-                Selection::Mask { range: r, mask } => extremes(
-                    v,
-                    mask.iter().enumerate().filter_map(|(off, &keep)| {
-                        let i = r.start.saturating_add(off);
-                        if keep && valid(i) {
-                            Some((i, 0))
-                        } else {
-                            None
+                Selection::BitMask { range: r, words } => {
+                    let bits = word_bits();
+                    let mut rows_sel = Vec::new();
+                    for (wi, &w) in words.iter().enumerate() {
+                        let mut m = w;
+                        if m == 0 {
+                            continue;
                         }
-                    }),
-                    1,
-                    want_min,
-                ),
+                        let base = r.start.saturating_add(wi.saturating_mul(bits));
+                        if let Some(val) = &v.valid {
+                            m &= val.word_at(base);
+                        }
+                        while m != 0 {
+                            let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                            m &= m.wrapping_sub(1);
+                            rows_sel.push((base.saturating_add(tz), 0));
+                        }
+                    }
+                    extremes(v, rows_sel.into_iter(), 1, want_min)
+                }
             };
             match best {
                 Some(best) => {
@@ -4447,40 +5735,16 @@ fn fold_ungrouped_agg(
                         acc.fold(&v.cell(i), pos(i))?;
                     }
                 }
-                None => match sel {
-                    Selection::Range(r) => {
-                        for i in r.clone() {
-                            acc.fold(&v.cell(i), pos(i))?;
-                        }
-                    }
-                    Selection::Mask { range: r, mask } => {
-                        for (off, &keep) in mask.iter().enumerate() {
-                            if keep {
-                                let i = r.start.saturating_add(off);
-                                acc.fold(&v.cell(i), pos(i))?;
-                            }
-                        }
-                    }
-                },
+                None => {
+                    visit_selected_rows(sel, |i| acc.fold(&v.cell(i), pos(i)))?;
+                }
             }
         }
-        (acc, _) => match sel {
-            Selection::Range(r) => {
-                for i in r.clone() {
-                    acc.fold(&v.cell(i), pos(i))?;
-                }
-            }
-            Selection::Mask { range: r, mask } => {
-                for (off, &keep) in mask.iter().enumerate() {
-                    if keep {
-                        let i = r.start.saturating_add(off);
-                        acc.fold(&v.cell(i), pos(i))?;
-                    }
-                }
-            }
-        },
+        (acc, _) => {
+            visit_selected_rows(sel, |i| acc.fold(&v.cell(i), pos(i)))?;
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Folds a granule whose single `GROUP BY` column is `Data::Int` (or absent/all-NULL) into
@@ -4494,7 +5758,7 @@ fn fold_int_groups(
     p: &mut Partial,
     row_slots: &mut Vec<u32>,
     charge: &mut Charge<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let summary_bounds = g
         .summary(ctx.group_col)
         .and_then(|s| match (&s.min, &s.max) {
@@ -4542,12 +5806,7 @@ fn fold_int_groups(
     let row_pos = |i: usize| ctx.at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
     let Some(group_vec) = g.column(ctx.group_col) else {
         // Group column absent in this granule: every selected row belongs to the single NULL group.
-        let first_row = match sel {
-            Selection::Range(r) => r.start,
-            Selection::Mask { range: r, mask } => r
-                .start
-                .saturating_add(mask.iter().position(|&b| b).unwrap_or(0)),
-        };
+        let first_row = sel.first_row();
         let slot_u32 = ig.get_or_insert_null(row_pos(first_row), q, &mut p.bytes, charge)?;
         let slot = usize::try_from(slot_u32)
             .map_err(|_| LimboError::InternalError("column scan: slot overflow".into()))?;
@@ -4559,7 +5818,7 @@ fn fold_int_groups(
         ));
     };
     let Some(gs) = gs_all.get(range.clone()) else {
-        return Ok(());
+        return Ok(false);
     };
 
     // Fast direct-indexed path (zero `row_slots` allocation): contiguous `Selection::Range`,
@@ -4572,10 +5831,11 @@ fn fold_int_groups(
         _ => false,
     };
     if direct_covers {
-        return fold_int_groups_direct(p, gs, range, ctx.at, q, g, charge);
+        fold_int_groups_direct(p, gs, range, ctx.at, q, g, charge)?;
+        return Ok(true);
     }
 
-    // General IntGroups path (Hash, nullable Int keys, filtered Mask, or widening Direct):
+    // General IntGroups path (Hash, nullable Int keys, filtered BitMask, or widening Direct):
     // resolve each selected row's slot once into `row_slots`, then fold each aggregate column.
     if let (IntIndex::Direct { min, slots, .. }, Some((lo, hi))) = (&ig.index, summary_bounds) {
         if direct_offset(lo, *min, slots.len()).is_none()
@@ -4588,6 +5848,7 @@ fn fold_int_groups(
     row_slots
         .try_reserve(gs.len())
         .map_err(|_| LimboError::OutOfMemory)?;
+    let bits = word_bits();
     match (sel, &group_vec.valid) {
         (Selection::Range(_), None) => {
             for (off, &k) in gs.iter().enumerate() {
@@ -4602,49 +5863,76 @@ fn fold_int_groups(
             }
         }
         (Selection::Range(_), Some(valid)) => {
-            if let Some(vs) = valid.get(range.clone()) {
-                for (off, (&k, &ok)) in gs.iter().zip(vs).enumerate() {
-                    let pos = row_pos(range.start.saturating_add(off));
-                    let s = if ok {
-                        ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
-                    } else {
-                        ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
-                    };
-                    row_slots.push(s);
-                }
-            }
-        }
-        (Selection::Mask { mask, .. }, None) => {
-            for (off, (&k, &keep)) in gs.iter().zip(*mask).enumerate() {
-                if keep {
-                    let s = ig.get_or_insert_int(
-                        k,
-                        row_pos(range.start.saturating_add(off)),
-                        q,
-                        &mut p.bytes,
-                        charge,
-                    )?;
-                    row_slots.push(s);
+            let mut base = 0usize;
+            for chunk in gs.chunks(bits) {
+                let vw = valid.word_at(range.start.saturating_add(base));
+                if vw == u64::MAX {
+                    for (j, &k) in chunk.iter().enumerate() {
+                        let pos = row_pos(range.start.saturating_add(base).saturating_add(j));
+                        let s = ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?;
+                        row_slots.push(s);
+                    }
                 } else {
-                    row_slots.push(EMPTY_SLOT);
-                }
-            }
-        }
-        (Selection::Mask { mask, .. }, Some(valid)) => {
-            if let Some(vs) = valid.get(range.clone()) {
-                for (off, ((&k, &keep), &ok)) in gs.iter().zip(*mask).zip(vs).enumerate() {
-                    if keep {
-                        let pos = row_pos(range.start.saturating_add(off));
-                        let s = if ok {
+                    for (j, &k) in chunk.iter().enumerate() {
+                        let bit = 1u64.wrapping_shl(u32::try_from(j).unwrap_or(0));
+                        let pos = row_pos(range.start.saturating_add(base).saturating_add(j));
+                        let s = if (vw & bit) != 0 {
                             ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
                         } else {
                             ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
                         };
                         row_slots.push(s);
-                    } else {
-                        row_slots.push(EMPTY_SLOT);
                     }
                 }
+                base = base.saturating_add(chunk.len());
+            }
+        }
+        (Selection::BitMask { words, .. }, None) => {
+            row_slots.resize(gs.len(), EMPTY_SLOT);
+            let mut base = 0usize;
+            for &w in *words {
+                let mut m = w;
+                while m != 0 {
+                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                    m &= m.wrapping_sub(1);
+                    let off = base.saturating_add(tz);
+                    if let (Some(&k), Some(slot_out)) = (gs.get(off), row_slots.get_mut(off)) {
+                        *slot_out = ig.get_or_insert_int(
+                            k,
+                            row_pos(range.start.saturating_add(off)),
+                            q,
+                            &mut p.bytes,
+                            charge,
+                        )?;
+                    }
+                }
+                base = base.saturating_add(bits);
+            }
+        }
+        (Selection::BitMask { words, .. }, Some(valid)) => {
+            row_slots.resize(gs.len(), EMPTY_SLOT);
+            let mut base = 0usize;
+            for &w in *words {
+                let mut m = w;
+                if m != 0 {
+                    let vw = valid.word_at(range.start.saturating_add(base));
+                    while m != 0 {
+                        let tz_u32 = m.trailing_zeros();
+                        let tz = usize::try_from(tz_u32).unwrap_or(0);
+                        m &= m.wrapping_sub(1);
+                        let off = base.saturating_add(tz);
+                        if let (Some(&k), Some(slot_out)) = (gs.get(off), row_slots.get_mut(off)) {
+                            let pos = row_pos(range.start.saturating_add(off));
+                            let ok = (vw & 1u64.wrapping_shl(tz_u32)) != 0;
+                            *slot_out = if ok {
+                                ig.get_or_insert_int(k, pos, q, &mut p.bytes, charge)?
+                            } else {
+                                ig.get_or_insert_null(pos, q, &mut p.bytes, charge)?
+                            };
+                        }
+                    }
+                }
+                base = base.saturating_add(bits);
             }
         }
     }
@@ -4654,7 +5942,7 @@ fn fold_int_groups(
             fold_acc_col_by_row_slots(col, a, g, range.clone(), row_slots, dense_all, ctx.at)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Folds a single granule into `IntGroups` when every row belongs to one slot (missing/all-NULL
@@ -4667,18 +5955,21 @@ fn fold_int_single_slot(
     sel: &Selection<'_>,
     selected: usize,
     at: u64,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut used_simd = false;
     for (j, &a) in q.aggs.iter().enumerate() {
         if let Some(col) = ig.acc_cols.get_mut(j) {
             col.promote_to_generic();
             if let AccCol::Generic(accs) = col {
                 if let Some(acc) = accs.get_mut(slot) {
-                    fold_ungrouped_agg(acc, a, g, sel, selected, at)?;
+                    if fold_ungrouped_agg(acc, a, g, sel, selected, at)? {
+                        used_simd = true;
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(used_simd)
 }
 
 struct DirectView<'a> {
@@ -5550,20 +6841,28 @@ fn fold_groups_generic(
                 *slot = Some(at_slot);
             }
         }
-        Selection::Mask { mask, .. } => {
-            for ((off, &keep), slot) in mask.iter().enumerate().zip(slots.iter_mut()) {
-                if !keep {
-                    continue;
+        Selection::BitMask { words, .. } => {
+            let bits = word_bits();
+            let mut base = 0usize;
+            for &w in *words {
+                let mut m = w;
+                while m != 0 {
+                    let tz = usize::try_from(m.trailing_zeros()).unwrap_or(0);
+                    m &= m.wrapping_sub(1);
+                    let off = base.saturating_add(tz);
+                    if let Some(slot) = slots.get_mut(off) {
+                        let i = range.start.saturating_add(off);
+                        let next = first.len();
+                        let at_slot = *local
+                            .entry(Key(q.group.iter().map(|c| g.cell(*c, i)).collect()))
+                            .or_insert(next);
+                        if at_slot == next {
+                            first.push(i);
+                        }
+                        *slot = Some(at_slot);
+                    }
                 }
-                let i = range.start.saturating_add(off);
-                let next = first.len();
-                let at_slot = *local
-                    .entry(Key(q.group.iter().map(|c| g.cell(*c, i)).collect()))
-                    .or_insert(next);
-                if at_slot == next {
-                    first.push(i);
-                }
-                *slot = Some(at_slot);
+                base = base.saturating_add(bits);
             }
         }
     }
@@ -5603,7 +6902,7 @@ fn fold_in_order_generic(
     p: &mut Partial,
     charge: &mut Charge<'_>,
 ) -> Result<()> {
-    let mut fold_row = |i: usize| -> Result<()> {
+    let fold_row = |i: usize| -> Result<()> {
         let pos = at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
         let key = Key(q.group.iter().map(|c| g.cell(*c, i)).collect());
         let accs = group(q, p, key, pos, charge)?;
@@ -5612,21 +6911,7 @@ fn fold_in_order_generic(
         }
         Ok(())
     };
-    match sel {
-        Selection::Range(range) => {
-            for i in range.clone() {
-                fold_row(i)?;
-            }
-        }
-        Selection::Mask { range, mask } => {
-            for (off, &keep) in mask.iter().enumerate() {
-                if keep {
-                    fold_row(range.start.saturating_add(off))?;
-                }
-            }
-        }
-    }
-    Ok(())
+    visit_selected_rows(sel, fold_row)
 }
 
 /// Each slot's first row holding its least (or greatest) value, over a typed vector, compared in
@@ -6107,6 +7392,7 @@ impl<B: Block> Columns<B> {
         let mut src = Sources::default();
         let mut p = Partial::default();
         let mut charge = within(query);
+        let mut mask_words: Vec<u64> = Vec::new();
         let mut row_slots = Vec::new();
         let mut at = 0usize;
 
@@ -6195,7 +7481,7 @@ impl<B: Block> Columns<B> {
                                     _ => residual.push(f),
                                 }
                             }
-                            if let Some(mut mask) = fused_mask {
+                            if let Some(mask) = fused_mask {
                                 src.fused_filtered = src.fused_filtered.saturating_add(1);
                                 if !mask.iter().any(|&keep| keep) {
                                     src.skipped = src.skipped.saturating_add(1);
@@ -6236,22 +7522,48 @@ impl<B: Block> Columns<B> {
                                 );
                                 let row_range = query.keys.row_range(&granule);
                                 if !row_range.is_empty() {
-                                    if let Some(sub_mask) = mask.get_mut(row_range.clone()) {
-                                        for f in &residual {
-                                            f.apply_range(&granule, row_range.clone(), sub_mask);
+                                    if let Some(sub_mask) = mask.get(row_range.clone()) {
+                                        let bits = word_bits();
+                                        let words_len = sub_mask.len().div_ceil(bits);
+                                        mask_words.clear();
+                                        mask_words.resize(words_len, 0);
+                                        for (wi, chunk) in sub_mask.chunks(bits).enumerate() {
+                                            let mut w = 0u64;
+                                            let mut bit = 1u64;
+                                            for &keep in chunk {
+                                                if keep {
+                                                    w |= bit;
+                                                }
+                                                bit = bit.wrapping_shl(1);
+                                            }
+                                            if let Some(slot) = mask_words.get_mut(wi) {
+                                                *slot = w;
+                                            }
                                         }
-                                        let selected =
-                                            sub_mask.iter().fold(0usize, |acc, &keep| {
-                                                acc.saturating_add(usize::from(keep))
-                                            });
+                                        let mut filter_simd = true;
+                                        for f in &residual {
+                                            if f.apply_mask_u64(
+                                                &granule,
+                                                row_range.clone(),
+                                                &mut mask_words,
+                                            ) {
+                                                filter_simd = true;
+                                            }
+                                        }
+                                        let selected = mask_words.iter().fold(0usize, |acc, &w| {
+                                            acc.saturating_add(
+                                                usize::try_from(w.count_ones()).unwrap_or(0),
+                                            )
+                                        });
                                         p.counts.selected = p.counts.selected.saturating_add(
                                             u64::try_from(selected).unwrap_or(u64::MAX),
                                         );
-                                        if selected > 0 {
+                                        let range_len = row_range.len();
+                                        let fold_simd = if selected > 0 {
                                             let at_u64 = u64::try_from(at).unwrap_or(u64::MAX);
-                                            let sel = Selection::Mask {
+                                            let sel = Selection::BitMask {
                                                 range: row_range,
-                                                mask: sub_mask,
+                                                words: &mask_words,
                                             };
                                             fold_selected_granule(
                                                 query,
@@ -6265,7 +7577,16 @@ impl<B: Block> Columns<B> {
                                                 &mut p,
                                                 &mut row_slots,
                                                 &mut charge,
-                                            )?;
+                                            )?
+                                        } else {
+                                            false
+                                        };
+                                        if filter_simd || fold_simd {
+                                            p.counts.simd_granules =
+                                                p.counts.simd_granules.saturating_add(1);
+                                            p.counts.simd_rows = p.counts.simd_rows.saturating_add(
+                                                u64::try_from(range_len).unwrap_or(u64::MAX),
+                                            );
                                         }
                                     }
                                 }

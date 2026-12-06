@@ -84,6 +84,14 @@ pub struct CopyCounts {
     pub granule_rows: u64,
     /// Granules and blocks skipped via zone-map summaries or key-range bounds.
     pub skipped_granules: u64,
+    /// Granules where contiguous typed SIMD filter or aggregate kernels ran.
+    pub simd_granules: u64,
+    /// Rows processed by contiguous typed SIMD filter or aggregate kernels.
+    pub simd_rows: u64,
+    /// Zone-map caching attempts skipped because the memory source or allocator refused room.
+    pub zone_map_refusals: u64,
+    /// Zone-map planner skip estimates skipped due to granule decode error or fallback.
+    pub zone_map_fallbacks: u64,
     /// Rebuilds made.
     pub rebuilds: u64,
     /// Copies let go because the memory source refused their blocks.
@@ -306,6 +314,9 @@ pub enum Dropped {
 
 pub use super::columns::BLOCKS;
 
+/// What a copy's per-granule zone maps take their bytes from its memory source as.
+pub const ZONE_MAPS: &str = "a column copy's zone maps";
+
 /// Fixed-size numeric zone-map bound cached per `(generation, block, column)` for planner costing.
 #[derive(Clone, Copy, Debug)]
 enum ZoneBound {
@@ -395,6 +406,271 @@ struct ZoneMaps {
     cols: HashMap<usize, Vec<ColZoneSummary>>,
 }
 
+struct ZoneMapState {
+    maps: Option<ZoneMaps>,
+    charged: u64,
+}
+
+/// Memory-budgeted per-generation zone-map cache owned by a [`TableCopy`]. Every byte held is
+/// charged to `room` before fallible allocation (`try_reserve`) and refunded on generation
+/// replacement, retirement (`keep_live`), or drop (`CLAUDE.md §2`, AC-MB.1.2).
+struct ZoneMapCache {
+    room: Arc<dyn Source>,
+    inner: Mutex<ZoneMapState>,
+}
+
+impl ZoneMapCache {
+    fn new(room: Arc<dyn Source>) -> Self {
+        Self {
+            room,
+            inner: Mutex::new(ZoneMapState {
+                maps: None,
+                charged: 0,
+            }),
+        }
+    }
+
+    fn column_bytes(blocks: usize) -> Option<usize> {
+        blocks
+            .checked_mul(std::mem::size_of::<ColZoneSummary>())?
+            .checked_add(std::mem::size_of::<(usize, Vec<ColZoneSummary>)>())
+    }
+
+    fn release_locked(&self, state: &mut ZoneMapState) {
+        state.maps = None;
+        if state.charged > 0 {
+            self.room.give(state.charged);
+            state.charged = 0;
+        }
+    }
+
+    /// Drops cached zone maps whose generation is no longer live, refunding their memory charge.
+    fn keep_live<B: Block>(&self, copy: &Columns<B>) {
+        let live = copy.live();
+        let Some(newest) = live.iter().copied().max() else {
+            return;
+        };
+        let mut state = self.inner.lock();
+        let stale = state
+            .maps
+            .as_ref()
+            .is_some_and(|zm| zm.generation <= newest && !live.contains(&zm.generation));
+        if stale {
+            self.release_locked(&mut state);
+        }
+    }
+
+    fn fill_column_summaries(
+        blocks: usize,
+        col: usize,
+        granules: &[Placed],
+    ) -> Option<Vec<ColZoneSummary>> {
+        let mut summaries = Vec::new();
+        summaries.try_reserve_exact(blocks).ok()?;
+        summaries.resize(
+            blocks,
+            ColZoneSummary {
+                rows: 0,
+                nulls: 0,
+                min: ZoneBound::Empty,
+                max: ZoneBound::Empty,
+            },
+        );
+        for placed in granules {
+            let Some(block_idx) = placed.block else {
+                continue;
+            };
+            if let Some(slot) = summaries.get_mut(block_idx) {
+                *slot =
+                    ColZoneSummary::from_summary(placed.granule.rows, placed.granule.summary(col));
+            }
+        }
+        Some(summaries)
+    }
+
+    /// Records `cols`' per-granule summaries under `(gen_id, ts, blocks)`. Returns `false` if the
+    /// memory source or fallible allocator refused room, leaving prior charges balanced.
+    fn record(
+        &self,
+        gen_id: u64,
+        ts: Ts,
+        blocks: usize,
+        cols: &[usize],
+        granules: &[Placed],
+    ) -> bool {
+        if blocks == 0 || cols.is_empty() {
+            return true;
+        }
+        let Some(per_col_bytes) = Self::column_bytes(blocks) else {
+            return false;
+        };
+        let mut unique_cols = Vec::new();
+        for &c in cols {
+            if !unique_cols.contains(&c) {
+                unique_cols.push(c);
+            }
+        }
+        let mut state = self.inner.lock();
+        let matches_existing = state
+            .maps
+            .as_ref()
+            .is_some_and(|zm| zm.generation == gen_id && zm.blocks == blocks);
+        if !matches_existing {
+            self.release_locked(&mut state);
+            let Some(need) = unique_cols
+                .len()
+                .checked_mul(per_col_bytes)
+                .and_then(|b| b.checked_add(std::mem::size_of::<ZoneMaps>()))
+            else {
+                return false;
+            };
+            let need_u64 = as_u64(need);
+            if self.room.take(ZONE_MAPS, need_u64).is_err() {
+                return false;
+            }
+            let mut map = HashMap::new();
+            if map.try_reserve(unique_cols.len()).is_err() {
+                self.room.give(need_u64);
+                return false;
+            }
+            for &col in &unique_cols {
+                let Some(summaries) = Self::fill_column_summaries(blocks, col, granules) else {
+                    self.room.give(need_u64);
+                    return false;
+                };
+                map.insert(col, summaries);
+            }
+            state.maps = Some(ZoneMaps {
+                generation: gen_id,
+                ts,
+                blocks,
+                cols: map,
+            });
+            state.charged = need_u64;
+            return true;
+        }
+
+        let ZoneMapState { maps, charged } = &mut *state;
+        let Some(existing) = maps.as_mut() else {
+            return false;
+        };
+        existing.ts = ts;
+        let new_cols: Vec<usize> = unique_cols
+            .iter()
+            .copied()
+            .filter(|c| !existing.cols.contains_key(c))
+            .collect();
+        if !new_cols.is_empty() {
+            let Some(extra) = new_cols.len().checked_mul(per_col_bytes) else {
+                return false;
+            };
+            let extra_u64 = as_u64(extra);
+            if self.room.take(ZONE_MAPS, extra_u64).is_err() {
+                return false;
+            }
+            let mut built = Vec::new();
+            if built.try_reserve_exact(new_cols.len()).is_err()
+                || existing.cols.try_reserve(new_cols.len()).is_err()
+            {
+                self.room.give(extra_u64);
+                return false;
+            }
+            for &col in &new_cols {
+                let Some(summaries) = Self::fill_column_summaries(blocks, col, granules) else {
+                    self.room.give(extra_u64);
+                    return false;
+                };
+                built.push((col, summaries));
+            }
+            for (col, summaries) in built {
+                existing.cols.insert(col, summaries);
+            }
+            *charged = charged.saturating_add(extra_u64);
+        }
+        // Refresh already-charged columns in place with zero heap allocation.
+        for &col in &unique_cols {
+            if !new_cols.contains(&col) {
+                if let Some(summaries) = existing.cols.get_mut(&col) {
+                    for slot in summaries.iter_mut() {
+                        *slot = ColZoneSummary {
+                            rows: 0,
+                            nulls: 0,
+                            min: ZoneBound::Empty,
+                            max: ZoneBound::Empty,
+                        };
+                    }
+                    for placed in granules {
+                        let Some(block_idx) = placed.block else {
+                            continue;
+                        };
+                        if let Some(slot) = summaries.get_mut(block_idx) {
+                            *slot = ColZoneSummary::from_summary(
+                                placed.granule.rows,
+                                placed.granule.summary(col),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn missing_cols(
+        &self,
+        gen_id: u64,
+        snap_ts: Ts,
+        blocks: usize,
+        queued: usize,
+        needed: &[usize],
+    ) -> Vec<usize> {
+        let state = self.inner.lock();
+        match state.maps.as_ref() {
+            Some(zm)
+                if zm.generation == gen_id
+                    && zm.blocks == blocks
+                    && (queued == 0 || zm.ts == snap_ts) =>
+            {
+                needed
+                    .iter()
+                    .copied()
+                    .filter(|col| !zm.cols.contains_key(col))
+                    .collect()
+            }
+            _ => needed.to_vec(),
+        }
+    }
+
+    fn count_excluded(&self, gen_id: u64, blocks: usize, filters: &[Filter]) -> Option<usize> {
+        let state = self.inner.lock();
+        let zm = state.maps.as_ref()?;
+        if zm.generation != gen_id || zm.blocks != blocks {
+            return None;
+        }
+        let mut skipped = 0usize;
+        for block_idx in 0..blocks {
+            let excluded = filters.iter().any(|filter| {
+                let col = filter_column(filter);
+                zm.cols
+                    .get(&col)
+                    .and_then(|per_block| per_block.get(block_idx))
+                    .is_some_and(|summary| summary.excludes(filter))
+            });
+            if excluded {
+                skipped = skipped.saturating_add(1);
+            }
+        }
+        Some(skipped)
+    }
+}
+
+impl Drop for ZoneMapCache {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        self.release_locked(&mut state);
+    }
+}
+
 /// One table's copy: its columns, its decoded blocks kept between scans, and the lock its rebuilds
 /// take, so two statements don't rebuild it at once.
 pub(crate) struct TableCopy {
@@ -402,7 +678,7 @@ pub(crate) struct TableCopy {
     cache: Cache,
     rebuilding: Mutex<()>,
     sizer_stopped: std::sync::atomic::AtomicBool,
-    zone_maps: Mutex<Option<ZoneMaps>>,
+    zone_maps: ZoneMapCache,
 }
 
 /// Live columnar-copy cost inputs handed to the query optimizer (`AccessMethodParams::ColumnarScan`).
@@ -613,6 +889,7 @@ impl Copies {
         let (_, _, blocks) = copy.columns.shape();
         let skipped = if blocks > 0 && !filters.is_empty() {
             count_skipped_granules(
+                self,
                 &copy,
                 &At {
                     db,
@@ -883,7 +1160,7 @@ impl Copies {
             cache: Cache::new(self.room.clone()),
             rebuilding: Mutex::new(()),
             sizer_stopped: std::sync::atomic::AtomicBool::new(false),
-            zone_maps: Mutex::new(None),
+            zone_maps: ZoneMapCache::new(self.room.clone()),
         });
         tables.insert(tree, copy.clone());
         self.rented.lock().remove(&tree);
@@ -994,7 +1271,7 @@ impl Decode for SqlRows<'_> {
 /// doesn't take, or groups past the statement's memory, is a decline: the serial loop answers.
 struct OnCores<'a> {
     cache: &'a Cache,
-    zone_maps: &'a Mutex<Option<ZoneMaps>>,
+    zone_maps: &'a ZoneMapCache,
     gen_id: Option<u64>,
     blocks: usize,
     mode: ParallelMode,
@@ -1002,6 +1279,7 @@ struct OnCores<'a> {
     costs: &'a Mutex<Option<MachineCosts>>,
     budget: &'a MemoryBudget,
     declined: std::cell::Cell<bool>,
+    zone_map_refused: std::cell::Cell<bool>,
 }
 
 fn filter_column(filter: &Filter) -> usize {
@@ -1010,54 +1288,8 @@ fn filter_column(filter: &Filter) -> usize {
     }
 }
 
-fn record_zone_maps(
-    zone_maps: &Mutex<Option<ZoneMaps>>,
-    gen_id: u64,
-    ts: Ts,
-    blocks: usize,
-    cols: &[usize],
-    granules: &[Placed],
-) {
-    if blocks == 0 || cols.is_empty() {
-        return;
-    }
-    let mut guard = zone_maps.lock();
-    let entry = match guard.as_mut() {
-        Some(existing) if existing.generation == gen_id && existing.blocks == blocks => {
-            existing.ts = ts;
-            existing
-        }
-        _ => guard.insert(ZoneMaps {
-            generation: gen_id,
-            ts,
-            blocks,
-            cols: HashMap::new(),
-        }),
-    };
-    for &col in cols {
-        let mut summaries = vec![
-            ColZoneSummary {
-                rows: 0,
-                nulls: 0,
-                min: ZoneBound::Empty,
-                max: ZoneBound::Empty,
-            };
-            blocks
-        ];
-        for placed in granules {
-            let Some(block_idx) = placed.block else {
-                continue;
-            };
-            if let Some(slot) = summaries.get_mut(block_idx) {
-                *slot =
-                    ColZoneSummary::from_summary(placed.granule.rows, placed.granule.summary(col));
-            }
-        }
-        entry.cols.insert(col, summaries);
-    }
-}
-
 fn count_skipped_granules(
+    copies: &Copies,
     copy: &TableCopy,
     rows: &At<'_>,
     blocks: usize,
@@ -1076,23 +1308,9 @@ fn count_skipped_granules(
             needed.push(col);
         }
     }
-    let missing: Vec<usize> = {
-        let guard = copy.zone_maps.lock();
-        match guard.as_ref() {
-            Some(zm)
-                if zm.generation == gen_id
-                    && zm.blocks == blocks
-                    && (queued == 0 || zm.ts == snap_ts) =>
-            {
-                needed
-                    .iter()
-                    .copied()
-                    .filter(|col| !zm.cols.contains_key(col))
-                    .collect()
-            }
-            _ => needed.clone(),
-        }
-    };
+    let missing = copy
+        .zone_maps
+        .missing_cols(gen_id, snap_ts, blocks, queued, &needed);
     if !missing.is_empty() {
         let ephemeral = Cache::new(memory::capped(0));
         let wanted = Wanted::of(missing.iter().copied());
@@ -1105,39 +1323,50 @@ fn count_skipped_granules(
             &wanted,
         ) {
             Ok((granules, sources)) if sources.fallbacks == 0 => {
-                record_zone_maps(
-                    &copy.zone_maps,
-                    gen_id,
-                    snap_ts,
-                    blocks,
-                    &missing,
-                    &granules,
-                );
+                if !copy
+                    .zone_maps
+                    .record(gen_id, snap_ts, blocks, &missing, &granules)
+                {
+                    let mut c = copies.counts.lock();
+                    c.zone_map_refusals = c.zone_map_refusals.saturating_add(1);
+                    drop(c);
+                    tracing::debug!(
+                        target: "amphora::columns",
+                        gen_id,
+                        blocks,
+                        "zone map estimate skipped: memory refused"
+                    );
+                    return 0;
+                }
             }
-            _ => return 0,
+            Ok((_, sources)) => {
+                let mut c = copies.counts.lock();
+                c.zone_map_fallbacks = c.zone_map_fallbacks.saturating_add(1);
+                drop(c);
+                tracing::debug!(
+                    target: "amphora::columns",
+                    gen_id,
+                    fallbacks = sources.fallbacks,
+                    "zone map estimate skipped: granule fallback"
+                );
+                return 0;
+            }
+            Err(_) => {
+                let mut c = copies.counts.lock();
+                c.zone_map_fallbacks = c.zone_map_fallbacks.saturating_add(1);
+                drop(c);
+                tracing::debug!(
+                    target: "amphora::columns",
+                    gen_id,
+                    "zone map estimate skipped: granule decode failed"
+                );
+                return 0;
+            }
         }
     }
-    let guard = copy.zone_maps.lock();
-    let Some(zm) = guard.as_ref() else {
-        return 0;
-    };
-    if zm.generation != gen_id || zm.blocks != blocks {
-        return 0;
-    }
-    let mut skipped = 0usize;
-    for block_idx in 0..blocks {
-        let excluded = filters.iter().any(|filter| {
-            let col = filter_column(filter);
-            zm.cols
-                .get(&col)
-                .and_then(|per_block| per_block.get(block_idx))
-                .is_some_and(|summary| summary.excludes(filter))
-        });
-        if excluded {
-            skipped = skipped.saturating_add(1);
-        }
-    }
-    skipped
+    copy.zone_maps
+        .count_excluded(gen_id, blocks, filters)
+        .unwrap_or(0)
 }
 
 fn morsel(e: MorselError) -> LimboError {
@@ -1168,7 +1397,12 @@ impl<B: Block> CopyScan<B> for OnCores<'_> {
                         }
                     }
                 }
-                record_zone_maps(self.zone_maps, gen_id, s, self.blocks, &cols, &granules);
+                if !self
+                    .zone_maps
+                    .record(gen_id, s, self.blocks, &cols, &granules)
+                {
+                    self.zone_map_refused.set(true);
+                }
             }
         }
         // A SUM over text or blobs: SQLite sums text by its numeric prefix and makes the sum a
@@ -1523,12 +1757,13 @@ fn read(
                 costs: &connection.morsel_costs,
                 budget: &budget,
                 declined: std::cell::Cell::new(false),
+                zone_map_refused: std::cell::Cell::new(false),
             };
             let dec = SqlRows {
                 rowid_alias: data.rowid_alias,
                 reals: &data.reals,
             };
-            match columns_path::aggregate_on_copy(
+            let outcome = columns_path::aggregate_on_copy(
                 &copy.columns,
                 &rows,
                 snap.start,
@@ -1537,7 +1772,12 @@ fn read(
                 &scan,
                 view,
                 &clock,
-            ) {
+            );
+            if scan.zone_map_refused.get() {
+                let mut c = copies.counts.lock();
+                c.zone_map_refusals = c.zone_map_refusals.saturating_add(1);
+            }
+            match outcome {
                 Ok(OnCopy {
                     answer,
                     counts,
@@ -1665,6 +1905,7 @@ fn upkeep(
     }
     copy.columns.release(db.v.clock.low_watermark());
     copy.cache.keep_live(&copy.columns);
+    copy.zone_maps.keep_live(&copy.columns);
     Ok(())
 }
 
@@ -1745,6 +1986,8 @@ fn count_copy(copies: &Copies, counts: &Counts, sources: &Sources) {
     c.skipped_granules = c
         .skipped_granules
         .saturating_add(counts.skipped.saturating_add(sources.skipped));
+    c.simd_granules = c.simd_granules.saturating_add(counts.simd_granules);
+    c.simd_rows = c.simd_rows.saturating_add(counts.simd_rows);
 }
 
 #[cfg(test)]
@@ -5366,6 +5609,82 @@ mod tests {
             sweeps.load(Ordering::Acquire),
             1,
             "Metered over raw Capped must run 1 wrapper global sweep"
+        );
+    }
+
+    /// REV-W3-7A-R2: `ZoneMapCache` charges `room` before allocating, refunds on generation
+    /// replacement and drop, counts memory refusals in `CopyCounts.zone_map_refusals`, and
+    /// `count_skipped_granules` counts granule decode/fallback skips in
+    /// `CopyCounts.zone_map_fallbacks` instead of silently returning 0.
+    #[test]
+    fn w3_7e_zone_map_cache_charges_refunds_and_counts_fallbacks() {
+        let _global = super::memory::test_global_memory_lock();
+        let cap = Arc::new(Capped::new(u64::MAX / 2));
+        let shared: Arc<dyn Source> = cap;
+        let (_db, conn) = connect_in(Some(shared));
+        create(&conn, SCHEMA, true);
+        fill(&conn, 1, 2000);
+        // Take a snapshot BEFORE the column copy is built so its timestamp predates generation 1.
+        let vdb = conn.versioned.as_ref().unwrap().storage().db();
+        let old_snap = vdb.snapshot().unwrap();
+        let tree = tree_of(root(&conn)).unwrap();
+
+        // Build & warm the copy on current snapshots.
+        for _ in 0..4 {
+            let _ = rows(&conn, "SELECT SUM(v), COUNT(*) FROM t WHERE g >= 2");
+        }
+        let cp = copies(&conn);
+        let copy = cp.kept(tree).expect("copy must be built");
+        let (_, _, blocks) = copy.columns.shape();
+        assert!(blocks > 0);
+
+        // Passing `old_snap` (older than generation 1) forces `copy.columns.granules` into
+        // `sources.fallbacks > 0`, which must increment `zone_map_fallbacks` instead of silent 0.
+        let before = cp.counts();
+        let skipped = count_skipped_granules(
+            cp,
+            &copy,
+            &At {
+                db: vdb,
+                snap: &old_snap,
+                tree,
+            },
+            blocks,
+            1,
+            &SqlRows {
+                rowid_alias: Some(0),
+                reals: &[],
+            },
+            &[Filter::Cmp {
+                col: 1,
+                op: Op::Gt,
+                lit: Cell::Int(100),
+            }],
+        );
+        vdb.close_snapshot(old_snap);
+        assert_eq!(skipped, 0);
+        let after = cp.counts();
+        assert_eq!(
+            after.zone_map_fallbacks,
+            before.zone_map_fallbacks + 1,
+            "granule fallback during zone-map estimation must increment zone_map_fallbacks"
+        );
+
+        // Generation replacement inside ZoneMapCache must refund the previous charge cleanly.
+        let held_before = cp.meter().held;
+        let gen_new = copy
+            .columns
+            .live()
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(10);
+        assert!(copy.zone_maps.record(gen_new, 0, blocks, &[1], &[]));
+        assert!(copy.zone_maps.record(gen_new + 1, 0, blocks, &[1], &[]));
+        let held_after_same_width = cp.meter().held;
+        assert!(
+            held_after_same_width <= held_before,
+            "generation replacement must refund prior zone-map charge ({held_before} -> {held_after_same_width})"
         );
     }
 }

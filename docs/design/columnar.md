@@ -192,10 +192,13 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    PostgreSQL `19` widens `sum(bigint)` to `numeric`). The optimizer models
    `AccessMethodParams::ColumnarScan` in `translate/optimizer/cost.rs` only when an exact column
    copy exists and the query executes on the copy, using the copy's real per-granule zone-map
-   min/max summaries (falling back to keeping all granules when predicates cannot be proven to
-   skip), column projection width, queued deltas, and measured copy-vs-row scan rates so both
-   dialects pick columnar scans over non-covering indexes when cheaper while keeping point lookups
-   and non-aggregate queries on row B-tree or secondary-index seeks. When `ParallelMode::On` is
+   min/max summaries (stored in a memory-budgeted `ZoneMapCache` charged to `ZONE_MAPS` before
+   fallible `try_reserve` allocation, refunded on generation replacement, retirement, or drop,
+   and counting refusals in `CopyCounts::zone_map_refusals` and decode or fallback skips in
+   `CopyCounts::zone_map_fallbacks`; falling back to keeping all granules when predicates cannot
+   be proven to skip), column projection width, queued deltas, and measured copy-vs-row scan rates
+   so both dialects pick columnar scans over non-covering indexes when cheaper while keeping point
+   lookups and non-aggregate queries on row B-tree or secondary-index seeks. When `ParallelMode::On` is
    enabled on versioned storage, row tables, multi-table joins, and declined columnar queries
    execute via optimistic, latch-fallback B-link key-range morsels pinned to the query's MVCC
    snapshot. Beyond COUNT, MIN, MAX, SUM
@@ -221,9 +224,20 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    Kahan-Babuška-Neumaier steps (finalized through `vdbe::execute`'s `finalize_kbn_sum` and
    `finalize_kbn_avg`): an exact integer total until the first REAL or overflow, a total that
    overflowed midway reported as SQLite reports it, Inf + -Inf a sticky NULL. Its state never merges
-   with another's (`columns/scan.rs`, `Agg::SumInOrder`). Ungrouped queries resolve their single
-   accumulator vector once per granule and fold typed column slices directly; single-column integer
-   `GROUP BY` queries fold into a dense slot table backed by a direct offset array when the granule's
+   with another's (`columns/scan.rs`, `Agg::SumInOrder`). `Vector` exposes zero-copy typed slice
+   and validity-word accessors (`as_i64_slice`, `as_f64_slice`, `all_valid`, `valid_words`, `len`),
+   and filtered granules evaluate predicates via `eval_filter_mask_u64` directly over contiguous
+   `&[i64]` and `&[f64]` slices into a reusable packed `u64` selection bitmap intersected
+   word-by-word with `Valid` (skipping all-zero words in one step, counting via `count_ones`, and
+   scanning partial words via `trailing_zeros`). Ungrouped queries resolve their single
+   accumulator vector once per granule and sweep contiguous typed slices with safe, zero-`unsafe`,
+   lane-unrolled four-wide and eight-wide SIMD-vectorizable kernels (using granule min/max summary
+   bounds in `i128` to prove exact `i64` overflow freedom before lane-unrolled integer `SUM` and
+   `AVG`, error-free four-wide Knuth TwoSum with exact zero-residual proof and `ExactSum` fallback
+   under `RealSums::Exact`, finite-bound branch-hoisted KBN under `RealSums::Serial`, and exact
+   earliest-sign-bit `MIN`/`MAX`), while `Data::Mixed` and `Data::Text` fall back seamlessly and
+   `CopyCounts::simd_granules` / `CopyCounts::simd_rows` record vectorized granule execution;
+   single-column integer `GROUP BY` queries fold into a dense slot table backed by a direct offset array when the granule's
    key span fits within both the scanned row count and the statement's remaining `MemoryBudget`,
    charging the offset table to `MemoryBudget` / `Query::budget` before fallible reservation and
    falling back to a hash map if refused (charging the hash map before fallible reservation when a
