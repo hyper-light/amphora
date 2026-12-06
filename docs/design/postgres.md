@@ -1100,8 +1100,9 @@ durable, and its answers leave in one write. Durability is learned only from `po
 assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll_durable`,
 `bind_execute` or `copy`, so a wrapper such as the daemon's `ObservedStatements` (`amphora start
 --pg`) forwards each or does not compile, and the daemon holds a session's in-flight place
-(`Lifecycle`) until the session is idle and its newest commit is durable, so a graceful drain never
-ends while an answer waits on the flush.
+(`Lifecycle`) until the session is idle and no commit its answers depend on still waits on the
+flush (its own, or another session's that a read here saw: `ObservedStatements::release_if_settled`
+asks both `durable` and `fence`), so a graceful drain never ends while an answer waits on the flush.
 
 **Why.** PostgreSQL acknowledges a commit only once its WAL is flushed (`XLogFlush` in
 `RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c) and lets concurrent commits
@@ -1125,9 +1126,11 @@ transaction block, and the last reports the block the session is in once the ref
 statement as any refusal does (`Statements::refuse`: an implicit block ended, an explicit one
 failed), so ReadyForQuery and the executor agree; answers after the last ReadyForQuery, of extended
 messages whose Sync is still to come (a Flush sent them), are refused once and the messages up to
-that Sync skipped, so a client waiting on its Flush reads the ErrorResponse; when none of those
-answers rested on the commit (a Parse and Flush), the refusal alone answers the first message, so
-no message is answered twice. A COPY FROM STDIN whose CopyInResponse was held ends with the
+that Sync skipped, so a client waiting on its Flush reads the ErrorResponse. When none of a
+cycle's answers rested on the commit, whether a Sync ends the cycle (`[Parse, Sync]`, `[Close,
+Sync]`, `[Parse, Bind, Describe, Sync]`) or a Flush sent it (a Parse and Flush), the refusal alone
+answers its first message, the ParseComplete, CloseComplete or description held dropped with the
+rest (`[Parse, Sync]` is answered ErrorResponse, ReadyForQuery), so no message is answered twice. A COPY FROM STDIN whose CopyInResponse was held ends with the
 refusal: a Query's then answers ReadyForQuery, an Execute's skips to its Sync, and the session
 leaves COPY either way (`protocol.sgml`, "COPY Operations"). That Sync is answered
 ReadyForQuery alone, as 19 answers the Sync that ends `ignore_till_sync` (REL_19_0 `postgres.c:440-443`,

@@ -1112,13 +1112,14 @@ fn an_extended_commit_the_disk_refuses_leaks_no_answer() {
     assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
-/// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2). Do: on a disk that refuses every
-/// write, pipeline two Bind/Execute units before one Sync; the same with a Describe of each
-/// portal; a Bind/Execute/Sync then a Parse and Flush, then a Sync; two Queries, an UPDATE and a
+/// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2; REV-W2-4C-R3-GEMINI P1). Do: on a
+/// disk that refuses every write, pipeline two Bind/Execute units before one Sync; the same with
+/// a Describe of each portal; a Bind/Execute/Sync then a Parse and Flush, then a Sync; a
+/// Bind/Execute/Sync then a Parse and Sync; a Parse and Sync alone; two Queries, an UPDATE and a
 /// COPY FROM STDIN, then a Query. Expect: each cycle's first Execute refused `58030` and nothing
-/// after it answered up to the Sync; the Parse answered by the refusal alone and the Sync by
-/// ReadyForQuery alone; the COPY refused and ended by ReadyForQuery, and the next Query answered
-/// with no protocol violation.
+/// after it answered up to the Sync; each Parse answered by the refusal alone, never by
+/// ParseComplete as well, and each Sync by ReadyForQuery; the COPY refused and ended by
+/// ReadyForQuery, and the next Query answered with no protocol violation.
 #[cfg(unix)]
 #[test]
 fn pipelines_held_behind_a_commit_the_disk_refuses_answer_each_message_once() {
@@ -1224,6 +1225,36 @@ fn pipelines_refused_by_the_disk(dir: &std::path::Path) {
     client.send(&sync());
     let ans = client.read_until_ready();
     assert_eq!(tags(&ans), vec![b'Z'], "the Sync ending the skip: {ans:?}");
+
+    client.send(
+        &[
+            bind(b"u1"),
+            execute(),
+            sync(),
+            frontend(b'P', b"p3\0SELECT 1\0\0\0"),
+            sync(),
+        ]
+        .concat(),
+    );
+    let ans = client.read_until_ready();
+    assert_eq!(tags(&ans), vec![b'2', b'E', b'Z'], "{ans:?}");
+    assert!(refused(&ans[1]), "{ans:?}");
+    let ans = client.read_until_ready();
+    assert_eq!(
+        tags(&ans),
+        vec![b'E', b'Z'],
+        "the refusal alone answers the Parse: {ans:?}"
+    );
+    assert!(refused(&ans[0]), "{ans:?}");
+
+    client.send(&[frontend(b'P', b"p4\0SELECT 1\0\0\0"), sync()].concat());
+    let ans = client.read_until_ready();
+    assert_eq!(
+        tags(&ans),
+        vec![b'E', b'Z'],
+        "the refusal alone answers a Parse sent alone: {ans:?}"
+    );
+    assert!(refused(&ans[0]), "{ans:?}");
 
     client.send(
         &[

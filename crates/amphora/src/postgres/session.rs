@@ -1487,15 +1487,16 @@ impl Session {
     /// by `error`, as a commit the engine refuses is (docs/design/postgres.md section 12): what
     /// acknowledges or answers on the strength of that commit (a row, CommandComplete,
     /// EmptyQueryResponse, PortalSuspended, CopyInResponse, an earlier refusal) never leaves; what
-    /// only says a message was read (ParseComplete, BindComplete, a description) leaves in its
-    /// place up to the first answer dropped, the refusal answering that message and every later
-    /// one up to the Sync ignored, as after any ErrorResponse (REL_19_0 `postgres.c:4839`). Each
+    /// only says a message was read (ParseComplete, BindComplete, CloseComplete, a description)
+    /// leaves in its place up to the first answer dropped, the refusal answering that message and
+    /// every later one up to the Sync ignored, as after any ErrorResponse (REL_19_0
+    /// `postgres.c:4839`); a cycle none of whose answers is dropped, ended by a Sync or sent by a
+    /// Flush, is answered by the refusal alone, so no message is answered twice. Each
     /// ReadyForQuery held follows the refusal and reports `E` where it reported a transaction
     /// block; the last reports the block the session is now in, the refusal ending its statement
     /// as any refusal does ([`Statements::refuse`]). Answers after it, of extended messages whose
     /// Sync is still to come, are refused so, and the messages up to that Sync are skipped, so a
-    /// client that sent Flush reads the ErrorResponse; when none of them answered on the commit,
-    /// the refusal answers the first of them alone. A COPY FROM STDIN whose CopyInResponse is
+    /// client that sent Flush reads the ErrorResponse. A COPY FROM STDIN whose CopyInResponse is
     /// dropped ends: a Query's with ReadyForQuery, an Execute's skipping to the Sync
     /// (`protocol.sgml`, "COPY Operations").
     pub fn refuse_held(&mut self, out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
@@ -1533,6 +1534,9 @@ impl Session {
                     dropped = true;
                     continue;
                 }
+            }
+            if !dropped {
+                out.truncate(cycle_start);
             }
             let held_status = message.last().copied().unwrap_or(b'I');
             let status = if Some(index) == last_ready && !unsynced && held_status == b'T' {
@@ -1887,14 +1891,16 @@ mod tests {
         assert_eq!(out, refusal);
     }
 
-    /// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2). Do: on a flush that fails,
-    /// refuse answers held for two Executes before one Sync, with and without a Describe of each
-    /// portal; for a Parse, or a Parse, Bind and Describe, sent with Flush after a Sync; and for a
-    /// Query's and an Execute's COPY FROM STDIN. Expect: each message answered at most once, the
-    /// refusal answering the first Execute and nothing after it up to the Sync; a tail that
-    /// answered nothing on the commit answered by the refusal alone, skipping to the Sync; a
-    /// Query's COPY ended by ReadyForQuery with no skip, an Execute's skipping to the Sync, the
-    /// session copying neither.
+    /// AC-T1.1.1, T-PG.10.1 (REV-W2-4C-R2-GEMINI P1 #1, P1 #2, P2; REV-W2-4C-R3-GEMINI P1). Do:
+    /// on a flush that fails, refuse answers held for two Executes before one Sync, with and
+    /// without a Describe of each portal; for a Parse, or a Parse, Bind and Describe, sent with
+    /// Flush after a Sync, and the same ended by a Sync, or a Close ended by a Sync; for a Parse
+    /// and Sync alone, in and out of a transaction block, and a Sync alone; and for a Query's and
+    /// an Execute's COPY FROM STDIN. Expect: each message answered at most once, the refusal
+    /// answering the first Execute and nothing after it up to the Sync; a Flush tail or a Sync's
+    /// cycle that answered nothing on the commit answered by the refusal alone, the tail skipping
+    /// to the Sync, the cycle's ReadyForQuery after the refusal; a Query's COPY ended by
+    /// ReadyForQuery with no skip, an Execute's skipping to the Sync, the session copying neither.
     #[test]
     fn a_refusal_of_held_answers_answers_each_message_once() {
         let error = PgError::error(SqlState::new("58030"), "could not make a commit durable");
@@ -1974,6 +1980,44 @@ mod tests {
             refused(&execute_copy, Activity::CopyIn { extended: true }),
             (want, true, Activity::Idle)
         );
+
+        let after_execute = [refusal.clone(), ready(), refusal.clone(), ready()].concat();
+        let parse_sync = [frame(b'2', b""), done(), ready(), frame(b'1', b""), ready()];
+        let close_sync = [frame(b'2', b""), done(), ready(), frame(b'3', b""), ready()];
+        let parse_bind_describe_sync = [
+            frame(b'2', b""),
+            done(),
+            ready(),
+            frame(b'1', b""),
+            frame(b'2', b""),
+            frame(b'T', b""),
+            ready(),
+        ];
+        for held in [
+            &parse_sync[..],
+            &close_sync[..],
+            &parse_bind_describe_sync[..],
+        ] {
+            let want = [frame(b'2', b""), after_execute.clone()].concat();
+            assert_eq!(refused(held, Activity::Idle), (want, false, Activity::Idle));
+        }
+        let want = [refusal.clone(), ready()].concat();
+        assert_eq!(
+            refused(&[frame(b'1', b""), ready()], Activity::Idle),
+            (want.clone(), false, Activity::Idle)
+        );
+        assert_eq!(
+            refused(&[ready()], Activity::Idle),
+            (want, false, Activity::Idle)
+        );
+
+        let mut session = ready_session(StubStatements {
+            status: TxStatus::Failed,
+            ..StubStatements::default()
+        });
+        let mut out = [frame(b'1', b""), frame(b'Z', b"T")].concat();
+        session.refuse_held(&mut out, &error).unwrap();
+        assert_eq!(out, [refusal.clone(), frame(b'Z', b"E")].concat());
     }
 
     fn ready_session(statements: StubStatements) -> Session {
