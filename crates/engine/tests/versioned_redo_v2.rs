@@ -128,6 +128,118 @@ fn oracle_encode_op(out: &mut Vec<u8>, op: &Op) {
                 out.extend_from_slice(&field.to_le_bytes());
             }
         }
+        Op::EscrowAdd {
+            tree,
+            key,
+            col_idx,
+            delta,
+        } => {
+            out.extend_from_slice(&tree.to_le_bytes());
+            out.push(8);
+            out.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+            out.extend_from_slice(key);
+            out.extend_from_slice(&col_idx.to_le_bytes());
+            out.extend_from_slice(&delta.to_le_bytes());
+        }
+    }
+}
+
+/// `AC-NS.2.1`, `docs/design/engine.md` §16.1 and §16.6, `KIND_ESCROW_ADD = 8`: encode escrow
+/// deltas (negative, `i64` edges, `u16::MAX` column, empty key) beside a put. Expect the record
+/// byte-for-byte the oracle's layout (`tree`, `8`, `key_len`, `key`, `col_idx` `u16` LE, `delta`
+/// `i64` LE), decoded back unchanged by `decode_sealed` and `OpIter`, every single-bit flip of it
+/// refused, and every truncation of the op stream refused `Corrupt`.
+#[test]
+fn escrow_add_kind_8_wire_layout_roundtrip_bit_flips_and_truncation() {
+    let ops = vec![
+        Op::EscrowAdd {
+            tree: 3,
+            key: b"bid=1".to_vec(),
+            col_idx: 1,
+            delta: -4321,
+        },
+        Op::Put {
+            tree: 0,
+            key: b"history".to_vec(),
+            value: b"row".to_vec(),
+        },
+        Op::EscrowAdd {
+            tree: u64::MAX - 1,
+            key: Vec::new(),
+            col_idx: u16::MAX,
+            delta: i64::MIN,
+        },
+        Op::EscrowAdd {
+            tree: 0,
+            key: vec![0xFF; 9],
+            col_idx: 0,
+            delta: i64::MAX,
+        },
+    ];
+    let mut stream = Vec::new();
+    for op in &ops {
+        oracle_encode_op(&mut stream, op);
+    }
+    assert_eq!(
+        redo::op_encoded_len(&ops[0]).unwrap(),
+        8 + 1 + 4 + 5 + 2 + 8,
+        "an escrow add is 13 bytes, its key, then 10"
+    );
+    let total: usize = ops.iter().map(|op| redo::op_encoded_len(op).unwrap()).sum();
+    assert_eq!(total, stream.len());
+    let raw_len = u32::try_from(stream.len()).unwrap();
+    let mut expected = oracle_header_v2(
+        *b"ARD2",
+        FLAG_RAW,
+        u32::try_from(ops.len()).unwrap(),
+        raw_len,
+        raw_len,
+        77,
+        twox_hash::XxHash3_64::oneshot(&stream),
+    )
+    .to_vec();
+    expected.extend_from_slice(&stream);
+    let encoded = redo::encode(77, &ops).unwrap();
+    assert_eq!(encoded, expected);
+
+    let record = redo::decode_sealed(&encoded).unwrap();
+    assert_eq!(
+        record,
+        Record {
+            ts: 77,
+            ops: ops.clone()
+        }
+    );
+    let iterated: Vec<Op> = OpIter::new(&stream)
+        .map(|op| op.unwrap().to_owned())
+        .collect();
+    assert_eq!(iterated, ops);
+    assert!(matches!(
+        OpIter::new(&stream).next().unwrap().unwrap(),
+        OpRef::EscrowAdd {
+            tree: 3,
+            key: b"bid=1",
+            col_idx: 1,
+            delta: -4321
+        }
+    ));
+
+    for bit in 0..encoded.len() * 8 {
+        let mut flipped = encoded.clone();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        assert!(
+            redo::decode_sealed(&flipped).is_err(),
+            "a flip of bit {bit} was accepted"
+        );
+    }
+
+    let first = redo::op_encoded_len(&ops[0]).unwrap();
+    for cut in 1..first {
+        let decoded: Result<Vec<_>, _> = OpIter::new(&stream[..cut]).collect();
+        assert!(
+            matches!(decoded, Err(LimboError::Corrupt(_))),
+            "a stream cut at {cut} inside an escrow add decoded"
+        );
     }
 }
 

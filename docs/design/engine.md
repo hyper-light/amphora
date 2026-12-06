@@ -790,7 +790,7 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 | `41..41+body_len` | `body_len` | `payload` | `[u8]` | Raw `ops_stream` directly from `&txn.redo.bytes` (`flags == 0`) or `lz4_flex::block::compress_into(ops_stream, &mut out)` (`flags == 0x01`). |
 
 **Uncompressed `ops_stream` layout (`raw_len` bytes, starting cleanly at byte offset `0`):**
-- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
+- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
 - Every logical mutation — primary table rows, every secondary-index entry, and every overflow chunk (`overflow.rs`) — is logged in full. Secondary-index ops are never omitted (`AC-NS.2.1`, `AC-NS.2.4`).
 
 **Contiguous per-`Txn` `RedoBuf` (exact backing-capacity accounting) and off-lock commit pipeline (`W4-C1`, `W4-C2b`):**
@@ -1244,6 +1244,50 @@ flowchart LR
 **Sources.** POSIX `sysconf(_SC_PAGESIZE)` (`memory.rs:167`); Win32 `GetSystemInfo` (`SYSTEM_INFO::dwPageSize`, `windows_lock.rs:32, 130`); Linux arm64 64 KiB page kernels (`Documentation/arch/arm64/memory.rst`); Amphora B-link page header format (`page.rs:10-48, 122-140`) and overflow chunk boundary (`overflow.rs:40-85`).
 
 **Falsified by.** Any non-empty database with retired v1 `HEADER_MAGIC` or `JOURNAL_MAGIC`, or any mixed v1/v2 header/journal pair, opening silently or dropping rows instead of failing closed with `LimboError::Corrupt`; any paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2` database where ANY two valid V2 headers across `{File::Data, File::Journal, File::JournalNext}` disagree on `page_size` (including an older/unselected valid V2 journal) or where any `reserved` field is nonzero opening instead of failing closed with `LimboError::Corrupt`; any database created with `page_size` in `{4096, 8192, 16384, 32768}` failing to reopen on a host with a different OS page size (e.g., 4 KiB DB opened on 16 KiB/64 KiB host, or 16 KiB/32 KiB DB opened on 4 KiB host) or misclassifying `overflow::continues` rows (`T-NS.2.4`); any `IntegerOverflow` on a 64 KiB Linux arm64 host; any `+unsafe` outside `memory.rs`; or a default `page_size` change that regresses total process memory footprint in the paired quiesced A/B.
+
+### 16.6 Transactional escrow deltas (`Op::EscrowAdd`, `KIND_ESCROW_ADD = 8`, `W2-2C`)
+
+**Decision.** A hot commutative column (pgbench `tpcb-like`'s `bbalance = bbalance + $delta WHERE
+bid = $bid`) is registered once per row and column (`Versioned::register_escrow_column(tree, key,
+col_idx, IntDomain, stored)`; a stored `NULL` takes no slot, so its update stays a
+read-modify-write) and updated by `Versioned::escrow_add(txn, tree, key, col_idx, EscrowDelta)`:
+a reservation on the column's `EscrowSlot` (O'Neil, ACM TODS 11(4), 1986) admitted against the
+column type's domain (`22003`), its `CHECK` and its `WHERE` bounds, taking no row lock, so
+concurrent writers of one row never meet a `WriteWriteConflict`. The transaction holds it in
+`Txn::escrow` (`SmallVec<[EscrowEntry; 4]>`, one 64-byte line) and logs one
+`Op::EscrowAdd { tree, key, col_idx, delta }` in its `RedoBuf`; `Savepoint::escrow_len` lets
+`ROLLBACK TO SAVEPOINT` give back exactly the reservations taken after it, as `ROLLBACK` and a
+dropped transaction give back all of theirs.
+
+**Wire format.** `kind = 8`: `tree` (`u64`), `8`, `key_len` (`u32`) + `key`, `col_idx` (`u16` LE),
+`delta` (`i64` LE): `13 + key_len + 10` bytes (`redo::escrow_add_encoded_len`).
+
+**Commit and snapshots.** A transaction holding reservations commits under the exclusive publish
+lock (the `Custom` target; the parallel `RedoFast` path refuses one), and its deltas settle at its
+commit timestamp `ts` before `ts` is visible. Each slot keeps `(commit_ts, delta)` for every
+commit newer than the oldest open snapshot, under the lock `committed` moves under: a snapshot
+taken at `start` reads `committed - sum(delta : commit_ts > start)` (`EscrowSlot::value_at`), so
+REPEATABLE READ and SERIALIZABLE read the exact value at their start, and a READ COMMITTED
+statement, renewed, the newest; a transaction adds the deltas it holds (read your writes). Each
+history entry is charged to the budget when its reservation is taken (16 bytes), and the room for
+it is kept in the slot's history then, so a commit never allocates. Collection forgets every
+entry at or below the low watermark and gives its charge back; a `start` older than what was
+forgotten is refused, never answered stale.
+
+**Recovery (not yet built).** Replaying `Op::EscrowAdd` into the row's record bytes, and
+materializing each slot's value into its row at a checkpoint's timestamp so a checkpoint holds
+the state at `checkpoint_ts` and replay applies only `ts > checkpoint_ts`, are not built. Until
+they are, the logged path (`durable::Database::commit`) refuses a transaction holding a
+reservation (`InvalidArgument`, its reservations given back) and recovery refuses an
+`Op::EscrowAdd` it meets, so no delta is ever acknowledged that a crash could lose or apply
+twice. General `UPDATE`/`DELETE` of an escrowed row and column-copy readers (`columns.rs`) are
+not yet wired to the slot either.
+
+**Falsified by.** A run of concurrent escrow transactions with savepoint rollbacks whose final
+value differs from the sum of the deltas its threads committed, or that leaves `floor`, `ceil`
+and `committed` apart once every transaction ends (`versioned_escrow_commitdep.rs`); a snapshot
+reading a value other than the one at its start while later escrow commits land; or a logged
+commit acknowledging an escrow delta.
 
 ## Stages, each measured
 

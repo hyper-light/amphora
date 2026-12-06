@@ -173,13 +173,13 @@ fn journal_file(seq: u64) -> File {
     }
 }
 
-/// The bytes `pages` pages take in the data file.
 /// The redo bytes that make a checkpoint due after one left `checkpointed` data bytes: as many as
 /// the data file held, a page at least ([`Database::checkpoint_when_due`]).
 fn checkpoint_threshold(checkpointed: u64) -> u64 {
     checkpointed.max(u64::try_from(PAGE_SIZE).unwrap_or(u64::MAX))
 }
 
+/// The bytes `pages` pages take in the data file.
 fn data_bytes(pages: u64) -> Result<u64> {
     to_u64(PAGE_SIZE)?
         .checked_mul(pages)
@@ -191,12 +191,20 @@ fn page_offset(page: u64) -> Result<u64> {
     page.checked_mul(size).ok_or(LimboError::IntegerOverflow)
 }
 
+/// The refusal of an escrow delta on the logged path: its redo replay and its materialization
+/// into a checkpoint's rows are not built, so a logged one could not be recovered.
+fn escrow_not_durable() -> LimboError {
+    LimboError::InvalidArgument(
+        "versioned storage: escrow deltas are not yet recoverable from the redo log".into(),
+    )
+}
+
 /// The partition of the replay a row's changes go to: one per thread recovery runs.
 fn partition(op: &Op, parts: usize) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = rustc_hash::FxHasher::default();
     match op {
-        Op::Put { tree, key, .. } | Op::Remove { tree, key } => {
+        Op::Put { tree, key, .. } | Op::Remove { tree, key } | Op::EscrowAdd { tree, key, .. } => {
             tree.hash(&mut h);
             key.hash(&mut h);
         }
@@ -994,13 +1002,6 @@ enum Undo {
     Restore { at: usize, ts: Ts },
 }
 
-/// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
-/// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
-/// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
-///
-/// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
-/// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
-/// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
 /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DurableFlusherStats {
@@ -1012,6 +1013,13 @@ pub struct DurableFlusherStats {
     pub commits_flushed: u64,
 }
 
+/// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
+/// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
+/// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
+///
+/// Wakers are registered in cache-line-isolated shards deduplicated via [`Waker::will_wake`], so
+/// 25,000+ concurrent in-flight statements sharing worker-thread wakers incur zero per-tx
+/// allocations, zero `Waker::clone` refcount churn, and O(active threads) wakes per `F_FULLFSYNC`.
 struct DurableFlusher {
     waker_shards: Box<[WakerShard]>,
     flush_epoch: AtomicU64,
@@ -1705,7 +1713,11 @@ impl Database {
                         replayed_header_after_ckpt = true;
                     }
                 }
-                Op::Put { .. } | Op::Remove { .. } | Op::Made { .. } | Op::EpochSeal { .. } => {}
+                Op::Put { .. }
+                | Op::Remove { .. }
+                | Op::Made { .. }
+                | Op::EpochSeal { .. }
+                | Op::EscrowAdd { .. } => {}
             }
         }
         let header_epoch = u64::from(replayed_header_after_ckpt);
@@ -1793,6 +1805,7 @@ impl Database {
                     v.drop_tree(*tree)?;
                 }
                 Op::Put { .. } | Op::Remove { .. } => rows.push(op),
+                Op::EscrowAdd { .. } => return Err(escrow_not_durable()),
                 Op::Ordered { .. } | Op::Header(_) | Op::EpochSeal { .. } => {}
             }
         }
@@ -1926,8 +1939,9 @@ impl Database {
             | Op::Dropped { .. }
             | Op::Ordered { .. }
             | Op::Header(_)
-            | Op::EpochSeal { .. } => Err(corrupt(
-                "a row change naming a tree DDL or header metadata record",
+            | Op::EpochSeal { .. }
+            | Op::EscrowAdd { .. } => Err(corrupt(
+                "a row change naming a tree DDL, header metadata or escrow record",
             )),
         }
     }
@@ -2970,6 +2984,10 @@ impl Database {
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(LaneId::zero);
         let mut committed_header: Option<HeaderMetadata> = None;
 
+        if txn.holds_escrow() {
+            self.v.abort_in_place(txn, d, ScratchRecycle::Drop)?;
+            return Err(escrow_not_durable());
+        }
         let ts = {
             let _changing = self.gate.read();
             let fast_eligible = with.is_none()
@@ -3657,6 +3675,7 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
+                OpRef::EscrowAdd { .. } => return Err(escrow_not_durable()),
                 OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
@@ -8308,6 +8327,7 @@ mod tests {
         db.enable_background_checkpoint();
         let bg = Arc::clone(&db.bg_checkpoint.get().unwrap().state);
         let mut d = Descender::new();
+        let flusher = held_flusher(&db);
         let mut t = db.begin().unwrap();
         db.put(&mut d, &mut t, 0, b"k", b"v").unwrap();
         let (ts, _, _) = db
@@ -8324,6 +8344,7 @@ mod tests {
         let waker = Waker::from(Arc::clone(&signal));
 
         assert!(!db.register_durable_waker(ts, &waker).unwrap());
+        release_flusher(&flusher);
         signal.wait_for(1);
         let mut inner = bg.inner.lock();
         // A bound on a hang only: a collector nothing woke never runs.

@@ -16,6 +16,7 @@ use amphora_engine::storage::versioned::{
     escrow_bamboo::{
         classify_escrow_update, EscrowDelta, EscrowSlot, EscrowTable, Guard, IntDomain,
     },
+    version::Versioned,
 };
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
@@ -358,6 +359,7 @@ fn a_reservation_with_a_where_bound_against_its_direction_is_refused() {
             "{against:?}"
         );
     }
+    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (50, 50, 50));
     let along = classify_b("UPDATE t SET b = b - 10 WHERE id = 1 AND b >= 50", None).unwrap();
     assert_eq!(slot.reserve(along).unwrap().commit().unwrap(), 40);
 }
@@ -555,4 +557,240 @@ fn ordering_a_dropped_tree_is_refused() {
         vec![(live, b"bytes".to_vec())],
         "the live tree's order recovers and the dropped tree has none"
     );
+}
+
+/// A delta with no bounds: pgbench's `bbalance = bbalance + $delta WHERE bid = $bid`.
+fn plain(delta: i64) -> EscrowDelta {
+    EscrowDelta {
+        delta,
+        min_bound: None,
+        max_bound: None,
+        where_min: None,
+        where_max: None,
+    }
+}
+
+/// `pgbench_branches` row `bid = 1`, its `bbalance` column 1 an `int4`.
+const BRANCH: &[u8] = b"bid=1";
+const BBALANCE: u16 = 1;
+
+fn escrowed_branch(initial: Option<i64>) -> Arc<Versioned> {
+    let v = Arc::new(Versioned::new(64, 1, |_| cmp()).unwrap());
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int4, initial)
+        .unwrap();
+    v
+}
+
+fn read_branch(v: &Versioned) -> i64 {
+    let reader = v.clock.begin().unwrap();
+    let value = v.escrow_value(&reader, 0, BRANCH, BBALANCE).unwrap();
+    let mut d = Descender::new();
+    v.abort(reader, &mut d).unwrap();
+    value
+}
+
+/// `AC-NS.2.1`, pgbench `tpcb-like` hot row: 32 threads each run 200 explicit transactions
+/// `BEGIN; escrow_add(bid = 1, a); SAVEPOINT; escrow_add(bid = 1, b); ...`, ending each by
+/// `COMMIT` (both deltas), `ROLLBACK TO SAVEPOINT` then `COMMIT` (`a` alone), or `ROLLBACK`
+/// (neither). Expect every commit to succeed (no `WriteWriteConflict`, no row lock), the balance
+/// to equal the sum of the deltas the threads committed (computed by each thread on its own),
+/// no reservation left held (`floor == committed == ceil`), and no delta history kept once no
+/// snapshot is open.
+#[test]
+fn escrow_transactions_on_one_hot_row_conserve_the_balance_across_32_threads() {
+    const THREADS: i64 = 32;
+    const ROUNDS: i64 = 200;
+    let v = escrowed_branch(Some(0));
+    let committed: i64 = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let v = Arc::clone(&v);
+                scope.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut sum = 0i64;
+                    for round in 0..ROUNDS {
+                        let a = (thread * 7 + round) % 11 - 5;
+                        let b = round % 5 + 1;
+                        let mut txn = v.clock.begin().unwrap();
+                        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(a))
+                            .unwrap();
+                        let sp = txn.savepoint();
+                        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(b))
+                            .unwrap();
+                        match (thread + round) % 3 {
+                            0 => {
+                                v.commit(txn, &mut d).unwrap();
+                                sum += a + b;
+                            }
+                            1 => {
+                                v.rollback_to(&mut txn, sp, &mut d).unwrap();
+                                v.commit(txn, &mut d).unwrap();
+                                sum += a;
+                            }
+                            _ => v.abort(txn, &mut d).unwrap(),
+                        }
+                    }
+                    sum
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    assert_eq!(read_branch(&v), committed);
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!(
+        (slot.floor(), slot.committed(), slot.ceil()),
+        (committed, committed, committed),
+        "a reservation's headroom was left held"
+    );
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0, "history kept with no snapshot open");
+}
+
+/// `AC-NS.2.1`, SQLSTATE `22003`: an `int4` `bbalance` at `i32::MAX - 10` refuses `+11` as
+/// overflow and admits `+10` in the same transaction; a `CHECK (bbalance >= 0)` refuses a
+/// withdrawal past it as a `Constraint`; a stored `NULL` registers no slot and its delta is
+/// refused; a stored value outside `int4` is refused as overflow. Expect each refusal typed and
+/// the committed value exactly what the admitted deltas leave.
+#[test]
+fn escrow_refuses_int4_overflow_check_and_null_with_typed_errors() {
+    let near_top = i64::from(i32::MAX) - 10;
+    let v = escrowed_branch(Some(near_top));
+    let mut d = Descender::new();
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(11)),
+        Err(LimboError::IntegerOverflow)
+    ));
+    v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(10))
+        .unwrap();
+    v.commit(txn, &mut d).unwrap();
+    assert_eq!(read_branch(&v), i64::from(i32::MAX));
+
+    v.register_escrow_column(0, b"bid=2", BBALANCE, IntDomain::Int4, Some(100))
+        .unwrap();
+    let checked = |delta| EscrowDelta {
+        min_bound: Some(0),
+        ..plain(delta)
+    };
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, b"bid=2", BBALANCE, checked(-101)),
+        Err(LimboError::Constraint(_))
+    ));
+    v.escrow_add(&mut txn, 0, b"bid=2", BBALANCE, checked(-100))
+        .unwrap();
+    assert_eq!(v.escrow_value(&txn, 0, b"bid=2", BBALANCE).unwrap(), 0);
+    v.commit(txn, &mut d).unwrap();
+
+    assert_eq!(
+        v.register_escrow_column(0, b"bid=3", BBALANCE, IntDomain::Int4, None)
+            .unwrap(),
+        None
+    );
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, b"bid=3", BBALANCE, plain(1)),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    v.abort(txn, &mut d).unwrap();
+    assert!(matches!(
+        v.register_escrow_column(
+            0,
+            b"bid=4",
+            BBALANCE,
+            IntDomain::Int4,
+            Some(i64::from(i32::MAX) + 1)
+        ),
+        Err(LimboError::IntegerOverflow)
+    ));
+}
+
+/// `AC-NS.2.1`: a REPEATABLE READ / SERIALIZABLE snapshot keeps the value it began with. Pin a
+/// reader at `T0` (balance 1000), commit deltas `+1..=+100` (`+1..=+50` one by one, then four
+/// threads committing `+51..=+100` while the `T0` reader reads), pinning a second reader after
+/// `+50`. Expect the `T0` reader to read exactly 1000 at every read, the `T50` reader
+/// 1000 + 1275, a new reader 1000 + 5050, a writer its own uncommitted `+7` on top (read your
+/// writes) that no other reader sees, collection keeping what open snapshots need, and a
+/// snapshot older than the history kept refused once collection forgets it.
+#[test]
+fn snapshots_read_the_exact_escrowed_value_at_their_start() {
+    let v = escrowed_branch(Some(1000));
+    let mut d = Descender::new();
+    let at_t0 = v.clock.begin().unwrap();
+    let commit = |delta: i64| {
+        let mut d = Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(delta))
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+    };
+    for delta in 1..=50 {
+        commit(delta);
+        v.collect(&mut d).unwrap();
+    }
+    let at_t50 = v.clock.begin().unwrap();
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            let commit = &commit;
+            scope.spawn(move || {
+                for delta in (51..=100).filter(|delta| delta % 4 == lane) {
+                    commit(delta);
+                }
+            });
+        }
+        for _ in 0..200 {
+            assert_eq!(v.escrow_value(&at_t0, 0, BRANCH, BBALANCE).unwrap(), 1000);
+        }
+    });
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.escrow_value(&at_t0, 0, BRANCH, BBALANCE).unwrap(), 1000);
+    assert_eq!(v.escrow_value(&at_t50, 0, BRANCH, BBALANCE).unwrap(), 2275);
+    assert_eq!(read_branch(&v), 6050);
+
+    let mut writer = v.clock.begin().unwrap();
+    v.escrow_add(&mut writer, 0, BRANCH, BBALANCE, plain(7))
+        .unwrap();
+    assert_eq!(v.escrow_value(&writer, 0, BRANCH, BBALANCE).unwrap(), 6057);
+    assert_eq!(read_branch(&v), 6050);
+    v.abort(writer, &mut d).unwrap();
+
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    let t0 = at_t0.start;
+    v.abort(at_t0, &mut d).unwrap();
+    v.abort(at_t50, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0);
+    assert!(matches!(
+        slot.value_at(t0),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(read_branch(&v), 6050);
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §3: the logged path cannot yet recover an escrow delta (its replay and
+/// checkpoint materialization are not built): expect a durable commit holding one refused with
+/// `InvalidArgument`, its reservation given back, and the row's value unchanged.
+#[test]
+fn a_logged_commit_refuses_an_escrow_delta_it_could_not_recover() {
+    let disk = Arc::new(Simulated::new(72, 1).unwrap());
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    db.v.enable_escrow(1).unwrap();
+    db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(5))
+        .unwrap();
+    let mut d = Descender::new();
+    let mut txn = db.begin().unwrap();
+    db.v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(3))
+        .unwrap();
+    assert!(matches!(
+        db.commit(txn, &mut d, db.lane(), true),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    let slot_id = db.v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = db.v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (5, 5, 5));
 }

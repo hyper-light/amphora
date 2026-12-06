@@ -36,6 +36,22 @@ pub struct EscrowSlot {
     /// or claimed ([`EscrowTable::claim`]), before its id is handed out.
     least: AtomicI64,
     greatest: AtomicI64,
+    /// `committed` moves only under this lock, so a reader of [`EscrowSlot::value_at`] sees the
+    /// value and the deltas that made it at one commit.
+    history: parking_lot::Mutex<History>,
+}
+
+/// The deltas committed after the oldest open snapshot, oldest first, as `(commit_ts, delta)`;
+/// `floor`: the newest commit timestamp forgotten ([`EscrowSlot::forget_through`]), below which
+/// no snapshot can be answered; `held`: the reservations held by transactions
+/// ([`EscrowSlot::reserve_held`]), each with room kept in `deltas` so its commit never allocates.
+///
+/// Invariant: `deltas.capacity() >= deltas.len() + held`.
+#[derive(Debug, Default)]
+struct History {
+    deltas: VecDeque<(u64, i64)>,
+    floor: u64,
+    held: usize,
 }
 
 /// The integers a column's type holds: an outcome outside them is an overflow (SQLSTATE
@@ -71,6 +87,7 @@ impl EscrowSlot {
             ceil: AtomicI64::new(committed),
             least: AtomicI64::new(least),
             greatest: AtomicI64::new(greatest),
+            history: parking_lot::Mutex::new(History::default()),
         }
     }
 
@@ -215,11 +232,111 @@ impl EscrowSlot {
     }
 
     /// Folds a committed reservation in: `committed` moves first, then the edge that did not
-    /// hold it, so `floor <= committed <= ceil` holds between the two steps.
+    /// hold it, so `floor <= committed <= ceil` holds between the two steps. The caller holds
+    /// `history`.
     fn settle_commit(&self, delta: i64) -> Result<i64, LimboError> {
         let after = add_to(&self.committed, delta)?;
         add_to(if delta < 0 { &self.ceil } else { &self.floor }, delta)?;
         Ok(after)
+    }
+
+    /// Reserves `d` as [`EscrowSlot::reserve`] does and holds it for a transaction, keeping room
+    /// for its commit's history entry: refused with [`LimboError::OutOfMemory`] (the reservation
+    /// given back) when that room cannot be had. Returns the delta held, which the transaction
+    /// settles with [`EscrowSlot::commit_held`] or [`EscrowSlot::abort_held`].
+    pub fn reserve_held(&self, d: EscrowDelta) -> Result<i64, LimboError> {
+        let reservation = self.reserve(d)?;
+        let mut history = self.history.lock();
+        let room = history
+            .held
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        history
+            .deltas
+            .try_reserve(room)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        history.held = room;
+        Ok(reservation.hold())
+    }
+
+    /// Commits a held reservation's `delta` ([`EscrowSlot::reserve_held`]) at commit timestamp
+    /// `ts`, kept for the snapshots older than `ts` until [`EscrowSlot::forget_through`] passes
+    /// it, in the room its reservation kept. `ts` never falls (commits take it under the clock's
+    /// publish lock); one below the last, a slot holding no reservation, or an outcome outside
+    /// `i64` is a broken invariant, refused with [`LimboError::InternalError`] or
+    /// [`LimboError::IntegerOverflow`]. Returns the committed value it leaves.
+    pub fn commit_held(&self, delta: i64, ts: u64) -> Result<i64, LimboError> {
+        let mut history = self.history.lock();
+        let newest = history
+            .deltas
+            .back()
+            .map_or(history.floor, |&(last, _)| last);
+        if ts < newest {
+            return Err(LimboError::InternalError(format!(
+                "escrow commit at {ts} is before the last, at {newest}"
+            )));
+        }
+        let held = history.held.checked_sub(1).ok_or_else(|| {
+            LimboError::InternalError("escrow commit of a reservation not held".into())
+        })?;
+        let after = self.settle_commit(delta)?;
+        history.held = held;
+        history.deltas.push_back((ts, delta));
+        Ok(after)
+    }
+
+    /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]).
+    pub fn abort_held(&self, delta: i64) -> Result<(), LimboError> {
+        let mut history = self.history.lock();
+        history.held = history.held.checked_sub(1).ok_or_else(|| {
+            LimboError::InternalError("escrow abort of a reservation not held".into())
+        })?;
+        drop(history);
+        self.settle_abort(delta)
+    }
+
+    /// The committed value a snapshot taken at `start` sees: every delta committed at or before
+    /// `start` and none after. A `start` older than the deltas forgotten is refused with
+    /// [`LimboError::InvalidArgument`]: its value is no longer known.
+    pub fn value_at(&self, start: u64) -> Result<i64, LimboError> {
+        let history = self.history.lock();
+        if start < history.floor {
+            return Err(LimboError::InvalidArgument(format!(
+                "escrow snapshot at {start} is older than its kept history, from {}",
+                history.floor
+            )));
+        }
+        let mut value = self.committed();
+        for &(ts, delta) in history.deltas.iter().rev() {
+            if ts <= start {
+                break;
+            }
+            value = value
+                .checked_sub(delta)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        Ok(value)
+    }
+
+    /// Forgets the deltas committed at or before `floor`, the oldest snapshot still open, which
+    /// no snapshot reads behind. Returns how many it forgot.
+    pub fn forget_through(&self, floor: u64) -> usize {
+        let mut history = self.history.lock();
+        let mut forgot = 0usize;
+        while let Some(&(ts, _)) = history.deltas.front() {
+            if ts > floor {
+                break;
+            }
+            history.deltas.pop_front();
+            forgot = forgot.saturating_add(1);
+        }
+        history.floor = history.floor.max(floor);
+        forgot
+    }
+
+    /// The committed deltas still kept for open snapshots.
+    pub fn kept_deltas(&self) -> usize {
+        self.history.lock().deltas.len()
     }
 
     /// Gives an aborted reservation's headroom back to the edge that held it.
@@ -269,7 +386,13 @@ impl EscrowReservation<'_> {
     /// Applies the delta to the committed value and returns the value it leaves.
     pub fn commit(self) -> Result<i64, LimboError> {
         let settled = ManuallyDrop::new(self);
+        let _history = settled.slot.history.lock();
         settled.slot.settle_commit(settled.delta)
+    }
+
+    /// Hands the reservation's headroom to its holder, who settles the delta it returns.
+    fn hold(self) -> i64 {
+        ManuallyDrop::new(self).delta
     }
 
     /// Releases the delta's headroom at once, for the next reservation to use.
@@ -342,12 +465,20 @@ impl EscrowTable {
         let slot = self.slots.get(index).ok_or_else(|| {
             LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
         })?;
+        let mut history = slot.history.lock();
         slot.least.store(least, Ordering::Release);
         slot.greatest.store(greatest, Ordering::Release);
         slot.committed.store(initial, Ordering::Release);
         slot.floor.store(initial, Ordering::Release);
         slot.ceil.store(initial, Ordering::Release);
+        *history = History::default();
         Ok(EscrowSlotId(index))
+    }
+
+    /// Every slot claimed so far.
+    pub fn claimed_slots(&self) -> &[EscrowSlot] {
+        let claimed = self.claimed.load(Ordering::Acquire);
+        self.slots.get(..claimed).unwrap_or(&[])
     }
 
     /// The claimed slot `id` names; an id past the claimed slots is refused.
