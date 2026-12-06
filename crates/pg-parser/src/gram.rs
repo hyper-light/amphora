@@ -3484,8 +3484,10 @@ fn star_target(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
 
 /// check_indirection: a `*` may only end an indirection, refused by parser_yyerror.
 fn check_indirection(r: &Reduce<'_>, indirection: &[NodeId]) -> Result<(), Refusal> {
-    let before_last = indirection.len().saturating_sub(1);
-    for &id in indirection.get(..before_last).unwrap_or_default() {
+    let Some((_, before_last)) = indirection.split_last() else {
+        return Ok(());
+    };
+    for &id in before_last {
         if matches!(r.tree.get(id)?, Node::AStar) {
             return Err(r.yyerror("improper use of \"*\""));
         }
