@@ -897,4 +897,34 @@ mod tests {
         let refused = lowered("SELECT 1 / 0").unwrap_err();
         assert_eq!(refused.sqlstate, crate::sqlstate::DIVISION_BY_ZERO);
     }
+
+    /// T-PG.9.2: the forms of UPDATE the grammar's DELETE port also reaches. With no WHERE every
+    /// row is updated; ONLY and an alias name the same table (there is no inheritance), and once
+    /// aliased the table's own name no longer reaches it (errorMissingRTE's 42P01).
+    #[test]
+    fn t_pg_9_2_an_update_without_where_or_through_only_and_an_alias() {
+        let every = lowered("UPDATE pgbench_accounts SET abalance = 0").unwrap();
+        assert_eq!(
+            every.sql,
+            "UPDATE \"pgbench_accounts\" SET \"abalance\" = ?1"
+        );
+        assert_eq!(every.binds, [(type_oid::INT4, Some(Value::Int4(0)))]);
+        let aliased =
+            lowered("UPDATE ONLY pgbench_accounts AS a SET abalance = 0 WHERE a.aid = 3").unwrap();
+        assert_eq!(
+            aliased.sql,
+            "UPDATE \"pgbench_accounts\" SET \"abalance\" = ?1 WHERE (\"aid\" = ?2)"
+        );
+        assert_eq!(
+            aliased.binds,
+            [
+                (type_oid::INT4, Some(Value::Int4(0))),
+                (type_oid::INT4, Some(Value::Int4(3)))
+            ]
+        );
+        let hidden =
+            lowered("UPDATE pgbench_accounts a SET abalance = 0 WHERE pgbench_accounts.aid = 3")
+                .unwrap_err();
+        assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
+    }
 }
