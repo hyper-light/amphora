@@ -990,8 +990,9 @@ fn a_commit_whose_flush_fails_with_an_io_error_is_refused_58030_and_never_acknow
 const REFUSING_DISK: &str = "AMPHORA_TEST_REFUSING_DISK";
 
 /// A commit whose redo write the device refuses is refused 58030 (`io_error`) and never
-/// acknowledged, and so is a commit after it on the log it poisoned; reopened, the database holds
-/// the rows committed before and none of theirs. The
+/// acknowledged, and so is a commit after it on the log it poisoned (58030 too, for a statement
+/// prepared before, REV-PG-W1B-R2 #5); reopened, the database holds the rows committed before and
+/// none of theirs. The
 /// refusal is the real versioned storage's own, nothing mocked: the file size limit
 /// (`RLIMIT_FSIZE`) lowered to nothing, so every write to a file fails `EFBIG` (POSIX `setrlimit`;
 /// with `SIGXFSZ` ignored the write returns the error). The limit is the process's, so the
@@ -1034,6 +1035,12 @@ fn refused_by_the_disk(dir: &std::path::Path) {
         client.query("INSERT INTO items(id, v) VALUES (1, 10)")[0],
         (b'C', b"INSERT 0 1\0".to_vec())
     );
+    let mut parse = b"ins\0INSERT INTO items(id, v) VALUES ($1, $2)\0".to_vec();
+    parse.extend_from_slice(&[0, 0]);
+    let mut prepared = frontend(b'P', &parse);
+    prepared.extend(frontend(b'S', b""));
+    client.send(&prepared);
+    assert_eq!(client.read_until_ready()[0].0, b'1');
     let open = getrlimit(Resource::Fsize);
     setrlimit(
         Resource::Fsize,
@@ -1053,6 +1060,28 @@ fn refused_by_the_disk(dir: &std::path::Path) {
     assert_eq!(sqlstate(&ans[0].1), "58030", "{ans:?}");
     let ans = client.query("INSERT INTO items(id, v) VALUES (3, 30)");
     assert_eq!(ans[0].0, b'E', "a commit after it is refused too: {ans:?}");
+    let mut bind = b"\0ins\0".to_vec();
+    bind.extend_from_slice(&[0, 0, 0, 2]);
+    for param in ["4", "40"] {
+        bind.extend_from_slice(&u32::try_from(param.len()).unwrap().to_be_bytes());
+        bind.extend_from_slice(param.as_bytes());
+    }
+    bind.extend_from_slice(&[0, 0]);
+    let mut run = frontend(b'B', &bind);
+    run.extend(frontend(b'E', &[0, 0, 0, 0, 0]));
+    run.extend(frontend(b'S', b""));
+    client.send(&run);
+    let ans = client.read_until_ready();
+    let refused: Vec<String> = ans
+        .iter()
+        .filter(|(tag, _)| *tag == b'E')
+        .map(|(_, body)| sqlstate(body))
+        .collect();
+    assert_eq!(
+        refused,
+        vec!["58030".to_owned()],
+        "a statement prepared before, committed on the log the disk refused: {ans:?}"
+    );
     setrlimit(Resource::Fsize, open).unwrap();
     drop(client);
     server.stop();
