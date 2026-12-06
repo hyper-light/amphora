@@ -1308,13 +1308,16 @@ exclusive (`Database::put`, `remove`, `lock`, `put_on_vtree`, `put_if_absent_on_
 registration is wholly before a write's check or wholly after its install, and each is refused
 `InvalidArgument`. After a reopen no column is registered, and the recovered row takes general
 writes again. A tree's drop is refused `Busy` while a transaction holds a reservation on one of
-its rows (`Versioned::open_changes`); once dropped, its slots are retired (`EscrowSlot::retire`):
-a reservation or a commit on one is refused `SchemaConflict` (the refused commit's reads' charge
-given back), so no `Op::EscrowAdd` is ever logged after the tree's `Op::Dropped`. Its rows stay in
-the registry marked with the drop's timestamp while a snapshot begun before the drop is open: that
-snapshot reads their escrow values, as it reads the tree, and its OCC validation still sees their
-deltas; a snapshot begun at or past the drop is refused them. They leave the registry, their
-charge given back, as the tree's slot retires (`Versioned::reclaim_dropped_trees`). Recovery
+its rows (`Versioned::open_changes`); as the drop is marked, before its timestamp publishes and
+under the same hold of the pending drops (`DropReady::mark`), its slots are retired
+(`EscrowSlot::retire`): a reservation or a commit on one is refused `SchemaConflict` (the refused
+commit's reads' charge given back), so no `Op::EscrowAdd` is ever logged after the tree's
+`Op::Dropped`. Its rows stay in the registry marked with the drop's timestamp while a snapshot
+begun before the drop is open: that snapshot reads their escrow values, as it reads the tree, and
+its OCC validation still sees their deltas; a snapshot begun at or past the drop is refused them,
+as it is the tree (`Versioned::escrow_value` asks the tree). They leave the registry, their charge
+given back, once the low watermark reaches the drop (`Versioned::reclaim_dropped_trees`), which
+collection runs for while any dropped tree's rows remain. Recovery
 refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow length
 (`overflow::inline_len`), which registration never admits. These pieces are not built yet:
 

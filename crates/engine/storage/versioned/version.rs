@@ -9577,7 +9577,7 @@ impl VTree {
                             let lwm = clock.low_watermark();
                             clock.advance_gc_floor(lwm);
                             inline_prior_ts = if ts <= lwm { 0 } else { ts };
-                            superseded_inline = page::unstamped(w).then_some(w);
+                            superseded_inline = if page::unstamped(w) { Some(w) } else { None };
                         }
                         // An insert a transaction dropped without a pool left in place
                         // (`TxnStatusTable::abort_holding`): no snapshot ever saw it, so the row
@@ -11153,7 +11153,11 @@ impl HeldTree {
     /// through the catalog, which refuses a dropped tree.
     #[inline]
     pub(crate) fn current(&self, v: &Versioned, at: Option<Ts>) -> Option<&Arc<VTree>> {
-        (v.catalog_epoch() == self.catalog_epoch && self.serves(at)).then_some(&self.vtree)
+        if v.catalog_epoch() == self.catalog_epoch && self.serves(at) {
+            Some(&self.vtree)
+        } else {
+            None
+        }
     }
 
     /// Whether the tree was there, when the handle was taken, for a reader on a snapshot started
@@ -11182,13 +11186,16 @@ impl DropReady<'_> {
     /// Marks the tree dropped at `at`, its record's timestamp, before `at` is published
     /// (`AC-NS.2.5`): the current state and every snapshot started at or past `at` are refused
     /// it, one started before still reads it, and its slot retires once the low watermark
-    /// reaches `at`. Takes `pending_drops` alone, so it runs under the publish lock: nothing
-    /// holding `pending_drops` waits for that lock. Refused (`no tree`) for a tree another drop
-    /// marked first, so a tree has at most one entry in `pending_drops`.
+    /// reaches `at`. Its escrow rows are marked with it under the same `pending_drops` hold
+    /// ([`Versioned::retire_escrow_tree`]), so a collection that retires the slot finds them
+    /// marked. Takes `pending_drops`, then the escrow registry, so it runs under the publish
+    /// lock: nothing holding either waits for that lock. Refused (`no tree`) for a tree another
+    /// drop marked first, so a tree has at most one entry in `pending_drops`.
     pub(super) fn mark(self, at: Ts) -> Result<()> {
         if at == TREE_NOT_DROPPED {
             return Err(LimboError::IntegerOverflow);
         }
+        let tree = self.slot_id.saturating_sub(1);
         let mut pending = self.v.pending_drops.lock();
         pending
             .try_reserve(1)
@@ -11196,7 +11203,8 @@ impl DropReady<'_> {
         self.entry
             .dropped_at
             .compare_exchange(TREE_NOT_DROPPED, at, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| no_tree(self.slot_id.saturating_sub(1)))?;
+            .map_err(|_| no_tree(tree))?;
+        self.v.retire_escrow_tree(tree, at)?;
         pending.push((self.slot_id, at));
         self.v
             .pending_drop_count
@@ -11315,6 +11323,10 @@ struct EscrowState {
     /// The budget `charged_bytes` and `history_bytes` are charged to, given back when the last
     /// holder (the store or a transaction holding a reservation) lets go, as a tree's are.
     budget: Arc<BudgetInner>,
+    /// How many of `keys`' trees are dropped ([`EscrowTree::dropped_at`]), changed under its
+    /// write lock: collection runs while one is, until it leaves the registry
+    /// ([`Versioned::has_pending_drops`]).
+    dropped_trees: AtomicUsize,
 }
 
 impl Drop for EscrowState {
@@ -11613,39 +11625,38 @@ impl Versioned {
     }
 
     /// Retires each dropped tree no open snapshot reads any longer (its drop at or before the low
-    /// watermark), its escrow rows leaving the registry with it
-    /// ([`Versioned::forget_dropped_escrow`]), then reclaims any retired slots whose `drop_epoch`
-    /// has been passed by all active operation guards, dropping `TreeTable`'s `Arc<VTree>`
-    /// outside all DDL locks.
+    /// watermark), and takes every dropped tree's escrow rows with a drop at or before it out of
+    /// the registry ([`Versioned::forget_dropped_escrow`]), then reclaims any retired slots whose
+    /// `drop_epoch` has been passed by all active operation guards, dropping `TreeTable`'s
+    /// `Arc<VTree>` outside all DDL locks.
     pub(super) fn reclaim_dropped_trees(&self) -> Result<()> {
-        let mut retired_at = None;
-        {
+        let low = {
             let _ddl = self.tree_ddl.lock();
             let mut pending = self.pending_drops.lock();
-            let low = if pending.is_empty() {
-                0
+            if pending.is_empty() && !self.escrow_trees_dropped() {
+                None
             } else {
-                self.clock.low_watermark()
-            };
-            let mut i = 0usize;
-            while let Some(&(slot_id, at)) = pending.get(i) {
-                if at > low {
-                    i = i.saturating_add(1);
-                    continue;
+                let low = self.clock.low_watermark();
+                let mut i = 0usize;
+                while let Some(&(slot_id, at)) = pending.get(i) {
+                    if at > low {
+                        i = i.saturating_add(1);
+                        continue;
+                    }
+                    let retired = self
+                        .trees
+                        .drop_tree_advancing(slot_id, &self.clock.op_workers)?;
+                    pending.swap_remove(i);
+                    self.pending_drop_count
+                        .store(pending.len(), Ordering::Release);
+                    if retired.is_none() {
+                        return Err(no_tree(slot_id.saturating_sub(1)));
+                    }
                 }
-                let retired = self
-                    .trees
-                    .drop_tree_advancing(slot_id, &self.clock.op_workers)?;
-                pending.swap_remove(i);
-                self.pending_drop_count
-                    .store(pending.len(), Ordering::Release);
-                if retired.is_none() {
-                    return Err(no_tree(slot_id.saturating_sub(1)));
-                }
-                retired_at = Some(low);
+                Some(low)
             }
-        }
-        if let Some(low) = retired_at {
+        };
+        if let Some(low) = low {
             self.forget_dropped_escrow(low)?;
         }
         if self.trees.pending_retired_count() == 0 {
@@ -12118,13 +12129,22 @@ impl Versioned {
     pub(crate) fn has_pending_drops(&self) -> bool {
         self.pending_drop_count.load(Ordering::Acquire) > 0
             || self.trees.pending_retired_count() > 0
+            || self.escrow_trees_dropped()
+    }
+
+    /// Whether a dropped tree's escrow rows are still in the registry, waiting for the low
+    /// watermark to reach its drop ([`Versioned::forget_dropped_escrow`]).
+    #[inline]
+    fn escrow_trees_dropped(&self) -> bool {
+        self.escrow
+            .get()
+            .is_some_and(|state| state.dropped_trees.load(Ordering::Acquire) > 0)
     }
 
     /// What follows tree `id`'s drop once its record is durable: its writers forgotten, and each
     /// dropped tree no open snapshot reads retired (`AC-NS.2.5`).
     pub(super) fn dropped(&self, id: u64) -> Result<()> {
         self.clock.forget_tree_writing(id);
-        self.retire_escrow_tree(id)?;
         self.reclaim_dropped_trees()
     }
 
@@ -12149,22 +12169,15 @@ impl Versioned {
     }
 
     /// Retires dropped tree `tree`'s escrow slots ([`EscrowSlot::retire`]), so no reservation
-    /// on them is taken or committed after the drop, and marks its registry rows dropped at the
-    /// drop's timestamp: a snapshot begun before it still reads them and its commit is still
-    /// validated against their deltas until the tree's slot retires
-    /// ([`Versioned::reclaim_dropped_trees`]), which takes them out of the registry. A tree whose
-    /// slot retired already is read by no snapshot: its rows leave the registry now.
-    fn retire_escrow_tree(&self, tree: u64) -> Result<()> {
+    /// on them is taken or committed after the drop, and marks its registry rows dropped at
+    /// `at`, the drop's timestamp, before `at` is published ([`DropReady::mark`]): a snapshot
+    /// begun before it still reads them and its commit is still validated against their deltas
+    /// until the low watermark reaches `at`, which takes them out of the registry
+    /// ([`Versioned::forget_dropped_escrow`]).
+    fn retire_escrow_tree(&self, tree: u64, at: Ts) -> Result<()> {
         let Some(state) = self.escrow.get() else {
             return Ok(());
         };
-        let slot_id = tree.checked_add(1).ok_or_else(|| no_tree(tree))?;
-        let at = self
-            .pending_drops
-            .lock()
-            .iter()
-            .find(|&&(pending, _)| pending == slot_id)
-            .map(|&(_, at)| at);
         let mut by_tree = state.keys.write();
         let Some(escrowed) = by_tree.get_mut(&tree) else {
             return Ok(());
@@ -12174,39 +12187,37 @@ impl Versioned {
                 state.table.slot(slot_id)?.retire();
             }
         }
-        match at {
-            Some(at) => {
-                escrowed.dropped_at = Some(at);
-                Ok(())
-            }
-            None => {
-                let freed = escrow_tree_bytes(escrowed)?;
-                by_tree.remove(&tree);
-                drop(by_tree);
-                state.charged_bytes.fetch_sub(freed, Ordering::AcqRel);
-                self.clock.budget.credit_budget().give(freed);
-                Ok(())
-            }
+        if escrowed.dropped_at.is_none() {
+            escrowed.dropped_at = Some(at);
+            state.dropped_trees.fetch_add(1, Ordering::AcqRel);
         }
+        Ok(())
     }
 
     /// Takes out of the escrow registry every dropped tree's rows whose drop is at or before
-    /// `low`, a low watermark its slot retired at: no open snapshot reads them. Gives their
-    /// charge back to the budget. Visits the registry's trees, at most the escrow table's
-    /// capacity.
+    /// `low`, the low watermark collection retired dropped slots at: no open snapshot reads
+    /// them. Gives their charge back to the budget. Visits the registry's trees, at most the
+    /// escrow table's capacity, and only while one is dropped.
     fn forget_dropped_escrow(&self, low: Ts) -> Result<()> {
-        let Some(state) = self.escrow.get() else {
+        let Some(state) = self
+            .escrow
+            .get()
+            .filter(|state| state.dropped_trees.load(Ordering::Acquire) > 0)
+        else {
             return Ok(());
         };
         let forgotten = |escrowed: &EscrowTree| escrowed.dropped_at.is_some_and(|at| at <= low);
         let mut by_tree = state.keys.write();
         let mut freed = 0u64;
+        let mut trees = 0usize;
         for escrowed in by_tree.values().filter(|escrowed| forgotten(escrowed)) {
             freed = freed
                 .checked_add(escrow_tree_bytes(escrowed)?)
                 .ok_or(LimboError::IntegerOverflow)?;
+            trees = trees.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         }
         by_tree.retain(|_, escrowed| !forgotten(escrowed));
+        state.dropped_trees.fetch_sub(trees, Ordering::AcqRel);
         drop(by_tree);
         if freed > 0 {
             state.charged_bytes.fetch_sub(freed, Ordering::AcqRel);
@@ -14290,7 +14301,7 @@ impl Versioned {
         to: Option<&[u8]>,
     ) -> Result<()> {
         txn.check_budget(&self.clock.budget)?;
-        if txn.rules.validation == Some(Validation::Snapshot) {
+        if self.validation_of(txn) == Validation::Snapshot && !txn.siread {
             return Ok(());
         }
         let len = |k: Option<&[u8]>| k.map_or(0, <[u8]>::len);
@@ -14334,7 +14345,6 @@ impl Versioned {
         )
     }
 
-    /// Keeps, for `txn`'s commit's validation, that a point lookup read `key` in `tree`.
     /// `txn`'s write set as validations read it, sorted with duplicates removed: every row it
     /// changed and every row it holds an escrow reservation on, read from its `Op::EscrowAdd`
     /// records (§16.6). A reader of an escrowed row conflicts with the delta's commit as with a
@@ -14428,6 +14438,7 @@ impl Versioned {
         Ok(false)
     }
 
+    /// Keeps, for `txn`'s commit's validation, that a point lookup read `key` in `tree`.
     pub(super) fn keep_point(&self, txn: &mut Txn, tree: u64, key: &[u8]) -> Result<()> {
         txn.check_budget(&self.clock.budget)?;
         if self.validation_of(txn) == Validation::Snapshot && !txn.siread {
@@ -15891,6 +15902,7 @@ impl Versioned {
             charged_bytes: AtomicU64::new(table_bytes),
             history_bytes: AtomicU64::new(0),
             budget: Arc::clone(&self.clock.budget.inner),
+            dropped_trees: AtomicUsize::new(0),
         });
         // A losing state gives its table charge back as it drops.
         drop(self.escrow.set(state));
@@ -16173,22 +16185,15 @@ impl Versioned {
     /// The sum is taken exactly and refused with [`LimboError::IntegerOverflow`] only when it
     /// falls outside the column's [`IntDomain`]; a transaction of another store is refused with
     /// [`LimboError::InvalidArgument`]. A dropped tree's column is read by a snapshot begun
-    /// before the drop and refused (`no tree`) to one begun at or past it.
+    /// before the drop and refused (`no tree`) to one begun at or past it, as the tree is
+    /// ([`Versioned::with_tree_at`]).
     pub fn escrow_value(&self, txn: &mut Txn, tree: u64, key: &[u8], col_idx: u16) -> Result<i64> {
         txn.check_budget(&self.clock.budget)?;
         let state = self.escrow.get().ok_or_else(escrow_not_enabled)?;
-        let (slot_id, dropped_at) = {
-            let by_tree = state.keys.read();
-            let escrowed = by_tree.get(&tree);
-            let slot_id = escrowed
-                .and_then(|escrowed| escrowed.rows.get(key))
-                .and_then(|cols| column_slot(cols, col_idx))
-                .ok_or_else(|| not_escrowed(tree, col_idx))?;
-            (slot_id, escrowed.and_then(|escrowed| escrowed.dropped_at))
-        };
-        if dropped_at.is_some_and(|at| txn.snapshot().start >= at) {
-            return Err(no_tree(tree));
-        }
+        self.with_tree_at(tree, &txn.snapshot(), |_| Ok(()))?;
+        let slot_id = self
+            .escrow_column_for(tree, key, col_idx)
+            .ok_or_else(|| not_escrowed(tree, col_idx))?;
         let slot = state.table.slot(slot_id)?;
         self.keep_point(txn, tree, key)?;
         let mut value = i128::from(slot.value_at(txn.snapshot().start)?);

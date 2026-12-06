@@ -11,7 +11,7 @@
 
 use amphora_engine::storage::versioned::{
     blink::{Comparator, Descender},
-    disk::Simulated,
+    disk::{Disk, File, Simulated},
     durable::Database,
     escrow_bamboo::{
         classify_escrow_update, patch_record_int_column, EscrowDelta, EscrowSlot, EscrowTable,
@@ -27,7 +27,8 @@ use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
 use amphora_engine_parser::parser::Parser;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 fn cmp() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -2354,4 +2355,196 @@ fn a_row_lock_of_an_escrowed_row_is_refused() {
     db.v.escrow_add(&mut later, 0, BRANCH, BBALANCE, plain(-25))
         .unwrap();
     db.commit(later, &mut d, db.lane(), true).unwrap();
+}
+
+/// A redo sync to fail or to hold until released, once armed: the window between a drop's
+/// timestamp publishing and its record turning durable.
+struct RedoSyncFault {
+    inner: Arc<Simulated>,
+    fail: AtomicBool,
+    hold: AtomicBool,
+    /// Whether a held sync has started, and whether it is released.
+    held: Mutex<(bool, bool)>,
+    wake: Condvar,
+}
+
+impl RedoSyncFault {
+    fn new(seed: u64) -> Self {
+        Self {
+            inner: Arc::new(Simulated::new(seed, 1).unwrap()),
+            fail: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            held: Mutex::new((false, false)),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wait_held(&self) {
+        let mut held = self.held.lock().unwrap();
+        while !held.0 {
+            held = self.wake.wait(held).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        self.held.lock().unwrap().1 = true;
+        self.wake.notify_all();
+    }
+}
+
+impl Disk for RedoSyncFault {
+    fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> amphora_engine::Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+    fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+    fn sync(&self, file: File) -> amphora_engine::Result<()> {
+        if matches!(file, File::Redo { .. }) && self.fail.swap(false, Ordering::AcqRel) {
+            return Err(LimboError::InternalError("redo sync refused".into()));
+        }
+        if matches!(file, File::Redo { .. }) && self.hold.swap(false, Ordering::AcqRel) {
+            let mut held = self.held.lock().unwrap();
+            held.0 = true;
+            self.wake.notify_all();
+            while !held.1 {
+                held = self.wake.wait(held).unwrap();
+            }
+        }
+        self.inner.sync(file)
+    }
+    fn len(&self, file: File) -> amphora_engine::Result<u64> {
+        self.inner.len(file)
+    }
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+        self.inner.truncate(file, len)
+    }
+}
+
+/// A database of row `A` in tree 0 and `BRANCH` in tree 1, `BRANCH`'s balance escrowed.
+fn escrowed_branch_db(disk: Arc<RedoSyncFault>) -> Database {
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, b"A", &branch_row(100))
+        .unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    db
+}
+
+/// `AC-NS.2.5`, §16.6: drop escrowed tree 1 and hold its record's redo sync, so its timestamp is
+/// published and the record not yet durable; in that window begin an OCC transaction. Expect the
+/// tree refused to its snapshot and its escrow column refused the same way (`no tree`), and,
+/// once the drop returns, the transaction's write of live tree 0 to commit: it kept no read of
+/// the dropped tree.
+#[test]
+fn a_snapshot_begun_while_a_drop_syncs_is_refused_its_escrowed_rows() {
+    let disk = Arc::new(RedoSyncFault::new(908));
+    let db = escrowed_branch_db(Arc::clone(&disk));
+    let mut d = Descender::new();
+    disk.hold.store(true, Ordering::Release);
+    let mut after = std::thread::scope(|s| {
+        let dropper = s.spawn(|| db.drop_tree(&mut Descender::new(), 1));
+        disk.wait_held();
+        let mut after = db.begin().unwrap();
+        after.isolate(Rules {
+            validation: Some(Validation::Occ),
+            waits: false,
+            follows: false,
+        });
+        let mut d = Descender::new();
+        assert!(matches!(
+            db.get(&mut d, &after.snapshot(), 1, BRANCH),
+            Err(LimboError::InternalError(_))
+        ));
+        assert!(matches!(
+            db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE),
+            Err(LimboError::InternalError(_))
+        ));
+        disk.release();
+        dropper.join().unwrap().unwrap();
+        after
+    });
+    db.put(&mut d, &mut after, 0, b"A", &branch_row(50))
+        .unwrap();
+    db.commit(after, &mut d, db.lane(), true).unwrap();
+}
+
+/// `AC-NS.2.5`, §16.6: drop escrowed tree 1 with its record's redo sync refused, so the
+/// drop returns the error after its timestamp published. Expect a snapshot begun after it refused
+/// the escrow column's value (`no tree`) and a delta on it (`SchemaConflict`, its slot retired,
+/// or `InvalidArgument` once a collection took the row out of the registry).
+#[test]
+fn a_drop_whose_sync_fails_still_retires_its_escrowed_rows() {
+    let disk = Arc::new(RedoSyncFault::new(909));
+    let db = escrowed_branch_db(Arc::clone(&disk));
+    let mut d = Descender::new();
+    disk.fail.store(true, Ordering::Release);
+    assert!(db.drop_tree(&mut d, 1).is_err());
+    let mut after = db.begin().unwrap();
+    assert!(matches!(
+        db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE),
+        Err(LimboError::InternalError(_))
+    ));
+    assert!(matches!(
+        db.v.escrow_add(&mut after, 1, BRANCH, BBALANCE, plain(1)),
+        Err(LimboError::SchemaConflict | LimboError::InvalidArgument(_))
+    ));
+    db.abort(after, &mut d).unwrap();
+}
+
+/// `CLAUDE.md §2`, §16.6: 200 times, make a tree, register an escrow column of a 256-byte key in
+/// it and drop it, while a thread collects without pause and three read the registry. Expect the
+/// budget held after a last collection equal to the same drops' made with nothing beside them
+/// (the oracle): every dropped tree's registry rows given back.
+#[test]
+fn drops_racing_collections_give_back_every_escrow_registration() {
+    let held_after = |racing: bool| {
+        let v = Versioned::new(256, 1, |_| cmp()).unwrap();
+        let mut d = Descender::new();
+        v.enable_escrow(512).unwrap();
+        v.register_escrow_column(0, b"hot", BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        v.collect(&mut d).unwrap();
+        let stop = AtomicBool::new(false);
+        let key = [b'K'; 256];
+        std::thread::scope(|s| {
+            if racing {
+                s.spawn(|| {
+                    let mut d = Descender::new();
+                    while !stop.load(Ordering::Acquire) {
+                        v.collect(&mut d).unwrap();
+                    }
+                });
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        while !stop.load(Ordering::Acquire) {
+                            v.refuse_escrowed_write(0, b"hot").unwrap_err();
+                        }
+                    });
+                }
+            }
+            for _ in 0..200 {
+                let tree = v.make_tree(cmp()).unwrap();
+                v.register_escrow_column(tree, &key, BBALANCE, IntDomain::Int8, Some(10))
+                    .unwrap()
+                    .unwrap();
+                v.drop_tree(tree).unwrap();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        v.collect(&mut d).unwrap();
+        v.budget_held()
+    };
+    assert_eq!(held_after(true), held_after(false));
 }
