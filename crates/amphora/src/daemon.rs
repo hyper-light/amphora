@@ -507,7 +507,7 @@ impl SessionGate {
             self.metrics.connection_refused(RefusalReason::Full);
             return Err(refused);
         }
-        let mem_charge = match self.budget.take(Use::Sessions, session_bytes()) {
+        let mem_charge = match self.budget.try_take(Use::Sessions, session_bytes()) {
             Ok(charge) => charge,
             Err(_) => {
                 if let Some(core) = self.cores.get(idx) {
@@ -1529,7 +1529,8 @@ impl SqlEngine {
     }
 
     /// Prepared read `id`'s answer encoded into `writer` as its rows are stepped: `false`,
-    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]).
+    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]). The
+    /// session stops it at the request deadline itself: its future is never dropped part way.
     async fn read_into(
         &mut self,
         ctx: &Arc<DaemonContext>,
@@ -1544,12 +1545,12 @@ impl SqlEngine {
         let until = Instant::now()
             .checked_add(ctx.deadline)
             .unwrap_or_else(Instant::now);
-        with_deadline(ctx.deadline, session.read_into(id, params, writer, until))
-            .await
-            .unwrap_or(Err(Refusal::Timeout))
+        session.read_into(id, params, writer, until).await
     }
 
-    /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`.
+    /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`. A session
+    /// stops each at the request deadline itself ([`Session::write`]): its future is never
+    /// dropped part way.
     async fn answer(
         &mut self,
         ctx: &Arc<DaemonContext>,
@@ -1572,40 +1573,25 @@ impl SqlEngine {
                 let until = Instant::now()
                     .checked_add(ctx.deadline)
                     .unwrap_or_else(Instant::now);
-                let answered = match request {
-                    SqlRequest::Write(statements) => {
-                        with_deadline(ctx.deadline, session.write(&statements, until)).await
-                    }
+                match request {
+                    SqlRequest::Write(statements) => session.write(&statements, until).await,
                     SqlRequest::ExecWrite { id, params } => {
-                        with_deadline(ctx.deadline, session.write(&[(id, params)], until)).await
+                        session.write(&[(id, params)], until).await
                     }
-                    SqlRequest::ExecWriteTx { ops } => {
-                        with_deadline(ctx.deadline, session.write(&ops, until)).await
-                    }
-                    SqlRequest::Read(statement) => {
-                        with_deadline(ctx.deadline, async {
-                            session
-                                .read(Op::Sql(&statement), until)
-                                .await
-                                .map(|t| vec![t])
-                        })
+                    SqlRequest::ExecWriteTx { ops } => session.write(&ops, until).await,
+                    SqlRequest::Read(statement) => session
+                        .read(Op::Sql(&statement), until)
                         .await
-                    }
-                    SqlRequest::ExecRead { id, params } => {
-                        with_deadline(ctx.deadline, async {
-                            session
-                                .read(Op::Prepared(id, &params), until)
-                                .await
-                                .map(|t| vec![t])
-                        })
+                        .map(|t| vec![t]),
+                    SqlRequest::ExecRead { id, params } => session
+                        .read(Op::Prepared(id, &params), until)
                         .await
-                    }
-                    _ => Some(Err(amphora_api::invalid(
+                        .map(|t| vec![t]),
+                    _ => Err(amphora_api::invalid(
                         "SQL request",
                         "not a request of statements",
-                    ))),
-                };
-                answered.unwrap_or(Err(Refusal::Timeout))
+                    )),
+                }
             }
         }
     }
@@ -1668,6 +1654,9 @@ async fn run_native_q_loop(
     // waits for answers held on their commit's durability. Taken where it can be: once the
     // daemon stops admitting work, each request's own guard refuses it.
     let mut batch: Option<InFlightGuard> = None;
+    // When the frame being read must be whole: the request deadline from the read that left it
+    // part read, so a client can't hold a frame's buffer by sending it slowly.
+    let mut frame_deadline: Option<Instant> = None;
     loop {
         let mut drained = false;
         while !writer.full() {
@@ -1676,7 +1665,10 @@ async fn run_native_q_loop(
                 break;
             }
             let range = match reader.next() {
-                Ok(Next::Frame(range)) => range,
+                Ok(Next::Frame(range)) => {
+                    frame_deadline = None;
+                    range
+                }
                 Ok(Next::More) => {
                     drained = true;
                     break;
@@ -1742,23 +1734,37 @@ async fn run_native_q_loop(
         if ended {
             return Ok(());
         }
-        // Inside a frame the request deadline bounds each read, so a client can't hold a frame's
-        // buffer by sending it slowly; between frames a connection may idle.
-        let partial = reader.holds_partial();
+        // Between frames a connection may idle.
+        if reader.holds_partial() {
+            frame_deadline.get_or_insert_with(|| {
+                Instant::now()
+                    .checked_add(ctx.deadline)
+                    .unwrap_or_else(Instant::now)
+            });
+        } else {
+            frame_deadline = None;
+        }
         let room = match reader.room() {
             Ok(room) => room,
             Err(refusal) => {
+                let refusal = refused_admission.clone().map_or(refusal, Refusal::from);
                 writer.push(&SqlAnswer::Refused(refusal))?;
                 return send(stream, ctx, writer.bytes()).await;
             }
         };
         let room_len = room.len();
-        let read = if partial {
-            with_deadline(ctx.deadline, stream.read(room))
-                .await
-                .ok_or_else(|| anyhow!("reading a request: past the request deadline"))??
-        } else {
-            stream.read(room).await?
+        let read = match frame_deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !left.is_zero(),
+                    "reading a request: past the request deadline"
+                );
+                with_deadline(left, stream.read(room))
+                    .await
+                    .ok_or_else(|| anyhow!("reading a request: past the request deadline"))??
+            }
+            None => stream.read(room).await?,
         };
         reader.filled(room_len, read);
         if read == 0 {
@@ -1841,9 +1847,9 @@ async fn answer_frame(
         Ok(0) => None,
         Ok(bytes) => match ctx.budget.try_take(Use::Queues, bytes) {
             Ok(charge) => Some(charge),
-            Err(refusal) => return encode_sql_answer(writer, Err(refusal), version),
+            Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
         },
-        Err(refusal) => return encode_sql_answer(writer, Err(refusal), version),
+        Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
     };
     match request {
         SqlRequest::Prepare { sql } => {
@@ -1878,21 +1884,22 @@ async fn answer_frame(
                         .await;
                     ctx.metrics
                         .query_finished(protocol, res.is_ok(), started.elapsed());
-                    encode_sql_answer(writer, res, version)?;
+                    answer_or_refuse(writer, res, version, false)?;
                 }
                 Err(refusal) => {
                     ctx.metrics
                         .query_finished(protocol, false, started.elapsed());
-                    encode_sql_answer(writer, Err(refusal), version)?;
+                    answer_or_refuse(writer, Err(refusal), version, false)?;
                 }
             }
         }
         request => {
             let started = Instant::now();
+            let mark = engine.mark();
             let res = engine.answer(ctx, request).await;
             ctx.metrics
                 .query_finished(protocol, res.is_ok(), started.elapsed());
-            encode_sql_answer(writer, res, version)?;
+            answer_or_refuse(writer, res, version, engine.mark() > mark)?;
         }
     }
     Ok(())
@@ -1935,6 +1942,28 @@ async fn execute_native_async(
     }
 }
 
+/// One request's answer encoded into `writer`; an answer the writer refuses (past its budget's
+/// room) is answered refused instead, nothing of it kept: [`Refusal::UnknownOutcome`] when the
+/// request committed, since its commit stands though its answer can't be held.
+fn answer_or_refuse(
+    writer: &mut FrameWriter,
+    res: Result<Vec<Table>, Refusal>,
+    version: u32,
+    committed: bool,
+) -> anyhow::Result<()> {
+    let at = writer.len();
+    if let Err(refusal) = encode_sql_answer(writer, res, version) {
+        writer.truncate(at);
+        let refusal = if committed {
+            Refusal::UnknownOutcome
+        } else {
+            refusal
+        };
+        writer.push(&SqlAnswer::Refused(refusal))?;
+    }
+    Ok(())
+}
+
 /// Encodes one answer's frames into `writer`, moving the tables in (never copying them). An
 /// answer past the API's result bound goes, for protocol 2 and later, as `Rows` frames of at most
 /// half that bound each, then its tables without their rows.
@@ -1942,7 +1971,7 @@ fn encode_sql_answer(
     writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
     version: u32,
-) -> anyhow::Result<()> {
+) -> Result<(), Refusal> {
     let tables = match res {
         Ok(tables) => tables,
         Err(refusal) => {
@@ -1971,11 +2000,14 @@ fn encode_sql_answer(
         return Ok(());
     }
     let SqlAnswer::Tables(mut tables) = answer else {
-        bail!("an answer of tables encoded as another answer");
+        return Err(Refusal::Unavailable(
+            "an answer of tables encoded as another answer".to_owned(),
+        ));
     };
     let chunk = amphora_api::RESULT_MAX.checked_div(2).unwrap_or(1);
     for (stmt_idx, table) in tables.iter_mut().enumerate() {
-        let statement = u32::try_from(stmt_idx)?;
+        let statement = u32::try_from(stmt_idx)
+            .map_err(|_| amphora_api::invalid("SQL answer", "more than u32 statements"))?;
         let mut batch = Vec::new();
         let mut bytes = 0usize;
         for row in std::mem::take(&mut table.rows) {
@@ -2057,8 +2089,13 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
                     .map_err(|e| anyhow!("refused write: {e:?}"))?,
                 DaemonStorage::Sqlite(db) => {
                     crate::sql::validate(&sql, true).map_err(|e| anyhow!("refused write: {e}"))?;
-                    db.connect()?
-                        .execute(&sql)
+                    let left = until
+                        .checked_duration_since(Instant::now())
+                        .filter(|left| !left.is_zero())
+                        .ok_or_else(|| anyhow!("refused write: past the request deadline"))?;
+                    let conn = db.connect()?;
+                    conn.set_query_timeout(left);
+                    conn.execute(&sql)
                         .map_err(|e| anyhow!("refused write: {e}"))?;
                 }
             }
@@ -2073,7 +2110,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
                         Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
                     })
                     .map_err(|e| anyhow!("refused read: {e:?}"))?,
-                DaemonStorage::Sqlite(db) => count_on(db, &sql)?,
+                DaemonStorage::Sqlite(db) => count_on(db, &sql, until)?,
             };
             Ok(n.to_string())
         }
@@ -2134,17 +2171,22 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
 }
 
 /// The first column of `sql`'s first row, as an integer: the `count` request on a
-/// [`SqliteVersionedDb`], run on a connection of its own.
-fn count_on(db: &SqliteVersionedDb, sql: &str) -> anyhow::Result<i64> {
+/// [`SqliteVersionedDb`], run on a connection of its own and stopped at `until`.
+fn count_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result<i64> {
     crate::sql::validate_autocommit(sql).map_err(|e| anyhow!("refused read: {e}"))?;
     ensure!(
         crate::sql::selects(sql).map_err(|e| anyhow!("refused read: {e}"))?,
         "refused read: a count runs a SELECT"
     );
+    let left = until
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| anyhow!("refused read: past the request deadline"))?;
     let conn = db.connect()?;
     let mut statement = conn
         .prepare(sql)
         .map_err(|e| anyhow!("refused read: {e}"))?;
+    statement.set_query_timeout_override(Some(Some(left)));
     let mut first = None;
     loop {
         match statement.step().map_err(|e| anyhow!("refused read: {e}"))? {
@@ -3128,6 +3170,46 @@ pub struct LocalOwnerClient {
     deadline: Duration,
 }
 
+/// A `Q` connection to the local owner socket at `path`, its protocol version agreed, within
+/// `deadline`.
+fn open_local(
+    runtime: &mut LocalRuntime,
+    path: &Path,
+    deadline: Duration,
+) -> anyhow::Result<LocalStream> {
+    let target = path.to_path_buf();
+    runtime
+        .block_on(with_deadline(deadline, async move {
+            let stream = LocalStream::connect(&target)
+                .await
+                .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
+            stream
+                .write_all(&[SQL])
+                .await
+                .map_err(|e| anyhow!("writing local protocol tag: {e}"))?;
+            let mut wrapped = AsyncStream::Local(stream);
+            let hello = postcard::to_allocvec(&SqlRequest::Hello {
+                oldest: SQL_VERSION_MIN,
+                newest: SQL_VERSION,
+            })?;
+            write_u32_frame(&mut wrapped, &hello).await?;
+            let Some(reply) = read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await? else {
+                bail!("local owner closed during handshake");
+            };
+            match postcard::from_bytes::<SqlAnswer>(&reply)? {
+                SqlAnswer::Agreed(_) => {}
+                SqlAnswer::Refused(refusal) => return Err(refusal.into()),
+                _ => bail!("unexpected local handshake reply"),
+            }
+            let AsyncStream::Local(stream) = wrapped else {
+                bail!("unexpected stream variant");
+            };
+            Ok::<LocalStream, anyhow::Error>(stream)
+        }))
+        .map_err(|e| anyhow!("local runtime error: {e}"))?
+        .unwrap_or_else(|| Err(anyhow!("connecting to the local owner: past the deadline")))
+}
+
 impl LocalOwnerClient {
     /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version,
     /// within `deadline`, which also bounds each exchange after.
@@ -3135,38 +3217,7 @@ impl LocalOwnerClient {
         let cfg = build_runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local client runtime: {e}"))?;
-        let target = path.to_path_buf();
-        let stream = runtime
-            .block_on(with_deadline(deadline, async move {
-                let stream = LocalStream::connect(&target)
-                    .await
-                    .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
-                stream
-                    .write_all(&[SQL])
-                    .await
-                    .map_err(|e| anyhow!("writing local protocol tag: {e}"))?;
-                let mut wrapped = AsyncStream::Local(stream);
-                let hello = postcard::to_allocvec(&SqlRequest::Hello {
-                    oldest: SQL_VERSION_MIN,
-                    newest: SQL_VERSION,
-                })?;
-                write_u32_frame(&mut wrapped, &hello).await?;
-                let Some(reply) = read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await?
-                else {
-                    bail!("local owner closed during handshake");
-                };
-                match postcard::from_bytes::<SqlAnswer>(&reply)? {
-                    SqlAnswer::Agreed(_) => {}
-                    SqlAnswer::Refused(refusal) => return Err(refusal.into()),
-                    _ => bail!("unexpected local handshake reply"),
-                }
-                let AsyncStream::Local(stream) = wrapped else {
-                    bail!("unexpected stream variant");
-                };
-                Ok::<LocalStream, anyhow::Error>(stream)
-            }))
-            .map_err(|e| anyhow!("local runtime error: {e}"))?
-            .unwrap_or_else(|| Err(anyhow!("connecting to the local owner: past the deadline")))?;
+        let stream = open_local(&mut runtime, path, deadline)?;
         Ok(Self {
             stream: Some(stream),
             runtime,
@@ -3239,9 +3290,12 @@ impl LocalOwnerClient {
 }
 
 impl SqlPipe for LocalOwnerClient {
+    /// The requests' answers on the connection held, or a new one when the last exchange left
+    /// none to reuse.
     fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
-        let Some(stream) = self.stream.take() else {
-            bail!("local owner connection {} is closed", self.path.display());
+        let stream = match self.stream.take() {
+            Some(stream) => stream,
+            None => open_local(&mut self.runtime, &self.path, self.deadline)?,
         };
         let bytes = crate::serve::pipelined(requests)?;
         let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();
@@ -3263,11 +3317,13 @@ impl SqlPipe for LocalOwnerClient {
                 let result = with_deadline(deadline, duplex(sending, answering))
                     .await
                     .unwrap_or_else(|| Err(anyhow!("local owner answered past the deadline")));
-                // An exchange cut partway leaves answers no later request may read as its own.
-                if result.is_ok() {
-                    (Some(stream), result)
-                } else {
-                    (None, result)
+                // An exchange cut partway leaves answers no later request may read as its own,
+                // and one answered before its requests were all sent (the owner refused one
+                // early) leaves requests part written: neither connection is used again.
+                match result {
+                    Ok((answers, true)) => (Some(stream), Ok(answers)),
+                    Ok((answers, false)) => (None, Ok(answers)),
+                    Err(error) => (None, Err(error)),
                 }
             })
             .map_err(|e| anyhow!("local client runtime error: {e}"))?;
@@ -3276,8 +3332,9 @@ impl SqlPipe for LocalOwnerClient {
     }
 }
 
-/// `send` and `answer` run on this task together until `answer` ends, or either fails.
-async fn duplex<S, A, T>(send: S, answer: A) -> anyhow::Result<T>
+/// `send` and `answer` run on this task together until `answer` ends, or either fails: the
+/// answer, and whether every byte was sent.
+async fn duplex<S, A, T>(send: S, answer: A) -> anyhow::Result<(T, bool)>
 where
     S: Future<Output = Result<(), hyper_rt::RtError>>,
     A: Future<Output = anyhow::Result<T>>,
@@ -3293,7 +3350,10 @@ where
                 Poll::Pending => {}
             }
         }
-        answer.as_mut().poll(cx)
+        answer
+            .as_mut()
+            .poll(cx)
+            .map(|answered| answered.map(|answers| (answers, sent)))
     })
     .await
 }

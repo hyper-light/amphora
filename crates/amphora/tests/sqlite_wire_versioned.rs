@@ -892,6 +892,60 @@ fn a_request_past_the_memory_budget_once_decoded_is_refused_between_answered_rea
     );
 }
 
+/// R2 P2 #7 (T-T1.3.1, CLAUDE.md §3): a local client's pipeline of a read and an 8 MiB write,
+/// to a daemon whose budget is then set 1 MiB past every charge held: the daemon answers the
+/// read, refuses the write's frame for memory before it is read whole, and ends the connection
+/// while the client is still sending it. Expect both answers (the read's rows, the write refused
+/// `TooLarge`), and the client's next request, the budget restored, answered on a new connection
+/// rather than written to the one left part written.
+#[test]
+fn a_local_client_answered_before_it_sent_everything_asks_again_on_a_new_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = amphora::daemon::LocalOwnerClient::connect(
+        daemon.local_path().unwrap(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let held = [
+        amphora::memory::Use::Queues,
+        amphora::memory::Use::Images,
+        amphora::memory::Use::Caches,
+        amphora::memory::Use::Chunks,
+        amphora::memory::Use::Sessions,
+    ]
+    .into_iter()
+    .map(|used| budget.held(used))
+    .sum::<u64>();
+    limit.store(held + (1 << 20), std::sync::atomic::Ordering::SeqCst);
+    let answers = pipe
+        .pipeline(&[
+            SqlRequest::Read(st("SELECT 1", vec![])),
+            SqlRequest::Write(vec![st(
+                "SELECT ?1",
+                vec![Value::Text("x".repeat(8 << 20))],
+            )]),
+        ])
+        .unwrap();
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let [first, refused]: [SqlAnswer; 2] = answers.try_into().unwrap();
+    assert_eq!(table_of(first).rows, [[Value::Integer(1)]]);
+    assert!(
+        matches!(refused, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "{refused:?}"
+    );
+    let again = pipe.ask(&SqlRequest::Read(st("SELECT 3", vec![])));
+    assert!(again.is_ok(), "{again:?}");
+    assert_eq!(table_of(again.unwrap()).rows, [[Value::Integer(3)]]);
+}
+
 /// Protocol 4 (SQLITE-W3B, T-T1.3.1): over TCP and the local socket, one pipeline of 32 pairs, a
 /// prepared insert then a prepared read of the row it inserts, sent in one write; the server is
 /// killed the moment the last answer is read and restarted. Expect each read answered after its
@@ -992,6 +1046,42 @@ fn answers_until_closed(raw: &mut std::os::unix::net::UnixStream) -> Vec<SqlAnsw
         raw.read_exact(&mut payload).unwrap();
         answers.push(postcard::from_bytes::<SqlAnswer>(&payload).unwrap());
     }
+}
+
+/// R2 P2 #3 (T-T1.3.1, CLAUDE.md §2): a daemon whose request deadline is 500 ms; a local
+/// client agrees its version, then sends a `Read` frame one byte at a time, 200 ms apart: each
+/// byte well inside the deadline, the frame whole only seconds later. Expect the connection
+/// ended with only the `Hello` answered: the deadline bounds the whole frame, not each read, so a
+/// client can't hold a frame's buffer by trickling it. The 500 ms and 200 ms are inputs; the 30 s
+/// read only guards the test against a server that never ends the connection.
+#[cfg(unix)]
+#[test]
+fn a_frame_trickled_past_the_request_deadline_ends_its_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(ServerSpec {
+        deadline: Duration::from_millis(500),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut raw = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    raw.write_all(&local_frames(&[SqlRequest::Hello {
+        oldest: 1,
+        newest: 4,
+    }]))
+    .unwrap();
+    let frame = local_frames(&[SqlRequest::Read(st("SELECT 7", vec![]))]);
+    for byte in &frame[1..] {
+        if raw.write_all(std::slice::from_ref(byte)).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let answers = answers_until_closed(&mut raw);
+    assert!(
+        matches!(answers.as_slice(), [SqlAnswer::Agreed(4)]),
+        "{answers:?}"
+    );
 }
 
 /// V1 P2 #9 / V2 P1 #6 (T-T1.3.1): with the daemon's one session taken, a second local

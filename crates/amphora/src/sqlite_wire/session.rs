@@ -65,7 +65,7 @@ impl Slots {
         if self.slots.len() == self.slots.capacity() {
             let grown = self.slots.capacity().saturating_mul(2).max(1);
             let bytes = u64::try_from(grown.saturating_mul(SLOT_BYTES)).unwrap_or(u64::MAX);
-            let charge = budget.take(Use::Sessions, bytes)?;
+            let charge = budget.try_take(Use::Sessions, bytes)?;
             let more = grown.saturating_sub(self.slots.len());
             self.slots.reserve_exact(more);
             self.free
@@ -288,6 +288,7 @@ impl Session {
     /// `until` (past it, [`Refusal::Timeout`]): no transaction is begun for it and none is left
     /// open. A statement that would write is refused [`Refusal::Invalid`], as on the store.
     pub(crate) async fn read(&mut self, op: Op<'_>, until: Instant) -> Result<Table, Refusal> {
+        self.roll_back().await?;
         let ran = self
             .one(op, Access::Read, until, &mut Rows::default())
             .await;
@@ -296,8 +297,10 @@ impl Session {
     }
 
     /// Runs prepared statement `id` as [`Self::read`] does, its table encoded into `writer` as it
-    /// is stepped (no table is built): `false`, nothing encoded, when the table passes one frame,
-    /// for the caller to answer it as [`Self::read`]'s.
+    /// is stepped (no table is built): `false`, nothing encoded, when the table's frame passes
+    /// the API's result bound, for the caller to answer it as [`Self::read`]'s, in frames of rows.
+    /// Refused (past the rows or bytes a client decodes, or the budget's room), nothing encoded,
+    /// and nothing is encoded either when its future is dropped part way ([`TableFrame`]).
     pub(crate) async fn read_into(
         &mut self,
         id: u32,
@@ -305,59 +308,50 @@ impl Session {
         writer: &mut FrameWriter,
         until: Instant,
     ) -> Result<bool, Refusal> {
-        let at = writer.len();
-        let table = writer.begin_table();
-        let mut sink = Encoding { writer, table };
+        self.roll_back().await?;
+        let mut table = writer.begin_table()?;
         let ran = self
-            .step(Op::Prepared(id, params), Access::Read, until, &mut sink)
+            .step(Op::Prepared(id, params), Access::Read, until, &mut table)
             .await;
-        let Encoding { writer, table } = sink;
-        let ended = ran.and_then(|statement_columns| {
-            writer
-                .end_table(table, statement_columns.iter(), 0, 0)
-                .map_err(Ran::Refused)
-        });
-        if let Err(refusal) = self.end_open_transaction("SQL read").await {
-            writer.truncate(at);
-            return Err(refusal);
-        }
-        match ended {
-            Ok(()) => Ok(true),
-            Err(Ran::Refused(Refusal::TooLarge { .. })) => {
-                writer.truncate(at);
-                Ok(false)
-            }
-            Err(ran) => {
-                writer.truncate(at);
-                Err(ran.refusal(0))
-            }
-        }
+        self.end_open_transaction("SQL read").await?;
+        let columns = ran.map_err(|ran| ran.refusal(0))?;
+        table.end(&columns, 0, 0)
     }
 
     /// Runs `ops` in order as one transaction: all of them or, refused, none. A transaction
     /// another one wrote under first is run again on the newer state until `until`; past it the
-    /// request is refused [`Refusal::Serialization`], and a statement still running at `until`
-    /// is stopped and refused [`Refusal::Timeout`]. Its answer waits on its commit's durability
+    /// request is refused [`Refusal::Serialization`], as it is when a run after a conflict is
+    /// stopped at `until`. A request that met no conflict and is still running at `until` is
+    /// stopped and refused [`Refusal::Timeout`]. Its answer waits on its commit's durability
     /// ([`Self::fence`]).
     pub(crate) async fn write<T: AsOp>(
         &mut self,
         ops: &[T],
         until: Instant,
     ) -> Result<Vec<Table>, Refusal> {
+        self.roll_back().await?;
+        let mut conflicted: Option<String> = None;
         loop {
             let ran = self.transact(ops, until).await;
             self.end_open_transaction("SQL write").await?;
-            match ran {
+            let why = match ran {
                 Ok(tables) => return Ok(tables),
-                Err(Failed::Refused(refusal)) => return Err(refusal),
-                Err(Failed::Conflict(error)) if Instant::now() >= until => {
-                    return Err(Refusal::Serialization {
-                        what: "SQL write".into(),
-                        why: error.to_string(),
-                    });
+                // Run again for a conflict until its deadline: refused as the conflict it met.
+                Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
+                    conflicted.take().unwrap_or_default()
                 }
-                Err(Failed::Conflict(_)) => yield_now().await,
-            }
+                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Conflict(error)) if Instant::now() < until => {
+                    conflicted = Some(error.to_string());
+                    yield_now().await;
+                    continue;
+                }
+                Err(Failed::Conflict(error)) => error.to_string(),
+            };
+            return Err(Refusal::Serialization {
+                what: "SQL write".into(),
+                why,
+            });
         }
     }
 
@@ -383,13 +377,13 @@ impl Session {
                 Err(ran) => Err(Failed::of(ran, 0)),
             };
         }
-        self.control(Control::Begin)
+        self.control(Control::Begin, Some(until))
             .await
             .map_err(|ran| Failed::Refused(ran.refusal(0)))?;
         let ran = self.run_in_transaction(statements, until).await;
         let committed = match ran {
             Ok(tables) => self
-                .control(Control::Commit)
+                .control(Control::Commit, Some(until))
                 .await
                 .map(|()| tables)
                 .map_err(|ran| Failed::of(ran, statements.len())),
@@ -425,7 +419,7 @@ impl Session {
         if self.conn.get_auto_commit() {
             return Ok(());
         }
-        let ran = self.control(Control::Rollback).await;
+        let ran = self.control(Control::Rollback, None).await;
         if self.conn.get_auto_commit() {
             return Ok(());
         }
@@ -453,7 +447,9 @@ impl Session {
         ))
     }
 
-    async fn control(&mut self, control: Control) -> Result<(), Ran> {
+    /// Runs `control`, stopped at `until` when it has one (past it, [`Refusal::Timeout`]); a
+    /// rollback has none, so it always ends what it undoes.
+    async fn control(&mut self, control: Control, until: Option<Instant>) -> Result<(), Ran> {
         let Controls {
             begin,
             commit,
@@ -464,14 +460,19 @@ impl Session {
             Control::Commit => commit,
             Control::Rollback => rollback,
         };
+        let timeout = until.map(left).transpose()?;
         statement.reset().map_err(Ran::Engine)?;
+        statement.set_query_timeout_override(Some(timeout));
         let mut sink = Rows::default();
         let conn = &self.conn;
         let before = conn.last_versioned_commit_ts();
-        let ran = poll_fn(|cx| drive(statement, &mut sink, cx)).await;
-        if ran.is_err() {
-            finish(statement);
-        }
+        let mut stepping = Stepping {
+            statement,
+            ran: false,
+        };
+        let ran = poll_fn(|cx| drive(stepping.statement, &mut sink, cx)).await;
+        stepping.ran = ran.is_ok();
+        drop(stepping);
         settled(conn, before, ran)
     }
 
@@ -552,10 +553,7 @@ impl Session {
                 "a read runs no statement that writes",
             )));
         }
-        let left = until
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or(Ran::Refused(Refusal::Timeout))?;
+        let left = left(until)?;
         statement.reset().map_err(Ran::Engine)?;
         statement.clear_bindings();
         for (at, value) in params.iter().enumerate() {
@@ -568,13 +566,16 @@ impl Session {
         }
         statement.set_query_timeout_override(Some(Some(left)));
         let before = conn.last_versioned_commit_ts();
-        let ran = poll_fn(|cx| drive(statement, sink, cx)).await;
-        let columns = (0..statement.num_columns())
-            .map(|i| statement.get_column_name(i).into_owned())
+        let mut stepping = Stepping {
+            statement,
+            ran: false,
+        };
+        let ran = poll_fn(|cx| drive(stepping.statement, sink, cx)).await;
+        let columns = (0..stepping.statement.num_columns())
+            .map(|i| stepping.statement.get_column_name(i).into_owned())
             .collect();
-        if ran.is_err() {
-            finish(statement);
-        }
+        stepping.ran = ran.is_ok();
+        drop(stepping);
         settled(&conn, before, ran)?;
         Ok(columns)
     }
@@ -605,7 +606,7 @@ impl Session {
     fn charge(&mut self, bytes: usize) -> Result<Charge, Ran> {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         loop {
-            match self.budget.take(Use::Sessions, bytes) {
+            match self.budget.try_take(Use::Sessions, bytes) {
                 Ok(charge) => return Ok(charge),
                 Err(refusal) => {
                     let Some(oldest) = self
@@ -681,15 +682,9 @@ impl Sink for Rows {
 }
 
 /// A statement's rows encoded straight into its answer's frame, bounded by the API's answer bound.
-struct Encoding<'w> {
-    writer: &'w mut FrameWriter,
-    table: TableFrame,
-}
-
-impl Sink for Encoding<'_> {
+impl Sink for TableFrame<'_> {
     fn row(&mut self, row: &amphora_engine::Row) -> Result<(), Refusal> {
-        self.writer
-            .row(&mut self.table, row.len(), row.get_values())
+        self.encode_row(row.len(), || row.get_values())
     }
 }
 
@@ -706,6 +701,29 @@ fn conflicts(error: &LimboError) -> bool {
             | LimboError::RowTaken(_)
             | LimboError::Conflict(_)
     )
+}
+
+/// A statement being stepped, ended ([`finish`]) when dropped before it ran to its end: refused,
+/// timed out, failed, or its future dropped mid-step.
+struct Stepping<'s> {
+    statement: &'s mut Statement,
+    ran: bool,
+}
+
+impl Drop for Stepping<'_> {
+    fn drop(&mut self) {
+        if !self.ran {
+            finish(self.statement);
+        }
+    }
+}
+
+/// The time left before `until`: none left, [`Refusal::Timeout`].
+fn left(until: Instant) -> Result<std::time::Duration, Ran> {
+    until
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or(Ran::Refused(Refusal::Timeout))
 }
 
 /// Ends a statement stopped before its end (refused, timed out, or failed), so it holds no
@@ -1142,6 +1160,163 @@ mod tests {
             (0, 0),
             "a read changes no row and inserts no rowid"
         );
+    }
+
+    /// R2 P0 #2 (T-T1.3.1, CLAUDE.md §3): a request stopped part way (its future dropped inside
+    /// its transaction) leaves that transaction open on the session's connection. Open one there
+    /// as such a request leaves it, an insert in it uncommitted. Expect the next read answered on
+    /// the newest committed state (not the stopped request's insert), the next write answered and
+    /// committed, and the stopped request's insert never committed.
+    #[test]
+    fn a_transaction_a_stopped_request_left_open_is_undone_before_the_next() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        block_on(session.write(&[sql("CREATE TABLE t (id INTEGER PRIMARY KEY)")], far())).unwrap();
+        for next in ["read", "write"] {
+            session.conn.execute("BEGIN").unwrap();
+            session
+                .conn
+                .execute("INSERT INTO t (id) VALUES (100)")
+                .unwrap();
+            if next == "read" {
+                let read = block_on(session.read(Op::Sql(&sql("SELECT count(*) FROM t")), far()));
+                let rows = read.map(|table| table.rows);
+                assert!(
+                    matches!(rows.as_deref(), Ok([row]) if row.as_slice() == [Value::Integer(0)]),
+                    "{rows:?}"
+                );
+            } else {
+                block_on(session.write(&[sql("INSERT INTO t (id) VALUES (1)")], far())).unwrap();
+            }
+            assert!(session.conn.get_auto_commit(), "{next}: none left open");
+        }
+        assert_eq!(
+            count(&db, &budget, "t"),
+            1,
+            "only the write after it committed"
+        );
+    }
+
+    /// R2 P0 #2 (T-T1.3.1, AC-T1.8.R2): a write that meets another transaction's uncommitted
+    /// write of its row on every run, until its deadline. Expect it refused `Serialization` each
+    /// time (it is run again until its deadline, and a client retries it as a conflict), never
+    /// `Timeout`; the 20 ms deadlines are inputs, not timings asserted.
+    #[test]
+    fn a_write_conflicting_until_its_deadline_is_refused_serialization() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        block_on(session.write(
+            &[
+                sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"),
+                sql("INSERT INTO t (id, v) VALUES (1, 'a')"),
+            ],
+            far(),
+        ))
+        .unwrap();
+        let other = db.connect().unwrap();
+        other.execute("BEGIN").unwrap();
+        other
+            .execute("UPDATE t SET v = 'held' WHERE id = 1")
+            .unwrap();
+        for _ in 0..20 {
+            let until = Instant::now() + Duration::from_millis(20);
+            let written =
+                block_on(session.write(&[sql("UPDATE t SET v = 'b' WHERE id = 1")], until));
+            assert!(
+                matches!(written, Err(Refusal::Serialization { .. })),
+                "{written:?}"
+            );
+            assert!(session.conn.get_auto_commit());
+        }
+        other.execute("ROLLBACK").unwrap();
+    }
+
+    /// R2 P3 (T-T1.3.1; the store's parity): a read runs a `WITH RECURSIVE ... SELECT` and
+    /// refuses a `WITH ... INSERT`, `UPDATE` or `DELETE`, by SQL and prepared by id (encoded
+    /// straight into a frame). Expect the select's count, each write refused `Invalid` with
+    /// nothing encoded, and the table's one row as it was.
+    #[test]
+    fn a_read_runs_a_recursive_select_and_refuses_a_write_behind_with() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        block_on(session.write(
+            &[
+                sql("CREATE TABLE t (id INTEGER PRIMARY KEY)"),
+                sql("INSERT INTO t (id) VALUES (1)"),
+            ],
+            far(),
+        ))
+        .unwrap();
+        let counted = block_on(session.read(
+            Op::Sql(&sql(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5) \
+                 SELECT count(*) FROM c",
+            )),
+            far(),
+        ))
+        .unwrap();
+        assert_eq!(counted.rows, [[Value::Integer(5)]]);
+        for write in [
+            "WITH v(x) AS (SELECT 2) INSERT INTO t (id) SELECT x FROM v",
+            "WITH v(x) AS (SELECT 1) UPDATE t SET id = 3 WHERE id IN (SELECT x FROM v)",
+            "WITH v(x) AS (SELECT 1) DELETE FROM t WHERE id IN (SELECT x FROM v)",
+        ] {
+            let read = block_on(session.read(Op::Sql(&sql(write)), far()));
+            assert!(
+                matches!(read, Err(Refusal::Invalid { .. })),
+                "{write}: {read:?}"
+            );
+            let (id, _) = session.prepare(write).unwrap();
+            let mut writer = FrameWriter::new(Arc::clone(&budget));
+            let encoded = block_on(session.read_into(id, &[], &mut writer, far()));
+            assert!(
+                matches!(encoded, Err(Refusal::Invalid { .. })),
+                "{write}: {encoded:?}"
+            );
+            assert_eq!(writer.len(), 0, "{write}: a refused read encodes nothing");
+            session.close(id).unwrap();
+        }
+        let left = block_on(session.read(Op::Sql(&sql("SELECT id FROM t")), far())).unwrap();
+        assert_eq!(left.rows, [[Value::Integer(1)]]);
+    }
+
+    /// R2 P3 (T-T1.3.1): a prepared read whose rows pass the bytes a client's decoder takes once
+    /// decoded. Expect it refused `TooLarge` with nothing encoded, never `false` (which has its
+    /// caller run the statement a second time only to be refused the same).
+    #[test]
+    fn a_read_past_the_decoded_bound_is_refused_not_run_again() {
+        // A test input: a machine whose limit reads 4 GiB, nothing resident yet.
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let (id, _) = session
+            .prepare("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT NULL FROM c")
+            .unwrap();
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        let encoded = block_on(session.read_into(id, &[], &mut writer, far()));
+        assert!(
+            matches!(encoded, Err(Refusal::TooLarge { .. })),
+            "{encoded:?}"
+        );
+        assert_eq!(writer.len(), 0, "a refused read encodes nothing");
     }
 
     /// V1 P1 #5 (AC-T1.8.R2): a statement that met another connection's schema change ended for

@@ -1020,7 +1020,7 @@ impl PreparedSql {
         let bytes = sql
             .len()
             .saturating_add(std::mem::size_of::<Option<(String, memory::Charge)>>());
-        let charge = budget.take(
+        let charge = budget.try_take(
             Use::Sessions,
             u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL", "size past u64"))?,
         )?;
@@ -2305,7 +2305,13 @@ impl SqlClient {
                 .name("amphora-sql-pipeline".to_owned())
                 .spawn_scoped(scope, move || {
                     let mut w = socket;
-                    w.write_all(rest)
+                    let wrote = w.write_all(rest);
+                    // A write that failed leaves answers that never come: the read wakes now
+                    // rather than at its deadline.
+                    if wrote.is_err() {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                    }
+                    wrote
                 })?;
             let answered = answers(r, requests, deadline);
             if answered.is_err() {
@@ -2314,9 +2320,9 @@ impl SqlClient {
             let wrote = writer
                 .join()
                 .map_err(|_| anyhow!("a pipeline's writer ended without finishing"))?;
-            let answered = answered?;
+            // A write that failed is why the answers stopped: it is the error surfaced.
             wrote?;
-            Ok(answered)
+            answered
         })
     }
 }

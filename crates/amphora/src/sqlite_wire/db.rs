@@ -261,13 +261,15 @@ impl Durability {
             let Ok(mut waiting) = self.waiting.lock() else {
                 return;
             };
-            waiting.wakers.retain(|waiter| {
-                let settled = flushed.is_err() || waiter.ts <= durable;
-                if settled {
-                    waiter.waker.wake_by_ref();
-                }
-                !settled
-            });
+            // Woken once the list's lock is let go, so a woken task polling its wait (which
+            // takes the lock) never finds it held by the watcher.
+            let (woken, kept): (Vec<Waiter>, Vec<Waiter>) = waiting
+                .wakers
+                .drain(..)
+                .partition(|waiter| flushed.is_err() || waiter.ts <= durable);
+            waiting.wakers = kept;
+            drop(waiting);
+            woken.into_iter().for_each(|waiter| waiter.waker.wake());
         }
     }
 
