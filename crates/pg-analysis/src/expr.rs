@@ -716,7 +716,11 @@ impl Analysis<'_> {
         let oid = match schema {
             None => None,
             Some(schema) => {
-                let Some(oid) = self.session.relation(Some(schema), name)? else {
+                let Some(oid) = self
+                    .session
+                    .relation(Some(schema), name)
+                    .map_err(|e| e.at(location))?
+                else {
                     return Ok(None);
                 };
                 Some(oid)

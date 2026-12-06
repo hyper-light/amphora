@@ -258,7 +258,7 @@ mod tests {
     use amphora_pg_catalog::data::type_oid;
     use amphora_pg_parser::gram;
 
-    use crate::{Column, Error, Relations, Session, analyze, sqlstate, utility};
+    use crate::{Column, Error, Relations, Session, analyze, copy, func, sqlstate, utility};
 
     /// public.accounts (aid int4, abalance int4), read from a store whose reads fail where
     /// `failing` says.
@@ -315,31 +315,42 @@ mod tests {
         }
     }
 
-    /// What analysis (or, for a utility statement, its lowering) answers the statement with.
-    fn answer(store: &Store, sql: &str) -> Result<(), &'static str> {
+    /// `run` in a UTC session whose search path is `public`, its relations read from `store`.
+    fn in_session<T>(store: &Store, run: impl FnOnce(&Session<'_>) -> T) -> T {
         let zone = crate::tz::time_zone("UTC").unwrap();
         let path = SearchPath::new(&["public"], "postgres", None, |name| store.namespace(name));
-        let session = Session {
+        run(&Session {
             path: &path,
             relations: store,
             time_zone: &zone,
             now: Some(7),
-        };
+        })
+    }
+
+    /// What COPY's setup, a utility statement's lowering or analysis refuses the statement with.
+    fn refusal(store: &Store, sql: &str) -> Result<(), Error> {
         let (tree, statements) = gram::parse(sql.as_bytes()).unwrap();
-        if utility(&tree, statements[0], &session)
-            .map_err(|e| e.sqlstate)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        analyze(&tree, statements[0], &session, &[])
-            .map(|_| ())
-            .map_err(|e| e.sqlstate)
+        in_session(store, |session| {
+            if copy::copy_in(&tree, statements[0], session)?.is_some()
+                || utility(&tree, statements[0], session)?.is_some()
+            {
+                return Ok(());
+            }
+            analyze(&tree, statements[0], session, &[]).map(|_| ())
+        })
+    }
+
+    /// The SQLSTATE of [`refusal`].
+    fn answer(store: &Store, sql: &str) -> Result<(), &'static str> {
+        refusal(store, sql).map_err(|e| e.sqlstate)
     }
 
     /// CLAUDE.md section 3, T-PG.8.2: a store that fails to read the schema is refused with its
     /// own SQLSTATE (58030), never as a missing relation (42P01), qualified or found on the
-    /// search path, read by SELECT, UPDATE, CREATE TABLE's existence check and TRUNCATE.
+    /// search path, by every statement that looks a relation up: SELECT (its FROM, a qualified
+    /// column, a `regclass` constant), INSERT, UPDATE, COPY FROM STDIN, CREATE TABLE's existence
+    /// check, ALTER TABLE ADD PRIMARY KEY and ADD FOREIGN KEY, DROP TABLE IF EXISTS, TRUNCATE and
+    /// VACUUM.
     #[test]
     fn t_pg_8_2_a_failed_relation_lookup_is_its_own_error_never_42p01() {
         let store = Store { failing: true };
@@ -347,12 +358,48 @@ mod tests {
             "SELECT aid FROM accounts",
             "SELECT aid FROM public.accounts",
             "SELECT aid FROM missing",
+            "SELECT public.accounts.aid FROM accounts",
+            "SELECT 'accounts'::regclass",
+            "INSERT INTO accounts (aid, abalance) VALUES (1, 0)",
             "UPDATE accounts SET abalance = 1 WHERE aid = 1",
+            "COPY accounts FROM STDIN",
             "CREATE TABLE accounts2 (aid int4)",
+            "ALTER TABLE accounts ADD PRIMARY KEY (aid)",
+            "ALTER TABLE accounts ADD FOREIGN KEY (abalance) REFERENCES accounts (aid)",
+            "DROP TABLE IF EXISTS accounts",
             "TRUNCATE accounts",
+            "VACUUM accounts",
         ] {
             assert_eq!(answer(&store, sql), Err(sqlstate::IO_ERROR), "{sql}");
         }
+    }
+
+    /// CLAUDE.md section 3, T-PG.8.2: a schema-qualified column whose relation can't be read is
+    /// refused 58030 at the column's place in the text, as 19's cursor shows it. Do: select
+    /// `public.accounts.aid` (byte 7) with no FROM, so the column is the first to read the store.
+    /// Expect: 58030 at 7.
+    #[test]
+    fn t_pg_8_2_a_failed_qualified_column_lookup_is_refused_at_its_place() {
+        let store = Store { failing: true };
+        let refused =
+            refusal(&store, "SELECT public.accounts.aid").map_err(|e| (e.sqlstate, e.location));
+        assert_eq!(refused, Err((sqlstate::IO_ERROR, 7)));
+    }
+
+    /// CLAUDE.md section 3, T-PG.8.2: `regclassout`, which `SELECT 16384::regclass::text` runs,
+    /// asks the search path whether the relation's bare name finds it. Do: output OID 16384 as
+    /// regclass from a store whose reads fail, then from one that reads. Expect: 58030, never the
+    /// name as if the path had found it; then `accounts`.
+    #[test]
+    fn t_pg_8_2_a_failed_lookup_in_regclass_output_is_its_own_error() {
+        let shown = |failing| {
+            in_session(&Store { failing }, |session| {
+                func::output(type_oid::REGCLASS, &func::Value::Oid(ACCOUNTS), session)
+                    .map_err(|e| e.sqlstate)
+            })
+        };
+        assert_eq!(shown(true), Err(sqlstate::IO_ERROR));
+        assert_eq!(shown(false), Ok("accounts".to_owned()));
     }
 
     /// T-PG.8.2: with the store well, a relation that isn't there is 42P01, a column that isn't

@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_catalog::{Kind, Proc, type_by_oid};
+use amphora_pg_catalog::{Proc, type_by_oid};
 use amphora_pg_parser::tree::BoolOp;
 
 use crate::array::{self, Array};
@@ -743,7 +743,7 @@ fn plain_output(type_oid: u32, value: &Value, session: &Session<'_>) -> Result<S
         Value::Int4(i) => i.to_string(),
         Value::Int8(i) => i.to_string(),
         Value::Text(s) | Value::Unknown(s) => s.clone(),
-        Value::Oid(o) if type_oid == type_oid::REGCLASS => regclass_out(*o, session),
+        Value::Oid(o) if type_oid == type_oid::REGCLASS => regclass_out(*o, session)?,
         Value::Oid(o) => o.to_string(),
         Value::Timestamp(t) if type_oid == type_oid::TIMESTAMPTZ => {
             datetime::timestamptz_out(*t, session.time_zone)?
@@ -755,26 +755,24 @@ fn plain_output(type_oid: u32, value: &Value, session: &Session<'_>) -> Result<S
 }
 
 /// `regclassout` (regproc.c:951): the relation's name, qualified where the search path finds another
-/// (or nothing) under it; the OID where no relation has it.
-fn regclass_out(oid: u32, session: &Session<'_>) -> String {
+/// (or nothing) under it; the OID where no relation has it. A store that fails to read the search
+/// path's relations is its own error.
+fn regclass_out(oid: u32, session: &Session<'_>) -> Result<String, Error> {
     if oid == 0 {
-        return "-".to_owned();
+        return Ok("-".to_owned());
     }
     let relations = session.relations;
     let Some((namespace, name)) = relations.name(oid) else {
-        return oid.to_string();
+        return Ok(oid.to_string());
     };
-    let visible = session
-        .path
-        .resolve(Kind::Relation, |ns| relations.relation(ns, &name))
-        == Some(oid);
+    let visible = session.relation(None, &name)? == Some(oid);
     if visible {
-        return quote_identifier(&name);
+        return Ok(quote_identifier(&name));
     }
-    match relations.namespace_name(namespace) {
+    Ok(match relations.namespace_name(namespace) {
         Some(schema) => format!("{}.{}", quote_identifier(&schema), quote_identifier(&name)),
         None => quote_identifier(&name),
-    }
+    })
 }
 
 /// `quote_identifier` (src/backend/utils/adt/ruleutils.c), without its check for keywords: none of the

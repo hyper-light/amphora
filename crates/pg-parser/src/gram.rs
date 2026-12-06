@@ -3017,22 +3017,17 @@ mod tests {
         assert_eq!(n, 376);
     }
 
-    fn tree_text(sql: &str) -> String {
-        let (tree, statements) = parse(sql.as_bytes()).unwrap();
-        tree.to_text(&statements).unwrap()
-    }
-
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
     /// locations worked by hand from the query string): TPC-B's keyed delete, and a delete of
     /// every row, which has no WHERE.
     #[test]
     fn t_pg_6_3_delete_parses_to_19s_delete_stmt() {
         assert_eq!(
-            tree_text("DELETE FROM pgbench_accounts WHERE aid = $1"),
+            text("DELETE FROM pgbench_accounts WHERE aid = $1"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname pgbench_accounts :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause {A_EXPR :name (\"=\") :lexpr {COLUMNREF :fields (\"aid\") :location 35} :rexpr {PARAMREF :number 1 :location 41} :rexpr_list_start 0 :rexpr_list_end 0 :location 39} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
         assert_eq!(
-            tree_text("delete from s.t;"),
+            text("delete from s.t;"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname s :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 15})"
         );
     }
@@ -3041,15 +3036,15 @@ mod tests {
     #[test]
     fn t_pg_6_3_delete_only_alias_and_using_parse_to_19s_tree() {
         assert_eq!(
-            tree_text("DELETE FROM ONLY t x USING u, v WHERE x.a = u.a"),
+            text("DELETE FROM ONLY t x USING u, v WHERE x.a = u.a"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh false :relpersistence p :alias {ALIAS :aliasname x :colnames <>} :location 17} :usingClause ({RANGEVAR :catalogname <> :schemaname <> :relname u :inh true :relpersistence p :alias <> :location 27} {RANGEVAR :catalogname <> :schemaname <> :relname v :inh true :relpersistence p :alias <> :location 30}) :whereClause {A_EXPR :name (\"=\") :lexpr {COLUMNREF :fields (\"x\" \"a\") :location 38} :rexpr {COLUMNREF :fields (\"u\" \"a\") :location 44} :rexpr_list_start 0 :rexpr_list_end 0 :location 42} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
         assert_eq!(
-            tree_text("DELETE FROM ONLY (t) AS x"),
+            text("DELETE FROM ONLY (t) AS x"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh false :relpersistence p :alias {ALIAS :aliasname x :colnames <>} :location 18} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
         assert_eq!(
-            tree_text("DELETE FROM t *"),
+            text("DELETE FROM t *"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
     }
@@ -3059,15 +3054,15 @@ mod tests {
     #[test]
     fn t_pg_6_3_delete_returning_and_current_of_parse_to_19s_tree() {
         assert_eq!(
-            tree_text("DELETE FROM t RETURNING a, t.b"),
+            text("DELETE FROM t RETURNING a, t.b"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause {RETURNINGCLAUSE :options <> :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"a\") :location 24} :location 24} {RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"t\" \"b\") :location 27} :location 27})} :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
         assert_eq!(
-            tree_text("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a"),
+            text("DELETE FROM t RETURNING WITH (OLD AS o, NEW AS n) o.a"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause <> :returningClause {RETURNINGCLAUSE :options ({RETURNINGOPTION :option 0 :value o :location 30} {RETURNINGOPTION :option 1 :value n :location 40}) :exprs ({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"o\" \"a\") :location 50} :location 50})} :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
         assert_eq!(
-            tree_text("DELETE FROM t WHERE CURRENT OF c"),
+            text("DELETE FROM t WHERE CURRENT OF c"),
             "({RAWSTMT :stmt {DELETESTMT :relation {RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 12} :usingClause <> :whereClause {CURRENTOFEXPR :cvarno 0 :cursor_name c :cursor_param 0} :returningClause <> :withClause <>} :stmt_location 0 :stmt_len 0})"
         );
     }

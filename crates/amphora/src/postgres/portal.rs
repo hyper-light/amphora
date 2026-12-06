@@ -137,7 +137,7 @@ pub(super) struct Prepared {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum What {
     Empty,
-    /// SELECT, INSERT or UPDATE, which analysis types.
+    /// SELECT, INSERT, UPDATE or DELETE, which analysis types.
     Optimizable,
     /// COMMIT or ROLLBACK, which a failed block takes (`IsTransactionExitStmt`).
     Exit,
@@ -357,9 +357,10 @@ fn raw(tree: &Tree, id: NodeId) -> Result<&Node, PgError> {
 impl What {
     fn of(node: &Node) -> Self {
         match node {
-            Node::SelectStmt(_) | Node::InsertStmt { .. } | Node::UpdateStmt { .. } => {
-                Self::Optimizable
-            }
+            Node::SelectStmt(_)
+            | Node::InsertStmt { .. }
+            | Node::UpdateStmt { .. }
+            | Node::DeleteStmt { .. } => Self::Optimizable,
             Node::TransactionStmt {
                 kind: TransactionStmtKind::Commit | TransactionStmtKind::Rollback,
                 ..
@@ -1074,5 +1075,55 @@ fn parameter_context(portal: &str, number: usize, shown: Option<String>) -> Stri
     match shown {
         Some(shown) => format!("{portal} parameter ${number} = {shown}"),
         None => format!("{portal} parameter ${number}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::execute::{Database, Executor, system_clock};
+    use super::super::session::Statements;
+
+    /// An executor on a database of its own that holds pgbench's accounts table.
+    fn executor() -> (tempfile::TempDir, Executor) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portal.db");
+        let db = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut executor =
+            Executor::new(db.connect().unwrap(), "ada", zone, Box::new(system_clock));
+        let mut out = Vec::new();
+        executor
+            .simple_query(
+                "CREATE TABLE pgbench_accounts (aid int4, abalance int4)",
+                &mut out,
+            )
+            .unwrap();
+        (dir, executor)
+    }
+
+    /// T-PG.10.1, T-PG.6.3: DELETE is a statement analysis types (`stmt_requires_parse_analysis`,
+    /// analyze.c), so Parse takes it to analysis, which has no DELETE yet. Do: Parse TPC-B's keyed
+    /// delete with its parameter's type not given, then given as 0 (unspecified), then a delete of
+    /// every row. Expect: each refused 0A000 at Parse, never 42P18 for its parameter nor left for
+    /// Bind to refuse, and no ParseComplete.
+    #[test]
+    fn parse_takes_a_delete_to_analysis_which_refuses_it_0a000() {
+        for (sql, types) in [
+            ("DELETE FROM pgbench_accounts WHERE aid = $1", &[][..]),
+            ("DELETE FROM pgbench_accounts WHERE aid = $1", &[0][..]),
+            ("DELETE FROM pgbench_accounts", &[][..]),
+        ] {
+            let (_dir, mut executor) = executor();
+            let mut out = Vec::new();
+            let parsed = executor
+                .parse("s", sql, types, &mut out)
+                .map_err(|e| e.code.code());
+            assert_eq!(parsed, Err("0A000"), "{sql} {types:?}");
+            assert!(out.is_empty(), "{sql} {types:?}");
+        }
     }
 }
