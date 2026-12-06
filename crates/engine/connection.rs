@@ -709,6 +709,11 @@ impl ConnectionMetricsWriter<'_> {
         self.0.record_fast_rowid_point(found);
     }
 
+    #[inline]
+    pub fn record_fast_rowid_points(&mut self, runs: u64, found: u64) {
+        self.0.record_fast_rowid_points(runs, found);
+    }
+
     pub fn reset(&mut self) {
         self.0.reset();
     }
@@ -804,11 +809,20 @@ impl AtomicConnectionMetrics {
     /// Records one completed fast-path rowid point lookup with zero locking.
     #[inline]
     pub fn record_fast_rowid_point(&self, found: bool) {
-        self.total_statements.fetch_add(1, Ordering::Relaxed);
-        self.btree_seeks.fetch_add(1, Ordering::Relaxed);
-        self.btree_table_seeks.fetch_add(1, Ordering::Relaxed);
-        if found {
-            self.rows_read.fetch_add(1, Ordering::Relaxed);
+        self.record_fast_rowid_points(1, u64::from(found));
+    }
+
+    /// Records `runs` completed fast-path rowid point lookups (`found` hits) in O(1) atomic adds.
+    #[inline]
+    pub fn record_fast_rowid_points(&self, runs: u64, found: u64) {
+        if runs == 0 {
+            return;
+        }
+        self.total_statements.fetch_add(runs, Ordering::Relaxed);
+        self.btree_seeks.fetch_add(runs, Ordering::Relaxed);
+        self.btree_table_seeks.fetch_add(runs, Ordering::Relaxed);
+        if found != 0 {
+            self.rows_read.fetch_add(found, Ordering::Relaxed);
             if self.max_rows_read_per_statement.load(Ordering::Relaxed) == 0 {
                 self.max_rows_read_per_statement
                     .fetch_max(1, Ordering::Relaxed);

@@ -813,7 +813,7 @@ All five contracts below are locked before any `W4-C1`..`W4-C5` code lands.
 | `41..41+body_len` | `body_len` | `payload` | `[u8]` | Raw `ops_stream` directly from `&txn.redo.bytes` (`flags == 0`) or `lz4_flex::block::compress_into(ops_stream, &mut out)` (`flags == 0x01`). |
 
 **Uncompressed `ops_stream` layout (`raw_len` bytes, starting cleanly at byte offset `0`):**
-- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:42-67, 90-118`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`.
+- Exactly `op_count` concatenated, self-contained logical tree operations starting at byte `0` (with zero leading count prefix inside `ops_stream` or `RedoBuf::bytes`), using the exact `Op` encoding (`redo.rs:162, 210, 366, 626`): `tree: u64` LE, `kind: u8` (`1` = `Put`, `2` = `Remove`, `3` = `Made`, `4` = `Dropped`, `5` = `Ordered`, `6` = `Header`, `7` = `EpochSeal`, `8` = `EscrowAdd`, §16.6), `key_len: u32` LE + `key` (`0` bytes for `Made`/`Dropped`; `order` bytes for `Ordered`), and for `kind == 1` only `val_len: u32` LE + `value`, and for `kind == 8` `col_idx: u16` LE + `delta: i64` LE.
 - Every logical mutation — primary table rows, every secondary-index entry, and every overflow chunk (`overflow.rs`) — is logged in full. Secondary-index ops are never omitted (`AC-NS.2.1`, `AC-NS.2.4`).
 
 **Contiguous per-`Txn` `RedoBuf` (exact backing-capacity accounting) and off-lock commit pipeline (`W4-C1`, `W4-C2b`):**
@@ -889,7 +889,7 @@ flowchart LR
     - For each turn `t in 0..2`: if `pending.records[t] == 0 || pending.last_ts[t] <= lane_durable`, turn `t` holds zero un-durable commits (contributes `u64::MAX`, setting `pending.first_ts[t] = 0`); else if `pending.first_ts[t] > lane_durable`, return `pending.first_ts[t]` in O(1); else (`pending.first_ts[t] <= lane_durable < pending.last_ts[t]`, when a concurrent commit landed in the remaining turn during a retry checkpoint) walk the 41-byte `MAGIC_V2` headers already in `pending.bytes[t]` (stepping `41 + body_len` bytes and reading `ts` at bytes `17..25`) to find the exact smallest `ts > lane_durable`, updating `pending.first_ts[t]` to that timestamp. Return the minimum across turns `0..2`.
     - On `Redo::push(ts)` (under `Clock::publish` and `lane.pending.lock()`): if `pending.first_ts[turn] == 0`, set `pending.first_ts[turn] = ts`; set `pending.last_ts[turn] = ts`; execute `lane.dirty_since_ts.fetch_min(ts, Ordering::AcqRel)` before releasing `lane.pending` and storing `self.appended`.
     - On `flush_through` completion (still holding `lane.ends.lock()`, after `disk.write_sync` succeeds): first advance `let d = lane.durable.fetch_max(through, Ordering::AcqRel).max(through);`; then briefly lock `lane.pending`, compute `next_dirty = earliest_undurable(&mut pending, d)`, and execute `lane.dirty_since_ts.store(next_dirty, Ordering::Release)` before releasing `lane.ends`.
-    - On `Redo::cut(disk, turn, covered)` (`redo.rs:505-529`, holding `lane.ends` and `lane.pending`): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate and sync turn `turn`, advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
+    - On `Redo::cut(disk, turn, covered)` (`redo.rs`, holding `lane.ends` for its bookkeeping): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate turn `turn` with no barrier after releasing `lane.ends`, under `lane.cutting` (§16.3, *The cut truncates off `lane.ends`*), advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
   - `durable: AtomicU64` — initialized to **`replay.newest`**; every commit pushed to this lane with timestamp `<= durable` is durable on disk.
 - **Lock-free clean-lane skip rule in `Redo::sync(disk, own_lane, ts)`:**
   - Because `Clock::publish` assigns strictly consecutive timestamps (`version.rs:879-890`) and `Redo::push` writes `last_pushed_ts` and `dirty_since_ts` with `Release` before `Clock::publish` releases, any thread entering `Redo::sync(disk, own_lane, ts)` after its own commit `ts` published is guaranteed by release-acquire transitivity to observe every commit `ts' <= ts` pushed to every lane `j`.
@@ -1066,6 +1066,78 @@ Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine |
 **Sources.** Apache Cassandra `CASSANDRA-6809`, `CASSANDRA-8771`, `CASSANDRA-8729` (CommitLog recycling regression & replay corruption); Linux `statx(2)` (`STATX_DIOALIGN`, Linux 6.1+); Apple `fcntl(2)` (`F_NOCACHE`, `F_FULLFSYNC`); Microsoft Win32 `CreateFileW` (`FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_WRITE_THROUGH`) and `GetFileInformationByHandleEx` (`FileStorageInfo`).
 
 **Falsified by.** Paired quiesced A/B on shipped features showing cyclic rings fail to beat background pre-allocated fresh turn files (in which case cyclic rings are dropped and background pre-allocated fresh turn files ship); reopening a 4-commit ring file written with `B_write = 4096` on a host with `B_read = 16384` (either intact or with offset `0` torn mid-wraparound) failing to decode all durable commits `[1, 2, 3, 4]` identically; a mixed-stride or invalid/misaligned-`block_stride` or `generation == 0` verified ring file (explicitly including a `32 KiB` ring with a verified `16 KiB`-stride frame in `[0, 16384)` and a `4 KiB`-stride frame at `20480`, `24576`, or `28672`, or an authenticated frame with misaligned/non-power-of-two `block_stride` or `generation == 0`) failing to reject with `LimboError::Corrupt`; any **checksum-incomplete / unverified** cut of an unsynced first ring append (`0` verified frames, where `block_hash` fails — explicitly including cuts at bytes `1, 2, 3, 4, 16, 32, 40, 64, 96` starting with `b"ARNG"` and zeroed thereafter, tears inside `payload_len` bytes `9..15` of a recycled 1-block slot overwriting `payload_len = 4048` (`0xd0 0x0f..`) with `payload_len = 255` (`0xff 0x00..`) leaving out-of-range unverified `payload_len = 4095 > file_len - 40`, AND a 17-byte torn overwrite of a checkpointed single-slot ring from `generation = 255` to `256` leaving unverified `generation == 0` with valid `block_stride` and zero bytes past `span`) failing with `LimboError::Corrupt` instead of classifying as an accepted empty torn first write and running `reinit_for_host_stride` (`truncate(0) + sync`, host-aligned pre-allocation + `sync`, `file_stride = Some(B_host)`) before accepting an append; a cut in trailing zero padding (e.g., at byte `40 + payload_len = 100` of a 4096-byte frame, byte-identical to an acknowledged frame whose `block_hash` and inner `MAGIC_V2` checksums both pass) being discarded as empty instead of replayed normally under the verified-frame branch; a zero-verified-frame file carrying wrong-format/garbage offset-0 magic (`b"ARDO"`, `b"ARD2"`, `b"XXXX"`, `b"A\x01\0\0"`) or non-zero bytes past a torn first-write prefix (e.g., two damaged frames in an `8192`-byte ring or non-zero trailing bytes past `span`) opening silently instead of failing closed with `LimboError::Corrupt`; any legal `MAGIC_V2` record (up to `HEAD_V2 + u32::MAX = 4,294,967,336` bytes) failing to encode in the outer `RING_MAGIC` `payload_len: u64` header or any multi-record batch splitting mid-record across frames; a bounded watchdog test where concurrent `write_sync` writers hit a full ring across multiple lanes (plus `make_tree`/`log_alone` under `gate.write()`, a refused-checkpoint/blocked-growth disk case, and wrapped growth with end-of-ring padding such as `live = [(2B, 2B), (0, 2B)]` in a `5B` ring) hanging, deadlocking inside `Redo::cut()`, losing pending records, overwriting un-checkpointed blocks, or failing to return a typed `LimboError::DatabaseFull`/I/O error immediately; any acknowledged commit lost across 10,000-seed torn wraparound or wrapped-growth relocation crash tests (`T-T1.3.1`, `T-T1.4.1`); or any `+unsafe` introduced outside `uring.rs`/`memory.rs`.
+
+**Status (`W2-3B2`, 2026-12-06): turn files stay the shipped layout; the ring is not wired.**
+- *The gate has not run.* No paired A/B of `RedoRing` (`redo_ring.rs`) against turn files has been
+  measured: the only host available for this change had a load average of 11.8–21.4 on 18 cores,
+  against the `< 2` this section and `CLAUDE.md §7` require. By this section's own rule the turn
+  files (`redo-<lane>-<turn>`) remain the one native redo layout, and `RedoRing` and
+  `AdaptiveCohortSizer` stay unwired: built and tested in `crates/engine/tests/versioned_redo_ring.rs`,
+  but on no commit or recovery path.
+- *What `CP2`'s `sample` showed, and what changed for it.* On `simple_update_tcp_c32_p256`
+  (212,299 TPS), 1,625 of 1,902 samples (85.4%) of the `amphora-macos-ioring` thread sat in
+  `fcntl(F_FULLFSYNC)` on one channel, and `Redo::cut` held `lane.ends` across `ftruncate(0)` of
+  the retired turn (7.4–19.6 ms tails on APFS), stalling that lane's flushes. Two changes follow:
+  1. *One channel per turn file* (`disk.rs`, `Files::redo_rings`, `TurnChannel`): `redo-<lane>-0`
+     and `redo-<lane>-1` each have their own `IoRingBackend`, lock and allocated length, where
+     both turns of a lane used to share one. A barrier on one turn never queues behind I/O on
+     the other. Each channel opens lazily, so a lane whose second turn is used pays one more
+     kernel ring handle (a `kqueue` on macOS, an `io_uring` on Linux, an I/O ring or completion
+     port on Windows), one more registered slab bank and, on macOS, one more
+     `amphora-macos-ioring` worker thread than when both turns shared a channel; a lane whose
+     second turn is never used holds one file descriptor fewer, its second file never opened.
+  2. *The cut truncates off `lane.ends`* (`redo.rs`, `Redo::cut`): it does its bookkeeping
+     under `lane.ends`, takes `lane.cutting` (lock order `ends` -> `cutting`), refuses if the log
+     is already poisoned, sets `owed_cut[turn]`, releases `ends`, and only then truncates the
+     retired turn on its own channel. `owed_cut[turn]` is set and cleared only under `cutting`:
+     a second cut of the same turn (which `switch` hands back while the first is unfinished)
+     queues on `cutting` and raises the flag only after the first has cleared it, so a flush
+     never finds it clear while a truncation is still to run.
+     The lane's flushes to its active turn neither wait for the truncation nor share its file
+     lock. A flush about to write a turn still owed its cut (an append that read the turn
+     before a switch) waits on `cutting` first (`Redo::await_cut`), so nothing is written to a
+     file ahead of its truncation. The `ftruncate(0)` itself still runs, on the checkpoint's
+     thread: removing it needs either the ring or fresh pre-allocated turn files, and that is
+     what the A/B decides.
+
+```mermaid
+sequenceDiagram
+    participant C as Redo::cut (checkpoint thread)
+    participant E as lane.ends
+    participant K as lane.cutting
+    participant F as flush of the active turn 1
+    participant D0 as redo-L-0 channel
+    participant D1 as redo-L-1 channel
+    C->>E: lock: clear turn 0's pending, offsets[0] = 0, durable = max(durable, covered)
+    C->>K: lock, owed_cut[0] = true
+    C->>E: unlock
+    par the cut truncates the retired turn
+        C->>D0: ftruncate(0)
+    and the lane keeps flushing
+        F->>E: lock: turn_to_flush = 1, await_cut(1) finds nothing owed
+        F->>D1: pwrite + F_FULLFSYNC / fdatasync / FlushFileBuffers
+        F->>E: unlock
+    end
+    C->>K: owed_cut[0] = false, unlock
+```
+- *Proven by* `crates/engine/tests/versioned_redo_ring.rs`:
+  `a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one` (a cut parked
+  inside its truncation of turn 0 while a flush of turn 1 on the same lane completes),
+  `a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing` (the process stops
+  before the parked truncation runs, the power is cut over 16 seeds, and recovery from the
+  checkpoint replays exactly the acknowledged commits after it),
+  `a_flush_to_the_turn_being_cut_waits_for_its_truncation` (a flush to the turn a parked cut
+  is truncating writes nothing until the truncation is done, and returns its error if it fails),
+  `a_second_cut_of_the_same_turn_never_truncates_an_acknowledged_commit` (two cuts of one turn
+  queued on `cutting` keep a commit flushed between them), and, on real files (`F_FULLFSYNC` on
+  macOS), `each_turn_file_owns_its_barrier_channel`,
+  `concurrent_flushes_to_both_turns_keep_each_files_bytes` and
+  `a_turn_file_cut_to_nothing_is_preallocated_again`.
+- *Next.* Run the paired A/B on a quiet host (`loadavg < 2`, alternating reps, real barriers):
+  variant A is fresh, pre-allocated turn files with the cut's truncation moved to background
+  preparation; variant B is `RedoRing` in place of both turn files with `AdaptiveCohortSizer`
+  sizing its cohorts. Report median, p99, CV, bytes per flush, flushes per second and
+  crash-recovery parity for each. Then wire the winner and delete the loser.
 
 ---
 
@@ -1267,6 +1339,177 @@ flowchart LR
 **Sources.** POSIX `sysconf(_SC_PAGESIZE)` (`memory.rs:167`); Win32 `GetSystemInfo` (`SYSTEM_INFO::dwPageSize`, `windows_lock.rs:32, 130`); Linux arm64 64 KiB page kernels (`Documentation/arch/arm64/memory.rst`); Amphora B-link page header format (`page.rs:10-48, 122-140`) and overflow chunk boundary (`overflow.rs:40-85`).
 
 **Falsified by.** Any non-empty database with retired v1 `HEADER_MAGIC` or `JOURNAL_MAGIC`, or any mixed v1/v2 header/journal pair, opening silently or dropping rows instead of failing closed with `LimboError::Corrupt`; any paired `HEADER_MAGIC_V2` + `JOURNAL_MAGIC_V2` database where ANY two valid V2 headers across `{File::Data, File::Journal, File::JournalNext}` disagree on `page_size` (including an older/unselected valid V2 journal) or where any `reserved` field is nonzero opening instead of failing closed with `LimboError::Corrupt`; any database created with `page_size` in `{4096, 8192, 16384, 32768}` failing to reopen on a host with a different OS page size (e.g., 4 KiB DB opened on 16 KiB/64 KiB host, or 16 KiB/32 KiB DB opened on 4 KiB host) or misclassifying `overflow::continues` rows (`T-NS.2.4`); any `IntegerOverflow` on a 64 KiB Linux arm64 host; any `+unsafe` outside `memory.rs`; or a default `page_size` change that regresses total process memory footprint in the paired quiesced A/B.
+
+### 16.6 Transactional escrow deltas (`Op::EscrowAdd`, `KIND_ESCROW_ADD = 8`, `W2-2C`)
+
+**Decision.** A hot commutative column (pgbench `tpcb-like`'s `bbalance = bbalance + $delta WHERE
+bid = $bid`) is registered once per row and column (`durable::Database::register_escrow_column(d,
+tree, key, col_idx, IntDomain)` under the exclusive `gate.write()` — verifying an inline committed
+SQLite row with full-width integer headroom and no open writer, returning `Ok(None)` for an absent
+row or stored `NULL`, refusing non-integer/out-of-range/chunked/conflicting-domain inputs with
+`InvalidArgument`, and seeding `Versioned::register_escrow_column` at the exact `visible` floor)
+and updated by `Versioned::escrow_add(txn, tree, key, col_idx, EscrowDelta)`:
+a reservation on the column's `EscrowSlot` (O'Neil, ACM TODS 11(4), 1986) admitted against the
+column type's domain (`22003`), its `CHECK` and its `WHERE` bounds, taking no row lock, so
+concurrent writers of one row never meet a `WriteWriteConflict`. The transaction holds it in
+`Txn::escrow` (`SmallVec<[EscrowEntry; 4]>`, one 64-byte line) and logs one
+`Op::EscrowAdd { tree, key, col_idx, delta }` in its `RedoBuf`; `Savepoint::escrow_len` lets
+`ROLLBACK TO SAVEPOINT` give back exactly the reservations taken after it, as `ROLLBACK` and a
+dropped transaction give back all of theirs.
+
+**Wire format.** `kind = 8`: `tree` (`u64`), `8`, `key_len` (`u32`) + `key`, `col_idx` (`u16` LE),
+`delta` (`i64` LE): `13 + key_len + 10` bytes (`redo::escrow_add_encoded_len`).
+
+**Commit and snapshots.** A transaction holding reservations commits under the exclusive publish
+lock (the `Custom` target; the parallel `RedoFast` path refuses one), and its deltas settle at its
+commit timestamp `ts` before `ts` is visible. It is a writer even when it changes no row: its
+reads are validated (Precision, OCC, SSI) and a schema change since it began refuses it
+(`SchemaConflict`). Its write set holds every row it holds a reservation on, read from its
+`Op::EscrowAdd` records (`Versioned::sorted_write_set`): blind deltas commute, so escrow writers
+that read nothing (pgbench's `UPDATE ... SET bbalance = bbalance + $1`) never conflict with each
+other, while a transaction that read an escrowed row (`VTree::read`, a span read covering it, or
+`Versioned::escrow_value`, which keeps a point read unless the transaction is validated by snapshot
+isolation and takes no SIREAD locks) meets a concurrent delta's commit as it would a put of the
+row: Precision and SSI through the kept write set (an `rw` antidependency either way round), OCC
+through the slot's newest commit timestamp, for a point read (`Versioned::escrow_moved_since`)
+and for a span read, including points a tight budget widened to a span
+(`Versioned::escrow_span_moved_since`), in `occ_pinned`. Kept commits are charged to the budget and given
+back by the next publish or collection once no open transaction began before them. Before it is logged,
+under that lock, every reservation is checked to commit (`Versioned::check_escrow_commit`: the
+slot holds as many, and nothing newer than the last commit); a settlement refused after that is a
+broken invariant, returned without making `ts` visible and without rolling the logged commit back.
+Each slot keeps `(commit_ts, delta)` for every commit newer than the oldest open snapshot, under
+the lock `committed` moves under: a snapshot taken at `start` reads
+`committed - sum(delta : commit_ts > start)` (`EscrowSlot::value_at`), so REPEATABLE READ and
+SERIALIZABLE read the exact value at their start, and a READ COMMITTED statement, renewed, the
+newest; a transaction adds the deltas it holds on that store (read your writes), summed exactly
+and refused with `22003` outside the column's domain. Each slot's history buffer charges its exact allocated backing capacity
+(`deltas.capacity() * 16` bytes) to the budget before growing via `try_reserve_exact` (CLRS §17.4
+doubling with exact-fit fallback on tight budgets), so a commit never allocates and zero capacity
+slack goes uncharged. Collection forgets every entry at or below the low watermark, contracts the
+history buffer as a head shard does (CLRS §17.4.2: to twice what it holds once a quarter full or
+less, to nothing when empty), and refunds the exact freed capacity bytes; dropping the store frees
+every history buffer and refunds all remaining capacity. A `start` older than what was forgotten
+is refused, never answered stale. A column registered after commits starts its history at the
+newest visible commit, so a snapshot older than its registration is refused the same way.
+
+**General writes and drops.** A row's cell holds its registered value, not the value the slot
+holds: a general put of an escrowed row would write that stale value back over every committed
+delta, and a delta committed after a general removal would leave recovery no row to replay it on.
+So a row with escrow columns takes no general write and no row lock: every mutation path checks
+the registry (`Versioned::refuse_escrowed_write`) under the gate `register_escrow_column` takes
+exclusive (`Database::put`, `remove`, `lock`, `put_on_vtree`, `put_if_absent_on_vtree`,
+`put_sorted_fresh_rowid_batch`, and a buffered put or removal as its commit flushes it), so a
+registration is wholly before a write's check or wholly after its install, and each is refused
+`InvalidArgument`. After a reopen no column is registered, and the recovered row takes general
+writes again. A tree's drop is refused `Busy` while a transaction holds a reservation on one of
+its rows (`Versioned::open_changes`); as the drop is marked, before its timestamp publishes and
+under the same hold of the pending drops (`DropReady::mark`), its slots are retired
+(`EscrowSlot::retire`): a reservation or a commit on one is refused `SchemaConflict` (the refused
+commit's reads' charge given back), so no `Op::EscrowAdd` is ever logged after the tree's
+`Op::Dropped`. Its rows stay in the registry marked with the drop's timestamp while a snapshot
+begun before the drop is open: that snapshot reads their escrow values, as it reads the tree, and
+its OCC validation still sees their deltas; a snapshot begun at or past the drop is refused them,
+as it is the tree (`Versioned::escrow_value` asks the tree). They leave the registry, their charge
+given back, once the low watermark reaches the drop (`Versioned::reclaim_dropped_trees`), which
+collection runs for while any dropped tree's rows remain. Recovery
+refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow length
+(`overflow::inline_len`), which registration never admits. These pieces are not built yet:
+
+- An `UPDATE`/`DELETE` that reads and writes an escrowed row by quiescing its slot (materializing
+  the slot's value into a new version of the row, then retiring the registration).
+- A read path that patches a row's escrow columns to a snapshot's value. Rows are read through
+  `Versioned::escrow_value` today.
+- Column copies (`columns.rs`): `Database::whole_from_redo` refuses an `Op::EscrowAdd` while column
+  copies are kept, so a copy never holds a stale balance.
+
+**Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
+every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its
+corrections (`Versioned::escrow_corrections`, asked under the checkpoint's exclusive gate, so no
+commit publishes while it runs): the row's version as of `T` (its listed correction, or its cell),
+each escrow column set to `EscrowSlot::value_at(T)`, every delta committed at or before `T`. Recovery
+(§8) applies the list over the pages and replays only the records after `T`, each `Op::EscrowAdd`
+adding its delta to the row's integer column (`VTree::apply_plain`). Each delta is applied once:
+the ones at or before `T` are in the list's row, the ones after are in the records replayed. The
+patch (`escrow_bamboo::patch_record_int_column`) reads and rewrites one integer column of a SQLite
+record (<https://www.sqlite.org/fileformat2.html#record_format>). The column takes the smallest
+serial type that holds the new value (8 and 9 for 0 and 1, then 1 to 6), as the engine's record
+writer would choose. The header size is re-encoded for the header's new length, and every other
+column's bytes are kept. A row that is missing or removed, a column past the record's last, a
+column that is not an integer, and a delta that overflows are refused with `Corrupt`, so recovery
+fails closed and never writes a wrong row. Escrow commits take the logged path's `Custom` publish,
+never its parallel fast path.
+
+**Falsified by.** A run of concurrent escrow transactions with savepoint rollbacks whose final
+value differs from the sum of the deltas its threads committed, or that leaves `floor`, `ceil`
+and `committed` apart once every transaction ends (`versioned_escrow_commitdep.rs`); a snapshot
+reading a value other than the one at its start while later escrow commits land; a record patch
+whose bytes differ from the engine's own record of the same values; or a durable run of escrowed
+deltas across checkpoints and power cuts whose recovered row is not the record of the initial
+value plus every committed delta, once per delta
+(`durable_escrow_deltas_recover_exactly_across_checkpoints_and_power_cuts`).
+
+### 16.7 Explicit-transaction fast point lookups and single-snapshot staged batch streaming (`W3-1`)
+
+**Decision.** Single-table integer point lookups (`PointLookupRoute::Rowid` and
+`PointLookupRoute::UniqueIntIndex` via `UniqueIntBe8`) bypass the VDBE inside explicit and
+pipelined `BEGIN` transactions across `Statement::try_stream_point_fast`, `Statement::step`, and
+the new batched API `Statement::try_stream_point_batch_fast(&mut self, keys: &[i64], visit_row)`
+(`AC-NS.2.1`, `T-NS.2.6`, `T-T1.3.1`).
+
+- **Explicit transactions (`Switch::read_rowid_point_in_txn`, `Statement::fast_point_tx_mode`).**
+  Clean transactions with `auto_commit == false`, `tx_state` in `{None, Read, Write {
+  schema_did_change: false }}`, no active sibling write (`n_active_writes == 0`), no pager write
+  lock, no DDL/escrow/buffered-write/unsealed-renewal state, and matching `schema_cookie` (checked
+  before and after snapshot resolution) read directly against the active `Txn`'s pinned snapshot
+  (`snap.own = Some(txn.id)`). Statement #1 after `BEGIN` (`TransactionState::None`) atomically
+  opens the pager read (`Switch::pager_read_begins` + `Pager::begin_read_tx`) and `ActiveTx::Txn`,
+  rolling both back if eligibility declines or an interrupt fires before publishing
+  `TransactionState::Read`. Because DML (`INSERT`/`UPDATE`/`DELETE`) and `ROLLBACK TO SAVEPOINT`
+  mutate `VTree` in place under `Writer::Open(txn.id)`, `VTree::read_value_fast` observes own
+  writes and savepoint rollbacks identically to VDBE; after `ROLLBACK TO SAVEPOINT` (which bumps
+  `prepare_context_generation`), the next run reprepares once and resumes 0-instruction reads.
+  Under `Validation::Precision` and `Validation::Ssi` (`txn.tracks_reads() == true`), every lookup
+  records exact `Versioned::keep_point` entries (table key for `Rowid`; index key always plus
+  resolved table rowid on hit for `UniqueIntIndex`). Under deferred sync (`SyncMode::Deferred`) and
+  `SyncMode::Off`, every read advances `last_dependency_ts` / `unflushed_external_ts` via
+  `Switch::read_at(seen)` identically to VDBE.
+- **Single-snapshot staged batch lookups (`Statement::try_stream_point_batch_fast`,
+  `blink::Tree::route_batch_u64` + `probe_routed_u64_with`, `Switch::read_rowid_point_batch_fast`).**
+  A batch of parameterized `i64` keys executes under a single `start_root_statement` and a single
+  pinned snapshot (leased durable/latest slot in autocommit, or active `Txn` snapshot in explicit
+  transactions) in fixed-stack waves bounded by `blink::batch_wave_width()` — hardware-derived from
+  `MachineProfile::current().l1d_bytes / (2 * page::PAGE_SIZE)` (falling back to
+  `os_page_bytes / page::PAGE_SIZE` when L1D is unreported, clamped to `1..=MAX_BATCH_WAVE` where
+  `MAX_BATCH_WAVE = page::PAGE_SIZE / size_of::<WaveRoute>()`; `CLAUDE.md §5`). Each wave
+  validates `root()` / `inner_epoch` once, checks both `is_interrupted()` and any armed
+  `query_deadline` before executing, prefetches cached `FastInnerPage::{sep_keys, sep_children}`
+  level-by-level via safe `prefetch::prefetch_read`, probes hinted seqlock leaves (handling both
+  unversioned and committed inline-stamped cells directly, propagating `FrameId` hints across
+  same-leaf keys, and dropping latches before invoking visitors), and falls back per key to
+  `VTree::read_value_fast` / `Database::join` for MVCC chains, own writes, or overflow rows with
+  zero steady-state heap allocations on non-overflow batches and zero new `unsafe`. On every
+  `RoutedProbeOutcome::Absent` (for rowid, index hop-1, and table hop-2), `VTree::needs_graveyard(
+  snap.start)` is loaded strictly AFTER the leaf observation (matching `VTree::read_value_fast`,
+  zero extra work on hits), so concurrent `DELETE` + GC tombstone evacuations landing mid-batch are
+  always served from the graveyard under the batch's single pinned snapshot. Durability bookkeeping
+  (`Switch::read_at` and, at `SyncMode::Off`, `Database::record_unflushed_external`) is recorded for
+  the batch snapshot right before the first `on_row` callback (and on completion for all-miss
+  batches), so a mid-batch visitor refusal, interrupt, timeout, or SSI abort never omits durability
+  dependencies for rows already handed to the caller (`T-T1.3.1`). For `UniqueIntIndex`, each wave
+  stages Hop 1 (`index_tree` sweep) -> single `shared.lock()` batch `keep_point` when
+  `tracks_reads` -> Hop 2 (`table_tree` sweep) while streaming columns in strict `(key_idx,
+  col_idx)` order. Quiet-host release timings are recorded under `bench/` per `CLAUDE.md §7`.
+
+**Falsified by.** Any explicit-transaction point lookup (`rowid` or `UniqueIntBe8`) across SQLite
+or Postgres dialects and `{ReadCommitted, RepeatableRead, Serializable}` that diverges from VDBE
+results (including mid-batch `DELETE` + GC graveyard evacuation), misses an SSI/Precision
+write-skew conflict, leaks an open pager/storage transaction or silently drops a rollback error on
+fallback or interrupt, fails to advance `last_dependency_ts` / `unflushed_external` on deferred or
+`SyncMode::Off` commits (including mid-batch visitor refusal), ignores an armed query timeout
+across multi-wave batches, allocates heap bytes in steady state, or executes `> 0` VDBE
+instructions across warm explicit-txn / batch runs (`versioned_fast_point_paths.rs`,
+`switch.rs`).
 
 ## Stages, each measured
 
