@@ -3282,7 +3282,8 @@ fn a_dial_failing_as_the_last_one_did_is_told_all_the_same() {
 /// A dialer is told its peer's path is degrading once nothing it sent has been acknowledged for four
 /// probe timeouts (hyper-quic's `PathDegrading`, quiche's rule; docs/transport.md §4ai), long before
 /// its idle timeout ends the connection, and progressing once the peer answers again; a path event
-/// the owner has not polled is taken away by the connection's close, which says more. Before it, an
+/// the owner has not polled stays through the connection's idle timeout, which says no more of the
+/// path than it did, and the close follows it (Amphora lane P14-5-fix-r4). Before it, an
 /// owner heard nothing of a peer that went until the idle timeout: focal's bus client kept sending
 /// to a leader killed with kill -9 for two minutes, while the group had elected another in a second
 /// (found by focal).
@@ -3325,7 +3326,7 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
         "{told:?}"
     );
     // Node 2 goes again, and node 1 polls nothing until the connection idles out: the path event
-    // that waited is taken away by the close.
+    // that waited stays, and the close follows it.
     net.b_dead = true;
     net.a.send_frame(2, 0, Kind::Append, b"two").unwrap();
     net.until(TURNS, |net| net.a.stats().connections == 0);
@@ -3333,11 +3334,14 @@ fn a_dialer_is_told_its_peers_path_degrading_long_before_its_idle_timeout() {
     assert!(
         matches!(
             told[..],
-            [Event::Closed {
-                peer: 2,
-                epoch: 1,
-                refusal: None
-            }]
+            [
+                Event::Degrading { peer: 2, epoch: 1 },
+                Event::Closed {
+                    peer: 2,
+                    epoch: 1,
+                    refusal: None
+                }
+            ]
         ),
         "{told:?}"
     );
@@ -3412,14 +3416,18 @@ fn a_restarted_endpoint_resets_what_its_last_run_held() {
         });
         let took = net.now - restarted;
         if reset {
+            // Reset with neither side closing it, the connection's path is told lost first.
             assert!(
                 matches!(
                     told[..],
-                    [Event::Closed {
-                        peer: 2,
-                        epoch: 1,
-                        ..
-                    }]
+                    [
+                        Event::Degrading { peer: 2, epoch: 1 },
+                        Event::Closed {
+                            peer: 2,
+                            epoch: 1,
+                            ..
+                        }
+                    ]
                 ),
                 "{told:?}"
             );
