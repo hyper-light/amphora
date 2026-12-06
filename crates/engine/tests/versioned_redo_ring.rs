@@ -888,3 +888,49 @@ fn a_vanishing_slope_takes_the_largest_cohort() {
         "the covariance never reached the overflow band"
     );
 }
+
+/// REV-W2-3B1 P3 #2, T-T1.3.1: append a burst of frames so the live span index grows, reclaim
+/// most of them so live entries drop below a quarter of capacity, then reclaim the rest; expect
+/// `heap_bytes()` to rise on the burst, contract on the partial reclaim while leaving the
+/// remaining frames intact on scan, return to the post-open baseline once empty, and accept
+/// later appends cleanly.
+#[test]
+fn reclaiming_a_burst_contracts_retained_heap_bytes_back_to_baseline() {
+    let disk = Counting::new(28);
+    let unit = 4096u64;
+    let geometry = RingGeometry::new(unit as usize, unit * 128).unwrap();
+    let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
+    let baseline = ring.heap_bytes();
+    assert_eq!(baseline, unit as usize);
+
+    for ts in 1..=100u64 {
+        ring.append(&disk, &payload(ts, 64), ts, ts).unwrap();
+    }
+    let peak = ring.heap_bytes();
+    assert!(
+        peak > baseline,
+        "burst of 100 frames must grow heap_bytes past baseline ({peak} <= {baseline})"
+    );
+
+    ring.reclaim_through(&disk, 90).unwrap();
+    let after_partial = ring.heap_bytes();
+    assert!(
+        after_partial < peak && after_partial > baseline,
+        "reclaiming 90/100 frames must contract spans without dropping below baseline: \
+         baseline={baseline}, partial={after_partial}, peak={peak}"
+    );
+    let scan = RedoRing::scan(&disk, RING, geometry).unwrap();
+    assert_eq!(ts_of(&scan.frames), (91..=100).collect::<Vec<u64>>());
+
+    ring.reclaim_through(&disk, 100).unwrap();
+    assert_eq!(
+        ring.heap_bytes(),
+        baseline,
+        "reclaiming every frame must contract spans back to post-open baseline"
+    );
+
+    let after = ring.append(&disk, &payload(101, 64), 101, 101).unwrap();
+    assert_eq!(after.generation, 1);
+    let scan = RedoRing::scan(&disk, RING, geometry).unwrap();
+    assert_eq!(ts_of(&scan.frames), vec![101]);
+}

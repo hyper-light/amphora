@@ -470,6 +470,15 @@ impl RedoRing {
             .ok_or(RingError::Overflow)
     }
 
+    /// Retained heap bytes of the live span index and write scratch buffer.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.spans
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Span>())
+            .saturating_add(self.scratch.capacity())
+    }
+
     /// Appends one frame of records `min_ts..=max_ts` and makes it durable before returning.
     /// Refuses with [`RingError::RingFull`], writing nothing, when the frame (and the wrap
     /// sentinel it needs) would overwrite any frame a checkpoint has not covered. With nothing
@@ -642,6 +651,7 @@ impl RedoRing {
             .ok_or(RingError::Overflow)?;
         self.store_tail(disk, new_tail, new_prev_hash)?;
         self.spans.drain(..freed_spans).for_each(drop);
+        contract_spans(&mut self.spans);
         Ok(freed)
     }
 
@@ -710,6 +720,21 @@ fn contract(scratch: &mut Vec<u8>, used: usize) {
         .is_some_and(|quarter| used < quarter)
     {
         scratch.shrink_to(capacity.checked_div(2).unwrap_or(capacity));
+    }
+}
+
+/// Contracts `spans` once live entries fill at most a quarter of its capacity: table
+/// contraction (Cormen et al., *Introduction to Algorithms*, 3rd ed., §17.4.2), amortized O(1),
+/// releasing heap capacity back to the allocator after a burst.
+fn contract_spans(spans: &mut VecDeque<Span>) {
+    let capacity = spans.capacity();
+    if capacity > 0
+        && spans
+            .len()
+            .checked_mul(4)
+            .is_some_and(|quarter| quarter <= capacity)
+    {
+        spans.shrink_to(spans.len().saturating_mul(2));
     }
 }
 

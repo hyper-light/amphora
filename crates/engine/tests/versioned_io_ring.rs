@@ -2403,7 +2403,15 @@ fn a_failed_write_sync_past_the_materialized_length_forces_full_metadata() {
 /// after each of those (a sync's success never clears a newer write of the same end).
 #[test]
 fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let state = FileSyncState::new_opened(0);
     state.record_materialized_range(1 << 20);
     let t0 = state.plan_full_metadata_barrier(1 << 20);
@@ -2412,26 +2420,35 @@ fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
     let done = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let mut checked = 0u64;
+    let mut cleared_at: Option<u64> = None;
     std::thread::scope(|scope| {
+        let _stop_main = StopOnDrop(&stop);
         scope.spawn(|| {
-            while !stop.load(Ordering::SeqCst) {
+            let _stop_writer = StopOnDrop(&stop);
+            while !stop.load(Ordering::Acquire) {
                 started.fetch_add(1, Ordering::SeqCst);
                 state.begin_unflushed_write(0, 4096).unwrap();
                 done.fetch_add(1, Ordering::SeqCst);
             }
         });
-        while checked < 10_000 {
+        while checked < 10_000 && !stop.load(Ordering::Acquire) {
             let (kind, token) = state.plan_sync_for_platform(false);
             let began_before = started.load(Ordering::SeqCst);
             state.on_barrier_succeeded(kind, token);
             if done.load(Ordering::SeqCst) > began_before {
                 checked += 1;
-                assert!(
-                    state.has_prior_unflushed_writes(),
-                    "a sync planned before a write cleared it"
-                );
+                if !state.has_prior_unflushed_writes() {
+                    cleared_at = Some(checked);
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
             }
         }
-        stop.store(true, Ordering::SeqCst);
+        stop.store(true, Ordering::Release);
     });
+    assert_eq!(cleared_at, None, "a sync planned before a write cleared it");
+    assert_eq!(
+        checked, 10_000,
+        "writer stopped before 10,000 checked syncs"
+    );
 }
