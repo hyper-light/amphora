@@ -338,7 +338,7 @@ mod sim {
 
 use amphora::transport::network;
 use amphora::transport::quic::{
-    self, Amphora, AuthRefusal, Class, Kind, Member, Members, Path, Role,
+    self, Amphora, AuthRefusal, Class, Kind, Member, Members, Path, Role, TcpRefusal,
 };
 use hyper_tls::HandshakeKind;
 use hyper_transport::tls::Tls;
@@ -1087,8 +1087,8 @@ fn s14_5_2_a_reconnect_resumes_in_one_round_trip_without_early_data() {
 }
 
 /// The TCP leg: node 1 dials node 2 over loopback in mutual TLS and asks `request`; node 2 answers
-/// it back, and each side hands its connection's configuration back. Returns the reply and how
-/// each side's handshake went, node 1's then node 2's.
+/// it back, and each side's connection ends. Returns the reply and how each side's handshake went,
+/// node 1's then node 2's.
 fn over_tcp(
     dialer: &network::Dialer,
     listener: &network::Listener,
@@ -1101,26 +1101,105 @@ fn over_tcp(
         let served = scope.spawn(|| {
             let (accepted, _) = socket.accept().unwrap();
             let mut stream = listener.accept(accepted, until).unwrap();
-            assert_eq!(stream.config.max_early_data_size, 0);
-            let kind = stream.conn.handshake_kind();
+            assert_eq!(stream.config().unwrap().max_early_data_size, 0);
+            let kind = stream.conn().unwrap().handshake_kind();
             let mut asked = vec![0u8; request.len()];
             stream.read_exact(&mut asked).unwrap();
             stream.write_all(&asked).unwrap();
             stream.flush().unwrap();
-            listener.finish(stream).unwrap();
             kind
         });
         let socket = std::net::TcpStream::connect(address).unwrap();
         let mut stream = dialer.connect(socket, &name(2), until).unwrap();
-        assert!(!stream.config.enable_early_data);
+        assert!(!stream.config().unwrap().enable_early_data);
         stream.write_all(request).unwrap();
         stream.flush().unwrap();
         let mut reply = vec![0u8; request.len()];
         stream.read_exact(&mut reply).unwrap();
-        let kind = stream.conn.handshake_kind();
-        dialer.finish(stream).unwrap();
+        let kind = stream.conn().unwrap().handshake_kind();
         (reply, [kind, served.join().unwrap()])
     })
+}
+
+fn io_refused(error: std::io::Error) -> TcpRefusal {
+    TcpRefusal::Connection(amphora_api::Refusal::Unavailable(error.to_string()))
+}
+
+/// What node 2's side of one TCP fallback connection came to: the peer and role its directory
+/// named, the kind and class of the message the peer opened, and how its handshake went; or the
+/// refusal, before any of the message's body was read.
+type Served = Result<((PeerId, Role), (Kind, Class), Option<HandshakeKind>), TcpRefusal>;
+
+/// What the dialer's side of one TCP fallback connection came to: the answer it read and how its
+/// handshake went, or its refusal.
+type Answered = Result<(Vec<u8>, Option<HandshakeKind>), TcpRefusal>;
+
+/// One TCP fallback connection through `dialer` (its directory `at_dialer`) to node 2's
+/// `listener` (its directory `at_two`), dialed as `peer`, opening a message of `kind` whose body is
+/// `request`, which node 2 answers back once it has received it. Returns what node 2 served, and
+/// the answer the dialer read with how its handshake went, or its refusal.
+fn tcp_message(
+    (dialer, at_dialer): (&quic::TcpDialer, &Members),
+    (listener, at_two): (&quic::TcpListener, &Members),
+    peer: PeerId,
+    kind: Kind,
+    request: &[u8],
+) -> (Served, Answered) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| -> Served {
+            let (accepted, _) = socket.accept().unwrap();
+            let mut peer = listener.accept(at_two, accepted, until)?;
+            assert_eq!(peer.stream().config().unwrap().max_early_data_size, 0);
+            let named = (peer.peer(), peer.role());
+            let handshake = peer.stream().conn().unwrap().handshake_kind();
+            let mut received = peer.receive()?;
+            let opened = (received.kind, received.class);
+            let mut asked = vec![0u8; request.len()];
+            received.read_exact(&mut asked).map_err(io_refused)?;
+            received.write_all(&asked).map_err(io_refused)?;
+            received.flush().map_err(io_refused)?;
+            Ok((named, opened, handshake))
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let dialed = (|| {
+            let mut peer = dialer.connect(at_dialer, socket, peer, until)?;
+            assert!(!peer.stream().config().unwrap().enable_early_data);
+            let handshake = peer.stream().conn().unwrap().handshake_kind();
+            let stream = peer.send(kind)?;
+            stream.write_all(request).map_err(io_refused)?;
+            stream.flush().map_err(io_refused)?;
+            let mut reply = vec![0u8; request.len()];
+            stream.read_exact(&mut reply).map_err(io_refused)?;
+            Ok((reply, handshake))
+        })();
+        (served.join().unwrap(), dialed)
+    })
+}
+
+/// [`tcp_message`] between two members, node 1 to node 2, of a query: the answer, and how each
+/// side's handshake went, node 1's then node 2's.
+fn over_fallback(
+    dialer: &quic::TcpDialer,
+    listener: &quic::TcpListener,
+    members: &Members,
+    request: &[u8],
+) -> (Vec<u8>, [Option<HandshakeKind>; 2]) {
+    let (served, dialed) = tcp_message(
+        (dialer, members),
+        (listener, members),
+        2,
+        Kind::Query,
+        request,
+    );
+    let ((named, opened, served), (reply, dialed)) = (served.unwrap(), dialed.unwrap());
+    assert_eq!(
+        (named, opened),
+        ((1, Role::Member), (Kind::Query, Class::Query))
+    );
+    (reply, [dialed, served])
 }
 
 /// S14.5.2 over the TCP fallback, do: node 1 dials node 2 twice through one dialer and one
@@ -1150,33 +1229,44 @@ fn s14_5_2_the_tcp_fallback_resumes_its_session_without_early_data() {
 #[test]
 fn s14_5_2_the_tcp_fallback_resumes_after_a_refused_handshake() {
     let two = Two::new();
+    let members = two.members(Role::Member);
     let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
     let listener = quic::tcp_listener(&two.network(2)).unwrap();
     let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
     assert_eq!(
-        over_tcp(&dialer, &listener, b"first"),
+        over_fallback(&dialer, &listener, &members, b"first"),
         (b"first".to_vec(), [full, full])
     );
     let other_dialer = two.network(1).dialer(b"amphora-other").unwrap();
     let other_listener = two.network(2).listener(b"amphora-other").unwrap();
-    for (dialing, listening) in [(&other_dialer, &listener), (&dialer, &other_listener)] {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = socket.local_addr().unwrap();
-        let until = Instant::now() + Duration::from_secs(120);
-        std::thread::scope(|scope| {
-            let refused = scope.spawn(|| {
-                let (accepted, _) = socket.accept().unwrap();
-                listening.accept(accepted, until).is_err()
-            });
-            let socket = std::net::TcpStream::connect(address).unwrap();
-            assert!(dialing.connect(socket, &name(2), until).is_err());
-            assert!(refused.join().unwrap());
-        });
-    }
+    let until = Instant::now() + Duration::from_secs(120);
+    refused_both_ways(
+        |accepted| listener.accept(&members, accepted, until).is_err(),
+        |socket| other_dialer.connect(socket, &name(2), until).is_err(),
+    );
+    refused_both_ways(
+        |accepted| other_listener.accept(accepted, until).is_err(),
+        |socket| dialer.connect(&members, socket, 2, until).is_err(),
+    );
     assert_eq!(
-        over_tcp(&dialer, &listener, b"second"),
+        over_fallback(&dialer, &listener, &members, b"second"),
         (b"second".to_vec(), [resumed, resumed])
     );
+}
+
+/// One loopback connection, `accept` given the accepted socket and `dial` the dialed one: that
+/// each side was refused.
+fn refused_both_ways(
+    accept: impl FnOnce(std::net::TcpStream) -> bool + Send,
+    dial: impl FnOnce(std::net::TcpStream) -> bool,
+) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let refused = scope.spawn(|| accept(socket.accept().unwrap().0));
+        assert!(dial(std::net::TcpStream::connect(address).unwrap()));
+        assert!(refused.join().unwrap());
+    });
 }
 
 /// Two connections from node 1 to node 2 through `dialer` and `listener`, the second dialed and
@@ -1184,8 +1274,9 @@ fn s14_5_2_the_tcp_fallback_resumes_after_a_refused_handshake() {
 /// configuration back: node 1 in the order it dialed, node 2 the other way. Returns how each
 /// connection's handshake went, node 1's then node 2's.
 fn overlapping(
-    dialer: &network::Dialer,
-    listener: &network::Listener,
+    dialer: &quic::TcpDialer,
+    listener: &quic::TcpListener,
+    members: &Members,
 ) -> [[Option<HandshakeKind>; 2]; 2] {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
@@ -1195,22 +1286,19 @@ fn overlapping(
             let open: Vec<_> = (0..2)
                 .map(|_| {
                     let (accepted, _) = socket.accept().unwrap();
-                    let mut stream = listener.accept(accepted, until).unwrap();
+                    let mut peer = listener.accept(members, accepted, until).unwrap();
+                    let mut received = peer.receive().unwrap();
                     let mut byte = [0u8; 1];
-                    stream.read_exact(&mut byte).unwrap();
-                    stream.write_all(&byte).unwrap();
-                    stream.flush().unwrap();
-                    stream
+                    received.read_exact(&mut byte).unwrap();
+                    received.write_all(&byte).unwrap();
+                    received.flush().unwrap();
+                    peer
                 })
                 .collect();
             let mut kinds: Vec<_> = open
                 .into_iter()
                 .rev()
-                .map(|stream| {
-                    let kind = stream.conn.handshake_kind();
-                    listener.finish(stream).unwrap();
-                    kind
-                })
+                .map(|peer| peer.stream().conn().unwrap().handshake_kind())
                 .collect();
             kinds.reverse();
             kinds
@@ -1218,22 +1306,19 @@ fn overlapping(
         let open: Vec<_> = (0..2u8)
             .map(|at| {
                 let socket = std::net::TcpStream::connect(address).unwrap();
-                let mut stream = dialer.connect(socket, &name(2), until).unwrap();
+                let mut peer = dialer.connect(members, socket, 2, until).unwrap();
+                let stream = peer.send(Kind::Query).unwrap();
                 stream.write_all(&[at]).unwrap();
                 stream.flush().unwrap();
                 let mut byte = [0u8; 1];
                 stream.read_exact(&mut byte).unwrap();
                 assert_eq!(byte, [at]);
-                stream
+                peer
             })
             .collect();
         let dialed: Vec<_> = open
             .into_iter()
-            .map(|stream| {
-                let kind = stream.conn.handshake_kind();
-                dialer.finish(stream).unwrap();
-                kind
-            })
+            .map(|peer| peer.stream().conn().unwrap().handshake_kind())
             .collect();
         let served = served.join().unwrap();
         [[dialed[0], served[0]], [dialed[1], served[1]]]
@@ -1248,15 +1333,16 @@ fn overlapping(
 #[test]
 fn s14_5_2_overlapping_tcp_fallback_dials_each_resume() {
     let two = Two::new();
+    let members = two.members(Role::Member);
     let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
     let listener = quic::tcp_listener(&two.network(2)).unwrap();
     let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
     assert_eq!(
-        overlapping(&dialer, &listener),
+        overlapping(&dialer, &listener, &members),
         [[full, full], [full, full]]
     );
     assert_eq!(
-        overlapping(&dialer, &listener),
+        overlapping(&dialer, &listener, &members),
         [[resumed, resumed], [resumed, resumed]]
     );
 }
@@ -1310,12 +1396,12 @@ impl Write for Recorded {
     }
 }
 
-/// One dial of `client` to `listener`, `request` echoed; the client's early data writer asked for
-/// first. Returns whether early data could be written, how the handshake went at the client and
-/// at the listener, and every byte the client sent.
+/// One dial of `client` to `listener` (its directory `members`), a query of `request` echoed;
+/// the client's early data writer asked for first. Returns whether early data could be written,
+/// how the handshake went at the client and at the listener, and every byte the client sent.
 fn early_dial(
     client: &mut hyper_tls::ClientConfig,
-    listener: &network::Listener,
+    (listener, members): (&quic::TcpListener, &Members),
     request: &[u8],
 ) -> (bool, [Option<HandshakeKind>; 2], Vec<u8>) {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1324,14 +1410,13 @@ fn early_dial(
     std::thread::scope(|scope| {
         let served = scope.spawn(|| {
             let (accepted, _) = socket.accept().unwrap();
-            let mut stream = listener.accept(accepted, until).unwrap();
+            let mut peer = listener.accept(members, accepted, until).unwrap();
+            let mut received = peer.receive().unwrap();
             let mut asked = vec![0u8; request.len()];
-            stream.read_exact(&mut asked).unwrap();
-            stream.write_all(&asked).unwrap();
-            stream.flush().unwrap();
-            let kind = stream.conn.handshake_kind();
-            listener.finish(stream).unwrap();
-            kind
+            received.read_exact(&mut asked).unwrap();
+            received.write_all(&asked).unwrap();
+            received.flush().unwrap();
+            peer.stream().conn().unwrap().handshake_kind()
         });
         let socket = Recorded {
             socket: std::net::TcpStream::connect(address).unwrap(),
@@ -1341,6 +1426,9 @@ fn early_dial(
         let mut conn = hyper_tls::ClientConnection::new(client, server).unwrap();
         let early = conn.early_data().is_some();
         let mut stream = hyper_tls::StreamOwned::new(conn, &mut *client, socket);
+        stream
+            .write_all(&Amphora::kind_code(Kind::Query).to_be_bytes())
+            .unwrap();
         stream.write_all(request).unwrap();
         stream.flush().unwrap();
         let mut reply = vec![0u8; request.len()];
@@ -1362,11 +1450,12 @@ fn early_dial(
 fn s14_5_2_a_replayed_resumption_is_refused_and_its_request_never_read() {
     let two = Two::new();
     let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let members = two.members(Role::Member);
     let mut client = early_data_client(&two);
     let (full, resumed) = (Some(HandshakeKind::Full), Some(HandshakeKind::Resumed));
-    let (early, kinds, _) = early_dial(&mut client, &listener, b"first");
+    let (early, kinds, _) = early_dial(&mut client, (&listener, &members), b"first");
     assert_eq!((early, kinds), (false, [full, full]));
-    let (early, kinds, sent) = early_dial(&mut client, &listener, b"second");
+    let (early, kinds, sent) = early_dial(&mut client, (&listener, &members), b"second");
     assert_eq!((early, kinds), (false, [resumed, resumed]));
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
@@ -1374,7 +1463,7 @@ fn s14_5_2_a_replayed_resumption_is_refused_and_its_request_never_read() {
     std::thread::scope(|scope| {
         let replayed = scope.spawn(|| {
             let (accepted, _) = socket.accept().unwrap();
-            listener.accept(accepted, until).map(|_| ())
+            listener.accept(&members, accepted, until).map(|_| ())
         });
         let mut attacker = std::net::TcpStream::connect(address).unwrap();
         // The listener may close before every recorded byte is in: what it took is the replay.
@@ -1393,91 +1482,82 @@ fn tcp_credentials((certificate, key): &(Vec<u8>, Vec<u8>), root: &[u8]) -> netw
     }
 }
 
-/// One TCP fallback connection, `dialing` to `listening` whose certificate names `server`, a byte
-/// echoed: who the listener's directory says the dialer is, and the role the dialer's directory
-/// gives the peer it reached, dialed as `dialed`.
-fn tcp_identified(
-    dialing: &network::Credentials,
-    listening: &network::Credentials,
-    server: &str,
-    (at_listener, at_dialer): (&mut Members, &mut Members),
-    dialed: PeerId,
-) -> (
-    Result<(PeerId, Role), AuthRefusal>,
-    Result<Role, AuthRefusal>,
-) {
-    let listener = quic::tcp_listener(listening).unwrap();
-    let dialer = quic::tcp_dialer(dialing).unwrap();
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    let until = Instant::now() + Duration::from_secs(120);
-    std::thread::scope(|scope| {
-        let accepted = scope.spawn(|| {
-            let (accepted, _) = socket.accept().unwrap();
-            let mut stream = listener.accept(accepted, until).unwrap();
-            let named = at_listener.accepted(&stream);
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).unwrap();
-            stream.write_all(&byte).unwrap();
-            stream.flush().unwrap();
-            named
-        });
-        let socket = std::net::TcpStream::connect(address).unwrap();
-        let mut stream = dialer.connect(socket, server, until).unwrap();
-        stream.write_all(&[7]).unwrap();
-        stream.flush().unwrap();
-        let mut byte = [0u8; 1];
-        stream.read_exact(&mut byte).unwrap();
-        let reached = at_dialer.dialed(&stream, dialed);
-        (accepted.join().unwrap(), reached)
-    })
-}
-
-/// S14.5.3 and S14.5.4 on the TCP fallback, do: node 1, which node 2's directory names a gateway,
-/// dials node 2 over TCP; a node the authority certified but no directory names dials node 2; and
-/// node 1 dials node 2 as if it were node 3. Expect: every TLS handshake completes (the authority
-/// signed each certificate), and node 2's directory holds each dialer as QUIC's admission would:
-/// node 1 is a gateway, refused a vote (`AuthRefusal::RoleNotAuthorized`) and served a query at
-/// P1; the stranger is refused `AuthRefusal::UnknownPeer`; and node 1 reaches node 2 as a member,
-/// but not as node 3, whose certificate it does not hold (`AuthRefusal::UnknownPeer`).
+/// S14.5.3 and S14.5.4 on the TCP fallback, REV-P14-5-R2 #3, do: node 1, which node 2's directory
+/// names a gateway, opens a vote to node 2, then a query; a node the authority certified but node
+/// 2's directory does not name dials node 2 and opens a query; node 1 dials node 2 as node 3, whom
+/// its directory does not name; node 1 dials node 2 under a directory whose certificate for node 2
+/// has been rotated away from the one node 2 still presents; then node 1 opens a query again.
+/// Expect: node 2's directory holds each dialer as QUIC's admission would, before a byte of any
+/// message body is read: the gateway's vote is refused `AuthRefusal::RoleNotAuthorized` and never
+/// answered, its query served at P1 and answered; the stranger is refused
+/// `AuthRefusal::UnknownPeer` at node 2's accept and its query never answered; node 3 and the
+/// rotated certificate are refused `AuthRefusal::UnknownPeer` at node 1's dial; and no refusal
+/// costs a session: the last query resumes at both ends.
 #[test]
 fn s14_5_4_the_tcp_fallback_holds_each_peer_to_the_directory() {
     let two = Two::new();
     let stranger = tcp_credentials(&two.pki.issue(&name(3)), &two.pki.root);
-    let (mut at_one, mut at_two) = (two.members(Role::Member), two.members(Role::Gateway));
-    let (named, reached) = tcp_identified(
-        &two.network(1),
-        &two.network(2),
-        &name(2),
-        (&mut at_two, &mut at_one),
-        2,
-    );
-    assert_eq!(named, Ok((1, Role::Gateway)));
-    assert_eq!(reached, Ok(Role::Member));
+    let (at_one, at_two) = (two.members(Role::Member), two.members(Role::Gateway));
+    let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let message = |(dialer, at_dialer), peer, kind| {
+        tcp_message((dialer, at_dialer), (&listener, &at_two), peer, kind, b"m")
+    };
+    let resumed = Some(HandshakeKind::Resumed);
+
+    let (served, dialed) = message((&dialer, &at_one), 2, Kind::Vote);
     assert_eq!(
-        quic::authorize(Kind::Vote, Role::Gateway),
-        Err(AuthRefusal::RoleNotAuthorized)
+        served,
+        Err(TcpRefusal::Auth(AuthRefusal::RoleNotAuthorized))
     );
+    assert!(dialed.is_err(), "a refused vote was answered: {dialed:?}");
+
+    let (served, dialed) = message((&dialer, &at_one), 2, Kind::Query);
     assert_eq!(
-        quic::authorize(Kind::Query, Role::Gateway),
-        Ok(Class::Query)
+        served,
+        Ok(((1, Role::Gateway), (Kind::Query, Class::Query), resumed))
     );
-    let (named, _) = tcp_identified(
-        &stranger,
-        &two.network(2),
-        &name(2),
-        (&mut at_two, &mut at_one),
-        2,
+    assert_eq!(dialed, Ok((b"m".to_vec(), resumed)));
+
+    let strange = quic::tcp_dialer(&stranger).unwrap();
+    let (served, dialed) = message((&strange, &at_one), 2, Kind::Query);
+    assert_eq!(served, Err(TcpRefusal::Auth(AuthRefusal::UnknownPeer)));
+    assert!(
+        dialed.is_err(),
+        "a stranger's query was answered: {dialed:?}"
     );
-    assert_eq!(named, Err(AuthRefusal::UnknownPeer));
-    let (_, reached) = tcp_identified(
-        &two.network(1),
-        &two.network(2),
-        &name(2),
-        (&mut at_two, &mut at_one),
-        3,
+
+    let (served, dialed) = message((&dialer, &at_one), 3, Kind::Query);
+    assert!(
+        matches!(served, Err(TcpRefusal::Connection(_))),
+        "{served:?}"
     );
-    assert_eq!(reached, Err(AuthRefusal::UnknownPeer));
+    assert_eq!(dialed, Err(TcpRefusal::Auth(AuthRefusal::UnknownPeer)));
+
+    let rotated = Members::new([
+        Member {
+            certificate: two.one.0.clone(),
+            peer: 1,
+            role: Role::Member,
+            name: name(1),
+        },
+        Member {
+            certificate: two.pki.issue(&name(2)).0,
+            peer: 2,
+            role: Role::Member,
+            name: name(2),
+        },
+    ])
+    .unwrap();
+    let (_, dialed) = message((&dialer, &rotated), 2, Kind::Query);
+    assert_eq!(dialed, Err(TcpRefusal::Auth(AuthRefusal::UnknownPeer)));
+
+    let (served, dialed) = message((&dialer, &at_one), 2, Kind::Query);
+    assert_eq!(
+        served,
+        Ok(((1, Role::Gateway), (Kind::Query, Class::Query), resumed))
+    );
+    assert_eq!(dialed, Ok((b"m".to_vec(), resumed)));
 }
 
 /// S14.5.4, do: a node the authority certified but node 2's directory does not name connects to
@@ -1589,9 +1669,22 @@ fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
     );
     assert_eq!(server.answered, 3, "each acknowledged vote served once");
 
-    let dialer = two.network(1).dialer(b"amphora-test").unwrap();
-    let listener = two.network(2).listener(b"amphora-test").unwrap();
-    assert_eq!(over_tcp(&dialer, &listener, b"vote 4").0, b"vote 4");
+    let members = two.members(Role::Member);
+    let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let (served, dialed) = tcp_message(
+        (&dialer, &members),
+        (&listener, &members),
+        2,
+        Kind::Vote,
+        b"vote 4",
+    );
+    let (named, opened, _) = served.unwrap();
+    assert_eq!(
+        (named, opened),
+        ((1, Role::Member), (Kind::Vote, Class::Control))
+    );
+    assert_eq!(dialed.unwrap().0, b"vote 4");
 
     let now = start();
     let mut net = Net::new(

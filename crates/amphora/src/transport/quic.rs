@@ -17,7 +17,7 @@ use hyper_transport::{
     Refusal,
 };
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A class of message between nodes, most urgent first (DISTRIBUTED.md item 14.5, P0 to P3):
 /// hyper-transport serves a lower class before a higher one and keeps a credit reserve for the
@@ -246,20 +246,26 @@ impl Members {
     /// The peer a TCP fallback connection this node accepted is from, and its role, by the rule
     /// QUIC's connections are admitted by ([`Members::admit`]); TLS verified its certificate under
     /// the roots, and the directory decides who holds it.
-    pub fn accepted(&mut self, accepted: &Accepted) -> Result<(PeerId, Role), AuthRefusal> {
+    fn accepted(&self, accepted: &Accepted) -> Result<(PeerId, Role), AuthRefusal> {
+        let conn = accepted.conn().ok();
         self.admit(&Authenticated {
-            certificate: leaf(accepted.conn.peer_certificates()),
-            protocol: accepted.conn.alpn_protocol().unwrap_or_default(),
+            certificate: leaf(conn.and_then(|conn| conn.peer_certificates())),
+            protocol: conn
+                .and_then(|conn| conn.alpn_protocol())
+                .unwrap_or_default(),
             dialed: None,
         })
     }
 
     /// The role of the peer a TCP fallback connection this node dialed reached: the directory must
     /// name its certificate as `peer`, the one dialed ([`Members::admit`]).
-    pub fn dialed(&mut self, dialed: &Dialed, peer: PeerId) -> Result<Role, AuthRefusal> {
+    fn dialed(&self, dialed: &Dialed, peer: PeerId) -> Result<Role, AuthRefusal> {
+        let conn = dialed.conn().ok();
         self.admit(&Authenticated {
-            certificate: leaf(dialed.conn.peer_certificates()),
-            protocol: dialed.conn.alpn_protocol().unwrap_or_default(),
+            certificate: leaf(conn.and_then(|conn| conn.peer_certificates())),
+            protocol: conn
+                .and_then(|conn| conn.alpn_protocol())
+                .unwrap_or_default(),
             dialed: Some(peer),
         })
         .map(|(_, role)| role)
@@ -268,10 +274,19 @@ impl Members {
     /// A connection's peer and role as hyper-transport admits a QUIC connection (its
     /// `endpoint.rs`: [`Directory::identify`], then a dialed connection only as the peer dialed),
     /// or [`AuthRefusal::UnknownPeer`]: one rule for both paths.
-    fn admit(&mut self, authenticated: &Authenticated<'_>) -> Result<(PeerId, Role), AuthRefusal> {
-        self.identify(authenticated)
+    fn admit(&self, authenticated: &Authenticated<'_>) -> Result<(PeerId, Role), AuthRefusal> {
+        self.holder(authenticated)
             .filter(|(peer, _)| authenticated.dialed.is_none_or(|dialed| dialed == *peer))
             .ok_or(AuthRefusal::UnknownPeer)
+    }
+
+    /// The member holding the certificate, for a connection on the transport's protocol alone: a
+    /// peer that agreed another protocol with this node's TLS names no member here.
+    fn holder(&self, authenticated: &Authenticated<'_>) -> Option<(PeerId, Role)> {
+        if authenticated.protocol != TRANSPORT_ALPN {
+            return None;
+        }
+        self.by_certificate.get(authenticated.certificate?).copied()
     }
 }
 
@@ -286,27 +301,172 @@ pub fn authorize(kind: Kind, role: Role) -> Result<Class, AuthRefusal> {
     Amphora::class_of(kind, role).ok_or(AuthRefusal::RoleNotAuthorized)
 }
 
-/// The TCP fallback's listening side ([`Path::Tcp`]): mutual TLS on the transport's own protocol
-/// name (hyper-transport's `tls::ALPN`), the one [`Members`] names QUIC's peers under.
-pub fn tcp_listener(credentials: &Credentials) -> Result<Listener, amphora_api::Refusal> {
-    credentials.listener(TRANSPORT_ALPN)
+/// Why the TCP fallback refused a connection or a message.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TcpRefusal {
+    /// The socket or the TLS handshake failed, or TLS refused the peer's certificate.
+    #[error("the TCP fallback's connection: {0:?}")]
+    Connection(amphora_api::Refusal),
+    /// The directory names no member holding the peer's certificate, or the peer may not send
+    /// the kind it opened.
+    #[error(transparent)]
+    Auth(#[from] AuthRefusal),
+    /// A message opened with a code that names no kind ([`Amphora::kind_of`]).
+    #[error("a message opened with kind code {0}, which names no kind")]
+    UnknownKind(u16),
 }
 
-/// The TCP fallback's dialing side ([`tcp_listener`]).
-pub fn tcp_dialer(credentials: &Credentials) -> Result<Dialer, amphora_api::Refusal> {
-    credentials.dialer(TRANSPORT_ALPN)
+fn io_refusal(error: std::io::Error) -> TcpRefusal {
+    TcpRefusal::Connection(match error.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            amphora_api::Refusal::Timeout
+        }
+        _ => amphora_api::Refusal::Unavailable(error.to_string()),
+    })
+}
+
+/// The TCP fallback's listening side ([`Path::Tcp`]): mutual TLS on the transport's own protocol
+/// name (hyper-transport's `tls::ALPN`), a connection kept only from a peer the directory names.
+pub struct TcpListener(Listener);
+
+/// The TCP fallback's dialing side ([`TcpListener`]).
+pub struct TcpDialer(Dialer);
+
+/// The TCP fallback's listening side for `credentials`.
+pub fn tcp_listener(credentials: &Credentials) -> Result<TcpListener, amphora_api::Refusal> {
+    credentials.listener(TRANSPORT_ALPN).map(TcpListener)
+}
+
+/// The TCP fallback's dialing side for `credentials`.
+pub fn tcp_dialer(credentials: &Credentials) -> Result<TcpDialer, amphora_api::Refusal> {
+    credentials.dialer(TRANSPORT_ALPN).map(TcpDialer)
+}
+
+impl TcpListener {
+    /// `socket`, accepted, inside mutual TLS by `until`, from the peer `members` names holding
+    /// its certificate, by the rule QUIC's connections are admitted by: a peer the directory
+    /// does not name is refused [`AuthRefusal::UnknownPeer`] before a byte of its is read, and
+    /// its connection's configuration goes back to the listener.
+    pub fn accept(
+        &self,
+        members: &Members,
+        socket: std::net::TcpStream,
+        until: Instant,
+    ) -> Result<TcpPeer<Accepted>, TcpRefusal> {
+        let stream = self
+            .0
+            .accept(socket, until)
+            .map_err(TcpRefusal::Connection)?;
+        let (peer, role) = members.accepted(&stream)?;
+        Ok(TcpPeer { stream, peer, role })
+    }
+}
+
+impl TcpDialer {
+    /// `socket`, connected to `peer`, inside mutual TLS by `until`: the server's certificate
+    /// verified as naming `peer`'s name in `members` and held by `peer` there, as QUIC dials.
+    /// A peer `members` does not name is refused [`AuthRefusal::UnknownPeer`] before the
+    /// handshake.
+    pub fn connect(
+        &self,
+        members: &Members,
+        socket: std::net::TcpStream,
+        peer: PeerId,
+        until: Instant,
+    ) -> Result<TcpPeer<Dialed>, TcpRefusal> {
+        let server = members.server_name(peer).ok_or(AuthRefusal::UnknownPeer)?;
+        let stream = self
+            .0
+            .connect(socket, server, until)
+            .map_err(TcpRefusal::Connection)?;
+        let role = members.dialed(&stream, peer)?;
+        Ok(TcpPeer { stream, peer, role })
+    }
+}
+
+/// A TCP fallback connection to a peer the directory named at its handshake, with the role it
+/// gave it. A message opens with its kind's wire code ([`Amphora::kind_code`], two bytes
+/// big-endian, as QUIC's head carries it); its body follows, as long as its class's frame bound
+/// at most ([`Amphora::frame_bound`]).
+pub struct TcpPeer<S> {
+    stream: S,
+    peer: PeerId,
+    role: Role,
+}
+
+impl<S> TcpPeer<S> {
+    /// The peer, as the directory names its certificate.
+    pub fn peer(&self) -> PeerId {
+        self.peer
+    }
+
+    /// The peer's role, as the directory names its certificate.
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    /// The connection, for how its handshake went.
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
+}
+
+impl<S: std::io::Read + std::io::Write> TcpPeer<S> {
+    /// Opens a message of `kind` to the peer: the stream its body is written to and its answer
+    /// read from.
+    pub fn send(&mut self, kind: Kind) -> Result<&mut S, TcpRefusal> {
+        self.stream
+            .write_all(&Amphora::kind_code(kind).to_be_bytes())
+            .map_err(io_refusal)?;
+        Ok(&mut self.stream)
+    }
+
+    /// The next message the peer opens, its kind authorized for the peer's role ([`authorize`])
+    /// before a byte of its body is read: a kind the role may not send is refused
+    /// [`AuthRefusal::RoleNotAuthorized`], as QUIC's receiver refuses it.
+    pub fn receive(&mut self) -> Result<Received<'_, S>, TcpRefusal> {
+        let mut code = [0u8; 2];
+        self.stream.read_exact(&mut code).map_err(io_refusal)?;
+        let code = u16::from_be_bytes(code);
+        let kind = Amphora::kind_of(code).ok_or(TcpRefusal::UnknownKind(code))?;
+        let class = authorize(kind, self.role)?;
+        Ok(Received {
+            kind,
+            class,
+            body: std::io::Read::take(&mut self.stream, Amphora::frame_bound(class)),
+        })
+    }
+}
+
+/// A message a TCP fallback peer opened, authorized: its kind, the class it is served in, and
+/// its body, read up to its class's frame bound, with the stream it is answered on.
+pub struct Received<'a, S> {
+    pub kind: Kind,
+    pub class: Class,
+    body: std::io::Take<&'a mut S>,
+}
+
+impl<S: std::io::Read> std::io::Read for Received<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.body.read(buf)
+    }
+}
+
+impl<S: std::io::Write> std::io::Write for Received<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.body.get_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.body.get_mut().flush()
+    }
 }
 
 impl Directory for Members {
     type Role = Role;
 
-    /// The member holding the certificate, for a connection on the transport's protocol alone: a
-    /// peer that agreed another protocol with this node's TLS names no member here.
     fn identify(&mut self, authenticated: &Authenticated<'_>) -> Option<(PeerId, Role)> {
-        if authenticated.protocol != TRANSPORT_ALPN {
-            return None;
-        }
-        self.by_certificate.get(authenticated.certificate?).copied()
+        self.holder(authenticated)
     }
 
     fn server_name(&self, peer: PeerId) -> Option<&str> {
@@ -587,6 +747,80 @@ mod tests {
             authorize(Kind::Vote, Role::Gateway),
             Err(AuthRefusal::RoleNotAuthorized)
         );
+    }
+
+    /// REV-P14-5-R2 #3 and #6, do: a node the authority certified but node 2's directory does
+    /// not name dials node 2's TCP fallback and opens a query; then node 1, a member, does three
+    /// times in turn, each connection dropped once its query is answered. Expect: the stranger
+    /// refused `UnknownPeer` and its query never answered; node 1 answered each time; and neither
+    /// node 2's listener nor node 1's dialer ever built a configuration past its first, the
+    /// refused connection's having come back to the listener.
+    #[test]
+    fn a_refused_tcp_fallback_peer_costs_its_side_no_configuration() {
+        use std::io::{Read, Write};
+        let pki = crate::transport::network::Pki::new();
+        let (one, two, three) = (
+            pki.credentials("node-1"),
+            pki.credentials("node-2"),
+            pki.credentials("node-3"),
+        );
+        let named = |credentials: &Credentials, peer| Member {
+            certificate: credentials.chain.first().unwrap().to_vec(),
+            peer,
+            role: Role::Member,
+            name: format!("node-{peer}"),
+        };
+        let members = Members::new([named(&one, 1), named(&two, 2)]).unwrap();
+        let listener = tcp_listener(&two).unwrap();
+        let (dialer, stranger) = (tcp_dialer(&one).unwrap(), tcp_dialer(&three).unwrap());
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let until = || Instant::now() + Duration::from_secs(60);
+        let ask = |dialing: &TcpDialer| -> Result<u8, TcpRefusal> {
+            let socket = std::net::TcpStream::connect(address).unwrap();
+            let mut peer = dialing.connect(&members, socket, 2, until())?;
+            let stream = peer.send(Kind::Query)?;
+            let io = |e: std::io::Error| {
+                TcpRefusal::Connection(amphora_api::Refusal::Unavailable(e.to_string()))
+            };
+            stream.write_all(&[7]).map_err(io)?;
+            stream.flush().map_err(io)?;
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).map_err(io)?;
+            Ok(byte[0])
+        };
+        let served = std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                (0..4)
+                    .map(|_| -> Result<PeerId, TcpRefusal> {
+                        let (accepted, _) = socket.accept().unwrap();
+                        let mut peer = listener.accept(&members, accepted, until())?;
+                        let mut received = peer.receive()?;
+                        let mut byte = [0u8; 1];
+                        received.read_exact(&mut byte).unwrap();
+                        received.write_all(&byte).unwrap();
+                        received.flush().unwrap();
+                        Ok(peer.peer())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert!(ask(&stranger).is_err());
+            for _ in 0..3 {
+                assert_eq!(ask(&dialer), Ok(7));
+            }
+            served.join().unwrap()
+        });
+        assert_eq!(
+            served,
+            vec![
+                Err(TcpRefusal::Auth(AuthRefusal::UnknownPeer)),
+                Ok(1),
+                Ok(1),
+                Ok(1)
+            ]
+        );
+        assert_eq!(listener.0.configurations_built(), Ok(1));
+        assert_eq!(dialer.0.configurations_built(), Ok(1));
     }
 
     /// S14.5.3: only a path that answered nothing moves a peer to TCP; a refusal moves nothing.

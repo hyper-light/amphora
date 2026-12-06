@@ -3716,4 +3716,92 @@ mod tests {
             got.len()
         );
     }
+
+    /// A member's keys holding mutual TLS for `name` under `pki`, as `Keys::from_tls_files`
+    /// makes them from its files.
+    fn tls_keys(pki: &crate::transport::network::Pki, name: &str) -> Keys {
+        let credentials = pki.credentials(name);
+        Keys {
+            secret: b"0123456789abcdef0123456789abcdef".to_vec(),
+            tls: Some(Arc::new(Renewable {
+                files: TlsFiles {
+                    cert: "/c".into(),
+                    key: "/k".into(),
+                    roots: "/r".into(),
+                },
+                generation: AtomicU64::new(0),
+                now: std::sync::RwLock::new(Arc::new(Tls {
+                    listener: credentials.listener(ALPN).unwrap(),
+                    dialer: credentials.dialer(ALPN).unwrap(),
+                })),
+            })),
+        }
+    }
+
+    fn handshake_kind(link: &Link) -> Option<hyper_tls::HandshakeKind> {
+        match link {
+            Link::Plain(_) => None,
+            Link::Accepted(s) => s.conn().unwrap().handshake_kind(),
+            Link::Dialed(s) => s.conn().unwrap().handshake_kind(),
+        }
+    }
+
+    /// REV-P14-5-R2 #6, do: member 2 dials member 1 three times in turn over mutual TLS
+    /// (`Keys::dialed`, `Keys::accepted`), a byte echoed on each link, and each side drops its
+    /// link as a connection's end does, handing nothing back by hand. Expect: the first link's
+    /// handshakes are full and each later one resumes at both ends, its TLS 1.3 session kept; and
+    /// neither side ever built a configuration past its first.
+    #[test]
+    fn a_dropped_links_tls_configuration_comes_back_with_its_sessions() {
+        let pki = crate::transport::network::Pki::new();
+        let (accepting, dialing) = (tls_keys(&pki, "member-1"), tls_keys(&pki, "member-2"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let until = || Instant::now() + Duration::from_secs(60);
+        let (accepted, dialed) = std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                (0..3)
+                    .map(|_| {
+                        let (s, _) = listener.accept().unwrap();
+                        let mut link = accepting.accepted(s, until()).unwrap();
+                        let mut byte = [0u8; 1];
+                        link.read_exact(&mut byte).unwrap();
+                        link.write_all(&byte).unwrap();
+                        link.flush().unwrap();
+                        handshake_kind(&link)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let dialed: Vec<_> = (0..3)
+                .map(|_| {
+                    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                    let mut link = dialing
+                        .dialed(s, &format!("member-1:{port}"), until())
+                        .unwrap();
+                    link.write_all(&[7]).unwrap();
+                    link.flush().unwrap();
+                    let mut byte = [0u8; 1];
+                    link.read_exact(&mut byte).unwrap();
+                    assert_eq!(byte, [7]);
+                    handshake_kind(&link)
+                })
+                .collect();
+            (served.join().unwrap(), dialed)
+        });
+        let (full, resumed) = (
+            Some(hyper_tls::HandshakeKind::Full),
+            Some(hyper_tls::HandshakeKind::Resumed),
+        );
+        assert_eq!(accepted, vec![full, resumed, resumed]);
+        assert_eq!(dialed, vec![full, resumed, resumed]);
+        let built = |keys: &Keys| {
+            let tls = keys.tls.as_ref().unwrap().now().unwrap();
+            (
+                tls.listener.configurations_built().unwrap(),
+                tls.dialer.configurations_built().unwrap(),
+            )
+        };
+        assert_eq!(built(&accepting), (1, 1));
+        assert_eq!(built(&dialing), (1, 1));
+    }
 }

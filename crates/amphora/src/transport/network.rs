@@ -192,17 +192,17 @@ impl StoresServerSessions for Shared {
     }
 }
 
-/// The TLS configurations one side's finished connections handed back, each for a later
-/// connection: a connection holds its configuration mutably until it finishes, and building one
-/// parses the side's key and builds its verifier. A dial resumes in one round trip, its handshake
-/// without the certificate chain, with the tickets of the configuration it takes, and a listener
-/// resumes any ticket it issued ([`Shared`]), so connections made at once each resume once their
-/// side has had as many at once before. A connection builds a configuration only when none is
-/// kept, so a side keeps no more than it ever had connections at once, each holding a descriptor
-/// of the process's budget; one handed back past the count the side built (another side's) is
-/// dropped. A connection refused, at its handshake or after it, hands its configuration back too.
-/// Early data stays off in every configuration (`max_early_data_size` 0), so a resumed session
-/// replays nothing.
+/// The TLS configurations one side's ended connections handed back, each for a later
+/// connection: a connection holds its configuration mutably until it ends ([`Mutual`]), and
+/// building one parses the side's key and builds its verifier. A dial resumes in one round trip,
+/// its handshake without the certificate chain, with the tickets of the configuration it takes,
+/// and a listener resumes any ticket it issued ([`Shared`]), so connections made at once each
+/// resume once their side has had as many at once before. Every connection hands its
+/// configuration back when it ends, however it ends, and a configuration is built only when none
+/// is kept, that is when every one built is with an open connection: so `built` never passes the
+/// most connections the side has had open at once, each holding a descriptor of the process's
+/// budget, and `kept` never passes `built`. Early data stays off in every configuration
+/// (`max_early_data_size` 0), so a resumed session replays nothing.
 struct Spare<T>(Mutex<Configs<T>>);
 
 struct Configs<T> {
@@ -239,31 +239,125 @@ impl<T> Spare<T> {
         Ok(config)
     }
 
-    /// Keeps `config`, a refused connection's, for a later connection, and gives `refusal`:
-    /// a refused handshake leaves its side's sessions as they were, so they still resume. The
-    /// refusal is the connection's outcome whatever keeping came to ([`Spare::handed_back`]).
+    /// Keeps `config`, one whose connection could not be made, for a later connection, and gives
+    /// `refusal`, the connection's outcome whatever keeping came to ([`Spare::handed_back`]).
     fn kept<R>(&self, config: T, refusal: Refusal) -> Result<R, Refusal> {
-        self.handed_back(self.keep(config));
+        self.handed_back(config);
         Err(refusal)
     }
 
-    /// What handing a connection's configuration back came to, told and never the connection's
-    /// outcome: a completed answer, or the connection's own refusal (`Error::UnknownOutcome`
-    /// among them), is its caller's to act on. Keeping fails only on the configurations' lock
-    /// poisoned, which refuses the side's next connection at its take.
-    fn handed_back(&self, kept: Result<(), Refusal>) {
-        if let Err(error) = kept {
+    /// Keeps `config`, an ended connection's, for a later connection. What keeping came to is
+    /// told and never the connection's outcome: a completed answer, or the connection's own
+    /// refusal (`Error::UnknownOutcome` among them), is its caller's to act on. Keeping fails
+    /// only on the configurations' lock poisoned, which refuses the side's next connection at its
+    /// take.
+    fn handed_back(&self, config: T) {
+        if let Err(error) = self.keep(config) {
             tracing::warn!(target: "amphora.transport", event = "configuration_not_kept", %error);
         }
     }
 
-    /// Keeps `config`, a finished connection's, for a later connection.
     fn keep(&self, config: T) -> Result<(), Refusal> {
         let mut configs = self.configs()?;
         if configs.kept.len() < configs.built {
             configs.kept.push(config);
         }
         Ok(())
+    }
+}
+
+/// A connection inside mutual TLS ([`Listener::accept`], [`Dialer::connect`]): its TLS
+/// connection `C`, its configuration `F` and its socket. However it ends (finished, refused
+/// after its handshake, or dropped by its owner), it hands its configuration and the sessions
+/// that holds back to its side ([`Spare`]), so the side's next connection resumes and builds
+/// nothing.
+pub struct Mutual<C, F> {
+    /// Empty only once the connection has ended, inside its `Drop`.
+    stream: Option<StreamOwned<C, Stream, F>>,
+    spare: Arc<Spare<F>>,
+}
+
+/// An accepted connection inside mutual TLS ([`Listener::accept`]).
+pub type Accepted = Mutual<ServerConnection, ServerConfig>;
+
+/// A dialed connection inside mutual TLS ([`Dialer::connect`]).
+pub type Dialed = Mutual<ClientConnection, ClientConfig>;
+
+fn ended() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotConnected,
+        "the mutual TLS connection has ended",
+    )
+}
+
+impl<C, F> Mutual<C, F> {
+    fn new(stream: StreamOwned<C, Stream, F>, spare: &Arc<Spare<F>>) -> Self {
+        Self {
+            stream: Some(stream),
+            spare: Arc::clone(spare),
+        }
+    }
+
+    fn stream(&mut self) -> std::io::Result<&mut StreamOwned<C, Stream, F>> {
+        self.stream.as_mut().ok_or_else(ended)
+    }
+
+    /// The TLS connection: its peer's certificates, its protocol, how its handshake went.
+    pub fn conn(&self) -> Result<&C, Refusal> {
+        self.stream
+            .as_ref()
+            .map(|stream| &stream.conn)
+            .ok_or_else(|| unavailable(ended()))
+    }
+
+    /// The configuration the connection was made under.
+    pub fn config(&self) -> Result<&F, Refusal> {
+        self.stream
+            .as_ref()
+            .map(|stream| &stream.config)
+            .ok_or_else(|| unavailable(ended()))
+    }
+}
+
+impl<C, F> Drop for Mutual<C, F> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            self.spare.handed_back(stream.config);
+        }
+    }
+}
+
+impl<C, F> Read for Mutual<C, F>
+where
+    StreamOwned<C, Stream, F>: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream()?.read(buf)
+    }
+}
+
+impl<C, F> Write for Mutual<C, F>
+where
+    StreamOwned<C, Stream, F>: Write,
+{
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream()?.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream()?.flush()
+    }
+}
+
+impl<C, F> Wire for Mutual<C, F>
+where
+    Self: Read + Write,
+{
+    fn read_within(&mut self, within: Duration) -> std::io::Result<()> {
+        self.stream()?.sock.set_read_timeout(Some(within))
+    }
+    fn write_within(&mut self, within: Duration) -> std::io::Result<()> {
+        self.stream()?.sock.set_write_timeout(Some(within))
     }
 }
 
@@ -280,18 +374,6 @@ impl std::fmt::Debug for Dial {
 impl Dial {
     pub(super) fn new(credentials: &Credentials) -> Result<Self, Refusal> {
         credentials.dialer(ALPN).map(Self)
-    }
-}
-
-impl<C, F> Wire for StreamOwned<C, Stream, F>
-where
-    Self: Read + Write,
-{
-    fn read_within(&mut self, within: Duration) -> std::io::Result<()> {
-        self.sock.set_read_timeout(Some(within))
-    }
-    fn write_within(&mut self, within: Duration) -> std::io::Result<()> {
-        self.sock.set_write_timeout(Some(within))
     }
 }
 
@@ -348,31 +430,25 @@ macro_rules! handshake {
     }};
 }
 
-/// An accepted connection inside mutual TLS ([`Listener::accept`]).
-pub type Accepted = StreamOwned<ServerConnection, std::net::TcpStream, ServerConfig>;
-
-/// A dialed connection inside mutual TLS ([`Dialer::connect`]).
-pub type Dialed = StreamOwned<ClientConnection, std::net::TcpStream, ClientConfig>;
-
 /// The listening side of mutual TLS for another protocol than the owner's, under this transport's
 /// rules (versions, groups, suites, no early data): a member's links in `amphora serve`
 /// (CP-T1.13), and the transport between nodes where UDP is lost (transport/quic.rs, `Path::Tcp`).
-/// A connection takes a configuration a finished one handed back ([`Listener::finish`]), and every
+/// A connection takes a configuration an ended one handed back ([`Mutual`]), and every
 /// configuration shares the listener's sessions, so a client that resumes is resumed ([`Spare`]).
 pub struct Listener {
     credentials: Credentials,
     alpn: Vec<u8>,
     sessions: Shared,
-    spare: Spare<ServerConfig>,
+    spare: Arc<Spare<ServerConfig>>,
 }
 
 /// The dialing side of mutual TLS for another protocol than the owner's ([`Listener`]). A dial
-/// takes a configuration a finished one handed back ([`Dialer::finish`]), and resumes its
-/// session ([`Spare`]).
+/// takes a configuration an ended one handed back ([`Mutual`]), and resumes its session
+/// ([`Spare`]).
 pub struct Dialer {
     credentials: Credentials,
     alpn: Vec<u8>,
-    spare: Spare<ClientConfig>,
+    spare: Arc<Spare<ClientConfig>>,
 }
 
 impl Credentials {
@@ -390,7 +466,7 @@ impl Credentials {
             credentials: self.duplicate(),
             alpn: alpn.to_vec(),
             sessions,
-            spare: Spare::holding(first),
+            spare: Arc::new(Spare::holding(first)),
         })
     }
 
@@ -400,7 +476,7 @@ impl Credentials {
         Ok(Dialer {
             credentials: self.duplicate(),
             alpn: alpn.to_vec(),
-            spare: Spare::holding(self.client(alpn)?),
+            spare: Arc::new(Spare::holding(self.client(alpn)?)),
         })
     }
 }
@@ -424,28 +500,36 @@ impl Listener {
             Ok(connection) => connection,
             Err(error) => return self.spare.kept(config, unavailable(error)),
         };
-        let mut stream = StreamOwned::new(connection, config, socket);
-        let alpn = self.alpn.as_slice();
-        match (|| -> Result<(), Refusal> {
-            agreed!(&mut stream, until, alpn);
-            Ok(())
-        })() {
-            Ok(()) => Ok(stream),
-            Err(refusal) => self.spare.kept(stream.config, refusal),
-        }
-    }
-
-    /// Hands back a finished connection's configuration, and the sessions it holds, to the next
-    /// connection accepted.
-    pub fn finish(&self, stream: Accepted) -> Result<(), Refusal> {
-        self.spare.keep(stream.config)
+        let mut accepted = Mutual::new(StreamOwned::new(connection, config, socket), &self.spare);
+        agreed!(
+            accepted.stream().map_err(unavailable)?,
+            until,
+            self.alpn.as_slice()
+        );
+        Ok(accepted)
     }
 }
 
 impl Dialer {
-    /// A configuration for the next dial: one a finished dial handed back, or one built.
+    /// A configuration for the next dial: one an ended dial handed back, or one built.
     fn config(&self) -> Result<ClientConfig, Refusal> {
         self.spare.take(|| self.credentials.client(&self.alpn))
+    }
+
+    /// `socket`'s TLS connection to `server`, its handshake not yet begun.
+    fn dial(
+        &self,
+        socket: std::net::TcpStream,
+        server: ServerName<'static>,
+    ) -> Result<Dialed, Refusal> {
+        let mut config = self.config()?;
+        match ClientConnection::new(&mut config, server) {
+            Ok(connection) => Ok(Mutual::new(
+                StreamOwned::new(connection, config, socket),
+                &self.spare,
+            )),
+            Err(error) => self.spare.kept(config, unavailable(error)),
+        }
     }
 
     /// `socket`, connected to the server whose certificate names `server` (a DNS name or an IP
@@ -457,28 +541,25 @@ impl Dialer {
         server: &str,
         until: Instant,
     ) -> Result<Dialed, Refusal> {
-        let mut config = self.config()?;
-        let connection = match name(server)
-            .and_then(|server| ClientConnection::new(&mut config, server).map_err(unavailable))
-        {
-            Ok(connection) => connection,
-            Err(refusal) => return self.spare.kept(config, refusal),
-        };
-        let mut stream = StreamOwned::new(connection, config, socket);
-        let alpn = self.alpn.as_slice();
-        match (|| -> Result<(), Refusal> {
-            agreed!(&mut stream, until, alpn);
-            Ok(())
-        })() {
-            Ok(()) => Ok(stream),
-            Err(refusal) => self.spare.kept(stream.config, refusal),
-        }
+        let mut dialed = self.dial(socket, name(server)?)?;
+        agreed!(
+            dialed.stream().map_err(unavailable)?,
+            until,
+            self.alpn.as_slice()
+        );
+        Ok(dialed)
     }
 
-    /// Hands back a finished connection's configuration, and the sessions it was given, to the
-    /// next dial.
-    pub fn finish(&self, stream: Dialed) -> Result<(), Refusal> {
-        self.spare.keep(stream.config)
+    #[cfg(test)]
+    pub(crate) fn configurations_built(&self) -> Result<usize, Refusal> {
+        Ok(self.spare.configs()?.built)
+    }
+}
+
+#[cfg(test)]
+impl Listener {
+    pub(crate) fn configurations_built(&self) -> Result<usize, Refusal> {
+        Ok(self.spare.configs()?.built)
     }
 }
 
@@ -500,26 +581,21 @@ pub(super) fn listen(
             let started = Instant::now();
             let greeting_until = started.checked_add(GREETING_MAX).ok_or(Refusal::Timeout)?;
             let mut stream = tls.accept(socket, greeting_until)?;
-            let token = match stream
-                .conn
+            let token = stream
+                .conn()?
                 .export_keying_material([0u8; 32], EXPORTER, None)
-            {
-                Ok(token) => token,
-                Err(error) => return tls.spare.kept(stream.config, unavailable(error)),
-            };
+                .map_err(unavailable)?;
             // The greeting's clock starts once the handshake is done: the client asks for its
             // lifetime after its own handshake, so counted from the accept the owner's deadline
             // would fall a handshake before the client's, and the owner would drop a connection
             // the client still waits on.
-            let served = serve(
+            serve(
                 &mut stream,
                 &token,
                 &acquire,
                 pulls.as_deref(),
                 Instant::now(),
-            );
-            tls.spare.handed_back(tls.finish(stream));
-            served
+            )
         }),
     )?;
     Ok((owner, address))
@@ -578,35 +654,14 @@ pub(super) fn request(
         Stream::connect_timeout(&address, remaining(auth_until)?).map_err(handshake_error)?;
     socket.set_nodelay(true).map_err(unavailable)?;
     let Dial(dialer) = dial;
-    let mut config = dialer.config()?;
-    let connection = match ClientConnection::new(&mut config, name.clone()) {
-        Ok(connection) => connection,
-        Err(error) => {
-            return dialer
-                .spare
-                .kept(config, unavailable(error))
-                .map_err(Error::from);
-        }
-    };
-    let mut stream = StreamOwned::new(connection, config, socket);
-    let greeted = (|| -> Result<u32, Refusal> {
-        let token = handshake!(&mut stream, auth_until);
+    let mut stream = dialer.dial(socket, name.clone())?;
+    let version = (|| -> Result<u32, Refusal> {
+        let token = handshake!(stream.stream().map_err(unavailable)?, auth_until);
         let version = common::greet_client(&mut stream, &token, until, auth_until)?;
         heard(version)?;
         Ok(version)
-    })();
-    let version = match greeted {
-        Ok(version) => version,
-        Err(refusal) => {
-            return dialer
-                .spare
-                .kept(stream.config, refusal)
-                .map_err(Error::from);
-        }
-    };
-    let answer = common::exchange(&mut stream, request, version, until);
-    dialer.spare.handed_back(dialer.finish(stream));
-    answer
+    })()?;
+    common::exchange(&mut stream, request, version, until)
 }
 
 /// A server name as a certificate carries it: a DNS name or an IP address.
@@ -732,7 +787,8 @@ mod tests {
         let dialer = pki.credentials("client").dialer(ALPN).unwrap();
         let mut stream = dialer.connect(socket, "owner", until()).unwrap();
         let token = stream
-            .conn
+            .conn()
+            .unwrap()
             .export_keying_material([0; 32], EXPORTER, None)
             .unwrap();
         let hello = Hello {
@@ -946,9 +1002,7 @@ mod tests {
                 .map(|_| {
                     let (accepted, _) = socket.accept().unwrap();
                     let stream = listener.accept(accepted, until()).unwrap();
-                    let kind = stream.conn.handshake_kind();
-                    listener.finish(stream).unwrap();
-                    kind
+                    stream.conn().unwrap().handshake_kind()
                 })
                 .collect::<Vec<_>>()
         });
