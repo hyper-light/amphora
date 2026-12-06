@@ -24,7 +24,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use amphora::memory::{Budget, Reading, Readings};
+use amphora::memory::{Budget, Reading, Readings, Use};
 use amphora::postgres::execute::Database;
 use amphora::postgres::listener::{Listener, StoredRoles};
 use amphora::postgres::scram;
@@ -376,6 +376,67 @@ fn t_pg_2_3_a_frame_past_the_memory_budget_is_refused_53200_before_it_is_held() 
         assert!(fields.contains(&(b'S', "FATAL".to_owned())));
         assert!(fields.contains(&(b'C', "53200".to_owned())));
         assert_eq!(client.recv().await, None);
+    });
+}
+
+/// T-PG.2.3, AC-MB.1.1 (REV-PG-W1B-R2 #6): what the client sent of a frame the budget refuses is
+/// taken before the close. Do: log in under a 12 KiB budget, send a whole 12 KiB Query. Expect:
+/// FATAL 53200, then the connection closes cleanly rather than with a reset.
+#[test]
+fn t_pg_2_3_a_whole_frame_past_the_memory_budget_is_refused_53200_and_closed_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, 12 * 1024, 4), |addr| async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        let query = format!("select '{}'\0", "x".repeat(12 * 1024));
+        client.send(&frontend(b'Q', query.as_bytes())).await;
+        let (tag, body) = client.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        let fields = fields(&body);
+        assert!(fields.contains(&(b'S', "FATAL".to_owned())), "{fields:?}");
+        assert!(fields.contains(&(b'C', "53200".to_owned())), "{fields:?}");
+        assert_eq!(client.recv().await, None, "closed, not reset");
+    });
+}
+
+/// T-PG.2.3, AC-MB.1.1, AC-MB.1.2 (REV-PG-W1B-R2 #6): the room a session's input holds is charged
+/// while it holds it, and the room its startup read took (`PQ_RECV_BUFFER_SIZE`, 8192 bytes,
+/// REL_19_0 src/backend/libpq/pqcomm.c) is given back once the startup packet is in. Do: log in,
+/// run a short statement, go idle. Expect: the session holds less than those 8192 bytes. Do: run a
+/// 12 KiB statement, go idle. Expect: the session's charge holds the room that frame took.
+#[test]
+fn t_pg_2_3_an_idle_sessions_input_room_is_its_frames_and_stays_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("postgres.db");
+    let budget = Budget::new(Box::new(Limit(1 << 26)));
+    let listener = Listener::new(
+        stored_roles(),
+        Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap(),
+        std::sync::Arc::clone(&budget),
+        4,
+    )
+    .unwrap();
+    run(listener, move |addr| async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        client.query("select 1").await;
+        let idle = budget.held(Use::Sessions);
+        assert!(
+            idle < 8192,
+            "an idle session's charge {idle} still holds its startup's room"
+        );
+        let big = format!("select '{}'", "x".repeat(12 * 1024));
+        let frame = u64::try_from(frontend(b'Q', format!("{big}\0").as_bytes()).len()).unwrap();
+        client.query(&big).await;
+        let after = budget.held(Use::Sessions);
+        assert!(
+            after >= frame,
+            "an idle session's charge {after} misses the {frame}-byte room its input kept"
+        );
     });
 }
 

@@ -390,13 +390,13 @@ impl PgTransport {
         Ok(())
     }
 
-    /// Ends the session's side: TLS's close_notify, or, on a plain socket, the bytes the client
-    /// sent that were never read taken first ([`take_unread`]) and the write side shut, so what
-    /// was answered last is not lost to a reset.
-    pub(crate) async fn shutdown(&mut self) -> Result<(), TlsIoError> {
+    /// Ends the session's side: TLS's close_notify, or, on a plain socket, up to `unread` bytes the
+    /// client sent that were never read taken first ([`take_unread`]) and the write side shut, so
+    /// what was answered last is not lost to a reset.
+    pub(crate) async fn shutdown(&mut self, unread: usize) -> Result<(), TlsIoError> {
         match self {
             Self::Plain(stream) => {
-                take_unread(stream).map_err(TlsIoError::Socket)?;
+                take_unread(stream, unread).map_err(TlsIoError::Socket)?;
                 let _ = stream.shutdown(hyper_rt::tcp::Shutdown::Write);
                 Ok(())
             }
@@ -813,6 +813,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
     let mut start = 0usize;
     let mut out = Vec::new();
     let mut held: Option<Charge> = None;
+    let mut room = Room::Startup;
     let mut drive = Drive::Step;
     let mut auth_timer = policy.auth_deadline.map(|d| Box::pin(sleep(nanos(d))));
     loop {
@@ -886,11 +887,17 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 let wanted = if session.startup().is_none() {
                     total.max(PQ_RECV_BUFFER_SIZE)
                 } else {
+                    if room == Room::Startup {
+                        input.shrink_to(total.max(input.len()));
+                        room = Room::Frames;
+                    }
                     total
                 };
-                // The frame waited for is charged before it is held; a charge already that size
-                // (the next message's header, query after query) is kept rather than taken again.
-                let charge = u64::try_from(wanted).unwrap_or(u64::MAX);
+                // What the input holds while it reads toward the frame (`read_window`, never less
+                // than its room) is charged before it is held; a charge already that size (the
+                // room, query after query) is kept rather than taken again.
+                let window = read_window(wanted, input.capacity());
+                let charge = u64::try_from(window).unwrap_or(u64::MAX);
                 if policy.charge_frames && held.as_ref().is_none_or(|c| c.bytes() != charge) {
                     drop(held.take());
                     match budget.take(Use::Sessions, charge) {
@@ -901,14 +908,17 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                             if let Err(error) = wire::error_response(&mut out, &error) {
                                 return Ended::Unwritable(error);
                             }
-                            return match conn.flush(&mut out).await {
-                                Ok(()) => Ended::Refused(refusal),
-                                Err(error) => map_tls_err(error),
-                            };
+                            if let Err(error) = conn.flush(&mut out).await {
+                                return map_tls_err(error);
+                            }
+                            // What the client sent of the refused frame is taken before the
+                            // close, so the refusal is read rather than lost to a reset.
+                            let unread = total.saturating_sub(input.len());
+                            let _ = conn.shutdown(unread.max(PQ_RECV_BUFFER_SIZE)).await;
+                            return Ended::Refused(refusal);
                         }
                     }
                 }
-                let window = read_window(wanted, input.capacity());
                 match race_auth_deadline(conn.fill(&mut input, total, window), &mut auth_timer)
                     .await
                 {
@@ -991,7 +1001,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 return match transport.as_mut() {
                     Some(conn) => match conn.flush(&mut out).await {
                         Ok(()) => {
-                            let _ = conn.shutdown().await;
+                            let _ = conn.shutdown(PQ_RECV_BUFFER_SIZE).await;
                             Ended::Closed
                         }
                         Err(error) => map_tls_err(error),
@@ -1002,7 +1012,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             Next::CloseLogged(error) => {
                 if let Some(conn) = transport.as_mut() {
                     let _ = conn.flush(&mut out).await;
-                    let _ = conn.shutdown().await;
+                    let _ = conn.shutdown(PQ_RECV_BUFFER_SIZE).await;
                 }
                 return Ended::Logged(error);
             }
@@ -1017,27 +1027,38 @@ enum Drive {
     FinishCommit,
 }
 
+/// What sizes a session's input room (REV-PG-W1B-R2 #6).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// PostgreSQL's one read of a startup packet (`PQ_RECV_BUFFER_SIZE`), until the startup packet
+    /// is in; the first read after it gives that room back.
+    Startup,
+    /// What the session's own frames ask for ([`read_window`]), charged while it is held.
+    Frames,
+}
+
 /// The bytes a PostgreSQL backend takes from its socket in one read (`PQ_RECV_BUFFER_SIZE`,
 /// REL_19_0 src/backend/libpq/pqcomm.c): all it holds of what came with an `SSLRequest`.
 const PQ_RECV_BUFFER_SIZE: usize = 8192;
 
 /// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
-/// byte there now came with the request; those waiting are taken ([`take_unread`]).
+/// byte there now came with the request; those waiting are taken ([`take_unread`]) up to what
+/// PostgreSQL's one read takes (`PQ_RECV_BUFFER_SIZE`).
 fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
-    let taken = take_unread(plain)?;
+    let taken = take_unread(plain, PQ_RECV_BUFFER_SIZE)?;
     Ok(!input.is_empty() || taken > 0)
 }
 
-/// Takes the bytes waiting in `plain`'s socket without waiting for more, up to what PostgreSQL's
-/// one read takes (`PQ_RECV_BUFFER_SIZE`): a socket closed with bytes unread sends a reset, not a
-/// close (RFC 1122 4.2.2.13), and a client may drop the answer before it unread. How many it took.
-fn take_unread(plain: &TcpStream) -> Result<usize, hyper_rt::RtError> {
+/// Takes up to `limit` bytes waiting in `plain`'s socket without waiting for more: a socket closed
+/// with bytes unread sends a reset, not a close (RFC 1122 4.2.2.13), and a client may drop the
+/// answer before it reads it. How many it took.
+fn take_unread(plain: &TcpStream, limit: usize) -> Result<usize, hyper_rt::RtError> {
     let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
     let mut taken = 0usize;
-    while taken < PQ_RECV_BUFFER_SIZE {
+    while taken < limit {
         let room = sent
-            .get_mut(..PQ_RECV_BUFFER_SIZE.saturating_sub(taken))
+            .get_mut(..limit.saturating_sub(taken).min(PQ_RECV_BUFFER_SIZE))
             .unwrap_or_default();
         match plain.try_read(room)? {
             Some(read) if read > 0 => taken = taken.saturating_add(read),
