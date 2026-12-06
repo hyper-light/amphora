@@ -16,7 +16,7 @@
 //!   or the folder's `state.db` is already on the versioned storage.
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
-//!   [`Committer`] + [`Coalescer`] stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
+//!   committer + coalescer stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
 //!   postgres` builds the same stack in [`crate::postgres::listener`]), and is
 //!   backed up and restored atomically via `amphora backup` / `amphora restore`.
 //! - Because `<data_dir>/postgres.db` is node-local and not yet Raft-replicated, [`Daemon::start`]

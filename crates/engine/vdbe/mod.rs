@@ -4796,6 +4796,18 @@ impl Program {
                                 );
                                 committable = false;
                             }
+                            // Amphora (T-T1.3.1): the refusal keeps the statement's changes and
+                            // its transaction, so no rollback records the commit it may name.
+                            if let Err(e) = self.connection.each_versioned(|switch| {
+                                switch.refused();
+                                Ok(())
+                            }) {
+                                capture_abort_error(
+                                    &mut abort_error,
+                                    e,
+                                    "Failed to record a FAIL refusal's dependency during abort",
+                                );
+                            }
                             if committable && can_autocommit_now {
                                 if let Err(e) = execute::vtab_commit_all(&self.connection) {
                                     capture_abort_error(
