@@ -243,6 +243,60 @@ fn escrow_add_kind_8_wire_layout_roundtrip_bit_flips_and_truncation() {
     }
 }
 
+/// `AC-NS.2.1`: 64 escrow adds (kind 8) on one hot row, as a commit of them is logged, built by
+/// the oracle into a `FLAG_LZ4` record whose body is their LZ4 block. Expect the body smaller
+/// than the raw ops, `decode_sealed` and `decode_all` to give back exactly the 64 ops at their
+/// timestamp, and a flip of any one bit of the body refused.
+#[test]
+fn escrow_adds_in_an_lz4_record_round_trip() {
+    let ops: Vec<Op> = (0..64i64)
+        .map(|i| Op::EscrowAdd {
+            tree: 3,
+            key: b"bid=1".to_vec(),
+            col_idx: 1,
+            delta: if i % 2 == 0 { i } else { -i },
+        })
+        .collect();
+    let mut raw = Vec::new();
+    for op in &ops {
+        oracle_encode_op(&mut raw, op);
+    }
+    let compressed = lz4_flex::block::compress(&raw);
+    assert!(compressed.len() < raw.len(), "the fixture compresses");
+    let mut record = oracle_header_v2(
+        *b"ARD2",
+        FLAG_LZ4,
+        u32::try_from(ops.len()).unwrap(),
+        u32::try_from(raw.len()).unwrap(),
+        u32::try_from(compressed.len()).unwrap(),
+        9,
+        twox_hash::XxHash3_64::oneshot(&compressed),
+    )
+    .to_vec();
+    let header_len = record.len();
+    record.extend_from_slice(&compressed);
+
+    assert_eq!(
+        redo::decode_sealed(&record).unwrap(),
+        Record {
+            ts: 9,
+            ops: ops.clone()
+        }
+    );
+    assert_eq!(
+        redo::decode_all(&record).unwrap(),
+        (vec![Record { ts: 9, ops }], record.len())
+    );
+    for bit in header_len * 8..record.len() * 8 {
+        let mut flipped = record.clone();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        assert!(
+            redo::decode_sealed(&flipped).is_err(),
+            "a flip of body bit {bit} was accepted"
+        );
+    }
+}
+
 /// Independent oracle construction of a 41-byte `MAGIC_V2` header (`engine.md:732-742`).
 fn oracle_header_v2(
     magic: [u8; 4],

@@ -1264,15 +1264,24 @@ dropped transaction give back all of theirs.
 
 **Commit and snapshots.** A transaction holding reservations commits under the exclusive publish
 lock (the `Custom` target; the parallel `RedoFast` path refuses one), and its deltas settle at its
-commit timestamp `ts` before `ts` is visible. Each slot keeps `(commit_ts, delta)` for every
-commit newer than the oldest open snapshot, under the lock `committed` moves under: a snapshot
-taken at `start` reads `committed - sum(delta : commit_ts > start)` (`EscrowSlot::value_at`), so
-REPEATABLE READ and SERIALIZABLE read the exact value at their start, and a READ COMMITTED
-statement, renewed, the newest; a transaction adds the deltas it holds (read your writes). Each
-history entry is charged to the budget when its reservation is taken (16 bytes), and the room for
-it is kept in the slot's history then, so a commit never allocates. Collection forgets every
-entry at or below the low watermark and gives its charge back; a `start` older than what was
-forgotten is refused, never answered stale.
+commit timestamp `ts` before `ts` is visible. It is a writer even when it changes no row: its
+reads are validated (Precision, OCC, SSI) and a schema change since it began refuses it
+(`SchemaConflict`), though it keeps no write set, since its deltas commute. Before it is logged,
+under that lock, every reservation is checked to commit (`Versioned::check_escrow_commit`: the
+slot holds as many, and nothing newer than the last commit); a settlement refused after that is a
+broken invariant, returned without making `ts` visible and without rolling the logged commit back.
+Each slot keeps `(commit_ts, delta)` for every commit newer than the oldest open snapshot, under
+the lock `committed` moves under: a snapshot taken at `start` reads
+`committed - sum(delta : commit_ts > start)` (`EscrowSlot::value_at`), so REPEATABLE READ and
+SERIALIZABLE read the exact value at their start, and a READ COMMITTED statement, renewed, the
+newest; a transaction adds the deltas it holds on that store (read your writes), summed exactly
+and refused with `22003` outside the column's domain. Each history entry is charged to the budget
+when its reservation is taken (16 bytes), and the room for it is kept in the slot's history then,
+so a commit never allocates. Collection forgets every entry at or below the low watermark and
+gives its charge back, and the history buffer contracts as a head shard does (CLRS §17.4.2: to
+twice what it holds once a quarter full, to nothing when empty); a `start` older than what was
+forgotten is refused, never answered stale. A column registered after commits starts its history
+at the newest visible commit, so a snapshot older than its registration is refused the same way.
 
 **Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
 every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its

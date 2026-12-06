@@ -54,6 +54,25 @@ struct History {
     held: usize,
 }
 
+impl History {
+    /// The newest commit timestamp the slot's value holds.
+    fn newest(&self) -> u64 {
+        self.deltas.back().map_or(self.floor, |&(last, _)| last)
+    }
+
+    /// CLRS §17.4.2 contraction, as the heads' shards contract: once the deltas kept and the room
+    /// held for reservations fill a quarter of the buffer or less, it shrinks to twice them, and
+    /// to nothing when none are left.
+    fn contract(&mut self) {
+        let live = self.deltas.len().saturating_add(self.held);
+        if live == 0 {
+            self.deltas = VecDeque::new();
+        } else if live.saturating_mul(4) < self.deltas.capacity() {
+            self.deltas.shrink_to(live.saturating_mul(2));
+        }
+    }
+}
+
 /// The integers a column's type holds: an outcome outside them is an overflow (SQLSTATE
 /// `22003`, PostgreSQL 19 §8.1.1 "Integer Types"), not a bound's refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,7 +263,7 @@ impl EscrowSlot {
     /// for its commit's history entry: refused with [`LimboError::OutOfMemory`] (the reservation
     /// given back) when that room cannot be had. Returns the delta held, which the transaction
     /// settles with [`EscrowSlot::commit_held`] or [`EscrowSlot::abort_held`].
-    pub fn reserve_held(&self, d: EscrowDelta) -> Result<i64, LimboError> {
+    pub(crate) fn reserve_held(&self, d: EscrowDelta) -> Result<i64, LimboError> {
         let reservation = self.reserve(d)?;
         let mut history = self.history.lock();
         let room = history
@@ -265,12 +284,9 @@ impl EscrowSlot {
     /// publish lock); one below the last, a slot holding no reservation, or an outcome outside
     /// `i64` is a broken invariant, refused with [`LimboError::InternalError`] or
     /// [`LimboError::IntegerOverflow`]. Returns the committed value it leaves.
-    pub fn commit_held(&self, delta: i64, ts: u64) -> Result<i64, LimboError> {
+    pub(crate) fn commit_held(&self, delta: i64, ts: u64) -> Result<i64, LimboError> {
         let mut history = self.history.lock();
-        let newest = history
-            .deltas
-            .back()
-            .map_or(history.floor, |&(last, _)| last);
+        let newest = history.newest();
         if ts < newest {
             return Err(LimboError::InternalError(format!(
                 "escrow commit at {ts} is before the last, at {newest}"
@@ -285,12 +301,45 @@ impl EscrowSlot {
         Ok(after)
     }
 
+    /// Whether `count` reservations held on the slot can commit at a timestamp after `last`, the
+    /// newest one published: refused with [`LimboError::InternalError`], a broken invariant, when
+    /// the slot holds fewer or already holds a commit after `last`. Asked under the clock's
+    /// publish lock before the commit is logged, so [`EscrowSlot::commit_held`] then holds.
+    pub(crate) fn check_commit_held(&self, count: usize, last: u64) -> Result<(), LimboError> {
+        let history = self.history.lock();
+        let newest = history.newest();
+        if newest > last {
+            return Err(LimboError::InternalError(format!(
+                "escrow commit after {last} is before the last, at {newest}"
+            )));
+        }
+        if history.held < count {
+            return Err(LimboError::InternalError(format!(
+                "escrow commit of {count} reservations where {} are held",
+                history.held
+            )));
+        }
+        Ok(())
+    }
+
+    /// `value` as the slot's column holds it: refused with [`LimboError::IntegerOverflow`] outside
+    /// its [`IntDomain`].
+    pub(crate) fn in_domain(&self, value: i128) -> Result<i64, LimboError> {
+        let least = i128::from(self.least.load(Ordering::Acquire));
+        let greatest = i128::from(self.greatest.load(Ordering::Acquire));
+        if value < least || value > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
+        i64::try_from(value).map_err(|_| LimboError::IntegerOverflow)
+    }
+
     /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]).
-    pub fn abort_held(&self, delta: i64) -> Result<(), LimboError> {
+    pub(crate) fn abort_held(&self, delta: i64) -> Result<(), LimboError> {
         let mut history = self.history.lock();
         history.held = history.held.checked_sub(1).ok_or_else(|| {
             LimboError::InternalError("escrow abort of a reservation not held".into())
         })?;
+        history.contract();
         drop(history);
         self.settle_abort(delta)
     }
@@ -320,7 +369,7 @@ impl EscrowSlot {
 
     /// Forgets the deltas committed at or before `floor`, the oldest snapshot still open, which
     /// no snapshot reads behind. Returns how many it forgot.
-    pub fn forget_through(&self, floor: u64) -> usize {
+    pub(crate) fn forget_through(&self, floor: u64) -> usize {
         let mut history = self.history.lock();
         let mut forgot = 0usize;
         while let Some(&(ts, _)) = history.deltas.front() {
@@ -331,12 +380,19 @@ impl EscrowSlot {
             forgot = forgot.saturating_add(1);
         }
         history.floor = history.floor.max(floor);
+        history.contract();
         forgot
     }
 
     /// The committed deltas still kept for open snapshots.
     pub fn kept_deltas(&self) -> usize {
         self.history.lock().deltas.len()
+    }
+
+    /// The `(commit_ts, delta)` entries the slot's history buffer has room for: its kept deltas,
+    /// the room held for its reservations' commits, and the slack contraction leaves.
+    pub fn history_capacity(&self) -> usize {
+        self.history.lock().deltas.capacity()
     }
 
     /// Gives an aborted reservation's headroom back to the edge that held it.
@@ -418,15 +474,19 @@ impl Drop for EscrowReservation<'_> {
 }
 
 /// Names one slot of an [`EscrowTable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EscrowSlotId(usize);
 
 /// A fixed number of [`EscrowSlot`]s, sized by its owner (who charges `capacity` slots to its
-/// memory budget) and claimed lock-free; a claim past the last slot is refused.
+/// memory budget); a claim past the last slot is refused.
 #[derive(Debug)]
 pub struct EscrowTable {
     slots: Box<[EscrowSlot]>,
+    /// The slots before it are claimed and set: raised only once the next slot is.
     claimed: AtomicUsize,
+    /// Held by a claim while it sets its slot, so `claimed` never counts a slot not yet set.
+    /// Claims are registrations, off every commit's path.
+    claiming: parking_lot::Mutex<()>,
 }
 
 impl EscrowTable {
@@ -434,44 +494,55 @@ impl EscrowTable {
         Self {
             slots: (0..capacity).map(|_| EscrowSlot::new(0)).collect(),
             claimed: AtomicUsize::new(0),
+            claiming: parking_lot::Mutex::new(()),
         }
     }
 
-    /// Claims the next free slot holding `initial` of a `domain` column. Refuses with
+    /// Claims the next free slot holding `initial` of a `domain` column, for a table kept apart
+    /// from any store's clock: every snapshot reads it. Refuses with
     /// [`LimboError::IntegerOverflow`] an `initial` outside `domain`, claiming nothing, and with
     /// [`LimboError::MemoryBudget`] when every slot is claimed.
     pub fn claim(&self, initial: i64, domain: IntDomain) -> Result<EscrowSlotId, LimboError> {
+        self.claim_seeded(initial, domain, 0)
+    }
+
+    /// [`EscrowTable::claim`] of a value committed at `committed_at` on its store's clock: a
+    /// snapshot older than that is refused by [`EscrowSlot::value_at`], which cannot know the
+    /// value it read.
+    pub(crate) fn claim_seeded(
+        &self,
+        initial: i64,
+        domain: IntDomain,
+        committed_at: u64,
+    ) -> Result<EscrowSlotId, LimboError> {
         let (least, greatest) = domain.range();
         if initial < least || initial > greatest {
             return Err(LimboError::IntegerOverflow);
         }
+        let _claiming = self.claiming.lock();
         let limit = self.slots.len();
-        let mut index = self.claimed.load(Ordering::Acquire);
-        loop {
-            let next = index
-                .checked_add(1)
-                .filter(|next| *next <= limit)
-                .ok_or_else(|| budget_full::<EscrowSlot>("escrow slot", index, limit))?;
-            match self.claimed.compare_exchange_weak(
-                index,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => index = actual,
-            }
-        }
+        let index = self.claimed.load(Ordering::Acquire);
+        let next = index
+            .checked_add(1)
+            .filter(|next| *next <= limit)
+            .ok_or_else(|| budget_full::<EscrowSlot>("escrow slot", index, limit))?;
         let slot = self.slots.get(index).ok_or_else(|| {
             LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
         })?;
-        let mut history = slot.history.lock();
-        slot.least.store(least, Ordering::Release);
-        slot.greatest.store(greatest, Ordering::Release);
-        slot.committed.store(initial, Ordering::Release);
-        slot.floor.store(initial, Ordering::Release);
-        slot.ceil.store(initial, Ordering::Release);
-        *history = History::default();
+        {
+            let mut history = slot.history.lock();
+            slot.least.store(least, Ordering::Release);
+            slot.greatest.store(greatest, Ordering::Release);
+            slot.committed.store(initial, Ordering::Release);
+            slot.floor.store(initial, Ordering::Release);
+            slot.ceil.store(initial, Ordering::Release);
+            *history = History {
+                deltas: VecDeque::new(),
+                floor: committed_at,
+                held: 0,
+            };
+        }
+        self.claimed.store(next, Ordering::Release);
         Ok(EscrowSlotId(index))
     }
 

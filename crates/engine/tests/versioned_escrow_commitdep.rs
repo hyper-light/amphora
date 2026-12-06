@@ -17,7 +17,7 @@ use amphora_engine::storage::versioned::{
         classify_escrow_update, patch_record_int_column, EscrowDelta, EscrowSlot, EscrowTable,
         Guard, IntDomain,
     },
-    version::Versioned,
+    version::{Validation, Versioned},
 };
 use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
@@ -1110,4 +1110,170 @@ fn reservations_past_the_inline_room_give_their_charge_back() {
         assert_eq!(v.escrow_value(&reader, 0, row, BBALANCE).unwrap(), 1);
     }
     v.abort(reader, &mut d).unwrap();
+}
+
+/// `AC-NS.2.1`: a transaction whose only write is an escrow delta is a writer, so its reads are
+/// validated at commit. Under OCC and Precision, `T1` reads `flag` and reserves `-10` on the
+/// branch; `T2` changes `flag` and commits first. Expect `T1`'s commit refused with
+/// `SerializationFailure`, the branch still 100, and the reservation's headroom given back.
+#[test]
+fn an_escrow_only_transaction_validates_its_reads_like_any_writer() {
+    for validation in [Validation::Occ, Validation::Precision] {
+        let v = Versioned::new(64, 1, |_| cmp())
+            .unwrap()
+            .with_validation(validation);
+        v.enable_escrow(4).unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut setup = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut setup, b"flag", b"open")
+            .unwrap();
+        v.commit(setup, &mut d).unwrap();
+        v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+
+        let mut t1 = v.clock.begin().unwrap();
+        assert_eq!(
+            t.read(&v.pool, &mut d, &v.clock, &mut t1, b"flag").unwrap(),
+            Some(b"open".to_vec())
+        );
+        v.escrow_add(&mut t1, 0, BRANCH, BBALANCE, plain(-10))
+            .unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t2, b"flag", b"closed")
+            .unwrap();
+        v.commit(t2, &mut d).unwrap();
+
+        assert!(
+            matches!(v.commit(t1, &mut d), Err(LimboError::SerializationFailure)),
+            "{validation:?}: an escrow-only writer committed over a changed read"
+        );
+        assert_eq!(read_branch(&v), 100, "{validation:?}");
+        let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+        let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+        assert_eq!((slot.floor(), slot.ceil()), (100, 100), "{validation:?}");
+    }
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §2: a transaction holding seven reservations is dropped without a
+/// commit or an abort. Expect its headroom back (`floor == committed == ceil`) and the store's
+/// budget back at what it held before; then a burst of 64 one-delta commits, collected with no
+/// snapshot open, leaves the slot's history buffer with room for nothing.
+#[test]
+fn a_dropped_transaction_and_a_collected_burst_give_everything_back() {
+    let v = escrowed_branch(Some(0));
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    let before = v.budget_held();
+    let mut txn = v.clock.begin().unwrap();
+    for _ in 0..7 {
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+    }
+    drop(txn);
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (0, 0, 0));
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a dropped transaction");
+
+    let reader = v.clock.begin().unwrap();
+    for _ in 0..64 {
+        let mut txn = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+    }
+    assert_eq!(slot.kept_deltas(), 64);
+    assert!(slot.history_capacity() >= 64);
+    v.abort(reader, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0);
+    assert_eq!(slot.history_capacity(), 0, "the burst's buffer was kept");
+    assert_eq!(v.budget_held(), before, "after the burst is collected");
+    assert_eq!(read_branch(&v), 64);
+}
+
+/// `AC-NS.2.1`, SQLSTATE `22003`: a reader's snapshot holds an `int8` column at `i64::MAX - 5`
+/// and an `int4` one at `i32::MAX - 5`; another transaction then commits `-100` on both, so the
+/// reader may reserve `+50` and `-60` on the `int8` column and `+50` on the `int4` one. Expect
+/// the reader's own value of the `int8` column to be exactly `i64::MAX - 15` (no overflow of a
+/// partial sum), its `int4` value, `i32::MAX + 45`, refused as overflow, and another store's
+/// read of the same transaction refused as `InvalidArgument`.
+#[test]
+fn a_readers_own_escrow_value_is_summed_exactly_in_its_domain() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, b"int8", 1, IntDomain::Int8, Some(i64::MAX - 5))
+        .unwrap()
+        .unwrap();
+    v.register_escrow_column(
+        0,
+        b"int4",
+        1,
+        IntDomain::Int4,
+        Some(i64::from(i32::MAX) - 5),
+    )
+    .unwrap()
+    .unwrap();
+    let mut d = Descender::new();
+    let mut reader = v.clock.begin().unwrap();
+    let mut other = v.clock.begin().unwrap();
+    v.escrow_add(&mut other, 0, b"int8", 1, plain(-100))
+        .unwrap();
+    v.escrow_add(&mut other, 0, b"int4", 1, plain(-100))
+        .unwrap();
+    v.commit(other, &mut d).unwrap();
+
+    v.escrow_add(&mut reader, 0, b"int8", 1, plain(50)).unwrap();
+    v.escrow_add(&mut reader, 0, b"int8", 1, plain(-60))
+        .unwrap();
+    assert_eq!(
+        v.escrow_value(&reader, 0, b"int8", 1).unwrap(),
+        i64::MAX - 15
+    );
+    v.escrow_add(&mut reader, 0, b"int4", 1, plain(50)).unwrap();
+    assert!(matches!(
+        v.escrow_value(&reader, 0, b"int4", 1),
+        Err(LimboError::IntegerOverflow)
+    ));
+
+    let elsewhere = Versioned::new(64, 1, |_| cmp()).unwrap();
+    elsewhere.enable_escrow(4).unwrap();
+    elsewhere
+        .register_escrow_column(0, b"int8", 1, IntDomain::Int8, Some(7))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        elsewhere.escrow_value(&reader, 0, b"int8", 1),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    v.abort(reader, &mut d).unwrap();
+}
+
+/// `AC-NS.2.1`: a column registered after commits holds the value committed by then, which a
+/// snapshot taken before them never read. Expect a reader begun before the registering
+/// store's last commit refused with `InvalidArgument`, and one begun after it to read the
+/// registered value.
+#[test]
+fn a_snapshot_older_than_a_registered_column_is_refused() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(4).unwrap();
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let before = v.clock.begin().unwrap();
+    let mut writer = v.clock.begin().unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut writer, b"other", b"row")
+        .unwrap();
+    v.commit(writer, &mut d).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(42))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        v.escrow_value(&before, 0, BRANCH, BBALANCE),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(read_branch(&v), 42);
+    v.abort(before, &mut d).unwrap();
 }
