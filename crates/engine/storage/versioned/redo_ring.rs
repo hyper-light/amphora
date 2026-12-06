@@ -41,15 +41,18 @@
 //! | `36..40`   | `frame_len`                                                  |
 //! | `40..48`   | `prev_hash`: the chain hash of the frame before this one     |
 //! | `48..56`   | hash of the payload                                          |
-//! | `56..64`   | hash of bytes `0..56`                                        |
-//! | `64..`     | payload, then zeros                                          |
+//! | `56..64`   | nonce: 64 random bits drawn for this write                   |
+//! | `64..72`   | hash of bytes `0..64`                                        |
+//! | `72..`     | payload, then zeros                                          |
 //! | last 16    | generation again, then the frame's chain hash                |
 //!
 //! Every frame hash is XXH3-64 seeded with the ring's salt, 64 random bits drawn when the ring is
 //! created. The chain hash is that of the header hash and the generation, so it commits to the
-//! whole frame and, through `prev_hash`, to every frame back to the tail. The header and the
-//! trailer sit in the frame's first and last sectors, so a write torn at any sector boundary
-//! fails a hash or the generation match.
+//! whole frame and, through `prev_hash`, to every frame back to the tail. The nonce gives every
+//! write its own chain hash, so a frame or wrap sentinel rewritten with the same contents after
+//! the same predecessor chains to the frame that followed what it replaced only if 64 random
+//! bits repeat. The header and the trailer sit in the frame's first and last sectors, so a write
+//! torn at any sector boundary fails a hash or the generation match.
 //!
 //! Recovery reads the superblock's tail (the oldest position not yet reclaimed, written durably
 //! before any byte behind it is overwritten) and walks forward frame by frame, each expected at
@@ -66,13 +69,14 @@ use twox_hash::XxHash3_64;
 
 const FRAME_MAGIC: [u8; 4] = *b"AMRF";
 const SUPER_MAGIC: [u8; 4] = *b"AMRS";
-const FORMAT_VERSION: u16 = 2;
+const FORMAT_VERSION: u16 = 3;
 const FLAG_WRAP: u16 = 1;
 /// Bytes of a frame's header.
-pub const FRAME_HEADER_BYTES: usize = 64;
+pub const FRAME_HEADER_BYTES: usize = 72;
 /// Bytes of a frame's trailer.
 pub const FRAME_TRAILER_BYTES: usize = 16;
-const HEADER_HASHED_BYTES: usize = 56;
+const NONCE_AT: usize = 56;
+const HEADER_HASHED_BYTES: usize = 64;
 const SUPER_BYTES: usize = 64;
 const SUPER_HASHED_BYTES: usize = 56;
 const SUPER_SLOTS: u64 = 2;
@@ -103,8 +107,8 @@ pub enum RingError {
         expected: RingGeometry,
         found: RingGeometry,
     },
-    /// The file holds a ring, or something else, but neither superblock slot is intact, so which
-    /// frames are live is unknown. Nothing was written.
+    /// The file holds a ring, or something else, but neither superblock slot is intact or the
+    /// file is shorter than the ring, so which frames are live is unknown. Nothing was written.
     Corrupt,
     /// The file's superblock was written by format version `found`. Nothing was written.
     UnsupportedVersion { found: u16 },
@@ -147,7 +151,10 @@ impl std::fmt::Display for RingError {
                 f,
                 "redo ring written with {found:?}, opened with {expected:?}"
             ),
-            Self::Corrupt => write!(f, "redo ring superblock corrupt in both slots"),
+            Self::Corrupt => write!(
+                f,
+                "redo ring corrupt: no intact superblock, or the file shorter than the ring"
+            ),
             Self::UnsupportedVersion { found } => {
                 write!(f, "redo ring written by format version {found}")
             }
@@ -197,6 +204,13 @@ impl RingGeometry {
         };
         geometry.file_len()?;
         Ok(geometry)
+    }
+
+    /// The geometry a superblock records: `None` unless [`Self::new`] makes exactly it.
+    fn parsed(align: u64, capacity: u64) -> Option<Self> {
+        Self::new(usize::try_from(align).ok()?, capacity)
+            .ok()
+            .filter(|geometry| geometry.capacity == capacity)
     }
 
     /// The host's virtual-memory page as the alignment unit: a multiple of every sector size
@@ -375,11 +389,7 @@ impl RedoRing {
         geometry: RingGeometry,
     ) -> Result<(Self, Vec<RecoveredFrame>), RingError> {
         let found = probe_superblock(disk, file, geometry)?;
-        let file_len = geometry.file_len()?;
-        if found.is_some() && disk.len(file)? < file_len {
-            return Err(RingError::Corrupt);
-        }
-        disk.preallocate_materialized(file, file_len)?;
+        disk.preallocate_materialized(file, geometry.file_len()?)?;
         let mut scratch = Vec::new();
         let superblock = match found {
             Some(superblock) => superblock,
@@ -613,7 +623,8 @@ impl RedoRing {
     /// every wrap sentinel that becomes oldest), stopping at the first frame the checkpoint does
     /// not cover. A ring left with nothing live moves its tail to the next lap's start, so the
     /// next frame never needs a wrap. The new tail is made durable in the superblock before any
-    /// freed byte can be overwritten. Returns the bytes freed.
+    /// freed byte can be overwritten. Returns the bytes freed: how much
+    /// [`RedoRing::free_bytes`] grows, never the rest of the lap an emptied ring's tail skips.
     pub fn reclaim_through<D: Disk + ?Sized>(
         &mut self,
         disk: &D,
@@ -640,15 +651,15 @@ impl RedoRing {
         if freed_spans == 0 {
             return Ok(0);
         }
+        let freed = new_tail
+            .checked_sub(self.tail_pos)
+            .ok_or(RingError::Overflow)?;
         if freed_spans == self.spans.len() {
             let room = self.geometry.room_in_lap(new_tail)?;
             if room < self.geometry.capacity {
                 new_tail = new_tail.checked_add(room).ok_or(RingError::Overflow)?;
             }
         }
-        let freed = new_tail
-            .checked_sub(self.tail_pos)
-            .ok_or(RingError::Overflow)?;
         self.store_tail(disk, new_tail, new_prev_hash)?;
         self.spans.drain(..freed_spans).for_each(drop);
         contract_spans(&mut self.spans);
@@ -739,7 +750,8 @@ fn contract_spans(spans: &mut VecDeque<Span>) {
 }
 
 /// The newest intact superblock, `None` when both slots and the ring's first frame are blank (a
-/// ring never created), or why the file cannot hold this ring. Reads only.
+/// ring never created), or why the file cannot hold this ring: another geometry or format
+/// version, no intact slot, or a file shorter than the ring. Reads only.
 fn probe_superblock<D: Disk + ?Sized>(
     disk: &D,
     file: File,
@@ -772,6 +784,9 @@ fn probe_superblock<D: Disk + ?Sized>(
         return Err(RingError::UnsupportedVersion { found });
     }
     if newest.is_some() {
+        if disk.len(file)? < geometry.file_len()? {
+            return Err(RingError::Corrupt);
+        }
         return Ok(newest);
     }
     if torn {
@@ -790,10 +805,11 @@ fn parse_superblock(raw: &[u8; SUPER_BYTES]) -> Result<Slot, RingError> {
     if raw.iter().all(|b| *b == 0) {
         return Ok(Slot::Blank);
     }
-    if raw.get(..4) != Some(&SUPER_MAGIC[..]) {
+    let version = read_u16(raw, 4)?;
+    // No format is version 0: zeros there are a torn write, not another writer's format.
+    if raw.get(..4) != Some(&SUPER_MAGIC[..]) || version == 0 {
         return Ok(Slot::Torn);
     }
-    let version = read_u16(raw, 4)?;
     if version != FORMAT_VERSION {
         return Ok(Slot::OtherVersion(version));
     }
@@ -802,9 +818,8 @@ fn parse_superblock(raw: &[u8; SUPER_BYTES]) -> Result<Slot, RingError> {
         return Ok(Slot::Torn);
     }
     let tail_pos = read_u64(raw, 16)?;
-    let geometry = RingGeometry {
-        capacity: read_u64(raw, 32)?,
-        align: read_u64(raw, 40)?,
+    let Some(geometry) = RingGeometry::parsed(read_u64(raw, 40)?, read_u64(raw, 32)?) else {
+        return Ok(Slot::Torn);
     };
     if !tail_pos
         .checked_rem(geometry.align)
@@ -963,6 +978,7 @@ fn encode_frame(
         48,
         &XxHash3_64::oneshot_with_seed(salt, payload).to_le_bytes(),
     )?;
+    put(&mut header, NONCE_AT, &rand::random::<u64>().to_le_bytes())?;
     let header_hash = XxHash3_64::oneshot_with_seed(
         salt,
         header

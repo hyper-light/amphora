@@ -582,10 +582,11 @@ fn file_bytes(disk: &Counting, len: u64) -> Vec<u8> {
     all
 }
 
-/// REV-W2-3B1 P1 #1, T-T1.3.1: in a 16 KiB ring of 4 KiB units, append two one-unit frames
-/// (head at 8 KiB), reclaim both, then append a 10,000-byte payload (a three-unit frame, more
-/// than the 8 KiB left in the lap); expect it to land at the start of the next lap instead of
-/// `RingFull` on an empty ring, and a reopen to recover exactly it.
+/// REV-W2-3B1 P1 #1, REV-W2-3B1-R2 P2 #2, T-T1.3.1: in a 16 KiB ring of 4 KiB units, append two
+/// one-unit frames (head at 8 KiB), reclaim both (8 KiB freed, never the 8 KiB rest of the lap
+/// the tail skips), then append a 10,000-byte payload (a three-unit frame, more than the 8 KiB
+/// left in the lap); expect it to land at the start of the next lap instead of `RingFull` on an
+/// empty ring, and a reopen to recover exactly it.
 #[test]
 fn an_emptied_ring_mid_lap_takes_a_frame_longer_than_the_rest_of_its_lap() {
     let disk = Counting::new(21);
@@ -594,7 +595,9 @@ fn an_emptied_ring_mid_lap_takes_a_frame_longer_than_the_rest_of_its_lap() {
     ring.append(&disk, &payload(1, 64), 1, 1).unwrap();
     ring.append(&disk, &payload(2, 64), 2, 2).unwrap();
     assert_eq!(ring.head_pos(), 8192);
-    ring.reclaim_through(&disk, 2).unwrap();
+    assert_eq!(ring.free_bytes().unwrap(), 8192);
+    assert_eq!(ring.reclaim_through(&disk, 2).unwrap(), 8192);
+    assert_eq!(ring.free_bytes().unwrap(), 16384);
     let big = payload(3, 10_000);
     let a = ring.append(&disk, &big, 3, 3).unwrap();
     assert_eq!((a.pos, a.generation, a.frame_len), (16384, 1, 12288));
@@ -674,9 +677,9 @@ fn reopening_with_another_alignment_is_refused_and_changes_nothing() {
 }
 
 /// REV-W2-3B1 P1 #2, T-T1.3.1: tear both superblock slots of a ring holding frames, or stamp
-/// its only superblock with another format version; expect `Corrupt` and
-/// `UnsupportedVersion { found: 3 }` from `open` and `scan` (never an empty recovery), and the
-/// file unchanged by the refused open.
+/// its only superblock with another format version (the earlier 2, a later 4); expect `Corrupt`
+/// and `UnsupportedVersion` naming that version from `open` and `scan` (never an empty
+/// recovery), and the file unchanged by the refused open.
 #[test]
 fn both_slots_torn_or_another_version_are_refused_without_writing() {
     let unit = 4096u64;
@@ -707,17 +710,19 @@ fn both_slots_torn_or_another_version_are_refused_without_writing() {
     let disk = Counting::new(25);
     let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
     ring.append(&disk, &payload(1, 64), 1, 1).unwrap();
-    disk.write_at(RING, 4, &3u16.to_le_bytes()).unwrap();
-    let before = file_bytes(&disk, len);
-    assert!(matches!(
-        RedoRing::open(&disk, RING, geometry),
-        Err(RingError::UnsupportedVersion { found: 3 })
-    ));
-    assert!(matches!(
-        RedoRing::scan(&disk, RING, geometry),
-        Err(RingError::UnsupportedVersion { found: 3 })
-    ));
-    assert_eq!(file_bytes(&disk, len), before);
+    for version in [2u16, 4] {
+        disk.write_at(RING, 4, &version.to_le_bytes()).unwrap();
+        let before = file_bytes(&disk, len);
+        assert!(matches!(
+            RedoRing::open(&disk, RING, geometry),
+            Err(RingError::UnsupportedVersion { found }) if found == version
+        ));
+        assert!(matches!(
+            RedoRing::scan(&disk, RING, geometry),
+            Err(RingError::UnsupportedVersion { found }) if found == version
+        ));
+        assert_eq!(file_bytes(&disk, len), before);
+    }
 }
 
 /// A frame image in the ring's layout: hashes seeded with `salt`, chained to `prev`.
@@ -726,7 +731,7 @@ fn forged_frame(unit: usize, salt: u64, generation: u64, ts: u64, prev: u64) -> 
     let body = payload(ts, 64);
     let mut f = vec![0u8; unit];
     f[0..4].copy_from_slice(b"AMRF");
-    f[4..6].copy_from_slice(&2u16.to_le_bytes());
+    f[4..6].copy_from_slice(&3u16.to_le_bytes());
     f[8..16].copy_from_slice(&generation.to_le_bytes());
     f[16..24].copy_from_slice(&ts.to_le_bytes());
     f[24..32].copy_from_slice(&ts.to_le_bytes());
@@ -734,9 +739,10 @@ fn forged_frame(unit: usize, salt: u64, generation: u64, ts: u64, prev: u64) -> 
     f[36..40].copy_from_slice(&(unit as u32).to_le_bytes());
     f[40..48].copy_from_slice(&prev.to_le_bytes());
     f[48..56].copy_from_slice(&XxHash3_64::oneshot_with_seed(salt, &body).to_le_bytes());
-    let header_hash = XxHash3_64::oneshot_with_seed(salt, &f[..56]);
-    f[56..64].copy_from_slice(&header_hash.to_le_bytes());
-    f[64..64 + body.len()].copy_from_slice(&body);
+    f[56..64].copy_from_slice(&ts.to_le_bytes());
+    let header_hash = XxHash3_64::oneshot_with_seed(salt, &f[..64]);
+    f[64..72].copy_from_slice(&header_hash.to_le_bytes());
+    f[72..72 + body.len()].copy_from_slice(&body);
     let mut both = [0u8; 16];
     both[..8].copy_from_slice(&header_hash.to_le_bytes());
     both[8..].copy_from_slice(&generation.to_le_bytes());
@@ -788,27 +794,149 @@ fn a_frame_embedded_in_an_earlier_laps_payload_is_never_recovered() {
     assert_eq!(ts_of(&scan.frames), vec![3, 99]);
 }
 
-/// REV-W2-3B1 P1 #3, T-T1.3.1: commit ts 1..=3, rot a byte of ts 2, reopen (recovering ts 1),
-/// append ts 4 where ts 2 was, and reopen again; expect ts 1 and 4, never ts 3 resurrected
-/// behind the rewritten frame.
+/// REV-W2-3B1 P1 #3, REV-W2-3B1-R2 P2 #1, T-T1.3.1: commit ts 1..=3, rot a byte of ts 2, reopen
+/// (recovering ts 1), append where ts 2 was either a new ts 4 or ts 2 again with the same
+/// payload (a retry resuming at the recovered timestamp), and reopen again; expect ts 1 and the
+/// rewrite, never ts 3 resurrected behind it.
 #[test]
 fn a_frame_after_a_rewritten_one_is_never_resurrected() {
-    let disk = Counting::new(27);
-    let geometry = RingGeometry::new(4096, 4096 * 4).unwrap();
+    for retried in [4, 2] {
+        let disk = Counting::new(27);
+        let geometry = RingGeometry::new(4096, 4096 * 4).unwrap();
+        let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
+        for ts in 1..=3 {
+            ring.append(&disk, &payload(ts, 64), ts, ts).unwrap();
+        }
+        let rot = geometry.ring_start().unwrap() + 4096 + FRAME_HEADER_BYTES as u64 + 1;
+        let mut b = [0u8; 1];
+        disk.read_at(RING, rot, &mut b).unwrap();
+        disk.write_at(RING, rot, &[b[0] ^ 0x01]).unwrap();
+        let (mut reopened, frames) = RedoRing::open(&disk, RING, geometry).unwrap();
+        assert_eq!(ts_of(&frames), vec![1]);
+        let a = reopened
+            .append(&disk, &payload(retried, 64), retried, retried)
+            .unwrap();
+        assert_eq!(a.pos, 4096);
+        let (_, frames) = RedoRing::open(&disk, RING, geometry).unwrap();
+        assert_eq!(ts_of(&frames), vec![1, retried], "retried ts {retried}");
+    }
+}
+
+/// REV-W2-3B1-R2 P2 #1, T-T1.3.1: rot a byte of the wrap sentinel between ts 3 and ts 4, reopen
+/// (recovering ts 3 alone), then crash an append of ts 9 after it rewrites the sentinel (two
+/// simulated operations: the write and its sync) and before its frame lands, and cut the power;
+/// expect a scan to recover ts 3 and the rewritten sentinel (the head at the next lap's start),
+/// never ts 4 resurrected behind it.
+#[test]
+fn a_rewritten_wrap_sentinel_never_resurrects_the_frame_after_the_one_it_replaced() {
+    let l = layout();
+    let unit = l.geometry.align();
+    let mut b = [0u8; 1];
+    l.disk.read_at(RING, l.sentinel_at + 10, &mut b).unwrap();
+    l.disk
+        .write_at(RING, l.sentinel_at + 10, &[b[0] ^ 0x01])
+        .unwrap();
+    let (mut reopened, frames) = RedoRing::open(&l.disk, RING, l.geometry).unwrap();
+    assert_eq!(ts_of(&frames), vec![3]);
+    l.disk.inner.crash_after(2);
+    assert!(matches!(
+        reopened.append(&l.disk, &payload(9, unit as usize * 2 + 1), 9, 9),
+        Err(RingError::Disk(_))
+    ));
+    l.disk.inner.power_cut().unwrap();
+    let scan = RedoRing::scan(&l.disk, RING, l.geometry).unwrap();
+    assert_eq!((scan.head_pos, ts_of(&scan.frames)), (unit * 6, vec![3]));
+}
+
+/// REV-W2-3B1-R2 P2 #2, T-T1.3.1: reclaim one 4 KiB frame from a 64 KiB ring, and a full 16 KiB
+/// ring whose live bytes run from 4 KiB into its second lap; expect each reclaim to return
+/// exactly the bytes `free_bytes` grows by (4 KiB, then 16 KiB: never the rest of the lap the
+/// emptied ring's tail skips, never more than the capacity).
+#[test]
+fn reclaim_returns_exactly_the_bytes_it_frees() {
+    let disk = Counting::new(28);
+    let geometry = RingGeometry::new(4096, 65536).unwrap();
+    let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
+    ring.append(&disk, &payload(1, 64), 1, 1).unwrap();
+    assert_eq!(ring.free_bytes().unwrap(), 61440);
+    assert_eq!(ring.reclaim_through(&disk, 1).unwrap(), 4096);
+    assert_eq!(ring.free_bytes().unwrap(), 65536);
+
+    let disk = Counting::new(29);
+    let geometry = RingGeometry::new(4096, 16384).unwrap();
     let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
     for ts in 1..=3 {
         ring.append(&disk, &payload(ts, 64), ts, ts).unwrap();
     }
-    let rot = geometry.ring_start().unwrap() + 4096 + FRAME_HEADER_BYTES as u64 + 1;
-    let mut b = [0u8; 1];
-    disk.read_at(RING, rot, &mut b).unwrap();
-    disk.write_at(RING, rot, &[b[0] ^ 0x01]).unwrap();
-    let (mut reopened, frames) = RedoRing::open(&disk, RING, geometry).unwrap();
-    assert_eq!(ts_of(&frames), vec![1]);
-    let a = reopened.append(&disk, &payload(4, 64), 4, 4).unwrap();
-    assert_eq!(a.pos, 4096);
-    let (_, frames) = RedoRing::open(&disk, RING, geometry).unwrap();
-    assert_eq!(ts_of(&frames), vec![1, 4]);
+    assert_eq!(ring.reclaim_through(&disk, 1).unwrap(), 4096);
+    ring.append(&disk, &payload(4, 64), 4, 4).unwrap();
+    let e = ring.append(&disk, &payload(5, 64), 5, 5).unwrap();
+    assert_eq!((e.pos, e.generation), (16384, 1));
+    assert_eq!(ring.free_bytes().unwrap(), 0);
+    assert_eq!(ring.reclaim_through(&disk, 5).unwrap(), 16384);
+    assert_eq!(ring.free_bytes().unwrap(), 16384);
+}
+
+/// REV-W2-3B1-R2 P3, T-T1.3.1: cut a ring file holding a frame short of the ring's length;
+/// expect `Corrupt` from both `open` and `scan`, which agree on every file.
+#[test]
+fn a_ring_file_cut_short_is_refused_by_open_and_scan() {
+    let disk = Counting::new(30);
+    let geometry = RingGeometry::new(4096, 16384).unwrap();
+    let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
+    ring.append(&disk, &payload(1, 64), 1, 1).unwrap();
+    disk.truncate(RING, geometry.ring_start().unwrap() + 4096)
+        .unwrap();
+    assert!(matches!(
+        RedoRing::scan(&disk, RING, geometry),
+        Err(RingError::Corrupt)
+    ));
+    assert!(matches!(
+        RedoRing::open(&disk, RING, geometry),
+        Err(RingError::Corrupt)
+    ));
+}
+
+/// REV-W2-3B1-R2 P4/P5, T-T1.3.1: reclaim twice so both superblock slots hold a tail, then
+/// rewrite the newest slot with a correct hash over a geometry no ring has (an alignment not a
+/// power of two, no capacity, a capacity of no whole number of units, a file length past
+/// `u64`), or with its version zeroed as a torn write leaves it; expect each scan to fall back
+/// to the older slot's tail and frames, as for any torn slot.
+#[test]
+fn a_superblock_naming_an_impossible_geometry_or_version_zero_falls_back_to_its_sibling() {
+    use twox_hash::XxHash3_64;
+    let disk = Counting::new(31);
+    let unit = 4096u64;
+    let geometry = RingGeometry::new(4096, unit * 6).unwrap();
+    let (mut ring, _) = RedoRing::open(&disk, RING, geometry).unwrap();
+    for ts in 1..=3 {
+        ring.append(&disk, &payload(ts, 100), ts, ts).unwrap();
+    }
+    ring.reclaim_through(&disk, 1).unwrap();
+    ring.reclaim_through(&disk, 2).unwrap();
+    let mut newest = [0u8; 64];
+    disk.read_at(RING, 0, &mut newest).unwrap();
+    let rehashed = |capacity: u64, align: u64| {
+        let mut slot = newest;
+        slot[32..40].copy_from_slice(&capacity.to_le_bytes());
+        slot[40..48].copy_from_slice(&align.to_le_bytes());
+        let hash = XxHash3_64::oneshot(&slot[..56]);
+        slot[56..64].copy_from_slice(&hash.to_le_bytes());
+        slot
+    };
+    let mut version_zero = newest;
+    version_zero[4..6].copy_from_slice(&0u16.to_le_bytes());
+    for slot in [
+        rehashed(unit * 6, 3000),
+        rehashed(0, unit),
+        rehashed(unit * 6 + 1, unit),
+        rehashed(u64::MAX / unit * unit, unit),
+        version_zero,
+    ] {
+        disk.write_at(RING, 0, &slot).unwrap();
+        let scan = RedoRing::scan(&disk, RING, geometry).unwrap();
+        assert_eq!((scan.tail_pos, ts_of(&scan.frames)), (unit, vec![2, 3]));
+    }
 }
 
 /// REV-W2-3B1 P2 #1, T-T1.3.1: fit a spread of sizes, then hold one size for 200,000 barriers
