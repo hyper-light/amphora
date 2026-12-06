@@ -437,7 +437,10 @@ fn w4_c2a_refused_retried_checkpoint_and_mixed_turn_earliest_undurable() {
 
         // `sync(2)` must skip cleanly with ZERO disk syncs!
         let syncs_after_cut = disk.total_syncs();
-        assert!(syncs_after_cut > syncs_before_cut);
+        assert_eq!(
+            syncs_after_cut, syncs_before_cut,
+            "cut(0, 2) takes no barrier"
+        );
         redo.sync(&disk, l0, 2).unwrap();
         assert_eq!(
             disk.total_syncs(),

@@ -3878,7 +3878,9 @@ impl Redo {
     }
 
     /// Cuts every lane's file of turn `turn` to nothing, with its records not yet flushed: a
-    /// checkpoint durable on the data file holds its commits, every one up to `covered`.
+    /// checkpoint durable on the data file holds its commits, every one up to `covered`. The cut
+    /// takes no barrier: a power cut may undo it, bringing back records the checkpoint holds,
+    /// which recovery skips ([`merge`]); the turn's next flush makes it durable with its records.
     pub fn cut(&self, disk: &dyn Disk, turn: usize, covered: u64) -> Result<()> {
         if turn >= 2 {
             return Err(LimboError::InvalidArgument(format!(
@@ -3918,7 +3920,7 @@ impl Redo {
                 }
             };
             if had_bytes {
-                if let Err(e) = disk.truncate(file, 0).and_then(|()| disk.sync(file)) {
+                if let Err(e) = disk.truncate(file, 0) {
                     self.poison(&e);
                     return Err(e);
                 }
@@ -4062,6 +4064,12 @@ enum MergeRecordKind {
 /// both legacy gap-free commits (`ts == prev + 1`) and sealed parallel epochs (`Op::EpochSeal`),
 /// and stopping cleanly at the first unsealed gap or torn tail epoch (`T-T1.3.1`).
 ///
+/// A record at or below `t` is skipped wherever it lies in its file: the durable checkpoint holds
+/// it, and a power cut may undo a [`Redo::cut`] (which takes no barrier), so such records may
+/// follow newer ones the turn's next appends wrote over them. Every record a cut removes is at or
+/// below a checkpoint that was durable before the cut, and the durable checkpoint only moves
+/// forward.
+///
 /// Legacy `!FLAG_EPOCH_MEMBER` records must remain strictly ascending per file (`ts > floor`).
 /// `FLAG_EPOCH_MEMBER` records may drop `ts` across thread-local stripe boundaries inside an
 /// epoch as long as every member satisfies `ts > floor`, has no duplicate `ts`, and—when closed by
@@ -4075,7 +4083,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         let mut pending_epoch: Vec<u64> = Vec::new();
         let mut pending_epoch_max = 0u64;
         let mut file_seen: FxHashSet<u64> = FxHashSet::default();
-        for (record, _, is_epoch_member) in &f.records {
+        for (record, _, is_epoch_member) in f.records.iter().filter(|(r, _, _)| r.ts > t) {
             let seal_from = extract_epoch_seal(record)?;
             match (*is_epoch_member, seal_from) {
                 (true, Some(_)) => {
@@ -4122,15 +4130,11 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                         }
                     }
                     for member_ts in pending_epoch.drain(..) {
-                        if member_ts > t {
-                            after.push((member_ts, MergeRecordKind::EpochMember));
-                        }
+                        after.push((member_ts, MergeRecordKind::EpochMember));
                     }
                     pending_epoch_max = 0;
-                    if record.ts > t {
-                        seals.push((from_ts, record.ts));
-                        after.push((record.ts, MergeRecordKind::Seal));
-                    }
+                    seals.push((from_ts, record.ts));
+                    after.push((record.ts, MergeRecordKind::Seal));
                     floor = record.ts;
                 }
                 (false, None) => {
@@ -4153,9 +4157,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                             f.lane, f.turn, record.ts
                         )));
                     }
-                    if record.ts > t {
-                        after.push((record.ts, MergeRecordKind::Serial));
-                    }
+                    after.push((record.ts, MergeRecordKind::Serial));
                     floor = record.ts;
                 }
             }
@@ -4164,9 +4166,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         // are recovered iff covered by an `Op::EpochSeal` on another lane/turn, and otherwise
         // discarded atomically (never eligible for legacy `newest + 1` bridging).
         for member_ts in pending_epoch.drain(..) {
-            if member_ts > t {
-                after.push((member_ts, MergeRecordKind::EpochMember));
-            }
+            after.push((member_ts, MergeRecordKind::EpochMember));
         }
     }
     after.sort_unstable_by_key(|&(ts, _)| ts);
@@ -4227,7 +4227,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     for f in found {
         let mut keep = 0u64;
         let mut saw_unsealed_tail = false;
-        for (record, end, _) in f.records {
+        for (record, end, _) in f.records.into_iter().filter(|(r, _, _)| r.ts > t) {
             if record.ts > newest {
                 saw_unsealed_tail = true;
                 continue;
@@ -4239,7 +4239,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                 )));
             }
             keep = end;
-            if record.ts > t && extract_epoch_seal(&record)?.is_none() {
+            if extract_epoch_seal(&record)?.is_none() {
                 records.push(record);
             }
         }
@@ -4513,6 +4513,44 @@ mod tests {
             assert!(held(&*disk, l, 0).is_empty());
         }
         assert_eq!(merge(read(&*disk).unwrap(), 4, 400).unwrap().newest, 401);
+    }
+
+    /// Lane 0's turn-0 file rewritten from offset 0 with commits `tss`, over what it held.
+    fn overwrite(disk: &dyn Disk, tss: &[u64]) {
+        let file = File::Redo { lane: 0, turn: 0 };
+        let mut at = 0u64;
+        for &ts in tss {
+            let r = encode(ts, &ops(1)).unwrap();
+            disk.write_sync(file, at, &r).unwrap();
+            at += u64::try_from(r.len()).unwrap();
+        }
+    }
+
+    /// Do: lane 0's turn 0 holds commits 1 to 5 (checkpointed: a power cut undid the cut that
+    /// removed them), and the turn's next appends wrote 8 and 9 over its start, or 8 and 10
+    /// with 9 lost; merge after checkpoint 7, trim, and merge again. Expect: 8 and 9 replayed (or
+    /// 8 alone, 10 past the gap), the file cut after the last replayed, the leftover 3 to 5
+    /// skipped and cut, and the same replay after the trim (T-T1.3.1).
+    #[test]
+    fn t3_records_a_power_cut_brought_back_under_newer_ones_are_skipped() {
+        for (fresh, replayed) in [(&[8u64, 9][..], &[8u64, 9][..]), (&[8, 10][..], &[8][..])] {
+            let disk = Simulated::new(43, 1).unwrap();
+            write(&disk, 0, &[1, 2, 3, 4, 5]);
+            overwrite(&disk, fresh);
+            assert_eq!(held(&disk, 0, 0), [fresh, &[3, 4, 5]].concat());
+            let first = merge(read(&disk).unwrap(), 1, 7).unwrap();
+            let tss = |r: &Replay| r.records.iter().map(|r| r.ts).collect::<Vec<_>>();
+            assert_eq!(tss(&first), replayed);
+            assert_eq!(first.newest, *replayed.last().unwrap());
+            let one = u64::try_from(encode(1, &ops(1)).unwrap().len()).unwrap();
+            let kept = one * u64::try_from(replayed.len()).unwrap();
+            assert_eq!(first.ends, vec![[kept, 0]]);
+            trim(&disk, &first.ends).unwrap();
+            assert_eq!(held(&disk, 0, 0), replayed);
+            let again = merge(read(&disk).unwrap(), 1, 7).unwrap();
+            assert_eq!(tss(&again), replayed);
+            assert_eq!(again.ends, first.ends);
+        }
     }
 
     fn write(disk: &dyn Disk, lane: usize, tss: &[u64]) {
