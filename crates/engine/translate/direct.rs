@@ -849,7 +849,7 @@ fn extract_literal_value(expr: &Expr) -> Option<Value> {
                         return Some(Value::from_i64(v));
                     }
                     let raw_f = parse_decimal_numeric_f64(text)?;
-                    let v = if outer_neg_count % 2 == 0 {
+                    let v = if outer_neg_count.is_multiple_of(2) {
                         -raw_f
                     } else {
                         raw_f

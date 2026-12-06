@@ -1053,7 +1053,8 @@ pub(crate) enum FastRowidOutcome {
     Fallback,
 }
 
-/// Context passed to [`Switch::read_rowid_point_batch_fast`].
+/// Context passed to [`Switch::read_rowid_point_batch_fast`] and
+/// [`Switch::read_rowid_point_batch_in_burst`].
 pub(crate) struct FastBatchSpec<'a> {
     pub(crate) in_txn: bool,
     pub(crate) route: PointLookupRoute,
@@ -4164,15 +4165,20 @@ impl Switch {
     pub(crate) fn read_rowid_point_batch_in_burst(
         &self,
         burst: &ReadBurstGuard<'_>,
-        route: PointLookupRoute,
-        schema_cookie: u32,
-        keys: &[i64],
+        spec: FastBatchSpec<'_>,
         cache: &mut FastRowidCache,
         row_buf: &mut Vec<u8>,
         is_interrupted: &dyn Fn() -> bool,
         mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
     ) -> Result<BatchPointOutcome> {
-        if !std::ptr::eq(burst.switch, self)
+        let FastBatchSpec {
+            in_txn,
+            route,
+            schema_cookie,
+            keys,
+        } = spec;
+        if in_txn
+            || !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
             || self.state.fast_flags() != (true, burst.pinned_ssi)
             || self.sync_mode() != burst.pinned_mode

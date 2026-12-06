@@ -1304,12 +1304,16 @@ impl Statement {
             conn.is_interrupted()
                 || query_deadline.is_some_and(|deadline| io.current_time_monotonic() >= deadline)
         };
+        let spec = FastBatchSpec {
+            in_txn,
+            route,
+            schema_cookie,
+            keys,
+        };
         let read = match burst {
             Some(burst) => switch.read_rowid_point_batch_in_burst(
                 burst,
-                route,
-                schema_cookie,
-                keys,
+                spec,
                 cache,
                 row_buf,
                 &is_interrupted,
@@ -1320,12 +1324,7 @@ impl Statement {
                 },
             ),
             None => switch.read_rowid_point_batch_fast(
-                FastBatchSpec {
-                    in_txn,
-                    route,
-                    schema_cookie,
-                    keys,
-                },
+                spec,
                 cache,
                 row_buf,
                 &is_interrupted,
@@ -4799,6 +4798,7 @@ mod tests {
         let conn = db
             .connect(crate::ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        conn.set_vectorized_scans(true);
         conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
             .unwrap();
         conn.execute("CREATE TABLE plain (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
@@ -4806,6 +4806,13 @@ mod tests {
         conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
         conn.execute("INSERT INTO plain VALUES (1, 10), (2, 20)")
             .unwrap();
+
+        let stmt_acct_before = conn.prepare("SELECT SUM(bal) FROM acct").unwrap();
+        assert!(
+            stmt_acct_before.program.leaf_batch_plan.is_some(),
+            "non-escrowed `acct` must build a leaf_batch_plan when vectorized_scans is enabled"
+        );
+        drop(stmt_acct_before);
 
         let switch = conn.main_versioned().unwrap();
         let acct_root = conn
@@ -4818,7 +4825,7 @@ mod tests {
         let storage = conn.versioned_storage().unwrap();
         let db_v = storage.db();
         db_v.v.enable_escrow(8).unwrap();
-        let rowid1 = 1i64.to_be_bytes();
+        let rowid1 = (1i64 as u64 ^ (1u64 << 63)).to_be_bytes();
         db_v.register_escrow_column(
             &mut crate::storage::versioned::blink::Descender::new(),
             acct_tree,
@@ -4842,6 +4849,10 @@ mod tests {
         assert!(
             !stmt_plain.program.touches_escrowed_tree(switch),
             "query touching unrelated `plain` must report touches_escrowed_tree == false"
+        );
+        assert!(
+            stmt_plain.program.leaf_batch_plan.is_some(),
+            "unrelated `plain` must keep its leaf_batch_plan intact"
         );
     }
 }
