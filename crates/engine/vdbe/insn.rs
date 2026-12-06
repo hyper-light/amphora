@@ -2352,6 +2352,15 @@ pub enum Insn {
         definition: Box<amphora_engine_parser::ast::ColumnDefinition>,
         rename: bool,
     },
+    /// ALTER TABLE ADD CONSTRAINT, after the schema cookie is set: the held `table` of database
+    /// `db` takes the foreign keys of the `sqlite_schema` row whose `rootpage` and `sql` are in
+    /// registers `root_page` and `sql`, and keeps all else it holds.
+    SetTableForeignKeys {
+        db: usize,
+        table: String,
+        root_page: usize,
+        sql: usize,
+    },
     /// Try to set the maximum page count for database P1 to the value in P3.
     /// Do not let the maximum page count fall below the current page count and
     /// do not change the maximum page count value if P3==0.
@@ -2952,6 +2961,7 @@ impl InsnVariants {
             InsnVariants::DropColumn => execute::op_drop_column,
             InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
+            InsnVariants::SetTableForeignKeys => execute::op_set_table_foreign_keys,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
             InsnVariants::IfNeg => execute::op_if_neg,
@@ -3068,6 +3078,7 @@ impl Insn {
             | Self::DropColumn { .. }
             | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
+            | Self::SetTableForeignKeys { .. }
             | Self::JournalMode { .. }
             | Self::SetSkipping { .. }
             | Self::BulkInsert { .. }

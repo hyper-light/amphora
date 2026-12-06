@@ -5,6 +5,7 @@ use amphora_engine_parser::{
     ast::{self, TableInternalId},
     parser::Parser,
 };
+use std::num::NonZeroUsize;
 
 use super::{
     index::emit_refill_index,
@@ -18,12 +19,18 @@ use crate::{
     schema::{
         altered_column_for_table, collect_column_dependencies_of_expr, pg_column_type_key_from_ast,
         pg_column_type_key_from_column, BTreeTable, CheckConstraint, Column, ColumnLayout,
-        ForeignKey, FromDefinitionFlags, Index, PrimaryKeyLayout, Schema, Table,
+        ForeignKey, FromDefinitionFlags, Index, PrimaryKeyLayout, ResolvedFkRef, Schema, Table,
         EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
     },
     translate::{
-        emitter::{emit_check_constraints, gencol::compute_virtual_columns, Resolver},
+        emitter::{
+            emit_check_constraints, emit_columns_and_dependencies, gencol::compute_virtual_columns,
+            Resolver,
+        },
         expr::{translate_expr, walk_expr, walk_expr_mut, WalkControl},
+        fkeys::{
+            build_index_affinity_string, emit_fk_restrict_halt, open_read_index, open_read_table,
+        },
         plan::{ColumnMask, ColumnUsedMask, OuterQueryReference, TableReferences},
         trigger::create_trigger_to_sql,
     },
@@ -851,6 +858,277 @@ fn emit_add_column_check_validation(
     Ok(())
 }
 
+/// Refuses ALTER TABLE ADD CONSTRAINT with `FOREIGN KEY constraint failed` when a row `child`
+/// already holds breaks `fk`: a row whose key columns are all non-NULL (MATCH SIMPLE) and whose key
+/// no row of the parent has. The parent is looked up as writes look it up (fkeys.rs
+/// `emit_parent_lookup`): by rowid, or by the parent key's UNIQUE index with its affinities.
+fn emit_add_foreign_key_validation(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    child: &Arc<BTreeTable>,
+    fk: &ResolvedFkRef,
+    database_id: usize,
+) -> Result<()> {
+    let parent = resolver
+        .with_schema(database_id, |s| s.get_btree_table(&fk.fk.parent_table))
+        .ok_or_else(|| LimboError::ParseError(format!("no such table: {}", fk.fk.parent_table)))?;
+    // The places in the child's key of the parent index's columns, in the index's order.
+    let places: Vec<usize> = match &fk.parent_unique_index {
+        None => (0..fk.child_pos.len()).collect(),
+        Some(index) => index
+            .columns
+            .iter()
+            .map(|column| {
+                fk.parent_cols
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&column.name))
+                    .ok_or_else(|| {
+                        LimboError::InternalError("FK parent column has no index".to_string())
+                    })
+            })
+            .collect::<Result<_>>()?,
+    };
+    let child_cursor = program.alloc_cursor_id(CursorType::BTreeTable(child.clone()));
+    program.emit_insn(Insn::OpenRead {
+        cursor_id: child_cursor,
+        root_page: child.root_page,
+        db: database_id,
+    });
+    let parent_cursor = match &fk.parent_unique_index {
+        None => open_read_table(program, &parent, database_id),
+        Some(index) => open_read_index(program, index, database_id),
+    };
+    let done = program.allocate_label();
+    program.emit_insn(Insn::Rewind {
+        cursor_id: child_cursor,
+        pc_if_empty: done,
+    });
+    let row = program.allocate_label();
+    program.preassign_label_to_next_insn(row);
+    let next = program.allocate_label();
+    let key = program.alloc_registers(places.len());
+    // A VIRTUAL generated key column has no stored value: it is computed from the columns it
+    // depends on, as writes compute it (fkeys.rs `build_parent_key`).
+    let virtual_ctx = if fk.child_pos.iter().any(|column| {
+        child
+            .columns()
+            .get(*column)
+            .is_some_and(|c| c.is_virtual_generated())
+    }) {
+        let rowid_reg = program.alloc_register();
+        if child.has_rowid {
+            program.emit_insn(Insn::RowId {
+                cursor_id: child_cursor,
+                dest: rowid_reg,
+            });
+        }
+        Some(emit_columns_and_dependencies(
+            program,
+            child,
+            child_cursor,
+            rowid_reg,
+            fk.child_pos.iter().copied(),
+            resolver,
+        )?)
+    } else {
+        None
+    };
+    for (at, place) in places.iter().enumerate() {
+        let column = *fk.child_pos.get(*place).ok_or_else(|| {
+            LimboError::InternalError("FK key place outside its child columns".to_string())
+        })?;
+        let reg = key
+            .checked_add(at)
+            .ok_or_else(|| LimboError::InternalError("FK key register overflow".to_string()))?;
+        match &virtual_ctx {
+            Some(ctx) => program.emit_insn(Insn::Copy {
+                src_reg: ctx.to_column_reg(column),
+                dst_reg: reg,
+                extra_amount: 0,
+            }),
+            None => program.emit_column_or_rowid(child_cursor, column, reg),
+        }
+        program.emit_insn(Insn::IsNull {
+            reg,
+            target_pc: next,
+        });
+    }
+    let missing = program.allocate_label();
+    match &fk.parent_unique_index {
+        None => {
+            program.emit_insn(Insn::MustBeInt {
+                reg: key,
+                target_pc: Some(missing),
+            });
+            program.emit_insn(Insn::NotExists {
+                cursor: parent_cursor,
+                rowid_reg: key,
+                target_pc: missing,
+            });
+            program.emit_insn(Insn::Goto { target_pc: next });
+        }
+        Some(index) => {
+            if let Some(count) = NonZeroUsize::new(places.len()) {
+                program.emit_insn(Insn::Affinity {
+                    start_reg: key,
+                    count,
+                    affinities: build_index_affinity_string(index, &parent),
+                });
+            }
+            program.emit_insn(Insn::Found {
+                cursor_id: parent_cursor,
+                target_pc: next,
+                record_reg: key,
+                num_regs: places.len(),
+            });
+        }
+    }
+    program.preassign_label_to_next_insn(missing);
+    emit_fk_restrict_halt(program)?;
+    program.preassign_label_to_next_insn(next);
+    program.emit_insn(Insn::Next {
+        cursor_id: child_cursor,
+        pc_if_next: row,
+        fullscan: true,
+        is_index: false,
+    });
+    program.preassign_label_to_next_insn(done);
+    program.emit_insn(Insn::Close {
+        cursor_id: parent_cursor,
+    });
+    program.emit_insn(Insn::Close {
+        cursor_id: child_cursor,
+    });
+    Ok(())
+}
+
+/// The registers holding the `rootpage` and `sql` of the `sqlite_schema` row
+/// [`emit_add_foreign_key_schema_rewrite`] rewrote: NULL until it rewrites one.
+struct RewrittenTableRow {
+    root_page: usize,
+    sql: usize,
+}
+
+/// Rewrites `table`'s `sqlite_schema` row with the key `added_sql` (an `ALTER TABLE .. ADD
+/// CONSTRAINT`) adds, through `limbo_add_foreign_key` (`op_function`), which only computes the new
+/// row. The stored definition is parsed and the constraint appended to its AST, as ALTER COLUMN
+/// and RENAME rewrite a row, so the constraint's name and what the dialect keeps beside the
+/// definition (PostgreSQL's `pg_class` OID and key layout) survive. A row the function leaves as it
+/// read is not written. The held table takes its keys from the returned registers only after the
+/// schema cookie is set (`Insn::SetTableForeignKeys`), so a statement that stops before that
+/// leaves the held schema as it was.
+fn emit_add_foreign_key_schema_rewrite(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    database_id: usize,
+    table: &str,
+    added_sql: &str,
+) -> Result<RewrittenTableRow> {
+    let overflow = || LimboError::InternalError("ALTER TABLE register overflow".to_string());
+    let sqlite_schema = resolver
+        .with_schema(database_id, |s| s.get_btree_table(SQLITE_TABLEID))
+        .ok_or_else(|| {
+            LimboError::ParseError("sqlite_schema table not found in schema".to_string())
+        })?;
+    let schema_column = |name: &str| {
+        sqlite_schema
+            .get_column(name)
+            .map(|(at, _)| at)
+            .ok_or_else(|| LimboError::InternalError(format!("sqlite_schema has no {name}")))
+    };
+    let root_page_column = schema_column("rootpage")?;
+    let sql_column = schema_column("sql")?;
+    let row_len = sqlite_schema.columns().len();
+    let row_len_u32 = u32::try_from(row_len).map_err(|_| overflow())?;
+    let arg_count = row_len.checked_add(2).ok_or_else(overflow)?;
+    let rewritten = RewrittenTableRow {
+        root_page: program.alloc_register(),
+        sql: program.alloc_register(),
+    };
+    for reg in [rewritten.root_page, rewritten.sql] {
+        program.emit_insn(Insn::Null {
+            dest: reg,
+            dest_end: None,
+        });
+    }
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_schema.clone()));
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id,
+        root_page: RegisterOrLiteral::Literal(sqlite_schema.root_page),
+        db: database_id,
+    });
+    let uses_mvcc = database_uses_mvcc(connection, database_id);
+    program.cursor_loop(cursor_id, |program, rowid| -> Result<()> {
+        let args = program.alloc_registers(arg_count);
+        for column in 0..row_len {
+            let reg = args.checked_add(column).ok_or_else(overflow)?;
+            program.emit_column_or_rowid(cursor_id, column, reg);
+        }
+        let table_reg = args.checked_add(row_len).ok_or_else(overflow)?;
+        let added_reg = table_reg.checked_add(1).ok_or_else(overflow)?;
+        program.emit_string8(table.to_string(), table_reg);
+        program.emit_string8(added_sql.to_string(), added_reg);
+        let out = program.alloc_registers(row_len);
+        program.emit_insn(Insn::Function {
+            constant_mask: 0,
+            start_reg: args,
+            dest: out,
+            func: crate::function::FuncCtx {
+                func: Func::AlterTable(AlterTableFunc::AddForeignKey),
+                arg_count,
+                collation: None,
+            },
+        });
+        let read_sql = args.checked_add(sql_column).ok_or_else(overflow)?;
+        let new_sql = out.checked_add(sql_column).ok_or_else(overflow)?;
+        let unchanged = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: read_sql,
+            rhs: new_sql,
+            target_pc: unchanged,
+            flags: CmpInsFlags::default().null_eq(),
+            collation: None,
+        });
+        let record = program.alloc_register();
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: u32::try_from(out).map_err(|_| overflow())?,
+            count: row_len_u32,
+            dest_reg: u32::try_from(record).map_err(|_| overflow())?,
+            index_name: None,
+            affinity_str: None,
+        });
+        // MVCC ends the old version before the new one is written (UPDATE = DELETE + INSERT).
+        if uses_mvcc {
+            program.emit_insn(Insn::Delete {
+                cursor_id,
+                table_name: SQLITE_TABLEID.to_string(),
+                is_part_of_update: true,
+            });
+        }
+        program.emit_insn(Insn::Insert {
+            cursor: cursor_id,
+            key_reg: rowid,
+            record_reg: record,
+            flag: crate::vdbe::insn::InsertFlags(0),
+            table_name: SQLITE_TABLEID.to_string(),
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: args.checked_add(root_page_column).ok_or_else(overflow)?,
+            dst_reg: rewritten.root_page,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: new_sql,
+            dst_reg: rewritten.sql,
+            extra_amount: 0,
+        });
+        program.preassign_label_to_next_insn(unchanged);
+        Ok(())
+    })?;
+    Ok(rewritten)
+}
+
 pub fn translate_alter_table(
     alter: ast::AlterTable,
     resolver: &Resolver,
@@ -1410,6 +1688,7 @@ pub fn translate_alter_table(
                             on_delete: clause
                                 .args
                                 .iter()
+                                .rev()
                                 .find_map(|arg| {
                                     if let ast::RefArg::OnDelete(act) = arg {
                                         Some(*act)
@@ -1421,6 +1700,7 @@ pub fn translate_alter_table(
                             on_update: clause
                                 .args
                                 .iter()
+                                .rev()
                                 .find_map(|arg| {
                                     if let ast::RefArg::OnUpdate(act) = arg {
                                         Some(*act)
@@ -1602,6 +1882,82 @@ pub fn translate_alter_table(
                     });
                 },
             )?
+        }
+        ast::AlterTableBody::AddConstraint(added) => {
+            let ast::TableConstraint::ForeignKey {
+                columns,
+                clause,
+                defer_clause,
+            } = &added.constraint
+            else {
+                bail_parse_error!("ALTER TABLE ADD CONSTRAINT adds only a FOREIGN KEY");
+            };
+            if let Some(column) = columns
+                .iter()
+                .find(|column| btree.get_column(column.col_name.as_str()).is_none())
+            {
+                bail_parse_error!(
+                    "unknown column \"{}\" in foreign key definition",
+                    column.col_name.as_str()
+                );
+            }
+            let decl_order = match btree.foreign_keys.iter().map(|fk| fk.decl_order).max() {
+                None => 0,
+                Some(last) => last.checked_add(1).ok_or_else(|| {
+                    LimboError::ParseError(format!("too many foreign keys on {table_name}"))
+                })?,
+            };
+            let fk = Arc::new(ForeignKey::from_table_constraint(
+                table_name,
+                columns,
+                clause,
+                defer_clause.as_ref(),
+                decl_order,
+            )?);
+            let resolved =
+                resolver.with_schema(database_id, |s| s.resolve_fk_to_add(&fk, &original_btree))?;
+
+            emit_add_foreign_key_validation(
+                program,
+                resolver,
+                &original_btree,
+                &resolved,
+                database_id,
+            )?;
+
+            let next_schema_version = schema_version
+                .checked_add(1)
+                .and_then(|version| i32::try_from(version).ok())
+                .ok_or_else(|| LimboError::InternalError("schema version overflow".to_string()))?;
+            let added_sql = ast::Stmt::AlterTable(ast::AlterTable {
+                name: ast::QualifiedName {
+                    db_name: None,
+                    name: ast::Name::exact(table_name.to_string()),
+                    alias: None,
+                },
+                body: ast::AlterTableBody::AddConstraint(added.clone()),
+            })
+            .to_string();
+            let rewritten = emit_add_foreign_key_schema_rewrite(
+                program,
+                resolver,
+                connection,
+                database_id,
+                table_name,
+                &added_sql,
+            )?;
+            program.emit_insn(Insn::SetCookie {
+                db: database_id,
+                cookie: Cookie::SchemaVersion,
+                value: next_schema_version,
+                p5: 0,
+            });
+            program.emit_insn(Insn::SetTableForeignKeys {
+                db: database_id,
+                table: table_name.to_owned(),
+                root_page: rewritten.root_page,
+                sql: rewritten.sql,
+            });
         }
         ast::AlterTableBody::RenameTo(renamed) => {
             let new_name: &str = &if connection.dialect().name() == "postgres" {

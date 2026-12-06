@@ -1,0 +1,1447 @@
+Subject: hyper-rt: local sockets served on every shard; vectored writes without waiting; spare AFD poll blocks
+Why: Amphora serves its SQLite dialect over a local socket: local::serve hands each connection to the least-loaded shard under one budget, as tcp::serve does on macOS and Windows; try_write_vectored lets a flush send its slices in one writev or WSASend without awaiting; the IOCP driver lends each AFD poll a block reclaimed before, up to its handle bound, instead of a heap allocation per poll; a vectored write of no slices takes nothing with no call, and Linux's sendmsg is given at most UIO_MAXIOV slices
+
+diff --git a/crates/hyper-rt/src/afd.rs b/crates/hyper-rt/src/afd.rs
+index ecedc888068c719af57a4cb30610c55d71a0a94d..b7574b14ccf2cc8d76f773da7edc1c6dd03fcb13 100644
+--- a/crates/hyper-rt/src/afd.rs
++++ b/crates/hyper-rt/src/afd.rs
+@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS};
+ use windows_sys::Win32::Networking::WinSock::{SIO_BASE_HANDLE, SOCKET, WSAIoctl};
+ use windows_sys::Win32::System::IO::OVERLAPPED;
+ 
++use crate::driver::Spares;
+ use crate::error::RtError;
+ 
+ /// Format: `IOCTL_AFD_POLL` — the device control code that arms an AFD readiness poll (wepoll/mio;
+@@ -156,9 +157,10 @@ pub(crate) struct Reclaimed {
+ }
+ 
+ impl Block {
+-    /// Boxes a poll block for `base` socket watching `events`, on behalf of `user_data`, and leaks it to
+-    /// a raw pointer the kernel holds until the poll completes. `overlapped` starts zeroed.
+-    fn leak(base: SOCKET, events: u32, user_data: u64) -> *mut Block {
++    /// A poll block for `base` socket watching `events`, on behalf of `user_data`, in `spare`'s allocation
++    /// when given (a block reclaimed before) or a new one, leaked to a raw pointer the kernel holds until
++    /// the poll completes. `overlapped` starts zeroed.
++    fn leak(spare: Option<Box<Block>>, base: SOCKET, events: u32, user_data: u64) -> *mut Block {
+         let block = Block {
+             // SAFETY: an all-zero OVERLAPPED is a valid, un-started overlapped record.
+             overlapped: unsafe { std::mem::zeroed() },
+@@ -175,15 +177,23 @@ impl Block {
+             user_data,
+             requested: events,
+         };
+-        Box::into_raw(Box::new(block))
++        let boxed = match spare {
++            Some(mut spare) => {
++                *spare = block;
++                spare
++            }
++            None => Box::new(block),
++        };
++        Box::into_raw(boxed)
+     }
+ 
+     /// Reclaims a leaked block once its completion has been delivered, returning the waker word it
+-    /// carried. The caller must pass a pointer the driver got back from the port exactly once.
++    /// carried and keeping the block in `spares` to lend again. The caller must pass a pointer the driver
++    /// got back from the port exactly once.
+     ///
+     /// # Safety
+     /// `ptr` must be a live `Block` leaked by [`Block::leak`] and delivered by the port, taken once.
+-    pub(crate) unsafe fn reclaim(ptr: *mut Block) -> Reclaimed {
++    pub(crate) unsafe fn reclaim(ptr: *mut Block, spares: &mut Spares<Block>) -> Reclaimed {
+         // SAFETY: the contract above — a leaked block delivered once; `from_raw` takes ownership back.
+         let block = unsafe { Box::from_raw(ptr) };
+         // The status the IOCTL left in the overlapped's head (`Internal`, the IO_STATUS_BLOCK's status), as
+@@ -200,10 +210,9 @@ impl Block {
+             STATUS_CANCELLED => Outcome::Cancelled,
+             _ => Outcome::Failed,
+         };
+-        Reclaimed {
+-            user_data: block.user_data,
+-            outcome,
+-        }
++        let user_data = block.user_data;
++        spares.keep(block);
++        Reclaimed { user_data, outcome }
+     }
+ 
+     /// The events a poll still in flight asked for.
+@@ -325,7 +334,8 @@ impl Afd {
+     }
+ 
+     /// Arms a one-shot poll for `events` on `base` (a *base* socket handle, see [`base_socket`]) on
+-    /// behalf of `user_data`, leaking a [`Block`] the port delivers back on completion. Returns the raw
++    /// behalf of `user_data`, leaking a [`Block`] (in `spare`'s allocation when given) the port delivers
++    /// back on completion. Returns the raw
+     /// block pointer so the driver can track and reclaim it. A poll that fails to arm reclaims its block
+     /// and returns the error; one that completes synchronously (the socket is already ready) still posts
+     /// to the port, so the driver's wait handles both the pending and immediate cases uniformly.
+@@ -336,11 +346,12 @@ impl Afd {
+     /// once, when the port delivers it.
+     pub(crate) unsafe fn poll(
+         &self,
++        spare: Option<Box<Block>>,
+         base: SOCKET,
+         events: u32,
+         user_data: u64,
+     ) -> Result<*mut Block, RtError> {
+-        let block = Block::leak(base, events, user_data);
++        let block = Block::leak(spare, base, events, user_data);
+         let info_len = u32::try_from(size_of::<AfdPollInfo>()).unwrap_or(0);
+         // SAFETY: `block` is a fresh leaked `Block`; its `overlapped` head aliases the IO_STATUS_BLOCK the
+         // IOCTL fills, and its `poll_info` is the in/out buffer. The AFD handle is associated with the
+diff --git a/crates/hyper-rt/src/driver.rs b/crates/hyper-rt/src/driver.rs
+index 914da9f3960b5deeca15a11bc1d505286747760e..e117c0109c8763cccdf0cb430a99b2906098df8d 100644
+--- a/crates/hyper-rt/src/driver.rs
++++ b/crates/hyper-rt/src/driver.rs
+@@ -342,10 +342,85 @@ pub(crate) fn refused(call: &'static str, e: rustix::io::Errno) -> RtError {
+     }
+ }
+ 
++/// Spent records a driver lent the kernel (an IOCP driver's AFD poll blocks), kept to lend again instead
++/// of allocating: at most `bound`, the handles the driver may watch at once, each with at most one record
++/// lent; a record spent past the bound is freed. The keeping never allocates once the stack has grown to
++/// its peak, and a growth the allocator refuses frees the record instead.
++#[cfg(any(target_os = "windows", test))]
++#[derive(Debug)]
++pub(crate) struct Spares<T> {
++    kept: Vec<Box<T>>,
++    bound: usize,
++}
++
++#[cfg(any(target_os = "windows", test))]
++impl<T> Spares<T> {
++    /// None kept, none to keep until [`Spares::bound`] says how many.
++    pub(crate) const fn new() -> Self {
++        Self {
++            kept: Vec::new(),
++            bound: 0,
++        }
++    }
++
++    /// Keeps at most `bound` from now on, freeing what is kept past it.
++    pub(crate) fn bound(&mut self, bound: usize) {
++        self.kept.truncate(bound);
++        self.bound = bound;
++    }
++
++    /// A kept record to lend again, the last one kept first.
++    pub(crate) fn take(&mut self) -> Option<Box<T>> {
++        self.kept.pop()
++    }
++
++    /// Keeps `spent` to lend again, or frees it when the bound is reached.
++    pub(crate) fn keep(&mut self, spent: Box<T>) {
++        if self.kept.len() < self.bound && self.kept.try_reserve(1).is_ok() {
++            self.kept.push(spent);
++        }
++    }
++
++    /// The records kept now.
++    #[cfg(test)]
++    fn len(&self) -> usize {
++        self.kept.len()
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    /// T-T1-RT-SPARES-1. Do: bound the spares at two, keep three spent records, take them all back, then
++    /// lower the bound to one with two kept. Expect: the third record past the bound is freed (two kept);
++    /// each taken record is one kept, the same allocation, last kept first, the records lent again with no
++    /// allocation; nothing is lent once they are gone; and a lowered bound frees what is past it.
++    #[test]
++    fn spares_lend_back_the_same_records_up_to_their_bound() {
++        let mut spares = Spares::<[u64; 4]>::new();
++        spares.keep(Box::new([0; 4]));
++        assert_eq!(spares.len(), 0, "nothing is kept before a bound");
++        spares.bound(2);
++        let first = Box::new([1; 4]);
++        let second = Box::new([2; 4]);
++        let (first_at, second_at) = (std::ptr::from_ref(&*first), std::ptr::from_ref(&*second));
++        spares.keep(first);
++        spares.keep(second);
++        spares.keep(Box::new([3; 4]));
++        assert_eq!(spares.len(), 2, "the record past the bound is freed");
++        let taken = spares.take().unwrap();
++        assert!(std::ptr::eq(&*taken, second_at), "the last kept is lent first");
++        assert_eq!(*taken, [2; 4]);
++        let again = spares.take().unwrap();
++        assert!(std::ptr::eq(&*again, first_at), "the same allocation is lent again");
++        assert!(spares.take().is_none(), "nothing is lent once the kept are gone");
++        spares.keep(taken);
++        spares.keep(again);
++        spares.bound(1);
++        assert_eq!(spares.len(), 1, "a lowered bound frees what is past it");
++    }
++
+     /// AC-0.6: the real driver wakes for a kick, delivers a no-op, and supports a timed wait
+     /// despite another kick arriving before its deadline. All registered resources are retired.
+     #[test]
+diff --git a/crates/hyper-rt/src/iocp.rs b/crates/hyper-rt/src/iocp.rs
+index 2d201bc101e41fe02bdd384720678989d3bab96a..f7ba42e7c163b1fab2b18e52de097cd380435790 100644
+--- a/crates/hyper-rt/src/iocp.rs
++++ b/crates/hyper-rt/src/iocp.rs
+@@ -18,6 +18,7 @@ use windows_sys::Win32::System::IO::{
+ };
+ 
+ use crate::afd::{Afd, Block, Outcome, READABLE_EVENTS, WRITABLE_EVENTS, base_socket};
++use crate::driver::Spares;
+ use crate::driver::{Completion, Driver, DriverKind, Kick, KickPort, nanos_since};
+ use crate::error::RtError;
+ use crate::interests::Readiness;
+@@ -275,6 +276,9 @@ pub struct IocpDriver {
+     outstanding: HashMap<i32, Watch>,
+     /// The handles `outstanding` may hold (`interests_per_shard`).
+     handles_bound: usize,
++    /// Reclaimed poll blocks lent again by the next polls, at most `handles_bound`: a socket has one poll
++    /// in flight, so a steady state of `WouldBlock`s reuses its blocks without a heap allocation.
++    spares: Spares<Block>,
+     /// Polls issued and not yet reclaimed, cancelled ones included: what the drop drains.
+     in_flight: usize,
+     /// A timed wait's timer, where this Windows carries one ([`Precise`]).
+@@ -338,6 +342,7 @@ impl IocpDriver {
+             afd: None,
+             outstanding: HashMap::new(),
+             handles_bound: 0,
++            spares: Spares::new(),
+             in_flight: 0,
+             precise: Precise::make(),
+         })
+@@ -412,10 +417,11 @@ impl IocpDriver {
+         // The inverse of `netsys::Socket::raw_id`: the `i32`'s 32 bits, widened to the pointer-width `SOCKET`.
+         let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
+         let base = base_socket(socket)?;
++        let spare = self.spares.take();
+         let afd = self.afd()?;
+         // SAFETY: `afd()` associated the device with this port before returning it, so the poll's
+         // completion is delivered here and the block is reclaimed exactly once (`wait`, or the drop's drain).
+-        let block = unsafe { afd.poll(base, events, tag)? };
++        let block = unsafe { afd.poll(spare, base, events, tag)? };
+         self.in_flight = self.in_flight.saturating_add(1);
+         Ok(block)
+     }
+@@ -426,7 +432,7 @@ impl IocpDriver {
+     /// and arm again, so none is left without a poll (mantle's final review, second pass, finding 1).
+     fn complete(&mut self, block: *mut Block) -> Option<Completion> {
+         // SAFETY: `block` is a `Block` leaked by `Afd::poll` and delivered by the port exactly once.
+-        let reclaimed = unsafe { Block::reclaim(block) };
++        let reclaimed = unsafe { Block::reclaim(block, &mut self.spares) };
+         self.in_flight = self.in_flight.saturating_sub(1);
+         let raw = crate::interests::handle_of(reclaimed.user_data)?;
+         let current = self
+@@ -687,6 +693,7 @@ impl Driver for IocpDriver {
+         let room = handles.checked_mul(2).ok_or(refused.clone())?;
+         self.outstanding.try_reserve(room).map_err(|_| refused)?;
+         self.handles_bound = handles;
++        self.spares.bound(handles);
+         Ok(())
+     }
+ 
+diff --git a/crates/hyper-rt/src/local.rs b/crates/hyper-rt/src/local.rs
+index 0b609c55020f81ce28fd8fbd21a362aa79fcabf2..2fad79e789a4ab160a41a545289c38edd828899f 100644
+--- a/crates/hyper-rt/src/local.rs
++++ b/crates/hyper-rt/src/local.rs
+@@ -7,9 +7,13 @@
+ //! and that process's token's user SID), and [`current_user`] names this process's user to compare it with.
+ //! Access is first kept by the directory the socket lives in, one only its owner may enter, so a peer of
+ //! another user cannot connect at all; the identity is the second wall.
++//!
++//! **Serving on every shard** is [`serve`]: one acceptor, on the first shard, hands each connection to the
++//! shard with the fewest open, every connection under a process-wide [`ConnectionBudget`] (as
++//! [`crate::tcp::serve`] does on macOS and Windows).
+ 
+ use std::io::{IoSlice, IoSliceMut};
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ 
+ pub use crate::localsys::{PeerIdentity, UserId};
+ 
+@@ -17,7 +21,12 @@ use crate::error::RtError;
+ use crate::localsys;
+ use crate::netsys::Io;
+ use crate::readiness::{socket_readable as readable, socket_writable as writable};
+-use crate::tcp::{Shutdown, TcpStream};
++use crate::runtime::Runtime;
++use crate::sync::cell::CellRef;
++use crate::tcp::{
++    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving, Shutdown,
++    TcpStream,
++};
+ use crate::tcpsys::{self, Stream};
+ 
+ /// The user this process runs as, to compare a peer's with.
+@@ -25,12 +34,34 @@ pub fn current_user() -> Result<UserId, RtError> {
+     localsys::current_user()
+ }
+ 
++/// Serves `path` on every shard of `rt` (module doc): each connection takes a slot of `budget`, past which
++/// it is closed at once, and is handed to `handler` on the shard that serves it; `backlog` is the
++/// listener's accept queue. Refused when the path exists. Returns once the listener is bound; the accept
++/// loop runs until the runtime shuts down.
++pub fn serve<H, F>(
++    rt: &Runtime,
++    path: &Path,
++    backlog: u32,
++    budget: ConnectionBudget,
++    handler: H,
++) -> Result<Serving<PathBuf>, RtError>
++where
++    H: Fn(LocalStream) -> F + Clone + Send + 'static,
++    F: Future<Output = ()> + 'static,
++{
++    let (serving, holders) = Serving::claimed(rt, path.to_path_buf())?;
++    let listener = LocalListener::bind(path, backlog)?.with_budget(budget);
++    serving.hand_off(&holders, listener, &handler)?;
++    Ok(serving)
++}
++
+ /// A listening local socket.
+ #[derive(Debug)]
+ pub struct LocalListener {
+     stream: Stream,
+     /// An accept takes at most this many connections before it yields.
+     backlog: u32,
++    intake: Intake,
+ }
+ 
+ impl LocalListener {
+@@ -40,23 +71,40 @@ impl LocalListener {
+         Ok(LocalListener {
+             stream: tcpsys::adopt(owned)?,
+             backlog: backlog.max(1),
++            intake: Intake::default(),
+         })
+     }
+ 
++    /// Accepts within `budget`: a connection past it is closed at once and counted
++    /// ([`LocalListener::refused`]).
++    #[must_use]
++    pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
++        self.intake = Intake::budgeted(budget);
++        self
++    }
++
++    /// Connections closed at once because the budget was full.
++    pub fn refused(&self) -> u64 {
++        self.intake.refused()
++    }
++
+     /// Accepts the next connection, awaiting readability when none is pending; at most the backlog's worth
+     /// of attempts before it yields to the driver.
+     pub async fn accept(&self) -> Result<LocalStream, RtError> {
+         loop {
+             for _ in 0..self.backlog {
+-                match tcpsys::accept(&self.stream)? {
+-                    Io::Ready(accepted) => {
+-                        // A peer gone already is dropped; the listener goes on (finding 5).
+-                        if let Ok(inner) = TcpStream::local(accepted) {
+-                            return Ok(LocalStream { inner });
+-                        }
+-                    }
++                let accepted = match tcpsys::accept(&self.stream)? {
++                    Io::Ready(accepted) => accepted,
+                     Io::WouldBlock => break,
+-                    Io::Interrupted | Io::Astray => {}
++                    Io::Interrupted | Io::Astray => continue,
++                };
++                // Refused: closed by the drop, the refusal a client sees as an end of stream.
++                let Admit::Slot(slot) = self.intake.admit() else {
++                    continue;
++                };
++                // A peer gone already is dropped; the listener goes on (finding 5).
++                if let Ok(inner) = TcpStream::local(accepted, slot) {
++                    return Ok(LocalStream { inner });
+                 }
+             }
+             readable(self.stream.raw_id()).await?;
+@@ -85,7 +133,7 @@ impl LocalStream {
+             }
+         }
+         Ok(LocalStream {
+-            inner: TcpStream::local(stream)?,
++            inner: TcpStream::local(stream, None)?,
+         })
+     }
+ 
+@@ -109,6 +157,12 @@ impl LocalStream {
+         self.inner.write(buf).await
+     }
+ 
++    /// Writes from `bufs` in order, in one call of at most the slices one call takes, without waiting: the
++    /// bytes the kernel took, `Some(0)` for no slices, or `None` when the send buffer is full.
++    pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
++        self.inner.try_write_vectored(bufs)
++    }
++
+     /// Writes from `bufs` in order, in one call.
+     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
+         self.inner.write_vectored(bufs).await
+@@ -124,3 +178,27 @@ impl LocalStream {
+         self.inner.shutdown(how)
+     }
+ }
++
++impl Acceptor for LocalListener {
++    type Stream = LocalStream;
++
++    fn accept(&self) -> impl Future<Output = Result<LocalStream, RtError>> + Send {
++        LocalListener::accept(self)
++    }
++}
++
++impl Handed for LocalStream {
++    fn count_in(&mut self, local: CellRef) {
++        self.inner.count_in(local);
++    }
++
++    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
++        self.inner.into_parts()
++    }
++
++    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError> {
++        Ok(LocalStream {
++            inner: TcpStream::local_from_parts(owned, slot)?,
++        })
++    }
++}
+diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
+index 3d314465f8110e1c0a39e2f7164ca63cfa0457ff..b4dd08fb33cb531bd13735cf2d53926a3d3e92e8 100644
+--- a/crates/hyper-rt/src/tcp/mod.rs
++++ b/crates/hyper-rt/src/tcp/mod.rs
+@@ -24,13 +24,15 @@
+ //! client sees as a reset). The budget is process-wide: every shard's listener may share one, and a slot
+ //! returns when its stream drops, wherever that is.
+ //!
+-//! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux and macOS,
+-//! and on Windows, which has no equivalent, one acceptor handing each connection to the least-loaded shard.
++//! **Accepting on every shard** is [`serve`]: a listener per shard with `SO_REUSEPORT` on Linux, and on
++//! macOS and Windows, where it does not balance or does not exist, one acceptor handing each connection to
++//! the least-loaded shard; [`crate::local::serve`] hands off a local socket's connections the same way.
+ //!
+ //! TCP is host-local here: it has no simulated fabric and runs on a real runtime.
+ 
+ mod serve;
+ 
++pub(crate) use serve::{Acceptor, Handed};
+ pub use serve::{Serving, serve};
+ 
+ use std::io::{IoSlice, IoSliceMut};
+@@ -122,6 +124,51 @@ impl Drop for ConnectionBudget {
+     }
+ }
+ 
++/// How a listener admits what it accepts: under its budget, if it has one, counting the connections it
++/// closed for want of a slot.
++#[derive(Debug, Default)]
++pub(crate) struct Intake {
++    budget: Option<ConnectionBudget>,
++    refused: AtomicU64,
++}
++
++/// An accepted connection's admission.
++pub(crate) enum Admit {
++    /// Admitted, with its budget slot when the listener has a budget.
++    Slot(Option<ConnectionSlot>),
++    /// The budget is full: the caller closes the connection, already counted refused.
++    Refused,
++}
++
++impl Intake {
++    /// Admits under `budget`.
++    pub(crate) fn budgeted(budget: ConnectionBudget) -> Self {
++        Self {
++            budget: Some(budget),
++            refused: AtomicU64::new(0),
++        }
++    }
++
++    /// Takes an accepted connection's slot, or counts it refused.
++    pub(crate) fn admit(&self) -> Admit {
++        let Some(budget) = &self.budget else {
++            return Admit::Slot(None);
++        };
++        match budget.try_take() {
++            Some(slot) => Admit::Slot(Some(slot)),
++            None => {
++                self.refused.fetch_add(1, Ordering::Relaxed);
++                Admit::Refused
++            }
++        }
++    }
++
++    /// Connections closed at once because the budget was full.
++    pub(crate) fn refused(&self) -> u64 {
++        self.refused.load(Ordering::Relaxed)
++    }
++}
++
+ impl Drop for ConnectionSlot {
+     fn drop(&mut self) {
+         if let Some(global) = self.global {
+@@ -144,9 +191,7 @@ pub struct TcpListener {
+     stream: Stream,
+     /// The kernel's accept queue, as asked: an accept takes at most this many connections before it yields.
+     backlog: u32,
+-    budget: Option<ConnectionBudget>,
+-    /// Connections closed at once because the budget was full.
+-    refused: AtomicU64,
++    intake: Intake,
+ }
+ 
+ impl TcpListener {
+@@ -169,8 +214,7 @@ impl TcpListener {
+         Ok(TcpListener {
+             stream,
+             backlog: backlog.max(1),
+-            budget: None,
+-            refused: AtomicU64::new(0),
++            intake: Intake::default(),
+         })
+     }
+ 
+@@ -178,7 +222,7 @@ impl TcpListener {
+     /// ([`TcpListener::refused`]).
+     #[must_use]
+     pub fn with_budget(mut self, budget: ConnectionBudget) -> Self {
+-        self.budget = Some(budget);
++        self.intake = Intake::budgeted(budget);
+         self
+     }
+ 
+@@ -188,8 +232,7 @@ impl TcpListener {
+         Ok(TcpListener {
+             stream: tcpsys::adopt(owned)?,
+             backlog: backlog.max(1),
+-            budget: None,
+-            refused: AtomicU64::new(0),
++            intake: Intake::default(),
+         })
+     }
+ 
+@@ -205,7 +248,7 @@ impl TcpListener {
+ 
+     /// Connections closed at once because the budget was full.
+     pub fn refused(&self) -> u64 {
+-        self.refused.load(Ordering::Relaxed)
++        self.intake.refused()
+     }
+ 
+     /// Accepts the next connection, awaiting readability through the driver when none is pending. The
+@@ -220,17 +263,9 @@ impl TcpListener {
+                     Io::WouldBlock => break,
+                     Io::Interrupted | Io::Astray => continue,
+                 };
+-                let slot = match &self.budget {
+-                    None => None,
+-                    Some(budget) => match budget.try_take() {
+-                        Some(slot) => Some(slot),
+-                        None => {
+-                            // Closed by the drop: the refusal a client sees as a reset.
+-                            drop(accepted);
+-                            self.refused.fetch_add(1, Ordering::Relaxed);
+-                            continue;
+-                        }
+-                    },
++                // Refused: closed by the drop, the refusal a client sees as a reset.
++                let Admit::Slot(slot) = self.intake.admit() else {
++                    continue;
+                 };
+                 // A peer that reset the connection already can refuse its options (macOS, BSD): that
+                 // connection is dropped, and the listener goes on (mantle's review, finding 5).
+@@ -294,11 +329,20 @@ impl TcpStream {
+         Self::from_parts(owned, None)
+     }
+ 
+-    /// A connected local (`AF_UNIX`) stream: [`crate::local`] reads and writes through this type, with no
+-    /// `TCP_NODELAY` (a local socket has no Nagle) and no `SIGPIPE`.
+-    pub(crate) fn local(stream: Stream) -> Result<TcpStream, RtError> {
++    /// A connected local (`AF_UNIX`) stream and its budget slot: [`crate::local`] reads and writes through
++    /// this type, with no `TCP_NODELAY` (a local socket has no Nagle, and refuses the option) and no
++    /// `SIGPIPE`.
++    pub(crate) fn local(stream: Stream, slot: Option<ConnectionSlot>) -> Result<TcpStream, RtError> {
+         tcpsys::set_no_sigpipe(&stream)?;
+-        Ok(TcpStream { stream, slot: None })
++        Ok(TcpStream { stream, slot })
++    }
++
++    /// Adopts a local stream's socket and the budget slot it moved with on the current shard.
++    pub(crate) fn local_from_parts(
++        owned: OwnedStream,
++        slot: Option<ConnectionSlot>,
++    ) -> Result<TcpStream, RtError> {
++        Self::local(tcpsys::adopt(owned)?, slot)
+     }
+ 
+     /// The handle [`crate::readiness::readable`] and [`crate::readiness::writable`] wait on (an fd on Unix,
+@@ -436,15 +480,23 @@ impl TcpStream {
+         }
+     }
+ 
++    /// Writes from `bufs` in order, in one call (`sendmsg`, `writev`, `WSASend`) of at most the slices one
++    /// call takes (`UIO_MAXIOV` on Linux, `IOV_MAX` on macOS), without waiting: the bytes the kernel took,
++    /// `Some(0)` for no slices, or `None` when the send buffer is full.
++    pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
++        Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
++            Io::Ready(n) => Some(n),
++            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
++        })
++    }
++
+     /// Writes from `bufs` in order, in one call, awaiting writability while the send buffer is full.
+     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
+         loop {
+-            match tcpsys::write_vectored(&self.stream, bufs)? {
+-                Io::Ready(n) => return Ok(n),
+-                Io::WouldBlock | Io::Interrupted | Io::Astray => {
+-                    writable(self.stream.raw_id()).await?;
+-                }
++            if let Some(n) = self.try_write_vectored(bufs)? {
++                return Ok(n);
+             }
++            writable(self.stream.raw_id()).await?;
+         }
+     }
+ 
+diff --git a/crates/hyper-rt/src/tcp/serve.rs b/crates/hyper-rt/src/tcp/serve.rs
+index eb40c2e6f85fdc33b7bbf9939f36e63823a4131f..4bf9573174074ad8e85a0c0fb35aada973e05e75 100644
+--- a/crates/hyper-rt/src/tcp/serve.rs
++++ b/crates/hyper-rt/src/tcp/serve.rs
+@@ -1,5 +1,6 @@
+-//! Accepting on every shard (docs/runtime.md §5.2). [`serve`] binds an address for a runtime and serves
+-//! each connection on a shard with the caller's handler:
++//! Accepting on every shard (docs/runtime.md §5.2). [`serve`] binds an address for a runtime, and
++//! [`crate::local::serve`] a local socket's path, and serves each connection on a shard with the caller's
++//! handler:
+ //!
+ //! - **Linux**: every shard binds its own listener with `SO_REUSEPORT`, and the kernel spreads connections
+ //!   among them by a hash of their addresses (socket(7)); each shard accepts and serves its own.
+@@ -9,10 +10,13 @@
+ //!   be `Send`. Windows has no `SO_REUSEPORT`; macOS has it with BSD's meaning, which does not balance: every
+ //!   connection went to the last listener bound (`tests/tcp_serve.rs` measured 32 of 32 on one of four
+ //!   shards), and XNU has no `SO_REUSEPORT_LB`.
++//! - **Local sockets, every OS**: one acceptor hands off as on macOS and Windows; no OS spreads an
++//!   `AF_UNIX` listener's connections over several listeners of one path.
+ //!
+ //! Every connection takes a slot of the process-wide [`ConnectionBudget`] and is counted on its shard;
+ //! both are given back when the stream drops, wherever it went. The shard counts are process-wide cells
+-//! (`crate::sync::cell`), read by the Windows acceptor to choose a shard and by [`Serving::open`].
++//! (`crate::sync::cell`), read by the hand-off acceptor (macOS, Windows, local sockets) to choose a shard
++//! and by [`Serving::open`].
+ //!
+ //! **Descriptors run out** (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; Winsock's `WSAEMFILE`,
+ //! `WSAENOBUFS`): an accept loop with connections of its own open waits until one of them closes and frees
+@@ -20,11 +24,12 @@
+ //! cannot be the cause, so the shard stops serving and records the error ([`Serving::ended`]): the
+ //! descriptor limit is below what the process needs, a configuration to fix, not a condition to wait out.
+ 
++use std::path::{Path, PathBuf};
+ use std::pin::Pin;
+ use std::sync::atomic::Ordering;
+ use std::task::{Context, Poll};
+ 
+-use super::{ConnectionBudget, SocketAddr, TcpListener, TcpStream};
++use super::{ConnectionBudget, ConnectionSlot, OwnedStream, SocketAddr, TcpListener, TcpStream};
+ use crate::control::Control;
+ use crate::error::RtError;
+ use crate::registry::{self, SlotHolder};
+@@ -69,11 +74,54 @@ impl Drop for HeldCell {
+     }
+ }
+ 
+-/// An address served on a runtime's shards. Dropping it gives the counts back; the accept loops end with
+-/// the runtime.
++/// A listener an acceptor takes connections from, to hand each to the shard that serves it.
++pub(crate) trait Acceptor {
++    /// What an accept yields.
++    type Stream: Handed;
++
++    /// The next connection.
++    fn accept(&self) -> impl Future<Output = Result<Self::Stream, RtError>> + Send;
++}
++
++/// A stream counted on the shard that serves it and moved there as its owned socket and budget slot.
++pub(crate) trait Handed: Sized + Send {
++    /// Counts the stream in its shard's `local` cell, given back with its slot.
++    fn count_in(&mut self, local: CellRef);
++
++    /// The stream's socket and its budget slot, to move both to another shard.
++    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>);
++
++    /// Adopts a moved socket and its slot on the current shard.
++    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError>;
++}
++
++impl Acceptor for TcpListener {
++    type Stream = TcpStream;
++
++    fn accept(&self) -> impl Future<Output = Result<TcpStream, RtError>> + Send {
++        TcpListener::accept(self)
++    }
++}
++
++impl Handed for TcpStream {
++    fn count_in(&mut self, local: CellRef) {
++        TcpStream::count_in(self, local);
++    }
++
++    fn into_parts(self) -> (OwnedStream, Option<ConnectionSlot>) {
++        TcpStream::into_parts(self)
++    }
++
++    fn from_parts(owned: OwnedStream, slot: Option<ConnectionSlot>) -> Result<Self, RtError> {
++        TcpStream::from_parts(owned, slot)
++    }
++}
++
++/// An address (a [`SocketAddr`], or a local socket's [`PathBuf`]) served on a runtime's shards. Dropping it
++/// gives the counts back; the accept loops end with the runtime.
+ #[derive(Debug)]
+-pub struct Serving {
+-    addr: SocketAddr,
++pub struct Serving<A = SocketAddr> {
++    addr: A,
+     shards: Vec<ShardCells>,
+ }
+ 
+@@ -82,6 +130,89 @@ impl Serving {
+     pub fn local_addr(&self) -> SocketAddr {
+         self.addr
+     }
++}
++
++impl Serving<PathBuf> {
++    /// The local socket's path served.
++    pub fn path(&self) -> &Path {
++        &self.addr
++    }
++}
++
++impl<A> Serving<A> {
++    /// Claims a count and an end cell for each of `rt`'s shards, with the holders their loops are sent to.
++    /// Refused for a runtime of no shards, before any listener binds or socket file appears.
++    pub(crate) fn claimed(rt: &Runtime, addr: A) -> Result<(Self, Vec<SlotHolder>), RtError> {
++        if rt.shard_ids().is_empty() {
++            return Err(RtError::BadConfig {
++                what: "serving on a runtime with no shards",
++            });
++        }
++        let mut shards = Vec::new();
++        shards
++            .try_reserve_exact(rt.shard_ids().len())
++            .map_err(|_| RtError::Capacity {
++                what: "served shards",
++                bound: rt.shard_ids().len(),
++            })?;
++        let mut serving = Serving { addr, shards };
++        for shard in rt.shard_ids() {
++            let count = claim(1)?;
++            let ended = claim(1).inspect_err(|_| count.release())?;
++            serving.shards.push(ShardCells {
++                shard: *shard,
++                count,
++                ended,
++            });
++        }
++        let holders = serving
++            .shards
++            .iter()
++            .map(|cells| {
++                rt.holder_of(cells.shard).ok_or(RtError::ShardGone {
++                    shard: cells.shard.0,
++                })
++            })
++            .collect::<Result<Vec<SlotHolder>, RtError>>()?;
++        Ok((serving, holders))
++    }
++
++    /// Starts one acceptor on the first shard, taking `listener`'s connections and handing each to the shard
++    /// with the fewest open (the acceptor's own included).
++    pub(crate) fn hand_off<L, H, F>(
++        &self,
++        holders: &[SlotHolder],
++        listener: L,
++        handler: &H,
++    ) -> Result<(), RtError>
++    where
++        L: Acceptor + Send + Sync + 'static,
++        H: Fn(L::Stream) -> F + Clone + Send + 'static,
++        F: Future<Output = ()> + 'static,
++    {
++        let (Some(acceptor), Some(first)) = (holders.first(), self.shards.first()) else {
++            return Err(RtError::BadConfig {
++                what: "serving on a runtime with no shards",
++            });
++        };
++        let mut targets = Vec::new();
++        targets
++            .try_reserve_exact(self.shards.len())
++            .map_err(|_| RtError::Capacity {
++                what: "served shards",
++                bound: self.shards.len(),
++            })?;
++        for (cells, holder) in self.shards.iter().zip(holders) {
++            targets.push((*holder, HeldCell::retained(cells.count)));
++        }
++        let ended = HeldCell::retained(first.ended);
++        let handler = handler.clone();
++        let accept = async move {
++            accept_and_hand_off(&listener, &targets, ended.get(), handler).await;
++        };
++        let request = Box::new(SpawnRequest::new(Box::pin(accept), None));
++        registry::send_control_to_holder(*acceptor, Control::Spawn(request))
++    }
+ 
+     /// The connections open on each shard now.
+     pub fn open(&self) -> Vec<(ShardId, u64)> {
+@@ -110,7 +241,7 @@ impl Serving {
+     }
+ }
+ 
+-impl Drop for Serving {
++impl<A> Drop for Serving<A> {
+     fn drop(&mut self) {
+         for cells in &self.shards {
+             cells.count.release();
+@@ -227,35 +358,7 @@ where
+     H: Fn(TcpStream) -> F + Clone + Send + 'static,
+     F: Future<Output = ()> + 'static,
+ {
+-    let mut shards = Vec::new();
+-    shards
+-        .try_reserve_exact(rt.shard_ids().len())
+-        .map_err(|_| RtError::Capacity {
+-            what: "served shards",
+-            bound: rt.shard_ids().len(),
+-        })?;
+-    let mut serving = Serving {
+-        addr: addr.into(),
+-        shards,
+-    };
+-    for shard in rt.shard_ids() {
+-        let count = claim(1)?;
+-        let ended = claim(1).inspect_err(|_| count.release())?;
+-        serving.shards.push(ShardCells {
+-            shard: *shard,
+-            count,
+-            ended,
+-        });
+-    }
+-    let holders = serving
+-        .shards
+-        .iter()
+-        .map(|cells| {
+-            rt.holder_of(cells.shard).ok_or(RtError::ShardGone {
+-                shard: cells.shard.0,
+-            })
+-        })
+-        .collect::<Result<Vec<SlotHolder>, RtError>>()?;
++    let (mut serving, holders) = Serving::claimed(rt, addr.into())?;
+     serving.addr = start(&serving, &holders, backlog, &budget, &handler)?;
+     Ok(serving)
+ }
+@@ -343,40 +446,19 @@ where
+ {
+     let listener = TcpListener::bind(serving.addr, backlog)?.with_budget(budget.clone());
+     let bound = listener.local_addr()?;
+-    let (Some(acceptor), Some(first)) = (holders.first(), serving.shards.first()) else {
+-        return Err(RtError::BadConfig {
+-            what: "serving on a runtime with no shards",
+-        });
+-    };
+-    let mut targets = Vec::new();
+-    targets
+-        .try_reserve_exact(serving.shards.len())
+-        .map_err(|_| RtError::Capacity {
+-            what: "served shards",
+-            bound: serving.shards.len(),
+-        })?;
+-    for (cells, holder) in serving.shards.iter().zip(holders) {
+-        targets.push((*holder, HeldCell::retained(cells.count)));
+-    }
+-    let ended = HeldCell::retained(first.ended);
+-    let handler = handler.clone();
+-    let accept = async move {
+-        accept_and_hand_off(&listener, &targets, ended.get(), handler).await;
+-    };
+-    let request = Box::new(SpawnRequest::new(Box::pin(accept), None));
+-    registry::send_control_to_holder(*acceptor, Control::Spawn(request))?;
++    serving.hand_off(holders, listener, handler)?;
+     Ok(bound)
+ }
+ 
+-/// The acceptor's loop (macOS and Windows).
+-#[cfg(not(target_os = "linux"))]
+-async fn accept_and_hand_off<H, F>(
+-    listener: &TcpListener,
++/// The acceptor's loop ([`Serving::hand_off`]).
++async fn accept_and_hand_off<L, H, F>(
++    listener: &L,
+     targets: &[(SlotHolder, HeldCell)],
+     ended: CellRef,
+     handler: H,
+ ) where
+-    H: Fn(TcpStream) -> F + Clone + Send + 'static,
++    L: Acceptor,
++    H: Fn(L::Stream) -> F + Clone + Send + 'static,
+     F: Future<Output = ()> + 'static,
+ {
+     let counts: Vec<CellRef> = targets.iter().map(|(_, count)| count.get()).collect();
+@@ -399,7 +481,7 @@ async fn accept_and_hand_off<H, F>(
+                 let handler = handler.clone();
+                 // Made on the target shard: the handler's future never crosses a thread.
+                 let launch = async move {
+-                    if let Ok(stream) = TcpStream::from_parts(owned, slot) {
++                    if let Ok(stream) = L::Stream::from_parts(owned, slot) {
+                         let _ = crate::futures::spawn_detached(handler(stream));
+                     }
+                 };
+diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
+index f47b2e0a4f9cf294f99351a68d7d5b735e3afcde..70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e 100644
+--- a/crates/hyper-rt/src/tcpsys.rs
++++ b/crates/hyper-rt/src/tcpsys.rs
+@@ -197,18 +197,27 @@ mod imp {
+         }
+     }
+ 
+-    /// Writes from `bufs` in one call. On Linux through `sendmsg` with `MSG_NOSIGNAL` (as [`write`]).
++    /// Writes from `bufs` in one call, from at most the slices one call takes; no slices write nothing, with
++    /// no call (macOS's `writev` refuses none, `EINVAL`, writev(2)). On Linux through `sendmsg` with
++    /// `MSG_NOSIGNAL` (as [`write`]), given at most `UIO_MAXIOV` slices (more are `EMSGSIZE`, net/socket.c);
++    /// elsewhere rustix's `writev` takes at most `IOV_MAX`.
+     pub(crate) fn write_vectored(
+         stream: &Stream,
+         bufs: &[IoSlice<'_>],
+     ) -> Result<Io<usize>, RtError> {
++        if bufs.is_empty() {
++            return Ok(Io::Ready(0));
++        }
+         #[cfg(target_os = "linux")]
+-        let written = rustix::net::sendmsg(
+-            &stream.fd,
+-            bufs,
+-            &mut rustix::net::SendAncillaryBuffer::default(),
+-            rustix::net::SendFlags::NOSIGNAL,
+-        );
++        let written = {
++            let most = usize::try_from(libc::UIO_MAXIOV).unwrap_or(1);
++            rustix::net::sendmsg(
++                &stream.fd,
++                bufs.get(..most).unwrap_or(bufs),
++                &mut rustix::net::SendAncillaryBuffer::default(),
++                rustix::net::SendFlags::NOSIGNAL,
++            )
++        };
+         #[cfg(not(target_os = "linux"))]
+         let written = rustix::io::writev(&stream.fd, bufs);
+         match written {
+@@ -693,10 +702,15 @@ mod imp {
+         Ok(Io::Ready(usize::try_from(rc).unwrap_or(0)))
+     }
+ 
++    /// Writes from `bufs` in one call; no slices write nothing, with no call, so `WSASend` is never handed
++    /// an empty slice's dangling pointer.
+     pub(crate) fn write_vectored(
+         stream: &Stream,
+         bufs: &[IoSlice<'_>],
+     ) -> Result<Io<usize>, RtError> {
++        if bufs.is_empty() {
++            return Ok(Io::Ready(0));
++        }
+         let mut sent: u32 = 0;
+         // SAFETY: `IoSlice` is guaranteed ABI-compatible with `WSABUF` on Windows (std::io::IoSlice); WSASend
+         // only reads the buffers, live for the call; no overlapped structure, so it completes now or fails.
+diff --git a/crates/hyper-rt/tests/local_serve.rs b/crates/hyper-rt/tests/local_serve.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2abff4746437b16f57ae33ef10ede4d1ca340e5
+--- /dev/null
++++ b/crates/hyper-rt/tests/local_serve.rs
+@@ -0,0 +1,305 @@
++//! Serving a local socket on every shard (docs/runtime.md §5.3): `local::serve` hands each connection to
++//! the shard with the fewest open, under the process-wide budget, and its accept loop ends with the
++//! runtime. Every wait runs under a hang guard ([`HANG_NS`]), so a lost connection fails the test instead
++//! of stalling the suite.
++
++// Test harness code: a panic here is a failed test (CLAUDE.md §1).
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::missing_panics_doc,
++    clippy::cognitive_complexity
++)]
++
++use std::collections::BTreeMap;
++use std::io::IoSlice;
++use std::ops::Deref;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++use std::sync::mpsc;
++use std::time::Duration;
++
++use hyper_rt::error::RtError;
++use hyper_rt::futures::within;
++use hyper_rt::local::{LocalListener, LocalStream, serve};
++use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
++use hyper_rt::tcp::{ConnectionBudget, Shutdown};
++
++fn config(shards: u16) -> RuntimeConfig {
++    RuntimeConfig {
++        shards,
++        tasks_per_shard: 64,
++        timers_per_shard: 64,
++        interests_per_shard: 64,
++        ring_entries: 64,
++        step_budget_ns: 1_000_000_000,
++        timer_tick_ns: 100_000,
++        batch: 64,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: None,
++        latency_objective_ns: None,
++    }
++}
++
++/// A socket path of this test's own, short enough for `sun_path` (104 bytes on macOS), removed when it
++/// drops, so a failing test leaves no socket file behind.
++struct SocketPath(PathBuf);
++
++impl SocketPath {
++    fn new(name: &str) -> Self {
++        let path = std::env::temp_dir().join(format!("hrt-{}-{name}.sock", std::process::id()));
++        let _ = std::fs::remove_file(&path);
++        Self(path)
++    }
++}
++
++impl Deref for SocketPath {
++    type Target = Path;
++
++    fn deref(&self) -> &Path {
++        &self.0
++    }
++}
++
++impl Drop for SocketPath {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_file(&self.0);
++    }
++}
++
++/// Shape: the shards serving.
++const SHARDS: u16 = 4;
++/// Shape: the connections the budget admits, all held open at once: two per shard.
++const CONNECTIONS: usize = 8;
++/// Shape: the listener's accept queue: every connection, and the one past the budget, may be pending.
++const BACKLOG: u32 = 16;
++/// Hang guard: how long any one wait may take before the test fails rather than hangs; a step takes
++/// microseconds.
++const HANG_NS: u64 = 5_000_000_000;
++
++/// Reads exactly `buf.len()` bytes under the hang guard.
++async fn read_exact(stream: &LocalStream, buf: &mut [u8]) {
++    let mut got = 0;
++    while got < buf.len() {
++        let n = within(HANG_NS, stream.read(&mut buf[got..]))
++            .await
++            .unwrap()
++            .expect("read within the hang guard")
++            .unwrap();
++        assert_ne!(n, 0, "the server answered before its end");
++        got += n;
++    }
++}
++
++/// Do (T-T1-RT-LOCAL-SERVE-1): serve a local socket on four shards with a budget of eight and a handler
++/// that first names its shard, then echoes; eight clients connect and hold, each sending a request in two
++/// slices through one vectored write and reading its echo; a ninth connects past the budget; then the
++/// eight close, and the runtime shuts down. Expect: every client named a shard and got its bytes back; all
++/// four shards served and none more than ⌈8/4⌉ = 2; the ninth was closed by the server without a handler
++/// while the budget and the shard counts stayed at eight; every count back to zero once the handlers
++/// dropped their streams; no accept loop stopped while serving; and after the shutdown the path refuses a
++/// connection, its accept loop and listener gone.
++#[test]
++fn local_serve_spreads_echoes_refuses_past_its_budget_and_ends_with_the_runtime() {
++    let path = SocketPath::new("serve");
++    let rt = Runtime::start(&config(SHARDS)).unwrap();
++    let budget = ConnectionBudget::new(u64::try_from(CONNECTIONS).unwrap()).unwrap();
++    let (closed_tx, closed_rx) = mpsc::channel::<u16>();
++    let serving = serve(
++        &rt,
++        &path,
++        BACKLOG,
++        budget.clone(),
++        move |stream: LocalStream| {
++            let closed = closed_tx.clone();
++            async move {
++                let shard = hyper_rt::registry::with_current(|context| context.id).unwrap();
++                if stream.write_all(&shard.to_le_bytes()).await.is_ok() {
++                    let mut buf = [0u8; 64];
++                    while let Ok(n @ 1..) = stream.read(&mut buf).await {
++                        if stream.write_all(&buf[..n]).await.is_err() {
++                            break;
++                        }
++                    }
++                }
++                drop(stream);
++                let _ = closed.send(shard);
++            }
++        },
++    )
++    .unwrap();
++    assert_eq!(serving.path(), &*path);
++
++    let mut clients = LocalRuntime::new(&config(1)).unwrap();
++    let client_path = path.to_path_buf();
++    let (streams, by_shard, past_budget) = clients
++        .block_on(async move {
++            let mut streams = Vec::new();
++            let mut by_shard = BTreeMap::<u16, usize>::new();
++            for i in 0..CONNECTIONS {
++                let stream = within(HANG_NS, LocalStream::connect(&client_path))
++                    .await
++                    .unwrap()
++                    .expect("connected within the hang guard")
++                    .unwrap();
++                let mut shard = [0u8; 2];
++                read_exact(&stream, &mut shard).await;
++                *by_shard.entry(u16::from_le_bytes(shard)).or_default() += 1;
++                let head = [u8::try_from(i).unwrap(); 3];
++                let tail = *b"-echo";
++                let slices = [IoSlice::new(&head), IoSlice::new(&tail)];
++                let sent = stream.try_write_vectored(&slices).unwrap();
++                assert_eq!(sent, Some(head.len() + tail.len()), "one call took both");
++                let mut echo = [0u8; 8];
++                read_exact(&stream, &mut echo).await;
++                assert_eq!(&echo[..3], &head, "the head came back");
++                assert_eq!(&echo[3..], &tail, "the tail came back");
++                streams.push(stream);
++            }
++            let extra = within(HANG_NS, LocalStream::connect(&client_path))
++                .await
++                .unwrap()
++                .expect("connected within the hang guard")
++                .unwrap();
++            let mut byte = [0u8; 1];
++            let past_budget = within(HANG_NS, extra.read(&mut byte))
++                .await
++                .unwrap()
++                .expect("closed within the hang guard");
++            (streams, by_shard, past_budget)
++        })
++        .unwrap();
++
++    assert!(
++        matches!(past_budget, Ok(0) | Err(_)),
++        "the connection past the budget is closed, never served: {past_budget:?}"
++    );
++    assert_eq!(budget.open(), CONNECTIONS as u64, "the budget holds eight");
++    let open: u64 = serving.open().iter().map(|(_, open)| open).sum();
++    assert_eq!(open, CONNECTIONS as u64, "every open connection is counted");
++    let most = CONNECTIONS.div_ceil(usize::from(SHARDS));
++    assert_eq!(
++        by_shard.len(),
++        usize::from(SHARDS),
++        "every shard served: {by_shard:?}"
++    );
++    assert!(
++        by_shard.values().all(|served| *served <= most),
++        "no shard above ⌈{CONNECTIONS}/{SHARDS}⌉: {by_shard:?}"
++    );
++
++    for stream in &streams {
++        stream.shutdown(Shutdown::Write).unwrap();
++    }
++    drop(streams);
++    let mut ended = BTreeMap::<u16, usize>::new();
++    for _ in 0..CONNECTIONS {
++        let shard = closed_rx
++            .recv_timeout(Duration::from_nanos(HANG_NS))
++            .expect("every handler ends within the hang guard");
++        *ended.entry(shard).or_default() += 1;
++    }
++    assert_eq!(ended, by_shard, "each handler ended on the shard it served");
++    assert_eq!(budget.open(), 0, "every slot came back as its stream dropped");
++    assert!(serving.open().iter().all(|(_, open)| *open == 0));
++    assert!(serving.ended().is_empty(), "no accept loop stopped");
++
++    rt.shutdown().unwrap();
++    let after_shutdown = path.to_path_buf();
++    let refused = clients
++        .block_on(async move {
++            within(HANG_NS, LocalStream::connect(&after_shutdown))
++                .await
++                .unwrap()
++                .expect("answered within the hang guard")
++        })
++        .unwrap();
++    assert!(
++        refused.is_err(),
++        "after the shutdown nothing listens at the path"
++    );
++    drop(serving);
++}
++
++/// Do (T-T1-RT-LOCAL-SERVE-2): serve a local socket on a runtime of no shards. Expect: refused as a bad
++/// configuration before anything binds, so no socket file appears at the path.
++#[test]
++fn local_serve_on_a_runtime_of_no_shards_is_refused_before_it_binds() {
++    let path = SocketPath::new("noshards");
++    let rt = Runtime::start(&config(0)).unwrap();
++    let served = serve(
++        &rt,
++        &path,
++        BACKLOG,
++        ConnectionBudget::new(1).unwrap(),
++        |_stream: LocalStream| async {},
++    );
++    assert!(
++        matches!(served, Err(RtError::BadConfig { .. })),
++        "refused as a bad configuration: {served:?}"
++    );
++    assert!(!path.exists(), "nothing was bound at the path");
++    rt.shutdown().unwrap();
++}
++
++/// Do (T-T1-RT-LOCAL-BUDGET-1): bind a local listener with a budget of one; a first client connects and is
++/// accepted and held; a second connects while a task accepts. Expect: the second is closed at once (end
++/// of stream or reset), the listener counts one refusal, and the budget holds only the first until it
++/// drops.
++#[test]
++fn a_local_listener_closes_and_counts_a_connection_past_its_budget() {
++    let path = SocketPath::new("budget");
++    let at = path.to_path_buf();
++    let mut rt = LocalRuntime::new(&config(1)).unwrap();
++    rt.block_on(async move {
++        let budget = ConnectionBudget::new(1).unwrap();
++        let listener = Rc::new(
++            LocalListener::bind(&at, BACKLOG)
++                .unwrap()
++                .with_budget(budget.clone()),
++        );
++        let _first_client = within(HANG_NS, LocalStream::connect(&at))
++            .await
++            .unwrap()
++            .expect("connected within the hang guard")
++            .unwrap();
++        let first = within(HANG_NS, listener.accept())
++            .await
++            .unwrap()
++            .expect("accepted within the hang guard")
++            .unwrap();
++        assert_eq!(budget.open(), 1, "the first holds the budget's slot");
++        let second = within(HANG_NS, LocalStream::connect(&at))
++            .await
++            .unwrap()
++            .expect("connected within the hang guard")
++            .unwrap();
++        let acceptor = Rc::clone(&listener);
++        hyper_rt::futures::spawn(async move {
++            let _ = acceptor.accept().await;
++        })
++        .unwrap();
++        let mut byte = [0u8; 1];
++        let ended = within(HANG_NS, second.read(&mut byte))
++            .await
++            .unwrap()
++            .expect("closed within the hang guard");
++        assert!(
++            matches!(ended, Ok(0) | Err(_)),
++            "the connection past the budget is closed, never served: {ended:?}"
++        );
++        assert_eq!(listener.refused(), 1, "the refusal is counted once");
++        assert_eq!(budget.open(), 1, "the budget still holds only the first");
++        drop(first);
++        assert_eq!(budget.open(), 0, "the slot came back as the first dropped");
++    })
++    .unwrap();
++}
+diff --git a/crates/hyper-rt/tests/tcp_serve.rs b/crates/hyper-rt/tests/tcp_serve.rs
+index dff70c211957fcb633bd41c4d3fa1ec0e52e36bd..3a567b323f4e2cd3db3bde30b4c4fe81dda02273 100644
+--- a/crates/hyper-rt/tests/tcp_serve.rs
++++ b/crates/hyper-rt/tests/tcp_serve.rs
+@@ -17,6 +17,7 @@
+ 
+ use std::collections::BTreeMap;
+ 
++use hyper_rt::error::RtError;
+ use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
+ use hyper_rt::tcp::{ConnectionBudget, Ipv4Addr, Shutdown, SocketAddr, TcpStream, serve};
+ 
+@@ -134,3 +135,23 @@ fn every_shard_serves_and_counts_its_connections() {
+     assert!(serving.ended().is_empty(), "no accept loop stopped");
+     rt.shutdown().unwrap();
+ }
++
++/// Do (T-T1-RT-SERVE-2): serve a loopback address on a runtime of no shards. Expect: refused as a bad
++/// configuration on every OS (Linux binds a listener per shard, so with none it would otherwise bind
++/// nothing and report serving).
++#[test]
++fn serving_on_a_runtime_of_no_shards_is_refused() {
++    let rt = Runtime::start(&config(0)).unwrap();
++    let served = serve(
++        &rt,
++        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
++        BACKLOG,
++        ConnectionBudget::new(1).unwrap(),
++        |_stream: TcpStream| async {},
++    );
++    assert!(
++        matches!(served, Err(RtError::BadConfig { .. })),
++        "refused as a bad configuration: {served:?}"
++    );
++    rt.shutdown().unwrap();
++}
+diff --git a/crates/hyper-rt/tests/tcp_streams.rs b/crates/hyper-rt/tests/tcp_streams.rs
+index b5af8f1692ccb02f11edae6a55e97e98d48cde42..c6846cff23f7f9a2e076ddba38c471e88ceef0c4 100644
+--- a/crates/hyper-rt/tests/tcp_streams.rs
++++ b/crates/hyper-rt/tests/tcp_streams.rs
+@@ -103,6 +103,138 @@ fn an_ipv6_stream_reads_and_writes_vectored_into_the_callers_buffers() {
+     .unwrap();
+ }
+ 
++/// Hang guard: the most bytes the full-buffer half of the next test writes before it fails rather than
++/// writes on; loopback's send and receive buffers hold a few MiB.
++const FILL_GUARD_BYTES: usize = 1 << 30;
++
++/// Do (T-T1-RT-WRITEV-1): over IPv4 loopback, a client writes two slices with `try_write_vectored` on a
++/// fresh connection, then writes one 64 KiB slice after another, never awaiting, while the server reads
++/// only the first eight bytes. Expect: the first call took both slices whole (`Some(8)`) and the server
++/// read them in order; the later calls take bytes until the kernel's buffers are full, and then the call
++/// returns `None` at once instead of waiting.
++#[test]
++fn try_write_vectored_takes_every_slice_at_once_and_returns_none_when_the_buffer_is_full() {
++    let mut rt = LocalRuntime::new(&config()).unwrap();
++    rt.block_on(async {
++        let listener =
++            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
++        let client = TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let server = listener.accept().await.unwrap();
++        let sent = client
++            .try_write_vectored(&[IoSlice::new(b"abc"), IoSlice::new(b"defgh")])
++            .unwrap();
++        assert_eq!(sent, Some(8), "one call took both slices, without waiting");
++        let mut request = [0u8; 8];
++        let mut got = 0;
++        while got < request.len() {
++            let n = server.read(&mut request[got..]).await.unwrap();
++            assert_ne!(n, 0, "the request ended early");
++            got += n;
++        }
++        assert_eq!(&request, b"abcdefgh", "the server read them in order");
++        let chunk = vec![7u8; 64 * 1024];
++        let mut written = 0;
++        loop {
++            assert!(written < FILL_GUARD_BYTES, "the buffers never filled");
++            match client.try_write_vectored(&[IoSlice::new(&chunk)]).unwrap() {
++                Some(n) => {
++                    assert_ne!(n, 0, "a call that takes nothing reports None");
++                    written += n;
++                }
++                None => break,
++            }
++        }
++        assert!(written > 0, "bytes were taken before the buffers filled");
++        drop(server);
++    })
++    .unwrap();
++}
++
++/// Do (T-T1-RT-WRITEV-2): over IPv4 loopback, write no slices with `try_write_vectored`, then with
++/// `write_vectored`, then one byte with `write_all`. Expect: both empty writes succeed taking nothing
++/// (`Some(0)`, `0`), where macOS's `writev` refuses a call with no buffers (`EINVAL`, writev(2)), and the
++/// server reads the byte that follows.
++#[test]
++fn a_vectored_write_of_no_slices_takes_nothing_and_succeeds() {
++    let mut rt = LocalRuntime::new(&config()).unwrap();
++    rt.block_on(async {
++        let listener =
++            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
++        let client = TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let server = listener.accept().await.unwrap();
++        assert_eq!(
++            client.try_write_vectored(&[]).unwrap(),
++            Some(0),
++            "no slices: nothing taken, no refusal"
++        );
++        assert_eq!(
++            client.write_vectored(&[]).await.unwrap(),
++            0,
++            "the awaiting write of no slices returns at once"
++        );
++        client.write_all(b"x").await.unwrap();
++        let mut byte = [0u8; 1];
++        assert_eq!(server.read(&mut byte).await.unwrap(), 1);
++        assert_eq!(&byte, b"x", "the stream carries what follows");
++    })
++    .unwrap();
++}
++
++/// Shape: one slice more than one `sendmsg` or `writev` takes on Linux and macOS (`UIO_MAXIOV` in Linux's
++/// uio.h, `IOV_MAX` in macOS's limits.h: 1024).
++const PAST_SLICE_LIMIT: usize = 1025;
++
++/// Do (T-T1-RT-WRITEV-3): over IPv4 loopback, a client writes 1025 two-byte slices, each holding its own
++/// index, with `try_write_vectored`, then advances past what each call took and writes the rest with
++/// `write_vectored`; the server reads every byte. Expect: the first call takes bytes (`Some(n)`, `n > 0`)
++/// where the OS refuses that many slices in one call (Linux `EMSGSIZE`, macOS `EINVAL`), and the server
++/// reads every slice's bytes once, in order.
++#[test]
++fn a_vectored_write_past_the_slice_limit_takes_a_prefix_and_the_rest_follows_in_order() {
++    let mut rt = LocalRuntime::new(&config()).unwrap();
++    rt.block_on(async {
++        let listener =
++            TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), BACKLOG).unwrap();
++        let client = TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let server = listener.accept().await.unwrap();
++        let chunks: Vec<[u8; 2]> = (0..PAST_SLICE_LIMIT)
++            .map(|i| u16::try_from(i).unwrap().to_le_bytes())
++            .collect();
++        let expected = chunks.concat();
++        let mut slices: Vec<IoSlice<'_>> = chunks.iter().map(|chunk| IoSlice::new(chunk)).collect();
++        let mut rest = &mut slices[..];
++        let taken = client
++            .try_write_vectored(rest)
++            .unwrap()
++            .expect("a fresh connection's buffer takes bytes");
++        assert!(taken > 0, "the first call took bytes");
++        IoSlice::advance_slices(&mut rest, taken);
++        let mut written = taken;
++        while !rest.is_empty() {
++            let n = client.write_vectored(rest).await.unwrap();
++            assert_ne!(n, 0, "a write of the rest took nothing");
++            IoSlice::advance_slices(&mut rest, n);
++            written += n;
++        }
++        assert_eq!(written, expected.len(), "every byte was taken once");
++        let mut got = vec![0u8; expected.len()];
++        let mut read = 0;
++        while read < got.len() {
++            let n = server.read(&mut got[read..]).await.unwrap();
++            assert_ne!(n, 0, "the stream ended early");
++            read += n;
++        }
++        assert_eq!(got, expected, "every slice's bytes once, in order");
++    })
++    .unwrap();
++}
++
+ /// Do: set the options on a connected stream and read them back from the OS. Expect: `TCP_NODELAY`
+ /// always; `TCP_NOTSENT_LOWAT` on Linux and macOS (macOS's value is declared in the crate, so a wrong one
+ /// fails here); the retransmission deadline on all three (macOS keeps whole seconds).

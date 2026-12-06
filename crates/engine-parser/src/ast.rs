@@ -1447,6 +1447,8 @@ pub enum AlterTableBody {
     RenameTo(Name),
     /// `ADD COLUMN`
     AddColumn(ColumnDefinition), // TODO distinction between ADD and ADD COLUMN
+    /// `ADD [CONSTRAINT name] FOREIGN KEY ...`: the parser builds only a `FOREIGN KEY` here.
+    AddConstraint(NamedTableConstraint),
     /// `ALTER COLUMN`
     AlterColumn { old: Name, new: ColumnDefinition },
     /// `RENAME COLUMN`

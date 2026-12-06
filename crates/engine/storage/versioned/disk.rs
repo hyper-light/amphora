@@ -17,6 +17,8 @@ use crate::error::LimboError;
 use crate::storage::machine_profile::MachineProfile;
 use crate::sync::Mutex;
 use crate::Result;
+#[cfg(unix)]
+use smallvec::SmallVec;
 
 /// A database's files.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -131,6 +133,27 @@ pub trait Disk: Send + Sync {
         self.write_at(file, offset, data)?;
         self.sync(file)
     }
+    /// Writes `slices` contiguously starting at `offset` and makes every write to `file` durable:
+    /// avoids copying multi-stripe redo batches into a staging buffer before `pwritev` + sync.
+    fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+        match slices {
+            [] => self.sync(file),
+            [single] => self.write_sync(file, offset, single),
+            _ => {
+                let mut at = offset;
+                for slice in slices {
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    self.write_at(file, at, slice)?;
+                    let len =
+                        u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
+                    at = at.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+                }
+                self.sync(file)
+            }
+        }
+    }
     /// Geometrically pre-extends `file` to cover `min_end` bytes (default no-op for in-memory /
     /// simulated disks) so steady-state redo `write_sync` barriers avoid per-flush EOF metadata
     /// updates on APFS/ext4/NTFS while [`Disk::write_sync`] preserves exact file length semantics.
@@ -139,8 +162,9 @@ pub trait Disk: Send + Sync {
     }
 }
 
-fn io(what: &str, e: std::io::Error) -> LimboError {
-    LimboError::InternalError(format!("versioned storage: {what}: {e}"))
+/// The disk's own failure, typed as one (`Redo::poison` keeps it as `Failure::Disk`).
+fn io(what: &'static str, e: std::io::Error) -> LimboError {
+    crate::error::io_error(e, what)
 }
 
 /// Minimum power-of-two ring depth for one synchronous linked write+sync submission plus one spare
@@ -424,6 +448,73 @@ impl RingChannel {
             .registered_file(local_idx)
             .ok_or_else(|| LimboError::InternalError("versioned storage: a missing file".into()))
     }
+
+    /// Writes `data` at `offset` (optionally syncing): unless the backend supports hardware FDP
+    /// stream placement on a small registered slab slice, bypasses `RingSlot`'s chunked bounce-copy
+    /// loop via direct positional write followed by the backend's platform durability barrier
+    /// (`F_FULLFSYNC` / `fdatasync` / `FlushFileBuffers`).
+    fn write_bytes(
+        &mut self,
+        local_idx: u16,
+        offset: u64,
+        data: &[u8],
+        hint: WriteStreamHint,
+        sync: bool,
+    ) -> Result<()> {
+        if !sync || data.len() >= self.slot.max_bank_len || !self.backend.capabilities().fdp_hints {
+            if !data.is_empty() {
+                pwrite_all(self.file(local_idx)?, offset, data).map_err(|e| io("a write", e))?;
+            }
+            if sync {
+                self.slot
+                    .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
+            }
+            return Ok(());
+        }
+        self.slot
+            .write_at(&mut *self.backend, local_idx, offset, data, hint, sync)
+    }
+
+    /// Writes `slices` contiguously from `offset` and issues one platform durability barrier.
+    fn write_vectored_sync(
+        &mut self,
+        local_idx: u16,
+        offset: u64,
+        slices: &[&[u8]],
+        hint: WriteStreamHint,
+    ) -> Result<u64> {
+        let mut total = 0usize;
+        let mut non_empty = 0usize;
+        let mut single: &[u8] = &[];
+        for s in slices {
+            if !s.is_empty() {
+                total = total
+                    .checked_add(s.len())
+                    .ok_or(LimboError::IntegerOverflow)?;
+                non_empty = non_empty.saturating_add(1);
+                single = s;
+            }
+        }
+        let total_u64 = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
+        if non_empty == 0 {
+            self.slot
+                .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
+            return Ok(0);
+        }
+        if non_empty == 1
+            && total <= self.slot.max_bank_len
+            && self.backend.capabilities().fdp_hints
+        {
+            self.slot
+                .write_at(&mut *self.backend, local_idx, offset, single, hint, true)?;
+            return Ok(total_u64);
+        }
+        pwritev_all(self.file(local_idx)?, offset, slices)
+            .map_err(|e| io("a vectored write", e))?;
+        self.slot
+            .write_at(&mut *self.backend, local_idx, 0, &[], hint, true)?;
+        Ok(total_u64)
+    }
 }
 
 /// Anchors a database directory to its identity at [`Files::open`] time so lazy `File::Spill`,
@@ -471,7 +562,7 @@ impl DirAnchor {
             match fs::openat(&self.dir_fd, name, flags, mode) {
                 Ok(fd) => break fd,
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(io(name, e.into())),
+                Err(e) => return Err(io("an open", e.into())),
             }
         };
         Ok(std::fs::File::from(fd))
@@ -882,6 +973,172 @@ impl Files {
     }
 }
 
+/// Direct positional write (`pwrite(2)`) handling `EINTR` and short writes with zero bounce copies.
+#[cfg(unix)]
+fn pwrite_all(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut done = 0usize;
+    while done < data.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        let Some(rest) = data.get(done..) else {
+            break;
+        };
+        match f.write_at(rest, at) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pwrite wrote zero bytes",
+                ));
+            }
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Vectored positional write (`pwritev(2)`) handling `EINTR`, `IOV_MAX` capping (handled by
+/// `rustix`), and partial writes with zero bounce copies and stack-only slice storage for <= 64
+/// stripes.
+#[cfg(unix)]
+fn pwritev_all(f: &std::fs::File, offset: u64, slices: &[&[u8]]) -> std::io::Result<()> {
+    let mut done = 0u64;
+    let mut k = 0usize;
+    let mut within = 0usize;
+    let mut io_slices: SmallVec<[std::io::IoSlice<'_>; 64]> = SmallVec::new();
+    while k < slices.len() {
+        while let Some(s) = slices.get(k) {
+            if within < s.len() {
+                break;
+            }
+            k = k.saturating_add(1);
+            within = 0;
+        }
+        if k >= slices.len() {
+            break;
+        }
+        let Some(at) = offset.checked_add(done) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        io_slices.clear();
+        if let Some(first) = slices.get(k).and_then(|s| s.get(within..)) {
+            if !first.is_empty() {
+                io_slices.push(std::io::IoSlice::new(first));
+            }
+        }
+        for s in slices.get(k.saturating_add(1)..).unwrap_or_default() {
+            if !s.is_empty() {
+                io_slices.push(std::io::IoSlice::new(s));
+            }
+        }
+        if io_slices.is_empty() {
+            break;
+        }
+        let wrote = match rustix::io::pwritev(f, &io_slices, at) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "pwritev wrote zero bytes",
+                ));
+            }
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let wrote_u64 = u64::try_from(wrote).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "write length overflow")
+        })?;
+        done = done.checked_add(wrote_u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        let mut left = wrote;
+        while left > 0 {
+            let room = slices.get(k).map_or(0, |s| s.len().saturating_sub(within));
+            if left < room {
+                within = within.saturating_add(left);
+                left = 0;
+            } else {
+                left = left.saturating_sub(room);
+                k = k.saturating_add(1);
+                within = 0;
+                if room == 0 && k >= slices.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn pwrite_all(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < data.len() {
+        let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        let Some(rest) = data.get(done..) else {
+            break;
+        };
+        match f.seek_write(rest, at) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "seek_write wrote zero bytes",
+                ));
+            }
+            Ok(n) => done = done.saturating_add(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn pwritev_all(f: &std::fs::File, offset: u64, slices: &[&[u8]]) -> std::io::Result<()> {
+    let mut total = 0usize;
+    let mut non_empty = 0usize;
+    let mut only: &[u8] = &[];
+    for s in slices {
+        if !s.is_empty() {
+            total = total.checked_add(s.len()).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "write length overflow")
+            })?;
+            non_empty = non_empty.saturating_add(1);
+            only = s;
+        }
+    }
+    if non_empty == 0 {
+        return Ok(());
+    }
+    if non_empty == 1 {
+        return pwrite_all(f, offset, only);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "coalesce buffer OOM"))?;
+    for s in slices {
+        if !s.is_empty() {
+            buf.extend_from_slice(s);
+        }
+    }
+    pwrite_all(f, offset, &buf)
+}
+
 /// Lock-free positional read (`pread(2)`) handling `EINTR` and short reads with zero allocations.
 #[cfg(unix)]
 fn pread(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -998,14 +1255,7 @@ impl Disk for Files {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
             let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            ch.slot.write_at(
-                &mut *ch.backend,
-                local,
-                offset,
-                data,
-                file.stream_hint(),
-                false,
-            )?;
+            ch.write_bytes(local, offset, data, file.stream_hint(), false)?;
             let end = offset
                 .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
                 .ok_or(LimboError::IntegerOverflow)?;
@@ -1015,14 +1265,7 @@ impl Disk for Files {
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
-            ch.slot.write_at(
-                &mut *ch.backend,
-                local_idx,
-                offset,
-                data,
-                file.stream_hint(),
-                false,
-            )
+            ch.write_bytes(local_idx, offset, data, file.stream_hint(), false)
         })
     }
 
@@ -1106,14 +1349,7 @@ impl Disk for Files {
             let (mu, local) = self.lane_ring(lane, turn)?;
             let mut guard = mu.lock();
             let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            ch.slot.write_at(
-                &mut *ch.backend,
-                local,
-                offset,
-                data,
-                file.stream_hint(),
-                true,
-            )?;
+            ch.write_bytes(local, offset, data, file.stream_hint(), true)?;
             let end = offset
                 .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
                 .ok_or(LimboError::IntegerOverflow)?;
@@ -1123,14 +1359,27 @@ impl Disk for Files {
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
-            ch.slot.write_at(
-                &mut *ch.backend,
-                local_idx,
-                offset,
-                data,
-                file.stream_hint(),
-                true,
-            )
+            ch.write_bytes(local_idx, offset, data, file.stream_hint(), true)
+        })
+    }
+
+    fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+        if let File::Redo { lane, turn } = file {
+            let (mu, local) = self.lane_ring(lane, turn)?;
+            let mut guard = mu.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            let wrote = ch.write_vectored_sync(local, offset, slices, file.stream_hint())?;
+            let end = offset
+                .checked_add(wrote)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if let Some(slot) = allocated.get_mut(turn) {
+                *slot = (*slot).max(end);
+            }
+            return Ok(());
+        }
+        self.with_active_ring(file, |ch, local_idx| {
+            let _ = ch.write_vectored_sync(local_idx, offset, slices, file.stream_hint())?;
+            Ok(())
         })
     }
 
@@ -1431,6 +1680,58 @@ impl Disk for Simulated {
             .write_at(&mut state.ring, idx, offset, data, hint, true)
     }
 
+    fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+        let mut s = self.state.lock();
+        let idx = Self::file_idx(self.lanes, file)?;
+        let hint = file.stream_hint();
+        if s.budget.is_some() {
+            Self::spend(&mut s)?;
+            let state = &mut *s;
+            let mut at = offset;
+            for slice in slices {
+                if slice.is_empty() {
+                    continue;
+                }
+                state
+                    .slot
+                    .write_at(&mut state.ring, idx, at, slice, hint, false)?;
+                let len = u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
+                at = at.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+            }
+            Self::spend(&mut s)?;
+            let state = &mut *s;
+            return state
+                .slot
+                .write_at(&mut state.ring, idx, at, &[], hint, true);
+        }
+        s.done = s.done.saturating_add(2);
+        if s.crashed {
+            return Err(LimboError::InternalError(
+                "versioned storage: the simulated disk crashed".into(),
+            ));
+        }
+        let state = &mut *s;
+        let last_non_empty = slices.iter().rposition(|slice| !slice.is_empty());
+        let Some(last_idx) = last_non_empty else {
+            return state
+                .slot
+                .write_at(&mut state.ring, idx, offset, &[], hint, true);
+        };
+        let mut at = offset;
+        for (i, slice) in slices.iter().enumerate() {
+            if slice.is_empty() {
+                continue;
+            }
+            let sync = i == last_idx;
+            state
+                .slot
+                .write_at(&mut state.ring, idx, at, slice, hint, sync)?;
+            let len = u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
+            at = at.checked_add(len).ok_or(LimboError::IntegerOverflow)?;
+        }
+        Ok(())
+    }
+
     fn len(&self, file: File) -> Result<u64> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
@@ -1497,6 +1798,21 @@ mod tests {
         assert_eq!(&buf[10..], b"hello");
         d.truncate(File::Journal, 12).unwrap();
         assert_eq!(d.len(File::Journal).unwrap(), 12);
+
+        // Multi-slice vectored write_vectored_sync (including payloads exceeding `max_bank_len`).
+        let big_a = vec![0xA5u8; 2 * 1024 * 1024 + 13];
+        let big_b = vec![0x5Au8; 1024 * 1024 + 7];
+        let tail = b"seal-tail";
+        let redo = File::Redo { lane: 0, turn: 0 };
+        d.write_vectored_sync(redo, 0, &[&big_a, &[], &big_b, tail])
+            .unwrap();
+        let total = big_a.len() + big_b.len() + tail.len();
+        assert_eq!(d.len(redo).unwrap(), u64::try_from(total).unwrap());
+        let mut back = vec![0u8; total];
+        assert_eq!(d.read_at(redo, 0, &mut back).unwrap(), total);
+        assert_eq!(&back[..big_a.len()], &big_a[..]);
+        assert_eq!(&back[big_a.len()..big_a.len() + big_b.len()], &big_b[..]);
+        assert_eq!(&back[big_a.len() + big_b.len()..], tail);
     }
 
     /// Do: write to lane 3 of a directory opened with four lanes, reopen it asking for one; ask a

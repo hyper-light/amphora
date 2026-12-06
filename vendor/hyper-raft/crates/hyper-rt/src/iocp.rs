@@ -18,6 +18,7 @@ use windows_sys::Win32::System::IO::{
 };
 
 use crate::afd::{Afd, Block, Outcome, READABLE_EVENTS, WRITABLE_EVENTS, base_socket};
+use crate::driver::Spares;
 use crate::driver::{Completion, Driver, DriverKind, Kick, KickPort, nanos_since};
 use crate::error::RtError;
 use crate::interests::Readiness;
@@ -275,6 +276,9 @@ pub struct IocpDriver {
     outstanding: HashMap<i32, Watch>,
     /// The handles `outstanding` may hold (`interests_per_shard`).
     handles_bound: usize,
+    /// Reclaimed poll blocks lent again by the next polls, at most `handles_bound`: a socket has one poll
+    /// in flight, so a steady state of `WouldBlock`s reuses its blocks without a heap allocation.
+    spares: Spares<Block>,
     /// Polls issued and not yet reclaimed, cancelled ones included: what the drop drains.
     in_flight: usize,
     /// A timed wait's timer, where this Windows carries one ([`Precise`]).
@@ -338,6 +342,7 @@ impl IocpDriver {
             afd: None,
             outstanding: HashMap::new(),
             handles_bound: 0,
+            spares: Spares::new(),
             in_flight: 0,
             precise: Precise::make(),
         })
@@ -412,10 +417,11 @@ impl IocpDriver {
         // The inverse of `netsys::Socket::raw_id`: the `i32`'s 32 bits, widened to the pointer-width `SOCKET`.
         let socket = SOCKET::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).unwrap_or(SOCKET::MAX);
         let base = base_socket(socket)?;
+        let spare = self.spares.take();
         let afd = self.afd()?;
         // SAFETY: `afd()` associated the device with this port before returning it, so the poll's
         // completion is delivered here and the block is reclaimed exactly once (`wait`, or the drop's drain).
-        let block = unsafe { afd.poll(base, events, tag)? };
+        let block = unsafe { afd.poll(spare, base, events, tag)? };
         self.in_flight = self.in_flight.saturating_add(1);
         Ok(block)
     }
@@ -426,7 +432,7 @@ impl IocpDriver {
     /// and arm again, so none is left without a poll (mantle's final review, second pass, finding 1).
     fn complete(&mut self, block: *mut Block) -> Option<Completion> {
         // SAFETY: `block` is a `Block` leaked by `Afd::poll` and delivered by the port exactly once.
-        let reclaimed = unsafe { Block::reclaim(block) };
+        let reclaimed = unsafe { Block::reclaim(block, &mut self.spares) };
         self.in_flight = self.in_flight.saturating_sub(1);
         let raw = crate::interests::handle_of(reclaimed.user_data)?;
         let current = self
@@ -687,6 +693,7 @@ impl Driver for IocpDriver {
         let room = handles.checked_mul(2).ok_or(refused.clone())?;
         self.outstanding.try_reserve(room).map_err(|_| refused)?;
         self.handles_bound = handles;
+        self.spares.bound(handles);
         Ok(())
     }
 

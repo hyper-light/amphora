@@ -8,7 +8,7 @@
 
 use super::memory;
 use super::resolver::EventBell;
-use crate::error::LimboError;
+use crate::error::{CompletionError, LimboError};
 use crate::storage::machine_profile::MachineProfile;
 use crate::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::sync::{Arc, OnceLock};
@@ -135,6 +135,19 @@ pub enum FaultStage {
     CompletionDelivery,
 }
 
+impl FaultStage {
+    /// The stage, as the operation an injected fault failed.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Submission => "an injected submission fault",
+            Self::WriteBeforeSync => "an injected write-before-sync fault",
+            Self::SyncBarrier => "an injected sync-barrier fault",
+            Self::CompletionDelivery => "an injected completion-delivery fault",
+        }
+    }
+}
+
 /// Typed, zero-allocation I/O ring error carried in [`IoCompletion`] and submission results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IoRingError {
@@ -189,7 +202,23 @@ impl From<IoRingError> for LimboError {
             | IoRingError::InvalidBank { .. }
             | IoRingError::SliceOutOfBounds { .. }
             | IoRingError::InvalidAlignment { .. } => Self::InvalidArgument(err.to_string()),
-            _ => Self::InternalError(err.to_string()),
+            // The device's or the OS's failure, typed as one (`Redo::poison` keeps it as
+            // `Failure::Disk`).
+            IoRingError::Os { op, code } => Self::CompletionError(CompletionError::IOError(
+                std::io::Error::from_raw_os_error(code).kind(),
+                op,
+            )),
+            IoRingError::WriteZero => Self::CompletionError(CompletionError::ShortWrite),
+            IoRingError::FaultInjected { stage } => Self::CompletionError(
+                CompletionError::IOError(std::io::ErrorKind::Other, stage.name()),
+            ),
+            IoRingError::BackendLost { reason } => Self::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::BrokenPipe,
+                reason,
+            )),
+            IoRingError::QueueFull { .. } | IoRingError::RegistryFull { .. } => {
+                Self::InternalError(err.to_string())
+            }
         }
     }
 }
@@ -3024,16 +3053,14 @@ mod macos_kqueue {
             assert_eq!(first.expect("drained completion must not be dropped"), 1);
             assert_eq!(out[0], done_op);
 
-            let expected_err = IoRingError::Os {
-                op: "kevent",
-                code: libc::EBADF,
-            }
-            .to_string();
+            let ebadf = std::io::Error::from_raw_os_error(libc::EBADF).kind();
             let second = backend.flush_and_wait(1, &mut out);
             assert!(
                 matches!(
                     second,
-                    Err(LimboError::InternalError(ref msg)) if msg == &expected_err
+                    Err(LimboError::CompletionError(
+                        crate::error::CompletionError::IOError(kind, "kevent")
+                    )) if kind == ebadf
                 ),
                 "expected kevent EBADF once no completions remain, got {second:?}"
             );
@@ -5351,7 +5378,7 @@ pub fn open_ring_file(path: &Path, create: bool) -> Result<std::fs::File> {
         opts.custom_flags(FILE_FLAG_OVERLAPPED);
     }
     opts.open(path)
-        .map_err(|e| LimboError::InternalError(format!("io_ring open {}: {e}", path.display())))
+        .map_err(|e| crate::error::io_error(e, "an open"))
 }
 
 /// Opens the best native [`IoRingBackend`] available on this host, falling back automatically
@@ -5458,6 +5485,26 @@ pub fn open_backend_with_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Do: open a ring file under a directory that does not exist. Expect: the disk's own I/O
+    /// error, typed as `CompletionError::IOError(NotFound, "an open")` on every platform, so the
+    /// redo log keeps it as the disk's rather than an internal error (AC-NS.2.1).
+    #[test]
+    fn open_ring_file_under_a_missing_directory_is_the_disks_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir").join("ring.dat");
+        let res = open_ring_file(&missing, true);
+        assert!(
+            matches!(
+                res,
+                Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::NotFound,
+                    "an open"
+                )))
+            ),
+            "{res:?}"
+        );
+    }
 
     /// Every backend's `flush_and_wait` hands completions out through this one drain. Do: drain
     /// three ready completions into a two-slot `out`, twice, then once more. Expect: the oldest

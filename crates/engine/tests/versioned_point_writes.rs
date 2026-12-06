@@ -1151,6 +1151,665 @@ fn sync_through_clears_versioned_heads_for_zero_head_reads() {
     verify_reopen_count_and_checksum(&io, &name, 10_000, expected_checksum);
 }
 
+/// AC-NS.2.1 (Inline MVCC Edge Case 1): Fresh unique-key inserts stay inline in leaf cells with
+/// zero `HeadShard` entries (`versioned_rows == 0`) while older open snapshots strictly hide them.
+#[test]
+fn inline_mvcc_edge1_zero_head_alloc_and_older_snapshot_hides_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let old_conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = writer.versioned_storage().unwrap();
+
+    // Pin an older snapshot before any rows exist.
+    old_conn.execute("BEGIN").unwrap();
+    let mut old_cnt = old_conn.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(old_cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+
+    let mut ins = writer
+        .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut checksum = 0u64;
+    for id in 1..=500i64 {
+        let val = format!("inline-{id:04}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+
+    assert_eq!(
+        storage.meter().versioned_rows,
+        0,
+        "fresh unique-key inserts must stay inline in leaf cells with zero HeadShard entries"
+    );
+
+    // Older snapshot must see 0 rows on both scan and point lookup.
+    old_cnt.reset().unwrap();
+    assert_eq!(old_cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+    let mut old_pt = old_conn.prepare("SELECT val FROM kv WHERE id = ?").unwrap();
+    for probe in [1i64, 250, 500] {
+        old_pt.reset().unwrap();
+        old_pt.bind_at(p1, Value::from_i64(probe)).unwrap();
+        assert!(
+            old_pt.run_collect_rows().unwrap().is_empty(),
+            "older snapshot must not see inline insert id={probe}"
+        );
+    }
+
+    // Fresh reader sees all 500 rows.
+    let fresh = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut fresh_cnt = fresh.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(
+        fresh_cnt.run_collect_rows().unwrap()[0][0].as_int(),
+        Some(500)
+    );
+    let mut fresh_pt = fresh.prepare("SELECT val FROM kv WHERE id = ?").unwrap();
+    fresh_pt.bind_at(p1, Value::from_i64(250)).unwrap();
+    assert_eq!(
+        fresh_pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("inline-0250")
+    );
+
+    old_conn.execute("COMMIT").unwrap();
+    storage.sync_through(storage.newest()).unwrap();
+    drop((
+        old_cnt, old_pt, old_conn, ins, writer, fresh_cnt, fresh_pt, fresh, storage, db,
+    ));
+    verify_reopen_count_and_checksum(&io, &name, 500, checksum);
+}
+
+/// AC-NS.2.1 (Inline MVCC Edge Case 2): Concurrent writers colliding on an open or
+/// committed-after-start inline-writer cell observe exact First-Writer-Wins conflicts.
+#[test]
+fn inline_mvcc_edge2_concurrent_fww_conflict_open_and_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_io, db, _name) = open_kv_db(dir.path());
+    let t1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let t2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let t3 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let t4 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    // T1 opens an uncommitted inline insert of id = 42.
+    t1.execute("BEGIN").unwrap();
+    t1.execute("INSERT INTO kv(id, val) VALUES (42, 'from-t1')")
+        .unwrap();
+
+    // T2, T3, T4 pin snapshots before T1 commits.
+    for c in [&t2, &t3, &t4] {
+        c.execute("BEGIN").unwrap();
+        let mut s = c.prepare("SELECT count(*) FROM kv").unwrap();
+        assert_eq!(s.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+    }
+
+    // T2 colliding with T1's open inline cell must get FWW conflict.
+    let err_open = t2
+        .execute("INSERT INTO kv(id, val) VALUES (42, 'from-t2')")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_open,
+            LimboError::WriteWriteConflict
+                | LimboError::SerializationFailure
+                | LimboError::Busy
+                | LimboError::BusySnapshot
+        ),
+        "expected FWW conflict against open inline insert, got {err_open:?}"
+    );
+    let _ = t2.execute("ROLLBACK");
+
+    // T1 commits; T3 (started before T1 committed) inserting same key must get FWW conflict.
+    t1.execute("COMMIT").unwrap();
+    let err_committed_ins = t3
+        .execute("INSERT INTO kv(id, val) VALUES (42, 'from-t3')")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_committed_ins,
+            LimboError::WriteWriteConflict
+                | LimboError::SerializationFailure
+                | LimboError::Busy
+                | LimboError::BusySnapshot
+        ),
+        "expected FWW conflict against newer committed inline insert, got {err_committed_ins:?}"
+    );
+    let _ = t3.execute("ROLLBACK");
+
+    // T4 (started before T1 committed) reading/deleting id = 42 AND writing another key (99)
+    // must NOT commit cleanly — Precision/SSI must detect the rw-conflict against T1's inline row.
+    let err_committed_del = t4
+        .execute("DELETE FROM kv WHERE id = 42")
+        .and_then(|()| t4.execute("INSERT INTO kv(id, val) VALUES (99, 'from-t4')"));
+    let t4_final = match err_committed_del {
+        Ok(()) => t4.execute("COMMIT"),
+        Err(e) => Err(e),
+    };
+    assert!(
+        matches!(
+            t4_final,
+            Err(LimboError::WriteWriteConflict
+                | LimboError::SerializationFailure
+                | LimboError::Busy
+                | LimboError::BusySnapshot)
+        ),
+        "expected FWW/SSI conflict deleting newer committed inline insert, got {t4_final:?}"
+    );
+    let _ = t4.execute("ROLLBACK");
+
+    let storage = t1.versioned_storage().unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Verify T1's committed row is intact.
+    let mut check = t1.prepare("SELECT val FROM kv WHERE id = 42").unwrap();
+    assert_eq!(
+        check.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("from-t1")
+    );
+}
+
+/// AC-NS.2.1 (Inline MVCC Edge Case 3): Full `ROLLBACK` and `ROLLBACK TO SAVEPOINT` remove
+/// rolled-back inline cells cleanly and restore pre-savepoint inline values.
+#[test]
+fn inline_mvcc_edge3_abort_and_savepoint_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = conn.versioned_storage().unwrap();
+
+    // Full rollback of fresh inline inserts leaves table empty and reusable.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (10, 'abort-me')")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+    let mut cnt = conn.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+
+    // Re-inserting rolled-back key plus savepoint rollback of fresh insert and in-txn update.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (10, 'kept-v1')")
+        .unwrap();
+    conn.execute("SAVEPOINT sp1").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (20, 'sp-drop')")
+        .unwrap();
+    conn.execute("UPDATE kv SET val = 'kept-v2' WHERE id = 10")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+    conn.execute("ROLLBACK TO sp1").unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Also test inline insert -> savepoint -> delete -> rollback to savepoint.
+    conn.execute("SAVEPOINT sp2").unwrap();
+    conn.execute("DELETE FROM kv WHERE id = 10").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (30, 'sp2-drop')")
+        .unwrap();
+    conn.execute("ROLLBACK TO sp2").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let mut sel = conn.prepare("SELECT id, val FROM kv ORDER BY id").unwrap();
+    let rows = sel.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_int(), Some(10));
+    assert_eq!(rows[0][1].to_text(), Some("kept-v1"));
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop((cnt, sel, conn, storage, db));
+    verify_reopen_count_and_checksum(&io, &name, 1, fold_row(10, "kept-v1"));
+}
+
+/// AC-NS.2.1 (Inline MVCC): a savepoint rollback that rewrites the transaction's own inline insert
+/// past the room its cell has left moves the cell; commit stamps the moved, live cell and never
+/// the dead copy left behind, so the row reads back after 512 later commits, a checkpoint, and a
+/// reopen.
+#[test]
+fn inline_savepoint_rewrite_that_moves_the_cell_commits_the_live_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = conn.versioned_storage().unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv(id, val) VALUES (10, 'kept-version-one')")
+        .unwrap();
+    conn.execute("SAVEPOINT sp1").unwrap();
+    conn.execute("UPDATE kv SET val = 'x' WHERE id = 10")
+        .unwrap();
+    conn.execute("ROLLBACK TO sp1").unwrap();
+    conn.execute("COMMIT").unwrap();
+
+    let mut ins = conn
+        .prepare("INSERT INTO kv(id, val) VALUES (?1, ?2)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut checksum = fold_row(10, "kept-version-one");
+    for id in 1_000..1_512i64 {
+        let val = format!("tiny-{id}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+    let mut pt = conn.prepare("SELECT val FROM kv WHERE id = 10").unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("kept-version-one")
+    );
+    storage
+        .checkpoint(amphora_engine::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    drop((ins, pt, conn, storage, db));
+
+    verify_reopen_count_and_checksum(&io, &name, 513, checksum);
+    let reopen = Database::open(
+        io,
+        &name,
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap();
+    let c = reopen
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut pt = c.prepare("SELECT val FROM kv WHERE id = 10").unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("kept-version-one")
+    );
+}
+
+/// AC-NS.2.1: closing a connection inside an explicit transaction that wrote only an attached
+/// database ends that transaction: another connection sees none of its rows and writes the table
+/// without waiting on it.
+#[test]
+fn close_inside_explicit_txn_rolls_back_its_attached_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.db");
+    let db = Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        main.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true)),
+    )
+    .unwrap();
+    let aux = dir.path().join("aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux.to_str().unwrap());
+
+    let c1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    c1.execute(&attach).unwrap();
+    c1.execute("CREATE TABLE aux.t (x INTEGER)").unwrap();
+    c1.execute("CREATE TABLE kv (id INTEGER PRIMARY KEY, val TEXT NOT NULL)")
+        .unwrap();
+    c1.execute("BEGIN").unwrap();
+    c1.execute("INSERT INTO aux.t VALUES (1)").unwrap();
+    c1.execute("INSERT INTO kv(id, val) VALUES (7, 'c1')")
+        .unwrap();
+    c1.close().unwrap();
+
+    let c2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    c2.execute(&attach).unwrap();
+    let mut cnt = c2.prepare("SELECT count(*) FROM aux.t").unwrap();
+    assert_eq!(cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+    c2.execute("INSERT INTO aux.t VALUES (2)").unwrap();
+    let mut all = c2.prepare("SELECT x FROM aux.t").unwrap();
+    let rows = all.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_int(), Some(2));
+    c2.execute("INSERT INTO kv(id, val) VALUES (7, 'c2')")
+        .unwrap();
+    let mut kv = c2.prepare("SELECT val FROM kv").unwrap();
+    let rows = kv.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].to_text(), Some("c2"));
+    assert!(c1.get_auto_commit());
+}
+
+/// AC-NS.2.1 (Inline MVCC Edge Case 4): Second transaction updating or deleting a committed
+/// inline cell while `ts_1 > lwm` promotes cleanly to `UndoSlabBank + HeadShard` preserving both
+/// pre-insert (`absent`) and post-insert (`v1`) snapshot visibility; aborting preserves them too;
+/// once `ts_1 <= lwm`, subsequent updates strip `INLINE_WRITER` cleanly.
+#[test]
+fn inline_mvcc_edge4_second_tx_update_and_delete_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let s_before = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let s_mid = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let w = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = w.versioned_storage().unwrap();
+
+    // Pin S_before before rows 1 and 2 exist.
+    s_before.execute("BEGIN").unwrap();
+    let mut b_sel = s_before
+        .prepare("SELECT id, val FROM kv ORDER BY id")
+        .unwrap();
+    assert!(b_sel.run_collect_rows().unwrap().is_empty());
+
+    // T1 inserts rows 1 and 2 inline and commits (ts_1 > lwm because S_before is open).
+    w.execute("INSERT INTO kv(id, val) VALUES (1, 'v1')")
+        .unwrap();
+    w.execute("INSERT INTO kv(id, val) VALUES (2, 'd1')")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Pin S_mid seeing (1, 'v1') and (2, 'd1').
+    s_mid.execute("BEGIN").unwrap();
+    let mut m_sel = s_mid.prepare("SELECT id, val FROM kv ORDER BY id").unwrap();
+    assert_eq!(m_sel.run_collect_rows().unwrap().len(), 2);
+
+    // T_abort updates id=1 then rolls back: S_before must still see absent, S_mid 'v1'.
+    w.execute("BEGIN").unwrap();
+    w.execute("UPDATE kv SET val = 'aborted' WHERE id = 1")
+        .unwrap();
+    w.execute("ROLLBACK").unwrap();
+    b_sel.reset().unwrap();
+    assert!(b_sel.run_collect_rows().unwrap().is_empty());
+    m_sel.reset().unwrap();
+    let mid_rows = m_sel.run_collect_rows().unwrap();
+    assert_eq!(mid_rows.len(), 2);
+    assert_eq!(mid_rows[0][1].to_text(), Some("v1"));
+
+    // T2 updates id=1 -> 'v2' and deletes id=2 while S_before and S_mid are open.
+    w.execute("UPDATE kv SET val = 'v2' WHERE id = 1").unwrap();
+    w.execute("DELETE FROM kv WHERE id = 2").unwrap();
+
+    // S_before must STILL see 0 rows (both point and scan)!
+    b_sel.reset().unwrap();
+    assert!(
+        b_sel.run_collect_rows().unwrap().is_empty(),
+        "S_before must still hide promoted inline rows"
+    );
+    let mut b_pt = s_before.prepare("SELECT val FROM kv WHERE id = 1").unwrap();
+    assert!(b_pt.run_collect_rows().unwrap().is_empty());
+
+    // S_mid must STILL see (1, 'v1') and (2, 'd1')!
+    m_sel.reset().unwrap();
+    let mid_after = m_sel.run_collect_rows().unwrap();
+    assert_eq!(mid_after.len(), 2);
+    assert_eq!(mid_after[0][1].to_text(), Some("v1"));
+    assert_eq!(mid_after[1][1].to_text(), Some("d1"));
+
+    // Fresh reader sees (1, 'v2') only.
+    let mut w_sel = w.prepare("SELECT id, val FROM kv ORDER BY id").unwrap();
+    let w_rows = w_sel.run_collect_rows().unwrap();
+    assert_eq!(w_rows.len(), 1);
+    assert_eq!(w_rows[0][0].as_int(), Some(1));
+    assert_eq!(w_rows[0][1].to_text(), Some("v2"));
+
+    // Release older snapshots so ts_1 <= lwm, then update an inline row (id=3) -> strips cleanly.
+    s_before.execute("COMMIT").unwrap();
+    s_mid.execute("COMMIT").unwrap();
+    w.execute("INSERT INTO kv(id, val) VALUES (3, 'ripe-v1')")
+        .unwrap();
+    w.execute("UPDATE kv SET val = 'ripe-v2' WHERE id = 3")
+        .unwrap();
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop((b_sel, b_pt, s_before, m_sel, s_mid, w_sel, w, storage, db));
+    verify_reopen_count_and_checksum(
+        &io,
+        &name,
+        2,
+        fold_row(1, "v2").wrapping_add(fold_row(3, "ripe-v2")),
+    );
+}
+
+/// AC-NS.2.4 + AC-NS.2.1 (Inline MVCC Edge Case 5): Leaf splits and compactions preserve
+/// `INLINE_WRITER` for `writer > lwm` (hiding rows from an open older snapshot) and strip
+/// committed `writer <= lwm` cells back to plain cells cleanly.
+#[test]
+fn inline_mvcc_edge5_split_and_strip_preserves_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let old = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let w = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = w.versioned_storage().unwrap();
+
+    old.execute("BEGIN").unwrap();
+    let mut old_cnt = old.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(old_cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+
+    let mut ins = w.prepare("INSERT INTO kv(id, val) VALUES (?, ?)").unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut checksum = 0u64;
+    // 150 rows × ~80B payload forces multiple leaf splits while `old` pins `lwm == 0`.
+    let pad = "x".repeat(64);
+    for id in 1..=150i64 {
+        let val = format!("{pad}-{id:04}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Even after multiple leaf splits, `old` must still see 0 rows.
+    old_cnt.reset().unwrap();
+    assert_eq!(old_cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+    old.execute("COMMIT").unwrap();
+
+    // Now `lwm` has advanced past rows 1..=150: insert 150 more rows interleaved/appended to
+    // trigger splits/compactions that strip `writer <= lwm` inline cells.
+    for id in 151..=300i64 {
+        let val = format!("{pad}-{id:04}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+    let mut w_cnt = w.prepare("SELECT count(*) FROM kv").unwrap();
+    assert_eq!(w_cnt.run_collect_rows().unwrap()[0][0].as_int(), Some(300));
+
+    storage.sync_through(storage.newest()).unwrap();
+    drop((old_cnt, old, ins, w_cnt, w, storage, db));
+    verify_reopen_count_and_checksum(&io, &name, 300, checksum);
+}
+
+/// T-T1.3.1 (Inline MVCC Edge Case 6 & 7): Checkpoint `corrections()` excludes uncommitted open
+/// inline writes while keeping committed inline writes visible across reopen with zero lost rows.
+#[test]
+fn inline_mvcc_edge6_and_7_checkpoint_corrections_and_reopen_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let (io, db, name) = open_kv_db(dir.path());
+    let open_tx = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let committed_tx = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = committed_tx.versioned_storage().unwrap();
+
+    let mut ins = committed_tx
+        .prepare("INSERT INTO kv(id, val) VALUES (?, ?)")
+        .unwrap();
+    let p1 = NonZeroUsize::new(1).unwrap();
+    let p2 = NonZeroUsize::new(2).unwrap();
+    let mut checksum = 0u64;
+    for id in 1..=200i64 {
+        let val = format!("ckpt-ok-{id:04}");
+        ins.reset().unwrap();
+        ins.bind_at(p1, Value::from_i64(id)).unwrap();
+        ins.bind_at(p2, Value::from_text(val.clone())).unwrap();
+        ins.run_ignore_rows().unwrap();
+        checksum = checksum.wrapping_add(fold_row(id, &val));
+    }
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Open transaction writes an uncommitted inline cell right before checkpoint.
+    open_tx.execute("BEGIN").unwrap();
+    open_tx
+        .execute("INSERT INTO kv(id, val) VALUES (9999, 'must-not-survive')")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // Force checkpoint while `open_tx` is still open.
+    storage
+        .checkpoint(amphora_engine::CheckpointMode::Passive {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+
+    // Roll back open_tx and close DB cleanly, then reopen from disk.
+    open_tx.execute("ROLLBACK").unwrap();
+    drop((ins, open_tx, committed_tx, storage, db));
+
+    verify_reopen_count_and_checksum(&io, &name, 200, checksum);
+
+    // Reopen again and verify post-reopen point lookup, update, and delete on surviving inline rows.
+    let reopen = Database::open(
+        io,
+        &name,
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+    )
+    .unwrap();
+    let c = reopen
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut pt = c.prepare("SELECT val FROM kv WHERE id = 100").unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("ckpt-ok-0100")
+    );
+    let mut missing = c.prepare("SELECT val FROM kv WHERE id = 9999").unwrap();
+    assert!(missing.run_collect_rows().unwrap().is_empty());
+    c.execute("UPDATE kv SET val = 'after-reopen' WHERE id = 100")
+        .unwrap();
+    pt.reset().unwrap();
+    assert_eq!(
+        pt.run_collect_rows().unwrap()[0][0].to_text(),
+        Some("after-reopen")
+    );
+}
+
+/// AC-NS.2.1 (Inline MVCC Edge Case 8): SSI / Precision G2 write-skew detection over fresh inline
+/// inserts (both point-read probes and range-scan probes, including parallel epoch commits).
+#[test]
+fn inline_mvcc_edge8_ssi_g2_write_skew_over_fresh_inline_inserts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_io, db, _name) = open_kv_db(dir.path());
+    let c1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let c2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let storage = c1.versioned_storage().unwrap();
+
+    // Part A: Point-read G2 write skew over fresh inline inserts.
+    // T1 reads id=200 (absent), T2 reads id=100 (absent); T1 inserts 100 and commits;
+    // T2 inserts 200 and MUST fail serialization on commit.
+    c1.execute("BEGIN").unwrap();
+    c2.execute("BEGIN").unwrap();
+    let mut s1 = c1.prepare("SELECT val FROM kv WHERE id = 200").unwrap();
+    assert!(s1.run_collect_rows().unwrap().is_empty());
+    let mut s2 = c2.prepare("SELECT val FROM kv WHERE id = 100").unwrap();
+    assert!(s2.run_collect_rows().unwrap().is_empty());
+
+    c1.execute("INSERT INTO kv(id, val) VALUES (100, 't1')")
+        .unwrap();
+    c1.execute("COMMIT").unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    c2.execute("INSERT INTO kv(id, val) VALUES (200, 't2')")
+        .unwrap();
+    let point_skew = c2.execute("COMMIT");
+    assert!(
+        matches!(point_skew, Err(LimboError::SerializationFailure)),
+        "expected SerializationFailure for point-read G2 write skew over inline insert, got {point_skew:?}"
+    );
+    let _ = c2.execute("ROLLBACK");
+
+    // Part B: Range-scan G2 write skew over fresh inline inserts under parallel commit path
+    // (`set_versioned_deferred_sync(true)` on a blind writer committing an inline insert).
+    let blind = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    blind.set_versioned_deferred_sync(true);
+
+    c2.execute("BEGIN").unwrap();
+    let mut range_q = c2
+        .prepare("SELECT count(*) FROM kv WHERE id BETWEEN 1000 AND 1999")
+        .unwrap();
+    assert_eq!(range_q.run_collect_rows().unwrap()[0][0].as_int(), Some(0));
+
+    // Blind writer inserts 1001 inline via the parallel lock-free epoch path!
+    blind
+        .execute("INSERT INTO kv(id, val) VALUES (1001, 'blind-par')")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    // c2 writes a disjoint key (2001) and attempts COMMIT -> MUST detect the phantom inline
+    // insert inside its [1000, 1999] scan via `validate_reads_against_tree`!
+    c2.execute("INSERT INTO kv(id, val) VALUES (2001, 'skew-range')")
+        .unwrap();
+    let range_skew = c2.execute("COMMIT");
+    assert!(
+        matches!(range_skew, Err(LimboError::SerializationFailure)),
+        "expected SerializationFailure for range-scan G2 write skew over parallel inline insert, got {range_skew:?}"
+    );
+    let _ = c2.execute("ROLLBACK");
+
+    // Part C: Point-read phantom detection against parallel blind inline insert!
+    c2.execute("BEGIN").unwrap();
+    let mut pt_q = c2.prepare("SELECT val FROM kv WHERE id = 3001").unwrap();
+    assert!(pt_q.run_collect_rows().unwrap().is_empty());
+
+    blind
+        .execute("INSERT INTO kv(id, val) VALUES (3001, 'blind-pt')")
+        .unwrap();
+    assert_eq!(storage.meter().versioned_rows, 0);
+
+    c2.execute("INSERT INTO kv(id, val) VALUES (3002, 'skew-pt')")
+        .unwrap();
+    let pt_par_skew = c2.execute("COMMIT");
+    assert!(
+        matches!(pt_par_skew, Err(LimboError::SerializationFailure)),
+        "expected SerializationFailure for point-read phantom over parallel inline insert, got {pt_par_skew:?}"
+    );
+    let _ = c2.execute("ROLLBACK");
+}
+
 struct NamedWake(&'static str, std::sync::mpsc::Sender<&'static str>);
 
 impl Wake for NamedWake {

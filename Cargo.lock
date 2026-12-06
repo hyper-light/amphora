@@ -90,6 +90,7 @@ dependencies = [
  "amphora-api",
  "amphora-engine",
  "amphora-engine-parser",
+ "amphora-erasure",
  "amphora-pg-analysis",
  "amphora-pg-catalog",
  "amphora-pg-parser",

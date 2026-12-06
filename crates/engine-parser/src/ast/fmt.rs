@@ -1673,6 +1673,10 @@ impl ToTokens for AlterTableBody {
                 s.append(TK_COLUMNKW, None)?;
                 def.to_tokens(s, context)
             }
+            Self::AddConstraint(constraint) => {
+                s.append(TK_ADD, None)?;
+                constraint.to_tokens(s, context)
+            }
             Self::AlterColumn { old, new } => {
                 s.append(TK_ALTER, None)?;
                 s.append(TK_COLUMNKW, None)?;

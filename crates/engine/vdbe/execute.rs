@@ -4468,9 +4468,17 @@ pub fn op_make_record(
         .into());
     }
 
-    // Serialize into the destination register's spent record buffer: per-row
-    // paths become allocation-free once the buffer has grown to the row size.
-    let buf = state.registers[dest_reg].take_buf();
+    // Serialize into the destination register's spent record buffer (or the statement's
+    // recycled buffer from `ProgramState::reset`): per-row paths become allocation-free once
+    // the buffer has grown to the row size.
+    let buf = match std::mem::replace(&mut state.registers[dest_reg], Register::Value(Value::Null))
+    {
+        Register::Record(record) => record.retire(),
+        _ => state
+            .recycled_record_buf
+            .take()
+            .unwrap_or_else(crate::types::RecordBuf::alloc),
+    };
     let regs = &state.registers[start_reg..start_reg + count];
     let record = ImmutableRecord::build_from_registers(regs, buf)?;
     state.registers[dest_reg].put_record_into_null_register(record);
@@ -11823,6 +11831,74 @@ fn parse_schema_sql_for_alter(
     dialect.parse(sql).map(|(cmd, _)| cmd)
 }
 
+/// The TEXT argument at `offset` of an ALTER TABLE function.
+fn alter_text_arg(state: &ProgramState, start_reg: usize, offset: usize) -> Result<String> {
+    match start_reg
+        .checked_add(offset)
+        .and_then(|at| state.registers.get(at))
+        .map(|reg| reg.get_value())
+    {
+        Some(Value::Text(text)) => Ok(text.as_str().to_string()),
+        other => Err(LimboError::InternalError(format!(
+            "ALTER TABLE function argument {offset} is not TEXT: {other:?}"
+        ))),
+    }
+}
+
+/// The constraint an `ALTER TABLE .. ADD CONSTRAINT` statement's text adds.
+fn added_table_constraint(alter_sql: &str) -> Result<ast::NamedTableConstraint> {
+    match Parser::new(alter_sql.as_bytes()).next_cmd()? {
+        Some(ast::Cmd::Stmt(ast::Stmt::AlterTable(ast::AlterTable {
+            body: ast::AlterTableBody::AddConstraint(added),
+            ..
+        }))) => Ok(added),
+        other => Err(LimboError::InternalError(format!(
+            "limbo_add_foreign_key takes ALTER TABLE ADD CONSTRAINT, not {other:?}"
+        ))),
+    }
+}
+
+/// A table's stored SQL with `added` appended to its table constraints, formatted by the dialect
+/// from the stored definition's own AST, so the constraint's name and what the dialect keeps
+/// beside the definition (PostgreSQL's `pg_class` OID and key layout) survive.
+fn table_sql_with_added_constraint(
+    dialect: &dyn crate::Dialect,
+    root_page: i64,
+    sql: &str,
+    added: ast::NamedTableConstraint,
+) -> Result<String> {
+    let Some(ast::Cmd::Stmt(ast::Stmt::CreateTable {
+        tbl_name,
+        temporary,
+        if_not_exists,
+        body:
+            ast::CreateTableBody::ColumnsAndConstraints {
+                columns,
+                mut constraints,
+                options,
+            },
+    })) = parse_schema_sql_for_alter(dialect, "table", root_page, sql)?
+    else {
+        return Err(LimboError::InternalError(
+            "ALTER TABLE ADD CONSTRAINT on a table not defined by its columns".to_string(),
+        ));
+    };
+    constraints.push(added);
+    dialect.format_rewritten_table_sql(
+        sql,
+        &ast::Stmt::CreateTable {
+            tbl_name,
+            temporary,
+            if_not_exists,
+            body: ast::CreateTableBody::ColumnsAndConstraints {
+                columns,
+                constraints,
+                options,
+            },
+        },
+    )
+}
+
 pub fn op_function(
     program: &Program,
     state: &mut ProgramState,
@@ -14062,6 +14138,26 @@ pub fn op_function(
                     };
 
                     (new_name, new_tbl_name, new_sql)
+                }
+                AlterTableFunc::AddForeignKey => {
+                    let table = normalize_ident(&alter_text_arg(state, *start_reg, 5)?);
+                    let new_sql = match sql {
+                        Value::Text(sql)
+                            if entry_type.as_str() == "table"
+                                && normalize_ident(&tbl_name) == table =>
+                        {
+                            let added =
+                                added_table_constraint(&alter_text_arg(state, *start_reg, 6)?)?;
+                            Some(table_sql_with_added_constraint(
+                                program.connection.dialect().as_ref(),
+                                *root_page,
+                                sql.as_str(),
+                                added,
+                            )?)
+                        }
+                        _ => None,
+                    };
+                    (name, tbl_name, new_sql)
                 }
                 AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
                     let table = {
@@ -16365,12 +16461,7 @@ pub fn op_not_exists(
                             && !flag.has(InsertFlags::SKIP_LAST_ROWID)
                             && table_name != SQLITE_SEQUENCE_TABLE_NAME
                             && !program_has_dependent_views(program, state, table_name)
-                            && skipping_watched_root(program, state, *cursor).is_none()
-                            && program
-                                .connection
-                                .named_savepoints
-                                .try_read()
-                                .is_some_and(|s| s.is_empty());
+                            && skipping_watched_root(program, state, *cursor).is_none();
                         if eligible_insert {
                             if let Some(&Value::Numeric(Numeric::Integer(rowid))) =
                                 state.registers.get(*rowid_reg).map(Register::get_value)
@@ -20568,6 +20659,55 @@ pub fn op_add_column(
     })??;
 
     state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// ALTER TABLE ADD CONSTRAINT's last step, run once the schema cookie is set: the held table takes
+/// the foreign keys a reopen parses from its rewritten `sqlite_schema` row and keeps all else it
+/// holds (a column's dropped, hidden and NOT NULL state).
+pub fn op_set_table_foreign_keys(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        SetTableForeignKeys {
+            db,
+            table,
+            root_page,
+            sql,
+        },
+        insn
+    );
+    let root_page = match state.registers.get(*root_page).map(|reg| reg.get_value()) {
+        Some(Value::Numeric(Numeric::Integer(page))) => *page,
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "ALTER TABLE ADD CONSTRAINT rewrote no row of {table}: rootpage {other:?}"
+            ))
+            .into())
+        }
+    };
+    let sql = match state.registers.get(*sql).map(|reg| reg.get_value()) {
+        Some(Value::Text(sql)) => sql.as_str().to_string(),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "ALTER TABLE ADD CONSTRAINT rewrote no row of {table}: sql {other:?}"
+            ))
+            .into())
+        }
+    };
+    let keys = program
+        .connection
+        .dialect()
+        .parse_table_sql(&sql, root_page)?
+        .foreign_keys;
+    let table = normalize_ident(table);
+    program
+        .connection
+        .with_database_schema_mut(*db, |schema| schema.set_table_foreign_keys(&table, keys))??;
+    state.pc = state.pc.checked_add(1).or_overflow()?;
     Ok(InsnFunctionStepResult::Step)
 }
 

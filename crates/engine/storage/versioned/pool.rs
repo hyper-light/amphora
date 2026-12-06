@@ -45,7 +45,7 @@ use super::seqlock_pool::{
     FrameId, FrameSlab, OptimisticFrame, PageId, ReadRefused, ReadSnapshot, WriteLatch,
 };
 use super::sieve_page::{EvictDecision, EvictStats, EvictionPolicy, EvictionRing, FrameMetaView};
-use super::version::{thread_stripe_index, CachePadded};
+use super::version::{contention_shard_count, thread_stripe_index, CachePadded};
 use crate::error::LimboError;
 use crate::storage::machine_profile::MachineProfile;
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -349,6 +349,9 @@ fn eviction_shard_count(frames: usize, min_shard_bytes: usize, max_shards: usize
     1usize.checked_shl(shift).unwrap_or(1)
 }
 
+/// Cache-line-isolated copy-on-update snapshot shard for [`Pool::kept`].
+type KeptShard = CachePadded<Mutex<HashMap<u64, Box<[u8]>>>>;
+
 /// Derives eviction shard count from `frames` and hardware topology: shards only when the machine
 /// reports a cache size (`l2_bytes` or `l1d_bytes`) or a large-page slab (`> os_page_bytes`) that
 /// establishes a minimum per-shard working set; otherwise keeps one global SIEVE ring so tiny
@@ -427,18 +430,20 @@ pub struct Pool {
     /// The newest epoch in which any page was allocated or written (0: none since open).
     dirty_epoch: CachePadded<AtomicU64>,
     /// The pages' bytes at the pause of the checkpoint copying now, kept by the first write after
-    /// it: at most one copy a page written in the epoch, taken by [`Pool::copy_owed`].
-    kept: Mutex<HashMap<u64, Box<[u8]>>>,
+    /// it: sharded by page number across hardware-derived cache lines (`no-shared-writes`), taken
+    /// by [`Pool::copy_owed`].
+    kept: Box<[KeptShard]>,
+    kept_mask: usize,
     /// A read-in of page `n` holds stripe `n % len`: two of one page load it once.
     loading: Box<[Mutex<()>]>,
     /// Frames never used yet.
     unused: CachePadded<AtomicUsize>,
-    /// Frames used that hold no page buffer: let go by [`Pool::reclaim`], or never used and
-    /// refused a page ([`Pool::hand_back`]). A miss takes one before a never-used frame, so a pool
-    /// that let pages go grows no further than it held. Each frame is listed at most once (only
-    /// [`Pool::take_empty`] gives a listed frame a page buffer), so it holds at most the frames
-    /// made, its room reserved as each run is made.
-    empty: Mutex<Vec<usize>>,
+    /// Frames used that hold no page buffer: sharded by frame index across hardware-derived cache
+    /// lines (`no-shared-writes`), paired with lock-free [`Pool::empty_count`] so steady-state
+    /// pool growth skips locking empty shards completely.
+    empty: Box<[CachePadded<Mutex<Vec<usize>>>]>,
+    empty_mask: usize,
+    empty_count: CachePadded<AtomicUsize>,
     /// Times a clean frame may have come to be cold so far: a page read in, or written out by a
     /// checkpoint (moved on before the frame holding it is unlatched), or the window of a frame's
     /// use started again ([`Pool::age_clean`]).
@@ -527,8 +532,13 @@ impl Drop for Pool {
             drop(cell.take());
         }
         self.slab.clear();
-        drop(std::mem::take(&mut *self.empty.lock()));
-        drop(std::mem::take(&mut *self.kept.lock()));
+        for shard in self.empty.iter() {
+            drop(std::mem::take(&mut *shard.lock()));
+        }
+        self.empty_count.store(0, Ordering::Release);
+        for shard in self.kept.iter() {
+            drop(std::mem::take(&mut *shard.lock()));
+        }
         if let Some(source) = &self.source {
             let taken = self.taken.swap(0, Ordering::AcqRel);
             if taken > 0 {
@@ -556,6 +566,25 @@ impl Deref for PageRead<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.buf
+    }
+}
+
+/// Compact 4-byte non-zero pool frame-index hint (`index + 1`), verified under the frame's
+/// exclusive latch against `frame.tag == page` before bypassing page-table/metadata lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolFrameHint(std::num::NonZeroU32);
+
+impl PoolFrameHint {
+    #[inline]
+    pub(crate) fn from_index(index: usize) -> Option<Self> {
+        let plus_one = index.checked_add(1)?;
+        let raw = u32::try_from(plus_one).ok()?;
+        std::num::NonZeroU32::new(raw).map(Self)
+    }
+
+    #[inline]
+    pub(crate) fn index(self) -> usize {
+        usize::try_from(self.0.get().saturating_sub(1)).unwrap_or(0)
     }
 }
 
@@ -621,6 +650,13 @@ impl<'a> DirectPageWrite<'a> {
         wl.read_u16_locked(at).map_err(DirectErr::ReadU16)
     }
 
+    /// Zero-`Drop`-glue `read_u64_le` for inner B-link search/inline-writer loops.
+    #[inline]
+    pub(super) fn read_u64_le_raw(&self, at: usize) -> std::result::Result<u64, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        wl.read_u64_le_locked(at).map_err(DirectErr::ReadU64)
+    }
+
     /// Zero-`Drop`-glue `read_u64_be` for inner B-link search loops.
     #[inline]
     pub(super) fn read_u64_be_raw(&self, at: usize) -> std::result::Result<u64, DirectErr> {
@@ -653,6 +689,57 @@ impl<'a> DirectPageWrite<'a> {
             .map_err(DirectErr::WriteRange)?;
         self.words_written = self.words_written.saturating_add(words);
         self.bytes_written = self.bytes_written.saturating_add(bytes.len());
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue header `(count, content)` store into word 0.
+    #[inline]
+    pub(super) fn write_header_count_content_raw(
+        &mut self,
+        count: u16,
+        content: u16,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .write_header_count_content(count, content)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(4);
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue little-endian `u64` store (1–2 words) for in-place inline-writer stamping.
+    #[inline]
+    pub(super) fn write_u64_le_raw(
+        &mut self,
+        offset: usize,
+        val: u64,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .write_u64_le(offset, val)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self.bytes_written.saturating_add(8);
+        Ok(words)
+    }
+
+    /// Zero-`Drop`-glue in-place right shift of `shift_slots` 2-byte slots plus writing `new_slot`.
+    #[inline]
+    pub(super) fn shift_u16_slots_right_raw(
+        &mut self,
+        slot_pos: usize,
+        shift_slots: usize,
+        new_slot: u16,
+    ) -> std::result::Result<usize, DirectErr> {
+        let wl = self.latch.as_ref().ok_or(DirectErr::Released)?;
+        let words = wl
+            .shift_u16_slots_right(slot_pos, shift_slots, new_slot)
+            .map_err(DirectErr::WriteRange)?;
+        self.words_written = self.words_written.saturating_add(words);
+        self.bytes_written = self
+            .bytes_written
+            .saturating_add(shift_slots.saturating_add(1).saturating_mul(2));
         Ok(words)
     }
 
@@ -716,14 +803,16 @@ impl<'a> DirectPageWrite<'a> {
 impl Drop for DirectPageWrite<'_> {
     fn drop(&mut self) {
         if let Some(wl) = self.latch.take() {
-            if !self.frame.dirty.load(Ordering::Relaxed) {
-                self.frame.dirty.store(true, Ordering::Release);
+            if self.bytes_written > 0 {
+                if !self.frame.dirty.load(Ordering::Relaxed) {
+                    self.frame.dirty.store(true, Ordering::Release);
+                }
+                let target = low(self.epoch);
+                if self.slot.written.load(Ordering::Relaxed) != target {
+                    self.slot.written.store(target, Ordering::Release);
+                }
+                record_dirty_epoch(self.dirty_epoch, self.epoch);
             }
-            let target = low(self.epoch);
-            if self.slot.written.load(Ordering::Relaxed) != target {
-                self.slot.written.store(target, Ordering::Release);
-            }
-            record_dirty_epoch(self.dirty_epoch, self.epoch);
             drop(wl);
         }
     }
@@ -829,8 +918,9 @@ impl Drop for PageWrite<'_> {
     }
 }
 
+#[inline]
 fn record_dirty_epoch(dirty_epoch: &AtomicU64, epoch: u64) {
-    if dirty_epoch.load(Ordering::Acquire) < epoch {
+    if dirty_epoch.load(Ordering::Relaxed) < epoch {
         dirty_epoch.fetch_max(epoch, Ordering::AcqRel);
     }
 }
@@ -1096,11 +1186,20 @@ impl Pool {
         // pages, keep one global ring.
         let shard_count =
             eviction_shard_count_for_profile(shard_frames, profile, effective_align, stripes);
+        let pool_shards = contention_shard_count();
         let eviction_shards: Box<[EvictionShard]> = (0..shard_count)
             .map(|_| EvictionShard::new(EvictionPolicy::Sieve))
             .collect();
         let eviction_shift = shard_count.trailing_zeros();
         let eviction_mask = shard_count.saturating_sub(1);
+        let kept: Box<[KeptShard]> = (0..pool_shards)
+            .map(|_| CachePadded(Mutex::new(HashMap::new())))
+            .collect();
+        let kept_mask = pool_shards.saturating_sub(1);
+        let empty: Box<[CachePadded<Mutex<Vec<usize>>>]> = (0..pool_shards)
+            .map(|_| CachePadded(Mutex::new(Vec::new())))
+            .collect();
+        let empty_mask = pool_shards.saturating_sub(1);
         Self {
             runs,
             slab: FrameSlab::new(effective_align, slab_cap),
@@ -1122,10 +1221,13 @@ impl Pool {
             copying: AtomicU64::new(0),
             settled: AtomicU64::new(1),
             dirty_epoch: CachePadded(AtomicU64::new(0)),
-            kept: Mutex::new(HashMap::new()),
+            kept,
+            kept_mask,
             loading: (0..stripes).map(|_| Mutex::new(())).collect(),
             unused: CachePadded(AtomicUsize::new(0)),
-            empty: Mutex::new(Vec::new()),
+            empty,
+            empty_mask,
+            empty_count: CachePadded(AtomicUsize::new(0)),
             cleaned: AtomicU64::new(0),
             swept: AtomicU64::new(0),
             reusable_sweeping: AtomicBool::new(false),
@@ -1302,7 +1404,17 @@ impl Pool {
         })
     }
 
+    #[inline]
     fn frame(&self, i: usize) -> Result<&Frame> {
+        if let Some(fr) = self.frame_loaded(i) {
+            return Ok(fr);
+        }
+        self.frame_slow(i)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn frame_slow(&self, i: usize) -> Result<&Frame> {
         self.frame_at(i)?.ok_or_else(|| {
             LimboError::InternalError(format!(
                 "versioned storage: frame {i} past the pool's {}",
@@ -1429,9 +1541,17 @@ impl Pool {
                 None
             } else {
                 let empty_ok = {
-                    let mut empty = self.empty.lock();
-                    let more = end.saturating_sub(empty.len());
-                    empty.try_reserve_exact(more).is_ok()
+                    let per_shard = end.div_ceil(self.empty.len().max(1));
+                    let mut ok = true;
+                    for shard in self.empty.iter() {
+                        let mut empty = shard.lock();
+                        let more = per_shard.saturating_sub(empty.len());
+                        if empty.try_reserve_exact(more).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok
                 };
                 if empty_ok {
                     if reserved {
@@ -1456,6 +1576,7 @@ impl Pool {
     }
 
     /// Lock-free lookup of frame `i` if its run has already been created.
+    #[inline]
     fn frame_loaded(&self, i: usize) -> Option<&Frame> {
         if i >= self.capacity {
             return None;
@@ -1467,13 +1588,21 @@ impl Pool {
         cell.get()?.get(at)
     }
 
+    #[inline]
     fn slab_frame(&self, fid: FrameId) -> Result<&OptimisticFrame> {
-        self.slab.get(fid).ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "versioned storage: slab frame {} missing",
-                fid.index()
-            ))
-        })
+        match self.slab.get(fid) {
+            Some(opt) => Ok(opt),
+            None => Err(Self::missing_slab_frame(fid)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_slab_frame(fid: FrameId) -> LimboError {
+        LimboError::InternalError(format!(
+            "versioned storage: slab frame {} missing",
+            fid.index()
+        ))
     }
 
     /// The refusal of a page that left its frame as often as there are frames while it was asked
@@ -1588,6 +1717,47 @@ impl Pool {
         }
     }
 
+    #[inline]
+    fn push_empty(&self, idx: usize) {
+        if let Some(shard) = self
+            .empty
+            .get(idx & self.empty_mask)
+            .or_else(|| self.empty.first())
+        {
+            shard.lock().push(idx);
+            self.empty_count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn pop_empty(&self) -> Option<usize> {
+        if self.empty_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let n = self.empty.len();
+        let start = thread_stripe_index(n);
+        for step in 0..n {
+            let idx = start.wrapping_add(step) & self.empty_mask;
+            if let Some(shard) = self.empty.get(idx) {
+                if let Some(frame_idx) = shard.lock().pop() {
+                    let _ = self
+                        .empty_count
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                            Some(c.saturating_sub(1))
+                        });
+                    return Some(frame_idx);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn kept_shard(&self, page: u64) -> Option<&KeptShard> {
+        let idx = usize::try_from(page).unwrap_or(0) & self.kept_mask;
+        self.kept.get(idx).or_else(|| self.kept.first())
+    }
+
     /// Releases an empty, un-installed frame (`fr.tag == 0`) back to `self.slab` and `self.empty`
     /// after a failed or truncated disk read so it is never orphaned outside CAR.
     fn release_unused_frame(
@@ -1600,7 +1770,7 @@ impl Pool {
         drop(g);
         if let Some(fid) = detached {
             self.finish_detach(fid);
-            self.empty.lock().push(i);
+            self.push_empty(i);
         }
     }
 
@@ -1613,20 +1783,20 @@ impl Pool {
             .compare_exchange(u.saturating_add(1), u, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
-            self.empty.lock().push(u);
+            self.push_empty(u);
         }
     }
 
     /// A frame holding no page buffer ([`Pool::empty`]), under its exclusive latch with its slab
     /// frame attached.
     fn take_empty(&self) -> Result<Empty<'_>> {
-        let Some(i) = self.empty.lock().pop() else {
+        let Some(i) = self.pop_empty() else {
             return Ok(Empty::None);
         };
         let (fid, reserved) = match self.alloc_page_buf() {
             Ok(pair) => pair,
             Err(short) => {
-                self.empty.lock().push(i);
+                self.push_empty(i);
                 return Ok(Empty::Refused(short));
             }
         };
@@ -1637,7 +1807,7 @@ impl Pool {
                 if reserved {
                     self.give_to_source(page_bytes());
                 }
-                self.empty.lock().push(i);
+                self.push_empty(i);
                 return Err(err);
             }
         };
@@ -1719,7 +1889,10 @@ impl Pool {
                 continue;
             }
             if fr.tag.load(Ordering::Acquire) != 0 {
-                if fr.referenced.swap(false, Ordering::Relaxed) {
+                let opt_ref = g
+                    .and_then(|fid| self.slab.get(fid))
+                    .is_some_and(OptimisticFrame::take_referenced);
+                if fr.referenced.swap(false, Ordering::Relaxed) || opt_ref {
                     continue;
                 }
                 self.evict(i, fr, &g, false)?;
@@ -1728,7 +1901,7 @@ impl Pool {
             drop(g);
             if let Some(fid) = detached {
                 self.finish_detach(fid);
-                self.empty.lock().push(i);
+                self.push_empty(i);
                 freed = freed.saturating_add(page_bytes());
             }
         }
@@ -1772,6 +1945,58 @@ impl Pool {
         opt.touch();
         fr.touch();
         Ok(Some((out, seq >> 1)))
+    }
+
+    /// Like [`Pool::try_read_optimistic`], probing an optional cached [`FrameId`] hint first to
+    /// bypass the `Slots` page-table and `Frame` directory lookups on hot hits, and returning the
+    /// verified `(result, version, FrameId)` so callers can refresh route-embedded hints.
+    #[inline]
+    pub fn try_read_optimistic_hinted<R>(
+        &self,
+        page: u64,
+        hint: Option<FrameId>,
+        mut f: impl FnMut(&ReadSnapshot<'_>) -> std::result::Result<R, ReadRefused>,
+    ) -> Result<Option<(R, u64, FrameId)>> {
+        let Some(pid) = PageId::new(page) else {
+            return Ok(None);
+        };
+        if let Some(fid) = hint {
+            if let Some(opt) = self.slab.get(fid) {
+                if let Ok(snap) = opt.begin_read(pid) {
+                    if let Ok(out) = f(&snap) {
+                        if let Ok(seq) = snap.finish() {
+                            opt.touch();
+                            return Ok(Some((out, seq >> 1, fid)));
+                        }
+                    }
+                }
+            }
+        }
+        let slot = self.slot(page)?;
+        let Some(i) = slot.frame() else {
+            return Ok(None);
+        };
+        let Some(fr) = self.frame_loaded(i) else {
+            return Ok(None);
+        };
+        let Some(fid) = fr.slab_id() else {
+            return Ok(None);
+        };
+        let Some(opt) = self.slab.get(fid) else {
+            return Ok(None);
+        };
+        let Ok(snap) = opt.begin_read(pid) else {
+            return Ok(None);
+        };
+        let Ok(out) = f(&snap) else {
+            return Ok(None);
+        };
+        let Ok(seq) = snap.finish() else {
+            return Ok(None);
+        };
+        opt.touch();
+        fr.touch();
+        Ok(Some((out, seq >> 1, fid)))
     }
 
     /// Copies resident, unlatched `page` into `out` via its [`OptimisticFrame`] seqlock without
@@ -1846,7 +2071,60 @@ impl Pool {
     /// `page`, latched exclusive directly over its [`OptimisticFrame`] with zero 4 KiB shadow
     /// copy-in; read in first if it isn't resident. The first write to a page the checkpoint
     /// copying now still owes keeps its bytes first, as they were at the checkpoint's pause.
+    #[inline]
     pub fn write_direct(&self, page: u64) -> Result<DirectPageWrite<'_>> {
+        self.write_direct_hinted(page, None).map(|(w, _)| w)
+    }
+
+    /// Like [`Pool::write_direct`], probing an optional [`PoolFrameHint`] first to bypass
+    /// `self.allocated()`, `self.frames_made()`, and `Slot::frame()` lookups on hot hits, and
+    /// returning `(DirectPageWrite, refreshed_hint)`.
+    pub fn write_direct_hinted(
+        &self,
+        page: u64,
+        hint: Option<PoolFrameHint>,
+    ) -> Result<(DirectPageWrite<'_>, Option<PoolFrameHint>)> {
+        if let Some(h) = hint {
+            let i = h.index();
+            if let Some(frame) = self.frame_loaded(i) {
+                let guard = frame.page.write();
+                if frame.tag.load(Ordering::Acquire) == page {
+                    if let Some(fid) = *guard {
+                        if let Some(slot) = self.slots.get(page) {
+                            let opt = self.slab_frame(fid)?;
+                            let copying = self.copying.load(Ordering::Acquire);
+                            if copying != 0
+                                && self.owes(slot.written.load(Ordering::Acquire), copying)
+                                && slot.copied.load(Ordering::Acquire) != low(copying)
+                            {
+                                self.keep_cow_image(page, slot, opt, copying);
+                            }
+                            let wl = opt.write_lock_exclusive().ok_or_else(|| {
+                                LimboError::InternalError(format!(
+                                    "versioned storage: slab frame {} already write-latched",
+                                    fid.index()
+                                ))
+                            })?;
+                            opt.touch();
+                            frame.touch();
+                            return Ok((
+                                DirectPageWrite {
+                                    latch: Some(wl),
+                                    frame,
+                                    slot,
+                                    dirty_epoch: &self.dirty_epoch,
+                                    epoch: self.epoch.load(Ordering::Acquire),
+                                    words_written: 0,
+                                    bytes_written: 0,
+                                    _guard: guard,
+                                },
+                                Some(h),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let slot = self.slot(page)?;
         // Bounded by the frames made, read again at each try: a pool making its frames lazily has
         // as many tries as frames once they are made.
@@ -1869,11 +2147,9 @@ impl Pool {
                     && self.owes(slot.written.load(Ordering::Acquire), copying)
                     && slot.copied.load(Ordering::Acquire) != low(copying)
                 {
-                    let mut copy_buf = [0u8; PAGE_SIZE];
-                    opt.read_bytes_locked(&mut copy_buf);
-                    self.keep(page, slot, &copy_buf, copying);
+                    self.keep_cow_image(page, slot, opt, copying);
                 }
-                let wl = opt.try_write_lock().ok_or_else(|| {
+                let wl = opt.write_lock_exclusive().ok_or_else(|| {
                     LimboError::InternalError(format!(
                         "versioned storage: slab frame {} already write-latched",
                         fid.index()
@@ -1883,16 +2159,19 @@ impl Pool {
                     opt.touch();
                 }
                 frame.touch();
-                return Ok(DirectPageWrite {
-                    latch: Some(wl),
-                    frame,
-                    slot,
-                    dirty_epoch: &self.dirty_epoch,
-                    epoch: self.epoch.load(Ordering::Acquire),
-                    words_written: 0,
-                    bytes_written: 0,
-                    _guard: guard,
-                });
+                return Ok((
+                    DirectPageWrite {
+                        latch: Some(wl),
+                        frame,
+                        slot,
+                        dirty_epoch: &self.dirty_epoch,
+                        epoch: self.epoch.load(Ordering::Acquire),
+                        words_written: 0,
+                        bytes_written: 0,
+                        _guard: guard,
+                    },
+                    PoolFrameHint::from_index(i),
+                ));
             }
             self.bring(page, slot, false)?;
             loaded_here = true;
@@ -1906,11 +2185,22 @@ impl Pool {
         Ok(self.write_direct(page)?.materialize())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn keep_cow_image(&self, page: u64, slot: &Slot, opt: &OptimisticFrame, copying: u64) {
+        let mut copy_buf = [0u8; PAGE_SIZE];
+        opt.read_bytes_locked(&mut copy_buf);
+        self.keep(page, slot, &copy_buf, copying);
+    }
+
     /// Keeps `bytes`, page `page`'s at the pause of the checkpoint copying epoch `copying`, for
     /// [`Pool::copy_owed`] to take; nothing once that copy has ended, which it does under the
     /// same lock, so no copy is kept past its end.
     fn keep(&self, page: u64, slot: &Slot, bytes: &[u8], copying: u64) {
-        let mut kept = self.kept.lock();
+        let Some(shard) = self.kept_shard(page) else {
+            return;
+        };
+        let mut kept = shard.lock();
         if self.copying.load(Ordering::Acquire) != copying {
             return;
         }
@@ -2633,7 +2923,17 @@ impl Pool {
             if fr.dirty.load(Ordering::Relaxed) || fr.tag.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            if fr.referenced.load(Ordering::Relaxed) {
+            let opt_ref = fr
+                .slab_id()
+                .and_then(|fid| self.slab.get(fid))
+                .is_some_and(|opt| {
+                    if age {
+                        opt.take_referenced()
+                    } else {
+                        opt.is_referenced()
+                    }
+                });
+            if fr.referenced.load(Ordering::Relaxed) || opt_ref {
                 hot = true;
                 if age {
                     fr.referenced.store(false, Ordering::Relaxed);
@@ -2682,6 +2982,9 @@ impl Pool {
                 dirty_seen = dirty_seen.saturating_add(1);
             } else if fr.tag.load(Ordering::Acquire) != 0 {
                 fr.referenced.store(false, Ordering::Relaxed);
+                if let Some(opt) = fr.slab_id().and_then(|fid| self.slab.get(fid)) {
+                    let _ = opt.take_referenced();
+                }
             }
         }
         if dirty_seen > 0 {
@@ -2720,12 +3023,13 @@ impl Pool {
         each: &mut dyn FnMut(u64, &[u8]) -> Result<()>,
     ) -> Result<()> {
         let copied = self.copy_each(epoch, pages, each);
-        // Ended under the lock a writer keeps a page under ([`Pool::keep`]): what is kept now no
-        // one takes. Refused, the epochs this one copied stay owed (`settled` is where it was):
-        // the next checkpoint copies their pages as they are at its own pause.
-        let mut kept = self.kept.lock();
+        // Clear `copying` first, then drain each shard under its lock: any writer in [`Pool::keep`]
+        // either finishes inserting before we clear its shard or observes `copying == 0` under its
+        // shard lock and inserts nothing.
         self.copying.store(0, Ordering::Release);
-        kept.clear();
+        for shard in self.kept.iter() {
+            shard.lock().clear();
+        }
         copied
     }
 
@@ -2828,7 +3132,10 @@ impl Pool {
             tries = tries.saturating_add(1);
             let take = |held: &[u8]| -> Result<Option<Vec<u8>>> {
                 if slot.copied.load(Ordering::Acquire) == low(epoch) {
-                    return match self.kept.lock().remove(&page) {
+                    let removed = self
+                        .kept_shard(page)
+                        .and_then(|shard| shard.lock().remove(&page));
+                    return match removed {
                         Some(kept) => Ok(Some(kept.into_vec())),
                         None if self.owes(slot.written.load(Ordering::Acquire), epoch) => {
                             Err(LimboError::InternalError(format!(
@@ -3657,10 +3964,10 @@ mod tests {
             pool.copy_owed(epoch, 2, &mut |_, _| Ok(())),
             Err(LimboError::MemoryBudget(_))
         ));
-        assert!(pool.kept.lock().is_empty());
+        assert!(pool.kept.iter().all(|s| s.lock().is_empty()));
         let bytes = pool.read(2).unwrap().to_vec();
         pool.keep(2, pool.slot(2).unwrap(), &bytes, copying);
-        assert!(pool.kept.lock().is_empty());
+        assert!(pool.kept.iter().all(|s| s.lock().is_empty()));
         let epoch = pool.begin_copy().unwrap();
         let mut owed = Vec::new();
         pool.copy_owed(epoch, 2, &mut |p, b| {
@@ -3669,7 +3976,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(owed, vec![(1, true), (2, true)]);
-        assert!(pool.kept.lock().is_empty());
+        assert!(pool.kept.iter().all(|s| s.lock().is_empty()));
     }
 
     /// W3C-2a r9, CLAUDE.md §2: every page of a 4-page data file held and just read (each frame
@@ -3977,7 +4284,7 @@ mod tests {
                 if pool_cb.growing.try_lock().is_none() {
                     growing_locked_cb.fetch_add(1, Ordering::AcqRel);
                 }
-                if pool_cb.empty.try_lock().is_none() {
+                if pool_cb.empty.iter().any(|s| s.try_lock().is_none()) {
                     empty_locked_cb.fetch_add(1, Ordering::AcqRel);
                 }
                 0
@@ -4027,7 +4334,7 @@ mod tests {
                 if pool_cb.growing.try_lock().is_none() {
                     growing_locked_cb.fetch_add(1, Ordering::AcqRel);
                 }
-                if pool_cb.empty.try_lock().is_none() {
+                if pool_cb.empty.iter().any(|s| s.try_lock().is_none()) {
                     empty_locked_cb.fetch_add(1, Ordering::AcqRel);
                 }
                 if let Some(run) = pool_cb.runs.first().and_then(|c| c.get()) {
@@ -4166,7 +4473,7 @@ mod tests {
             if pool_cb.growing.try_lock().is_none() {
                 growing_locked_cb.fetch_add(1, Ordering::AcqRel);
             }
-            if pool_cb.empty.try_lock().is_none() {
+            if pool_cb.empty.iter().any(|s| s.try_lock().is_none()) {
                 empty_locked_cb.fetch_add(1, Ordering::AcqRel);
             }
             0
@@ -4192,7 +4499,7 @@ mod tests {
             "Pool::growing must NOT be held during Source::take"
         );
         assert!(
-            pool.empty.try_lock().is_some(),
+            pool.empty.iter().all(|s| s.try_lock().is_some()),
             "Pool::empty must NOT be held during Source::take"
         );
 
@@ -4521,6 +4828,113 @@ mod tests {
         assert!(
             buffers_after < buffers_before + 128,
             "expected settled clean frames to be reused (before={buffers_before}, after={buffers_after})"
+        );
+    }
+
+    #[test]
+    fn try_read_optimistic_hinted_uses_valid_hint_and_recovers_from_stale_hint() {
+        let pool = Pool::backed(8, data_disk(4), 4).unwrap();
+        let p1 = pool.allocate().unwrap();
+        let p2 = pool.allocate().unwrap();
+        fill(p1, 11)(&mut pool.write(p1).unwrap());
+        fill(p2, 22)(&mut pool.write(p2).unwrap());
+
+        let mut read_u64 = |snap: &ReadSnapshot<'_>| {
+            let mut w = [0u64; 2];
+            snap.read_words(0..2, &mut w)?;
+            Ok(w)
+        };
+        // Cold call (`hint = None`) discovers `fid1`.
+        let (w1, v1, fid1) = pool
+            .try_read_optimistic_hinted(p1, None, &mut read_u64)
+            .unwrap()
+            .expect("resident p1");
+        let (w2, _, fid2) = pool
+            .try_read_optimistic_hinted(p2, None, &mut read_u64)
+            .unwrap()
+            .expect("resident p2");
+        assert_ne!(fid1, fid2);
+        // Valid hint hits directly and returns matching words, version, and frame id.
+        let (w1_hit, v1_hit, fid1_hit) = pool
+            .try_read_optimistic_hinted(p1, Some(fid1), &mut read_u64)
+            .unwrap()
+            .expect("hinted hit");
+        assert_eq!((w1_hit, v1_hit, fid1_hit), (w1, v1, fid1));
+        // Wrong/stale hint (`fid2` for `p1`) falls back cleanly and refreshes `fid1`.
+        let (w1_stale, v1_stale, fid1_refreshed) = pool
+            .try_read_optimistic_hinted(p1, Some(fid2), &mut read_u64)
+            .unwrap()
+            .expect("stale hint fallback");
+        assert_eq!((w1_stale, v1_stale, fid1_refreshed), (w1, v1, fid1));
+        assert_ne!(w1, w2);
+    }
+
+    #[test]
+    fn write_direct_hinted_uses_valid_hint_and_recovers_after_eviction_or_mismatch() {
+        let pool = Pool::backed(4, data_disk(2), 2).unwrap();
+        let p1 = pool.allocate().unwrap();
+        let p2 = pool.allocate().unwrap();
+
+        // Cold hinted write discovers `h1` and `h2`.
+        let h1 = {
+            let (mut w, h) = pool.write_direct_hinted(p1, None).unwrap();
+            w.write_at(0, &0x1122_3344_5566_7788u64.to_le_bytes())
+                .unwrap();
+            h.expect("allocated page resolves frame hint")
+        };
+        let h2 = {
+            let (mut w, h) = pool.write_direct_hinted(p2, None).unwrap();
+            w.write_at(0, &0x8877_6655_4433_2211u64.to_le_bytes())
+                .unwrap();
+            h.expect("allocated page resolves frame hint")
+        };
+        assert_ne!(h1, h2);
+
+        // Valid hint hits directly and mutates the exact target page.
+        {
+            let (mut w, hit) = pool.write_direct_hinted(p1, Some(h1)).unwrap();
+            assert_eq!(hit, Some(h1));
+            w.write_at(8, &0xaabb_ccdd_eeff_0011u64.to_le_bytes())
+                .unwrap();
+        }
+        // Stale/wrong hint (`h2` for `p1`) and out-of-range hint both fall back cleanly.
+        {
+            let (w, refreshed) = pool.write_direct_hinted(p1, Some(h2)).unwrap();
+            assert_eq!(refreshed, Some(h1));
+            assert_eq!(w.read_u64_le_raw(8).unwrap(), 0xaabb_ccdd_eeff_0011u64);
+        }
+        let oob = PoolFrameHint::from_index(9_999);
+        {
+            let (w, refreshed) = pool.write_direct_hinted(p1, oob).unwrap();
+            assert_eq!(refreshed, Some(h1));
+            assert_eq!(w.read_u64_le_raw(0).unwrap(), 0x1122_3344_5566_7788u64);
+        }
+
+        // Force eviction of `p1` by allocating more pages than the 4-frame pool holds, then
+        // verify `write_direct_hinted(p1, Some(h1))` spills/reloads cleanly and refreshes hint.
+        for n in 0..6u64 {
+            let px = pool.allocate().unwrap();
+            let (mut wx, _) = pool.write_direct_hinted(px, None).unwrap();
+            wx.write_at(0, &n.to_le_bytes()).unwrap();
+        }
+        let (mut w_after, h1_after) = pool.write_direct_hinted(p1, Some(h1)).unwrap();
+        assert!(h1_after.is_some());
+        assert_eq!(
+            w_after.read_u64_le_raw(0).unwrap(),
+            0x1122_3344_5566_7788u64
+        );
+        assert_eq!(
+            w_after.read_u64_le_raw(8).unwrap(),
+            0xaabb_ccdd_eeff_0011u64
+        );
+        w_after
+            .write_at(16, &0xdead_beef_cafe_babeu64.to_le_bytes())
+            .unwrap();
+        drop(w_after);
+        let read_back = pool.read(p1).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(read_back[16..24].try_into().unwrap()),
+            0xdead_beef_cafe_babeu64
         );
     }
 

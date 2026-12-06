@@ -1,7 +1,7 @@
 //! Utility statements as the engine runs them: CREATE TABLE of plain columns (`transformCreateStmt`,
 //! REL_19_0 src/backend/parser/parse_utilcmd.c; `DefineRelation`, src/backend/commands/tablecmds.c),
 //! ALTER TABLE ADD PRIMARY KEY (`transformIndexConstraint`, parse_utilcmd.c), ALTER TABLE ADD FOREIGN
-//! KEY's checks (`ATAddForeignKeyConstraint`, tablecmds.c), DROP TABLE IF EXISTS (`RemoveRelations`,
+//! KEY (`ATAddForeignKeyConstraint`, tablecmds.c), DROP TABLE IF EXISTS (`RemoveRelations`,
 //! tablecmds.c), TRUNCATE (`ExecuteTruncate`, tablecmds.c) and VACUUM (`ExecVacuum`,
 //! src/backend/commands/vacuum.c). Every other clause of them refuses `0A000`.
 
@@ -13,6 +13,9 @@ use crate::lower::quoted;
 use crate::reloptions;
 use crate::{Error, Session, sqlstate};
 
+/// `DropBehavior`'s `DROP_CASCADE` (src/include/nodes/parsenodes.h): `opt_drop_behavior`'s CASCADE.
+const DROP_CASCADE: i32 = 1;
+
 /// parsenodes.h's CONSTR_NOTNULL, CONSTR_PRIMARY and CONSTR_FOREIGN, AT_AddConstraint and
 /// OBJECT_TABLE, as the grammar numbers them.
 const NOT_NULL: i32 = 1;
@@ -20,6 +23,15 @@ const PRIMARY: i32 = 6;
 const FOREIGN: i32 = 9;
 const ADD_CONSTRAINT: i32 = 16;
 const TABLE: i32 = 42;
+
+/// parsenodes.h's FKCONSTR_MATCH_SIMPLE and FKCONSTR_ACTION_*: a foreign key's match type and
+/// referential actions.
+const MATCH_SIMPLE: char = 's';
+const ACTION_NO_ACTION: char = 'a';
+const ACTION_RESTRICT: char = 'r';
+const ACTION_CASCADE: char = 'c';
+const ACTION_SET_NULL: char = 'n';
+const ACTION_SET_DEFAULT: char = 'd';
 
 /// The longest name, in bytes: `NAMEDATALEN - 1` (src/include/pg_config_manual.h:39).
 const NAME_MAX: usize = 63;
@@ -87,7 +99,11 @@ pub fn utility(
             concurrent: false,
         } => drop_tables(tree, objects, session).map(Some),
         Node::DropStmt { .. } => Err(Error::unsupported("this DROP")),
-        Node::TruncateStmt { relations, .. } => truncate(tree, relations, session).map(Some),
+        Node::TruncateStmt {
+            relations,
+            behavior,
+            ..
+        } => truncate(tree, relations, *behavior, session).map(Some),
         Node::VacuumStmt {
             options,
             rels,
@@ -303,7 +319,7 @@ fn add_constraint(
     let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
     match constraint.contype {
         PRIMARY => add_primary_key(tree, table, oid, constraint, session),
-        FOREIGN => add_foreign_key(tree, oid, constraint, session),
+        FOREIGN => add_foreign_key(tree, table, oid, constraint, session),
         _ => Err(Error::unsupported("this constraint").at(constraint.location)),
     }
 }
@@ -390,14 +406,22 @@ fn add_primary_key(
 /// table's primary key (`transformFkeyGetPrimaryKey`, 42704), a unique key of exactly the referenced
 /// columns (`transformFkeyCheckAttrs`, 42830; the only unique key a table here has is its primary
 /// key), and as many referencing as referenced columns (42830). A key with PERIOD is refused 0A000
-/// once its tables are found: a period is a column of a range type, which no table here has. A
-/// foreign key that passes them all is refused 0A000: the engine neither keeps one in a table's
-/// schema nor enforces one on a PostgreSQL session's writes, and a key accepted but not enforced
-/// would let violating rows in unseen. 19's checks of the key's name against the table's constraints
-/// (42710, made before all of these) and of its columns' types against their operator families
-/// (42804, after) come with enforcement; until then a key only they would refuse is refused 0A000.
+/// once its tables are found: a period is a column of a range type, which no table here has.
+///
+/// A key that passes them all lowers to the engine's `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN
+/// KEY`, which checks every row the table holds (23503) and keeps the key in the table's schema,
+/// naming the referenced columns: a key added by ADD PRIMARY KEY is a unique index, which the
+/// engine finds by its columns. What the engine's key can't be is refused 0A000 after 19's checks:
+/// MATCH FULL or PARTIAL (the engine matches SIMPLE), ON DELETE SET of some of the key's columns,
+/// DEFERRABLE (SET CONSTRAINTS can't move it), NOT VALID (the engine checks every row) and NOT
+/// ENFORCED. 19's check of the key's columns' types against their operator families (42804) needs
+/// the casts' catalog: a key of columns of one type, or of two integer types, passes it, and any
+/// other is refused 0A000. The engine writes `CONSTRAINT <name>` into the table's stored SQL, but
+/// the keys it holds in memory carry no name, so 19's check of the name against the table's
+/// constraints (42710) is not made.
 fn add_foreign_key(
     tree: &Tree,
+    table: &str,
     oid: u32,
     constraint: &Constraint,
     session: &Session<'_>,
@@ -465,7 +489,90 @@ fn add_foreign_key(
             "number of referencing and referenced columns for foreign key disagree".to_owned(),
         ));
     }
-    Err(Error::unsupported("ALTER TABLE ADD FOREIGN KEY").at(constraint.location))
+    let refuse = |what: &str| Err(Error::unsupported(what).at(constraint.location));
+    if constraint.fk_matchtype != MATCH_SIMPLE {
+        return refuse("a foreign key with MATCH FULL or MATCH PARTIAL");
+    }
+    if !set.is_empty() {
+        return refuse("ON DELETE SET NULL or SET DEFAULT of some of a foreign key's columns");
+    }
+    if constraint.deferrable {
+        return refuse("a DEFERRABLE foreign key");
+    }
+    if !constraint.is_enforced {
+        return refuse("a NOT ENFORCED foreign key");
+    }
+    if constraint.skip_validation {
+        return refuse("a NOT VALID foreign key");
+    }
+    // The key as the lowering below states it: any other field set (one this lowering doesn't
+    // read, as INITIALLY DEFERRED without DEFERRABLE) is refused rather than dropped.
+    let plain = Constraint {
+        contype: FOREIGN,
+        conname: constraint.conname.clone(),
+        is_enforced: true,
+        initially_valid: true,
+        pktable: constraint.pktable,
+        fk_attrs: constraint.fk_attrs.clone(),
+        pk_attrs: constraint.pk_attrs.clone(),
+        fk_matchtype: MATCH_SIMPLE,
+        fk_upd_action: constraint.fk_upd_action,
+        fk_del_action: constraint.fk_del_action,
+        location: constraint.location,
+        ..Constraint::default()
+    };
+    if plain != *constraint {
+        return refuse("this foreign key");
+    }
+    let parent_columns = session.relations.columns(parent);
+    let mut child_names = Vec::with_capacity(referencing.len());
+    let mut parent_names = Vec::with_capacity(referenced_keys.len());
+    for (child_at, parent_at) in referencing.iter().zip(&referenced_keys) {
+        let (Some(child), Some(parent)) = (
+            column_at(&columns, *child_at),
+            column_at(&parent_columns, *parent_at),
+        ) else {
+            return refuse("a foreign key on a column the table doesn't have");
+        };
+        let integer = |oid| matches!(oid, type_oid::INT2 | type_oid::INT4 | type_oid::INT8);
+        if child.type_oid != parent.type_oid
+            && !(integer(child.type_oid) && integer(parent.type_oid))
+        {
+            return refuse("a foreign key between columns of different types");
+        }
+        child_names.push(quoted(&child.name));
+        parent_names.push(quoted(&parent.name));
+    }
+    let mut sql = format!("ALTER TABLE {} ADD ", quoted(table));
+    if let Some(name) = &constraint.conname {
+        sql.push_str(&format!("CONSTRAINT {} ", quoted(name)));
+    }
+    sql.push_str(&format!(
+        "FOREIGN KEY ({}) REFERENCES {}({})",
+        child_names.join(", "),
+        quoted(referenced),
+        parent_names.join(", ")
+    ));
+    for (event, action) in [
+        ("DELETE", constraint.fk_del_action),
+        ("UPDATE", constraint.fk_upd_action),
+    ] {
+        let action = match action {
+            ACTION_NO_ACTION => continue,
+            ACTION_RESTRICT => "RESTRICT",
+            ACTION_CASCADE => "CASCADE",
+            ACTION_SET_NULL => "SET NULL",
+            ACTION_SET_DEFAULT => "SET DEFAULT",
+            _ => return refuse("this foreign key action"),
+        };
+        sql.push_str(&format!(" ON {event} {action}"));
+    }
+    Ok(Utility::of(sql, "ALTER TABLE", Effect::None))
+}
+
+/// The column at a 1-based attribute number.
+fn column_at(columns: &[crate::Column], attnum: usize) -> Option<&crate::Column> {
+    columns.get(attnum.checked_sub(1)?)
 }
 
 /// The column names a foreign key's list gives.
@@ -581,9 +688,21 @@ fn drop_tables(tree: &Tree, objects: &[NodeId], session: &Session<'_>) -> Result
     })
 }
 
-/// `ExecuteTruncate` (tablecmds.c): every row of the tables deleted. RESTART IDENTITY and CASCADE change nothing
-/// here: no column has a sequence, and no key refers to a table.
-fn truncate(tree: &Tree, relations: &[NodeId], session: &Session<'_>) -> Result<Utility, Error> {
+/// `ExecuteTruncate` (tablecmds.c): every row of the tables deleted. RESTART IDENTITY changes nothing here: no column
+/// has a sequence. CASCADE is refused 0A000: it truncates the tables whose foreign keys reference these, and
+/// [`crate::Relations`] does not say which tables those are. Without CASCADE, 19 refuses 0A000 a table a key of a
+/// table outside the list references (`heap_truncate_check_FKs`); that check, which needs the same catalog, is not
+/// made here, and the rows go as a DELETE's do: where the session's engine checks keys, it refuses a DELETE that
+/// would leave a referencing row without its parent (23503).
+fn truncate(
+    tree: &Tree,
+    relations: &[NodeId],
+    behavior: i32,
+    session: &Session<'_>,
+) -> Result<Utility, Error> {
+    if behavior == DROP_CASCADE {
+        return Err(Error::unsupported("TRUNCATE ... CASCADE"));
+    }
     let mut sql = Vec::with_capacity(relations.len());
     let mut emptied: Vec<u32> = Vec::with_capacity(relations.len());
     for relation in relations {
@@ -694,19 +813,31 @@ mod tests {
         }
 
         fn columns(&self, oid: u32) -> Vec<Column> {
-            let columns = match oid {
-                1259 => [("oid", true), ("relname", true)],
-                16385 => [("pid", true), ("other", false)],
-                _ => [("aid", true), ("bid", false)],
+            let columns: &[(&str, bool, u32)] = match oid {
+                1259 => &[
+                    ("oid", true, type_oid::INT4),
+                    ("relname", true, type_oid::INT4),
+                ],
+                16385 => &[
+                    ("pid", true, type_oid::INT4),
+                    ("other", false, type_oid::INT4),
+                ],
+                _ => &[
+                    ("aid", true, type_oid::INT4),
+                    ("bid", false, type_oid::INT4),
+                    ("big", false, type_oid::INT8),
+                    ("note", false, type_oid::TEXT),
+                ],
             };
             columns
-                .map(|(name, not_null)| Column {
-                    name: name.to_owned(),
-                    type_oid: type_oid::INT4,
+                .iter()
+                .map(|(name, not_null, type_oid)| Column {
+                    name: (*name).to_owned(),
+                    type_oid: *type_oid,
                     typmod: -1,
-                    not_null,
+                    not_null: *not_null,
                 })
-                .to_vec()
+                .collect()
         }
 
         /// `p`'s key is `pid`, and `pg_class`'s its `oid` (`pg_class_oid_index`); `t` has none.
@@ -829,9 +960,7 @@ mod tests {
     /// T-PG.9.3: ALTER TABLE ADD FOREIGN KEY refuses a statement that fails one of
     /// ATAddForeignKeyConstraint's checks `add_foreign_key` makes (the tables, the referencing and
     /// referenced columns, the referenced key, the column counts) with the SQLSTATE a 19.0 server
-    /// answered, in 19's order; one that passes them is refused 0A000, never taken without the engine
-    /// enforcing it, as is one 19 would refuse only at a check that comes with enforcement (a
-    /// constraint name's 42710, an operator family's 42804).
+    /// answered, in 19's order.
     #[test]
     fn t_pg_9_3_foreign_keys_are_checked_as_19_checks_them() {
         for (sql, sqlstate) in [
@@ -867,22 +996,162 @@ mod tests {
                 "alter table t add constraint k foreign key (aid, bid) references p",
                 sqlstate::INVALID_FOREIGN_KEY,
             ),
-            (
-                "alter table t add constraint t_bid_fkey foreign key (bid) references p",
-                sqlstate::FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "alter table t add constraint k foreign key (bid) references p (pid)",
-                sqlstate::FEATURE_NOT_SUPPORTED,
-            ),
-            (
-                "alter table t add foreign key (bid) references p on delete cascade",
-                sqlstate::FEATURE_NOT_SUPPORTED,
-            ),
         ] {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(sqlstate), "{sql}");
         }
+    }
+
+    /// T-PG.9.3: a foreign key that passes 19's checks lowers to the engine's ADD CONSTRAINT ...
+    /// FOREIGN KEY, naming the referenced key's columns (pgbench's `references pgbench_branches`
+    /// names none) and each action but NO ACTION, as 19 keeps it.
+    #[test]
+    fn t_pg_9_3_foreign_keys_lower_to_the_engines() {
+        for (sql, engine) in [
+            (
+                "alter table t add constraint t_bid_fkey foreign key (bid) references p",
+                "ALTER TABLE \"t\" ADD CONSTRAINT \"t_bid_fkey\" FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\")",
+            ),
+            (
+                "alter table t add constraint k foreign key (bid) references p (pid)",
+                "ALTER TABLE \"t\" ADD CONSTRAINT \"k\" FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\")",
+            ),
+            (
+                "alter table t add foreign key (bid) references p on delete cascade",
+                "ALTER TABLE \"t\" ADD FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\") ON DELETE CASCADE",
+            ),
+            (
+                "alter table t add foreign key (bid) references p on delete set null on update restrict",
+                "ALTER TABLE \"t\" ADD FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\") ON DELETE SET NULL ON UPDATE RESTRICT",
+            ),
+            (
+                "alter table t add foreign key (bid) references p on delete set default on update cascade",
+                "ALTER TABLE \"t\" ADD FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\") ON DELETE SET DEFAULT ON UPDATE CASCADE",
+            ),
+            (
+                "alter table t add foreign key (bid) references p match simple on delete no action on update no action",
+                "ALTER TABLE \"t\" ADD FOREIGN KEY (\"bid\") REFERENCES \"p\"(\"pid\")",
+            ),
+            (
+                "alter table t add foreign key (big) references p",
+                "ALTER TABLE \"t\" ADD FOREIGN KEY (\"big\") REFERENCES \"p\"(\"pid\")",
+            ),
+        ] {
+            assert_eq!(
+                lowered(sql).unwrap(),
+                Some(Utility::of(engine.to_owned(), "ALTER TABLE", Effect::None)),
+                "{sql}"
+            );
+        }
+    }
+
+    /// T-PG.9.3: a foreign key the engine's can't be is refused 0A000 after all of 19's checks: MATCH
+    /// FULL or PARTIAL, DEFERRABLE, NOT VALID, NOT ENFORCED, and columns of different types other
+    /// than two integer types (19 takes text referencing int4 to 42804).
+    #[test]
+    fn t_pg_9_3_foreign_keys_the_engine_cant_keep_are_refused_0a000() {
+        for sql in [
+            "alter table t add foreign key (bid) references p match full",
+            "alter table t add foreign key (bid) references p deferrable",
+            "alter table t add foreign key (bid) references p deferrable initially deferred",
+            "alter table t add foreign key (bid) references p not valid",
+            "alter table t add foreign key (bid) references p not enforced",
+            "alter table t add foreign key (note) references p",
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
+        }
+    }
+
+    /// The statement `sql` parses to, under its RawStmt.
+    fn parsed_statement(sql: &str) -> (Tree, NodeId) {
+        let (tree, statements) = gram::parse(sql.as_bytes()).expect(sql);
+        let Node::RawStmt {
+            stmt: Some(stmt), ..
+        } = tree.get(statements[0]).unwrap()
+        else {
+            panic!("expected a statement: {sql}");
+        };
+        let stmt = *stmt;
+        (tree, stmt)
+    }
+
+    fn with_session<T>(f: impl FnOnce(&Session<'_>) -> T) -> T {
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| Public.namespace(name));
+        f(&Session {
+            path: &path,
+            relations: &Public,
+            time_zone: &zone,
+            now: None,
+        })
+    }
+
+    /// T-PG.9.3 (REV-PG-W3A-ENGINE-FK P2): do TRUNCATE with CASCADE (`DROP_CASCADE`, which the
+    /// grammar's port doesn't build yet), expect 0A000, since the tables whose keys reference these
+    /// are not known here to truncate with them; do it plain, expect each table's rows deleted once.
+    #[test]
+    fn t_pg_9_3_truncate_cascade_is_refused_0a000() {
+        let (tree, stmt) = parsed_statement("truncate table t, p, t");
+        let Node::TruncateStmt { relations, .. } = tree.get(stmt).unwrap() else {
+            panic!("expected TRUNCATE");
+        };
+        with_session(|session| {
+            let refused = truncate(&tree, relations, DROP_CASCADE, session).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED));
+            let lowered = truncate(&tree, relations, 0, session).unwrap();
+            assert_eq!(
+                lowered.sql,
+                vec![
+                    "DELETE FROM \"t\"".to_owned(),
+                    "DELETE FROM \"p\"".to_owned()
+                ]
+            );
+            assert_eq!(lowered.effect, Effect::Emptied(vec![16384, 16385]));
+        });
+        assert_eq!(
+            lowered("truncate table t, p, t").unwrap().unwrap().sql,
+            vec![
+                "DELETE FROM \"t\"".to_owned(),
+                "DELETE FROM \"p\"".to_owned()
+            ]
+        );
+    }
+
+    /// T-PG.9.3 (REV-PG-W3A-ENGINE-FK P2): do add a foreign key whose parse sets a field the
+    /// lowering doesn't read, expect 0A000 rather than a key lowered without it; the same key with
+    /// the field unset lowers.
+    #[test]
+    fn t_pg_9_3_a_foreign_key_field_the_lowering_doesnt_read_is_refused_0a000() {
+        let (tree, stmt) = parsed_statement("alter table t add foreign key (bid) references p");
+        let Node::AlterTableStmt { cmds, .. } = tree.get(stmt).unwrap() else {
+            panic!("expected ALTER TABLE");
+        };
+        let Node::AlterTableCmd { def: Some(def), .. } = tree.get(cmds[0]).unwrap() else {
+            panic!("expected one command");
+        };
+        let Node::Constraint(parsed) = tree.get(*def).unwrap() else {
+            panic!("expected a constraint");
+        };
+        with_session(|session| {
+            assert!(add_foreign_key(&tree, "t", 16384, parsed, session).is_ok());
+            let unread: [fn(&mut Constraint); 3] = [
+                |c| c.initdeferred = true,
+                |c| c.nulls_not_distinct = true,
+                |c| c.indexname = Some("i".to_owned()),
+            ];
+            for set in unread {
+                let mut constraint = (**parsed).clone();
+                set(&mut constraint);
+                let refused = add_foreign_key(&tree, "t", 16384, &constraint, session)
+                    .map_err(|e| e.sqlstate);
+                assert_eq!(
+                    refused,
+                    Err(sqlstate::FEATURE_NOT_SUPPORTED),
+                    "{constraint:?}"
+                );
+            }
+        });
     }
 
     /// T-PG.9.3: a system catalog, as the table altered (`RangeVarCallbackForAlterRelation`) or the

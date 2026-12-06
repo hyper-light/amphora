@@ -1785,6 +1785,26 @@ impl Schema {
         Ok(())
     }
 
+    /// ALTER TABLE ADD CONSTRAINT: gives the held table `table` (normalized) the foreign keys its
+    /// rewritten row parses to, and keeps all else it holds as it is: a column's dropped, hidden
+    /// and NOT NULL state and the CHECKs [`Schema::set_dropped_columns`] left it.
+    pub fn set_table_foreign_keys(
+        &mut self,
+        table: &str,
+        keys: Vec<Arc<ForeignKey>>,
+    ) -> Result<()> {
+        let entry = self.tables.get_mut(table).ok_or_else(|| {
+            LimboError::InternalError(format!("table \"{table}\" being altered is not held"))
+        })?;
+        let Table::BTree(btree) = Arc::make_mut(entry) else {
+            return Err(LimboError::InternalError(format!(
+                "table \"{table}\" being altered is not a B-tree table"
+            )));
+        };
+        Arc::make_mut(btree).foreign_keys = keys;
+        Ok(())
+    }
+
     pub fn get_unowned_backing_btrees(
         &self,
         table_name: &str,
@@ -2794,6 +2814,20 @@ impl Schema {
         Ok(out)
     }
 
+    /// Resolve `fk`, which ALTER TABLE ADD CONSTRAINT is about to add to `child`, as
+    /// `resolved_fks_for_child` will once it is added: its parent must exist and its parent key
+    /// must be the parent's rowid or a non-partial UNIQUE key.
+    pub fn resolve_fk_to_add(
+        &self,
+        fk: &Arc<ForeignKey>,
+        child: &Arc<BTreeTable>,
+    ) -> Result<ResolvedFkRef> {
+        let parent_tbl = self
+            .get_btree_table(&fk.parent_table)
+            .ok_or_else(|| LimboError::ParseError(format!("no such table: {}", fk.parent_table)))?;
+        self.resolve_fk(fk, child, &parent_tbl, /*require_unique=*/ true)
+    }
+
     /// Resolve a single FK declared on `child` referencing `parent_tbl`.
     /// When `require_unique` is set, a non-rowid parent key must be backed by
     /// a non-partial UNIQUE index on exactly those columns.
@@ -2810,14 +2844,13 @@ impl Schema {
             return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
-        let mut child_pos: Vec<usize> = Vec::try_with_capacity_ext(fk.child_columns.len())?;
-        for cname in fk.child_columns.iter() {
-            let (i, _) = child
-                .get_column(cname)
-                .ok_or_else(|| fk_mismatch_err(&child.name, &parent_tbl.name))?;
-            child_pos
-                .push_within_capacity(i)
-                .expect("child FK position vector was preallocated to fk.child_columns.len()");
+        let child_pos: Vec<usize> = fk
+            .child_columns
+            .iter()
+            .map_while(|cname| child.get_column(cname).map(|(i, _)| i))
+            .try_collect()?;
+        if child_pos.len() != fk.child_columns.len() {
+            return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
         // Resolve parent columns: explicit list, or default to parent's PK columns.
@@ -2834,43 +2867,37 @@ impl Schema {
             fk.parent_columns.clone()
         };
 
-        if parent_cols.len() != fk.child_columns.len() {
+        // A key names each parent column once: a repeated name could pair two key columns with one
+        // index column and leave another column of the key unchecked.
+        if parent_cols.len() != fk.child_columns.len()
+            || !names_are_distinct(parent_cols.iter().map(String::as_str))
+        {
             return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
-        let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        for pc in parent_cols.iter() {
-            let pos = parent_tbl.get_column(pc).map(|(i, _)| i).or_else(|| {
-                ROWID_STRS
-                    .iter()
-                    .any(|r| pc.eq_ignore_ascii_case(r))
-                    .then_some(0)
-            });
-            let Some(p) = pos else {
-                return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
-            };
-            parent_pos
-                .push_within_capacity(p)
-                .expect("parent FK position vector was preallocated to parent_cols.len()");
+        // A parent key column is a column the parent declares, even one named rowid, _rowid_ or
+        // oid; SQLite's sqlite3FkLocateIndex finds no key for a name the parent does not declare.
+        let parent_pos: Vec<usize> = parent_cols
+            .iter()
+            .map_while(|pc| parent_tbl.get_column(pc).map(|(p, _)| p))
+            .try_collect()?;
+        if parent_pos.len() != parent_cols.len() {
+            return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
-        // A single-column parent key is the rowid when it names rowid/_rowid_/oid
-        // or points at an INTEGER PRIMARY KEY rowid alias.
-        let parent_uses_rowid = parent_cols.len() == 1 && {
-            let pc = parent_cols[0].as_str();
-            ROWID_STRS.iter().any(|r| pc.eq_ignore_ascii_case(r))
-                || parent_tbl.columns.iter().any(|col| {
-                    col.is_rowid_alias()
-                        && col
-                            .name
-                            .as_deref()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(pc))
-                })
+        // A single-column parent key is the rowid when it is an INTEGER PRIMARY KEY rowid alias.
+        let parent_uses_rowid = match parent_cols.as_ref() {
+            [pc] => parent_tbl
+                .get_column(pc)
+                .is_some_and(|(_, column)| column.is_rowid_alias()),
+            _ => false,
         };
 
         let parent_unique_index = if parent_uses_rowid {
             None
         } else {
+            // The key's columns in any order (SQLite's sqlite3FkLocateIndex), each column of the
+            // key matched by exactly one column of the index.
             let mut found = self
                 .get_indices(&parent_tbl.name)
                 .find(|idx| {
@@ -2878,10 +2905,16 @@ impl Schema {
                         && idx.unique
                         && idx.where_clause.is_none()
                         && idx.columns.len() == parent_cols.len()
-                        // The key's columns in any order (SQLite's sqlite3FkLocateIndex).
-                        && idx.columns.iter().all(|ic| {
+                        && idx.columns.iter().enumerate().all(|(at, ic)| {
                             ic.expr.is_none()
-                                && parent_cols.iter().any(|pc| ic.name.eq_ignore_ascii_case(pc))
+                                && parent_cols
+                                    .iter()
+                                    .any(|pc| ic.name.eq_ignore_ascii_case(pc))
+                                && idx.columns.get(..at).is_some_and(|before| {
+                                    !before
+                                        .iter()
+                                        .any(|other| other.name.eq_ignore_ascii_case(&ic.name))
+                                })
                                 && parent_tbl.get_column(&ic.name).is_some_and(|(_, column)| {
                                     ic.collation.unwrap_or_default() == column.collation()
                                 })
@@ -2894,6 +2927,12 @@ impl Schema {
             if found.is_none()
                 && !parent_tbl.has_rowid
                 && parent_tbl.primary_key_columns.len() == parent_cols.len()
+                && names_are_distinct(
+                    parent_tbl
+                        .primary_key_columns
+                        .iter()
+                        .map(|(name, _)| name.as_str()),
+                )
                 && parent_tbl.primary_key_columns.iter().all(|(name, _)| {
                     parent_cols
                         .iter()
@@ -2922,7 +2961,6 @@ impl Schema {
             found
         };
 
-        fk.validate()?;
         Ok(ResolvedFkRef {
             child_table: Arc::clone(child),
             fk: Arc::clone(fk),
@@ -4483,6 +4521,23 @@ impl BTreeTable {
         }
         Ok(deps)
     }
+
+    /// `targets` and every column they transitively read, stored or VIRTUAL: the columns a row
+    /// context holds to compute `targets`.
+    pub(crate) fn columns_needed_for(
+        &self,
+        targets: impl IntoIterator<Item = usize>,
+    ) -> Result<ColumnMask> {
+        let graph = self.column_graph()?;
+        let mut needed = ColumnMask::default();
+        for target in targets {
+            needed.set(target)?;
+            if let Some(read) = graph.dependencies.get(target) {
+                needed.union_with(read)?;
+            }
+        }
+        Ok(needed)
+    }
 }
 
 fn push_on_conflict_clause(sql: &mut String, conflict_clause: Option<ResolveType>) {
@@ -4529,6 +4584,11 @@ impl<'a> ColumnsTopologicalSort<'a> {
         self.topological_sort
             .iter()
             .map(|&idx| (idx, &self.columns[idx]))
+    }
+
+    /// Keeps only the columns `keep` holds, in the same order.
+    pub fn retain(&mut self, keep: &ColumnMask) {
+        self.topological_sort.retain(|&idx| keep.get(idx));
     }
 }
 
@@ -5369,67 +5429,13 @@ pub fn create_table_with_layout(
                     defer_clause,
                 } = &c.constraint
                 {
-                    let child_columns: Box<[String]> = columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-                    // derive parent columns: explicit or default to parent PK
-                    let parent_table = normalize_ident(clause.tbl_name.as_str());
-                    let parent_columns: Box<[String]> = clause
-                        .columns
-                        .iter()
-                        .map(|ic| normalize_ident(ic.col_name.as_str()))
-                        .try_collect()?;
-
-                    // Only check arity if parent columns were explicitly listed
-                    if !parent_columns.is_empty() && child_columns.len() != parent_columns.len() {
-                        crate::bail_parse_error!(
-                            "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
-                            tbl_name,
-                            child_columns.len(),
-                            parent_columns.len()
-                        );
-                    }
-                    // deferrable semantics
-                    let deferred = match defer_clause {
-                        Some(d) => {
-                            d.deferrable
-                                && matches!(
-                                    d.init_deferred,
-                                    Some(InitDeferredPred::InitiallyDeferred)
-                                )
-                        }
-                        None => false, // NOT DEFERRABLE INITIALLY IMMEDIATE by default
-                    };
-                    let fk = ForeignKey {
-                        parent_table,
-                        parent_columns,
-                        child_columns,
-                        on_delete: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnDelete(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        on_update: clause
-                            .args
-                            .iter()
-                            .find_map(|a| {
-                                if let ast::RefArg::OnUpdate(x) = a {
-                                    Some(*x)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(RefAct::NoAction),
-                        deferred,
-                        decl_order: table_fk_order,
-                    };
+                    let fk = ForeignKey::from_table_constraint(
+                        tbl_name,
+                        columns,
+                        clause,
+                        defer_clause.as_ref(),
+                        table_fk_order,
+                    )?;
                     foreign_keys.try_push(Arc::new(fk))?;
                     table_fk_order += 1;
                 } else if let ast::TableConstraint::Check { expr, source } = &c.constraint {
@@ -5611,6 +5617,7 @@ pub fn create_table_with_layout(
                                 on_delete: clause
                                     .args
                                     .iter()
+                                    .rev()
                                     .find_map(|arg| {
                                         if let ast::RefArg::OnDelete(act) = arg {
                                             Some(*act)
@@ -5622,6 +5629,7 @@ pub fn create_table_with_layout(
                                 on_update: clause
                                     .args
                                     .iter()
+                                    .rev()
                                     .find_map(|arg| {
                                         if let ast::RefArg::OnUpdate(act) = arg {
                                             Some(*act)
@@ -5932,6 +5940,16 @@ pub fn _build_pseudo_table(columns: &[ResultColumn]) -> PseudoCursorType {
     table
 }
 
+/// Whether no two of `names` are one identifier, compared as SQL compares identifiers.
+fn names_are_distinct<'a>(names: impl Clone + Iterator<Item = &'a str>) -> bool {
+    names.clone().enumerate().all(|(at, name)| {
+        !names
+            .clone()
+            .take(at)
+            .any(|other| other.eq_ignore_ascii_case(name))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ForeignKey {
     /// Columns in this table (child side). Never empty (validated at parse time).
@@ -5957,18 +5975,61 @@ fn fk_mismatch_err(child: &str, parent: &str) -> crate::LimboError {
 }
 
 impl ForeignKey {
-    fn validate(&self) -> Result<()> {
-        if self
-            .parent_columns
+    /// The key a table-level `FOREIGN KEY (columns) REFERENCES ...` of `table_name` declares,
+    /// `decl_order`th among its table's keys: CREATE TABLE and ALTER TABLE ADD CONSTRAINT build
+    /// it alike. A clause without columns references the parent's PRIMARY KEY.
+    pub fn from_table_constraint(
+        table_name: &str,
+        columns: &[ast::IndexedColumn],
+        clause: &ast::ForeignKeyClause,
+        defer_clause: Option<&ast::DeferSubclause>,
+        decl_order: usize,
+    ) -> Result<Self> {
+        let child_columns: Box<[String]> = columns
             .iter()
-            .any(|c| ROWID_STRS.iter().any(|&r| r.eq_ignore_ascii_case(c)))
-        {
-            return Err(crate::LimboError::ForeignKeyConstraint(format!(
-                "foreign key mismatch referencing \"{}\"",
-                self.parent_table
-            )));
+            .map(|ic| normalize_ident(ic.col_name.as_str()))
+            .try_collect()?;
+        let parent_columns: Box<[String]> = clause
+            .columns
+            .iter()
+            .map(|ic| normalize_ident(ic.col_name.as_str()))
+            .try_collect()?;
+        if !parent_columns.is_empty() && child_columns.len() != parent_columns.len() {
+            crate::bail_parse_error!(
+                "foreign key on \"{}\" has {} child column(s) but {} parent column(s)",
+                table_name,
+                child_columns.len(),
+                parent_columns.len()
+            );
         }
-        Ok(())
+        // A clause naming ON DELETE (or ON UPDATE) twice takes the last, as SQLite's grammar
+        // (parse.y `refargs`) overwrites the action with each one it reads.
+        let action = |pick: fn(&ast::RefArg) -> Option<RefAct>| {
+            clause
+                .args
+                .iter()
+                .rev()
+                .find_map(pick)
+                .unwrap_or(RefAct::NoAction)
+        };
+        Ok(Self {
+            parent_table: normalize_ident(clause.tbl_name.as_str()),
+            parent_columns,
+            child_columns,
+            on_delete: action(|arg| match arg {
+                ast::RefArg::OnDelete(act) => Some(*act),
+                _ => None,
+            }),
+            on_update: action(|arg| match arg {
+                ast::RefArg::OnUpdate(act) => Some(*act),
+                _ => None,
+            }),
+            // NOT DEFERRABLE INITIALLY IMMEDIATE unless the clause says otherwise.
+            deferred: defer_clause.is_some_and(|d| {
+                d.deferrable && matches!(d.init_deferred, Some(InitDeferredPred::InitiallyDeferred))
+            }),
+            decl_order,
+        })
     }
 }
 

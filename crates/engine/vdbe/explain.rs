@@ -2574,6 +2574,20 @@ pub fn insn_to_row(
                 0,
                 format!("alter_column({table}, {column_index}, {column:?}, {rename:?})"),
             ),
+            Insn::SetTableForeignKeys {
+                db,
+                table,
+                root_page,
+                sql,
+            } => (
+                "SetTableForeignKeys",
+                0,
+                0,
+                0,
+                Value::build_text(""),
+                0,
+                format!("set_table_foreign_keys(db {db}, {table}, r[{root_page}], r[{sql}])"),
+            ),
             Insn::MaxPgcnt { db, dest, new_max } => (
                 "MaxPgcnt",
                 *db as i64,
