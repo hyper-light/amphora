@@ -423,6 +423,157 @@ fn oracle_02_negative_rowids_after_rollback_and_rollback_to_sqlite() {
     }
 }
 
+/// Inserts `(-10, 'neg'), (NULL, 'next')` into `table` and expects SQLite 3.54.1's numbering of a
+/// table that held no rows before it: the auto rowid is one past `-10`.
+fn assert_negative_then_auto_rowid(conn: &Arc<Connection>, table: &str, ctx: &str) {
+    conn.execute(format!(
+        "INSERT INTO {table}(id, x) VALUES (-10, 'neg'), (NULL, 'next')"
+    ))
+    .unwrap();
+    assert_eq!(conn.last_insert_rowid(), -9, "{ctx}");
+    assert_query_typed(
+        conn,
+        &format!("SELECT id, x FROM {table} ORDER BY id"),
+        &[vec![int(-10), text("neg")], vec![int(-9), text("next")]],
+        ctx,
+    );
+}
+
+/// Case 2, an empty table left empty by a rollback (`T-T1.7.1`, `AC-T1.8.6`):
+/// Do: under SQLite dialect, take auto rowids that a failed autocommit `CHECK`, a `ROLLBACK`, or a
+/// `ROLLBACK TO` then undo, so the table holds no rows again; then insert `(-10), (NULL)`.
+/// Expect: SQLite 3.54.1 numbers the auto rowid `-9`, one past the only rowid the table holds,
+/// as for a table that never held a row.
+#[test]
+fn oracle_02_negative_rowid_after_rollbacks_to_empty_table_sqlite() {
+    for backend in BACKENDS {
+        let ctx = format!("Sqlite/{backend:?}");
+        let db = open_db(DialectKind::Sqlite, backend, default_opts());
+        let conn = &db.conn;
+        for table in ["c_multi", "c_single", "r", "rt"] {
+            conn.execute(format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, x TEXT CHECK (x <> 'bad'))"
+            ))
+            .unwrap();
+        }
+
+        let err = conn
+            .execute("INSERT INTO c_multi(x) VALUES ('ok'), ('bad')")
+            .unwrap_err();
+        assert_check_err(err, "x <> 'bad'", &format!("{ctx}: multi-row CHECK"));
+        assert_negative_then_auto_rowid(
+            conn,
+            "c_multi",
+            &format!("{ctx}: after a failed multi-row autocommit CHECK"),
+        );
+
+        let err = conn
+            .execute("INSERT INTO c_single(x) VALUES ('bad')")
+            .unwrap_err();
+        assert_check_err(err, "x <> 'bad'", &format!("{ctx}: single-row CHECK"));
+        assert_negative_then_auto_rowid(
+            conn,
+            "c_single",
+            &format!("{ctx}: after a failed single-row autocommit CHECK"),
+        );
+
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO r(x) VALUES ('undone')").unwrap();
+        conn.execute("ROLLBACK").unwrap();
+        assert_negative_then_auto_rowid(conn, "r", &format!("{ctx}: after ROLLBACK"));
+
+        conn.execute("BEGIN").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute("INSERT INTO rt(x) VALUES ('undone')").unwrap();
+        conn.execute("ROLLBACK TO s").unwrap();
+        assert_negative_then_auto_rowid(conn, "rt", &format!("{ctx}: after ROLLBACK TO"));
+        conn.execute("COMMIT").unwrap();
+        assert_query_typed(
+            conn,
+            "SELECT id, x FROM rt ORDER BY id",
+            &[vec![int(-10), text("neg")], vec![int(-9), text("next")]],
+            &format!("{ctx}: rows committed after ROLLBACK TO"),
+        );
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Case 2, a rowid `0` undone by `ROLLBACK TO` then `ROLLBACK` (`T-T1.7.1`, `AC-T1.8.6`):
+/// Do: under SQLite dialect, `BEGIN; INSERT (0); SAVEPOINT s; INSERT (5); ROLLBACK TO s;
+/// ROLLBACK;`, then `INSERT (-10)` and `INSERT (NULL)` as separate statements.
+/// Expect: SQLite 3.54.1 numbers the auto rowid `-9`: the rolled-back `0` leaves no trace.
+#[test]
+fn oracle_02_rowid_zero_undone_by_rollback_to_then_rollback_sqlite() {
+    for backend in BACKENDS {
+        let ctx = format!("Sqlite/{backend:?}");
+        let db = open_db(DialectKind::Sqlite, backend, default_opts());
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT)")
+            .unwrap();
+
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO t VALUES (0, 'zero')").unwrap();
+        conn.execute("SAVEPOINT s").unwrap();
+        conn.execute("INSERT INTO t VALUES (5, 'five')").unwrap();
+        conn.execute("ROLLBACK TO s").unwrap();
+        conn.execute("ROLLBACK").unwrap();
+
+        conn.execute("INSERT INTO t VALUES (-10, 'neg')").unwrap();
+        conn.execute("INSERT INTO t(x) VALUES ('next')").unwrap();
+        assert_eq!(conn.last_insert_rowid(), -9, "{ctx}");
+        assert_query_typed(
+            conn,
+            "SELECT id, x FROM t ORDER BY id",
+            &[vec![int(-10), text("neg")], vec![int(-9), text("next")]],
+            &format!("{ctx}: rows after the undone rowid 0"),
+        );
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// Case 2 at the least rowid (`T-T1.7.1`, `AC-T1.8.6`):
+/// Do: under SQLite dialect, insert rowid `-9223372036854775808` (`i64::MIN`, SQLite's least
+/// rowid) then `NULL`, in one statement, on a fresh table and on a table whose only auto rowid
+/// a `ROLLBACK` undid.
+/// Expect: SQLite 3.54.1 numbers the auto rowid `-9223372036854775807`, one past `i64::MIN`.
+#[test]
+fn oracle_02_least_rowid_then_auto_rowid_sqlite() {
+    for backend in BACKENDS {
+        let ctx = format!("Sqlite/{backend:?}");
+        let db = open_db(DialectKind::Sqlite, backend, default_opts());
+        let conn = &db.conn;
+        for table in ["fresh", "rolled"] {
+            conn.execute(format!(
+                "CREATE TABLE {table}(id INTEGER PRIMARY KEY, x TEXT)"
+            ))
+            .unwrap();
+        }
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO rolled(x) VALUES ('undone')")
+            .unwrap();
+        conn.execute("ROLLBACK").unwrap();
+
+        for table in ["fresh", "rolled"] {
+            let ctx = format!("{ctx}/{table}");
+            conn.execute(format!(
+                "INSERT INTO {table}(id, x) VALUES (-9223372036854775807 - 1, 'least'), (NULL, 'next')"
+            ))
+            .unwrap();
+            assert_eq!(conn.last_insert_rowid(), i64::MIN + 1, "{ctx}");
+            assert_query_typed(
+                conn,
+                &format!("SELECT id, x FROM {table} ORDER BY id"),
+                &[
+                    vec![int(i64::MIN), text("least")],
+                    vec![int(i64::MIN + 1), text("next")],
+                ],
+                &format!("{ctx}: least rowid then NULL"),
+            );
+        }
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
 /// Case 2 PG counterpart (`T-PG.9.3`, `T-T1.7.1`):
 /// Do: insert `(1, 'a'), (NULL, 'b'), (3, 'c')` into a PostgreSQL-dialect `INTEGER PRIMARY KEY`
 /// table (where `PRIMARY KEY` implies `NOT NULL`).
