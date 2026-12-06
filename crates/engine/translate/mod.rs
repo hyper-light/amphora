@@ -310,7 +310,7 @@ pub fn translate(
     if built
         .connection
         .main_versioned()
-        .is_some_and(|s| s.has_active_escrow())
+        .is_some_and(|s| built.touches_escrowed_tree(s))
     {
         if let Some(prepared) = Arc::get_mut(&mut built.prepared) {
             prepared.leaf_batch_plan = None;

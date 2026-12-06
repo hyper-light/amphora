@@ -1393,35 +1393,59 @@ every history buffer and refunds all remaining capacity. A `start` older than wh
 is refused, never answered stale. A column registered after commits starts its history at the
 newest visible commit, so a snapshot older than its registration is refused the same way.
 
-**General writes and drops.** A row's cell holds its registered value, not the value the slot
-holds: a general put of an escrowed row would write that stale value back over every committed
-delta, and a delta committed after a general removal would leave recovery no row to replay it on.
-So a row with escrow columns takes no general write and no row lock: every mutation path checks
-the registry (`Versioned::refuse_escrowed_write`) under the gate `register_escrow_column` takes
-exclusive (`Database::put`, `remove`, `lock`, `put_on_vtree`, `put_if_absent_on_vtree`,
-`put_sorted_fresh_rowid_batch`, and a buffered put or removal as its commit flushes it), so a
-registration is wholly before a write's check or wholly after its install, and each is refused
-`InvalidArgument`. After a reopen no column is registered, and the recovered row takes general
-writes again. A tree's drop is refused `Busy` while a transaction holds a reservation on one of
-its rows (`Versioned::open_changes`); as the drop is marked, before its timestamp publishes and
-under the same hold of the pending drops (`DropReady::mark`), its slots are retired
-(`EscrowSlot::retire`): a reservation or a commit on one is refused `SchemaConflict` (the refused
-commit's reads' charge given back), so no `Op::EscrowAdd` is ever logged after the tree's
-`Op::Dropped`. Its rows stay in the registry marked with the drop's timestamp while a snapshot
-begun before the drop is open: that snapshot reads their escrow values, as it reads the tree, and
-its OCC validation still sees their deltas; a snapshot begun at or past the drop is refused them,
-as it is the tree (`Versioned::escrow_value` asks the tree). They leave the registry, their charge
-given back, once the low watermark reaches the drop (`Versioned::reclaim_dropped_trees`), which
-collection runs for while any dropped tree's rows remain. Recovery
-refuses as `Corrupt` a delta naming a chunked row or growing a row to its cell's overflow length
-(`overflow::inline_len`), which registration never admits. These pieces are not built yet:
+**General writes, quiescing, and drops.** A row's cell holds its registered value while active, not
+the value the slot holds: a general put of an active escrowed row would write that stale value back
+over every committed delta, and a delta committed after a general removal would leave recovery no
+row to replay it on. So at the low-level `Database` API, a row with active escrow columns refuses
+general writes and row locks (`Versioned::refuse_escrowed_write` under the gate
+`register_escrow_column` takes exclusive in `Database::put`, `remove`, `lock`, `put_on_vtree`,
+`put_if_absent_on_vtree`, `put_sorted_fresh_rowid_batch`, and buffered commit flushes) with
+`InvalidArgument`. Before issuing a general write or row lock from SQL, `Switch` quiesces either
+the target row (`Database::quiesce_escrow_row`, for `PointUpdate`/`PointDelete`) or the target tree
+(`Database::quiesce_escrow_tree`, for VDBE write cursors and `Switch::clear`), and
+`Database::keep_columns` quiesces the target tree under `gate.write()` before installing a
+`COLUMNAR` copy feed:
 
-- An `UPDATE`/`DELETE` that reads and writes an escrowed row by quiescing its slot (materializing
-  the slot's value into a new version of the row, then retiring the registration).
-- A read path that patches a row's escrow columns to a snapshot's value. Rows are read through
-  `Versioned::escrow_value` today.
-- Column copies (`columns.rs`): `Database::whole_from_redo` refuses an `Op::EscrowAdd` while column
-  copies are kept, so a copy never holds a stale balance.
+- **Quiescing protocol (`Versioned::quiesce_escrow_*`, `VTree::materialize_escrow_row`).** Under
+  `Database::gate.write()` (after `settle_seals_gate_held`), quiescing marks each active row
+  `quiescing = true` under `EscrowState::keys.write()` (so concurrent `escrow_add` fails cleanly
+  with retryable `WriteWriteConflict`), rejects with retryable `WriteWriteConflict` if any
+  transaction currently holds a reservation on any of the row's slots (`EscrowSlot::held() > 0`),
+  snapshots each slot's committed value and `effective_ts = max(slot.newest_commit())`, folds the
+  patched record into the B-link cell stamped directly at `Committed(effective_ts)` (pushing the
+  pre-registration cell onto `UndoSlabBank` whenever any delta committed after registration,
+  including net-zero `+d/-d` pairs), moves the slot metadata into `EscrowTree::quiesced` until
+  `low_watermark >= effective_ts` (so open pre-quiesce snapshots with `reg_at <= start <
+  effective_ts` still walk the undo chain and overlay `slot.value_at(start)`), and removes the
+  active entry so subsequent general writes proceed cleanly and renewed contention can re-promote
+  the row later. Because the materialized cell carries `effective_ts` rather than a fresh synthetic
+  commit timestamp, an explicit `REPEATABLE READ`/`SERIALIZABLE` writer opened after the last
+  committed delta suffers no spurious conflict, while one opened before a later committed delta
+  still observes the true `WriteWriteConflict`; recovery stays exact with zero extra redo sync.
+- **Snapshot-exact read overlay.** `Switch::escrow_overrides_for_row`,
+  `Switch::read_escrow_column_current`, and `Switch::read_escrow_overrides_current` overlay both
+  active and pre-quiesce (`EscrowTree::quiesced`) escrow columns across `DirectPlan::PointSelect`
+  and VDBE `Insn::Column`, `Insn::ColumnRange`, and `Insn::RowData`, while suppressing
+  `leaf_batch_plan` and VDBE scan JIT per escrowed tree (`PreparedProgram::touches_escrowed_tree`).
+- **Per-tree column copies (`columns.rs`, `Database::whole_from_redo_for_trees`).**
+  `whole_from_redo_for_trees` skips `OpRef::EscrowAdd` for trees without a kept column feed and
+  refuses `OpRef::EscrowAdd` only when the delta's own tree has a kept column feed. Likewise,
+  `Database::register_escrow_column` refuses only a tree that currently has a kept column feed,
+  allowing unrelated tables to use escrow and `COLUMNAR` copies concurrently in the same database.
+
+A tree's drop is refused `Busy` while a transaction holds a reservation on one of its rows
+(`Versioned::open_changes`); as the drop is marked, before its timestamp publishes and under the
+same hold of the pending drops (`DropReady::mark`), its slots are retired (`EscrowSlot::retire`):
+a reservation or a commit on one is refused `SchemaConflict` (the refused commit's reads' charge
+given back), so no `Op::EscrowAdd` is ever logged after the tree's `Op::Dropped`. Its rows stay in
+the registry marked with the drop's timestamp while a snapshot begun before the drop is open: that
+snapshot reads their escrow values, as it reads the tree, and its OCC validation still sees their
+deltas; a snapshot begun at or past the drop is refused them, as it is the tree
+(`Versioned::escrow_value` asks the tree). They leave the registry, their charge given back, once
+the low watermark reaches the drop (`Versioned::reclaim_dropped_trees`), which collection runs for
+while any dropped tree's rows or quiesced rows remain. Recovery refuses as `Corrupt` a delta naming
+a chunked row or growing a row to its cell's overflow length (`overflow::inline_len`), which
+registration never admits.
 
 **Recovery.** A row's cell keeps the value its escrow column held when registered; the slot holds
 every delta since. A checkpoint at `T` (§7) therefore lists each escrowed row whole in its
@@ -1454,7 +1478,8 @@ value plus every committed delta, once per delta
 **Decision.** Single-table integer point lookups (`PointLookupRoute::Rowid` and
 `PointLookupRoute::UniqueIntIndex` via `UniqueIntBe8`) bypass the VDBE inside explicit and
 pipelined `BEGIN` transactions across `Statement::try_stream_point_fast`, `Statement::step`, and
-the new batched API `Statement::try_stream_point_batch_fast(&mut self, keys: &[i64], visit_row)`
+the new batched APIs `Statement::try_stream_point_batch_fast(&mut self, keys: &[i64], visit_row)`
+and `Statement::try_stream_point_batch_fast_in_burst(&mut self, burst: &ReadBurstGuard<'_>, keys: &[i64], visit_row)`
 (`AC-NS.2.1`, `T-NS.2.6`, `T-T1.3.1`).
 
 - **Explicit transactions (`Switch::read_rowid_point_in_txn`, `Statement::fast_point_tx_mode`).**
@@ -1475,10 +1500,17 @@ the new batched API `Statement::try_stream_point_batch_fast(&mut self, keys: &[i
   `SyncMode::Off`, every read advances `last_dependency_ts` / `unflushed_external_ts` via
   `Switch::read_at(seen)` identically to VDBE.
 - **Single-snapshot staged batch lookups (`Statement::try_stream_point_batch_fast`,
-  `blink::Tree::route_batch_u64` + `probe_routed_u64_with`, `Switch::read_rowid_point_batch_fast`).**
-  A batch of parameterized `i64` keys executes under a single `start_root_statement` and a single
-  pinned snapshot (leased durable/latest slot in autocommit, or active `Txn` snapshot in explicit
-  transactions) in fixed-stack waves bounded by `blink::batch_wave_width()` — hardware-derived from
+  `Statement::try_stream_point_batch_fast_in_burst`, `blink::Tree::route_batch_u64` +
+  `probe_routed_u64_with`, `Switch::read_rowid_point_batch_fast`,
+  `Switch::read_rowid_point_batch_in_burst`).**
+  A batch of parameterized `i64` keys (strictly requiring a single parameter bound at `?1`/`$1`,
+  `IntOperand::Param(1)` with `parameters_count() == 1`, cleanly declining sparse `?2`/`$2`
+  statements to `Ok(None)`) executes under a single `start_root_statement` and a single
+  pinned snapshot (leased durable/latest slot in autocommit, active `Txn` snapshot in explicit
+  transactions, or directly on an existing `ReadBurstGuard` via
+  `try_stream_point_batch_fast_in_burst` with zero publish locks, zero redo flushes, and zero
+  per-batch snapshot pinning even while undurable concurrent writes are in flight) in fixed-stack
+  waves bounded by `blink::batch_wave_width()` — hardware-derived from
   `MachineProfile::current().l1d_bytes / (2 * page::PAGE_SIZE)` (falling back to
   `os_page_bytes / page::PAGE_SIZE` when L1D is unreported, clamped to `1..=MAX_BATCH_WAVE` where
   `MAX_BATCH_WAVE = page::PAGE_SIZE / size_of::<WaveRoute>()`; `CLAUDE.md §5`). Each wave
@@ -1532,65 +1564,89 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
      `WHERE` and `CHECK` bounds and `IntDomain::{Int4, Int8}` range checking (`22003` on PG; float
      promotion fallback on SQLite).
   3. `PointUpdate`: single-row PK-only `UPDATE` over literal, bound-parameter, or `col +/- delta`
-     assignments (simultaneous SET evaluation, column affinity, `STRICT`, `NOT NULL` `23502`, and
-     PG `INT2`/`INT4`/`INT8`/`BPCHAR` coercion).
+     assignments (simultaneous SET evaluation, exact direct `-9223372036854775808` -> `INTEGER`
+     `i64::MIN` parity with VDBE, column affinity, `STRICT`, `NOT NULL` `23502`, and PG
+     `INT2`/`INT4`/`INT8`/`BPCHAR` coercion).
   4. `PointDelete`: single-row PK-only `DELETE` on `Rowid` or `UniqueIntBe8` (atomic table +
      index removal under a statement savepoint in explicit transactions).
   5. `PointInsert`: single-row `INSERT INTO t [(cols...)] VALUES (...)` with lock-free
      `RowidAllocator` auto-rowid allocation (lazily seeded once from committed max rowid with no
      SSI tail range read), explicit rowid and `UniqueIntBe8` duplicate-key checks (`23505` /
-     `UNIQUE constraint failed`), and atomic table + index insertion.
+     `UNIQUE constraint failed`), exact direct `-9223372036854775808` `INTEGER` literal/default
+     parity, and atomic table + index insertion.
 - **Automatic zero-knob contention-triggered escrow (`Switch::execute_direct_delta_update`).**
   Cold rows execute as 0-VDBE B-link delta patches (`escrow_bamboo::patch_record_int_column` +
   `Database::put`), avoiding `gate.write()` stalls and slot exhaustion on cold account tables.
-  When a `CommutativeDeltaUpdate` encounters real write contention (`WriteWriteConflict` or
-  PostgreSQL `RowTaken`), `Switch` lazily enables `EscrowTable` with hardware/OS-page-derived
-  capacity (`lanes * (os_page_bytes / size_of::<EscrowSlot>())`, halving on `MemoryBudget`) and
-  attempts `Database::register_escrow_column` (skipped whenever `Storage::copy_counts().kept > 0`
-  so `COLUMNAR` tables never emit `Op::EscrowAdd` refused by `whole_from_redo`). If the conflicting
-  writer already committed, registration succeeds immediately and autocommit / `READ COMMITTED`
-  statements execute `Versioned::escrow_add` without aborting; if the conflicting writer is still
-  open, a bounded `PendingEscrowPromotion` is queued and drained in `Switch::end` immediately after
-  the holder finishes. Recording `Storage::escrow_registered_at` in `has_undurable_read_floor`
-  and requiring `txn.start >= registered_at` before admitting `escrow_add` guarantees that every
-  transaction holding an escrow reservation has `txn.start >= history.floor`, while snapshots
-  predating registration read exact pre-registration MVCC versions from the B-link tree.
+  `Versioned` is the single source of truth for active and quiesced escrow registrations (no
+  duplicated shadow map on `Storage`). When a `CommutativeDeltaUpdate` encounters real write
+  contention (`WriteWriteConflict` or PostgreSQL `RowTaken`), `Switch` lazily enables `EscrowTable`
+  with hardware/OS-page-derived capacity (`lanes * (os_page_bytes / size_of::<EscrowSlot>())`,
+  halving on `MemoryBudget`) and attempts `Database::register_escrow_column` under a Dekker-ordered
+  `Storage::escrow_transition` mutex (skipped only when THIS target tree has a kept `COLUMNAR` feed
+  via `Database::has_column_feed(tree)` or an active general-write pin in `general_write_pins`). If
+  the conflicting writer already committed, registration succeeds immediately and autocommit /
+  `READ COMMITTED` statements execute `Versioned::escrow_add` without aborting; if the conflicting
+  writer is still open, a bounded `PendingEscrowPromotion` is queued and drained in `Switch::end`
+  immediately after the holder finishes. `Storage::escrow_direct_hits()` increments strictly on
+  committed escrow reservations inside `Switch::end` (never on refused commits or rollbacks).
+  Recording `Storage::escrow_registered_at` in `has_undurable_read_floor` and requiring
+  `txn.start >= registered_at` before admitting `escrow_add` guarantees that every transaction
+  holding an escrow reservation has `txn.start >= history.floor`, while snapshots predating
+  registration read exact pre-registration MVCC versions from the B-link tree.
+- **Seamless SQL quiescing and re-promotion (`Switch::quiesce_escrow_row_for_write`,
+  `Switch::prepare_general_write_tree`).** Before any non-commutative general write (`PointUpdate`,
+  `PointDelete`, VDBE write cursors for `UPDATE`/`DELETE`/`RETURNING`/`FOR UPDATE`/`WHERE id IN
+  (...)`/`CREATE INDEX`/`ALTER TABLE`, `Switch::clear`, or `Database::keep_columns` building a
+  `COLUMNAR` copy on that tree), `Switch` pins the tree against concurrent re-promotion until the
+  transaction ends and quiesces the active escrow row/tree via `Database::quiesce_escrow_{row,tree}`
+  (§16.6). If an escrow holder still has an open reservation, the general writer receives a clean
+  retryable `WriteWriteConflict` (never `InvalidArgument`); once quiesced, the general write
+  succeeds normally, pre-quiesce readers keep exact snapshot isolation via `EscrowTree::quiesced`,
+  and renewed delta contention re-promotes the row automatically.
 - **Snapshot-exact escrow read overlay across both fast and VDBE paths.** Because `VersionedCursor`
-  reads cells holding pre-registration values (`§16.6`), both `PointSelect` (`Switch::escrow_overrides_for_row`)
-  and VDBE scans/aggregates (`overlay_vdbe_escrow_column` after `Insn::Column`/`Insn::ColumnRange`,
-  plus disabling `leaf_batch_plan` whenever `Switch::has_active_escrow()` is true) overlay live
-  snapshot/own-write escrow values via `Versioned::escrow_value` (or `EscrowSlot::value_at` on
-  autocommit snapshots). This costs one `Acquire` load when escrow is inactive and preserves exact
-  MVCC visibility, savepoint rollbacks, and SSI `keep_point` tracking when active.
-- **Known storage boundary inherited from `§16.6`.** Because `Database::{put, remove, lock}`
-  refuse general writes (`LimboError::InvalidArgument`) on rows with active escrow columns until
-  reopen and escrow-quiescing/unregistration is not yet built in `durable.rs` / `version.rs`, a
-  non-commutative `UPDATE` or `DELETE` targeting an already-promoted hot row before reopen returns
-  that typed `InvalidArgument` refusal rather than silently clobbering committed escrow deltas.
+  reads cells holding pre-registration values (`§16.6`), `PointSelect`
+  (`Switch::escrow_overrides_for_row`) and VDBE scans/aggregates/transfers
+  (`overlay_vdbe_escrow_column` after `Insn::Column`/`Insn::ColumnRange`,
+  `overlay_vdbe_escrow_row_data` after `Insn::RowData`, plus per-tree `leaf_batch_plan` suppression
+  via `PreparedProgram::touches_escrowed_tree` and scan-JIT ineligibility on `Rewind`/`Last`/
+  `SeekGE` for escrowed trees) overlay active and pre-quiesce snapshot/own-write escrow values via
+  `Versioned::escrow_overrides_for_snapshot` / `Versioned::escrow_column_override_at` (while
+  non-escrowed tables keep full `leaf_batch` and burst-read acceleration). This costs one `Acquire`
+  load when escrow is inactive and preserves exact MVCC visibility, savepoint rollbacks, and SSI
+  `keep_point` tracking when active.
 
 ```mermaid
 flowchart LR
     SQL["SQL AST + Planner IR"] --> DP{"DirectPlan?"}
-    DP -->|No| VDBE["Standard VDBE + cold escrow overlay"]
+    DP -->|No| VDBE["Standard VDBE + per-tree escrow overlay & quiesce"]
     DP -->|PointSelect| PS["0-VDBE PointSelect + escrow overrides"]
-    DP -->|PointUpdate / Delete / Insert| DML["0-VDBE Direct B-link DML"]
-    DP -->|CommutativeDeltaUpdate| REG{"Slot registered?"}
+    DP -->|PointUpdate / Delete / Insert| DML["0-VDBE Direct B-link DML + row quiesce"]
+    DP -->|CommutativeDeltaUpdate| REG{"Slot active?"}
     REG -->|Yes| ESC["Versioned::escrow_add (lock-free, 0 VDBE)"]
     REG -->|No| BL["0-VDBE B-link patch_record + put"]
     BL -->|Conflict / RowTaken| PROMO["Lazy enable_escrow + register_escrow_column / queue on Switch::end"]
     PROMO --> ESC
+    ESC -->|General write / COLUMNAR build| QUIESCE["Database::quiesce_escrow_row / tree -> materialize at effective_ts"]
+    QUIESCE -->|Renewed contention| PROMO
 ```
 
 **Falsified by.** A 32-thread `tpcb` run against 1 hot branch and 10 tellers across SQLite or
 PostgreSQL whose committed sums diverge (`SUM(bbalance) != SUM(tbalance) != SUM(abalance) !=
 SUM(delta)`), whose `pgbench_history` count drops a committed transaction, whose 5 statements
-execute `> 0` VDBE instructions, whose `Storage::escrow_direct_hits()` remains `0`, or whose sums
-diverge after closing and reopening from disk; any differential VDBE oracle (`ForceVdbeGuard`)
-divergence across missing rows, `NULL`, `NOT NULL` (`23502`), duplicate PK (`23505`), `INT4`/`INT8`
-overflow (`22003`), `CHECK` (`23514`), `WHERE` guards, triggers, FKs, secondary/partial/expression
-indexes, `SAVEPOINT`/`ROLLBACK TO`/`ROLLBACK`, `{ReadCommitted, RepeatableRead, Serializable}` SSI
-write skew, `SyncMode::Deferred` commit/dependency timestamps, `last_insert_rowid()`, or `COLUMNAR`
-visibility (`crates/engine/tests/direct_plan_oltp.rs`).
+execute `> 0` VDBE instructions, whose commit-counted `Storage::escrow_direct_hits()` remains `0`
+(or increments on rollback/refusal), or whose sums diverge after closing and reopening from disk;
+any promoted escrowed row failing with `InvalidArgument` on ordinary `UPDATE`, `DELETE`, `FOR
+UPDATE`, `RETURNING`, `WHERE id IN (...)`, `CREATE INDEX`, `ALTER TABLE`, `DROP TABLE`,
+`INSERT ... SELECT *` (`Insn::RowData`), or `COLUMNAR` copy creation, failing to return retryable
+`WriteWriteConflict` while an escrow holder is in flight, breaking pre-quiesce snapshot isolation
+(including across net-zero `+d/-d` deltas), or failing to re-promote on subsequent contention;
+escrow on one table breaking or being broken by a `COLUMNAR` copy or suppressing `leaf_batch` on an
+unrelated table; direct SQLite `-9223372036854775808` storing `REAL` instead of `INTEGER i64::MIN`;
+sparse `?2`/`$2` point batches failing to decline to `Ok(None)`; `try_stream_point_batch_fast_in_burst`
+issuing redo flushes or diverging under concurrent undurable writes; or any differential VDBE oracle
+(`ForceVdbeGuard`) divergence (`crates/engine/tests/direct_plan_oltp.rs`,
+`crates/engine/tests/versioned_fast_point_paths.rs`,
+`crates/engine/tests/versioned_escrow_commitdep.rs`).
 
 ## Stages, each measured
 

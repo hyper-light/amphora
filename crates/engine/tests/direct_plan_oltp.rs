@@ -1178,3 +1178,581 @@ fn columnar_visibility_preserved_across_all_direct_writes() {
     assert_eq!(d_del, 0);
     assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 40);
 }
+
+/// Promotes `(table, id = row_id)` to active escrow via a deterministic 2-thread write conflict,
+/// then commits `delta_verify` through the escrow path (asserting `escrow_direct_hits()` advances
+/// by 1 and 0 VDBE instructions run). Net balance added to `row_id` is `delta_initial + delta_verify`.
+fn promote_row_to_escrow(
+    db: &Arc<Database>,
+    dialect: Dialect,
+    table: &str,
+    row_id: i64,
+    delta_initial: i64,
+    delta_verify: i64,
+) {
+    let p1 = dialect.param(1);
+    let p2 = dialect.param(2);
+    let sql = format!("UPDATE {table} SET bal = bal + {p1} WHERE id = {p2}");
+    let b = Arc::new(Barrier::new(2));
+    let db1 = Arc::clone(db);
+    let db2 = Arc::clone(db);
+    let b1 = Arc::clone(&b);
+    let b2 = Arc::clone(&b);
+    let sql1 = sql.clone();
+    let sql2 = sql.clone();
+    let table1 = table.to_string();
+    let table2 = table.to_string();
+    let t1 = std::thread::spawn(move || {
+        let c = connect(&db1);
+        warm_cookie(&c, &table1);
+        c.execute("BEGIN").unwrap();
+        let mut s = c.prepare(&sql1).unwrap();
+        s.bind_at(p(1), Value::from_i64(delta_initial)).unwrap();
+        s.bind_at(p(2), Value::from_i64(row_id)).unwrap();
+        let (_, res) = run_dml(&mut s);
+        res.unwrap();
+        b1.wait();
+        b1.wait();
+        c.execute("COMMIT").unwrap();
+    });
+    let t2 = std::thread::spawn(move || {
+        let c = connect(&db2);
+        warm_cookie(&c, &table2);
+        b2.wait();
+        let mut s = c.prepare(&sql2).unwrap();
+        s.bind_at(p(1), Value::from_i64(1)).unwrap();
+        s.bind_at(p(2), Value::from_i64(row_id)).unwrap();
+        let (_, res) = run_dml(&mut s);
+        assert!(
+            res.is_err(),
+            "{dialect:?} ({table2}): concurrent writer should collide on unescrowed row"
+        );
+        b2.wait();
+    });
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    let verify = connect(db);
+    warm_cookie(&verify, table);
+    let hits_before = verify.versioned_storage().unwrap().escrow_direct_hits();
+    let mut s = verify.prepare(&sql).unwrap();
+    s.bind_at(p(1), Value::from_i64(delta_verify)).unwrap();
+    s.bind_at(p(2), Value::from_i64(row_id)).unwrap();
+    let (insns, res) = run_dml(&mut s);
+    res.unwrap();
+    assert_eq!(
+        insns, 0,
+        "{dialect:?} ({table}): escrow delta must run 0 VDBE insns"
+    );
+    let hits_after = verify.versioned_storage().unwrap().escrow_direct_hits();
+    assert_eq!(
+        hits_after,
+        hits_before + 1,
+        "{dialect:?} ({table}): committed escrow delta must increment escrow_direct_hits() by 1"
+    );
+}
+
+/// W3-2-FIX (`P1`, `P4`, `P5`, `Insn::RowData`): promoted escrowed rows quiesce seamlessly for
+/// every general write, row lock, DDL, and transfer (`INSERT ... SELECT *`), re-promote when
+/// contention recurs, never leak `InvalidArgument`, and increment `escrow_direct_hits()` strictly
+/// on committed escrow transactions (never on rollback or refused commit).
+#[test]
+fn escrow_quiescing_allows_all_general_writes_ddl_xfer_repromotion_and_commit_counted_hits() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("quiesce_{dialect:?}.db"));
+        let pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        let p1 = dialect.param(1);
+        let p2 = dialect.param(2);
+
+        {
+            let (db, conn) = dialect.open_at(&path);
+            conn.execute(format!(
+                "CREATE TABLE acct (id {pk}, bal INT NOT NULL, note TEXT NOT NULL)"
+            ))
+            .unwrap();
+            conn.execute(format!(
+                "CREATE TABLE acct_copy (id {pk}, bal INT NOT NULL, note TEXT NOT NULL)"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO acct VALUES (1, 100, 'init'), (2, 200, 'other')")
+                .unwrap();
+            warm_cookie(&conn, "acct");
+
+            // Promote row 1: 100 + 5 + 3 = 108.
+            promote_row_to_escrow(&db, dialect, "acct", 1, 5, 3);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 108);
+
+            // Verify commit-counted `escrow_direct_hits()`: rolled-back escrow txn must NOT count.
+            {
+                let storage = conn.versioned_storage().unwrap();
+                let before = storage.escrow_direct_hits();
+                conn.execute("BEGIN").unwrap();
+                let mut u = conn
+                    .prepare(format!("UPDATE acct SET bal = bal + {p1} WHERE id = {p2}"))
+                    .unwrap();
+                u.bind_at(p(1), Value::from_i64(7)).unwrap();
+                u.bind_at(p(2), Value::from_i64(1)).unwrap();
+                let (insns, res) = run_dml(&mut u);
+                res.unwrap();
+                assert_eq!(insns, 0);
+                assert_eq!(
+                    storage.escrow_direct_hits(),
+                    before,
+                    "{dialect:?}: uncommitted escrow reservation must not increment hits"
+                );
+                conn.execute("ROLLBACK").unwrap();
+                assert_eq!(
+                    storage.escrow_direct_hits(),
+                    before,
+                    "{dialect:?}: rolled-back escrow reservation must not increment hits"
+                );
+                assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 108);
+
+                // Now commit an explicit escrow txn (+2 -> 110) and verify hits increments by 1.
+                conn.execute("BEGIN").unwrap();
+                u.reset().unwrap();
+                u.bind_at(p(1), Value::from_i64(2)).unwrap();
+                u.bind_at(p(2), Value::from_i64(1)).unwrap();
+                let (insns2, res2) = run_dml(&mut u);
+                res2.unwrap();
+                assert_eq!(insns2, 0);
+                assert_eq!(storage.escrow_direct_hits(), before);
+                conn.execute("COMMIT").unwrap();
+                assert_eq!(storage.escrow_direct_hits(), before + 1);
+                assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+            }
+
+            // `Insn::RowData` xfer (`INSERT INTO acct_copy SELECT * FROM acct`) while actively escrowed!
+            conn.execute("INSERT INTO acct_copy SELECT * FROM acct")
+                .unwrap();
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM acct_copy WHERE id = 1"),
+                110,
+                "{dialect:?}: Insn::RowData xfer must see live escrowed balance 110, not stale pre-reg 105"
+            );
+
+            // 1. Direct PointUpdate on non-escrowed column -> quiesces cleanly.
+            conn.execute("UPDATE acct SET note = 'renamed' WHERE id = 1")
+                .unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+            assert_eq!(
+                query_all_debug(&conn, "SELECT note FROM acct WHERE id = 1"),
+                vec![vec![
+                    "Text(Text { value: \"renamed\", subtype: Text })".to_string()
+                ]]
+            );
+
+            // Re-promote (110 + 1 + 3 = 114), then Direct PointUpdate setting bal directly.
+            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 3);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 114);
+            conn.execute("UPDATE acct SET bal = 50 WHERE id = 1")
+                .unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 50);
+
+            // Re-promote (50 + 2 + 4 = 56), then VDBE expression UPDATE (`bal = bal * 2`).
+            promote_row_to_escrow(&db, dialect, "acct", 1, 2, 4);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 56);
+            conn.execute("UPDATE acct SET bal = bal * 2 WHERE id = 1")
+                .unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 112);
+
+            // Re-promote (112 + 3 + 5 = 120), then table-wide UPDATE.
+            promote_row_to_escrow(&db, dialect, "acct", 1, 3, 5);
+            conn.execute("UPDATE acct SET note = 'all'").unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 120);
+
+            // Re-promote (120 + 2 + 3 = 125), then UPDATE ... RETURNING bal.
+            promote_row_to_escrow(&db, dialect, "acct", 1, 2, 3);
+            assert_eq!(
+                query_i64(
+                    &conn,
+                    "UPDATE acct SET bal = bal + 1 WHERE id = 1 RETURNING bal"
+                ),
+                126
+            );
+
+            // Re-promote (126 + 1 + 3 = 130), then WHERE id IN (1, 2).
+            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 3);
+            conn.execute("UPDATE acct SET bal = bal + 1 WHERE id IN (1, 2)")
+                .unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 131);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 2"), 201);
+
+            // Re-promote (131 + 4 + 5 = 140), then PG SELECT ... FOR UPDATE.
+            if dialect == Dialect::Postgres {
+                promote_row_to_escrow(&db, dialect, "acct", 1, 4, 5);
+                conn.execute("BEGIN").unwrap();
+                assert_eq!(
+                    query_i64(&conn, "SELECT bal FROM acct WHERE id = 1 FOR UPDATE"),
+                    140
+                );
+                conn.execute("COMMIT").unwrap();
+            }
+
+            // Re-promote (+2 + 3), then CREATE INDEX + delta update + DROP INDEX.
+            let expected_before_idx = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+            promote_row_to_escrow(&db, dialect, "acct", 1, 2, 3);
+            conn.execute("CREATE INDEX acct_note_idx ON acct(note)")
+                .unwrap();
+            conn.execute("UPDATE acct SET bal = bal + 5 WHERE id = 1")
+                .unwrap();
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                expected_before_idx + 10
+            );
+            conn.execute("DROP INDEX acct_note_idx").unwrap();
+
+            // Re-promote (+1 + 2), then ALTER TABLE ADD/DROP COLUMN.
+            let expected_before_alter = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 2);
+            conn.execute("ALTER TABLE acct ADD COLUMN tag TEXT DEFAULT 'v1'")
+                .unwrap();
+            conn.execute("ALTER TABLE acct DROP COLUMN tag").unwrap();
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                expected_before_alter + 3
+            );
+
+            // Re-promote (+1 + 2), then Direct PointDelete, re-insert, re-promote, full DELETE,
+            // re-insert, re-promote, DROP TABLE + re-CREATE TABLE + INSERT!
+            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 2);
+            conn.execute("DELETE FROM acct WHERE id = 1").unwrap();
+            assert_eq!(
+                query_i64(&conn, "SELECT COUNT(*) FROM acct WHERE id = 1"),
+                0
+            );
+
+            conn.execute("INSERT INTO acct VALUES (1, 500, 'reborn')")
+                .unwrap();
+            promote_row_to_escrow(&db, dialect, "acct", 1, 3, 4);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 507);
+
+            conn.execute("DELETE FROM acct").unwrap();
+            assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM acct"), 0);
+
+            conn.execute("INSERT INTO acct VALUES (1, 700, 'after_clear')")
+                .unwrap();
+            promote_row_to_escrow(&db, dialect, "acct", 1, 1, 2);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 703);
+
+            conn.execute("DROP TABLE acct").unwrap();
+            conn.execute(format!(
+                "CREATE TABLE acct (id {pk}, bal INT NOT NULL, note TEXT NOT NULL)"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO acct VALUES (1, 999, 'fresh')")
+                .unwrap();
+        }
+
+        // Reopen from disk and verify durable state.
+        let (_db2, conn2) = dialect.open_at(&path);
+        assert_eq!(query_i64(&conn2, "SELECT bal FROM acct WHERE id = 1"), 999);
+        assert_eq!(
+            query_i64(&conn2, "SELECT bal FROM acct_copy WHERE id = 1"),
+            110
+        );
+    }
+}
+
+/// W3-2-FIX (`P1`): concurrent in-flight escrow holder forces retryable `WriteWriteConflict`
+/// (never `InvalidArgument`) on general writes (`PointUpdate`, `PointDelete`, VDBE `UPDATE`),
+/// and pre-quiesce open snapshots retain exact historical values across net-zero `+5/-5` deltas,
+/// quiescing, post-quiesce writes, and re-promotion.
+#[test]
+fn escrow_quiescing_inflight_holder_returns_wwc_and_preserves_pre_quiesce_snapshots() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("quiesce_snap_{dialect:?}.db"));
+        let pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        let p1 = dialect.param(1);
+        let p2 = dialect.param(2);
+
+        {
+            let (db, conn) = dialect.open_at(&path);
+            conn.execute(format!(
+                "CREATE TABLE acct (id {pk}, bal INT NOT NULL, note TEXT NOT NULL)"
+            ))
+            .unwrap();
+            conn.execute("INSERT INTO acct VALUES (1, 100, 'init'), (2, 200, 'other')")
+                .unwrap();
+            warm_cookie(&conn, "acct");
+
+            // Promote row 1: 100 + 5 + 5 = 110.
+            promote_row_to_escrow(&db, dialect, "acct", 1, 5, 5);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+
+            // Open pre-quiesce snapshot reader `r_110` at bal=110.
+            let r_110 = connect(&db);
+            r_110.set_isolation(Level::RepeatableRead);
+            r_110.execute("BEGIN").unwrap();
+            assert_eq!(query_i64(&r_110, "SELECT bal FROM acct WHERE id = 1"), 110);
+            assert_eq!(query_i64(&r_110, "SELECT SUM(bal) FROM acct"), 310);
+
+            // Commit +5 -> 115, open snapshot `r_115`, then commit -5 -> 110 (net-zero delta!).
+            let mut delta_stmt = conn
+                .prepare(format!("UPDATE acct SET bal = bal + {p1} WHERE id = {p2}"))
+                .unwrap();
+            delta_stmt.bind_at(p(1), Value::from_i64(5)).unwrap();
+            delta_stmt.bind_at(p(2), Value::from_i64(1)).unwrap();
+            run_dml(&mut delta_stmt).1.unwrap();
+
+            let r_115 = connect(&db);
+            r_115.set_isolation(Level::RepeatableRead);
+            r_115.execute("BEGIN").unwrap();
+            assert_eq!(query_i64(&r_115, "SELECT bal FROM acct WHERE id = 1"), 115);
+
+            delta_stmt.reset().unwrap();
+            delta_stmt.bind_at(p(1), Value::from_i64(-5)).unwrap();
+            delta_stmt.bind_at(p(2), Value::from_i64(1)).unwrap();
+            run_dml(&mut delta_stmt).1.unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 110);
+
+            // Hold an open uncommitted escrow reservation (+20) on `holder`.
+            let holder = connect(&db);
+            warm_cookie(&holder, "acct");
+            holder.execute("BEGIN").unwrap();
+            let mut h_stmt = holder
+                .prepare(format!("UPDATE acct SET bal = bal + {p1} WHERE id = {p2}"))
+                .unwrap();
+            h_stmt.bind_at(p(1), Value::from_i64(20)).unwrap();
+            h_stmt.bind_at(p(2), Value::from_i64(1)).unwrap();
+            let (h_insns, h_res) = run_dml(&mut h_stmt);
+            h_res.unwrap();
+            assert_eq!(h_insns, 0);
+
+            // Concurrent general writes MUST fail with retryable `WriteWriteConflict` (NEVER InvalidArgument).
+            let writer = connect(&db);
+            warm_cookie(&writer, "acct");
+            for sql in [
+                "UPDATE acct SET note = 'blocked' WHERE id = 1",
+                "DELETE FROM acct WHERE id = 1",
+                "UPDATE acct SET bal = bal * 2 WHERE id = 1",
+            ] {
+                let err = writer.execute(sql).unwrap_err();
+                assert!(
+                    matches!(err, LimboError::WriteWriteConflict),
+                    "{dialect:?}: `{sql}` while escrow holder is in flight must return WriteWriteConflict, got {err:?}"
+                );
+            }
+
+            // Holder commits (bal = 130); general write now quiesces and succeeds!
+            holder.execute("COMMIT").unwrap();
+            writer
+                .execute("UPDATE acct SET note = 'quiesced' WHERE id = 1")
+                .unwrap();
+            assert_eq!(query_i64(&writer, "SELECT bal FROM acct WHERE id = 1"), 130);
+
+            // Pre-quiesce snapshots MUST still read exact historical balances (both fast PointSelect & VDBE scan)!
+            assert_eq!(
+                query_i64(&r_110, "SELECT bal FROM acct WHERE id = 1"),
+                110,
+                "{dialect:?}: r_110 PointSelect after quiesce"
+            );
+            assert_eq!(
+                query_i64(&r_110, "SELECT SUM(bal) FROM acct"),
+                310,
+                "{dialect:?}: r_110 VDBE SUM after quiesce"
+            );
+            assert_eq!(
+                query_i64(&r_115, "SELECT bal FROM acct WHERE id = 1"),
+                115,
+                "{dialect:?}: r_115 PointSelect after net-zero +5/-5 & quiesce"
+            );
+            assert_eq!(
+                query_i64(&r_115, "SELECT SUM(bal) FROM acct"),
+                315,
+                "{dialect:?}: r_115 VDBE SUM after net-zero +5/-5 & quiesce"
+            );
+
+            // Re-promote row 1 while `r_110` and `r_115` are STILL open (130 + 4 + 6 = 140)!
+            promote_row_to_escrow(&db, dialect, "acct", 1, 4, 6);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 140);
+            assert_eq!(query_i64(&r_110, "SELECT bal FROM acct WHERE id = 1"), 110);
+            assert_eq!(query_i64(&r_115, "SELECT bal FROM acct WHERE id = 1"), 115);
+
+            r_110.execute("COMMIT").unwrap();
+            r_115.execute("COMMIT").unwrap();
+        }
+
+        // Reopen from disk and confirm exact durability.
+        let (_db2, conn2) = dialect.open_at(&path);
+        assert_eq!(query_i64(&conn2, "SELECT bal FROM acct WHERE id = 1"), 140);
+    }
+}
+
+/// W3-2-FIX (`P2`): escrow on `acct` and `COLUMNAR` copies on unrelated `items` coexist cleanly
+/// in either order (`whole_from_redo_for_trees` skips non-columnar escrow deltas), AND building
+/// a `COLUMNAR` copy on an already-escrowed table quiesces that table cleanly.
+#[test]
+fn escrow_first_then_columnar_on_unrelated_and_same_table_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("escrow_columnar.db");
+
+    {
+        let (db, conn) = Dialect::Sqlite.open_at(&path);
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+            .unwrap();
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL) COLUMNAR")
+            .unwrap();
+        conn.execute("CREATE TABLE both (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL) COLUMNAR")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
+        conn.execute("INSERT INTO items VALUES (1, 10), (2, 20)")
+            .unwrap();
+        conn.execute("INSERT INTO both VALUES (1, 50)").unwrap();
+        warm_cookie(&conn, "acct");
+        warm_cookie(&conn, "both");
+
+        // 1. Promote `acct` row 1 AND `both` row 1 to escrow BEFORE any COLUMNAR copy exists.
+        promote_row_to_escrow(&db, Dialect::Sqlite, "acct", 1, 1, 1);
+        assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 102);
+        promote_row_to_escrow(&db, Dialect::Sqlite, "both", 1, 2, 3);
+        assert_eq!(query_i64(&conn, "SELECT bal FROM both WHERE id = 1"), 55);
+
+        // 2. Build COLUMNAR copy on unrelated `items` while `acct` has active escrow.
+        let storage = conn.versioned_storage().unwrap();
+        for _ in 0..8 {
+            assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 30);
+            if storage.copy_counts().kept > 0 {
+                break;
+            }
+        }
+        assert!(
+            storage.copy_counts().kept > 0,
+            "expected COLUMNAR copy on items to be resident"
+        );
+
+        // 3. Subsequent autocommit AND explicit-txn escrow commits on `acct` MUST succeed!
+        let hits_before = storage.escrow_direct_hits();
+        let mut u = conn
+            .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+            .unwrap();
+        u.bind_at(p(1), Value::from_i64(1)).unwrap();
+        u.bind_at(p(2), Value::from_i64(1)).unwrap();
+        run_dml(&mut u).1.unwrap();
+        assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 103);
+
+        conn.execute("BEGIN").unwrap();
+        u.reset().unwrap();
+        u.bind_at(p(1), Value::from_i64(1)).unwrap();
+        u.bind_at(p(2), Value::from_i64(1)).unwrap();
+        run_dml(&mut u).1.unwrap();
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 104);
+        assert_eq!(
+            storage.escrow_direct_hits(),
+            hits_before + 2,
+            "acct escrow deltas must continue committing through escrow while items has a COLUMNAR copy"
+        );
+
+        // `items` writes + SUM stay exact too.
+        conn.execute("INSERT INTO items VALUES (3, 30)").unwrap();
+        assert_eq!(query_i64(&conn, "SELECT SUM(qty) FROM items"), 60);
+
+        // 4. Now trigger COLUMNAR copy build on `both` itself (which had active escrow = 55).
+        // `Database::keep_columns` must quiesce `both` cleanly so SUM == 55 and further updates work!
+        let kept_before = storage.copy_counts().kept;
+        for _ in 0..8 {
+            assert_eq!(query_i64(&conn, "SELECT SUM(bal) FROM both"), 55);
+            if storage.copy_counts().kept > kept_before {
+                break;
+            }
+        }
+        assert!(
+            storage.copy_counts().kept > kept_before,
+            "expected COLUMNAR copy on `both` to install after quiescing escrow"
+        );
+        conn.execute("UPDATE both SET bal = bal + 5 WHERE id = 1")
+            .unwrap();
+        assert_eq!(query_i64(&conn, "SELECT SUM(bal) FROM both"), 60);
+    }
+
+    // Reopen from disk and verify exact durability across all three tables.
+    let (_db2, conn2) = Dialect::Sqlite.open_at(&path);
+    assert_eq!(query_i64(&conn2, "SELECT bal FROM acct WHERE id = 1"), 104);
+    assert_eq!(query_i64(&conn2, "SELECT SUM(qty) FROM items"), 60);
+    assert_eq!(query_i64(&conn2, "SELECT SUM(bal) FROM both"), 60);
+}
+
+/// W3-2-FIX (`P3`): direct SQLite literal `-9223372036854775808` stores `INTEGER` (`i64::MIN`)
+/// across `INSERT VALUES`, `UPDATE SET`, `DEFAULT`, and `WHERE`, while `-(9223372036854775808)`,
+/// `--9223372036854775808`, and `---9223372036854775808` match the VDBE oracle bit-for-bit.
+#[test]
+fn sqlite_i64_min_direct_literal_matches_vdbe_oracle() {
+    let dir_d = tempfile::tempdir().unwrap();
+    let dir_v = tempfile::tempdir().unwrap();
+    let (_dbd, direct) = Dialect::Sqlite.open(&dir_d);
+    let (_dbv, vdbe) = Dialect::Sqlite.open(&dir_v);
+    let _guard = ForceVdbeGuard::new(&vdbe);
+
+    let ddl = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER DEFAULT -9223372036854775808)";
+    direct.execute(ddl).unwrap();
+    vdbe.execute(ddl).unwrap();
+    warm_cookie(&direct, "t");
+
+    let mut ins_min = direct
+        .prepare("INSERT INTO t(id, a) VALUES (1, -9223372036854775808)")
+        .unwrap();
+    let (insns_ins, r_ins) = run_dml(&mut ins_min);
+    r_ins.unwrap();
+    assert_eq!(
+        insns_ins, 0,
+        "direct INSERT of i64::MIN must run 0 VDBE insns"
+    );
+    vdbe.execute("INSERT INTO t(id, a) VALUES (1, -9223372036854775808)")
+        .unwrap();
+
+    for sql in [
+        "INSERT INTO t(id, a) VALUES (2, -(9223372036854775808))",
+        "INSERT INTO t(id, a) VALUES (3, --9223372036854775808)",
+        "INSERT INTO t(id, a) VALUES (4, ---9223372036854775808)",
+        "INSERT INTO t(id, a) VALUES (5, +-9223372036854775808)",
+        "INSERT INTO t(id, a) VALUES (-9223372036854775808, 42)",
+    ] {
+        direct.execute(sql).unwrap();
+        vdbe.execute(sql).unwrap();
+    }
+
+    let mut upd_min = direct
+        .prepare("UPDATE t SET a = -9223372036854775808 WHERE id = 2")
+        .unwrap();
+    let (insns_upd, r_upd) = run_dml(&mut upd_min);
+    r_upd.unwrap();
+    assert_eq!(
+        insns_upd, 0,
+        "direct UPDATE to i64::MIN must run 0 VDBE insns"
+    );
+    vdbe.execute("UPDATE t SET a = -9223372036854775808 WHERE id = 2")
+        .unwrap();
+
+    assert_eq!(
+        query_i64(&direct, "SELECT a FROM t WHERE id = -9223372036854775808"),
+        42
+    );
+    assert_eq!(
+        query_all_debug(
+            &direct,
+            "SELECT id, typeof(a), a, typeof(b), b FROM t ORDER BY id"
+        ),
+        query_all_debug(
+            &vdbe,
+            "SELECT id, typeof(a), a, typeof(b), b FROM t ORDER BY id"
+        ),
+        "direct i64::MIN literal/default/update/where types and values must match VDBE oracle"
+    );
+    // Explicitly assert row 1 and row 2 have INTEGER (not REAL) storage class.
+    assert_eq!(
+        query_all_debug(&direct, "SELECT typeof(a), typeof(b) FROM t WHERE id = 1"),
+        vec![vec![
+            "Text(Text { value: \"integer\", subtype: Text })".to_string(),
+            "Text(Text { value: \"integer\", subtype: Text })".to_string(),
+        ]]
+    );
+}

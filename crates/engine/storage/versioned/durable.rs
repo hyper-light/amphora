@@ -2718,6 +2718,9 @@ impl Database {
     ) -> Result<Option<EscrowSlotId>> {
         let tree = self.user_tree(tree)?;
         let _alone = self.gate.write();
+        if self.has_column_feed_locked(tree) {
+            return Err(escrow_not_columnar());
+        }
         let others = match self.v.inspect_escrow_column(tree, key, col_idx, domain)? {
             ExistingEscrow::Registered(existing) => return Ok(Some(existing)),
             ExistingEscrow::Unregistered(others) => others,
@@ -2773,6 +2776,55 @@ impl Database {
         }
         self.v
             .register_escrow_column_at(tree, key, col_idx, domain, Some(value), snap_start)
+    }
+
+    /// Quiesces active escrow columns on row `(tree, key)` under `self.gate.write()`:
+    /// refuses with retryable [`LimboError::WriteWriteConflict`] while any uncommitted transaction
+    /// holds an escrow reservation on the row; otherwise folds committed deltas back into the
+    /// B-link cell at the row's newest delta timestamp, retires its slots, unregisters it, and
+    /// retains historical slot state for open pre-quiesce snapshots (`docs/design/engine.md §16.6`,
+    /// `§16.8`). Returns `Ok(true)` if an active escrowed row was quiesced.
+    pub fn quiesce_escrow_row(&self, d: &mut Descender, tree: u64, key: &[u8]) -> Result<bool> {
+        let tree = self.user_tree(tree)?;
+        if !self.v.row_has_active_escrow(tree, key) {
+            return Ok(false);
+        }
+        let _alone = self.gate.write();
+        self.settle_seals_gate_held()?;
+        self.v.quiesce_escrow_row(d, tree, key)
+    }
+
+    /// Quiesces every active escrowed row of `tree` under `self.gate.write()` (called before
+    /// general write cursors, DDL rewrites, or building a `COLUMNAR` copy on `tree`). Refuses with
+    /// retryable [`LimboError::WriteWriteConflict`] if any row in `tree` currently has an in-flight
+    /// escrow reservation. Returns the number of rows quiesced.
+    pub fn quiesce_escrow_tree(&self, d: &mut Descender, tree: u64) -> Result<usize> {
+        let tree = self.user_tree(tree)?;
+        if !self.v.tree_has_active_escrow(tree) {
+            return Ok(0);
+        }
+        let _alone = self.gate.write();
+        self.quiesce_escrow_tree_gate_held(d, tree)
+    }
+
+    fn quiesce_escrow_tree_gate_held(&self, d: &mut Descender, tree: u64) -> Result<usize> {
+        self.settle_seals_gate_held()?;
+        self.v.quiesce_escrow_tree(d, tree)
+    }
+
+    /// Whether `tree` currently has a kept `COLUMNAR` feed registered via [`Database::keep_columns`].
+    #[inline]
+    #[must_use]
+    pub fn has_column_feed(&self, tree: u64) -> bool {
+        if !self.has_columns.load(Ordering::Acquire) {
+            return false;
+        }
+        self.has_column_feed_locked(tree)
+    }
+
+    #[inline]
+    fn has_column_feed_locked(&self, tree: u64) -> bool {
+        self.columns.read().iter().any(|f| f.tree() == tree)
     }
 
     /// A redo lane for a fixed-lane writer to commit on: its own while there are as many lanes as
@@ -3134,12 +3186,16 @@ impl Database {
                             self.v.clock.budget(),
                         )?
                     };
-                    let whole = if !self.has_columns.load(Ordering::Acquire)
-                        || self.columns.read().is_empty()
-                    {
+                    let whole = if !self.has_columns.load(Ordering::Acquire) {
                         None
                     } else {
-                        Some(self.whole_from_redo(redo)?)
+                        let kept_trees: SmallVec<[u64; 4]> =
+                            self.columns.read().iter().map(|f| f.tree()).collect();
+                        if kept_trees.is_empty() {
+                            None
+                        } else {
+                            Some(self.whole_from_redo_for_trees(redo, &kept_trees)?)
+                        }
                     };
                     Ok((frame, compressed, whole))
                 };
@@ -3212,9 +3268,13 @@ impl Database {
                     let whole = match feeds.as_ref() {
                         None => None,
                         Some(feeds) if feeds.is_empty() => None,
-                        Some(_) => match whole {
+                        Some(feeds) => match whole {
                             Some(whole) => Some(whole),
-                            None => Some(self.whole_from_redo(redo)?),
+                            None => {
+                                let kept_trees: SmallVec<[u64; 4]> =
+                                    feeds.iter().map(|f| f.tree()).collect();
+                                Some(self.whole_from_redo_for_trees(redo, &kept_trees)?)
+                            }
                         },
                     };
                     if let Some(with) = with {
@@ -3713,15 +3773,28 @@ impl Database {
 
     /// Reconstructs whole row operations for column copies directly from `redo` via zero-copy
     /// [`OpIter`] (`AC-NS.2.4`): each put whose value continues in overflow chunks is joined with
-    /// its chunks written in the same commit, omitting overflow-tree operations.
-    fn whole_from_redo(&self, redo: &RedoBuf) -> Result<Vec<Op>> {
-        self.whole_from_redo_bytes(
+    /// its chunks written in the same commit, omitting overflow-tree operations and skipping
+    /// [`OpRef::EscrowAdd`] on trees without a kept column copy.
+    fn whole_from_redo_for_trees(&self, redo: &RedoBuf, kept_trees: &[u64]) -> Result<Vec<Op>> {
+        self.whole_from_redo_bytes_for_trees(
             redo.as_bytes(),
             usize::try_from(redo.op_count()).unwrap_or(0),
+            kept_trees,
         )
     }
 
+    #[cfg(test)]
     fn whole_from_redo_bytes(&self, bytes: &[u8], reserve_hint: usize) -> Result<Vec<Op>> {
+        let kept_trees: SmallVec<[u64; 4]> = self.columns.read().iter().map(|f| f.tree()).collect();
+        self.whole_from_redo_bytes_for_trees(bytes, reserve_hint, &kept_trees)
+    }
+
+    fn whole_from_redo_bytes_for_trees(
+        &self,
+        bytes: &[u8],
+        reserve_hint: usize,
+        kept_trees: &[u64],
+    ) -> Result<Vec<Op>> {
         let mut open: rustc_hash::FxHashMap<Vec<u8>, usize> = rustc_hash::FxHashMap::default();
         let mut out: Vec<Op> = Vec::new();
         if reserve_hint > 0 {
@@ -3768,7 +3841,11 @@ impl Database {
                     tree,
                     order: order.to_vec(),
                 }),
-                OpRef::EscrowAdd { .. } => return Err(escrow_not_columnar()),
+                OpRef::EscrowAdd { tree, .. } => {
+                    if kept_trees.contains(&tree) {
+                        return Err(escrow_not_columnar());
+                    }
+                }
                 OpRef::Header(_) | OpRef::EpochSeal { .. } => {}
             }
         }
@@ -3782,17 +3859,28 @@ impl Database {
     }
 
     /// From the next commit on, hands each commit's record to `feed` as it is appended to the redo
-    /// log (G11 decision 1, part 2). One feed a database: a second is refused.
+    /// log (G11 decision 1, part 2). One feed a database: a second is refused. Quiesces any active
+    /// escrow slots on `feed.tree()` first so the column copy observes materialized values and no
+    /// subsequent `Op::EscrowAdd` targets a tree with a kept copy.
     pub fn keep_columns(&self, feed: Arc<Feed>) -> Result<()> {
         // Hold `gate` exclusive so every in-flight fast-path commit finishes publishing BEFORE
         // `keep_columns` returns, and every commit entering `gate.read()` after observes
         // `has_columns == true` and feeds every post-registration row without dropping any.
         let _alone = self.gate.write();
-        let mut feeds = self.columns.write();
-        if feeds.iter().any(|f| f.tree() == feed.tree()) {
+        let tree = feed.tree();
+        if self.has_column_feed_locked(tree) {
             return Err(LimboError::InternalError(format!(
-                "versioned storage: tree {} already keeps a column copy",
-                feed.tree()
+                "versioned storage: tree {tree} already keeps a column copy"
+            )));
+        }
+        if self.v.tree_has_active_escrow(tree) {
+            let mut d = Descender::new();
+            let _ = self.quiesce_escrow_tree_gate_held(&mut d, tree)?;
+        }
+        let mut feeds = self.columns.write();
+        if feeds.iter().any(|f| f.tree() == tree) {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: tree {tree} already keeps a column copy"
             )));
         }
         feeds.push(feed);

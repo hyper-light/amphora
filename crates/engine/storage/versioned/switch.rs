@@ -67,11 +67,6 @@ pub fn pager_only(why: &str) -> bool {
     on
 }
 
-/// Registered escrow columns for one `(tree, rowid)` entry: `(col_idx, registered_at, domain)`.
-type EscrowRowEntries = SmallVec<[(u16, Ts, IntDomain); 2]>;
-/// Per-tree registry of active escrow columns (`tree -> rowid -> EscrowRowEntries`).
-type EscrowRegistryMap = FxHashMap<u64, FxHashMap<i64, EscrowRowEntries>>;
-
 /// The trees a storage is made with: tree 0, which no root page names (SQLite's page numbers start
 /// at 1), and tree 1, `sqlite_schema` (root page 1). The overflow tree comes after them (2), and
 /// every tree made later takes the next id, which is its root page.
@@ -122,19 +117,24 @@ pub struct Storage {
     /// Backing [`Simulated`] disk for deterministic fault-injection tests on in-memory storage.
     #[cfg(test)]
     sim: Option<Arc<Simulated>>,
-    /// Lock-free mirror of whether any row/column has been registered in [`VDatabase`]'s escrow
-    /// table on this storage (`docs/design/engine.md §16.8`).
-    has_escrow: AtomicBool,
-    /// Non-vacuous counter of lock-free [`super::version::Versioned::escrow_add`] executions
-    /// served by [`crate::translate::direct::DirectPlan::CommutativeDeltaUpdate`].
+    /// Non-vacuous counter of committed lock-free [`super::version::Versioned::escrow_add`]
+    /// deltas served by [`crate::translate::direct::DirectPlan::CommutativeDeltaUpdate`].
     escrow_hits: AtomicU64,
-    /// Per-tree metadata of registered escrow columns (`tree -> rowid -> [(col_idx, registered_at, domain)]`).
-    escrow_registry: RwLock<EscrowRegistryMap>,
+    /// Cold lifecycle serializer pairing escrow promotion with general-write pinning/quiescing so
+    /// a concurrent promotion can never land on a tree while a general write cursor is active.
+    escrow_transition: Mutex<()>,
+    /// Per-tree active general-write pin counts (`tree -> active connections with a write cursor`).
+    general_write_pins: RwLock<FxHashMap<u64, AtomicUsize>>,
     /// Lock-free flag indicating hot-row promotions queued on contention and ready to register once
     /// the conflicting open writer finishes in [`Switch::end`].
     pending_escrow_flag: AtomicBool,
     /// Bounded pending hot-row escrow promotions (`len <= escrow_capacity`).
     pending_escrow: Mutex<Vec<PendingEscrowPromotion>>,
+    /// Lock-free flag indicating trees queued for deferred quiescing after a self-conflicting
+    /// escrow-holding transaction rolls back in [`Switch::end`].
+    pending_quiesce_flag: AtomicBool,
+    /// Bounded pending tree quiesces drained after rollback in [`Switch::end`].
+    pending_quiesce: Mutex<Vec<u64>>,
     /// Derived escrow slot capacity once lazily initialized (`0` until enabled).
     escrow_capacity: AtomicUsize,
     /// Monotonic highest published timestamp at which an escrow slot was registered (`0` if none):
@@ -263,11 +263,13 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         fast_read_pause: Mutex::new(None),
         #[cfg(test)]
         sim: sim_handle,
-        has_escrow: AtomicBool::new(false),
         escrow_hits: AtomicU64::new(0),
-        escrow_registry: RwLock::new(FxHashMap::default()),
+        escrow_transition: Mutex::new(()),
+        general_write_pins: RwLock::new(FxHashMap::default()),
         pending_escrow_flag: AtomicBool::new(false),
         pending_escrow: Mutex::new(Vec::new()),
+        pending_quiesce_flag: AtomicBool::new(false),
+        pending_quiesce: Mutex::new(Vec::new()),
         escrow_capacity: AtomicUsize::new(0),
         escrow_registered_at: AtomicU64::new(0),
     }))
@@ -408,47 +410,89 @@ impl Storage {
         self.escrow_hits.load(Ordering::Relaxed)
     }
 
-    /// Whether `tree` currently has any registered escrow columns.
+    /// Whether `tree` currently has any active or quiesced escrow columns requiring read overlays.
     #[inline]
     pub(crate) fn tree_has_escrow(&self, tree: u64) -> bool {
-        if !self.has_escrow.load(Ordering::Acquire) {
-            return false;
-        }
-        self.escrow_registry.read().contains_key(&tree)
+        self.db.v.tree_has_escrow(tree)
     }
 
-    fn record_escrow_column(
-        &self,
-        tree: u64,
-        rowid: i64,
-        col_idx: u16,
-        registered_at: Ts,
-        domain: IntDomain,
-    ) {
-        let mut reg = self.escrow_registry.write();
-        let cols = reg.entry(tree).or_default().entry(rowid).or_default();
-        if !cols.iter().any(|&(c, _, _)| c == col_idx) {
-            cols.push((col_idx, registered_at, domain));
-        }
+    fn note_escrow_registered_at(&self, registered_at: Ts) {
         self.escrow_registered_at
             .fetch_max(registered_at, Ordering::AcqRel);
-        self.has_escrow.store(true, Ordering::Release);
     }
 
-    fn prune_retired_escrow(&self, v: &super::version::Versioned, dropped: &[u64]) {
+    fn pin_general_write_tree(&self, tree: u64) {
+        if let Some(pin) = self.general_write_pins.read().get(&tree) {
+            pin.fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        let mut pins = self.general_write_pins.write();
+        pins.entry(tree)
+            .or_insert_with(|| AtomicUsize::new(0))
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn unpin_general_write_tree(&self, tree: u64) {
+        if let Some(pin) = self.general_write_pins.read().get(&tree) {
+            let _ = pin.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        }
+    }
+
+    fn unpin_general_write_trees(&self, trees: &[u64]) {
+        if trees.is_empty() {
+            return;
+        }
+        let pins = self.general_write_pins.read();
+        for &tree in trees {
+            if let Some(pin) = pins.get(&tree) {
+                let _ = pin.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            }
+        }
+    }
+
+    fn is_general_write_pinned(&self, tree: u64) -> bool {
+        self.general_write_pins
+            .read()
+            .get(&tree)
+            .is_some_and(|pin| pin.load(Ordering::Acquire) > 0)
+    }
+
+    fn queue_pending_quiesce(&self, tree: u64) {
+        let cap = self
+            .escrow_capacity
+            .load(Ordering::Acquire)
+            .max(self.derived_escrow_capacity());
+        let mut pending = self.pending_quiesce.lock();
+        if pending.len() >= cap || pending.contains(&tree) {
+            return;
+        }
+        pending.push(tree);
+        self.pending_quiesce_flag.store(true, Ordering::Release);
+    }
+
+    fn prune_retired_escrow(&self, dropped: &[u64]) {
         if !dropped.is_empty() && self.pending_escrow_flag.load(Ordering::Acquire) {
             let mut pending = self.pending_escrow.lock();
             pending.retain(|p| !dropped.contains(&p.tree));
             self.pending_escrow_flag
                 .store(!pending.is_empty(), Ordering::Release);
         }
-        if !self.has_escrow.load(Ordering::Acquire) {
-            return;
+        if !dropped.is_empty() && self.pending_quiesce_flag.load(Ordering::Acquire) {
+            let mut pending = self.pending_quiesce.lock();
+            pending.retain(|t| !dropped.contains(t));
+            self.pending_quiesce_flag
+                .store(!pending.is_empty(), Ordering::Release);
         }
-        let mut reg = self.escrow_registry.write();
-        reg.retain(|&tree, _| !v.tree_retired(tree));
-        if reg.is_empty() {
-            self.has_escrow.store(false, Ordering::Release);
+        if !dropped.is_empty() {
+            let mut pins = self.general_write_pins.write();
+            for tree in dropped {
+                if pins
+                    .get(tree)
+                    .is_some_and(|p| p.load(Ordering::Acquire) == 0)
+                {
+                    pins.remove(tree);
+                }
+            }
         }
     }
 
@@ -1142,6 +1186,9 @@ struct SwitchState {
     /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
     local_orders_epoch: u64,
+    /// Trees pinned by this connection's active transaction against concurrent escrow promotion
+    /// while a general write cursor is open; unpinned on [`Switch::end`] / [`Switch::drop`].
+    general_write_trees: SmallVec<[u64; 2]>,
 }
 
 impl SwitchState {
@@ -1346,7 +1393,14 @@ impl Drop for Switch {
             self.db.v.clock.leave_deferred_writer();
             self.db.wake_background_collect_if_due();
         }
-        let tx = std::mem::replace(&mut self.state.lock().tx, ActiveTx::None);
+        let (tx, pinned) = {
+            let mut state = self.state.lock();
+            (
+                std::mem::replace(&mut state.tx, ActiveTx::None),
+                std::mem::take(&mut state.general_write_trees),
+            )
+        };
+        self.storage.unpin_general_write_trees(&pinned);
         if let ActiveTx::ReadOnlySnap { slot, .. } = tx {
             self.db.v.clock.close_snapshot_slot(slot);
         }
@@ -2522,6 +2576,9 @@ impl Switch {
         let catalog_epoch = self.db.v.catalog_epoch();
         if !cursor.can_reuse_for(&self.db, tree, catalog_epoch) {
             return Ok(false);
+        }
+        if for_write {
+            self.prepare_general_write_tree(tree)?;
         }
         let access = {
             let mut state = self.state.lock();
@@ -3980,9 +4037,6 @@ impl Switch {
     /// `Ok(None)` when the connection is in a transaction, a schema change is under way or the
     /// snapshot can't be pinned or isn't safe under SSI: the caller reads statement by statement.
     pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
-        if self.storage.has_escrow.load(Ordering::Acquire) {
-            return Ok(None);
-        }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(None);
@@ -4076,6 +4130,16 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(FastRowidOutcome::Fallback),
+            },
+        };
+        if self.storage.tree_has_escrow(table_tree) {
+            return Ok(FastRowidOutcome::Fallback);
+        }
         let (outcome, _) = self.read_point_on_route_with_rowid(
             route,
             key,
@@ -4090,6 +4154,82 @@ impl Switch {
             }
         }
         Ok(outcome)
+    }
+
+    /// Runs a staged batch of integer point lookups for `keys` directly on `burst`'s already-pinned
+    /// lock-free snapshot with zero publish locks, zero redo flushes, and zero per-batch snapshot
+    /// pinning (`AC-NS.2.1`, `T-T1.3.1`). Returns [`BatchPointOutcome::Fallback`] if `burst` does
+    /// not match this connection/schema/state, if `table_tree` has active/quiesced escrow columns,
+    /// or if the route trees cannot be pinned at `burst.snap`.
+    pub(crate) fn read_rowid_point_batch_in_burst(
+        &self,
+        burst: &ReadBurstGuard<'_>,
+        route: PointLookupRoute,
+        schema_cookie: u32,
+        keys: &[i64],
+        cache: &mut FastRowidCache,
+        row_buf: &mut Vec<u8>,
+        is_interrupted: &dyn Fn() -> bool,
+        mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+    ) -> Result<BatchPointOutcome> {
+        if !std::ptr::eq(burst.switch, self)
+            || schema_cookie != burst.schema_cookie_at_pin
+            || self.state.fast_flags() != (true, burst.pinned_ssi)
+            || self.sync_mode() != burst.pinned_mode
+            || self.last_commit_ts() != burst.pinned_commit_ts
+            || (burst.pinned_mode != SyncMode::Off
+                && self.owes.load(Ordering::Acquire) > burst.snap.start)
+            || self.last_read_snapshot_ts() > burst.snap.start
+            || self.last_dependency_ts() > burst.snap.start
+        {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(BatchPointOutcome::Fallback),
+            },
+        };
+        if self.storage.tree_has_escrow(table_tree) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        if !self.ensure_route_trees(route, &burst.snap, cache) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        if keys.is_empty() {
+            return Ok(BatchPointOutcome::Served { found: 0 });
+        }
+        let mut recorded_served = false;
+        let found = self.read_point_batch_on_route(
+            BatchExecCtx {
+                route,
+                keys,
+                snap: &burst.snap,
+                track: None,
+                ssi_seq_before: burst.ssi_seq_before,
+                is_interrupted,
+            },
+            cache,
+            row_buf,
+            |key_idx, key, rowid, record_bytes| {
+                if !recorded_served {
+                    recorded_served = true;
+                    burst.served.store(true, Ordering::Relaxed);
+                    if burst.pinned_mode == SyncMode::Off {
+                        self.db.record_unflushed_external(burst.snap.start);
+                    }
+                }
+                on_row(key_idx, key, rowid, record_bytes)
+            },
+        )?;
+        if !recorded_served {
+            burst.served.store(true, Ordering::Relaxed);
+            if burst.pinned_mode == SyncMode::Off {
+                self.db.record_unflushed_external(burst.snap.start);
+            }
+        }
+        Ok(BatchPointOutcome::Served { found })
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -4137,6 +4277,9 @@ impl Switch {
         opening: Opening,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
+        if for_write {
+            self.prepare_general_write_tree(tree)?;
+        }
         let (order, access) = {
             let mut state = self.state.lock();
             let catalog_epoch = self.db.v.catalog_epoch();
@@ -4272,7 +4415,7 @@ impl Switch {
             .orders
             .write()
             .retain(|&tree, _| !self.db.v.tree_retired(tree));
-        self.storage.prune_retired_escrow(&self.db.v, &trees);
+        self.storage.prune_retired_escrow(&trees);
         Ok(())
     }
 
@@ -4343,6 +4486,7 @@ impl Switch {
     /// Removes every row of the tree at `root_page` in the connection's transaction: how many.
     pub fn clear(&self, root_page: i64, pager: Arc<Pager>) -> Result<u64> {
         let tree = tree_of(root_page)?;
+        self.prepare_general_write_tree(tree)?;
         let slot = self.storage.orders.read().get(&tree).cloned();
         let order = match slot.as_ref().and_then(|s| s.get()) {
             Some(order) => order.clone(),
@@ -4515,8 +4659,9 @@ impl Switch {
         let durable = mode == SyncMode::Full;
         let mut pending_durable_ts: Option<Ts> = None;
         let mut in_place_done: Option<Result<()>> = None;
-        let (made, dropped, mut gone, active_tx) = {
+        let (made, dropped, mut gone, active_tx, pinned_write_trees) = {
             let mut state = self.state.lock();
+            let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
             let clean_meta = state.made.is_empty()
                 && state.dropped.is_empty()
                 && state.undone.is_empty()
@@ -4531,6 +4676,7 @@ impl Switch {
                 {
                     state.tx = ActiveTx::None;
                     drop(state);
+                    self.storage.unpin_general_write_trees(&pinned_write_trees);
                     self.db.v.clock.close_snapshot_slot(slot);
                     // A durable snapshot closed by a rollback answers nothing: the refusal that
                     // rolled it back, if any, is recorded where it is returned (`Program::abort`).
@@ -4554,6 +4700,7 @@ impl Switch {
                             if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
                                 if let Some(txn) = slot_opt.as_mut() {
                                     if txn.wrote() && txn.can_recycle_in_place() {
+                                        let escrow_deltas = txn.escrow_reservation_count();
                                         let durability = match mode {
                                             SyncMode::Full => {
                                                 super::durable::CommitDurability::GroupFlusher
@@ -4576,6 +4723,13 @@ impl Switch {
                                         };
                                         match res {
                                             Ok((ts, _)) => {
+                                                if escrow_deltas > 0 {
+                                                    self.storage.escrow_hits.fetch_add(
+                                                        u64::try_from(escrow_deltas)
+                                                            .unwrap_or(u64::MAX),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                }
                                                 self.committed(ts);
                                                 match durability {
                                                 super::durable::CommitDurability::GroupFlusher => {
@@ -4617,16 +4771,40 @@ impl Switch {
                                         SpareTxn::Empty(s)
                                     });
                             }
-                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::None)
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                ActiveTx::None,
+                                pinned_write_trees,
+                            )
                         } else {
-                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::Txn(s))
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                ActiveTx::Txn(s),
+                                pinned_write_trees,
+                            )
                         }
                     } else {
-                        (Vec::new(), Vec::new(), Vec::new(), prev_tx)
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            prev_tx,
+                            pinned_write_trees,
+                        )
                     }
                 } else {
                     let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    (Vec::new(), Vec::new(), Vec::new(), active_tx)
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        active_tx,
+                        pinned_write_trees,
+                    )
                 }
             } else {
                 state.statements.clear();
@@ -4635,7 +4813,7 @@ impl Switch {
                 let dropped = std::mem::take(&mut state.dropped);
                 let gone = std::mem::take(&mut state.undone);
                 let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                (made, dropped, gone, active_tx)
+                (made, dropped, gone, active_tx, pinned_write_trees)
             }
         };
         let (shared, read_snap_ended) = match active_tx {
@@ -4658,6 +4836,7 @@ impl Switch {
                 {
                     if let Some(txn) = slot_opt.as_mut() {
                         if txn.wrote() && txn.can_recycle_in_place() {
+                            let escrow_deltas = txn.escrow_reservation_count();
                             let durability = match mode {
                                 SyncMode::Full => super::durable::CommitDurability::GroupFlusher,
                                 SyncMode::Deferred => super::durable::CommitDurability::Deferred,
@@ -4674,6 +4853,12 @@ impl Switch {
                             };
                             match res {
                                 Ok((ts, _)) => {
+                                    if escrow_deltas > 0 {
+                                        self.storage.escrow_hits.fetch_add(
+                                            u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                     self.committed(ts);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
@@ -4753,6 +4938,7 @@ impl Switch {
                         };
                         match unwritten {
                             Ok((Some(txn), _)) => {
+                                let escrow_deltas = txn.escrow_reservation_count();
                                 let durability = match mode {
                                     SyncMode::Full if with.is_none() => {
                                         super::durable::CommitDurability::GroupFlusher
@@ -4769,6 +4955,12 @@ impl Switch {
                                         txn, &mut d, durability, with,
                                     )
                                     .map(|(ts, _, scratch)| {
+                                        if escrow_deltas > 0 {
+                                            self.storage.escrow_hits.fetch_add(
+                                                u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
                                         returned_scratch = scratch;
                                         self.committed(ts);
                                         match durability {
@@ -4832,6 +5024,10 @@ impl Switch {
             gone.extend(dropped);
         }
         let dropping = self.drop_now(gone);
+        self.storage.unpin_general_write_trees(&pinned_write_trees);
+        if self.storage.pending_quiesce_flag.load(Ordering::Acquire) {
+            self.drain_pending_escrow_quiesces();
+        }
         ended?;
         dropping?;
         if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
@@ -4855,16 +5051,15 @@ impl Switch {
         Ok(None)
     }
 
-    /// Lock-free check of whether any row/column on this storage has been registered for
-    /// transactional escrow (`docs/design/engine.md §16.8`).
+    /// Lock-free check of whether any row/column on this storage has active or quiesced
+    /// transactional escrow entries (`docs/design/engine.md §16.8`).
     #[inline]
     pub(crate) fn has_active_escrow(&self) -> bool {
-        self.storage.has_escrow.load(Ordering::Acquire)
+        self.db.v.has_escrow()
     }
 
-    /// Reads any registered escrow column overrides for `(tree, rowid)` at `snap_start` (plus own
-    /// uncommitted escrow deltas when `txn` is `Some`). Snapshots predating a slot's registration
-    /// (`history.floor`) skip that override because the B-link MVCC chain holds the exact value.
+    /// Reads any active or pre-quiesce escrow column overrides for `(tree, rowid)` at `snap_start`
+    /// (plus own uncommitted escrow deltas when `txn` is `Some`).
     fn escrow_overrides_for_row(
         &self,
         tree: u64,
@@ -4873,52 +5068,16 @@ impl Switch {
         txn: Option<&mut Txn>,
         is_postgres: bool,
     ) -> Result<SmallVec<[(u16, i64); 2]>> {
-        let cols: SmallVec<[(u16, Ts, IntDomain); 2]> = {
-            let reg = self.storage.escrow_registry.read();
-            match reg.get(&tree).and_then(|rows| rows.get(&rowid)) {
-                Some(entries) => entries.clone(),
-                None => return Ok(SmallVec::new()),
-            }
-        };
         let rowid8 = rowid_key(rowid);
-        let mut out: SmallVec<[(u16, i64); 2]> = SmallVec::new();
-        match txn {
-            Some(txn) => {
-                for (col_idx, _, domain) in cols {
-                    match self.db.v.escrow_value(txn, tree, &rowid8, col_idx) {
-                        Ok(val) => out.push((col_idx, val)),
-                        Err(LimboError::InvalidArgument(_)) => {
-                            if txn.tracks_reads() {
-                                self.db.v.keep_point(txn, tree, &rowid8)?;
-                            }
-                        }
-                        Err(LimboError::IntegerOverflow) if is_postgres => {
-                            return Err(PgIntDomain::from_escrow_domain(domain).overflow_error());
-                        }
-                        Err(err) => return Err(err),
-                    }
+        self.db
+            .v
+            .escrow_overrides_for_snapshot(tree, &rowid8, snap_start, txn, |domain| {
+                if is_postgres {
+                    PgIntDomain::from_escrow_domain(domain).overflow_error()
+                } else {
+                    LimboError::IntegerOverflow
                 }
-            }
-            None => {
-                let Some(table) = self.db.v.escrow_table() else {
-                    return Ok(out);
-                };
-                for (col_idx, _, domain) in cols {
-                    let Some(slot_id) = self.db.v.escrow_column_for(tree, &rowid8, col_idx) else {
-                        continue;
-                    };
-                    match table.slot(slot_id)?.value_at(snap_start) {
-                        Ok(val) => out.push((col_idx, val)),
-                        Err(LimboError::InvalidArgument(_)) => {}
-                        Err(LimboError::IntegerOverflow) if is_postgres => {
-                            return Err(PgIntDomain::from_escrow_domain(domain).overflow_error());
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-        }
-        Ok(out)
+            })
     }
 
     /// Reads an escrowed column value for the connection's currently active transaction or
@@ -4931,16 +5090,9 @@ impl Switch {
         col_idx: u16,
         is_postgres: bool,
     ) -> Result<Option<i64>> {
-        let domain = {
-            let reg = self.storage.escrow_registry.read();
-            let Some(entries) = reg.get(&tree).and_then(|rows| rows.get(&rowid)) else {
-                return Ok(None);
-            };
-            let Some(&(_, _, domain)) = entries.iter().find(|&&(c, _, _)| c == col_idx) else {
-                return Ok(None);
-            };
-            domain
-        };
+        if !self.db.v.tree_has_escrow(tree) {
+            return Ok(None);
+        }
         let active = {
             let state = self.state.lock();
             match &state.tx {
@@ -4950,59 +5102,169 @@ impl Switch {
             }
         };
         let rowid8 = rowid_key(rowid);
+        let on_overflow = |domain| {
+            if is_postgres {
+                PgIntDomain::from_escrow_domain(domain).overflow_error()
+            } else {
+                LimboError::IntegerOverflow
+            }
+        };
         match active {
             ActiveEscrowRead::Txn(shared) => {
                 let mut guard = shared.lock();
                 let Some(txn) = guard.as_mut() else {
                     return Ok(None);
                 };
-                match self.db.v.escrow_value(txn, tree, &rowid8, col_idx) {
-                    Ok(val) => Ok(Some(val)),
-                    Err(LimboError::InvalidArgument(_)) => {
-                        if txn.tracks_reads() {
-                            self.db.v.keep_point(txn, tree, &rowid8)?;
-                        }
-                        Ok(None)
-                    }
-                    Err(LimboError::IntegerOverflow) if is_postgres => {
-                        Err(PgIntDomain::from_escrow_domain(domain).overflow_error())
-                    }
-                    Err(err) => Err(err),
-                }
+                let start = txn.snapshot().start;
+                self.db.v.escrow_column_override_at(
+                    tree,
+                    &rowid8,
+                    col_idx,
+                    start,
+                    Some(txn),
+                    on_overflow,
+                )
+            }
+            ActiveEscrowRead::Snap(start) => self.db.v.escrow_column_override_at(
+                tree,
+                &rowid8,
+                col_idx,
+                start,
+                None,
+                on_overflow,
+            ),
+        }
+    }
+
+    /// Reads all active or pre-quiesce escrow column overrides for `(tree, rowid)` in the
+    /// connection's current transaction or read-only snapshot (used by the VDBE's cold
+    /// `Insn::RowData` overlay so xfer-style `INSERT ... SELECT *` copies exact escrow values).
+    pub(crate) fn read_escrow_overrides_current(
+        &self,
+        tree: u64,
+        rowid: i64,
+        is_postgres: bool,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        if !self.db.v.tree_has_escrow(tree) {
+            return Ok(SmallVec::new());
+        }
+        let active = {
+            let state = self.state.lock();
+            match &state.tx {
+                ActiveTx::Txn(shared) => ActiveEscrowRead::Txn(shared.clone()),
+                ActiveTx::ReadOnlySnap { snap, .. } => ActiveEscrowRead::Snap(snap.start),
+                ActiveTx::None => return Ok(SmallVec::new()),
+            }
+        };
+        match active {
+            ActiveEscrowRead::Txn(shared) => {
+                let mut guard = shared.lock();
+                let Some(txn) = guard.as_mut() else {
+                    return Ok(SmallVec::new());
+                };
+                let start = txn.snapshot().start;
+                self.escrow_overrides_for_row(tree, rowid, start, Some(txn), is_postgres)
             }
             ActiveEscrowRead::Snap(start) => {
-                let Some(slot_id) = self.db.v.escrow_column_for(tree, &rowid8, col_idx) else {
-                    return Ok(None);
-                };
-                let Some(table) = self.db.v.escrow_table() else {
-                    return Ok(None);
-                };
-                match table.slot(slot_id)?.value_at(start) {
-                    Ok(val) => Ok(Some(val)),
-                    Err(LimboError::InvalidArgument(_)) => Ok(None),
-                    Err(LimboError::IntegerOverflow) if is_postgres => {
-                        Err(PgIntDomain::from_escrow_domain(domain).overflow_error())
-                    }
-                    Err(err) => Err(err),
-                }
+                self.escrow_overrides_for_row(tree, rowid, start, None, is_postgres)
             }
         }
     }
 
     fn escrow_registered_at(&self, tree: u64, rowid: i64, col_idx: u16) -> Option<Ts> {
-        let reg = self.storage.escrow_registry.read();
-        reg.get(&tree)
-            .and_then(|rows| rows.get(&rowid))
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|&&(c, _, _)| c == col_idx)
-                    .map(|&(_, reg_at, _)| reg_at)
-            })
+        let rowid8 = rowid_key(rowid);
+        self.db.v.escrow_registered_at(tree, &rowid8, col_idx)
     }
 
-    /// Lazily enables escrow and registers `(tree, rowid, col_idx)` with `domain` when no
-    /// `COLUMNAR` copy exists (`durable.rs:whole_from_redo` requires `kept == 0`).
+    fn pin_general_write_tree_for_txn(&self, tree: u64) -> bool {
+        let mut state = self.state.lock();
+        if state.general_write_trees.contains(&tree) {
+            return false;
+        }
+        self.storage.pin_general_write_tree(tree);
+        state.general_write_trees.push(tree);
+        true
+    }
+
+    fn unpin_newly_pinned_write_tree(&self, tree: u64, newly_pinned: bool) {
+        if !newly_pinned {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(pos) = state.general_write_trees.iter().position(|&t| t == tree) {
+            state.general_write_trees.remove(pos);
+            drop(state);
+            self.storage.unpin_general_write_tree(tree);
+        }
+    }
+
+    /// Pins `tree` against concurrent escrow promotion for this transaction and quiesces any
+    /// active escrowed rows on `tree` before opening a general VDBE write cursor or `clear`.
+    fn prepare_general_write_tree(&self, tree: u64) -> Result<()> {
+        if self.db.v.escrow_table().is_none() {
+            return Ok(());
+        }
+        let newly_pinned = self.pin_general_write_tree_for_txn(tree);
+        if !self.db.v.tree_has_active_escrow(tree) {
+            return Ok(());
+        }
+        let res = {
+            let _trans = self.storage.escrow_transition.lock();
+            let mut d = self.d.lock();
+            self.db.quiesce_escrow_tree(&mut d, tree)
+        };
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.unpin_newly_pinned_write_tree(tree, newly_pinned);
+                if matches!(err, LimboError::WriteWriteConflict) && self.own_txn_holds_escrow() {
+                    self.storage.queue_pending_quiesce(tree);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn own_txn_holds_escrow(&self) -> bool {
+        let shared = {
+            let state = self.state.lock();
+            state.shared_txn().cloned()
+        };
+        shared
+            .as_ref()
+            .is_some_and(|s| s.lock().as_ref().is_some_and(Txn::holds_escrow))
+    }
+
+    /// Quiesces a single active escrowed row `(tree, rowid)` before a direct `PointUpdate`,
+    /// `PointDelete`, or `PointInsert`.
+    fn quiesce_escrow_row_for_write(
+        &self,
+        tree: u64,
+        rowid: i64,
+        own_holds_escrow: bool,
+    ) -> Result<()> {
+        let rowid8 = rowid_key(rowid);
+        if !self.db.v.row_has_active_escrow(tree, &rowid8) {
+            return Ok(());
+        }
+        let res = {
+            let _trans = self.storage.escrow_transition.lock();
+            let mut d = self.d.lock();
+            self.db.quiesce_escrow_row(&mut d, tree, &rowid8)
+        };
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if matches!(err, LimboError::WriteWriteConflict) && own_holds_escrow {
+                    self.storage.queue_pending_quiesce(tree);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Lazily enables escrow and registers `(tree, rowid, col_idx)` with `domain` when `tree`
+    /// has no kept `COLUMNAR` feed and no active general write cursor.
     fn try_register_escrow_slot(
         &self,
         tree: u64,
@@ -5010,10 +5272,14 @@ impl Switch {
         col_idx: u16,
         domain: IntDomain,
     ) -> Result<EscrowRegOutcome> {
-        if self.storage.copy_counts().kept > 0 {
+        if self.db.has_column_feed(tree) {
             return Ok(EscrowRegOutcome::Declined);
         }
         if self.storage.ensure_escrow_enabled().is_none() {
+            return Ok(EscrowRegOutcome::Declined);
+        }
+        let _trans = self.storage.escrow_transition.lock();
+        if self.db.has_column_feed(tree) || self.storage.is_general_write_pinned(tree) {
             return Ok(EscrowRegOutcome::Declined);
         }
         let rowid8 = rowid_key(rowid);
@@ -5023,10 +5289,8 @@ impl Switch {
             .escrow_column_for(tree, &rowid8, col_idx)
             .is_some()
         {
-            if self.escrow_registered_at(tree, rowid, col_idx).is_none() {
-                let reg_at = self.db.v.clock.published();
-                self.storage
-                    .record_escrow_column(tree, rowid, col_idx, reg_at, domain);
+            if let Some(reg_at) = self.db.v.escrow_registered_at(tree, &rowid8, col_idx) {
+                self.storage.note_escrow_registered_at(reg_at);
             }
             return Ok(EscrowRegOutcome::Registered);
         }
@@ -5037,9 +5301,20 @@ impl Switch {
         };
         match registered {
             Ok(Some(_)) => {
-                let reg_at = self.db.v.clock.published();
-                self.storage
-                    .record_escrow_column(tree, rowid, col_idx, reg_at, domain);
+                // Dekker re-check: if a concurrent general write cursor pinned `tree` right before
+                // registration published `active_rows`, immediately quiesce so the cursor never
+                // observes an active escrow slot.
+                if self.storage.is_general_write_pinned(tree) {
+                    let mut d = self.d.lock();
+                    let _ = self.db.quiesce_escrow_row(&mut d, tree, &rowid8);
+                    return Ok(EscrowRegOutcome::Declined);
+                }
+                let reg_at = self
+                    .db
+                    .v
+                    .escrow_registered_at(tree, &rowid8, col_idx)
+                    .unwrap_or_else(|| self.db.v.clock.published());
+                self.storage.note_escrow_registered_at(reg_at);
                 Ok(EscrowRegOutcome::Registered)
             }
             Err(LimboError::WriteWriteConflict) => Ok(EscrowRegOutcome::OpenWriter),
@@ -5053,6 +5328,34 @@ impl Switch {
         }
     }
 
+    fn drain_pending_escrow_quiesces(&self) {
+        let drained = {
+            let mut pending = self.storage.pending_quiesce.lock();
+            self.storage
+                .pending_quiesce_flag
+                .store(false, Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for tree in drained {
+            if !self.db.v.tree_has_active_escrow(tree) {
+                continue;
+            }
+            let _trans = self.storage.escrow_transition.lock();
+            let mut d = self.d.lock();
+            if matches!(
+                self.db.quiesce_escrow_tree(&mut d, tree),
+                Err(LimboError::WriteWriteConflict)
+            ) {
+                drop(d);
+                drop(_trans);
+                self.storage.queue_pending_quiesce(tree);
+            }
+        }
+    }
+
     fn drain_pending_escrow_promotions(&self) {
         let drained = {
             let mut pending = self.storage.pending_escrow.lock();
@@ -5061,7 +5364,7 @@ impl Switch {
                 .store(false, Ordering::Release);
             std::mem::take(&mut *pending)
         };
-        if drained.is_empty() || self.storage.copy_counts().kept > 0 {
+        if drained.is_empty() {
             return;
         }
         for promo in drained {
@@ -5314,10 +5617,7 @@ impl Switch {
             .v
             .escrow_add(txn, table_tree, &rowid8, plan.target_col_idx, delta)
         {
-            Ok(()) => {
-                self.storage.escrow_hits.fetch_add(1, Ordering::Relaxed);
-                Ok(1)
-            }
+            Ok(()) => Ok(1),
             Err(LimboError::Constraint(_)) => {
                 let cur = self
                     .db
@@ -5789,7 +6089,7 @@ impl Switch {
         };
         let step_result = {
             let mut guard = prep.shared.lock();
-            let Some(txn) = guard.as_mut() else {
+            let Some(mut txn) = guard.as_mut() else {
                 drop(guard);
                 self.rollback_direct_write_for_fallback(&prep)?;
                 return Ok(DirectWriteOutcome::Fallback);
@@ -5802,18 +6102,49 @@ impl Switch {
                     table_tree, rowid, ..
                 } => {
                     let rowid8 = rowid_key(rowid);
-                    if self.storage.tree_has_escrow(table_tree) {
-                        if let Err(err) = self.db.v.refuse_escrowed_write(table_tree, &rowid8) {
-                            drop(d);
-                            drop(guard);
+                    if self.db.v.escrow_table().is_some()
+                        && self.db.v.row_has_active_escrow(table_tree, &rowid8)
+                    {
+                        let own_holds_escrow = txn.holds_escrow();
+                        drop(d);
+                        drop(guard);
+                        let _ = self.pin_general_write_tree_for_txn(table_tree);
+                        if let Err(err) =
+                            self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
+                        {
                             self.rollback_direct_write_after_error(
                                 &prep,
                                 opts.in_txn,
-                                false,
-                                "execute_direct_point_update_escrow_refuse",
+                                matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_point_update_escrow_quiesce",
                             );
                             return Err(err);
                         }
+                        guard = prep.shared.lock();
+                        let Some(txn_ref) = guard.as_mut() else {
+                            drop(guard);
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        };
+                        if !opts.in_txn || prep.is_read_committed {
+                            if let Err(err) = self.db.v.clock.renew(txn_ref) {
+                                drop(guard);
+                                self.rollback_direct_write_after_error(
+                                    &prep,
+                                    opts.in_txn,
+                                    true,
+                                    "execute_direct_point_update_renew",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        txn = txn_ref;
+                        d = self.d.lock();
                     }
                     let existing = match self.db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
                         Ok(row) => row,
@@ -5976,6 +6307,17 @@ impl Switch {
                                             record.get_payload(),
                                         ) {
                                             Ok(_) => SimpleWriteStep::Done(1, None),
+                                            Err(LimboError::InvalidArgument(_))
+                                                if self
+                                                    .db
+                                                    .v
+                                                    .row_has_active_escrow(table_tree, &rowid8) =>
+                                            {
+                                                SimpleWriteStep::Error {
+                                                    err: LimboError::WriteWriteConflict,
+                                                    rollback_whole_txn: true,
+                                                }
+                                            }
                                             Err(err) => SimpleWriteStep::Error {
                                                 rollback_whole_txn: matches!(
                                                     err,
@@ -6018,7 +6360,7 @@ impl Switch {
         };
         let step_result = {
             let mut guard = prep.shared.lock();
-            let Some(txn) = guard.as_mut() else {
+            let Some(mut txn) = guard.as_mut() else {
                 drop(guard);
                 self.rollback_direct_write_for_fallback(&prep)?;
                 return Ok(DirectWriteOutcome::Fallback);
@@ -6033,6 +6375,50 @@ impl Switch {
                     index_tree,
                 } => {
                     let rowid8 = rowid_key(rowid);
+                    if self.db.v.escrow_table().is_some()
+                        && self.db.v.row_has_active_escrow(table_tree, &rowid8)
+                    {
+                        let own_holds_escrow = txn.holds_escrow();
+                        drop(d);
+                        drop(guard);
+                        let _ = self.pin_general_write_tree_for_txn(table_tree);
+                        if let Err(err) =
+                            self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
+                        {
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                in_txn,
+                                matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_point_delete_escrow_quiesce",
+                            );
+                            return Err(err);
+                        }
+                        guard = prep.shared.lock();
+                        let Some(txn_ref) = guard.as_mut() else {
+                            drop(guard);
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        };
+                        if !in_txn || prep.is_read_committed {
+                            if let Err(err) = self.db.v.clock.renew(txn_ref) {
+                                drop(guard);
+                                self.rollback_direct_write_after_error(
+                                    &prep,
+                                    in_txn,
+                                    true,
+                                    "execute_direct_point_delete_renew",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        txn = txn_ref;
+                        d = self.d.lock();
+                    }
                     let removed_table = self.db.remove(&mut d, txn, table_tree, &rowid8);
                     match removed_table {
                         Ok(Some(_)) => {
@@ -6069,6 +6455,14 @@ impl Switch {
                                 }
                             }
                             SimpleWriteStep::Done(0, None)
+                        }
+                        Err(LimboError::InvalidArgument(_))
+                            if self.db.v.row_has_active_escrow(table_tree, &rowid8) =>
+                        {
+                            SimpleWriteStep::Error {
+                                err: LimboError::WriteWriteConflict,
+                                rollback_whole_txn: true,
+                            }
                         }
                         Err(err) => SimpleWriteStep::Error {
                             rollback_whole_txn: matches!(

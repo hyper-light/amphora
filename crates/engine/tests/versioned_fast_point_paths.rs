@@ -3136,3 +3136,218 @@ fn batch_point_lookup_enforces_query_timeout_per_wave() {
     }
     conn.set_query_timeout(Duration::ZERO);
 }
+
+/// W3-2-FIX (W3-WIRE-10M seam): sparse parameter queries (`WHERE id = ?2` / `$2`) MUST decline
+/// both `try_stream_point_batch_fast` and `try_stream_point_batch_fast_in_burst` (`Ok(None)`),
+/// and single-frame execution binding only parameter 1 must return 0 rows (never fabricate rows).
+#[test]
+fn sparse_parameter_index_declines_point_batch_fast_and_in_burst() {
+    for is_pg in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse_param.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = if is_pg {
+            OpenOptions::new(Arc::new(PostgresDialect::new()))
+        } else {
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true))
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let conn = connect(&db);
+        let pk = if is_pg {
+            "INT PRIMARY KEY"
+        } else {
+            "INTEGER PRIMARY KEY"
+        };
+        conn.execute(format!("CREATE TABLE t (id {pk}, v TEXT)"))
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+            .unwrap();
+
+        let sql = if is_pg {
+            "SELECT v FROM t WHERE id = $2"
+        } else {
+            "SELECT v FROM t WHERE id = ?2"
+        };
+        let mut stmt = conn.prepare(sql).unwrap();
+
+        // Warm schema cookie via one VDBE lookup with param 2 bound.
+        stmt.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(1))
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        stmt.reset().unwrap();
+
+        assert_eq!(
+            stmt.try_stream_point_batch_fast(&[1, 2, 3], |_, _, _| Ok(()))
+                .unwrap(),
+            None,
+            "is_pg={is_pg}: sparse ?2/$2 must decline try_stream_point_batch_fast"
+        );
+        let burst = conn.begin_read_burst().unwrap().unwrap();
+        assert_eq!(
+            stmt.try_stream_point_batch_fast_in_burst(&burst, &[1, 2, 3], |_, _, _| Ok(()))
+                .unwrap(),
+            None,
+            "is_pg={is_pg}: sparse ?2/$2 must decline try_stream_point_batch_fast_in_burst"
+        );
+        assert!(burst.finish().unwrap().is_none());
+
+        // Single-frame step with only parameter 1 bound (parameter 2 stays NULL) must return 0 rows.
+        stmt.clear_bindings();
+        stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(1))
+            .unwrap();
+        let empty = stmt.run_collect_rows().unwrap();
+        assert!(
+            empty.is_empty(),
+            "is_pg={is_pg}: binding only param 1 on WHERE id = ?2/$2 must return 0 rows, got {empty:?}"
+        );
+    }
+}
+
+/// W3-2-FIX (W3-WIRE-10M seam): `try_stream_point_batch_fast_in_burst` executes a 64-key AMAC
+/// batch directly on `burst`'s pinned durable snapshot with ZERO redo flushes and ZERO warm heap
+/// allocations even while an undurable deferred concurrent writer commit is in flight, across
+/// both SQLite (`Rowid`) and PostgreSQL (`UniqueIntBe8`), and declines invalid bursts cleanly.
+#[test]
+fn point_batch_fast_in_burst_lock_free_under_undurable_concurrent_writer() {
+    for is_pg in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("burst_batch.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = if is_pg {
+            OpenOptions::new(Arc::new(PostgresDialect::new()))
+        } else {
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true))
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let writer = connect(&db);
+        let reader = connect(&db);
+        let other = connect(&db);
+        let pk = if is_pg {
+            "INT PRIMARY KEY"
+        } else {
+            "INTEGER PRIMARY KEY"
+        };
+        writer
+            .execute(format!("CREATE TABLE kv (id {pk}, v INT NOT NULL)"))
+            .unwrap();
+        writer.execute("BEGIN").unwrap();
+        for id in 1..=128i64 {
+            writer
+                .execute(format!("INSERT INTO kv VALUES ({id}, {})", id * 10))
+                .unwrap();
+        }
+        writer.execute("COMMIT").unwrap();
+
+        let sql = if is_pg {
+            "SELECT v FROM kv WHERE id = $1"
+        } else {
+            "SELECT v FROM kv WHERE id = ?1"
+        };
+        let mut stmt = reader.prepare(sql).unwrap();
+        // Warm schema cookie + route cache + row buffer.
+        stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(1))
+            .unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap().len(), 1);
+        stmt.reset().unwrap();
+
+        // 64 keys: 48 hits + 16 misses interleaved, including key 1.
+        let keys: Vec<i64> = (0..64i64)
+            .map(|i| if i % 4 == 3 { 1000 + i } else { i * 2 + 1 })
+            .collect();
+        let expected: Vec<(usize, i64)> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &k)| (1..=128).contains(&k).then_some((idx, k * 10)))
+            .collect();
+
+        // Warm batch path once before measuring allocations.
+        {
+            let warm_burst = reader.begin_read_burst().unwrap().unwrap();
+            let served = stmt
+                .try_stream_point_batch_fast_in_burst(&warm_burst, &keys, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(served, Some(expected.len()));
+            assert!(warm_burst.finish().unwrap().is_none());
+        }
+
+        // Start an undurable deferred commit on `writer` modifying id=1 WITHOUT syncing!
+        writer.set_versioned_deferred_sync(true);
+        writer
+            .execute("UPDATE kv SET v = 999999 WHERE id = 1")
+            .unwrap();
+        let undurable_ts = writer.last_versioned_commit_ts();
+        assert!(undurable_ts > 0);
+
+        let storage = reader.versioned_storage().unwrap();
+        let flushes_before = storage.log_counters().flushes;
+
+        // Run 64-key batch on `reader`'s durable burst -> must see pre-undurable durable snapshot
+        // (`id=1 -> 10`, NOT `999999`), execute 0 redo flushes, and return `finish() == Ok(None)`.
+        let mut got: Vec<(usize, i64)> = Vec::with_capacity(expected.len());
+        let burst = reader.begin_read_burst().unwrap().unwrap();
+        let allocs = allocations_in(|| {
+            let served = stmt
+                .try_stream_point_batch_fast_in_burst(&burst, &keys, |k_idx, col_idx, val| {
+                    assert_eq!(col_idx, 0);
+                    let ValueRef::Numeric(Numeric::Integer(v)) = val else {
+                        panic!("expected integer value");
+                    };
+                    got.push((k_idx, v));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(served, Some(expected.len()));
+        });
+        assert_eq!(
+            storage.log_counters().flushes,
+            flushes_before,
+            "is_pg={is_pg}: burst batch must perform ZERO redo flushes under undurable writer"
+        );
+        assert!(
+            burst.finish().unwrap().is_none(),
+            "is_pg={is_pg}: durable burst batch must need no durability wait"
+        );
+        assert_eq!(
+            got, expected,
+            "is_pg={is_pg}: burst batch must return exact durable snapshot values in strict order"
+        );
+        assert_eq!(
+            allocs, 0,
+            "is_pg={is_pg}: warm burst batch must perform ZERO heap allocations"
+        );
+
+        // Negative guard: another connection's burst MUST decline (even on empty `&[]`).
+        let other_burst = other.begin_read_burst().unwrap().unwrap();
+        assert_eq!(
+            stmt.try_stream_point_batch_fast_in_burst(&other_burst, &keys, |_, _, _| Ok(()))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            stmt.try_stream_point_batch_fast_in_burst(&other_burst, &[], |_, _, _| Ok(()))
+                .unwrap(),
+            None
+        );
+        assert!(other_burst.finish().unwrap().is_none());
+
+        // Sync writer's deferred commit; a fresh burst now sees `id=1 -> 999999`.
+        storage.sync_through(undurable_ts).unwrap();
+        writer.set_versioned_deferred_sync(false);
+        let burst2 = reader.begin_read_burst().unwrap().unwrap();
+        let mut seen_key1 = None;
+        let served2 = stmt
+            .try_stream_point_batch_fast_in_burst(&burst2, &[1], |_, _, val| {
+                if let ValueRef::Numeric(Numeric::Integer(v)) = val {
+                    seen_key1 = Some(v);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(served2, Some(1));
+        assert_eq!(seen_key1, Some(999_999));
+        assert!(burst2.finish().unwrap().is_none());
+    }
+}

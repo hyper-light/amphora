@@ -2560,3 +2560,129 @@ fn drops_racing_collections_give_back_every_escrow_registration() {
     };
     assert_eq!(held_after(true), held_after(false));
 }
+
+/// W3-2-FIX (`P1`, §16.6): `Database::quiesce_escrow_row` / `quiesce_escrow_tree` refuse with
+/// retryable `WriteWriteConflict` while a transaction holds an open reservation, fold committed
+/// deltas into the B-link cell at `effective_ts` once idle (including net-zero `+25/-25` sequences),
+/// preserve pre-quiesce snapshot reads via `EscrowTree::quiesced`, allow subsequent general
+/// `put`/`lock`/`remove` and checkpoint + power-cut recovery, and reclaim 100% of quiesced budget
+/// bytes on `collect()` once old snapshots close.
+#[test]
+fn quiesce_escrow_row_preserves_snapshots_recovery_and_reclaims_budget() {
+    let disk: Arc<dyn Disk> = Arc::new(Simulated::new(910, 1).unwrap());
+    let db = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+
+    db.v.enable_escrow(4).unwrap();
+    db.v.collect(&mut d).unwrap();
+    let budget_baseline = db.v.budget_held();
+
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+
+    // Commit +10 -> 110, capture txn s_110; commit +25 -> 135, capture txn s_135; commit -25 -> 110 (net-zero!).
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(10))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+    let mut s_110 = db.begin().unwrap();
+
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(25))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+    let mut s_135 = db.begin().unwrap();
+
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(-25))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+
+    // Open in-flight holder reserving +5 -> both row and tree quiesce return WriteWriteConflict.
+    let mut holder = db.begin().unwrap();
+    db.v.escrow_add(&mut holder, 1, BRANCH, BBALANCE, plain(5))
+        .unwrap();
+    assert!(matches!(
+        db.quiesce_escrow_row(&mut d, 1, BRANCH),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    assert!(matches!(
+        db.quiesce_escrow_tree(&mut d, 1),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    db.commit(holder, &mut d, db.lane(), true).unwrap(); // committed = 115
+
+    // Now quiesce succeeds and unlocks general put / lock / remove.
+    assert!(db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+    assert!(!db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+
+    // Pre-quiesce snapshots STILL resolve exact historical escrow values!
+    assert_eq!(
+        db.v.escrow_value(&mut s_110, 1, BRANCH, BBALANCE).unwrap(),
+        110
+    );
+    assert_eq!(
+        db.v.escrow_value(&mut s_135, 1, BRANCH, BBALANCE).unwrap(),
+        135
+    );
+
+    // General lock + put now succeed on the quiesced row.
+    let mut w = db.begin().unwrap();
+    let seen = w.snapshot().start;
+    db.lock(&mut d, &mut w, 1, BRANCH, seen).unwrap();
+    let got_before = db.get(&mut d, &w.snapshot(), 1, BRANCH).unwrap().unwrap();
+    assert_eq!(
+        got_before,
+        branch_row(115),
+        "quiesce must materialize committed escrow value 115 into the B-link cell"
+    );
+    db.put(&mut d, &mut w, 1, BRANCH, &branch_row(777)).unwrap();
+    db.commit(w, &mut d, db.lane(), true).unwrap();
+
+    // Old snapshots STILL see 110 and 135 even after general put(777)!
+    assert_eq!(
+        db.v.escrow_value(&mut s_110, 1, BRANCH, BBALANCE).unwrap(),
+        110
+    );
+    assert_eq!(
+        db.v.escrow_value(&mut s_135, 1, BRANCH, BBALANCE).unwrap(),
+        135
+    );
+
+    // Close old snapshots and collect -> quiesced history & budget fully reclaimed.
+    db.abort(s_110, &mut d).unwrap();
+    db.abort(s_135, &mut d).unwrap();
+    db.v.collect(&mut d).unwrap();
+    assert!(!db.v.has_escrow());
+    assert!(
+        db.v.budget_held() <= budget_baseline,
+        "budget must not leak after quiesce + collect: held={} baseline={}",
+        db.v.budget_held(),
+        budget_baseline
+    );
+
+    // Checkpoint + simulated power-cut reopen recovers exact final value 777!
+    db.checkpoint().unwrap();
+    drop(db);
+    let reopened = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let snap = reopened.snapshot().unwrap();
+    assert_eq!(
+        reopened
+            .get(&mut Descender::new(), &snap, 1, BRANCH)
+            .unwrap(),
+        Some(branch_row(777))
+    );
+    reopened.v.clock.close(snap.start);
+}

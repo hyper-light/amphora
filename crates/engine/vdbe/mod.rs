@@ -2954,6 +2954,28 @@ impl PreparedProgram {
         self.readonly
     }
 
+    /// Whether any rowid table cursor in this compiled program targets a tree that currently has
+    /// active or quiesced escrow entries requiring per-row escrow overlays.
+    #[inline]
+    pub(crate) fn touches_escrowed_tree(
+        &self,
+        switch: &crate::storage::versioned::switch::Switch,
+    ) -> bool {
+        if !switch.has_active_escrow() {
+            return false;
+        }
+        let storage = switch.storage();
+        self.cursor_ref.iter().any(|(_, cursor_type)| {
+            let CursorType::BTreeTable(table) = cursor_type else {
+                return false;
+            };
+            if !table.has_rowid || table.root_page <= 0 {
+                return false;
+            }
+            u64::try_from(table.root_page).is_ok_and(|tree| storage.tree_has_escrow(tree))
+        })
+    }
+
     /// The bytes this compiled program holds on the heap: itself, its instruction array and the
     /// literal text and blob constants its instructions load, its cursor, result-column and plan
     /// lists, and its SQL text, each at its allocated capacity. A statement charging its cache's
@@ -3562,6 +3584,53 @@ impl Program {
                             }
                             execute::op_rewind(program, state, insn, pager)
                         }
+                        Insn::Last { cursor_id, .. } => {
+                            if let Some(switch) = program.connection.main_versioned() {
+                                if switch.has_active_escrow() {
+                                    mark_escrow_rewind_ineligible_for_jit(
+                                        program, state, switch, *cursor_id,
+                                    );
+                                }
+                            }
+                            execute::op_last(program, state, insn, pager)
+                        }
+                        Insn::SeekGE { cursor_id, .. } => {
+                            if let Some(switch) = program.connection.main_versioned() {
+                                if switch.has_active_escrow() {
+                                    mark_escrow_rewind_ineligible_for_jit(
+                                        program, state, switch, *cursor_id,
+                                    );
+                                }
+                            }
+                            insn.to_function()(program, state, insn, pager)
+                        }
+                        Insn::RowData { cursor_id, dest } => {
+                            let res = execute::op_row_data(program, state, insn, pager);
+                            if let Ok(InsnFunctionStepResult::Step) = &res {
+                                if let Some(switch) = program.connection.main_versioned() {
+                                    if switch.has_active_escrow() {
+                                        if let Err(err) = overlay_vdbe_escrow_row_data(
+                                            program, state, switch, *cursor_id, *dest,
+                                        ) {
+                                            match dispatch_cold(
+                                                program,
+                                                state,
+                                                pager,
+                                                waker,
+                                                Err(Box::new(err)),
+                                            ) {
+                                                Some(step) => return step,
+                                                None => continue 'io_check,
+                                            }
+                                        }
+                                    }
+                                }
+                                state.metrics.insn_executed =
+                                    state.metrics.insn_executed.wrapping_add(1);
+                                continue;
+                            }
+                            res
+                        }
                         Insn::Next { .. } => step_inline!(execute::op_next),
                         Insn::ResultRow { .. } => step_inline!(execute::op_result_row),
                         Insn::Column {
@@ -3748,6 +3817,73 @@ impl Program {
                     if let Some(reg) = state.registers.get_mut(dest) {
                         reg.set_int(val);
                     }
+                }
+                Ok(())
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn overlay_vdbe_escrow_row_data(
+                program: &Program,
+                state: &mut ProgramState,
+                switch: &crate::storage::versioned::switch::Switch,
+                cursor_id: usize,
+                dest: usize,
+            ) -> Result<()> {
+                let Some((_, CursorType::BTreeTable(table))) = program.cursor_ref.get(cursor_id)
+                else {
+                    return Ok(());
+                };
+                if !table.has_rowid || table.root_page <= 0 {
+                    return Ok(());
+                }
+                let Ok(tree) = u64::try_from(table.root_page) else {
+                    return Ok(());
+                };
+                if !switch.storage().tree_has_escrow(tree) {
+                    return Ok(());
+                }
+                let Some(cursor) = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut()) else {
+                    return Ok(());
+                };
+                let Cursor::Dyn(inner, ..) = cursor else {
+                    return Ok(());
+                };
+                let inner_any: &dyn std::any::Any = inner.as_ref();
+                if !inner_any.is::<crate::storage::versioned::cursor::VersionedCursor>() {
+                    return Ok(());
+                }
+                let Ok(IOResult::Done(Some(rowid))) = inner.rowid() else {
+                    return Ok(());
+                };
+                let is_postgres = program.connection.dialect().name() == "postgres";
+                let overrides = switch.read_escrow_overrides_current(tree, rowid, is_postgres)?;
+                if overrides.is_empty() {
+                    return Ok(());
+                }
+                let Some(reg) = state.registers.get_mut(dest) else {
+                    return Ok(());
+                };
+                let patched = match reg {
+                    Register::Record(record) => {
+                        let mut bytes = record.get_payload().to_vec();
+                        for (col_idx, val) in overrides {
+                            bytes =
+                                crate::storage::versioned::escrow_bamboo::patch_record_int_column(
+                                    &bytes,
+                                    col_idx,
+                                    |_| Ok(val),
+                                )?;
+                        }
+                        Some(bytes)
+                    }
+                    _ => None,
+                };
+                if let Some(bytes) = patched {
+                    let buf = reg.take_buf();
+                    let new_record = ImmutableRecord::copy_payload(&bytes, buf)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    reg.put_record_into_null_register(new_record);
                 }
                 Ok(())
             }

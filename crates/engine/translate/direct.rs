@@ -746,25 +746,81 @@ fn peel_parens(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// Parses a decimal integer literal text (handling SQLite `_` digit separators).
+/// When `direct_neg` is true, parses `"-{text}"` directly so `-9223372036854775808` yields
+/// `INTEGER` (`i64::MIN`), matching `translate::expr::translator::translate_unary_expr`.
+/// Hex literals (`0x...`) return `None` so VDBE enforces SQLite's exact hex-overflow rules.
+fn parse_decimal_numeric_i64(text: &str, direct_neg: bool) -> Option<i64> {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        return None;
+    }
+    let clean: std::borrow::Cow<'_, str> = if text.contains('_') {
+        std::borrow::Cow::Owned(text.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if direct_neg {
+        let mut neg = String::with_capacity(clean.len().saturating_add(1));
+        neg.push('-');
+        neg.push_str(&clean);
+        neg.parse::<i64>().ok()
+    } else {
+        clean.parse::<i64>().ok()
+    }
+}
+
+/// Parses a non-hex numeric literal text as `f64` (handling SQLite `_` digit separators).
+fn parse_decimal_numeric_f64(text: &str) -> Option<f64> {
+    if text.starts_with("0x") || text.starts_with("0X") {
+        return None;
+    }
+    let clean: std::borrow::Cow<'_, str> = if text.contains('_') {
+        std::borrow::Cow::Owned(text.replace('_', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    clean.parse::<f64>().ok()
+}
+
 /// Extracts an integer literal or bound parameter under unary `+`/`-` iteratively (zero recursion).
 fn extract_int_operand(expr: &Expr) -> Option<IntOperand> {
-    let mut negated = false;
+    let mut outer_neg_count = 0usize;
     let mut cur = peel_parens(expr);
     loop {
         match cur {
             Expr::Unary(UnaryOperator::Negative, inner) => {
-                negated = !negated;
+                // Direct `(-, Literal::Numeric)` (no intervening parens/unary) parses `"-{text}"`
+                // as a single signed literal, yielding `i64::MIN` for `-9223372036854775808`. Any
+                // outer unary `-` on `i64::MIN` overflows `i64` (SQLite promotes to REAL; PG
+                // errors), so decline to VDBE when `outer_neg_count > 0`.
+                if let Expr::Literal(Literal::Numeric(text)) = inner.as_ref() {
+                    let raw_neg = parse_decimal_numeric_i64(text, true)?;
+                    if raw_neg == i64::MIN && outer_neg_count > 0 {
+                        return None;
+                    }
+                    let v = if outer_neg_count % 2 == 1 {
+                        raw_neg.checked_neg()?
+                    } else {
+                        raw_neg
+                    };
+                    return Some(IntOperand::Const(v));
+                }
+                outer_neg_count = outer_neg_count.checked_add(1)?;
                 cur = peel_parens(inner);
             }
             Expr::Unary(UnaryOperator::Positive, inner) => {
                 cur = peel_parens(inner);
             }
             Expr::Literal(Literal::Numeric(text)) => {
-                let raw = text.parse::<i64>().ok()?;
-                let v = if negated { raw.checked_neg()? } else { raw };
+                let raw = parse_decimal_numeric_i64(text, false)?;
+                let v = if outer_neg_count % 2 == 1 {
+                    raw.checked_neg()?
+                } else {
+                    raw
+                };
                 return Some(IntOperand::Const(v));
             }
-            Expr::Variable(var) if !negated => {
+            Expr::Variable(var) if outer_neg_count == 0 => {
                 let idx = NonZero::new(usize::try_from(var.index.get()).ok()?)?;
                 return Some(IntOperand::Param(idx));
             }
@@ -775,33 +831,65 @@ fn extract_int_operand(expr: &Expr) -> Option<IntOperand> {
 
 /// Extracts a compile-time literal [`Value`] iteratively (zero recursion).
 fn extract_literal_value(expr: &Expr) -> Option<Value> {
-    let mut negated = false;
+    let mut outer_neg_count = 0usize;
     let mut cur = peel_parens(expr);
     loop {
         match cur {
             Expr::Unary(UnaryOperator::Negative, inner) => {
-                negated = !negated;
+                if let Expr::Literal(Literal::Numeric(text)) = inner.as_ref() {
+                    if let Some(raw_neg) = parse_decimal_numeric_i64(text, true) {
+                        if raw_neg == i64::MIN && outer_neg_count > 0 {
+                            return None;
+                        }
+                        let v = if outer_neg_count % 2 == 1 {
+                            raw_neg.checked_neg()?
+                        } else {
+                            raw_neg
+                        };
+                        return Some(Value::from_i64(v));
+                    }
+                    let raw_f = parse_decimal_numeric_f64(text)?;
+                    let v = if outer_neg_count % 2 == 0 {
+                        -raw_f
+                    } else {
+                        raw_f
+                    };
+                    return Some(Value::Numeric(Numeric::Float(NonNan::new(v)?)));
+                }
+                outer_neg_count = outer_neg_count.checked_add(1)?;
                 cur = peel_parens(inner);
             }
             Expr::Unary(UnaryOperator::Positive, inner) => {
                 cur = peel_parens(inner);
             }
-            Expr::Literal(Literal::Null) if !negated => return Some(Value::Null),
-            Expr::Literal(Literal::True) if !negated => return Some(Value::from_i64(1)),
-            Expr::Literal(Literal::False) if !negated => return Some(Value::from_i64(0)),
+            Expr::Literal(Literal::Null) if outer_neg_count == 0 => return Some(Value::Null),
+            Expr::Literal(Literal::True) if outer_neg_count == 0 => {
+                return Some(Value::from_i64(1))
+            }
+            Expr::Literal(Literal::False) if outer_neg_count == 0 => {
+                return Some(Value::from_i64(0));
+            }
             Expr::Literal(Literal::Numeric(text)) => {
-                if let Ok(raw) = text.parse::<i64>() {
-                    let v = if negated { raw.checked_neg()? } else { raw };
+                if let Some(raw) = parse_decimal_numeric_i64(text, false) {
+                    let v = if outer_neg_count % 2 == 1 {
+                        raw.checked_neg()?
+                    } else {
+                        raw
+                    };
                     return Some(Value::from_i64(v));
                 }
-                let raw_f = text.parse::<f64>().ok()?;
-                let v = if negated { -raw_f } else { raw_f };
+                let raw_f = parse_decimal_numeric_f64(text)?;
+                let v = if outer_neg_count % 2 == 1 {
+                    -raw_f
+                } else {
+                    raw_f
+                };
                 return Some(Value::Numeric(Numeric::Float(NonNan::new(v)?)));
             }
-            Expr::Literal(Literal::String(s)) if !negated => {
+            Expr::Literal(Literal::String(s)) if outer_neg_count == 0 => {
                 return Some(Value::build_text(sanitize_string(s)));
             }
-            Expr::Literal(Literal::Blob(hex)) if !negated => {
+            Expr::Literal(Literal::Blob(hex)) if outer_neg_count == 0 => {
                 let bytes = decode_hex_blob(hex)?;
                 return Some(Value::Blob(bytes));
             }

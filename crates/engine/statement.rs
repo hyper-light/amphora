@@ -1194,6 +1194,38 @@ impl Statement {
     pub fn try_stream_point_batch_fast<F>(
         &mut self,
         keys: &[i64],
+        visit_row: F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(usize, usize, ValueRef<'_>) -> Result<()>,
+    {
+        self.stream_point_batch_fast(None, keys, visit_row)
+    }
+
+    /// [`Statement::try_stream_point_batch_fast`] on `burst`'s pinned lock-free snapshot
+    /// ([`crate::Connection::begin_read_burst`]), with no snapshot pin, publish lock, or redo
+    /// flush of its own: returns `Ok(None)` when `burst` is another connection's, the statement
+    /// was compiled for another schema, the connection is not in autocommit, the statement does
+    /// not bind a single `?1`/`$1` key parameter, or the target table has active/quiesced escrow
+    /// entries. The streamed answers are the burst's to send only once
+    /// [`crate::storage::versioned::switch::ReadBurstGuard::finish`] succeeds and the commit it
+    /// returns, if any, is durable.
+    pub fn try_stream_point_batch_fast_in_burst<F>(
+        &mut self,
+        burst: &crate::storage::versioned::switch::ReadBurstGuard<'_>,
+        keys: &[i64],
+        visit_row: F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(usize, usize, ValueRef<'_>) -> Result<()>,
+    {
+        self.stream_point_batch_fast(Some(burst), keys, visit_row)
+    }
+
+    fn stream_point_batch_fast<F>(
+        &mut self,
+        burst: Option<&crate::storage::versioned::switch::ReadBurstGuard<'_>>,
+        keys: &[i64],
         mut visit_row: F,
     ) -> Result<Option<usize>>
     where
@@ -1213,6 +1245,9 @@ impl Statement {
         let Some(tx_mode) = self.fast_point_tx_mode() else {
             return Ok(None);
         };
+        if burst.is_some() && tx_mode != FastPointTxMode::Autocommit {
+            return Ok(None);
+        }
         let Some(plan) = self
             .program
             .direct_plan()
@@ -1220,10 +1255,12 @@ impl Statement {
         else {
             return Ok(None);
         };
-        if !matches!(plan.key, IntOperand::Param(_)) {
+        if !matches!(plan.key, IntOperand::Param(idx) if idx.get() == 1)
+            || self.parameters_count() != 1
+        {
             return Ok(None);
         }
-        if keys.is_empty() {
+        if burst.is_none() && keys.is_empty() {
             return Ok(Some(0));
         }
         let query_deadline = self
@@ -1267,28 +1304,44 @@ impl Statement {
             conn.is_interrupted()
                 || query_deadline.is_some_and(|deadline| io.current_time_monotonic() >= deadline)
         };
-        let read = switch.read_rowid_point_batch_fast(
-            FastBatchSpec {
-                in_txn,
+        let read = match burst {
+            Some(burst) => switch.read_rowid_point_batch_in_burst(
+                burst,
                 route,
                 schema_cookie,
                 keys,
-            },
-            cache,
-            row_buf,
-            &is_interrupted,
-            |_opened_txn| {
-                if needs_begin_read {
-                    conn.set_tx_state(TransactionState::Read);
-                    txn_state_committed = true;
-                }
-            },
-            |key_idx, key, rowid, record_bytes| {
-                plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
-                    visit_row(key_idx, col_idx, val)
-                })
-            },
-        );
+                cache,
+                row_buf,
+                &is_interrupted,
+                |key_idx, key, rowid, record_bytes| {
+                    plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
+                        visit_row(key_idx, col_idx, val)
+                    })
+                },
+            ),
+            None => switch.read_rowid_point_batch_fast(
+                FastBatchSpec {
+                    in_txn,
+                    route,
+                    schema_cookie,
+                    keys,
+                },
+                cache,
+                row_buf,
+                &is_interrupted,
+                |_opened_txn| {
+                    if needs_begin_read {
+                        conn.set_tx_state(TransactionState::Read);
+                        txn_state_committed = true;
+                    }
+                },
+                |key_idx, key, rowid, record_bytes| {
+                    plan.visit_row(key, rowid, record_bytes, |col_idx, val| {
+                        visit_row(key_idx, col_idx, val)
+                    })
+                },
+            ),
+        };
         if self.program.connection.is_interrupted() {
             if began_pager_read && !txn_state_committed {
                 self.pager.end_read_tx();
@@ -2134,7 +2187,7 @@ impl Statement {
                     .program
                     .connection
                     .main_versioned()
-                    .is_some_and(|s| s.has_active_escrow());
+                    .is_some_and(|s| self.program.touches_escrowed_tree(s));
             if !self
                 .program
                 .prepare_context
@@ -4724,6 +4777,71 @@ mod tests {
             stmt.query_timeout(),
             Some(std::time::Duration::ZERO),
             "a declined run keeps its override"
+        );
+    }
+
+    /// W3-2-FIX (`P4`): `leaf_batch_plan` is gated strictly per escrowed tree
+    /// (`PreparedProgram::touches_escrowed_tree`), NOT database-wide: promoting an escrow column
+    /// on `acct` strips `leaf_batch_plan` only for scans touching `acct`, while scans of an
+    /// unrelated table `plain` keep their `leaf_batch_plan` intact.
+    #[test]
+    fn rowid_point_lookup_leaf_batch_gating_is_per_escrowed_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("per_tree_leaf_batch.db");
+        let io = Arc::new(crate::PlatformIO::new().unwrap());
+        let db = crate::Database::open(
+            io,
+            path.to_str().unwrap(),
+            crate::OpenOptions::new(Arc::new(crate::SqliteDialect))
+                .db_opts(crate::DatabaseOpts::new().with_without_rowid(true)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+            .unwrap();
+        conn.execute("CREATE TABLE plain (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
+        conn.execute("INSERT INTO plain VALUES (1, 10), (2, 20)")
+            .unwrap();
+
+        let switch = conn.main_versioned().unwrap();
+        let acct_root = conn
+            .schema
+            .read()
+            .get_btree_table("acct")
+            .unwrap()
+            .root_page;
+        let acct_tree = u64::try_from(acct_root).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let db_v = storage.db();
+        db_v.v.enable_escrow(8).unwrap();
+        let rowid1 = 1i64.to_be_bytes();
+        db_v.register_escrow_column(
+            &mut crate::storage::versioned::blink::Descender::new(),
+            acct_tree,
+            &rowid1,
+            1,
+            crate::storage::versioned::escrow_bamboo::IntDomain::Int8,
+        )
+        .unwrap()
+        .unwrap();
+
+        let stmt_acct = conn.prepare("SELECT SUM(bal) FROM acct").unwrap();
+        let stmt_plain = conn.prepare("SELECT SUM(v) FROM plain").unwrap();
+        assert!(
+            stmt_acct.program.touches_escrowed_tree(switch),
+            "query touching escrowed `acct` must report touches_escrowed_tree == true"
+        );
+        assert!(
+            stmt_acct.program.leaf_batch_plan.is_none(),
+            "escrowed `acct` must have leaf_batch_plan suppressed"
+        );
+        assert!(
+            !stmt_plain.program.touches_escrowed_tree(switch),
+            "query touching unrelated `plain` must report touches_escrowed_tree == false"
         );
     }
 }
