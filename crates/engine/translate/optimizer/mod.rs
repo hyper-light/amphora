@@ -1528,30 +1528,52 @@ fn apply_select_table_plan(
     )?;
     // When an inner hash-join build table receives an RPT+ lookahead filter, materialize its
     // filtered rowids so `star::emit_builds`/`star::emit_probes` prune rows BEFORE `HashBuild`.
+    // Restrict to the leading probe loop (`join_order[0]`) with a plain table-scan build input
+    // and no bushy `build_group` so `select.rs` emits pure `RowidOnly` materialization and never
+    // absorbs prior loops into a multi-table `KeyPayload` prefix.
     // Diamond/COLT plans probe RPT+ directly inside each build scan without ephemeral copies.
     if !applied_diamond
         && allow_build_materialization
         && !plan.table_references.predicate_transfer().is_empty()
     {
-        let probe_targets: Vec<bool> = (0..plan.table_references.joined_tables().len())
-            .map(|idx| {
-                plan.table_references
-                    .predicate_transfer()
-                    .probes_for(idx)
-                    .is_some()
-            })
-            .collect();
-        for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
-            if let Operation::HashJoin(ref mut hj) = joined_table.op {
-                if hj.join_type == HashJoinType::Inner
-                    && !hj.materialize_build_input
-                    && hj.diamond_plan.is_none()
-                    && probe_targets
-                        .get(hj.build_table_idx)
-                        .copied()
-                        .unwrap_or(false)
-                {
-                    hj.materialize_build_input = true;
+        let first_loop_idx = plan.join_order.first().map(|m| m.original_idx);
+        let has_bushy_build_group = plan
+            .table_references
+            .joined_tables()
+            .iter()
+            .any(|t| matches!(&t.op, Operation::HashJoin(hj) if !hj.build_group.is_empty()));
+        if !has_bushy_build_group {
+            let plain_scan_targets: Vec<bool> = plan
+                .table_references
+                .joined_tables()
+                .iter()
+                .enumerate()
+                .map(|(idx, table)| {
+                    matches!(
+                        &table.op,
+                        Operation::Scan(Scan::BTreeTable { index: None, .. })
+                    ) && !table.selected_index_stores_used_columns()
+                        && plan
+                            .table_references
+                            .predicate_transfer()
+                            .probes_for(idx)
+                            .is_some()
+                })
+                .collect();
+            for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
+                if let Operation::HashJoin(ref mut hj) = joined_table.op {
+                    if hj.join_type == HashJoinType::Inner
+                        && !hj.materialize_build_input
+                        && hj.build_group.is_empty()
+                        && hj.diamond_plan.is_none()
+                        && first_loop_idx == Some(hj.probe_table_idx)
+                        && plain_scan_targets
+                            .get(hj.build_table_idx)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        hj.materialize_build_input = true;
+                    }
                 }
             }
         }
