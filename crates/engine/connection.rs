@@ -1513,6 +1513,29 @@ struct BulkFallbackTarget<'a> {
     is_btree_table: bool,
 }
 
+/// How one attempt at a bulk-insert batch ended.
+enum BulkAttempt {
+    Done(crate::BulkInsertOutcome),
+    /// The run found its program compiled against a schema the connection no longer has, before
+    /// the program took the batch's rows, which are handed back.
+    Stale(crate::storage::bulk_insert::DirectRows),
+}
+
+/// Whether `schema` has a placeholder (negative) root that `mv_store` resolves to a page a
+/// checkpoint has materialized.
+fn has_resolvable_negative_root(schema: &Schema, mv_store: &crate::MvStore) -> bool {
+    let resolves = |root_page: i64| mv_store.resolve_root_page(root_page) != root_page;
+    schema
+        .tables
+        .values()
+        .any(|table| table.btree().is_some_and(|b| resolves(b.root_page)))
+        || schema
+            .indexes
+            .values()
+            .flatten()
+            .any(|index| resolves(index.root_page))
+}
+
 /// One batch for [`Connection::bulk_insert_rows`] or [`Connection::bulk_insert_flat_values`].
 enum BulkBatch<'r, R> {
     /// Rows the caller keeps: the fast path copies their values.
@@ -1589,25 +1612,18 @@ impl<R: AsRef<[Value]>> BulkBatch<'_, R> {
         }
     }
 
-    /// The batch's values end to end: rows are copied into `spare` when it has room, else into a
-    /// buffer of exactly their size; a flat batch is moved.
-    fn into_flat(self, spare: Vec<Value>, row_width: usize) -> Result<Vec<Value>> {
+    /// The batch's values end to end: rows are copied into a buffer of exactly their size; a flat
+    /// batch is moved.
+    fn into_flat(self, row_width: usize) -> Result<Vec<Value>> {
         match self {
             BulkBatch::Rows(rows) => {
                 let cells = rows
                     .len()
                     .checked_mul(row_width)
                     .ok_or(LimboError::OutOfMemory)?;
-                let mut flat = if spare.capacity() >= cells {
-                    spare
-                } else {
-                    drop(spare);
-                    let mut fresh = Vec::new();
-                    fresh
-                        .try_reserve_exact(cells)
-                        .map_err(|_| LimboError::OutOfMemory)?;
-                    fresh
-                };
+                let mut flat = Vec::new();
+                flat.try_reserve_exact(cells)
+                    .map_err(|_| LimboError::OutOfMemory)?;
                 for row in rows {
                     flat.extend(row.as_ref().iter().cloned());
                 }
@@ -4660,6 +4676,9 @@ impl Connection {
         crate::storage::bulk_insert::program_builds(self.skipping_id())
     }
 
+    /// Runs `batch`. A program the run found compiled against a stale schema (it refreshed the
+    /// connection's from the database's before taking the rows) is compiled once more from the
+    /// refreshed schema; a batch that finds the schema changed again is refused.
     fn bulk_insert_batch<R: AsRef<[Value]>>(
         self: &Arc<Connection>,
         table: &str,
@@ -4667,6 +4686,32 @@ impl Connection {
         batch: BulkBatch<'_, R>,
         opts: crate::BulkInsertOpts,
     ) -> Result<crate::BulkInsertOutcome> {
+        let rows = match self.bulk_insert_attempt(table, columns, batch, opts)? {
+            BulkAttempt::Done(outcome) => return Ok(outcome),
+            BulkAttempt::Stale(rows) => rows,
+        };
+        let Some(row_width) = std::num::NonZeroUsize::new(rows.row_width) else {
+            return Err(LimboError::InternalError(
+                "a bulk-insert program read rows of no width".into(),
+            ));
+        };
+        let again = BulkBatch::Flat {
+            row_width,
+            values: rows.values,
+        };
+        match self.bulk_insert_attempt::<&[Value]>(table, columns, again, opts)? {
+            BulkAttempt::Done(outcome) => Ok(outcome),
+            BulkAttempt::Stale(_) => Err(LimboError::SchemaUpdated),
+        }
+    }
+
+    fn bulk_insert_attempt<R: AsRef<[Value]>>(
+        self: &Arc<Connection>,
+        table: &str,
+        columns: Option<&[&str]>,
+        batch: BulkBatch<'_, R>,
+        opts: crate::BulkInsertOpts,
+    ) -> Result<BulkAttempt> {
         use crate::storage::bulk_insert::BulkEligibility;
 
         let col_slice: &[&str] = columns.unwrap_or(&[]);
@@ -4684,33 +4729,34 @@ impl Connection {
                 let target = self.resolve_bulk_insert_target(table, col_slice)?;
                 batch.check_width(target.resolved_table.get_name(), target.expected_width)?;
                 if batch.is_empty() {
-                    return Ok(self.empty_bulk_insert());
+                    return Ok(BulkAttempt::Done(self.empty_bulk_insert()));
                 }
-                match self.analyze_bulk_insert_eligibility(&target, col_slice)? {
+                let compilable = match self.analyze_bulk_insert_eligibility(&target, col_slice)? {
                     BulkEligibility::Eligible(plan) => {
-                        self.compile_bulk_program(&target, table, col_slice, *plan, opts)?
+                        let rowid_rule = plan.abort_rowid_rule(opts.fk_check_mode);
+                        (!rowid_rule.always_requires_fallback(self)).then_some((plan, rowid_rule))
                     }
-                    BulkEligibility::Ineligible => {
-                        let fallback = BulkFallbackTarget {
-                            database_id: target.database_id,
-                            table_name: target.resolved_table.get_name(),
-                            columns: col_slice,
-                            expected_width: target.expected_width,
-                            has_rowid: target.has_rowid,
-                            is_btree_table: target.resolved_table.btree().is_some(),
-                        };
-                        return self.bulk_insert_batch_fallback(
-                            &fallback,
-                            &batch,
-                            opts.fk_check_mode,
-                        );
-                    }
-                }
+                    BulkEligibility::Ineligible => None,
+                };
+                let Some((plan, rowid_rule)) = compilable else {
+                    let fallback = BulkFallbackTarget {
+                        database_id: target.database_id,
+                        table_name: target.resolved_table.get_name(),
+                        columns: col_slice,
+                        expected_width: target.expected_width,
+                        has_rowid: target.has_rowid,
+                        is_btree_table: target.resolved_table.btree().is_some(),
+                    };
+                    return self
+                        .bulk_insert_batch_fallback(&fallback, &batch, opts.fk_check_mode)
+                        .map(BulkAttempt::Done);
+                };
+                self.compile_bulk_program(&target, table, col_slice, *plan, rowid_rule, opts)?
             }
         };
         if batch.is_empty() {
             self.keep_bulk_program(program);
-            return Ok(self.empty_bulk_insert());
+            return Ok(BulkAttempt::Done(self.empty_bulk_insert()));
         }
         if program
             .rowid_rule
@@ -4726,7 +4772,7 @@ impl Connection {
             };
             let outcome = self.bulk_insert_batch_fallback(&fallback, &batch, opts.fk_check_mode);
             self.keep_bulk_program(program);
-            return outcome;
+            return outcome.map(BulkAttempt::Done);
         }
         self.run_bulk_program(program, batch)
     }
@@ -4741,8 +4787,7 @@ impl Connection {
     }
 
     /// Whether a bulk insert into `table` (`col_slice`) under `opts` may run the program compiled
-    /// for `key`: the connection's schemas, pager and compile-time settings are the ones it was
-    /// compiled against.
+    /// for `key`.
     fn bulk_program_matches(
         &self,
         key: &crate::storage::bulk_insert::BulkProgramKey,
@@ -4750,12 +4795,6 @@ impl Connection {
         col_slice: &[&str],
         opts: crate::BulkInsertOpts,
     ) -> bool {
-        let temp_schema = self
-            .temp
-            .database
-            .read()
-            .as_ref()
-            .map(|t| Arc::as_ptr(&*t.db.schema.lock()));
         key.table == table
             && key
                 .columns
@@ -4763,7 +4802,19 @@ impl Connection {
                 .map(String::as_str)
                 .eq(col_slice.iter().copied())
             && key.fk_check_mode == opts.fk_check_mode
-            && key.prepare_generation == self.prepare_context_generation()
+            && self.bulk_program_is_current(key)
+    }
+
+    /// Whether the connection's schemas, pager and compile-time settings are the ones the program
+    /// of `key` was compiled against.
+    fn bulk_program_is_current(&self, key: &crate::storage::bulk_insert::BulkProgramKey) -> bool {
+        let temp_schema = self
+            .temp
+            .database
+            .read()
+            .as_ref()
+            .map(|t| Arc::as_ptr(&*t.db.schema.lock()));
+        key.prepare_generation == self.prepare_context_generation()
             && key.skipping_installs == self.db.skipping.installs()
             && key.privileged == (self.is_nested_stmt() || self.is_mvcc_bootstrap_connection())
             && std::ptr::eq(key.main_schema.as_ptr(), Arc::as_ptr(&*self.schema.read()))
@@ -4806,15 +4857,15 @@ impl Connection {
         table: &str,
         col_slice: &[&str],
         plan: crate::storage::bulk_insert::BulkInsertPlan<'_>,
+        rowid_rule: crate::storage::bulk_insert::AbortRowidRule,
         opts: crate::BulkInsertOpts,
     ) -> Result<crate::storage::bulk_insert::CachedBulkProgram> {
         use crate::storage::bulk_insert::{
             emit_bulk_insert_program_body, BulkBatchSource, BulkProgramKey, CachedBulkProgram,
-            CachedBulkTarget, DirectBatch,
+            CachedBulkTarget,
         };
         use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
 
-        let rowid_rule = plan.abort_rowid_rule(opts.fk_check_mode);
         let cached_target = CachedBulkTarget {
             database_id: target.database_id,
             table_name: target.resolved_table.get_name().to_string(),
@@ -4833,7 +4884,7 @@ impl Connection {
             skipping_installs: self.db.skipping.installs(),
             privileged: self.is_nested_stmt() || self.is_mvcc_bootstrap_connection(),
         };
-        let rows = Arc::new(crate::sync::Mutex::new(DirectBatch::default()));
+        let rows = Arc::new(crate::sync::Mutex::new(None));
 
         let num_cursors = 1usize
             .checked_add(plan.indices.len())
@@ -4871,38 +4922,47 @@ impl Connection {
         })
     }
 
-    /// Runs `program` on `batch` and keeps it for the connection's next batch. The slot holds no
-    /// row of the batch once the run ends, whether it succeeded or failed.
+    /// Runs `program` on `batch`. The slot holds no row of the batch once the run ends, whether it
+    /// succeeded or failed. The program is kept for the connection's next batch only while the
+    /// connection still matches what it was compiled against; a run that failed before taking its
+    /// rows on a program the connection no longer matches hands them back as `Stale`.
     fn run_bulk_program<R: AsRef<[Value]>>(
         self: &Arc<Connection>,
         program: crate::storage::bulk_insert::CachedBulkProgram,
         batch: BulkBatch<'_, R>,
-    ) -> Result<crate::BulkInsertOutcome> {
-        use crate::storage::bulk_insert::{BulkInsertOutcome, DirectBatch, DirectRows};
+    ) -> Result<BulkAttempt> {
+        use crate::storage::bulk_insert::{BulkInsertOutcome, DirectRows};
 
         let rows_inserted = u64::try_from(batch.row_count())
             .map_err(|_| LimboError::InternalError("bulk insert row count exceeds u64".into()))?;
         let row_width = program.target.input_width;
-        let spare = program.rows.lock().take_spare();
-        let values = match batch.into_flat(spare, row_width) {
+        let values = match batch.into_flat(row_width) {
             Ok(values) => values,
             Err(err) => {
                 self.keep_bulk_program(program);
                 return Err(err);
             }
         };
-        *program.rows.lock() = DirectBatch::Pending(DirectRows { row_width, values });
+        *program.rows.lock() = Some(DirectRows { row_width, values });
         let bound = Program::from_prepared(Arc::clone(&program.program), Arc::clone(self));
         let run = Statement::new(bound, self.pager.load().clone(), QueryMode::Normal, 0)
             .run_ignore_rows();
-        program.rows.lock().settle();
-        self.keep_bulk_program(program);
+        let untaken = program.rows.lock().take();
+        if !self.bulk_program_is_current(&program.key) {
+            drop(program);
+            if let (Err(_), Some(rows)) = (&run, untaken) {
+                return Ok(BulkAttempt::Stale(rows));
+            }
+        } else {
+            drop(untaken);
+            self.keep_bulk_program(program);
+        }
         run?;
-        Ok(BulkInsertOutcome {
+        Ok(BulkAttempt::Done(BulkInsertOutcome {
             rows_inserted,
             last_insert_rowid: Some(self.last_insert_rowid()),
             used_fast_path: true,
-        })
+        }))
     }
 
     fn bulk_insert_batch_fallback<R: AsRef<[Value]>>(
@@ -5481,10 +5541,15 @@ impl Connection {
             let mut adopted = schema.clone();
             // Resolve placeholder (negative) roots to the real pages a checkpoint has
             // materialized, so consumers that skip negative roots (integrity_check) see them.
+            // Only a schema with such a root is copied: a copy is not the database's schema, so
+            // every MVCC statement prepared on it is prepared again before it begins
+            // (`has_mvcc_schema_snapshot_changed_with_same_version`).
             let mv_store_guard = self.db.get_mv_store();
             if let Some(mv_store) = mv_store_guard.as_ref() {
-                if let Ok(schema) = Schema::try_make_mut(&mut adopted) {
-                    mv_store.resolve_schema_negative_roots(schema);
+                if has_resolvable_negative_root(&adopted, mv_store) {
+                    if let Ok(schema) = Schema::try_make_mut(&mut adopted) {
+                        mv_store.resolve_schema_negative_roots(schema);
+                    }
                 }
             }
             self.replace_main_schema(adopted);

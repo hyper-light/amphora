@@ -4113,3 +4113,229 @@ fn l3_failed_and_rolled_back_waves_leave_no_rows_for_the_next_wave() {
         }
     }
 }
+
+fn connect_like(db: &TestDb) -> Arc<Connection> {
+    let opts = match db.mode {
+        StorageMode::Wal | StorageMode::PagerMvcc => ConnectOpts::new(),
+        StorageMode::Versioned => ConnectOpts::new().with_versioned_storage(),
+    };
+    db._db.connect(opts).unwrap()
+}
+
+/// `L3` (REV-W3-BULK-L3-GEMINI P2 #2, `T-T1.7.1`, `AC-T1.8.6`): after another connection runs
+/// unrelated DDL (`CREATE TABLE`) between waves, do `bulk_insert_rows` and
+/// `bulk_insert_flat_values` waves on the first connection; expect every wave to insert exactly
+/// its rows on the fast path with no `InternalError`, and a duplicate key after more DDL to fail
+/// with the `UNIQUE` error on `t.k`, in WAL, MVCC and versioned storage.
+#[test]
+fn l3_another_connections_ddl_never_breaks_the_kept_program() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("{mode:?}");
+        let db = open_db(DialectKind::Sqlite, mode);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)")
+            .unwrap();
+        let other = connect_like(&db);
+
+        let out = conn
+            .bulk_insert_rows("t", None, &[l3_row(1)], BulkInsertOpts::default())
+            .unwrap();
+        assert!(out.used_fast_path, "{ctx}: first wave");
+
+        other
+            .execute("CREATE TABLE unrelated_a(x INTEGER)")
+            .unwrap();
+        let out = conn
+            .bulk_insert_rows("t", None, &[l3_row(2)], BulkInsertOpts::default())
+            .unwrap_or_else(|e| panic!("{ctx}: rows wave after DDL: {e:?}"));
+        assert!(out.used_fast_path, "{ctx}: rows wave after DDL");
+        assert_eq!(out.rows_inserted, 1, "{ctx}");
+
+        other
+            .execute("CREATE TABLE unrelated_b(x INTEGER)")
+            .unwrap();
+        let out = conn
+            .bulk_insert_flat_values("t", None, 3, l3_row(3), BulkInsertOpts::default())
+            .unwrap_or_else(|e| panic!("{ctx}: flat wave after DDL: {e:?}"));
+        assert!(out.used_fast_path, "{ctx}: flat wave after DDL");
+        assert_eq!(out.last_insert_rowid, Some(3), "{ctx}");
+
+        let out = conn
+            .bulk_insert_rows("t", None, &[l3_row(4)], BulkInsertOpts::default())
+            .unwrap();
+        assert!(out.used_fast_path, "{ctx}: wave with no DDL before it");
+
+        other
+            .execute("CREATE TABLE unrelated_c(x INTEGER)")
+            .unwrap();
+        let duplicate_k = vec![int(5), int(10), text("dup")];
+        assert_unique_err(
+            conn.bulk_insert_rows("t", None, &[duplicate_k], BulkInsertOpts::default())
+                .unwrap_err(),
+            "t.k",
+            &format!("{ctx}: duplicate k after DDL"),
+        );
+        other
+            .execute("CREATE TABLE unrelated_d(x INTEGER)")
+            .unwrap();
+        let duplicate_flat = vec![int(6), int(20), text("dup")];
+        assert_unique_err(
+            conn.bulk_insert_flat_values("t", None, 3, duplicate_flat, BulkInsertOpts::default())
+                .unwrap_err(),
+            "t.k",
+            &format!("{ctx}: duplicate flat k after DDL"),
+        );
+
+        let expected: Vec<Vec<Value>> = (1..=4).map(l3_row).collect();
+        assert_rows_typed(&l3_rows(conn), &expected, &ctx);
+        assert_rows_typed(&l3_rows(&other), &expected, &format!("{ctx}: other"));
+        assert_integrity_ok(conn, &ctx);
+    }
+}
+
+/// `L3` (REV-W3-BULK-L3-GEMINI P4 #1, `T-T1.7.1`): on a backend whose rowids are allocated
+/// outside the rollback boundary (MVCC, PostgreSQL on versioned storage), insert into a table with
+/// automatic rowids and a `UNIQUE` column, on which every batch must fail closed; expect the rows
+/// inserted by the fallback and no fast-path program compiled, while the same table in WAL mode
+/// runs the fast path on one program.
+#[test]
+fn l3_a_table_that_always_falls_back_compiles_no_program() {
+    for (dialect, mode, always_falls_back) in [
+        (DialectKind::Sqlite, StorageMode::PagerMvcc, true),
+        (DialectKind::Postgres, StorageMode::Versioned, true),
+        (DialectKind::Sqlite, StorageMode::Wal, false),
+    ] {
+        let ctx = format!("{dialect:?}/{mode:?}");
+        let db = open_db(dialect, mode);
+        let conn = &db.conn;
+        conn.execute("CREATE TABLE auto_t(k INTEGER UNIQUE, v TEXT)")
+            .unwrap();
+        for wave in 0..3_i64 {
+            let rows = [
+                vec![int(wave * 2), text("a")],
+                vec![int(wave * 2 + 1), text("b")],
+            ];
+            let out = conn
+                .bulk_insert_rows("auto_t", None, &rows, BulkInsertOpts::default())
+                .unwrap();
+            assert_eq!(out.rows_inserted, 2, "{ctx} wave {wave}");
+            assert_eq!(out.used_fast_path, !always_falls_back, "{ctx} wave {wave}");
+        }
+        assert_eq!(
+            conn.bulk_insert_program_builds(),
+            u64::from(!always_falls_back),
+            "{ctx}"
+        );
+        assert_eq!(scalar_i64(conn, "SELECT count(*) FROM auto_t"), 6, "{ctx}");
+        assert_eq!(
+            scalar_i64(conn, "SELECT count(DISTINCT k) FROM auto_t"),
+            6,
+            "{ctx}"
+        );
+    }
+}
+
+/// `L3` (REV-W3-BULK-L3-GEMINI P4 #2, `T-T1.7.1`, `AC-T1.8.6`): create a TEMP table that shadows
+/// `main.t`, then drop it, then put a TEMP trigger on `main.t` and drop it; expect each wave to
+/// land in the table the unqualified name resolves to at that moment, the trigger to fire on the
+/// waves it exists for and not after, and each change to compile the program again.
+#[test]
+fn l3_temp_tables_and_triggers_redirect_the_kept_program() {
+    let db = open_db(DialectKind::Sqlite, StorageMode::Wal);
+    let conn = &db.conn;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)")
+        .unwrap();
+    let wave = |id: i64| {
+        conn.bulk_insert_rows("t", None, &[l3_row(id)], BulkInsertOpts::default())
+            .unwrap()
+    };
+    let count = |sql: &str| scalar_i64(conn, sql);
+
+    assert!(wave(1).used_fast_path);
+    assert_eq!(conn.bulk_insert_program_builds(), 1);
+
+    conn.execute("CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)")
+        .unwrap();
+    assert!(wave(2).used_fast_path);
+    assert_eq!(
+        count("SELECT count(*) FROM temp.t"),
+        1,
+        "shadowed into temp.t"
+    );
+    assert_eq!(count("SELECT count(*) FROM main.t"), 1, "main.t untouched");
+    assert_eq!(conn.bulk_insert_program_builds(), 2);
+
+    conn.execute("DROP TABLE temp.t").unwrap();
+    assert!(wave(3).used_fast_path);
+    assert_eq!(count("SELECT count(*) FROM main.t"), 2, "main.t again");
+    assert_eq!(conn.bulk_insert_program_builds(), 3);
+
+    conn.execute("CREATE TEMP TABLE log(id INTEGER)").unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END",
+    )
+    .unwrap();
+    let out = wave(4);
+    assert!(
+        !out.used_fast_path,
+        "a TEMP trigger makes main.t ineligible"
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM temp.log WHERE id = 4"),
+        1,
+        "trigger fired"
+    );
+
+    conn.execute("DROP TRIGGER t_log").unwrap();
+    assert!(wave(5).used_fast_path);
+    assert_eq!(
+        count("SELECT count(*) FROM temp.log"),
+        1,
+        "no trigger after the drop"
+    );
+    assert_eq!(count("SELECT count(*) FROM main.t"), 4);
+    assert_rows_typed(
+        &query(conn, "SELECT id, k, v FROM main.t ORDER BY id"),
+        &[l3_row(1), l3_row(3), l3_row(4), l3_row(5)],
+        "main.t rows",
+    );
+    assert_integrity_ok(conn, "temp");
+}
+
+/// `L3` (REV-W3-BULK-L3-GEMINI P4 #2, `T-T1.7.1`): run fast-path, failed and fallback waves on a
+/// connection, then drop it; expect nothing it keeps (its bulk-insert program among them) to hold
+/// the connection alive, in every storage mode.
+#[test]
+fn l3_a_connection_with_a_kept_program_is_dropped_with_its_last_handle() {
+    for mode in STORAGE_MODES {
+        let ctx = format!("{mode:?}");
+        let db = open_db(DialectKind::Sqlite, mode);
+        db.conn
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT NOT NULL)")
+            .unwrap();
+        let conn = connect_like(&db);
+        assert!(
+            conn.bulk_insert_rows("t", None, &[l3_row(1)], BulkInsertOpts::default())
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert!(conn
+            .bulk_insert_flat_values("t", None, 3, l3_row(1), BulkInsertOpts::default())
+            .is_err());
+        assert!(
+            conn.bulk_insert_flat_values("t", None, 3, l3_row(2), BulkInsertOpts::default())
+                .unwrap()
+                .used_fast_path,
+            "{ctx}"
+        );
+        assert_eq!(conn.bulk_insert_program_builds(), 1, "{ctx}");
+        let weak = Arc::downgrade(&conn);
+        drop(conn);
+        assert!(
+            weak.upgrade().is_none(),
+            "{ctx}: connection outlived its last handle"
+        );
+        assert_eq!(scalar_i64(&db.conn, "SELECT count(*) FROM t"), 2, "{ctx}");
+    }
+}

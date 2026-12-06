@@ -164,7 +164,7 @@ pub(crate) struct CachedBulkTarget {
 pub(crate) struct CachedBulkProgram {
     pub key: BulkProgramKey,
     pub program: Arc<crate::vdbe::PreparedProgram>,
-    pub rows: Arc<Mutex<DirectBatch>>,
+    pub rows: DirectBatch,
     pub target: CachedBulkTarget,
     pub rowid_rule: AbortRowidRule,
 }
@@ -215,58 +215,10 @@ pub(crate) struct DirectRows {
     pub values: Vec<Value>,
 }
 
-/// The slot a programmatic bulk-insert program reads its batch from.
-#[derive(Debug)]
-pub(crate) enum DirectBatch {
-    /// No batch waiting. `spare` is the last batch's buffer, empty, kept for the next batch.
-    Idle { spare: Vec<Value> },
-    /// A batch waiting for the program's `BulkInsert` to take it.
-    Pending(DirectRows),
-}
-
-impl Default for DirectBatch {
-    fn default() -> Self {
-        DirectBatch::Idle { spare: Vec::new() }
-    }
-}
-
-impl DirectBatch {
-    fn take_pending(&mut self) -> Option<DirectRows> {
-        match std::mem::take(self) {
-            DirectBatch::Pending(rows) => Some(rows),
-            idle @ DirectBatch::Idle { .. } => {
-                *self = idle;
-                None
-            }
-        }
-    }
-
-    /// Empties `values`, whose rows were consumed, and keeps its buffer for the next batch.
-    fn recycle(&mut self, mut values: Vec<Value>) {
-        values.clear();
-        *self = DirectBatch::Idle { spare: values };
-    }
-
-    /// The empty buffer the next batch is copied into; the slot is left idle without one.
-    pub(crate) fn take_spare(&mut self) -> Vec<Value> {
-        match std::mem::take(self) {
-            DirectBatch::Idle { spare } => spare,
-            DirectBatch::Pending(rows) => {
-                let mut values = rows.values;
-                values.clear();
-                values
-            }
-        }
-    }
-
-    /// Ends a run: rows its program never took (it failed before `BulkInsert`) are dropped and
-    /// their buffer kept, empty, so no batch outlives the run it was handed to.
-    pub(crate) fn settle(&mut self) {
-        if let Some(rows) = self.take_pending() {
-            self.recycle(rows.values);
-        }
-    }
-}
+/// The slot a programmatic bulk-insert program reads its batch from: the batch waiting for the
+/// program's `BulkInsert` to take it, or nothing. `BulkInsert` frees the batch's buffer once it
+/// has moved the values out, so between runs the slot holds no row and no buffer.
+pub(crate) type DirectBatch = Arc<Mutex<Option<DirectRows>>>;
 
 #[derive(Debug, Clone)]
 pub(crate) enum BulkBatchSource {
@@ -277,7 +229,7 @@ pub(crate) enum BulkBatchSource {
     },
     /// Programmatic flat row buffer, filled before each run and moved out by it without a
     /// second clone.
-    Direct(Arc<Mutex<DirectBatch>>),
+    Direct(DirectBatch),
 }
 
 #[derive(Debug, Clone)]
@@ -531,6 +483,16 @@ impl AbortRowidRule {
             }
         }
         abort_requires_fallback(non_transactional, self.has_stage2_conflict, rowids)
+    }
+
+    /// Whether every batch fails closed, whatever its rows: the rowid kinds the plan's input
+    /// alone implies already require it, and a batch's rows only add kinds.
+    pub(crate) fn always_requires_fallback(&self, connection: &Connection) -> bool {
+        abort_requires_fallback(
+            has_non_transactional_rowid(connection, self.database_id),
+            self.has_stage2_conflict,
+            BatchRowidKinds::initial_for(&self.rowid_input),
+        )
     }
 }
 
@@ -4469,7 +4431,7 @@ impl OpBulkInsertState {
                 (*row_width, n, None)
             }
             BulkBatchSource::Direct(slot) => {
-                let taken = slot.lock().take_pending().ok_or_else(|| {
+                let taken = slot.lock().take().ok_or_else(|| {
                     LimboError::InternalError("bulk insert direct batch already consumed".into())
                 })?;
                 let n = if taken.row_width == 0 {
@@ -4565,7 +4527,7 @@ impl OpBulkInsertState {
                     }
                 }
             }
-            (BulkBatchSource::Direct(slot), Some(mut flat)) => {
+            (BulkBatchSource::Direct(_), Some(mut flat)) => {
                 for row_idx in 0..num_rows {
                     let row_base = row_idx
                         .checked_mul(row_width)
@@ -4622,7 +4584,7 @@ impl OpBulkInsertState {
                         self.raw_rowids.push(raw_rid);
                     }
                 }
-                slot.lock().recycle(flat);
+                drop(flat);
             }
             _ => {
                 return Err(LimboError::InternalError(
@@ -12158,6 +12120,65 @@ mod tests {
                 .run_collect_rows()
                 .unwrap(),
             vec![vec![Value::build_text("ok")]]
+        );
+    }
+
+    /// `L3` (REV-W3-BULK-L3-GEMINI P2 #1, `T-T1.7.1`, `AC-T1.8.6`): do a 100,000-row
+    /// `bulk_insert_flat_values` wave and then a one-row `bulk_insert_rows` wave on one kept
+    /// program; expect its rows slot to hold no row and no buffer after each wave, so no wave's
+    /// values outlive the call that handed them over.
+    #[test]
+    fn l3_kept_program_holds_no_rows_buffer_between_waves() {
+        use crate::io::MemoryIO;
+        use crate::sync::Arc;
+        use crate::types::Value;
+        use crate::{BulkInsertOpts, ConnectOpts, Database, SqliteDialect};
+
+        const ROWS: i64 = 100_000;
+        let db = Database::open_file(
+            Arc::new(MemoryIO::new()),
+            ":memory:",
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        let slot_is_empty = || {
+            CONNECTION_BULK
+                .lock()
+                .get(&conn.skipping_id())
+                .and_then(|entry| entry.program.as_ref())
+                .map(|program| program.rows.lock().is_none())
+        };
+
+        let values: Vec<Value> = (1..=ROWS)
+            .flat_map(|id| [Value::from_i64(id), Value::from_i64(-id)])
+            .collect();
+        let out = conn
+            .bulk_insert_flat_values("t", None, 2, values, BulkInsertOpts::default())
+            .unwrap();
+        assert!(out.used_fast_path);
+        assert_eq!(out.rows_inserted, 100_000);
+        assert_eq!(slot_is_empty(), Some(true), "after the large wave");
+
+        let row = [vec![Value::from_i64(ROWS + 1), Value::from_i64(0)]];
+        let out = conn
+            .bulk_insert_rows("t", None, &row, BulkInsertOpts::default())
+            .unwrap();
+        assert!(out.used_fast_path);
+        assert_eq!(slot_is_empty(), Some(true), "after a one-row wave");
+        assert_eq!(conn.bulk_insert_program_builds(), 1);
+        assert_eq!(
+            conn.prepare("SELECT count(*), sum(id), sum(v) FROM t")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap(),
+            vec![vec![
+                Value::from_i64(100_001),
+                Value::from_i64(5_000_150_001),
+                Value::from_i64(-5_000_050_000),
+            ]]
         );
     }
 }
