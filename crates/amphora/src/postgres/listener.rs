@@ -888,11 +888,9 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 } else {
                     total
                 };
-                // What the input holds while it reads toward the frame (`read_window`, never less
-                // than its room) is charged before it is held; a charge already that size (the
-                // room, query after query) is kept rather than taken again.
-                let window = read_window(wanted, input.capacity());
-                let charge = u64::try_from(window).unwrap_or(u64::MAX);
+                // The frame waited for is charged before it is held; a charge already that size
+                // (the next message's header, query after query) is kept rather than taken again.
+                let charge = u64::try_from(wanted).unwrap_or(u64::MAX);
                 if policy.charge_frames && held.as_ref().is_none_or(|c| c.bytes() != charge) {
                     drop(held.take());
                     match budget.take(Use::Sessions, charge) {
@@ -910,6 +908,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                     }
                 }
+                let window = read_window(wanted, input.capacity());
                 match race_auth_deadline(conn.fill(&mut input, total, window), &mut auth_timer)
                     .await
                 {

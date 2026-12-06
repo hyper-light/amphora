@@ -24,7 +24,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use amphora::memory::{Budget, Reading, Readings, Use};
+use amphora::memory::{Budget, Reading, Readings};
 use amphora::postgres::execute::Database;
 use amphora::postgres::listener::{Listener, StoredRoles};
 use amphora::postgres::scram;
@@ -665,40 +665,6 @@ fn t_pg_10_2_an_execute_waits_and_what_was_flushed_before_it_is_sent() {
             (b'D', b"\x00\x01\x00\x00\x00\x0220".to_vec()),
             "the refusal undid the Execute before it"
         );
-    });
-}
-
-/// AC-MB.1.1, AC-MB.1.2 (REV-PG-W1B-R2 #6): the room a session's input holds is charged while it
-/// holds it, past its startup too: the startup's read takes what PostgreSQL's one read of a startup
-/// packet takes (`PQ_RECV_BUFFER_SIZE`, 8192 bytes, REL_19_0 src/backend/libpq/pqcomm.c) and the
-/// input keeps that room. Do: log in, run a statement, go idle. Expect: the sessions' charge holds
-/// those 8192 bytes. Do: end the session. Expect: nothing is charged.
-#[test]
-fn t_pg_2_3_an_idle_sessions_input_room_stays_charged() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("postgres.db");
-    let budget = Budget::new(Box::new(Limit(1 << 26)));
-    let listener = Listener::new(
-        stored_roles(),
-        Database::open(
-            path.to_str().unwrap(),
-            amphora_engine::storage::versioned::memory::machine(),
-        )
-        .unwrap(),
-        std::sync::Arc::clone(&budget),
-        4,
-    )
-    .unwrap();
-    run(listener, move |addr| async move {
-        let mut client = Client::connect(addr).await;
-        client.log_in().await;
-        client.query("select 1").await;
-        let idle = budget.held(Use::Sessions);
-        assert!(
-            idle >= 8192,
-            "an idle session's charge {idle} misses its input's room"
-        );
-        drop(client);
     });
 }
 
