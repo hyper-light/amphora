@@ -40,13 +40,99 @@ enum Store {
     PassAll,
 }
 
+/// Inline integer min/max range tracked alongside the Bloom bitset (RPT+ Cascade Filter).
+/// Non-matching probes outside `[min, max]` are rejected before hashing or touching the bit vector,
+/// with zero heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeBounds {
+    /// No non-NULL single-column keys have been inserted yet.
+    Empty,
+    /// Every inserted non-NULL key is an exact integer (or finite integral float) within `[min, max]`.
+    Integer { min: i64, max: i64 },
+    /// A non-integer or composite key was inserted; integer range pre-check is disabled.
+    Disabled,
+}
+
+/// Returns `Some(i)` iff `f` is finite and mathematically equal to the exact `i64` integer `i`
+/// (matching SQLite's `sqlite_int_float_cmp`, where `-2^63 <= f < 2^63` and `f.trunc() == f`).
+#[inline]
+fn exact_f64_to_i64(f: f64) -> Option<i64> {
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_EXCLUSIVE_I64_F64: f64 = 9_223_372_036_854_775_808.0;
+    if !f.is_finite() || f < MIN_I64_F64 || f >= MAX_EXCLUSIVE_I64_F64 || f.trunc() != f {
+        return None;
+    }
+    num_traits::ToPrimitive::to_i64(&f)
+}
+
+impl RangeBounds {
+    #[inline]
+    fn observe_i64(&mut self, value: i64) {
+        match *self {
+            Self::Empty => {
+                *self = Self::Integer {
+                    min: value,
+                    max: value,
+                };
+            }
+            Self::Integer { min, max } => {
+                *self = Self::Integer {
+                    min: min.min(value),
+                    max: max.max(value),
+                };
+            }
+            Self::Disabled => {}
+        }
+    }
+
+    #[inline]
+    fn observe_value(&mut self, value: &Value) {
+        match value {
+            Value::Null => {}
+            Value::Numeric(Numeric::Integer(i)) => self.observe_i64(*i),
+            Value::Numeric(Numeric::Float(f)) => match exact_f64_to_i64(f64::from(*f)) {
+                Some(i) => self.observe_i64(i),
+                None => *self = Self::Disabled,
+            },
+            Value::Text(_) | Value::Blob(_) => *self = Self::Disabled,
+        }
+    }
+
+    #[inline]
+    fn contains_i64(self, value: i64) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Integer { min, max } => value >= min && value <= max,
+            Self::Disabled => true,
+        }
+    }
+
+    #[inline]
+    fn contains_value(self, value: &Value) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Integer { min, max } => match value {
+                Value::Numeric(Numeric::Integer(i)) => *i >= min && *i <= max,
+                Value::Numeric(Numeric::Float(f)) => {
+                    exact_f64_to_i64(f64::from(*f)).is_some_and(|i| i >= min && i <= max)
+                }
+                Value::Null | Value::Text(_) | Value::Blob(_) => false,
+            },
+            Self::Disabled => true,
+        }
+    }
+}
+
 /// A bloom filter for fast probabilistic set membership testing.
 ///
 /// Each bloom filter is associated with a cursor or operation that builds it
-/// during ephemeral index/hash table construction.
+/// during ephemeral index/hash table construction. For single-column integer keys it acts as an
+/// RPT+ cascade filter, tracking inline `[min, max]` bounds checked before hashing.
 pub struct BloomFilter {
     store: Store,
     sizing: Option<FilterSizing>,
+    /// Inline min/max bounds for single-column integer keys (zero heap allocations).
+    range: RangeBounds,
     /// Number of items inserted into the filter
     count: usize,
     /// Amphora (QT.5, lane qs5-20): the most bytes this filter held at once: a growth of its key
@@ -59,6 +145,7 @@ impl fmt::Debug for BloomFilter {
         f.debug_struct("BloomFilter")
             .field("count", &self.count)
             .field("sizing", &self.sizing)
+            .field("range", &self.range)
             .finish_non_exhaustive()
     }
 }
@@ -71,10 +158,25 @@ fn hash_of_values<'a>(values: impl Iterator<Item = &'a Value>) -> u64 {
     hasher.finish()
 }
 
-fn hash_of(value: &impl Hash) -> u64 {
+#[inline]
+fn hash_i64(value: i64) -> u64 {
     let mut hasher = rapidhash::fast::RapidHasher::default();
-    value.hash(&mut hasher);
+    hash_integer(&mut hasher, value);
     hasher.finish()
+}
+
+#[inline]
+fn hash_integer<H: Hasher>(hasher: &mut H, i: i64) {
+    // Hash integers in the same bucket as numerically equivalent REALs so
+    // bloom-filter membership can never return a false-negative for e.g. 10 vs 10.0.
+    let f = i as f64;
+    if (f as i64) == i && f.is_finite() {
+        hash_numeric(hasher, f);
+    } else {
+        // Fallback to the integer domain when the float representation would lose precision.
+        1u8.hash(hasher);
+        i.hash(hasher);
+    }
 }
 
 /// `bytes` in whole 64-bit words, fastbloom's unit (and the hashes' while a build collects them).
@@ -141,6 +243,7 @@ impl BloomFilter {
                     .expected_items(expected_items as usize),
             ),
             sizing: None,
+            range: RangeBounds::Empty,
             count: 0,
             peak: 0,
         }
@@ -152,13 +255,26 @@ impl BloomFilter {
         Self {
             store: Store::Collecting(Vec::new()),
             sizing: Some(sizing),
+            range: RangeBounds::Empty,
+            count: 0,
+            peak: 0,
+        }
+    }
+
+    /// Creates a sealed empty filter (`Store::NoKeys`) that rejects every key immediately without
+    /// allocating a bit vector.
+    pub fn empty_sized(sizing: FilterSizing) -> Self {
+        Self {
+            store: Store::NoKeys,
+            sizing: Some(sizing),
+            range: RangeBounds::Empty,
             count: 0,
             peak: 0,
         }
     }
 
     fn insert_hash(&mut self, hash: u64) {
-        self.count += 1;
+        self.count = self.count.saturating_add(1);
         match &mut self.store {
             Store::Fixed(inner) => {
                 inner.insert(&hash);
@@ -258,6 +374,23 @@ impl BloomFilter {
         !matches!(self.store, Store::PassAll | Store::Collecting(_))
     }
 
+    /// Whether this filter is sealed with zero keys (rejects every probe key).
+    pub fn is_no_keys(&self) -> bool {
+        matches!(self.store, Store::NoKeys)
+    }
+
+    /// Exact `[min, max]` integer key bounds when the filter is active and all inserted keys are
+    /// exact integers.
+    pub fn integer_range(&self) -> Option<(i64, i64)> {
+        if !self.filters() {
+            return None;
+        }
+        match self.range {
+            RangeBounds::Integer { min, max } => Some((min, max)),
+            RangeBounds::Empty | RangeBounds::Disabled => None,
+        }
+    }
+
     /// The bytes the filter holds.
     pub fn bytes(&self) -> usize {
         match &self.store {
@@ -269,56 +402,97 @@ impl BloomFilter {
     }
 
     #[inline]
-    /// Inserts an i64 value into the bloom filter.
+    /// Inserts an i64 value into the cascade filter (updating min/max bounds and Bloom set).
     pub fn insert_i64(&mut self, value: i64) {
-        self.insert_hash(hash_of(&value));
+        self.range.observe_i64(value);
+        self.insert_hash(hash_i64(value));
     }
 
     #[inline]
-    /// Checks if an i64 value might be in the bloom filter.
+    /// Checks if an i64 value might be in the cascade filter, rejecting out-of-range keys before
+    /// hashing.
     pub fn contains_i64(&self, value: i64) -> bool {
-        self.contains_hash(hash_of(&value))
+        match &self.store {
+            Store::NoKeys => false,
+            Store::Collecting(_) | Store::PassAll => true,
+            Store::Fixed(inner) => {
+                self.range.contains_i64(value) && inner.contains(&hash_i64(value))
+            }
+            Store::Sized(inner) => {
+                self.range.contains_i64(value) && inner.contains_hash(hash_i64(value))
+            }
+        }
     }
 
     #[inline]
     /// Inserts a byte slice into the bloom filter.
     pub fn insert_bytes(&mut self, value: &[u8]) {
-        self.insert_hash(hash_of(&value));
+        self.range = RangeBounds::Disabled;
+        let mut hasher = rapidhash::fast::RapidHasher::default();
+        value.hash(&mut hasher);
+        self.insert_hash(hasher.finish());
     }
 
     #[inline]
     /// Checks if a byte slice might be in the bloom filter.
     pub fn contains_bytes(&self, value: &[u8]) -> bool {
-        self.contains_hash(hash_of(&value))
+        let mut hasher = rapidhash::fast::RapidHasher::default();
+        value.hash(&mut hasher);
+        self.contains_hash(hasher.finish())
     }
 
-    /// Inserts a Value into the bloom filter.
+    /// Inserts a Value into the cascade filter.
     /// Safety NOTE: does not accept NULL values.
     pub fn insert_value(&mut self, value: &Value) {
         if matches!(value, Value::Null) {
-            self.count += 1;
+            self.count = self.count.saturating_add(1);
             return;
         }
+        self.range.observe_value(value);
         self.insert_hash(hash_of_values(std::iter::once(value)));
     }
 
-    /// Checks if a Value might be in the bloom filter.
+    /// Checks if a Value might be in the cascade filter, rejecting NULLs and out-of-range
+    /// integers before hashing.
     pub fn contains_value(&self, value: &Value) -> bool {
         if matches!(value, Value::Null) {
             return false;
         }
-        self.contains_hash(hash_of_values(std::iter::once(value)))
+        match &self.store {
+            Store::NoKeys => false,
+            Store::Collecting(_) | Store::PassAll => true,
+            Store::Fixed(inner) => {
+                self.range.contains_value(value)
+                    && inner.contains(&hash_of_values(std::iter::once(value)))
+            }
+            Store::Sized(inner) => {
+                self.range.contains_value(value)
+                    && inner.contains_hash(hash_of_values(std::iter::once(value)))
+            }
+        }
     }
 
     /// Inserts multiple owned Values as a composite key into the bloom filter.
     /// This is because bloom filters only support a single value insertion, so to handle multi
-    /// join-key situations we hash the composite key into a single u64 and then insert that
+    /// join-key situations we hash the composite key into a single u64 and then insert that.
     pub fn insert_values(&mut self, values: &[&Value]) {
+        if let [single] = values {
+            self.insert_value(single);
+            return;
+        }
+        if values.iter().any(|value| matches!(value, Value::Null)) {
+            self.count = self.count.saturating_add(1);
+            return;
+        }
+        self.range = RangeBounds::Disabled;
         self.insert_hash(hash_of_values(values.iter().copied()));
     }
 
     /// Checks if multiple owned Values as a composite key might be in the bloom filter.
     pub fn contains_values(&self, values: &[&Value]) -> bool {
+        if let [single] = values {
+            return self.contains_value(single);
+        }
         if values.iter().any(|value| matches!(value, Value::Null)) {
             // if any value is NULL, we can never have a match
             return false;
@@ -337,6 +511,7 @@ impl BloomFilter {
             Store::Fixed(inner) => inner.clear(),
             _ => self.store = Store::Collecting(Vec::new()),
         }
+        self.range = RangeBounds::Empty;
         self.count = 0;
     }
 }
@@ -353,16 +528,7 @@ fn hash_value<H: Hasher>(hasher: &mut H, value: &ValueRef) {
         // do nothing for NULLs as we will always return false for set membership
         ValueRef::Null => {}
         ValueRef::Numeric(Numeric::Integer(i)) => {
-            // Hash integers in the same bucket as numerically equivalent REALs so
-            // bloom-filter membership can never return a false-negative for e.g. 10 vs 10.0.
-            let f = *i as f64;
-            if (f as i64) == *i && f.is_finite() {
-                hash_numeric(hasher, f);
-            } else {
-                // Fallback to the integer domain when the float representation would lose precision.
-                1u8.hash(hasher);
-                i.hash(hasher);
-            }
+            hash_integer(hasher, *i);
         }
         ValueRef::Numeric(Numeric::Float(f)) => {
             hash_numeric(hasher, f64::from(*f));
@@ -617,5 +783,63 @@ mod bloomtests {
             small.insert_i64(i);
         }
         assert_eq!(small.peak(), 6 * size_of::<u64>());
+    }
+
+    #[test]
+    fn rpt_cascade_min_max_range_rejects_out_of_range_and_preserves_numeric_parity() {
+        let mut bf = BloomFilter::sized(sizing(1e-4, 1 << 16));
+        for v in [-50_i64, 0, 10, 42] {
+            bf.insert_value(&Value::from_i64(v));
+        }
+        // Unsealed filter never rejects by incomplete range.
+        assert!(bf.contains_i64(10_000));
+        bf.seal();
+        assert_eq!(bf.integer_range(), Some((-50, 42)));
+        // Exact hits (including equivalent integral floats) pass.
+        assert!(bf.contains_i64(-50));
+        assert!(bf.contains_i64(42));
+        assert!(bf.contains_value(&Value::from_f64(10.0)));
+        assert!(bf.contains_value(&Value::from_f64(-0.0)));
+        // Out-of-range integers and integral floats are rejected cleanly with 0 false positives.
+        for probe in -10_000..-50 {
+            assert!(!bf.contains_i64(probe));
+        }
+        for probe in 43..10_000 {
+            assert!(!bf.contains_i64(probe));
+        }
+        assert!(!bf.contains_value(&Value::from_f64(43.0)));
+        assert!(!bf.contains_value(&Value::from_f64(10.5)));
+        assert!(!bf.contains_value(&Value::Text(Text::new("10".to_string()))));
+
+        // Extreme i64::MIN / i64::MAX and 2^63 float boundary.
+        let mut ext = BloomFilter::sized(sizing(1e-4, 1 << 16));
+        ext.insert_value(&Value::from_i64(i64::MIN));
+        ext.insert_value(&Value::from_i64(i64::MAX));
+        ext.seal();
+        assert_eq!(ext.integer_range(), Some((i64::MIN, i64::MAX)));
+        assert!(ext.contains_value(&Value::from_i64(i64::MIN)));
+        assert!(ext.contains_value(&Value::from_i64(i64::MAX)));
+        assert!(ext.contains_value(&Value::from_f64(-9_223_372_036_854_775_808.0)));
+        // +2^63 > i64::MAX, so it never equals any exact i64 key.
+        assert!(!ext.contains_value(&Value::from_f64(9_223_372_036_854_775_808.0)));
+
+        // Non-integral float disables integer range bounds without false negatives.
+        let mut mixed = BloomFilter::sized(sizing(1e-4, 1 << 16));
+        mixed.insert_value(&Value::from_i64(1));
+        mixed.insert_value(&Value::from_f64(2.5));
+        mixed.seal();
+        assert_eq!(mixed.integer_range(), None);
+        assert!(mixed.contains_value(&Value::from_i64(1)));
+        assert!(mixed.contains_value(&Value::from_f64(1.0)));
+        assert!(mixed.contains_value(&Value::from_f64(2.5)));
+
+        // Composite keys containing NULL yield Store::NoKeys when sealed.
+        let mut comp_null = BloomFilter::sized(sizing(1e-4, 1 << 16));
+        let k1 = Value::from_i64(7);
+        let kn = Value::Null;
+        comp_null.insert_values(&[&k1, &kn]);
+        comp_null.seal();
+        assert!(comp_null.is_no_keys());
+        assert!(!comp_null.contains_values(&[&k1, &k1]));
     }
 }

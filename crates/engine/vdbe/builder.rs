@@ -301,6 +301,8 @@ pub struct ProgramBuilder {
     pub id_register_overrides: HashMap<String, usize>,
     /// Hash join build signatures keyed by hash table id.
     hash_build_signatures: HashMap<usize, HashBuildSignature>,
+    /// Dominating RPT+ cascade transfer filter cursors keyed by `(scope_id, filter_id)`.
+    transfer_filter_cursors: HashMap<(TableInternalId, usize), CursorID>,
     /// Hash tables to keep open across subplans (e.g. materialization).
     hash_tables_to_keep_open: BitSet,
     /// Maps table internal_id to result_columns_start_reg for FROM clause subqueries.
@@ -810,6 +812,7 @@ impl ProgramBuilder {
             cursor_overrides: Vec::new(),
             id_register_overrides: HashMap::default(),
             hash_build_signatures: HashMap::default(),
+            transfer_filter_cursors: HashMap::default(),
             hash_tables_to_keep_open: BitSet::default(),
             subquery_result_regs: HashMap::default(),
             lazy_subqueries: HashMap::default(),
@@ -1042,6 +1045,49 @@ impl ProgramBuilder {
     /// Clear the hash build signature for the given hash table id.
     pub fn clear_hash_build_signature(&mut self, hash_table_id: usize) {
         self.hash_build_signatures.remove(&hash_table_id);
+    }
+
+    /// Look up a previously built dominating RPT+ transfer filter cursor for `(scope, filter_id)`.
+    pub fn transfer_filter_cursor(
+        &self,
+        scope: TableInternalId,
+        filter_id: usize,
+    ) -> Option<CursorID> {
+        self.transfer_filter_cursors
+            .get(&(scope, filter_id))
+            .copied()
+    }
+
+    /// Record a dominating RPT+ transfer filter cursor so downstream loops and subplans reuse it
+    /// without rescanning its source table.
+    pub fn record_transfer_filter_cursor(
+        &mut self,
+        scope: TableInternalId,
+        filter_id: usize,
+        cursor_id: CursorID,
+    ) {
+        self.transfer_filter_cursors
+            .insert((scope, filter_id), cursor_id);
+    }
+
+    /// All dominating transfer filter cursors recorded for `scope`.
+    pub fn transfer_filter_cursors_for_scope(&self, scope: TableInternalId) -> Vec<CursorID> {
+        self.transfer_filter_cursors
+            .iter()
+            .filter_map(|(&(s, _), &cid)| (s == scope).then_some(cid))
+            .collect()
+    }
+
+    /// Whether `label` has already been preassigned/resolved to an instruction offset.
+    pub fn is_label_resolved(&self, label: BranchOffset) -> bool {
+        match label {
+            BranchOffset::Label(label_number) => usize::try_from(label_number)
+                .ok()
+                .and_then(|idx| self.label_to_resolved_offset.get(idx))
+                .is_some_and(Option::is_some),
+            BranchOffset::Offset(_) => true,
+            BranchOffset::Placeholder => false,
+        }
     }
 
     /// Store the result_columns_start_reg for a FROM clause subquery by its internal_id.
@@ -2081,6 +2127,7 @@ impl ProgramBuilder {
                 Insn::JoinSwitchHash { target_pc, .. } => resolve(target_pc, "JoinSwitchHash")?,
                 Insn::JoinSwitchBuilt { data } => resolve(&mut data.target_pc, "JoinSwitchBuilt")?,
                 Insn::StarProbes { data } => resolve(&mut data.target_pc, "StarProbes")?,
+                Insn::FilterInit { data } => resolve(&mut data.pc_if_empty, "FilterInit")?,
                 Insn::HashDistinct { data } => resolve(&mut data.target_pc, "HashDistinct")?,
                 Insn::GroupFind { data } => resolve(&mut data.target_pc_full, "GroupFind")?,
                 Insn::GroupDrain { data } => resolve(&mut data.target_pc_done, "GroupDrain")?,

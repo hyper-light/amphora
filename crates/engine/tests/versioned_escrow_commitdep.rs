@@ -11,17 +11,24 @@
 
 use amphora_engine::storage::versioned::{
     blink::{Comparator, Descender},
-    disk::Simulated,
+    disk::{Disk, File, Simulated},
     durable::Database,
     escrow_bamboo::{
-        classify_escrow_update, EscrowDelta, EscrowSlot, EscrowTable, Guard, IntDomain,
+        classify_escrow_update, patch_record_int_column, EscrowDelta, EscrowSlot, EscrowTable,
+        Guard, IntDomain,
     },
+    memory::{Capped, Source},
+    overflow,
+    pool::Pool,
+    version::{Rules, Validation, Versioned},
 };
+use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
 use amphora_engine_parser::parser::Parser;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 fn cmp() -> Comparator {
     Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
@@ -358,6 +365,7 @@ fn a_reservation_with_a_where_bound_against_its_direction_is_refused() {
             "{against:?}"
         );
     }
+    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (50, 50, 50));
     let along = classify_b("UPDATE t SET b = b - 10 WHERE id = 1 AND b >= 50", None).unwrap();
     assert_eq!(slot.reserve(along).unwrap().commit().unwrap(), 40);
 }
@@ -555,4 +563,2000 @@ fn ordering_a_dropped_tree_is_refused() {
         vec![(live, b"bytes".to_vec())],
         "the live tree's order recovers and the dropped tree has none"
     );
+}
+
+/// A delta with no bounds: pgbench's `bbalance = bbalance + $delta WHERE bid = $bid`.
+fn plain(delta: i64) -> EscrowDelta {
+    EscrowDelta {
+        delta,
+        min_bound: None,
+        max_bound: None,
+        where_min: None,
+        where_max: None,
+    }
+}
+
+/// `pgbench_branches` row `bid = 1`, its `bbalance` column 1 an `int4`.
+const BRANCH: &[u8] = b"bid=1";
+const BBALANCE: u16 = 1;
+
+fn escrowed_branch(initial: Option<i64>) -> Arc<Versioned> {
+    escrowed_branch_in(Versioned::new(64, 1, |_| cmp()).unwrap(), initial)
+}
+
+fn escrowed_branch_in(v: Versioned, initial: Option<i64>) -> Arc<Versioned> {
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int4, initial)
+        .unwrap();
+    Arc::new(v)
+}
+
+fn read_branch(v: &Versioned) -> i64 {
+    let mut reader = v.clock.begin().unwrap();
+    let value = v.escrow_value(&mut reader, 0, BRANCH, BBALANCE).unwrap();
+    let mut d = Descender::new();
+    v.abort(reader, &mut d).unwrap();
+    value
+}
+
+/// `AC-NS.2.1`, pgbench `tpcb-like` hot row: 32 threads each run 200 explicit transactions
+/// `BEGIN; escrow_add(bid = 1, a); SAVEPOINT; escrow_add(bid = 1, b); ...`, ending each by
+/// `COMMIT` (both deltas), `ROLLBACK TO SAVEPOINT` then `COMMIT` (`a` alone), or `ROLLBACK`
+/// (neither). Expect every commit to succeed (no `WriteWriteConflict`, no row lock), the balance
+/// to equal the sum of the deltas the threads committed (computed by each thread on its own),
+/// no reservation left held (`floor == committed == ceil`), and no delta history kept once no
+/// snapshot is open.
+#[test]
+fn escrow_transactions_on_one_hot_row_conserve_the_balance_across_32_threads() {
+    const THREADS: i64 = 32;
+    const ROUNDS: i64 = 200;
+    // A snapshot that lags keeps every commit after it, and its deltas, for validation. One open
+    // across the whole run keeps 1,053,309 B (measured: aarch64 macOS, ede2ed01), four times the
+    // 262,144 B of 64 pages; the budget is about twice that, so no schedule fills it.
+    const BUDGET: u64 = 2 << 20;
+    let v = escrowed_branch_in(
+        Versioned::new(64, 1, |_| cmp())
+            .unwrap()
+            .with_budget(BUDGET),
+        Some(0),
+    );
+    let committed: i64 = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let v = Arc::clone(&v);
+                scope.spawn(move || {
+                    let mut d = Descender::new();
+                    let mut sum = 0i64;
+                    for round in 0..ROUNDS {
+                        let a = (thread * 7 + round) % 11 - 5;
+                        let b = round % 5 + 1;
+                        let mut txn = v.clock.begin().unwrap();
+                        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(a))
+                            .unwrap();
+                        let sp = txn.savepoint();
+                        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(b))
+                            .unwrap();
+                        match (thread + round) % 3 {
+                            0 => {
+                                v.commit(txn, &mut d).unwrap();
+                                sum += a + b;
+                            }
+                            1 => {
+                                v.rollback_to(&mut txn, sp, &mut d).unwrap();
+                                v.commit(txn, &mut d).unwrap();
+                                sum += a;
+                            }
+                            _ => v.abort(txn, &mut d).unwrap(),
+                        }
+                    }
+                    sum
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    assert_eq!(read_branch(&v), committed);
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!(
+        (slot.floor(), slot.committed(), slot.ceil()),
+        (committed, committed, committed),
+        "a reservation's headroom was left held"
+    );
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0, "history kept with no snapshot open");
+}
+
+/// `AC-NS.2.1`, SQLSTATE `22003`: an `int4` `bbalance` at `i32::MAX - 10` refuses `+11` as
+/// overflow and admits `+10` in the same transaction; a `CHECK (bbalance >= 0)` refuses a
+/// withdrawal past it as a `Constraint`; a stored `NULL` registers no slot and its delta is
+/// refused; a stored value outside `int4` is refused as overflow. Expect each refusal typed and
+/// the committed value exactly what the admitted deltas leave.
+#[test]
+fn escrow_refuses_int4_overflow_check_and_null_with_typed_errors() {
+    let near_top = i64::from(i32::MAX) - 10;
+    let v = escrowed_branch(Some(near_top));
+    let mut d = Descender::new();
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(11)),
+        Err(LimboError::IntegerOverflow)
+    ));
+    v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(10))
+        .unwrap();
+    v.commit(txn, &mut d).unwrap();
+    assert_eq!(read_branch(&v), i64::from(i32::MAX));
+
+    v.register_escrow_column(0, b"bid=2", BBALANCE, IntDomain::Int4, Some(100))
+        .unwrap();
+    let checked = |delta| EscrowDelta {
+        min_bound: Some(0),
+        ..plain(delta)
+    };
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, b"bid=2", BBALANCE, checked(-101)),
+        Err(LimboError::Constraint(_))
+    ));
+    v.escrow_add(&mut txn, 0, b"bid=2", BBALANCE, checked(-100))
+        .unwrap();
+    assert_eq!(v.escrow_value(&mut txn, 0, b"bid=2", BBALANCE).unwrap(), 0);
+    v.commit(txn, &mut d).unwrap();
+
+    assert_eq!(
+        v.register_escrow_column(0, b"bid=3", BBALANCE, IntDomain::Int4, None)
+            .unwrap(),
+        None
+    );
+    let mut txn = v.clock.begin().unwrap();
+    assert!(matches!(
+        v.escrow_add(&mut txn, 0, b"bid=3", BBALANCE, plain(1)),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    v.abort(txn, &mut d).unwrap();
+    assert!(matches!(
+        v.register_escrow_column(
+            0,
+            b"bid=4",
+            BBALANCE,
+            IntDomain::Int4,
+            Some(i64::from(i32::MAX) + 1)
+        ),
+        Err(LimboError::IntegerOverflow)
+    ));
+}
+
+/// `AC-NS.2.1`: a REPEATABLE READ / SERIALIZABLE snapshot keeps the value it began with. Pin a
+/// reader at `T0` (balance 1000), commit deltas `+1..=+100` (`+1..=+50` one by one, then four
+/// threads committing `+51..=+100` while the `T0` reader reads), pinning a second reader after
+/// `+50`. Expect the `T0` reader to read exactly 1000 at every read, the `T50` reader
+/// 1000 + 1275, a new reader 1000 + 5050, a writer its own uncommitted `+7` on top (read your
+/// writes) that no other reader sees, collection keeping what open snapshots need, and a
+/// snapshot older than the history kept refused once collection forgets it.
+#[test]
+fn snapshots_read_the_exact_escrowed_value_at_their_start() {
+    let v = escrowed_branch(Some(1000));
+    let mut d = Descender::new();
+    let mut at_t0 = v.clock.begin().unwrap();
+    let commit = |delta: i64| {
+        let mut d = Descender::new();
+        let mut txn = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(delta))
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+    };
+    for delta in 1..=50 {
+        commit(delta);
+        v.collect(&mut d).unwrap();
+    }
+    let mut at_t50 = v.clock.begin().unwrap();
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            let commit = &commit;
+            scope.spawn(move || {
+                for delta in (51..=100).filter(|delta| delta % 4 == lane) {
+                    commit(delta);
+                }
+            });
+        }
+        for _ in 0..200 {
+            assert_eq!(
+                v.escrow_value(&mut at_t0, 0, BRANCH, BBALANCE).unwrap(),
+                1000
+            );
+        }
+    });
+    v.collect(&mut d).unwrap();
+    assert_eq!(
+        v.escrow_value(&mut at_t0, 0, BRANCH, BBALANCE).unwrap(),
+        1000
+    );
+    assert_eq!(
+        v.escrow_value(&mut at_t50, 0, BRANCH, BBALANCE).unwrap(),
+        2275
+    );
+    assert_eq!(read_branch(&v), 6050);
+
+    let mut writer = v.clock.begin().unwrap();
+    v.escrow_add(&mut writer, 0, BRANCH, BBALANCE, plain(7))
+        .unwrap();
+    assert_eq!(
+        v.escrow_value(&mut writer, 0, BRANCH, BBALANCE).unwrap(),
+        6057
+    );
+    assert_eq!(read_branch(&v), 6050);
+    v.abort(writer, &mut d).unwrap();
+
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    let t0 = at_t0.start;
+    v.abort(at_t0, &mut d).unwrap();
+    v.abort(at_t50, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0);
+    assert!(matches!(
+        slot.value_at(t0),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(read_branch(&v), 6050);
+}
+
+/// The record the engine's own writer makes of `values` (the patch's independent oracle).
+fn record_of(values: &[Value]) -> Vec<u8> {
+    ImmutableRecord::from_values(values.iter(), values.len())
+        .unwrap()
+        .get_payload()
+        .to_vec()
+}
+
+/// `pgbench_branches`' row: `(bid, bbalance, filler)`, `bbalance` holding `balance`.
+fn branch_row(balance: i64) -> Vec<u8> {
+    record_of(&[
+        Value::from_i64(1),
+        Value::from_i64(balance),
+        Value::from_text("branch-1"),
+    ])
+}
+
+/// Every edge of SQLite's integer serial types (fileformat2 §2.1): the constants 0 and 1, and
+/// each width's two ends and one past them.
+const EDGES: [i64; 25] = [
+    0,
+    1,
+    -1,
+    127,
+    128,
+    -128,
+    -129,
+    32_767,
+    32_768,
+    -32_768,
+    -32_769,
+    8_388_607,
+    8_388_608,
+    -8_388_608,
+    -8_388_609,
+    2_147_483_647,
+    2_147_483_648,
+    -2_147_483_648,
+    -2_147_483_649,
+    140_737_488_355_327,
+    140_737_488_355_328,
+    -140_737_488_355_328,
+    -140_737_488_355_329,
+    i64::MAX,
+    i64::MIN,
+];
+
+/// `AC-NS.2.1`: set the integer column of a record, from and to every edge of SQLite's integer
+/// serial types, between an integer column and a text one. Expect the very bytes the engine's
+/// record writer makes of the new values (its serial type and width changing as the value's
+/// does, the other columns kept), and adding a delta the same as setting the sum.
+#[test]
+fn an_integer_column_patch_is_the_record_the_engine_writes() {
+    for &from in &EDGES {
+        for &to in &EDGES {
+            let before = branch_row(from);
+            let set = patch_record_int_column(&before, BBALANCE, |now| {
+                assert_eq!(now, from, "the patch reads the column's value");
+                Ok(to)
+            })
+            .unwrap();
+            assert_eq!(set, branch_row(to), "{from} -> {to}");
+            if let Some(delta) = to.checked_sub(from) {
+                let added = patch_record_int_column(&before, BBALANCE, |now| {
+                    now.checked_add(delta).ok_or(LimboError::IntegerOverflow)
+                })
+                .unwrap();
+                assert_eq!(added, branch_row(to), "{from} + {delta}");
+            }
+        }
+    }
+    // A header past 127 bytes, its size a two-byte varint: the last of 200 columns patched.
+    let mut wide: Vec<Value> = (0..200).map(Value::from_i64).collect();
+    let before = record_of(&wide);
+    *wide.last_mut().unwrap() = Value::from_i64(i64::MIN);
+    let patched = patch_record_int_column(&before, 199, |_| Ok(i64::MIN)).unwrap();
+    assert_eq!(patched, record_of(&wide));
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §3: patch a column that is `NULL`, a float, text or a blob, a column
+/// past the record's last, every strict prefix of a record, and a delta that overflows. Expect
+/// `Corrupt` for each record or column (the recovery that replays a delta fails closed rather
+/// than writing a wrong row), and the delta's own `IntegerOverflow` returned as it is.
+#[test]
+fn a_patch_refuses_what_is_not_an_integer_column() {
+    let mixed = record_of(&[
+        Value::Null,
+        Value::from_f64(1.5),
+        Value::from_text("t"),
+        Value::from_blob(vec![1, 2]),
+        Value::from_i64(9),
+    ]);
+    for col in 0..4u16 {
+        assert!(
+            matches!(
+                patch_record_int_column(&mixed, col, Ok),
+                Err(LimboError::Corrupt(_))
+            ),
+            "column {col}"
+        );
+    }
+    assert!(matches!(
+        patch_record_int_column(&mixed, 5, Ok),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert_eq!(
+        patch_record_int_column(&mixed, 4, |v| Ok(v + 1)).unwrap(),
+        record_of(&[
+            Value::Null,
+            Value::from_f64(1.5),
+            Value::from_text("t"),
+            Value::from_blob(vec![1, 2]),
+            Value::from_i64(10),
+        ])
+    );
+    let row = branch_row(1 << 40);
+    for len in 0..row.len() {
+        for col in 0..3u16 {
+            let patched = patch_record_int_column(&row[..len], col, Ok);
+            assert!(
+                matches!(patched, Err(LimboError::Corrupt(_))),
+                "column {col} of a record cut to {len} of {} bytes: {patched:?}",
+                row.len()
+            );
+        }
+    }
+    let mut longer = row;
+    longer.push(0);
+    assert!(matches!(
+        patch_record_int_column(&longer, BBALANCE, Ok),
+        Err(LimboError::Corrupt(_))
+    ));
+    assert!(matches!(
+        patch_record_int_column(&branch_row(i64::MAX), BBALANCE, |v| v
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)),
+        Err(LimboError::IntegerOverflow)
+    ));
+}
+
+/// The balances the deltas `T1..=T20` leave, from `0`: every integer serial type's width, both
+/// signs, the constants 0 and 1, and `i64::MAX - 10` last.
+const BALANCES: [i64; 21] = [
+    0,
+    1,
+    127,
+    128,
+    32_768,
+    8_388_608,
+    2_147_483_648,
+    140_737_488_355_328,
+    -5,
+    -129,
+    0,
+    1,
+    -1,
+    255,
+    -32_769,
+    70_000,
+    -9_000_000_000,
+    1 << 50,
+    -(1 << 50),
+    0,
+    i64::MAX - 10,
+];
+
+fn durable_branch(db: &Database) -> Option<Vec<u8>> {
+    let mut d = Descender::new();
+    let snap = db.v.clock.snapshot().unwrap();
+    let row = db.get(&mut d, &snap, 0, BRANCH).unwrap();
+    db.v.clock.close(snap.start);
+    row
+}
+
+/// One transaction of `db` adding `delta` to the branch's balance by escrow, durable.
+fn commit_delta(db: &Database, delta: i64) -> u64 {
+    let mut d = Descender::new();
+    let mut txn = db.begin().unwrap();
+    db.v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(delta))
+        .unwrap();
+    db.commit(txn, &mut d, db.lane(), true).unwrap()
+}
+
+/// `AC-NS.2.1`, `T-T1.3.1`, §16.6: on a durable database, register the branch's `bbalance` (a
+/// SQLite record holding 0) and commit the deltas `T1..=T20` by escrow, each durable, the row's
+/// integer changing width at each; checkpoint at `T10`, run checkpoints while `T11..=T15`
+/// commit, and commit `T16..=T20` after the last; cut the power and reopen. Expect the row to be
+/// exactly the record of `i64::MAX - 10` (no delta lost, none applied twice: the checkpoint holds
+/// each slot's value at its timestamp, and the replay adds only those after it), and a second
+/// power cut and reopen to find the very same bytes.
+#[test]
+fn durable_escrow_deltas_recover_exactly_across_checkpoints_and_power_cuts() {
+    let disk = Arc::new(Simulated::new(73, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(BALANCES[0]))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(BALANCES[0]))
+            .unwrap()
+            .unwrap();
+        let delta = |t: usize| BALANCES[t] - BALANCES[t - 1];
+        let mut t10 = 0;
+        for t in 1..=10 {
+            t10 = commit_delta(&db, delta(t));
+        }
+        assert_eq!(
+            db.checkpoint().unwrap(),
+            t10,
+            "the checkpoint is taken at T10"
+        );
+        std::thread::scope(|s| {
+            let checkpoints =
+                s.spawn(|| (0..3).map(|_| db.checkpoint().unwrap()).collect::<Vec<_>>());
+            for t in 11..=15 {
+                commit_delta(&db, delta(t));
+            }
+            let taken = checkpoints.join().unwrap();
+            assert!(taken.iter().all(|&ts| ts >= t10), "{taken:?}");
+        });
+        db.checkpoint().unwrap();
+        for t in 16..=20 {
+            commit_delta(&db, delta(t));
+        }
+    }
+    disk.power_cut().unwrap();
+    let after_first = {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        durable_branch(&db).expect("the branch row is recovered")
+    };
+    assert_eq!(after_first, branch_row(i64::MAX - 10));
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db).unwrap(), after_first);
+}
+
+/// `AC-NS.2.1`, §16.6, CLAUDE.md §3: on a durable database, commit an escrow delta on the
+/// branch, then put the row and remove it in general writes. Expect both refused with
+/// `InvalidArgument` while the row has escrow columns (a put would carry the registered value
+/// back over the delta, and a delta after a removal would name no row to replay on), the delta
+/// still recovered exactly after a power cut, and a general put of the recovered row, which has
+/// no escrow columns after a reopen, taken and recovered.
+#[test]
+fn a_general_write_of_an_escrowed_row_is_refused_and_recovery_stays_exact() {
+    let disk = Arc::new(Simulated::new(74, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(100))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(1).unwrap();
+        db.v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        commit_delta(&db, 23);
+        let mut txn = db.begin().unwrap();
+        assert!(matches!(
+            db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(5)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            db.remove(&mut d, &mut txn, 0, BRANCH),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        commit_delta(&db, -3);
+    }
+    disk.power_cut().unwrap();
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        assert_eq!(durable_branch(&db).unwrap(), branch_row(120));
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(7)).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+    }
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db).unwrap(), branch_row(7));
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §2: hold more escrow reservations than a transaction keeps inline (one
+/// on each of 7 rows), then end it by abort, by a rollback to a savepoint taken after the first
+/// (then an abort), and by commit (then a collection with no snapshot open). Expect the store's
+/// budget back at exactly what it held before each transaction: the reservations' heap buffer,
+/// their history and their redo records all given back.
+#[test]
+fn reservations_past_the_inline_room_give_their_charge_back() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(7).unwrap();
+    let rows: Vec<Vec<u8>> = (0..7).map(|i| format!("bid={i}").into_bytes()).collect();
+    for row in &rows {
+        v.register_escrow_column(0, row, BBALANCE, IntDomain::Int8, Some(0))
+            .unwrap()
+            .unwrap();
+    }
+    let mut d = Descender::new();
+    let hold_all = |txn: &mut amphora_engine::storage::versioned::version::Txn| {
+        for row in &rows {
+            v.escrow_add(txn, 0, row, BBALANCE, plain(1)).unwrap();
+        }
+    };
+    v.collect(&mut d).unwrap();
+    let before = v.budget_held();
+
+    let mut txn = v.clock.begin().unwrap();
+    hold_all(&mut txn);
+    v.abort(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after an abort");
+
+    let mut txn = v.clock.begin().unwrap();
+    v.escrow_add(&mut txn, 0, &rows[0], BBALANCE, plain(1))
+        .unwrap();
+    let sp = txn.savepoint();
+    for row in &rows[1..] {
+        v.escrow_add(&mut txn, 0, row, BBALANCE, plain(1)).unwrap();
+    }
+    v.rollback_to(&mut txn, sp, &mut d).unwrap();
+    v.abort(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a rollback to a savepoint");
+
+    let mut txn = v.clock.begin().unwrap();
+    hold_all(&mut txn);
+    v.commit(txn, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a commit and a collection");
+    let mut reader = v.clock.begin().unwrap();
+    for row in &rows {
+        assert_eq!(v.escrow_value(&mut reader, 0, row, BBALANCE).unwrap(), 1);
+    }
+    v.abort(reader, &mut d).unwrap();
+}
+
+/// `AC-NS.2.1`: a transaction whose only write is an escrow delta is a writer, so its reads are
+/// validated at commit. Under OCC and Precision, `T1` reads `flag` and reserves `-10` on the
+/// branch; `T2` changes `flag` and commits first. Expect `T1`'s commit refused with
+/// `SerializationFailure`, the branch still 100, and the reservation's headroom given back.
+#[test]
+fn an_escrow_only_transaction_validates_its_reads_like_any_writer() {
+    for validation in [Validation::Occ, Validation::Precision] {
+        let v = Versioned::new(64, 1, |_| cmp())
+            .unwrap()
+            .with_validation(validation);
+        v.enable_escrow(4).unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut setup = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut setup, b"flag", b"open")
+            .unwrap();
+        v.commit(setup, &mut d).unwrap();
+        v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+
+        let mut t1 = v.clock.begin().unwrap();
+        assert_eq!(
+            t.read(&v.pool, &mut d, &v.clock, &mut t1, b"flag").unwrap(),
+            Some(b"open".to_vec())
+        );
+        v.escrow_add(&mut t1, 0, BRANCH, BBALANCE, plain(-10))
+            .unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        t.put(&v.pool, &mut d, &v.clock, &mut t2, b"flag", b"closed")
+            .unwrap();
+        v.commit(t2, &mut d).unwrap();
+
+        assert!(
+            matches!(v.commit(t1, &mut d), Err(LimboError::SerializationFailure)),
+            "{validation:?}: an escrow-only writer committed over a changed read"
+        );
+        assert_eq!(read_branch(&v), 100, "{validation:?}");
+        let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+        let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+        assert_eq!((slot.floor(), slot.ceil()), (100, 100), "{validation:?}");
+    }
+}
+
+/// `AC-NS.2.1`, CLAUDE.md §2: a transaction holding seven reservations is dropped without a
+/// commit or an abort. Expect its headroom back (`floor == committed == ceil`) and the store's
+/// budget back at what it held before; then a burst of 64 one-delta commits, collected with no
+/// snapshot open, leaves the slot's history buffer with room for nothing.
+#[test]
+fn a_dropped_transaction_and_a_collected_burst_give_everything_back() {
+    let v = escrowed_branch(Some(0));
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    let before = v.budget_held();
+    let mut txn = v.clock.begin().unwrap();
+    for _ in 0..7 {
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+    }
+    drop(txn);
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!((slot.floor(), slot.committed(), slot.ceil()), (0, 0, 0));
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.budget_held(), before, "after a dropped transaction");
+
+    let reader = v.clock.begin().unwrap();
+    for _ in 0..64 {
+        let mut txn = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+    }
+    assert_eq!(slot.kept_deltas(), 64);
+    assert!(slot.history_capacity() >= 64);
+    v.abort(reader, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0);
+    assert_eq!(slot.history_capacity(), 0, "the burst's buffer was kept");
+    assert_eq!(v.budget_held(), before, "after the burst is collected");
+    assert_eq!(read_branch(&v), 64);
+}
+
+/// `AC-NS.2.1`, SQLSTATE `22003`: a reader's snapshot holds an `int8` column at `i64::MAX - 5`
+/// and an `int4` one at `i32::MAX - 5`; another transaction then commits `-100` on both, so the
+/// reader may reserve `+50` and `-60` on the `int8` column and `+50` on the `int4` one. Expect
+/// the reader's own value of the `int8` column to be exactly `i64::MAX - 15` (no overflow of a
+/// partial sum), its `int4` value, `i32::MAX + 45`, refused as overflow, and another store's
+/// read of the same transaction refused as `InvalidArgument`.
+#[test]
+fn a_readers_own_escrow_value_is_summed_exactly_in_its_domain() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, b"int8", 1, IntDomain::Int8, Some(i64::MAX - 5))
+        .unwrap()
+        .unwrap();
+    v.register_escrow_column(
+        0,
+        b"int4",
+        1,
+        IntDomain::Int4,
+        Some(i64::from(i32::MAX) - 5),
+    )
+    .unwrap()
+    .unwrap();
+    let mut d = Descender::new();
+    let mut reader = v.clock.begin().unwrap();
+    let mut other = v.clock.begin().unwrap();
+    v.escrow_add(&mut other, 0, b"int8", 1, plain(-100))
+        .unwrap();
+    v.escrow_add(&mut other, 0, b"int4", 1, plain(-100))
+        .unwrap();
+    v.commit(other, &mut d).unwrap();
+
+    v.escrow_add(&mut reader, 0, b"int8", 1, plain(50)).unwrap();
+    v.escrow_add(&mut reader, 0, b"int8", 1, plain(-60))
+        .unwrap();
+    assert_eq!(
+        v.escrow_value(&mut reader, 0, b"int8", 1).unwrap(),
+        i64::MAX - 15
+    );
+    v.escrow_add(&mut reader, 0, b"int4", 1, plain(50)).unwrap();
+    assert!(matches!(
+        v.escrow_value(&mut reader, 0, b"int4", 1),
+        Err(LimboError::IntegerOverflow)
+    ));
+
+    let elsewhere = Versioned::new(64, 1, |_| cmp()).unwrap();
+    elsewhere.enable_escrow(4).unwrap();
+    elsewhere
+        .register_escrow_column(0, b"int8", 1, IntDomain::Int8, Some(7))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        elsewhere.escrow_value(&mut reader, 0, b"int8", 1),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    v.abort(reader, &mut d).unwrap();
+}
+
+/// `AC-NS.2.1`: a column registered after commits holds the value committed by then, which a
+/// snapshot taken before them never read. Expect a reader begun before the registering
+/// store's last commit refused with `InvalidArgument`, and one begun after it to read the
+/// registered value.
+#[test]
+fn a_snapshot_older_than_a_registered_column_is_refused() {
+    let v = Versioned::new(64, 1, |_| cmp()).unwrap();
+    v.enable_escrow(4).unwrap();
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut before = v.clock.begin().unwrap();
+    let mut writer = v.clock.begin().unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut writer, b"other", b"row")
+        .unwrap();
+    v.commit(writer, &mut d).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(42))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        v.escrow_value(&mut before, 0, BRANCH, BBALANCE),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert_eq!(read_branch(&v), 42);
+    v.abort(before, &mut d).unwrap();
+}
+
+/// `AC-NS.2.1`, `CLAUDE.md §2`: `History::deltas` must charge its full allocated backing capacity
+/// (`history_capacity * size_of::<(u64, i64)>()`) at every point in time — during burst growth,
+/// across partial CLRS §17.4.2 contraction (zero uncharged 2x slack), on tight-budget refusal
+/// before touching the allocator, on full collection back to baseline, and on drop with uncollected
+/// deltas. Its stores validate by snapshot isolation, which keeps no commit for validation, so the
+/// budget moves by the history buffer alone (an escrow commit's kept write set is charged under
+/// the validations that keep it, `an_escrow_commits_kept_write_set_is_charged_and_collected`).
+#[test]
+fn history_deltas_charges_exact_capacity_refuses_tight_budget_and_refunds_on_collect() {
+    let elem_bytes = u64::try_from(std::mem::size_of::<(u64, i64)>()).unwrap();
+    assert_eq!(elem_bytes, 16);
+
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int4, Some(0))
+        .unwrap();
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    let baseline = v.budget_held();
+    let slot_id = v.escrow_column_for(0, BRANCH, BBALANCE).unwrap();
+    let slot = v.escrow_table().unwrap().slot(slot_id).unwrap();
+    assert_eq!(slot.history_capacity(), 0);
+
+    // Pin a lightweight read snapshot (holds 0 budget bytes) so deltas accumulate.
+    let snap_start = v.clock.snapshot().unwrap();
+    let mut snap_after_48 = None;
+    for i in 1..=64u64 {
+        let mut txn = v.clock.begin().unwrap();
+        v.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+        v.commit(txn, &mut d).unwrap();
+        let cap = slot.history_capacity();
+        assert!(cap >= usize::try_from(i).unwrap());
+        let cap_bytes = u64::try_from(cap).unwrap() * elem_bytes;
+        assert_eq!(
+            v.budget_held() - baseline,
+            cap_bytes,
+            "commit {i}: budget must charge full history capacity ({cap} * {elem_bytes} B), not len"
+        );
+        if i == 33 {
+            // 33rd commit doubles 32 -> 64: slack (31 entries) must still be charged.
+            assert!(
+                cap > 33,
+                "expected doubling headroom past 33 entries, got {cap}"
+            );
+        }
+        if i == 48 {
+            snap_after_48 = Some(v.clock.snapshot().unwrap());
+        }
+    }
+    assert_eq!(slot.kept_deltas(), 64);
+    assert_eq!(slot.history_capacity(), 64);
+    assert_eq!(v.budget_held() - baseline, 64 * elem_bytes);
+
+    // Partial collection: drop snap_start so 48 entries are forgotten, leaving 16 kept.
+    // CLRS §17.4.2 contracts 64 -> 32 (2x slack), and all 32 entries must stay charged.
+    v.clock.close(snap_start.start);
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 16);
+    let shrunk_cap = slot.history_capacity();
+    assert_eq!(shrunk_cap, 32, "16/64 <= 1/4 must contract to 32");
+    assert_eq!(
+        v.budget_held() - baseline,
+        u64::try_from(shrunk_cap).unwrap() * elem_bytes,
+        "2x slack after CLRS §17.4.2 contraction must stay charged"
+    );
+
+    // Full collection: drop remaining snapshot -> capacity drops to 0, budget returns to baseline.
+    v.clock.close(snap_after_48.unwrap().start);
+    v.collect(&mut d).unwrap();
+    assert_eq!(slot.kept_deltas(), 0);
+    assert_eq!(slot.history_capacity(), 0);
+    assert_eq!(v.budget_held(), baseline, "zero leaked bytes after collect");
+    assert_eq!(read_branch(&v), 64);
+
+    // Tight budget: refuse growth BEFORE allocating when remaining room < 1 entry (16 B).
+    let probe = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    probe.enable_escrow(1).unwrap();
+    probe
+        .register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(10))
+        .unwrap()
+        .unwrap();
+    let fixed_overhead = probe.budget_held();
+    drop(probe);
+
+    // Allow fixed overhead + room for 1 delta entry (16 B) + 1 redo record, but NOT a 2nd entry.
+    // Redo record for BRANCH ("bid=1", len 5) is 13 + 5 + 10 = 28 B; let's measure exact headroom
+    // for 1 committed delta (whose redo buffer is freed on commit), then pin a snapshot and refuse
+    // the 2nd delta before allocating cap=2.
+    let tight_limit = fixed_overhead + elem_bytes + 64;
+    let tight = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot)
+        .with_budget(tight_limit);
+    tight.enable_escrow(1).unwrap();
+    let tight_slot_id = tight
+        .register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(10))
+        .unwrap()
+        .unwrap();
+    let tight_slot = tight.escrow_table().unwrap().slot(tight_slot_id).unwrap();
+    let tight_snap = tight.clock.snapshot().unwrap();
+
+    // Commit deltas while budget permits; once the budget cannot accommodate the next capacity
+    // growth, `escrow_add` must return `MemoryBudget` BEFORE growing `history_capacity()`.
+    let mut committed = 0i64;
+    let mut refused = false;
+    for _ in 0..16 {
+        let mut txn = tight.clock.begin().unwrap();
+        let cap_before = tight_slot.history_capacity();
+        let held_before = tight.budget_held();
+        match tight.escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1)) {
+            Ok(()) => {
+                tight.commit(txn, &mut d).unwrap();
+                committed += 1;
+            }
+            Err(LimboError::MemoryBudget(_)) => {
+                assert_eq!(
+                    tight_slot.history_capacity(),
+                    cap_before,
+                    "budget refusal must happen before allocating history capacity"
+                );
+                assert_eq!(
+                    (
+                        tight_slot.floor(),
+                        tight_slot.committed(),
+                        tight_slot.ceil()
+                    ),
+                    (10 + committed, 10 + committed, 10 + committed),
+                    "refused reservation must leave slot headroom unchanged"
+                );
+                assert_eq!(
+                    tight.budget_held(),
+                    held_before,
+                    "refused growth must leak zero budget bytes"
+                );
+                tight.abort(txn, &mut d).unwrap();
+                refused = true;
+                break;
+            }
+            Err(other) => panic!("expected MemoryBudget refusal, got {other:?}"),
+        }
+    }
+    assert!(committed >= 1, "at least one delta should fit");
+    assert!(refused, "tight budget must refuse further history growth");
+    tight.clock.close(tight_snap.start);
+    tight.collect(&mut d).unwrap();
+    assert_eq!(tight_slot.history_capacity(), 0);
+    assert_eq!(tight.budget_held(), fixed_overhead);
+
+    // Drop with uncollected history on a shared Source: also verifies direct <16 B pre-charge
+    // refusal inside `reserve_held` before touching the allocator, and 100% Drop refund.
+    let shared: Arc<Capped> = Arc::new(Capped::new(64 * 1024 * 1024));
+    let source: Arc<dyn Source> = shared.clone();
+    {
+        let owned = Versioned::new_in(Pool::shared(source), 1, |_| cmp())
+            .unwrap()
+            .with_validation(Validation::Snapshot);
+        owned.enable_escrow(1).unwrap();
+        let owned_slot_id = owned
+            .register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(0))
+            .unwrap()
+            .unwrap();
+        let owned_slot = owned.escrow_table().unwrap().slot(owned_slot_id).unwrap();
+        let pin = owned.clock.snapshot().unwrap();
+        for _ in 0..32 {
+            let mut txn = owned.clock.begin().unwrap();
+            owned
+                .escrow_add(&mut txn, 0, BRANCH, BBALANCE, plain(1))
+                .unwrap();
+            owned.commit(txn, &mut d).unwrap();
+        }
+        assert_eq!(owned_slot.history_capacity(), 32);
+
+        // Drain the shared Source so only 8 B (< 16 B for 1 DeltaEntry) remain: `reserve_held`
+        // itself must refuse with `MemoryBudget` before calling `try_reserve_exact`.
+        let mut blocked = owned.clock.begin().unwrap();
+        let room = shared.room().unwrap();
+        let drain = room.saturating_sub(8);
+        shared.take("peer pressure", drain).unwrap();
+        let held_before = owned.budget_held();
+        assert!(matches!(
+            owned.escrow_add(&mut blocked, 0, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(owned_slot.history_capacity(), 32);
+        assert_eq!(owned.budget_held(), held_before);
+        assert_eq!(
+            (
+                owned_slot.floor(),
+                owned_slot.committed(),
+                owned_slot.ceil()
+            ),
+            (32, 32, 32)
+        );
+        owned.abort(blocked, &mut d).unwrap();
+        shared.give(drain);
+
+        // Once pressure lifts, the 33rd commit doubles 32 -> 64 cleanly; drop WITHOUT collect().
+        let mut txn33 = owned.clock.begin().unwrap();
+        owned
+            .escrow_add(&mut txn33, 0, BRANCH, BBALANCE, plain(1))
+            .unwrap();
+        owned.commit(txn33, &mut d).unwrap();
+        assert_eq!(owned_slot.history_capacity(), 64);
+        owned.clock.close(pin.start);
+    }
+    assert_eq!(
+        shared.held(),
+        0,
+        "dropping Versioned with uncollected History::deltas must refund 100% of charged capacity"
+    );
+}
+
+/// `AC-NS.2.1`, §16.6: `durable::Database::register_escrow_column` reads the committed row under
+/// `gate.write()` and seeds the slot at `visible`, refusing snapshots older than registration;
+/// concurrent escrow delta commits apply on top and persist across checkpoint materialization and
+/// power-cut reopen; re-registering an already-registered or post-reopen slot with the same domain
+/// returns its live slot without clobbering uncommitted/committed deltas, while a conflicting
+/// domain is refused with `InvalidArgument`.
+#[test]
+fn durable_register_escrow_column_seeds_from_row_persists_and_is_idempotent_across_reopen() {
+    let disk = Arc::new(Simulated::new(75, 1).unwrap());
+    {
+        let db = Arc::new(Database::open(disk.clone(), 64, 1, cmp).unwrap());
+        let mut d = Descender::new();
+
+        // Commit initial value 100, pin a snapshot before the next commit, then update to 250.
+        let mut t1 = db.begin().unwrap();
+        db.put(&mut d, &mut t1, 0, BRANCH, &branch_row(100))
+            .unwrap();
+        db.commit(t1, &mut d, db.lane(), true).unwrap();
+
+        let mut older_reader = db.begin().unwrap();
+
+        let mut t2 = db.begin().unwrap();
+        db.put(&mut d, &mut t2, 0, BRANCH, &branch_row(250))
+            .unwrap();
+        db.commit(t2, &mut d, db.lane(), true).unwrap();
+
+        db.v.enable_escrow(4).unwrap();
+        let slot_id = db
+            .register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+            .unwrap()
+            .expect("committed integer row must register");
+
+        // Snapshot taken before durable registration fails closed (never fabricates a value).
+        assert!(
+            matches!(
+                db.v.escrow_value(&mut older_reader, 0, BRANCH, BBALANCE),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "snapshot older than durable registration must fail closed"
+        );
+        db.abort(older_reader, &mut d).unwrap();
+
+        // Fresh reader observes exact decoded base 250.
+        assert_eq!(read_branch(&db.v), 250);
+
+        // Concurrent escrow delta commits apply cleanly on top of 250.
+        std::thread::scope(|s| {
+            let db_a = Arc::clone(&db);
+            let db_b = Arc::clone(&db);
+            let a = s.spawn(move || {
+                for _ in 0..10 {
+                    commit_delta(&db_a, 3);
+                }
+            });
+            let b = s.spawn(move || {
+                for _ in 0..5 {
+                    commit_delta(&db_b, -1);
+                }
+            });
+            a.join().unwrap();
+            b.join().unwrap();
+        });
+        assert_eq!(read_branch(&db.v), 275);
+
+        // Idempotent re-registration returns the exact live slot without clobbering 275 back to 250.
+        assert_eq!(
+            db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+                .unwrap(),
+            Some(slot_id)
+        );
+        assert_eq!(read_branch(&db.v), 275);
+
+        // Conflicting domain on an already-registered column is refused and keeps live slot intact.
+        assert!(matches!(
+            db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int4),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(read_branch(&db.v), 275);
+
+        // Checkpoint materializes 275, then commit +10 after checkpoint -> 285.
+        db.checkpoint().unwrap();
+        commit_delta(&db, 10);
+        assert_eq!(read_branch(&db.v), 285);
+    }
+
+    // Power cut + reopen: recovery materializes 285 into the row; re-registering seeds 285,
+    // subsequent deltas apply on top, and re-registering again keeps the live value intact.
+    disk.power_cut().unwrap();
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        assert_eq!(durable_branch(&db), Some(branch_row(285)));
+        let mut d = Descender::new();
+        db.v.enable_escrow(4).unwrap();
+        let reopened_slot = db
+            .register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+            .unwrap()
+            .expect("recovered row must register with recovered value");
+        assert_eq!(read_branch(&db.v), 285);
+
+        commit_delta(&db, 15);
+        assert_eq!(read_branch(&db.v), 300);
+
+        // Re-registering post-reopen returns the same live slot without clobbering 300.
+        assert_eq!(
+            db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+                .unwrap(),
+            Some(reopened_slot)
+        );
+        assert_eq!(read_branch(&db.v), 300);
+        db.checkpoint().unwrap();
+    }
+
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db), Some(branch_row(300)));
+}
+
+/// `AC-NS.2.1`, `CLAUDE.md §3`, §16.6: `durable::Database::register_escrow_column` refuses
+/// disabled escrow, non-integer columns (`REAL`/`TEXT`/`BLOB`), out-of-bounds `col_idx`, values
+/// outside `IntDomain`, chunked/overflow rows, oversized inline rows without room for full-width
+/// integer growth, malformed records, and rows with an open uncommitted writer — returning
+/// `Ok(None)` for absent/removed rows and SQL `NULL` columns, claiming zero slots on any refusal.
+#[test]
+fn durable_register_escrow_column_refuses_absent_null_non_int_overflow_and_open_writer() {
+    let disk = Arc::new(Simulated::new(76, 1).unwrap());
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    let mut d = Descender::new();
+
+    // Refused before enable_escrow.
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8),
+        Err(LimboError::InvalidArgument(_))
+    ));
+
+    db.v.enable_escrow(8).unwrap();
+
+    // Absent row -> Ok(None), 0 slots claimed.
+    assert_eq!(
+        db.register_escrow_column(&mut d, 0, b"absent", BBALANCE, IntDomain::Int8)
+            .unwrap(),
+        None
+    );
+
+    // Seed rows covering: removed row, NULL + REAL + TEXT + BLOB + Int8-overflow-Int4,
+    // chunked/overflow row, oversized inline row, and corrupt bytes.
+    let mixed = record_of(&[
+        Value::Null,
+        Value::from_f64(2.5),
+        Value::from_text("hello"),
+        Value::from_blob(vec![1, 2, 3]),
+        Value::from_i64(i64::from(i32::MAX) + 1),
+    ]);
+    let overflow_key = b"chunked";
+    let inline_limit = overflow::inline_len(overflow_key).unwrap();
+    let big_text = "x".repeat(inline_limit + 128);
+    let chunked_row = record_of(&[
+        Value::from_i64(1),
+        Value::from_i64(50),
+        Value::from_text(big_text),
+    ]);
+    assert!(chunked_row.len() > inline_limit);
+
+    // Inline row with value 0 (width 0) whose length is `inline_limit - 3`: fits inline today,
+    // but an Int8 delta widening col 1 to 8 bytes would reach `inline_limit + 5 > inline_limit`.
+    let near_key = b"near_full";
+    let near_limit = overflow::inline_len(near_key).unwrap();
+    let base_zero = record_of(&[Value::from_i64(1), Value::from_i64(0), Value::from_text("")]);
+    let pad_len = near_limit - base_zero.len() - 4;
+    let mut near_row = record_of(&[
+        Value::from_i64(1),
+        Value::from_i64(0),
+        Value::from_text("y".repeat(pad_len)),
+    ]);
+    // Adjust padding so `near_row.len()` sits strictly within `(near_limit - 8)..near_limit`.
+    if near_row.len() >= near_limit {
+        let trim = near_row.len() - near_limit + 3;
+        near_row = record_of(&[
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_text("y".repeat(pad_len - trim)),
+        ]);
+    }
+    assert!(near_row.len() < near_limit);
+    assert!(near_row.len() + 8 >= near_limit);
+
+    let mut setup = db.begin().unwrap();
+    db.put(&mut d, &mut setup, 0, b"removed", &branch_row(10))
+        .unwrap();
+    db.put(&mut d, &mut setup, 0, b"mixed", &mixed).unwrap();
+    db.put(&mut d, &mut setup, 0, overflow_key, &chunked_row)
+        .unwrap();
+    db.put(&mut d, &mut setup, 0, near_key, &near_row).unwrap();
+    db.put(&mut d, &mut setup, 0, b"corrupt", &[0xff, 0xff, 0xff])
+        .unwrap();
+    db.put(&mut d, &mut setup, 0, b"open_key", &branch_row(42))
+        .unwrap();
+    db.commit(setup, &mut d, db.lane(), true).unwrap();
+
+    let mut del = db.begin().unwrap();
+    db.remove(&mut d, &mut del, 0, b"removed").unwrap();
+    db.commit(del, &mut d, db.lane(), true).unwrap();
+
+    // Removed row -> Ok(None).
+    assert_eq!(
+        db.register_escrow_column(&mut d, 0, b"removed", BBALANCE, IntDomain::Int8)
+            .unwrap(),
+        None
+    );
+
+    // NULL column -> Ok(None).
+    assert_eq!(
+        db.register_escrow_column(&mut d, 0, b"mixed", 0, IntDomain::Int8)
+            .unwrap(),
+        None
+    );
+
+    // REAL (col 1), TEXT (col 2), BLOB (col 3), and out-of-bounds (col 5) -> InvalidArgument.
+    for col in [1u16, 2, 3, 5] {
+        assert!(
+            matches!(
+                db.register_escrow_column(&mut d, 0, b"mixed", col, IntDomain::Int8),
+                Err(LimboError::InvalidArgument(_))
+            ),
+            "col {col} must be refused with InvalidArgument"
+        );
+    }
+
+    // Stored value past i32::MAX with IntDomain::Int4 -> IntegerOverflow.
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, b"mixed", 4, IntDomain::Int4),
+        Err(LimboError::IntegerOverflow)
+    ));
+
+    // Chunked/overflow row -> InvalidArgument (no panic, no truncation, no slot).
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, overflow_key, BBALANCE, IntDomain::Int8),
+        Err(LimboError::InvalidArgument(_))
+    ));
+
+    // Near-full inline row without Int8 growth headroom -> InvalidArgument.
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, near_key, BBALANCE, IntDomain::Int8),
+        Err(LimboError::InvalidArgument(_))
+    ));
+
+    // Corrupt SQLite record -> Corrupt.
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, b"corrupt", BBALANCE, IntDomain::Int8),
+        Err(LimboError::Corrupt(_))
+    ));
+
+    // Open uncommitted writer on row -> WriteWriteConflict; once aborted, registration succeeds.
+    let mut open_w = db.begin().unwrap();
+    db.put(&mut d, &mut open_w, 0, b"open_key", &branch_row(99))
+        .unwrap();
+    assert!(matches!(
+        db.register_escrow_column(&mut d, 0, b"open_key", BBALANCE, IntDomain::Int8),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    assert_eq!(
+        db.v.escrow_table().unwrap().claimed_slots().len(),
+        0,
+        "no failed or None registration may claim a slot"
+    );
+    db.abort(open_w, &mut d).unwrap();
+
+    // After the open writer aborts, registration succeeds with committed value 42.
+    let slot = db
+        .register_escrow_column(&mut d, 0, b"open_key", BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .expect("committed row after open writer abort must register");
+    assert_eq!(db.v.escrow_table().unwrap().claimed_slots().len(), 1);
+    assert_eq!(
+        db.v.escrow_table().unwrap().slot(slot).unwrap().committed(),
+        42
+    );
+}
+
+/// `AC-NS.2.5`, §16.6: hold an escrow reservation on a row of tree 1, then drop the tree. Expect
+/// the drop refused `Busy` while the reservation is held, the reservation's commit to succeed and
+/// the drop then to succeed, a delta on the dropped tree's row refused `InvalidArgument`, and the
+/// store to reopen after a power cut (no delta is logged after the drop's record).
+#[test]
+fn a_held_escrow_reservation_holds_off_a_drop_and_a_dropped_row_takes_no_delta() {
+    let disk = Arc::new(Simulated::new(901, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 1, BRANCH, &branch_row(100))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(4).unwrap();
+        db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+        let mut open = db.begin().unwrap();
+        db.v.escrow_add(&mut open, 1, BRANCH, BBALANCE, plain(25))
+            .unwrap();
+        assert!(matches!(db.drop_tree(&mut d, 1), Err(LimboError::Busy)));
+        db.commit(open, &mut d, db.lane(), true).unwrap();
+        db.drop_tree(&mut d, 1).unwrap();
+        let mut after = db.begin().unwrap();
+        assert!(matches!(
+            db.v.escrow_add(&mut after, 1, BRANCH, BBALANCE, plain(10)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        db.abort(after, &mut d).unwrap();
+    }
+    disk.power_cut().unwrap();
+    Database::open(disk, 64, 2, cmp).unwrap();
+}
+
+/// `AC-NS.2.5`, `CLAUDE.md §2`: register two escrow columns of one row of tree 1 (the second
+/// spills the row's column list to the heap), then drop the tree. Expect the registration charged,
+/// the store's budget after the drop equal to a twin store's that registered nothing and dropped
+/// the same tree (the independent oracle), and a delta on the row refused.
+#[test]
+fn a_drop_gives_back_its_escrow_registrations_charge() {
+    let held_after_drop = |register: bool| {
+        let v = Versioned::new(64, 2, |_| cmp()).unwrap();
+        v.enable_escrow(4).unwrap();
+        let before = v.budget_held();
+        if register {
+            v.register_escrow_column(1, BRANCH, BBALANCE, IntDomain::Int8, Some(5))
+                .unwrap()
+                .unwrap();
+            v.register_escrow_column(1, BRANCH, 2, IntDomain::Int8, Some(6))
+                .unwrap()
+                .unwrap();
+            assert!(v.budget_held() > before, "the registration is charged");
+        }
+        v.drop_tree(1).unwrap();
+        let mut txn = v.clock.begin().unwrap();
+        assert!(matches!(
+            v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        let mut d = Descender::new();
+        v.abort(txn, &mut d).unwrap();
+        v.budget_held()
+    };
+    assert_eq!(held_after_drop(true), held_after_drop(false));
+}
+
+/// §16.6, `AC-NS.2.1`: race `register_escrow_column` of a row against a general write of it (a
+/// removal on even rounds, a put of balance 7 on odd ones), each on its own thread released
+/// together, over 200 rows. A registration is wholly before the write's check (the write refused
+/// `InvalidArgument`) or wholly after its commit. Expect a removal and a registration never both
+/// to succeed, every registered row's stored record to be `branch_row` of its escrow value (a put
+/// that committed first is the value it was seeded with), and, after a delta of 3 on each and a
+/// power cut, every registered row to recover as `branch_row(value + 3)`.
+#[test]
+fn a_general_write_racing_a_registration_never_lands_on_the_escrowed_row() {
+    const ROWS: usize = 200;
+    let disk = Arc::new(Simulated::new(903, 2).unwrap());
+    let db = Arc::new(Database::open(disk.clone(), 128, 1, cmp).unwrap());
+    db.v.enable_escrow(ROWS).unwrap();
+    let mut d = Descender::new();
+    let key = |i: usize| format!("race-{i:04}").into_bytes();
+    let mut setup = db.begin().unwrap();
+    for i in 0..ROWS {
+        db.put(&mut d, &mut setup, 0, &key(i), &branch_row(100))
+            .unwrap();
+    }
+    db.commit(setup, &mut d, db.lane(), true).unwrap();
+    let mut registered = Vec::new();
+    for i in 0..ROWS {
+        let barrier = std::sync::Barrier::new(2);
+        let (reg, wrote) = std::thread::scope(|s| {
+            let reg = s.spawn(|| {
+                let mut d = Descender::new();
+                barrier.wait();
+                matches!(
+                    db.register_escrow_column(&mut d, 0, &key(i), BBALANCE, IntDomain::Int8),
+                    Ok(Some(_))
+                )
+            });
+            let wrote = s.spawn(|| {
+                let mut d = Descender::new();
+                let mut txn = db.begin().unwrap();
+                barrier.wait();
+                let written = if i % 2 == 0 {
+                    db.remove(&mut d, &mut txn, 0, &key(i)).map(|_| ())
+                } else {
+                    db.put(&mut d, &mut txn, 0, &key(i), &branch_row(7))
+                        .map(|_| ())
+                };
+                match written {
+                    Ok(()) => db.commit(txn, &mut d, db.lane(), true).is_ok(),
+                    Err(_) => {
+                        db.abort(txn, &mut d).unwrap();
+                        false
+                    }
+                }
+            });
+            (reg.join().unwrap(), wrote.join().unwrap())
+        });
+        assert!(
+            !(reg && wrote && i % 2 == 0),
+            "row {i}: a removal landed on its escrowed row"
+        );
+        if reg {
+            registered.push(i);
+        }
+    }
+    let mut values = Vec::new();
+    for &i in &registered {
+        let mut reader = db.begin().unwrap();
+        let value =
+            db.v.escrow_value(&mut reader, 0, &key(i), BBALANCE)
+                .unwrap();
+        db.abort(reader, &mut d).unwrap();
+        assert_eq!(
+            durable_row(&db, &key(i)),
+            Some(branch_row(value)),
+            "row {i}"
+        );
+        let mut txn = db.begin().unwrap();
+        db.v.escrow_add(&mut txn, 0, &key(i), BBALANCE, plain(3))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        values.push((i, value + 3));
+    }
+    drop(db);
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 128, 1, cmp).unwrap();
+    for (i, value) in values {
+        assert_eq!(
+            durable_row(&db, &key(i)),
+            Some(branch_row(value)),
+            "row {i}"
+        );
+    }
+}
+
+fn durable_row(db: &Database, key: &[u8]) -> Option<Vec<u8>> {
+    let mut d = Descender::new();
+    let snap = db.v.clock.snapshot().unwrap();
+    let row = db.get(&mut d, &snap, 0, key).unwrap();
+    db.v.clock.close(snap.start);
+    row
+}
+
+/// §16.6: a buffered put opened before the row's registration, and a buffered removal opened
+/// after it. Expect each commit refused `InvalidArgument` (its flush meets the escrowed row),
+/// then a delta of 5 to commit, and the row to recover as `branch_row(105)` after a power cut.
+#[test]
+fn buffered_writes_of_an_escrowed_row_are_refused_at_commit() {
+    let disk = Arc::new(Simulated::new(904, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, BRANCH, &branch_row(100))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        let mut early = db.begin().unwrap();
+        early.put_buffered(0, BRANCH, &branch_row(999)).unwrap();
+        db.v.enable_escrow(4).unwrap();
+        db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            db.commit(early, &mut d, db.lane(), true),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        let mut removing = db.begin().unwrap();
+        removing.remove_buffered(0, BRANCH).unwrap();
+        assert!(matches!(
+            db.commit(removing, &mut d, db.lane(), true),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        commit_delta(&db, 5);
+    }
+    disk.power_cut().unwrap();
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    assert_eq!(durable_branch(&db).unwrap(), branch_row(105));
+}
+
+/// One store under `validation` with rows `A` and `B` (`B`'s column 1 escrowed at 100).
+fn write_skew_store(validation: Validation) -> Versioned {
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(validation);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut init = v.clock.begin().unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut init, b"A", &branch_row(100))
+        .unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut init, b"B", &branch_row(100))
+        .unwrap();
+    v.commit(init, &mut d).unwrap();
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, b"B", BBALANCE, IntDomain::Int8, Some(100))
+        .unwrap()
+        .unwrap();
+    v
+}
+
+/// G2-item write skew (Adya, MIT 1999 §4.4.2; Fekete et al., TODS 30(2) 2005): `T1` reads `B`'s
+/// escrowed balance and writes `A`; `T2` reads `A` and commits an escrow delta of -100 on `B`.
+/// Under SSI, Precision and OCC, in either commit order, expect one of the two refused
+/// `SerializationFailure`, never both committed.
+#[test]
+fn a_reader_of_an_escrowed_row_conflicts_with_a_concurrent_delta_under_every_validation() {
+    for validation in [Validation::Ssi, Validation::Precision, Validation::Occ] {
+        for delta_first in [true, false] {
+            let v = write_skew_store(validation);
+            let t = v.tree(0).unwrap();
+            let mut d = Descender::new();
+            let mut t1 = v.clock.begin().unwrap();
+            let mut t2 = v.clock.begin().unwrap();
+            assert_eq!(v.escrow_value(&mut t1, 0, b"B", BBALANCE).unwrap(), 100);
+            t.read(&v.pool, &mut d, &v.clock, &mut t2, b"A").unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut t1, b"A", &branch_row(0))
+                .unwrap();
+            v.escrow_add(&mut t2, 0, b"B", BBALANCE, plain(-100))
+                .unwrap();
+            let (r1, r2) = if delta_first {
+                let r2 = v.commit(t2, &mut d);
+                (v.commit(t1, &mut d), r2)
+            } else {
+                let r1 = v.commit(t1, &mut d);
+                (r1, v.commit(t2, &mut d))
+            };
+            assert!(
+                r1.is_err() || r2.is_err(),
+                "{validation:?}, delta first {delta_first}: both committed"
+            );
+            for refused in [r1, r2].into_iter().filter_map(Result::err) {
+                assert!(
+                    matches!(refused, LimboError::SerializationFailure),
+                    "{validation:?}: {refused:?}"
+                );
+            }
+        }
+    }
+}
+
+/// §16.6: under SSI, Precision and OCC, two concurrent blind escrow writers of `B` (neither reads
+/// it). Expect both to commit, conflict-free, and the balance to read 100 + 1 + 2.
+#[test]
+fn blind_escrow_writers_commute_under_every_validation() {
+    for validation in [Validation::Ssi, Validation::Precision, Validation::Occ] {
+        let v = write_skew_store(validation);
+        let mut d = Descender::new();
+        let mut a = v.clock.begin().unwrap();
+        let mut b = v.clock.begin().unwrap();
+        v.escrow_add(&mut a, 0, b"B", BBALANCE, plain(1)).unwrap();
+        v.escrow_add(&mut b, 0, b"B", BBALANCE, plain(2)).unwrap();
+        v.commit(a, &mut d).unwrap();
+        v.commit(b, &mut d).unwrap();
+        let mut reader = v.clock.begin().unwrap();
+        assert_eq!(v.escrow_value(&mut reader, 0, b"B", BBALANCE).unwrap(), 103);
+        v.abort(reader, &mut d).unwrap();
+    }
+}
+
+/// `CLAUDE.md §2`, §16.6: under Precision, an escrow commit made while another transaction is
+/// open is kept for that transaction's validation. Expect it kept and charged while the other is
+/// open, and, once it ends and a collection runs, no commit kept and the budget back where it was.
+#[test]
+fn an_escrow_commits_kept_write_set_is_charged_and_collected() {
+    let v = write_skew_store(Validation::Precision);
+    let mut d = Descender::new();
+    v.collect(&mut d).unwrap();
+    let baseline = v.budget_held();
+    let open = v.clock.begin().unwrap();
+    let mut txn = v.clock.begin().unwrap();
+    v.escrow_add(&mut txn, 0, b"B", BBALANCE, plain(1)).unwrap();
+    v.commit(txn, &mut d).unwrap();
+    assert_eq!(v.recent_commits(), 1);
+    assert!(v.budget_held() > baseline);
+    v.abort(open, &mut d).unwrap();
+    v.collect(&mut d).unwrap();
+    assert_eq!(v.recent_commits(), 0);
+    assert_eq!(v.budget_held(), baseline);
+}
+
+/// §16.6, recovery: an inline row of `inline_len(key) - 4` bytes whose column 1 holds 0,
+/// registered as `int4` through the store's own registration (which checks no headroom), takes a
+/// delta of 1e9 that widens the column by 4 bytes. Expect the replay of that delta refused
+/// `Corrupt` on reopen, never a cell of the overflow sentinel's length with no chunks.
+#[test]
+fn a_replayed_delta_growing_a_row_to_the_overflow_sentinel_is_corrupt() {
+    let key = b"exact_edge";
+    let limit = overflow::inline_len(key).unwrap();
+    let mut pad = limit;
+    let row = loop {
+        let row = record_of(&[
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_text("x".repeat(pad)),
+        ]);
+        if row.len() == limit - 4 {
+            break row;
+        }
+        pad -= row.len().saturating_sub(limit - 4).max(1);
+    };
+    let disk = Arc::new(Simulated::new(905, 1).unwrap());
+    {
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = db.begin().unwrap();
+        db.put(&mut d, &mut txn, 0, key, &row).unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+        db.v.enable_escrow(4).unwrap();
+        db.v.register_escrow_column(0, key, 1, IntDomain::Int4, Some(0))
+            .unwrap()
+            .unwrap();
+        let mut txn = db.begin().unwrap();
+        db.v.escrow_add(&mut txn, 0, key, 1, plain(1_000_000_000))
+            .unwrap();
+        db.commit(txn, &mut d, db.lane(), true).unwrap();
+    }
+    disk.power_cut().unwrap();
+    assert!(matches!(
+        Database::open(disk, 64, 1, cmp),
+        Err(LimboError::Corrupt(_))
+    ));
+}
+
+/// G2-item write skew through a span read (Adya, MIT 1999 §4.4.2), §16.6: under OCC, `T1` scans
+/// the whole tree (a span covering escrowed `B`) and writes `A`; `T2` reads `A` and commits a
+/// delta of -100 on `B` first. Then both scan and each commits a delta on its own escrowed row
+/// (`A` and `B` both escrowed), in either order. Expect one of each pair refused
+/// `SerializationFailure`, never both committed.
+#[test]
+fn an_occ_span_reader_of_an_escrowed_row_conflicts_with_a_concurrent_delta() {
+    let v = write_skew_store(Validation::Occ);
+    let t = v.tree(0).unwrap();
+    let mut d = Descender::new();
+    let mut t1 = v.clock.begin().unwrap();
+    let mut t2 = v.clock.begin().unwrap();
+    assert_eq!(
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t1, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    t.read(&v.pool, &mut d, &v.clock, &mut t2, b"A").unwrap();
+    t.put(&v.pool, &mut d, &v.clock, &mut t1, b"A", &branch_row(0))
+        .unwrap();
+    v.escrow_add(&mut t2, 0, b"B", BBALANCE, plain(-100))
+        .unwrap();
+    v.commit(t2, &mut d).unwrap();
+    assert!(matches!(
+        v.commit(t1, &mut d),
+        Err(LimboError::SerializationFailure)
+    ));
+
+    for t2_first in [true, false] {
+        let v = write_skew_store(Validation::Occ);
+        v.register_escrow_column(0, b"A", BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut t1 = v.clock.begin().unwrap();
+        let mut t2 = v.clock.begin().unwrap();
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t1, None, 10)
+            .unwrap();
+        t.read_range(&v.pool, &mut d, &v.clock, &mut t2, None, 10)
+            .unwrap();
+        v.escrow_add(&mut t1, 0, b"A", BBALANCE, plain(-100))
+            .unwrap();
+        v.escrow_add(&mut t2, 0, b"B", BBALANCE, plain(-100))
+            .unwrap();
+        let (r1, r2) = if t2_first {
+            let r2 = v.commit(t2, &mut d);
+            (v.commit(t1, &mut d), r2)
+        } else {
+            let r1 = v.commit(t1, &mut d);
+            (r1, v.commit(t2, &mut d))
+        };
+        assert!(
+            r1.is_err() || r2.is_err(),
+            "t2 first {t2_first}: both committed"
+        );
+        for refused in [r1, r2].into_iter().filter_map(Result::err) {
+            assert!(matches!(refused, LimboError::SerializationFailure));
+        }
+    }
+}
+
+/// `CLAUDE.md §2`, §16.6: ten transactions each read 50 rows of tree 0 and hold a delta on an
+/// escrowed row of tree 1, which is then dropped. Expect each commit refused `SchemaConflict` and,
+/// after a collection, the budget equal to a twin store's whose transactions aborted instead (the
+/// independent oracle): a refused commit gives its reads' charge back.
+#[test]
+fn a_commit_refused_for_a_dropped_escrow_row_gives_its_reads_charge_back() {
+    let held_after = |commit: bool| {
+        let v = Versioned::new(64, 2, |_| cmp())
+            .unwrap()
+            .with_validation(Validation::Precision);
+        let t0 = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        v.enable_escrow(4).unwrap();
+        v.register_escrow_column(1, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let mut txns = Vec::new();
+        for _ in 0..10 {
+            let mut txn = v.clock.begin().unwrap();
+            for r in 0..50u32 {
+                t0.read(&v.pool, &mut d, &v.clock, &mut txn, &r.to_be_bytes())
+                    .unwrap();
+            }
+            assert_eq!(v.escrow_value(&mut txn, 1, BRANCH, BBALANCE).unwrap(), 100);
+            v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1))
+                .unwrap();
+            txns.push(txn);
+        }
+        v.drop_tree(1).unwrap();
+        for txn in txns {
+            if commit {
+                assert!(matches!(
+                    v.commit(txn, &mut d),
+                    Err(LimboError::SchemaConflict)
+                ));
+            } else {
+                v.abort(txn, &mut d).unwrap();
+            }
+        }
+        v.collect(&mut d).unwrap();
+        v.budget_held()
+    };
+    assert_eq!(held_after(true), held_after(false));
+}
+
+/// `AC-NS.2.5`, §16.6, G2-item: on a durable database, OCC transaction `T1` reads escrowed `B` of
+/// tree 1 and writes `A` of tree 0; `T2` reads `A` and commits a delta of -100 on `B`; a snapshot
+/// begins; tree 1 is dropped. Expect the snapshot, begun before the drop, to read `B`'s escrow
+/// value 0 as it reads the row, one begun after the drop to be refused it, and `T1`'s commit
+/// refused `SerializationFailure`.
+#[test]
+fn a_snapshot_begun_before_a_drop_reads_and_validates_its_escrowed_rows() {
+    let disk = Arc::new(Simulated::new(906, 1).unwrap());
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, b"A", &branch_row(100))
+        .unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let occ = Rules {
+        validation: Some(Validation::Occ),
+        waits: false,
+        follows: false,
+    };
+    let mut t1 = db.begin().unwrap();
+    t1.isolate(occ);
+    let mut t2 = db.begin().unwrap();
+    t2.isolate(occ);
+    assert_eq!(
+        db.v.escrow_value(&mut t1, 1, BRANCH, BBALANCE).unwrap(),
+        100
+    );
+    let t0 = db.v.tree(0).unwrap();
+    t0.read(&db.v.pool, &mut d, &db.v.clock, &mut t2, b"A")
+        .unwrap();
+    db.put(&mut d, &mut t1, 0, b"A", &branch_row(0)).unwrap();
+    db.v.escrow_add(&mut t2, 1, BRANCH, BBALANCE, plain(-100))
+        .unwrap();
+    db.commit(t2, &mut d, db.lane(), true).unwrap();
+    let mut before = db.begin().unwrap();
+    db.drop_tree(&mut d, 1).unwrap();
+    assert!(db
+        .get(&mut d, &before.snapshot(), 1, BRANCH)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        db.v.escrow_value(&mut before, 1, BRANCH, BBALANCE).unwrap(),
+        0
+    );
+    db.abort(before, &mut d).unwrap();
+    let mut after = db.begin().unwrap();
+    assert!(db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE).is_err());
+    db.abort(after, &mut d).unwrap();
+    assert!(matches!(
+        db.commit(t1, &mut d, db.lane(), true),
+        Err(LimboError::SerializationFailure)
+    ));
+}
+
+/// `CLAUDE.md §2`, §16.6: on a store validated by snapshot isolation, read an escrowed column 100
+/// times. Expect the budget unchanged: snapshot isolation validates no read, so none is kept.
+#[test]
+fn escrow_reads_on_a_snapshot_isolation_store_keep_nothing() {
+    let v = Versioned::new(64, 1, |_| cmp())
+        .unwrap()
+        .with_validation(Validation::Snapshot);
+    let mut d = Descender::new();
+    v.enable_escrow(4).unwrap();
+    v.register_escrow_column(0, BRANCH, BBALANCE, IntDomain::Int8, Some(100))
+        .unwrap()
+        .unwrap();
+    let mut txn = v.clock.begin().unwrap();
+    let before = v.budget_held();
+    for _ in 0..100 {
+        assert_eq!(v.escrow_value(&mut txn, 0, BRANCH, BBALANCE).unwrap(), 100);
+    }
+    assert_eq!(v.budget_held(), before);
+    v.abort(txn, &mut d).unwrap();
+}
+
+/// §16.6, `SELECT ... FOR UPDATE`: lock an escrowed row after a delta on it committed. Expect the
+/// lock refused `InvalidArgument`, as a general write of the row is, and a later delta to commit.
+#[test]
+fn a_row_lock_of_an_escrowed_row_is_refused() {
+    let disk = Arc::new(Simulated::new(907, 1).unwrap());
+    let db = Database::open(disk, 64, 1, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 0, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let mut locker = db.begin().unwrap();
+    let seen = locker.snapshot().start;
+    let mut delta = db.begin().unwrap();
+    db.v.escrow_add(&mut delta, 0, BRANCH, BBALANCE, plain(-50))
+        .unwrap();
+    db.commit(delta, &mut d, db.lane(), true).unwrap();
+    assert!(matches!(
+        db.lock(&mut d, &mut locker, 0, BRANCH, seen),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    db.abort(locker, &mut d).unwrap();
+    let mut later = db.begin().unwrap();
+    db.v.escrow_add(&mut later, 0, BRANCH, BBALANCE, plain(-25))
+        .unwrap();
+    db.commit(later, &mut d, db.lane(), true).unwrap();
+}
+
+/// A redo sync to fail or to hold until released, once armed: the window between a drop's
+/// timestamp publishing and its record turning durable.
+struct RedoSyncFault {
+    inner: Arc<Simulated>,
+    fail: AtomicBool,
+    hold: AtomicBool,
+    /// Whether a held sync has started, and whether it is released.
+    held: Mutex<(bool, bool)>,
+    wake: Condvar,
+}
+
+impl RedoSyncFault {
+    fn new(seed: u64) -> Self {
+        Self {
+            inner: Arc::new(Simulated::new(seed, 1).unwrap()),
+            fail: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            held: Mutex::new((false, false)),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wait_held(&self) {
+        let mut held = self.held.lock().unwrap();
+        while !held.0 {
+            held = self.wake.wait(held).unwrap();
+        }
+    }
+
+    fn release(&self) {
+        self.held.lock().unwrap().1 = true;
+        self.wake.notify_all();
+    }
+}
+
+impl Disk for RedoSyncFault {
+    fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> amphora_engine::Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+    fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+    fn sync(&self, file: File) -> amphora_engine::Result<()> {
+        if matches!(file, File::Redo { .. }) && self.fail.swap(false, Ordering::AcqRel) {
+            return Err(LimboError::InternalError("redo sync refused".into()));
+        }
+        if matches!(file, File::Redo { .. }) && self.hold.swap(false, Ordering::AcqRel) {
+            let mut held = self.held.lock().unwrap();
+            held.0 = true;
+            self.wake.notify_all();
+            while !held.1 {
+                held = self.wake.wait(held).unwrap();
+            }
+        }
+        self.inner.sync(file)
+    }
+    fn len(&self, file: File) -> amphora_engine::Result<u64> {
+        self.inner.len(file)
+    }
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+        self.inner.truncate(file, len)
+    }
+}
+
+/// A database of row `A` in tree 0 and `BRANCH` in tree 1, `BRANCH`'s balance escrowed.
+fn escrowed_branch_db(disk: Arc<RedoSyncFault>) -> Database {
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 0, b"A", &branch_row(100))
+        .unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    db
+}
+
+/// `AC-NS.2.5`, §16.6: drop escrowed tree 1 and hold its record's redo sync, so its timestamp is
+/// published and the record not yet durable; in that window begin an OCC transaction. Expect the
+/// tree refused to its snapshot and its escrow column refused the same way (`no tree`), and,
+/// once the drop returns, the transaction's write of live tree 0 to commit: it kept no read of
+/// the dropped tree.
+#[test]
+fn a_snapshot_begun_while_a_drop_syncs_is_refused_its_escrowed_rows() {
+    let disk = Arc::new(RedoSyncFault::new(908));
+    let db = escrowed_branch_db(Arc::clone(&disk));
+    let mut d = Descender::new();
+    disk.hold.store(true, Ordering::Release);
+    let mut after = std::thread::scope(|s| {
+        let dropper = s.spawn(|| db.drop_tree(&mut Descender::new(), 1));
+        disk.wait_held();
+        let mut after = db.begin().unwrap();
+        after.isolate(Rules {
+            validation: Some(Validation::Occ),
+            waits: false,
+            follows: false,
+        });
+        let mut d = Descender::new();
+        assert!(matches!(
+            db.get(&mut d, &after.snapshot(), 1, BRANCH),
+            Err(LimboError::InternalError(_))
+        ));
+        assert!(matches!(
+            db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE),
+            Err(LimboError::InternalError(_))
+        ));
+        disk.release();
+        dropper.join().unwrap().unwrap();
+        after
+    });
+    db.put(&mut d, &mut after, 0, b"A", &branch_row(50))
+        .unwrap();
+    db.commit(after, &mut d, db.lane(), true).unwrap();
+}
+
+/// `AC-NS.2.5`, §16.6: drop escrowed tree 1 with its record's redo sync refused, so the
+/// drop returns the error after its timestamp published. Expect a snapshot begun after it refused
+/// the escrow column's value (`no tree`) and a delta on it (`SchemaConflict`, its slot retired,
+/// or `InvalidArgument` once a collection took the row out of the registry).
+#[test]
+fn a_drop_whose_sync_fails_still_retires_its_escrowed_rows() {
+    let disk = Arc::new(RedoSyncFault::new(909));
+    let db = escrowed_branch_db(Arc::clone(&disk));
+    let mut d = Descender::new();
+    disk.fail.store(true, Ordering::Release);
+    assert!(db.drop_tree(&mut d, 1).is_err());
+    let mut after = db.begin().unwrap();
+    assert!(matches!(
+        db.v.escrow_value(&mut after, 1, BRANCH, BBALANCE),
+        Err(LimboError::InternalError(_))
+    ));
+    assert!(matches!(
+        db.v.escrow_add(&mut after, 1, BRANCH, BBALANCE, plain(1)),
+        Err(LimboError::SchemaConflict | LimboError::InvalidArgument(_))
+    ));
+    db.abort(after, &mut d).unwrap();
+}
+
+/// `CLAUDE.md §2`, §16.6: 200 times, make a tree, register an escrow column of a 256-byte key in
+/// it and drop it, while a thread collects without pause and three read the registry. Expect the
+/// budget held after a last collection equal to the same drops' made with nothing beside them
+/// (the oracle): every dropped tree's registry rows given back.
+#[test]
+fn drops_racing_collections_give_back_every_escrow_registration() {
+    let held_after = |racing: bool| {
+        let v = Versioned::new(256, 1, |_| cmp()).unwrap();
+        let mut d = Descender::new();
+        v.enable_escrow(512).unwrap();
+        v.register_escrow_column(0, b"hot", BBALANCE, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        v.collect(&mut d).unwrap();
+        let stop = AtomicBool::new(false);
+        let key = [b'K'; 256];
+        std::thread::scope(|s| {
+            if racing {
+                s.spawn(|| {
+                    let mut d = Descender::new();
+                    while !stop.load(Ordering::Acquire) {
+                        v.collect(&mut d).unwrap();
+                    }
+                });
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        while !stop.load(Ordering::Acquire) {
+                            v.refuse_escrowed_write(0, b"hot").unwrap_err();
+                        }
+                    });
+                }
+            }
+            for _ in 0..200 {
+                let tree = v.make_tree(cmp()).unwrap();
+                v.register_escrow_column(tree, &key, BBALANCE, IntDomain::Int8, Some(10))
+                    .unwrap()
+                    .unwrap();
+                v.drop_tree(tree).unwrap();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        v.collect(&mut d).unwrap();
+        v.budget_held()
+    };
+    assert_eq!(held_after(true), held_after(false));
 }
