@@ -6785,8 +6785,10 @@ pub(crate) mod vdbe_loop {
             usize::try_from(state.pc).map_err(|_| Box::new(LimboError::IntegerOverflow))?;
 
         // On platforms where `leaf_batch` decodes B-tree leaves (Linux/macOS), defer eligible
-        // `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run` so they run directly
-        // over decoded leaf batches via copy-and-patch SIMD kernels.
+        // `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run` only when the cursor
+        // can actually serve a leaf window (`table_leaf_under_cursor().is_some()`); otherwise
+        // (e.g. `has_peers` is set by another open cursor on the same table) stay in `vdbe_loop`
+        // copy-and-patch JIT rather than falling all the way back to scalar VDBE.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(leaf_plan) = program.leaf_batch_plan.as_deref() {
             if let Some((
@@ -6802,7 +6804,11 @@ pub(crate) mod vdbe_loop {
                         resolved_offset(pc_if_empty).and_then(|end| end.checked_sub(1))
                     {
                         if leaf_plan.fused_loop(next_pc).is_some()
-                            && matches!(state.cursors.get(cursor_id), Some(Some(Cursor::BTree(..))))
+                            && matches!(
+                                state.cursors.get(cursor_id),
+                                Some(Some(Cursor::BTree(cursor, ..)))
+                                    if cursor.table_leaf_under_cursor().is_some()
+                            )
                         {
                             return Ok(None);
                         }

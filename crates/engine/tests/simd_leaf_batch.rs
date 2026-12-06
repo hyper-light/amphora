@@ -885,18 +885,20 @@ fn fused_leaf_batch_respects_interrupt_and_memory_budget() {
     conn.execute("CREATE TABLE big_int (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
         .unwrap();
     conn.execute("BEGIN").unwrap();
-    let mut ins = conn
-        .prepare("INSERT INTO big_int VALUES (?1, ?2, ?3)")
-        .unwrap();
-    for i in 1..=10_000i64 {
-        ins.reset().unwrap();
-        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO big_int VALUES (?1, ?2, ?3)")
             .unwrap();
-        ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i % 997))
-            .unwrap();
-        ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(i % 13))
-            .unwrap();
-        assert_eq!(run_stmt(&mut ins).error, None);
+        for i in 1..=10_000i64 {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i % 997))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(i % 13))
+                .unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
     }
     conn.execute("COMMIT").unwrap();
 
@@ -933,25 +935,27 @@ fn fused_leaf_batch_respects_interrupt_and_memory_budget() {
     );
 
     // 2. Tight memory budget test: fresh DB with minimum page size & cache size.
-    let (_db_tight, conn_tight) = open_sqlite_mem();
+    let (db_tight, conn_tight) = open_sqlite_mem();
     conn_tight.execute("PRAGMA page_size = 512").unwrap();
     conn_tight.execute("PRAGMA cache_size = 200").unwrap();
     conn_tight
         .execute("CREATE TABLE tight_t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)")
         .unwrap();
     conn_tight.execute("BEGIN").unwrap();
-    let mut ins = conn_tight
-        .prepare("INSERT INTO tight_t VALUES (?1, ?2, ?3)")
-        .unwrap();
-    for i in 1..=2_000i64 {
-        ins.reset().unwrap();
-        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+    {
+        let mut ins = conn_tight
+            .prepare("INSERT INTO tight_t VALUES (?1, ?2, ?3)")
             .unwrap();
-        ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i % 500))
-            .unwrap();
-        ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(i % 20))
-            .unwrap();
-        assert_eq!(run_stmt(&mut ins).error, None);
+        for i in 1..=2_000i64 {
+            ins.reset().unwrap();
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(2).unwrap(), Value::from_i64(i % 500))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(i % 20))
+                .unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
     }
     conn_tight.execute("COMMIT").unwrap();
 
@@ -963,6 +967,29 @@ fn fused_leaf_batch_respects_interrupt_and_memory_budget() {
     conn_tight.set_vectorized_scans(true);
     let got = query_params(&conn_tight, tight_sql, &[]);
     assert_eq!(got, expected, "tight-budget fused scan must match oracle");
+
+    // 3. Peer-cursor fallback: when another cursor on the same table is open (`has_peers == true`),
+    // `table_leaf_under_cursor()` is `None`; `try_enter_rewind_jit` must NOT defer away from JIT,
+    // staying in `vdbe_loop` copy-and-patch execution with bit-identical results.
+    let mut peer = conn_tight.prepare("SELECT id FROM tight_t").unwrap();
+    assert!(matches!(peer.step().unwrap(), StepResult::Row));
+    let peer_before = db_tight.jit_stats();
+    let got_peer = query_params(&conn_tight, tight_sql, &[]);
+    let peer_after = db_tight.jit_stats();
+    drop(peer);
+    assert_eq!(
+        got_peer, expected,
+        "peer-cursor JIT fallback must match oracle"
+    );
+    assert_eq!(
+        peer_after.fused_leaf_batches, peer_before.fused_leaf_batches,
+        "leaf_batch must decline while a peer cursor is open"
+    );
+    assert!(
+        peer_after.tier0_execs + peer_after.tier1_execs
+            > peer_before.tier0_execs + peer_before.tier1_execs,
+        "try_enter_rewind_jit must still accelerate via copy_patch vdbe_loop when has_peers is set: {peer_after:?}"
+    );
     let _ = db.jit_stats();
 }
 
@@ -978,30 +1005,32 @@ fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
     conn.execute("CREATE TABLE bench100k (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, x REAL)")
         .unwrap();
     conn.execute("BEGIN").unwrap();
-    let mut ins = conn
-        .prepare("INSERT INTO bench100k VALUES (?1, ?2, ?3, ?4)")
-        .unwrap();
-    for i in 1..=ROWS {
-        ins.reset().unwrap();
-        let a = (i * 7919) % 10_000 - 5_000;
-        let b = (i * 104_729) % 1_000;
-        let x = ((i * 37) % 10_000 - 5_000) as f64 * 0.25;
-        ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO bench100k VALUES (?1, ?2, ?3, ?4)")
             .unwrap();
-        ins.bind_at(
-            NonZeroUsize::new(2).unwrap(),
-            if i % 101 == 0 {
-                Value::Null
-            } else {
-                Value::from_i64(a)
-            },
-        )
-        .unwrap();
-        ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(b))
+        for i in 1..=ROWS {
+            ins.reset().unwrap();
+            let a = (i * 7919) % 10_000 - 5_000;
+            let b = (i * 104_729) % 1_000;
+            let x = ((i * 37) % 10_000 - 5_000) as f64 * 0.25;
+            ins.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(i))
+                .unwrap();
+            ins.bind_at(
+                NonZeroUsize::new(2).unwrap(),
+                if i % 101 == 0 {
+                    Value::Null
+                } else {
+                    Value::from_i64(a)
+                },
+            )
             .unwrap();
-        ins.bind_at(NonZeroUsize::new(4).unwrap(), Value::from_f64(x))
-            .unwrap();
-        assert_eq!(run_stmt(&mut ins).error, None);
+            ins.bind_at(NonZeroUsize::new(3).unwrap(), Value::from_i64(b))
+                .unwrap();
+            ins.bind_at(NonZeroUsize::new(4).unwrap(), Value::from_f64(x))
+                .unwrap();
+            assert_eq!(run_stmt(&mut ins).error, None);
+        }
     }
     conn.execute("COMMIT").unwrap();
 
@@ -1027,7 +1056,11 @@ fn simd_leaf_batch_100k_outperforms_scalar_with_zero_batch_allocs() {
             .unwrap();
         stmt.bind_at(NonZeroUsize::new(2).unwrap(), p2.clone())
             .unwrap();
-        run_stmt(stmt)
+        let out = run_stmt(stmt);
+        // Release the statement's B-tree cursor registration after finishing so alternating
+        // statements on the same table do not appear as active concurrent peers (`has_peers`).
+        stmt.reset().unwrap();
+        out
     };
 
     // Warmup 1 run each so ski-rental promotes and reusable scratch buffers reach capacity.

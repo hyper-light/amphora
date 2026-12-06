@@ -1640,7 +1640,7 @@ fn simd_minmax_f64(
     if lo == 0.0 || hi == 0.0 {
         let first_zero = match pred {
             None => vv.iter().zip(vn.iter()).find_map(|(&v, &n)| {
-                (n == 0 && f64::from_bits(v) == 0.0).then_some(f64::from_bits(v))
+                (n == 0 && f64::from_bits(v) == 0.0).then(|| f64::from_bits(v))
             }),
             Some((pv, pn)) => pv
                 .iter()
@@ -1648,7 +1648,7 @@ fn simd_minmax_f64(
                 .zip(vv.iter().zip(vn.iter()))
                 .find_map(|((&p, &np), (&v, &nv))| {
                     (np == 0 && p != 0 && nv == 0 && f64::from_bits(v) == 0.0)
-                        .then_some(f64::from_bits(v))
+                        .then(|| f64::from_bits(v))
                 }),
         };
         if let Some(z) = first_zero {
@@ -2315,7 +2315,6 @@ fn try_run_copy_patch_batch(
                 },
                 &mut plan.eval_batch,
             )?;
-            drop(leaf_guard);
             if !eval_packed {
                 break;
             }
@@ -2416,7 +2415,6 @@ fn try_run_copy_patch_batch(
                 },
                 &mut plan.eval_batch,
             )?;
-            drop(leaf_guard);
             if !eval_packed {
                 break;
             }

@@ -1487,8 +1487,11 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
 
 3. **Zero-allocation fused leaf-batch wiring (`vdbe/leaf_batch/fused.rs`).**
    - On Linux and macOS with `set_vectorized_scans(true)`, `try_enter_rewind_jit` defers eligible
-     `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run`. `loop_at` recognizes both
-     classic selection-vector loops and expression-aggregate loops (arithmetic, multi-predicate
+     `FusedLoop` scans on `Cursor::BTree` to `leaf_batch::fused::run` only when
+     `cursor.table_leaf_under_cursor().is_some()`. When a peer cursor on the same table is active
+     (`has_peers == true`), `try_enter_rewind_jit` stays in `vdbe_loop` copy-and-patch execution
+     instead of falling back to unaccelerated scalar VDBE. `loop_at` recognizes both classic
+     selection-vector loops and expression-aggregate loops (arithmetic, multi-predicate
      `AND`/`OR`/`NOT`, parameters, and PostgreSQL `pg_proc_*` `int8` ops).
    - Per-loop scratch and batches (`FusedLeafCache`: `slots`, `reach`, `selected`, `regs`,
      `filter_batch`, `eval_batch`, `passed_rows`, and ski-rental `interp_ns`/`CompiledKernel`) are
@@ -1531,9 +1534,24 @@ batches (`leaf_batch/fused.rs`) using two complementary zero-`unsafe` SIMD tiers
 
 **Evidence.** `crates/engine/tests/simd_leaf_batch.rs` (differential parity against a plain-VDBE
 oracle for both SQLite and PostgreSQL dialects under `ForceTier1`, `ForceTier0`, and
-`NoExecSandbox`; direct NEON/SIMD edge parity; mid-scan `Interrupt` and tight-budget tests; and
-100,000-row release micro-verification), alongside `crates/engine/tests/vdbe_copy_patch.rs`,
-`crates/engine/tests/vdbe_copy_patch_e2e.rs`, and `vdbe::{copy_patch,leaf_batch}` unit tests.
+`NoExecSandbox`; direct NEON/SIMD edge parity; mid-scan `Interrupt`, tight-budget, and
+peer-cursor fallback tests; and 100,000-row release micro-verification), alongside
+`crates/engine/tests/vdbe_copy_patch.rs`, `crates/engine/tests/vdbe_copy_patch_e2e.rs`, and
+`vdbe::{copy_patch,leaf_batch}` unit tests.
+
+Measured release 100k-row micro-verification on `aarch64-apple-darwin`
+(`cargo test --locked --release -p amphora-engine --test simd_leaf_batch -- --nocapture`,
+`SELECT COUNT(*), COUNT(a), SUM(a), MIN(a), MAX(a) FROM bench100k WHERE a > ?1 AND b <= ?2`,
+5 steady-state iterations after 1 warmup):
+- Parallel suite run: `simd_best = 4.19 ms` vs `scalar_best = 4.29 ms` (`1.02x`).
+- Quiet isolated repeats (3 runs): `simd_best = 3.57–3.71 ms` vs `scalar_best = 4.00–4.29 ms`
+  (`1.12x–1.16x`, ~36 ns/row).
+- Steady-state counters across all 5 runs: `fused_leaf_batches = 2790`, `fused_leaf_rows = 499995`
+  (of 500,000 rows), `fused_leaf_copy_patch_execs = 2790`, `fused_leaf_batch_reallocs = 0`,
+  `tier1_execs > 0` (4-wide NEON Tier-1 active).
+- Remaining leading wall: `leaf_batch::decode_window` materializes `Vec<Slot>` (`Value` enum) per
+  leaf before `pack_stage_inputs` copies columns into flat `Batch` buffers; decoding directly from
+  B-tree leaf payloads into `Batch` slots is the next roofline lever.
 
 **Falsified by.** Any SQLite or PostgreSQL query result, bit pattern (`-0.0`, `NaN`, `±Inf`), or
 error/SQLSTATE diverging from the plain-VDBE oracle; any steady-state batch reallocation
