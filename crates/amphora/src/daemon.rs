@@ -1948,12 +1948,23 @@ async fn answer_frame(
             }
         }
         request => {
+            let is_write = matches!(
+                request,
+                SqlRequest::Write(_)
+                    | SqlRequest::ExecWrite { .. }
+                    | SqlRequest::ExecWriteTx { .. }
+            );
             let started = Instant::now();
             let mark = engine.mark();
             let res = engine.answer(ctx, request).await;
             ctx.metrics
                 .query_finished(protocol, res.is_ok(), started.elapsed());
-            answer_or_refuse(writer, res, version, engine.mark() > mark)?;
+            // The store answers a write once it is durable, so a write it answered committed.
+            let committed = match &*engine {
+                SqlEngine::Records(_) => is_write && res.is_ok(),
+                SqlEngine::Sqlite(_) => engine.mark() > mark,
+            };
+            answer_or_refuse(writer, res, version, committed)?;
         }
     }
     Ok(())
@@ -1996,9 +2007,10 @@ async fn execute_native_async(
     }
 }
 
-/// One request's answer encoded into `writer`; an answer the writer refuses (past its budget's
-/// room) is answered refused instead, nothing of it kept: [`Refusal::UnknownOutcome`] when the
-/// request committed, since its commit stands though its answer can't be held.
+/// One request's answer encoded into `writer`; an answer refused (past its budget's room, or past
+/// the API's result bound for protocol 1) is answered refused instead, nothing of it kept:
+/// [`Refusal::UnknownOutcome`] when the request committed, since its commit stands though its
+/// answer can't be held.
 fn answer_or_refuse(
     writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
@@ -2020,7 +2032,8 @@ fn answer_or_refuse(
 
 /// Encodes one answer's frames into `writer`, moving the tables in (never copying them). An
 /// answer past the API's result bound goes, for protocol 2 and later, as `Rows` frames of at most
-/// half that bound each, then its tables without their rows.
+/// half that bound each, then its tables without their rows; for protocol 1 it is refused
+/// `TooLarge`, nothing of it kept.
 fn encode_sql_answer(
     writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
@@ -2046,12 +2059,11 @@ fn encode_sql_answer(
     }
     writer.truncate(at);
     if version < 2 {
-        writer.push_refusal(Refusal::TooLarge {
+        return Err(Refusal::TooLarge {
             what: "a SQL answer".to_owned(),
             size,
             limit: amphora_api::RESULT_MAX,
-        })?;
-        return Ok(());
+        });
     }
     let SqlAnswer::Tables(mut tables) = answer else {
         return Err(Refusal::Unavailable(

@@ -1377,6 +1377,55 @@ fn a_prepare_whose_answer_is_past_the_memory_budget_is_refused_behind_the_answer
     );
 }
 
+/// REV-SQLITE-W3B-R5 P2 (T-T1.3.1, CLAUDE.md §3): a store daemon (`Daemon::start`) with a table
+/// `t` and a table `wide` of one 256 KiB row; then its budget set 64 KiB past every charge held,
+/// and one write that inserts into `t` and selects `wide`'s row, whose answer is past that room.
+/// Expect the write refused `UnknownOutcome`, since it committed though its answer can't be held,
+/// never `TooLarge`, which says nothing was written; and, the budget restored, its row read back.
+#[test]
+fn a_committed_store_write_whose_answer_is_past_the_memory_budget_is_refused_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(std::sync::Arc::clone(&limit))));
+    let daemon = Daemon::start(ServerSpec {
+        budget: Some(std::sync::Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut conn = SqlClient::connect(
+        &daemon.native_addr().unwrap().to_string(),
+        &Keys::plain(SECRET.to_vec()),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    conn.write(vec![
+        st("CREATE TABLE t (id INTEGER PRIMARY KEY)", vec![]),
+        st("CREATE TABLE wide (v TEXT)", vec![]),
+        st(
+            "INSERT INTO wide VALUES (?)",
+            vec![Value::Text("x".repeat(256 << 10))],
+        ),
+    ])
+    .unwrap();
+    limit.store(
+        held_total(&budget) + (64 << 10),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let written = conn.write(vec![
+        st("INSERT INTO t VALUES (1)", vec![]),
+        st("SELECT v FROM wide", vec![]),
+    ]);
+    limit.store(1 << 40, std::sync::atomic::Ordering::SeqCst);
+    let refusal = refused(written);
+    assert_eq!(
+        conn.read(st("SELECT count(*) FROM t", vec![]))
+            .unwrap()
+            .rows,
+        [[Value::Integer(1)]]
+    );
+    assert!(matches!(refusal, Refusal::UnknownOutcome), "{refusal:?}");
+}
+
 /// REV-SQLITE-W3B-R4 P2 #2 (T-T1.3.1, CLAUDE.md §3): three TCP clients in turn, each sending one
 /// 8 MiB write to a daemon whose budget is then set 1 MiB past every charge held: the daemon
 /// refuses the write's frame for memory from its length alone and ends the connection while the

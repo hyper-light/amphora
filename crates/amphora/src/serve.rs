@@ -2352,6 +2352,9 @@ impl SqlClient {
 /// write's failure if one ended it (the member refused a request early and ended the connection),
 /// left for the caller to report once it has read the answers sent before it.
 fn send_now(socket: &TcpStream, bytes: &[u8]) -> anyhow::Result<(usize, Option<std::io::Error>)> {
+    if bytes.is_empty() {
+        return Ok((0, None));
+    }
     socket.set_nonblocking(true)?;
     let mut w = socket;
     let mut sent = 0;
