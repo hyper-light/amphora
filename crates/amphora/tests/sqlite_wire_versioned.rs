@@ -2115,7 +2115,10 @@ fn pipelined_tcp_and_uds_p64_and_p256_survive_sigkill_with_zero_mismatches() {
     check(&mut post_client, "post-SIGKILL");
 }
 
-/// Budget readings that count every `Readings::read()` call while serving a mutable limit.
+/// Budget readings that count every `Readings::read()` call from foreground and request-serving
+/// threads while serving a mutable limit. Excludes `amphora-vckpt`
+/// (`crates/engine/storage/versioned/durable.rs`), the asynchronous background GC/checkpoint
+/// thread that takes `Use::Caches` during undo-slab compaction independently of the wire loop.
 struct CountingLimit {
     limit: std::sync::Arc<std::sync::atomic::AtomicU64>,
     reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -2123,7 +2126,9 @@ struct CountingLimit {
 
 impl amphora::memory::Readings for CountingLimit {
     fn read(&self) -> amphora::memory::Reading {
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if std::thread::current().name() != Some("amphora-vckpt") {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         amphora::memory::Reading {
             limit: Some(self.limit.load(std::sync::atomic::Ordering::SeqCst)),
             resident: None,
