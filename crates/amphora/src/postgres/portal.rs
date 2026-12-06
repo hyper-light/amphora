@@ -166,6 +166,14 @@ pub(super) struct Compiled {
     held: Option<Charge>,
 }
 
+/// How a paired SELECT's run was answered ([`Executor::bind_paired`]).
+enum Sent {
+    /// Its rows and CommandComplete, or its refusal, answered at its Execute.
+    Run(Result<(), PgError>),
+    /// No room for the rows a portal would hold: refused `53200` at its Bind, as a Bind alone is.
+    NoRoom(PgError),
+}
+
 /// Where a running program goes once its run ended ([`Keep::give_back`]), the generation it was
 /// compiled at, and its charge, which it carries while it runs.
 pub(super) struct Keep {
@@ -1222,16 +1230,24 @@ impl Executor {
         } else {
             Vec::new()
         };
+        // A portal the unit ends unseen is not kept, but rows it collects are charged with the
+        // portal they would be held in, as a Bind alone charges them ([`Self::define`]).
+        let unkept = if kept {
+            0
+        } else {
+            std::mem::size_of::<Portal>().saturating_add(field_bytes(columns))
+        };
+        let unit_start = out.len();
         wire::message(out, b'2', |_| {})?;
         if unit.describe {
             self.start_command()?;
             described(out, fields.as_deref(), &formats)?;
         }
         self.start_command()?;
-        let ran = match program {
+        let sent = match program {
             Ok((mut statement, keep, lowered)) => {
-                let ran = self.send_run(&mut statement, columns, &formats, out);
-                if ran.is_ok() {
+                let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
+                if matches!(sent, Sent::Run(Ok(()))) {
                     keep.give_back(statement, lowered.sql);
                 } else {
                     // The program and its text go before the charge they are counted in.
@@ -1239,9 +1255,17 @@ impl Executor {
                     drop(lowered);
                     drop(keep);
                 }
-                ran
+                sent
             }
-            Err(error) => Err(error),
+            Err(error) => Sent::Run(Err(error)),
+        };
+        let ran = match sent {
+            Sent::Run(ran) => ran,
+            Sent::NoRoom(error) => {
+                out.truncate(unit_start);
+                self.portals.remove("");
+                return Err(error);
+            }
         };
         if kept {
             self.portals.insert(
@@ -1270,14 +1294,17 @@ impl Executor {
     /// [`collect`] and [`Self::send_rows`] give them. A row the engine's point lookup finds is
     /// written from its borrow of the row ([`Statement::try_stream_point_fast`]), each column as
     /// [`write_direct`] or else [`Executor::column`] writes it: no program runs, and no row is
-    /// kept.
+    /// kept. Rows collected otherwise are charged while they are held, with `unkept` bytes of a
+    /// portal not kept, as a Bind alone charges them: [`Sent::NoRoom`] where the budget has no
+    /// room for them (AC-MB.1.2).
     fn send_run(
         &self,
         statement: &mut Statement,
         columns: &[Field],
         formats: &Formats,
+        unkept: usize,
         out: &mut Vec<u8>,
-    ) -> Result<(), PgError> {
+    ) -> Sent {
         if (0..columns.len()).all(|at| matches!(formats.of(at), 0 | 1)) {
             let start = out.len();
             out.push(b'D');
@@ -1304,29 +1331,48 @@ impl Executor {
             match (streamed, refused) {
                 (_, Some(error)) => {
                     out.truncate(start);
-                    return Err(error);
+                    return Sent::Run(Err(error));
                 }
                 (Err(error), None) => {
                     out.truncate(start);
-                    return Err(engine(error));
+                    return Sent::Run(Err(engine(error)));
                 }
                 (Ok(Some(true)), None) => {
-                    let framed = frame_row(out, start, written);
-                    if let Err(error) = framed {
+                    if let Err(error) = frame_row(out, start, written) {
                         out.truncate(start);
-                        return Err(error);
+                        return Sent::Run(Err(error));
                     }
-                    return complete(out, "SELECT 1");
+                    return Sent::Run(complete(out, "SELECT 1"));
                 }
                 (Ok(Some(false)), None) => {
                     out.truncate(start);
-                    return complete(out, "SELECT 0");
+                    return Sent::Run(complete(out, "SELECT 0"));
                 }
                 (Ok(None), None) => out.truncate(start),
             }
         }
         let (rows, refused) = collect(statement);
-        for row in &rows {
+        let held = rows
+            .iter()
+            .map(|row| stored_row_bytes(row))
+            .fold(unkept, usize::saturating_add);
+        let _held = match self.charge(held) {
+            Ok(held) => held,
+            Err(error) => return Sent::NoRoom(error),
+        };
+        Sent::Run(self.send_collected(columns, formats, &rows, refused, out))
+    }
+
+    /// Rows a paired run collected, then its CommandComplete or the engine's refusal.
+    fn send_collected(
+        &self,
+        columns: &[Field],
+        formats: &Formats,
+        rows: &[Vec<Stored>],
+        refused: Option<LimboError>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        for row in rows {
             self.data_row(columns, formats, row, out)?;
         }
         if let Some(error) = refused {
@@ -1344,6 +1390,10 @@ impl Executor {
         session: &amphora_pg_analysis::Session<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
+        if matches!(value, ValueRef::Null) {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            return Ok(());
+        }
         let at = out.len();
         let body = at.checked_add(4).ok_or_else(too_long)?;
         out.extend_from_slice(&[0; 4]);

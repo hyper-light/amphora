@@ -1088,13 +1088,20 @@ each message the listener takes the session's newest commit (`Statements::mark`)
 what the answers just written depend on (`Statements::fence`: the engine's
 `last_versioned_commit_ts`, `last_dependency_ts` and `last_read_snapshot_ts`, the SQLite wire's
 fence, `sqlite_wire/session.rs`). An answer that depends on a commit not yet durable is fenced
-(`listener.rs`, `Fences`): it and every answer after it stay in the output until
-`durable_published` reaches the fence, so no answer leaves before one asked earlier, and none
-acknowledges (CommandComplete, rows, ReadyForQuery) or refuses on the strength of a commit that a
-crash could still lose. When the session has read all it was sent (`Next::Need`, or a Flush), the
-listener writes what may leave and waits once, on the storage's flusher
-(`Storage::register_durable_waker`, which wakes the flusher if it sleeps), for the first fence; one
-flush makes every commit of the pipeline durable, and its answers leave in one write.
+(`listener.rs`, `Fences`): every answer of its cycle (from past the last ReadyForQuery written, so
+the BindComplete, rows and CommandComplete an Execute wrote before the Sync that commits them) and
+every answer after it stay in the output until the commit is durable, so no answer leaves before one
+asked earlier, and none acknowledges (BindComplete, CommandComplete, rows, ReadyForQuery) or refuses
+on the strength of a commit that a crash could still lose. When the session has read all it was
+sent (`Next::Need`, or a Flush), the listener writes what may leave and waits once, on the
+storage's flusher (`Statements::poll_durable`, through `Storage::register_durable_waker`, which
+wakes the flusher if it sleeps), for the first fence; one flush makes every commit of the pipeline
+durable, and its answers leave in one write. Durability is learned only from `poll_durable`, never
+assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll_durable`,
+`bind_execute` or `copy`, so a wrapper such as the daemon's `ObservedStatements` (`amphora start
+--pg`) forwards each or does not compile, and the daemon holds a session's in-flight place
+(`Lifecycle`) until the session is idle and its newest commit is durable, so a graceful drain never
+ends while an answer waits on the flush.
 
 **Why.** PostgreSQL acknowledges a commit only once its WAL is flushed (`XLogFlush` in
 `RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c) and lets concurrent commits
@@ -1106,9 +1113,18 @@ SQLite wire on the same storage, which fences the same way, answered 212,299/s (
 2026-12-06, `cp2_2026_12_06_14_48.metrics`: 91,674 samples in `__psynch_cvwait`).
 
 **Failure.** A flush that fails (`durable_wait_error`, or the waker's registration refused) makes
-every held answer a refusal `58030` (`io_error`, as a commit whose redo write the device refuses is):
-each ReadyForQuery held is sent after the refusal, nothing else of what was held leaves, and the
-session goes on (`refuse_held`), as the SQLite wire's `FrameWriter::refuse_held` does.
+every held answer a refusal `58030` (`io_error`, as a commit whose redo write the device refuses is;
+`Session::refuse_held`): nothing held that acknowledges or answers on the strength of the commit
+(rows, CommandComplete, an earlier refusal) leaves, while what only says a message was read
+(ParseComplete, BindComplete, a description) does; each ReadyForQuery held is sent after a
+refusal, reporting `E` where it reported a
+transaction block, and the last reports the block the session is in once the refusal has ended its
+statement as any refusal does (`Statements::refuse`: an implicit block ended, an explicit one
+failed), so ReadyForQuery and the executor agree; answers after the last ReadyForQuery, of extended
+messages whose Sync is still to come (a Flush sent them), are refused once and the messages up to
+that Sync skipped, so a client waiting on its Flush reads the ErrorResponse. The session goes on,
+and every later commit on the storage is refused `58030` too, where the SQLite wire closes its
+connection after `FrameWriter::refuse_held`.
 
 **Scope.** A pool with a stand-in runner (`Committer::with_runner`, the tests that hold or fail a
 commit) keeps the off-thread path, and so does the autocommit INSERT coalescer, whose commits are on
@@ -1119,9 +1135,14 @@ its own connection. A connection not on the versioned storage has no fence and n
 each answer at Sync without `Flow::Committing`, no flush runs for them, the answers are fenced on the
 newest commit, and one wait makes all 64 durable in one flush. `tests/postgres_async_commit.rs`
 `pipelined_updates_over_tcp_are_acknowledged_in_order_and_survive_reopen` (64 over TCP, all there
-after a reopen) and `a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged` (the real
-storage refusing every write: each held answer refused `58030`, none of the refused rows there after
-a reopen).
+after a reopen), `a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged` (the real
+storage refusing every write: each held answer refused `58030`, no CommandComplete, none of the
+refused rows there after a reopen) and `an_extended_commit_the_disk_refuses_leaks_no_answer`
+(Bind/Execute/Sync refused after its BindComplete, with no CommandComplete; a SELECT held behind
+it and sent by Flush refused with no row and skipped to its Sync; no `T` after a refusal). `listener.rs`
+`a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle`, and `tests/daemon_lifecycle.rs`
+`an_acknowledged_pg_commit_survives_an_abrupt_kill_of_the_daemon` (`amphora start --pg`: a Query's
+and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`).
 
 **What would falsify it.** An acknowledgement read by a client for a commit absent after a crash
 (the reopen tests); a pipeline whose commits take one flush each (the flush count above); or an
@@ -1142,10 +1163,13 @@ into the output from the engine's borrow of the row (`write_direct`: `int4` in r
 `text`, and `varchar` as text, as `int4out`/`int4send`, `int8out`/`int8send`, `boolout`/`boolsend` and
 `textout`/`textsend` write them; any other column through the same conversion a row alone takes,
 `Executor::column`), then `SELECT 1` or `SELECT 0`. A program the engine doesn't serve that way is
-stepped as alone (`collect`), its rows sent as they come. No row is kept in a portal. The unnamed
+stepped as alone (`collect`): its rows, held until they are sent, are charged as a Bind alone
+charges them (with a portal's own bytes where none is kept), and where the budget has no room the
+unit is refused `53200` at its Bind with nothing else of it answered, as the Bind alone is
+(AC-MB.1.2). No row is kept in a portal. The unnamed
 portal is left as the three messages alone leave it, an exhausted portal under a charge, except
 where nothing can name it before it is gone: outside a transaction block, with a Sync or another
-Bind of the unnamed portal next. There the unit holds no portal and takes no charge, so a pipeline
+Bind of the unnamed portal next. There the unit holds no portal and a point read takes no charge, so a pipeline
 of 64 point reads reads the memory budget's limit (`Budget::room`, the host's `System::read`) at
 most once, where each Bind alone read it at least once.
 
@@ -1172,8 +1196,9 @@ to each message alone, the edge rows' hand-worked bytes),
 `paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone` (libpq's shape, one Sync),
 `what_is_not_a_paired_unit_answers_as_each_message_alone` (the shapes run alone, a block's portal a
 later Describe and Execute name, a failed block's `25P02`), and
-`a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema` (the same fence as a read alone,
-section 12; a schema change).
+`a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema` (sessions at deferred sync: the
+row another session's undurable commit changed, and a miss, each fenced on that commit as a read
+alone is, section 12; a schema change).
 
 **What would falsify it.** A byte a paired unit answers that the same messages alone don't (the
 differential tests); a budget reading or a VDBE instruction per unit of a pipeline of point reads

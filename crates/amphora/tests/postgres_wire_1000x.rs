@@ -1578,34 +1578,57 @@ fn body_of(framed: &[u8]) -> &[u8] {
 
 /// AC-T1.1.1 and T-PG.10.1 (a point read's answer waits on the commit it read, as every answer
 /// does: docs/design/postgres.md sections 12 and 13), and a schema change recompiles the paired
-/// unit's program. Do: another session commits a change to `w`'s row 4 that is not yet durable;
-/// read row 4 paired on one session and alone on another. Expect: the same row and the same
-/// fence on both. Do: make another table and drop it, then read paired again. Expect: the same
-/// bytes as alone.
+/// unit's program. Do: on sessions that commit at deferred sync, another commits a change to
+/// `w`'s row 4 that is not yet durable; read row 4, then a missing key, paired on one session and
+/// alone on another. Expect: the changed row (`i4` 7) and the same bytes on both, each answer
+/// fenced on the writer's commit or a later one, the miss too. Do: make another table and drop
+/// it, then read paired again. Expect: the same bytes as alone.
 #[test]
 fn a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema() {
     use amphora::postgres::execute::Committer;
     let dir = tempfile::tempdir().unwrap();
     let (db, conn) = open_pg_engine(&dir.path().join("fence.db"));
     edge_rows(&conn);
-    let (mut paired, mut alone, _) = point_sessions(&db, &conn);
+    let (paired, alone, _) = point_sessions(&db, &conn);
+    let mut paired = paired.with_committer(Committer::new(1));
+    let mut alone = alone.with_committer(Committer::new(1));
     let mut writer = executor(&other_session(&db)).with_committer(Committer::new(1));
     assert_eq!(
         run(&mut writer, "UPDATE w SET i4 = 7 WHERE k = 4"),
         Vec::<String>::new()
     );
+    let written = writer.mark();
+    assert!(written > 0, "the writer committed");
+    for (key, want) in [("4", Some(b"7".to_vec())), ("999", None)] {
+        let unit = [
+            bind_message("", "q", &[key], 0),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let (mark_paired, mark_alone) = (paired.mark(), alone.mark());
+        let (mut out, mut expected) = (Vec::new(), Vec::new());
+        assert_eq!(drive(&mut paired, &unit, true, &mut out), 1);
+        drive(&mut alone, &unit, false, &mut expected);
+        assert_eq!(out, expected, "key {key}");
+        let first = data_rows(&out).into_iter().next().map(|row| row[0].clone());
+        assert_eq!(first, want.map(Some), "key {key}: {out:?}");
+        for (session, fence) in [
+            ("paired", paired.fence(mark_paired)),
+            ("alone", alone.fence(mark_alone)),
+        ] {
+            assert!(
+                fence.is_some_and(|ts| ts >= written),
+                "key {key}: the {session} answer waits on the writer's commit {written}: {fence:?}"
+            );
+        }
+    }
     let unit = [
         bind_message("", "q", &["4"], 0),
         execute_message("", 0),
         sync_message(),
     ]
     .concat();
-    let (mark_paired, mark_alone) = (paired.mark(), alone.mark());
-    let (mut out, mut expected) = (Vec::new(), Vec::new());
-    assert_eq!(drive(&mut paired, &unit, true, &mut out), 1);
-    drive(&mut alone, &unit, false, &mut expected);
-    assert_eq!(out, expected);
-    assert_eq!(paired.fence(mark_paired), alone.fence(mark_alone));
     conn.execute("CREATE TABLE other (x int4)").unwrap();
     conn.execute("DROP TABLE other").unwrap();
     let (mut out, mut expected) = (Vec::new(), Vec::new());

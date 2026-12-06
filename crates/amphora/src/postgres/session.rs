@@ -213,16 +213,12 @@ pub trait Statements {
     /// where they are to be run one at a time.
     fn bind_execute(
         &mut self,
-        _unit: Paired<'_>,
-        _out: &mut Vec<u8>,
-    ) -> Result<Option<Flow>, PgError> {
-        Ok(None)
-    }
+        unit: Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError>;
     /// A message of the COPY that [`Flow::CopyIn`] began: that again while it goes on, [`Flow::Done`] once it has
     /// ended, or (of an Execute's) [`Flow::Refused`] once it is refused.
-    fn copy(&mut self, _message: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
-        Ok(Flow::Done)
-    }
+    fn copy(&mut self, message: Copy<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Flush (`H`): flushes any buffered pipelined work before sending output to the client.
     /// Returns [`Flow::Refused`] or [`Flow::Waiting`] identically to [`Statements::extended`].
     fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
@@ -233,25 +229,17 @@ pub trait Statements {
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError>;
     /// The newest commit this session made, taken before a message so [`Statements::fence`] sees
     /// the commits the message made.
-    fn mark(&self) -> u64 {
-        0
-    }
+    fn mark(&self) -> u64;
     /// The commit the answers written since `mark` was taken wait on to be durable before they
     /// may leave (a commit made since, or one they read or were refused by): none when they may
     /// leave now.
-    fn fence(&self, _mark: u64) -> Option<u64> {
-        None
-    }
+    fn fence(&self, mark: u64) -> Option<u64>;
     /// The newest commit durable on disk.
-    fn durable(&self) -> u64 {
-        u64::MAX
-    }
+    fn durable(&self) -> u64;
     /// Ready once commit `ts` is durable, its waker called by the flush that made it so (never a
     /// timer), or with the refusal of a flush that failed: what it waited on is then lost or
     /// unknown, and nothing that waits on it may be answered.
-    fn poll_durable(&mut self, _ts: u64, _cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
-        Poll::Ready(Ok(()))
-    }
+    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>>;
 }
 
 /// PostgreSQL's deadlines of one wait for a lock, from when it began (`ProcSleep`, REL_19_0
@@ -522,8 +510,6 @@ fn read_sasl_initial(body: &[u8]) -> Result<(&str, &[u8]), PgError> {
     Ok((mechanism, data))
 }
 
-/// The longest body each message type may have in the ready phase, `None` for a type PostgreSQL
-/// doesn't take from a client (`postgres.c:404-470`).
 /// The whole message `input` begins with, as [`Session::ready`] reads one; `None` for a partial
 /// or malformed one.
 fn whole(input: &[u8]) -> Option<(u8, &[u8], usize)> {
@@ -537,6 +523,8 @@ fn whole(input: &[u8]) -> Option<(u8, &[u8], usize)> {
     }
 }
 
+/// The longest body each message type may have in the ready phase, `None` for a type PostgreSQL
+/// doesn't take from a client (`postgres.c:404-470`).
 fn ready_limit(tag: u8) -> Option<usize> {
     match tag {
         b'Q' | b'F' | b'P' | b'B' | b'd' => Some(wire::LARGE_MESSAGE_LIMIT),
@@ -1479,6 +1467,75 @@ impl Session {
         }
     }
 
+    /// The answers `out` holds back on a commit whose flush failed, answered instead as refused
+    /// by `error`, as a commit the engine refuses is (docs/design/postgres.md section 12): what
+    /// acknowledges or answers on the strength of that commit (a row, CommandComplete,
+    /// EmptyQueryResponse, PortalSuspended, an earlier refusal) never leaves; what only says a
+    /// message was read (ParseComplete, BindComplete, a description) leaves in its place. Each
+    /// ReadyForQuery held follows the refusal and reports `E` where it reported a transaction
+    /// block; the last reports the block the session is now in, the refusal ending its statement
+    /// as any refusal does ([`Statements::refuse`]). Answers after it, of extended messages whose
+    /// Sync is still to come, are refused so, and the messages up to that Sync are skipped, so a
+    /// client that sent Flush reads the ErrorResponse.
+    pub fn refuse_held(&mut self, out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
+        let held = std::mem::take(out);
+        let mut frames = Vec::new();
+        let mut at = 0usize;
+        while let Some(len) = held
+            .get(at.saturating_add(1)..at.saturating_add(5))
+            .and_then(|len| <[u8; 4]>::try_from(len).ok())
+            .and_then(|len| usize::try_from(u32::from_be_bytes(len)).ok())
+        {
+            let end = at.saturating_add(1).saturating_add(len);
+            let Some(message) = held.get(at..end) else {
+                break;
+            };
+            frames.push(message);
+            at = end;
+        }
+        let last_ready = frames.iter().rposition(|m| m.first() == Some(&b'Z'));
+        let unsynced = last_ready.map_or(!frames.is_empty(), |last| {
+            last.saturating_add(1) < frames.len()
+        });
+        for (index, message) in frames.iter().enumerate() {
+            match message.first() {
+                Some(b'Z') => {}
+                Some(b'1' | b'2' | b'3' | b't' | b'T' | b'n' | b'S' | b'N') => {
+                    out.extend_from_slice(message);
+                    continue;
+                }
+                _ => continue,
+            }
+            let held_status = message.last().copied().unwrap_or(b'I');
+            let status = if Some(index) == last_ready && !unsynced && held_status == b'T' {
+                self.refuse_statement(error, out)?;
+                self.tx_status()
+            } else {
+                wire::error_response(out, error)?;
+                match held_status {
+                    b'T' | b'E' => TxStatus::Failed,
+                    _ => TxStatus::Idle,
+                }
+            };
+            ready_for_query(out, status)?;
+        }
+        if unsynced || last_ready.is_none() {
+            self.refuse_statement(error, out)?;
+            if unsynced && let Phase::Ready { skip_to_sync, .. } = &mut self.phase {
+                *skip_to_sync = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers `error` as the refusal of the statement the session is in ([`Statements::refuse`]).
+    fn refuse_statement(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+        match &mut self.statements {
+            Some(statements) => statements.refuse(error, out),
+            None => wire::error_response(out, error),
+        }
+    }
+
     /// Ready once the off-thread commit ([`Next::WaitCommit`]) has finished.
     pub fn poll_commit(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if !matches!(
@@ -1698,6 +1755,77 @@ mod tests {
         fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
             wire::error_response(out, error)
         }
+
+        fn bind_execute(
+            &mut self,
+            _unit: Paired<'_>,
+            _out: &mut Vec<u8>,
+        ) -> Result<Option<Flow>, PgError> {
+            Ok(None)
+        }
+
+        fn mark(&self) -> u64 {
+            0
+        }
+
+        fn fence(&self, _mark: u64) -> Option<u64> {
+            None
+        }
+
+        fn durable(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn poll_durable(&mut self, _ts: u64, _cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// AC-T1.1.1 (a commit whose flush failed is never acknowledged; REV-W2-4C-GEMINI P0/P1). Do:
+    /// hold two Syncs' answers (BindComplete, CommandComplete, ReadyForQuery `I` then `T`) and
+    /// then an Execute's BindComplete and DataRow with no Sync yet, on a flush that fails. Expect:
+    /// each BindComplete kept, no CommandComplete or row; each ReadyForQuery after a `58030`
+    /// refusal, the open block reported failed; the unsynced answers refused once and the
+    /// session skipping to the Sync.
+    #[test]
+    fn answers_held_on_a_failed_flush_are_refused_never_acknowledged() {
+        let error = PgError::error(SqlState::new("58030"), "could not make a commit durable");
+        let mut refusal = Vec::new();
+        wire::error_response(&mut refusal, &error).unwrap();
+        let mut session = ready_session(StubStatements::default());
+        let mut out = Vec::new();
+        for status in [b"I", b"T"] {
+            out.extend(frame(b'2', b""));
+            out.extend(frame(b'C', b"UPDATE 1\0"));
+            out.extend(frame(b'Z', status));
+        }
+        out.extend(frame(b'2', b""));
+        out.extend(frame(b'D', &[0, 0]));
+        session.refuse_held(&mut out, &error).unwrap();
+        let want = [
+            frame(b'2', b""),
+            refusal.clone(),
+            frame(b'Z', b"I"),
+            frame(b'2', b""),
+            refusal.clone(),
+            frame(b'Z', b"E"),
+            frame(b'2', b""),
+            refusal.clone(),
+        ]
+        .concat();
+        assert_eq!(out, want);
+        assert!(matches!(
+            session.phase,
+            Phase::Ready {
+                skip_to_sync: true,
+                ..
+            }
+        ));
+
+        let mut session = ready_session(StubStatements::default());
+        let mut out = frame(b'C', b"COMMIT\0");
+        session.refuse_held(&mut out, &error).unwrap();
+        assert_eq!(out, refusal);
     }
 
     fn ready_session(statements: StubStatements) -> Session {

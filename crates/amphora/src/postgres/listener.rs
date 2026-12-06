@@ -840,6 +840,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
         if let Some(ts) = session.fence(mark) {
             fences.wait(at, ts);
         }
+        fences.answered(&out, at);
         start = start.saturating_add(step.consumed).min(input.len());
         if policy.auth_done.as_ref().is_some_and(|done| done.get()) {
             auth_timer = None;
@@ -1109,10 +1110,15 @@ async fn commit_done(session: &mut Session) {
 /// The answers in a session's output that wait on a commit's durability, in wire order
 /// (docs/design/postgres.md section 12): a fence holds back the bytes from `at` on, its answer and
 /// every answer after it, so none leaves before one asked earlier, until commit `ts` is durable.
-/// `at` and `ts` both rise strictly from fence to fence, so there is at most one fence more than
-/// the bytes held back.
+/// A fence starts where the answers of its cycle start (`cycle`: past the last ReadyForQuery), so
+/// the BindComplete, rows and CommandComplete an Execute wrote before the Sync that commits them
+/// wait with that Sync's ReadyForQuery. `at` and `ts` both rise strictly from fence to fence, so
+/// there is at most one fence more than the bytes held back.
 #[derive(Default)]
-struct Fences(VecDeque<Fence>);
+struct Fences {
+    waits: VecDeque<Fence>,
+    cycle: usize,
+}
 
 struct Fence {
     at: usize,
@@ -1120,39 +1126,75 @@ struct Fence {
 }
 
 impl Fences {
-    /// The answers from byte `at` on wait on commit `ts`.
+    /// The answers of the cycle written up to byte `at` wait on commit `ts`; any fence from the
+    /// cycle's start on is merged into it, waiting on the later of their commits.
     fn wait(&mut self, at: usize, ts: u64) {
-        match self.0.back_mut() {
+        let at = self.cycle.min(at);
+        let mut ts = ts;
+        while let Some(last) = self.waits.back().filter(|last| last.at >= at) {
+            ts = ts.max(last.ts);
+            let _ = self.waits.pop_back();
+        }
+        match self.waits.back() {
             Some(last) if last.ts >= ts => {}
-            Some(last) if last.at >= at => last.ts = ts,
-            _ => self.0.push_back(Fence { at, ts }),
+            _ => self.waits.push_back(Fence { at, ts }),
         }
     }
 
-    /// The bytes of an output `len` long that may leave once commits through `durable` are.
-    fn ready(&mut self, durable: u64, len: usize) -> usize {
-        while self.0.front().is_some_and(|fence| fence.ts <= durable) {
-            let _ = self.0.pop_front();
+    /// The answers from byte `from` of `out` on are written: a cycle ends with each
+    /// ReadyForQuery, so the next starts past the last of them.
+    fn answered(&mut self, out: &[u8], from: usize) {
+        let mut at = from;
+        while let Some(len) = frame_len(out, at) {
+            let end = at.saturating_add(1).saturating_add(len);
+            if end > out.len() {
+                break;
+            }
+            if out.get(at) == Some(&b'Z') {
+                self.cycle = end;
+            }
+            at = end;
         }
-        self.0.front().map_or(len, |fence| fence.at.min(len))
+    }
+
+    /// The bytes of an output `len` long that may leave before the first fence.
+    fn ready(&self, len: usize) -> usize {
+        self.waits.front().map_or(len, |fence| fence.at.min(len))
+    }
+
+    /// Commit `ts` is durable: the fences waiting on it or on one before it are lifted.
+    fn durable(&mut self, ts: u64) {
+        while self.waits.front().is_some_and(|fence| fence.ts <= ts) {
+            let _ = self.waits.pop_front();
+        }
     }
 
     /// The commit the first answer held back waits on.
     fn waiting_on(&self) -> Option<u64> {
-        self.0.front().map(|fence| fence.ts)
+        self.waits.front().map(|fence| fence.ts)
     }
 
     /// The output's first `sent` bytes have left.
     fn sent(&mut self, sent: usize) {
-        for fence in &mut self.0 {
+        for fence in &mut self.waits {
             fence.at = fence.at.saturating_sub(sent);
         }
+        self.cycle = self.cycle.saturating_sub(sent);
     }
+}
+
+/// The length field of the backend message at `at` of `out` (its tag's 1 byte excluded).
+fn frame_len(out: &[u8], at: usize) -> Option<usize> {
+    out.get(at.saturating_add(1)..at.saturating_add(5))
+        .and_then(|len| <[u8; 4]>::try_from(len).ok())
+        .and_then(|len| usize::try_from(u32::from_be_bytes(len)).ok())
 }
 
 /// Writes all of `out`, each answer once the commit it waits on is durable ([`Fences`]): what
 /// may leave goes at once, then the rest after the group-commit flush it waits for, which the
-/// wait wakes. What waited on a flush that failed is never acknowledged ([`refuse_held`]).
+/// wait wakes. Durability is learned only from [`Session::poll_durable`], so whatever holds a
+/// place until a commit is durable (the daemon's drain) is told at once. What waited on a flush
+/// that failed is never acknowledged ([`Session::refuse_held`]).
 async fn send(
     conn: &mut PgTransport,
     out: &mut Vec<u8>,
@@ -1160,7 +1202,7 @@ async fn send(
     session: &mut Session,
 ) -> Result<(), Ended> {
     loop {
-        let ready = fences.ready(session.durable(), out.len());
+        let ready = fences.ready(out.len());
         if ready > 0 {
             conn.write(out.get(..ready).unwrap_or_default())
                 .await
@@ -1172,41 +1214,16 @@ async fn send(
         let Some(ts) = fences.waiting_on().filter(|_| !out.is_empty()) else {
             return Ok(());
         };
-        if let Err(error) = std::future::poll_fn(|cx| session.poll_durable(ts, cx)).await {
-            *fences = Fences::default();
-            refuse_held(out, &error).map_err(Ended::Unwritable)?;
+        match std::future::poll_fn(|cx| session.poll_durable(ts, cx)).await {
+            Ok(()) => fences.durable(ts),
+            Err(error) => {
+                *fences = Fences::default();
+                session
+                    .refuse_held(out, &error)
+                    .map_err(Ended::Unwritable)?;
+            }
         }
     }
-}
-
-/// The answers `out` holds back on a commit whose flush failed, answered instead as refused by
-/// it, as a commit the engine refuses is: every ReadyForQuery they hold follows the refusal, and
-/// nothing else of them leaves (no CommandComplete, row or ReadyForQuery acknowledges a commit
-/// that may be lost). With no ReadyForQuery among them, the refusal alone.
-fn refuse_held(out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
-    let held = std::mem::take(out);
-    let mut at = 0usize;
-    let mut refused = false;
-    while let Some(len) = held
-        .get(at.saturating_add(1)..at.saturating_add(5))
-        .and_then(|len| <[u8; 4]>::try_from(len).ok())
-        .and_then(|len| usize::try_from(u32::from_be_bytes(len)).ok())
-    {
-        let end = at.saturating_add(1).saturating_add(len);
-        let Some(message) = held.get(at..end) else {
-            break;
-        };
-        if message.first() == Some(&b'Z') {
-            wire::error_response(out, error)?;
-            out.extend_from_slice(message);
-            refused = true;
-        }
-        at = end;
-    }
-    if !refused {
-        wire::error_response(out, error)?;
-    }
-    Ok(())
 }
 
 /// Waits until the statement `session` stopped at can go on: its holder's end, or the first of 19's two
@@ -1376,52 +1393,70 @@ mod tests {
     }
 
     /// AC-T1.1.1 (nothing acknowledged before its commit is durable; docs/design/postgres.md
-    /// section 12). Do: three answers, the second fenced on commit 7, the third on 9. Expect: only
-    /// the first may leave below 7, the first two at 7, all at 9; once the first has left, the
-    /// fences move with the bytes; a fence a message wrote nothing after still holds back what
-    /// comes next.
+    /// section 12). Do: three cycles, each a ReadyForQuery, the second fenced on commit 7, the
+    /// third on 9, then a read of commit 8. Expect: only the first may leave below 7, the first two
+    /// at 7, all at 9; once the first has left, the fences move with the bytes; a fence a message
+    /// wrote nothing after still holds back what comes next.
     #[test]
     fn a_fenced_answer_holds_back_every_answer_after_it() {
+        let ready = message(b'Z', b"I");
         let mut fences = Fences::default();
-        fences.wait(5, 7);
-        fences.wait(10, 9);
-        fences.wait(12, 8);
-        assert_eq!(fences.ready(6, 15), 5);
+        let mut out = ready.clone();
+        fences.answered(&out, 0);
+        for ts in [7, 9] {
+            let at = out.len();
+            out.extend(ready.iter().copied());
+            fences.wait(at, ts);
+            fences.answered(&out, at);
+        }
+        fences.wait(out.len(), 8);
+        let cycle = ready.len();
+        assert_eq!(fences.ready(out.len()), cycle);
         assert_eq!(fences.waiting_on(), Some(7));
-        assert_eq!(fences.ready(7, 15), 10);
-        assert_eq!(fences.ready(9, 15), 15);
+        fences.durable(7);
+        assert_eq!(fences.ready(out.len()), 2 * cycle);
+        fences.durable(9);
+        assert_eq!(fences.ready(out.len()), out.len());
         assert_eq!(fences.waiting_on(), None);
 
         let mut fences = Fences::default();
-        fences.wait(5, 7);
-        assert_eq!(fences.ready(0, 5), 5, "nothing after the fence yet");
-        fences.sent(5);
-        assert_eq!(fences.ready(0, 4), 0, "what came after it waits");
-        assert_eq!(fences.ready(7, 4), 4);
+        fences.answered(&ready, 0);
+        fences.wait(cycle, 7);
+        assert_eq!(fences.ready(cycle), cycle, "nothing after the fence yet");
+        fences.sent(cycle);
+        assert_eq!(fences.ready(4), 0, "what came after it waits");
+        fences.durable(7);
+        assert_eq!(fences.ready(4), 4);
     }
 
-    /// AC-T1.1.1 (a commit whose flush failed is never acknowledged). Do: hold two Syncs' answers
-    /// (BindComplete, CommandComplete, ReadyForQuery each) on a flush that fails; then hold one
-    /// Execute's CommandComplete with no ReadyForQuery. Expect: each ReadyForQuery kept after a
-    /// `58030` refusal and nothing else; then the refusal alone.
+    /// AC-T1.1.1 (an Execute's answers are not acknowledged before the Sync that commits them is
+    /// durable; REV-W2-4C-GEMINI P0). Do: a ReadyForQuery ends one cycle, then BindComplete and
+    /// CommandComplete of an Execute, then its Sync's ReadyForQuery is fenced on commit 7. Expect:
+    /// only the first cycle may leave before 7; the Execute's BindComplete and CommandComplete wait
+    /// with the ReadyForQuery, and the next cycle starts past it.
     #[test]
-    fn answers_held_on_a_failed_flush_are_refused_never_acknowledged() {
-        let error = PgError::error(SqlState::new("58030"), "could not make a commit durable");
-        let mut refusal = Vec::new();
-        wire::error_response(&mut refusal, &error).unwrap();
-        let ready = message(b'Z', b"I");
-        let mut out = Vec::new();
-        for _ in 0..2 {
-            out.extend(message(b'2', b""));
-            out.extend(message(b'C', b"UPDATE 1\0"));
-            out.extend(ready.iter().copied());
-        }
-        refuse_held(&mut out, &error).unwrap();
-        let want = [&refusal[..], &ready[..], &refusal[..], &ready[..]].concat();
-        assert_eq!(out, want);
-
-        let mut out = message(b'C', b"COMMIT\0");
-        refuse_held(&mut out, &error).unwrap();
-        assert_eq!(out, refusal);
+    fn a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle() {
+        let mut out = message(b'Z', b"I");
+        let first = out.len();
+        let mut fences = Fences::default();
+        fences.answered(&out, 0);
+        let at = out.len();
+        out.extend(message(b'2', b""));
+        out.extend(message(b'C', b"UPDATE 1\0"));
+        fences.answered(&out, at);
+        let sync = out.len();
+        out.extend(message(b'Z', b"I"));
+        fences.wait(sync, 7);
+        fences.answered(&out, sync);
+        assert_eq!(fences.ready(out.len()), first);
+        fences.durable(7);
+        assert_eq!(fences.ready(out.len()), out.len());
+        fences.sent(out.len());
+        fences.wait(0, 9);
+        assert_eq!(
+            fences.ready(4),
+            0,
+            "the next cycle starts past the last ReadyForQuery"
+        );
     }
 }

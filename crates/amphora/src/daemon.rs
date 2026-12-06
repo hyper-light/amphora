@@ -74,7 +74,7 @@ use crate::postgres::execute::Database as PgDatabase;
 use crate::postgres::execute::Executor;
 #[cfg(feature = "cli")]
 use crate::postgres::execute::SessionRole;
-use crate::postgres::extended::Message as ExtMessage;
+use crate::postgres::extended::{Message as ExtMessage, Paired as PgPaired};
 use crate::postgres::listener::{
     PgExecutorContext, PgSessionPolicy, PgTls, PgTlsMaterial, StoredRoles, drive_pg_session,
     log_ended, open_pg_executor, pg_seed, session_bytes,
@@ -971,12 +971,26 @@ impl ObservedStatements {
                     self.metrics
                         .query_finished(Protocol::Pg, ok, started.elapsed());
                 }
-                if self.inner.status() == TxStatus::Idle || matches!(flow, Flow::Fatal) {
+                if matches!(flow, Flow::Fatal) {
                     self.active_guard = None;
+                } else {
+                    self.release_if_settled();
                 }
             }
         }
         flow
+    }
+
+    /// Gives back the in-flight place once the session is idle and no commit it made still waits
+    /// on the group-commit flush: a drain that ends while an answer is fenced would end before
+    /// the commit that answer acknowledges is durable (docs/design/postgres.md section 12).
+    fn release_if_settled(&mut self) {
+        if self.started.is_none()
+            && self.inner.status() == TxStatus::Idle
+            && self.inner.mark() <= self.inner.durable()
+        {
+            self.active_guard = None;
+        }
     }
 }
 
@@ -1059,10 +1073,47 @@ impl Statements for ObservedStatements {
             self.metrics
                 .query_finished(Protocol::Pg, false, started.elapsed());
         }
-        if self.inner.status() == TxStatus::Idle {
-            self.active_guard = None;
-        }
+        self.release_if_settled();
         Ok(())
+    }
+
+    fn bind_execute(
+        &mut self,
+        unit: PgPaired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        if !self.begin_op(out)? {
+            return Ok(Some(Flow::Fatal));
+        }
+        let before = out.len();
+        let Some(flow) = self.inner.bind_execute(unit, out)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.observe_flow(flow, out.get(before..).unwrap_or_default()),
+        ))
+    }
+
+    fn mark(&self) -> u64 {
+        self.inner.mark()
+    }
+
+    fn fence(&self, mark: u64) -> Option<u64> {
+        self.inner.fence(mark)
+    }
+
+    fn durable(&self) -> u64 {
+        self.inner.durable()
+    }
+
+    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+        let polled = self.inner.poll_durable(ts, cx);
+        match &polled {
+            Poll::Ready(Ok(())) => self.release_if_settled(),
+            Poll::Ready(Err(_)) if self.started.is_none() => self.active_guard = None,
+            Poll::Ready(Err(_)) | Poll::Pending => {}
+        }
+        polled
     }
 }
 

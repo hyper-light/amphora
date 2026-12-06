@@ -1686,6 +1686,121 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
     }
 }
 
+/// AC-T1.1.1 (a commit `amphora start --pg` acknowledges is durable: its daemon sessions fence
+/// every answer on the group-commit flush; REV-W2-4C-GEMINI P0). Do: on a real daemon, seed a
+/// row and stop cleanly; start again and change it by a Query and by a prepared UPDATE's Bind,
+/// Execute and Sync, reading it back by a prepared point SELECT's; kill the daemon (`SIGKILL`) as
+/// soon as the last answer is read. Expect: each change acknowledged, the paired read answering
+/// the first, and after a restart both changes there.
+#[cfg(unix)]
+#[test]
+fn an_acknowledged_pg_commit_survives_an_abrupt_kill_of_the_daemon() {
+    let data = tempfile::tempdir().unwrap();
+    let start = || {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let pg = format!("127.0.0.1:{port}");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
+            .args([
+                "start",
+                "--data",
+                data.path().to_str().unwrap(),
+                "--pg",
+                pg.as_str(),
+                "--listen",
+                "off",
+                "--local",
+                "off",
+                "--metrics",
+                "off",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The daemon's stderr stays open while it runs: a closed pipe would fail its writes.
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut banner = String::new();
+        stderr.read_line(&mut banner).unwrap();
+        assert!(banner.contains("amphora: serving"), "{banner:?}");
+        let mut client = PgClient::connect_plain(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        client.try_log_in("amphora", "amphora").unwrap();
+        (child, client, stderr)
+    };
+    let balance = |client: &mut PgClient| -> Vec<Vec<Option<String>>> {
+        client
+            .query_rows("SELECT balance FROM accounts WHERE id = 1")
+            .1
+    };
+
+    let (mut child, mut client, _stderr) = start();
+    client.query("CREATE TABLE accounts(id int NOT NULL, balance int NOT NULL)");
+    client.query("INSERT INTO accounts(id, balance) VALUES (1, 100)");
+    client.close();
+    let stopped = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+
+    let (mut child, mut client, _stderr) = start();
+    assert_eq!(balance(&mut client), vec![vec![Some("100".to_owned())]]);
+    let ack = client.query("UPDATE accounts SET balance = 999 WHERE id = 1");
+    assert!(
+        ack.iter()
+            .any(|(tag, body)| *tag == b'C' && body == b"UPDATE 1\0"),
+        "{ack:?}"
+    );
+    let mut prepare = pg_frontend(
+        b'P',
+        b"upd\0UPDATE accounts SET balance = balance + 1 WHERE id = 1\0\0\0",
+    );
+    prepare.extend(pg_frontend(
+        b'P',
+        b"sel\0SELECT balance FROM accounts WHERE id = 1\0\0\0",
+    ));
+    prepare.extend(pg_frontend(b'S', b""));
+    client.send(&prepare);
+    while client.recv().expect("Parse answered").0 != b'Z' {}
+    let unit = |name: &[u8]| {
+        let mut bind = vec![0];
+        bind.extend_from_slice(name);
+        bind.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        let mut unit = pg_frontend(b'B', &bind);
+        unit.extend(pg_frontend(b'E', &[0, 0, 0, 0, 0]));
+        unit.extend(pg_frontend(b'S', b""));
+        unit
+    };
+    client.send(&[unit(b"sel"), unit(b"upd")].concat());
+    let mut answers = Vec::new();
+    let mut ready = 0;
+    while ready < 2 {
+        let message = client.recv().expect("the units answered");
+        ready += usize::from(message.0 == b'Z');
+        answers.push(message);
+    }
+    let tags: Vec<u8> = answers.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(tags, b"2DCZ2CZ".to_vec(), "{answers:?}");
+    assert_eq!(answers[1].1, [&[0u8, 1, 0, 0, 0, 3][..], b"999"].concat());
+    assert_eq!(answers[5].1, b"UPDATE 1\0".to_vec());
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    let (mut child, mut client, _stderr) = start();
+    assert_eq!(
+        balance(&mut client),
+        vec![vec![Some("1000".to_owned())]],
+        "every acknowledged commit survives the kill"
+    );
+    client.close();
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+}
+
 // =============================================================================
 // `/metrics`, `/healthz`, `/readyz` Contract + Built-in CLI (`bench`, `backup`/`restore`, `status`)
 // =============================================================================

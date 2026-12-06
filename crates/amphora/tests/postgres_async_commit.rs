@@ -1081,6 +1081,147 @@ fn a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged() {
     assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
 }
 
+/// AC-T1.1.1 (an extended-protocol commit is acknowledged only once durable: REV-W2-4C-GEMINI P0
+/// and P1). Do: in a process whose file size limit is 0, so the group-commit flush fails, send
+/// a prepared UPDATE's Bind, Execute and Sync; then that again followed by a point SELECT's Bind
+/// and Execute ended by Flush; then that again followed by BEGIN and Sync. Expect: each commit
+/// refused `58030` after its BindComplete, with no CommandComplete; the SELECT held behind it
+/// refused `58030` at the Flush, no row, and its messages skipped to the Sync sent after;
+/// ReadyForQuery never reporting an open block after a refusal; after a restart, only the row
+/// committed before.
+#[cfg(unix)]
+#[test]
+fn an_extended_commit_the_disk_refuses_leaks_no_answer() {
+    const NAME: &str = "an_extended_commit_the_disk_refuses_leaks_no_answer";
+    if let Some(dir) = std::env::var_os(REFUSING_DISK) {
+        extended_refused_by_the_disk(std::path::Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+        .env(REFUSING_DISK, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// The scenario of [`an_extended_commit_the_disk_refuses_leaks_no_answer`], in the process whose
+/// file size limit it lowers.
+#[cfg(unix)]
+fn extended_refused_by_the_disk(dir: &std::path::Path) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let db_path = dir.join("refused.db").to_str().unwrap().to_owned();
+    let server = ServerHandle::start(db_path.clone(), u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    client.query("CREATE TABLE items(id int NOT NULL, v int)");
+    client.query("INSERT INTO items(id, v) VALUES (1, 10)");
+    let mut parse = frontend(b'P', b"upd\0UPDATE items SET v = v + 1 WHERE id = 1\0\0\0");
+    parse.extend(frontend(
+        b'P',
+        b"sel\0SELECT v FROM items WHERE id = 1\0\0\0",
+    ));
+    parse.extend(frontend(b'S', b""));
+    client.send(&parse);
+    assert_eq!(client.read_until_ready()[0].0, b'1');
+    let unit = |name: &[u8]| {
+        let mut bind = vec![0];
+        bind.extend_from_slice(name);
+        bind.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        let mut unit = frontend(b'B', &bind);
+        unit.extend(frontend(b'E', &[0, 0, 0, 0, 0]));
+        unit
+    };
+    let sync = frontend(b'S', b"");
+    let open = getrlimit(Resource::Fsize);
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(0),
+            maximum: open.maximum,
+        },
+    )
+    .unwrap();
+    let refused_alone = |ans: &[(u8, Vec<u8>)]| {
+        let tags: Vec<u8> = ans.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, vec![b'2', b'E', b'Z'], "{ans:?}");
+        assert_eq!(sqlstate(&ans[1].1), "58030", "{ans:?}");
+        assert_eq!(ans[2].1, b"I".to_vec(), "{ans:?}");
+    };
+
+    client.send(&[unit(b"upd"), sync.clone()].concat());
+    refused_alone(&client.read_until_ready());
+
+    client.send(
+        &[
+            unit(b"upd"),
+            sync.clone(),
+            unit(b"sel"),
+            frontend(b'H', b""),
+        ]
+        .concat(),
+    );
+    refused_alone(&client.read_until_ready());
+    let bound = client.recv().expect("the SELECT's Bind is answered");
+    assert_eq!(bound.0, b'2', "{bound:?}");
+    let held = client
+        .recv()
+        .expect("the SELECT held behind the refused commit is answered");
+    assert_eq!(held.0, b'E', "{held:?}");
+    assert_eq!(sqlstate(&held.1), "58030", "{held:?}");
+    client.send(&sync);
+    let ans = client.read_until_ready();
+    let tags: Vec<u8> = ans.iter().map(|(tag, _)| *tag).collect();
+    assert_eq!(tags, vec![b'Z'], "the rest skipped to the Sync: {ans:?}");
+
+    client.send(
+        &[
+            unit(b"upd"),
+            sync.clone(),
+            frontend(b'P', b"\0BEGIN\0\0\0"),
+            frontend(b'B', &[0, 0, 0, 0, 0, 0, 0, 0]),
+            frontend(b'E', &[0, 0, 0, 0, 0]),
+            sync.clone(),
+        ]
+        .concat(),
+    );
+    refused_alone(&client.read_until_ready());
+    let ans = client.read_until_ready();
+    assert!(
+        ans.iter().all(|(tag, _)| *tag != b'C'),
+        "the BEGIN after the refused commit is refused too: {ans:?}"
+    );
+    let ready = ans.last().unwrap();
+    assert_eq!(ready.0, b'Z', "{ans:?}");
+    assert_ne!(
+        ready.1,
+        b"T".to_vec(),
+        "no open block after a refusal: {ans:?}"
+    );
+    setrlimit(Resource::Fsize, open).unwrap();
+    drop(client);
+    server.stop();
+
+    let server = ServerHandle::start(db_path, u64::MAX, 8, None);
+    let mut client = PgClient::connect(server.addr, GUARD_TIMEOUT);
+    client.log_in();
+    let check = client.query("SELECT v FROM items WHERE id = 1");
+    let values: Vec<String> = check
+        .iter()
+        .filter(|(tag, _)| *tag == b'D')
+        .map(|(_, body)| data_row_single_text(body))
+        .collect();
+    assert_eq!(values, vec!["10".to_owned()], "{check:?}");
+    server.stop();
+}
+
 /// The scenario of [`a_commit_the_disk_refuses_is_refused_58030_and_never_acknowledged`], in the
 /// process whose file size limit it lowers.
 #[cfg(unix)]
@@ -1141,6 +1282,10 @@ fn refused_by_the_disk(dir: &std::path::Path) {
         refused,
         vec!["58030".to_owned()],
         "a statement prepared before, committed on the log the disk refused: {ans:?}"
+    );
+    assert!(
+        !ans.iter().any(|(tag, _)| *tag == b'C'),
+        "no CommandComplete acknowledges a commit the disk refused: {ans:?}"
     );
     setrlimit(Resource::Fsize, open).unwrap();
     drop(client);
