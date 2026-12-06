@@ -57,6 +57,7 @@ pub mod metrics_http;
 pub mod placement;
 pub mod postgres;
 pub mod regions;
+pub mod repair;
 pub mod replication;
 pub mod reshard;
 pub mod schema_f1;
