@@ -2327,10 +2327,23 @@ fn pipelined_exec_write_burst_reads_budget_once_and_preserves_durability() {
 
         let (upd, _) = pipe.prepare("UPDATE w SET v = ?2 WHERE id = ?1").unwrap();
 
+        let raw = daemon.sqlite().connect().unwrap();
+        let storage = raw.versioned_storage().unwrap();
+
         // Warm FrameReader (2 bursts), FrameWriter (2 full-burst rounds), and versioned storage
         // shard credits using the exact same varint width as the measured batch so steady-state
-        // pipelining does zero buffer growth.
+        // pipelining does zero buffer growth. Pin a read snapshot before the final warmup round so
+        // async `amphora-vckpt` cannot evict the 64 warm `VTree` heads and drain
+        // `HierarchicalBudget::pooled_idle` between warmup and measurement.
         for round in 1..=4i64 {
+            if round == 4 {
+                raw.execute("BEGIN").unwrap();
+                let _ = raw
+                    .prepare("SELECT count(*) FROM w")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+            }
             let warmup: Vec<SqlRequest> = (1..=64)
                 .map(|id| SqlRequest::ExecWrite {
                     id: upd,
@@ -2344,8 +2357,6 @@ fn pipelined_exec_write_burst_reads_budget_once_and_preserves_durability() {
             }
         }
 
-        let raw = daemon.sqlite().connect().unwrap();
-        let storage = raw.versioned_storage().unwrap();
         let durable_before = storage.durable_published();
 
         assert_eq!(
@@ -2362,6 +2373,7 @@ fn pipelined_exec_write_burst_reads_budget_once_and_preserves_durability() {
         reads.store(0, Ordering::SeqCst);
         let answers = pipe.pipeline(&batch).unwrap();
         let read_calls = reads.load(Ordering::SeqCst);
+        raw.execute("ROLLBACK").unwrap();
         assert_eq!(answers.len(), 64);
         for a in answers {
             assert_eq!(table_of(a).affected, 1);
