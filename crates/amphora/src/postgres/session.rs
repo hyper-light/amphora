@@ -1,10 +1,11 @@
 //! One PostgreSQL connection as a state machine: the opening (direct TLS, SSLRequest,
 //! GSSENCRequest, CancelRequest, StartupMessage), SCRAM, the session's parameters, and the loop of the
-//! simple and the extended query protocols. [`Session::step`] reads at most one frame from the bytes the caller holds and
-//! appends its answer to the caller's buffer; it allocates nothing the frame's length didn't
-//! bound, and the caller charges a frame's length before holding it ([`Next::Need`]).
+//! simple and the extended query protocols. [`Session::step`] reads at most one frame from the bytes the caller holds,
+//! or the whole messages of one [`Paired`] Bind and Execute, and appends its answer to the
+//! caller's buffer; it allocates nothing the frames' length didn't bound, and the caller charges
+//! a frame's length before holding it ([`Next::Need`]).
 
-use super::extended::{Message, text};
+use super::extended::{Message, Paired, text};
 use super::scram::{self, Binding, ScramSecret, ScramServer};
 use super::wire::{self, Frame, PROTOCOL_3_2, PgError, Reader, SqlState};
 use std::task::{Context, Poll};
@@ -207,6 +208,16 @@ pub trait Statements {
     /// Runs a message of the extended protocol and appends what answers it; [`Flow::Refused`] when that
     /// is an ErrorResponse, after which every message until Sync is skipped.
     fn extended(&mut self, message: Message<'_>, out: &mut Vec<u8>) -> Result<Flow, PgError>;
+    /// The Bind, Describe and Execute of `unit` run as one, answered exactly as
+    /// [`Statements::extended`] answers each in turn; `None`, having done and written nothing,
+    /// where they are to be run one at a time.
+    fn bind_execute(
+        &mut self,
+        _unit: Paired<'_>,
+        _out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        Ok(None)
+    }
     /// A message of the COPY that [`Flow::CopyIn`] began: that again while it goes on, [`Flow::Done`] once it has
     /// ended, or (of an Execute's) [`Flow::Refused`] once it is refused.
     fn copy(&mut self, _message: Copy<'_>, _out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -513,6 +524,19 @@ fn read_sasl_initial(body: &[u8]) -> Result<(&str, &[u8]), PgError> {
 
 /// The longest body each message type may have in the ready phase, `None` for a type PostgreSQL
 /// doesn't take from a client (`postgres.c:404-470`).
+/// The whole message `input` begins with, as [`Session::ready`] reads one; `None` for a partial
+/// or malformed one.
+fn whole(input: &[u8]) -> Option<(u8, &[u8], usize)> {
+    match wire::message_frame(input, ready_limit) {
+        Ok(Frame::Whole {
+            tag: Some(tag),
+            body,
+            len,
+        }) => Some((tag, body, len)),
+        _ => None,
+    }
+}
+
 fn ready_limit(tag: u8) -> Option<usize> {
     match tag {
         b'Q' | b'F' | b'P' | b'B' | b'd' => Some(wire::LARGE_MESSAGE_LIMIT),
@@ -1078,6 +1102,23 @@ impl Session {
         let mut skip = skip_to_sync;
         let mut next_activity = Activity::Idle;
         let mut next = Next::Continue;
+        if tag == b'B'
+            && !skip
+            && let Some(statements) = &mut self.statements
+            && let Some(unit) = Paired::read(body, input.get(len..).unwrap_or_default(), whole)
+            && let Some(consumed) = len.checked_add(unit.then)
+            && let Some(flow) = statements.bind_execute(unit, out)?
+        {
+            let next = self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
+            if next != Next::Close {
+                self.phase = Phase::Ready {
+                    startup,
+                    skip_to_sync: skip,
+                    activity: next_activity,
+                };
+            }
+            return Ok(Step { consumed, next });
+        }
         match tag {
             // Terminate and Sync end a skip to Sync; everything else waits it out
             // (`postgres.c:420-443`, `:4839`).

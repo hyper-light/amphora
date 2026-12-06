@@ -108,6 +108,76 @@ impl<'a> Message<'a> {
     }
 }
 
+/// A Bind of the unnamed portal followed at once, in the same input, by an Execute of all its rows,
+/// with a Describe of that portal between them where the client sends one (libpq's
+/// `PQsendQueryGuts` always does): the unit a prepared statement's run is
+/// (`docs/design/postgres.md` §13).
+pub struct Paired<'a> {
+    pub statement: &'a str,
+    pub values: Values<'a>,
+    pub describe: bool,
+    /// The message after the Execute is a Sync or another Bind of the unnamed portal: outside a
+    /// transaction block, nothing can name this run's portal before it is gone.
+    pub portal_ends: bool,
+    /// The input bytes the Describe and Execute take, after the Bind's.
+    pub then: usize,
+}
+
+impl<'a> Paired<'a> {
+    /// The unit `bind`, a Bind's body, begins in `rest`, the whole messages after it; `None` where
+    /// they are anything else, or are malformed (each is then read alone, refused as it is).
+    pub fn read(
+        bind: &'a [u8],
+        rest: &'a [u8],
+        frame: impl Fn(&'a [u8]) -> Option<(u8, &'a [u8], usize)>,
+    ) -> Option<Self> {
+        let Ok(Message::Bind {
+            portal: "",
+            statement,
+            values,
+        }) = Message::read(b'B', bind)
+        else {
+            return None;
+        };
+        let (mut tag, mut body, mut len) = frame(rest)?;
+        let mut then = 0usize;
+        let describe = tag == b'D';
+        if describe {
+            let Ok(Message::Describe(Object::Portal(""))) = Message::read(tag, body) else {
+                return None;
+            };
+            then = len;
+            (tag, body, len) = frame(rest.get(then..)?)?;
+        }
+        let Ok(Message::Execute {
+            portal: "",
+            max_rows: ..=0,
+        }) = Message::read(tag, body)
+        else {
+            return None;
+        };
+        then = then.checked_add(len)?;
+        let portal_ends =
+            rest.get(then..)
+                .and_then(&frame)
+                .is_some_and(|(tag, body, _)| match tag {
+                    b'S' => body.is_empty(),
+                    b'B' => matches!(
+                        Message::read(tag, body),
+                        Ok(Message::Bind { portal: "", .. })
+                    ),
+                    _ => false,
+                });
+        Some(Self {
+            statement,
+            values,
+            describe,
+            portal_ends,
+            then,
+        })
+    }
+}
+
 /// What of a message isn't read yet.
 pub struct Values<'a>(Reader<'a>);
 

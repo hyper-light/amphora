@@ -1127,6 +1127,58 @@ a reopen).
 (the reopen tests); a pipeline whose commits take one flush each (the flush count above); or an
 answer that leaves before one asked earlier (the in-order assertions).
 
+## 13. A prepared point SELECT answers from the engine's borrow of its row
+
+**Decision.** A Bind of the unnamed portal followed in the same input by an Execute of all its rows
+(`max_rows` not positive), with a Describe of that portal between them where the client sends one,
+is one unit (`extended.rs`, `Paired`; `Session::ready` offers it whole to
+`Statements::bind_execute`). Where its statement is a SELECT and its transaction hasn't failed, the
+executor runs the unit's Bind exactly as alone (`Executor::bound`, `Executor::planned`,
+`Executor::compiled`: the Bind's checks, its parameters, the kept analysis and the kept program), writes
+BindComplete and the Describe's RowDescription, and then runs the program with
+`Statement::try_stream_point_fast`: where the engine serves it as a point lookup (a rowid, or a
+unique integer index, on the versioned storage), no VDBE instruction runs and each column is written
+into the output from the engine's borrow of the row (`write_direct`: `int4` in range, `int8`, `bool`,
+`text`, and `varchar` as text, as `int4out`/`int4send`, `int8out`/`int8send`, `boolout`/`boolsend` and
+`textout`/`textsend` write them; any other column through the same conversion a row alone takes,
+`Executor::column`), then `SELECT 1` or `SELECT 0`. A program the engine doesn't serve that way is
+stepped as alone (`collect`), its rows sent as they come. No row is kept in a portal. The unnamed
+portal is left as the three messages alone leave it, an exhausted portal under a charge, except
+where nothing can name it before it is gone: outside a transaction block, with a Sync or another
+Bind of the unnamed portal next. There the unit holds no portal and takes no charge, so a pipeline
+of 64 point reads reads the memory budget's limit (`Budget::room`, the host's `System::read`) at
+most once, where each Bind alone read it at least once.
+
+**Why.** CP2's profile of PostgreSQL's `select_only` at 32 clients and pipelines of 64 (Amphora
+543K/s against PostgreSQL 19.0's 2.75M/s, 2026-12-06) put 212 of 540 samples (39.3%) in the
+portal's charge (`Executor::define`, `Budget::take`, `Budget::room`, three system calls a Bind) and
+238 (44.1%) in `portal::collect` stepping the program and boxing its row three times (engine value,
+`PgValue`, bytes). The unit removes the charge from every unit, and the stepping and boxing from
+every point read the engine serves (see Scope): Amdahl's bound for the two together is
+1/(1 - 0.834) = 6.0x, modelled, not measured: no benchmark has run on this change.
+
+**Scope.** A named portal, an Execute of at most some rows, a Describe of the statement, a fused
+INSERT batch held, or a failed transaction run a message at a time. Inside one Sync's transaction the
+engine's point lookup declines from the second statement on (`Switch::read_rowid_point_fast` falls
+back under the explicit transaction `start_command` begins once a pipeline has run an Execute), so a
+libpq pipeline of 64 units and one Sync runs the first unit's lookup without the VDBE and steps the
+rest, still keeping no row and taking no charge; units each ended by a Sync run every lookup without
+it. A cached program's Bind still lowers the statement's text (`lower`) to find it.
+
+**Evidence.** `tests/postgres_wire_1000x.rs`:
+`paired_point_selects_answer_from_the_row_with_no_charge_and_no_program` (64 Bind/Execute/Sync
+units, text and binary: all paired, at most one budget reading, no VDBE instruction, every byte equal
+to each message alone, the edge rows' hand-worked bytes),
+`paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone` (libpq's shape, one Sync),
+`what_is_not_a_paired_unit_answers_as_each_message_alone` (the shapes run alone, a block's portal a
+later Describe and Execute name, a failed block's `25P02`), and
+`a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema` (the same fence as a read alone,
+section 12; a schema change).
+
+**What would falsify it.** A byte a paired unit answers that the same messages alone don't (the
+differential tests); a budget reading or a VDBE instruction per unit of a pipeline of point reads
+each ended by a Sync; or a paired read's answer leaving before the commit it read is durable.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

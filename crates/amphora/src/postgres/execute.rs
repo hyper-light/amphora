@@ -41,7 +41,7 @@ use super::coalesce::{
     is_plain_single_row_insert_ast,
 };
 use super::copy::{CopyIn, Then};
-use super::extended::{Formats, Message, Object, Values};
+use super::extended::{Formats, Message, Object, Paired, Values};
 use super::portal::{
     Compiled, FusedInsertPlan, Keep, Portal, Portals, Prepared, bind_lowered, collect,
     setting_field, stored_row_bytes,
@@ -2555,24 +2555,32 @@ impl Executor {
         let session = self.analysis(None);
         let mut written = Vec::with_capacity(fields.len());
         for (at, (field, stored)) in fields.iter().zip(row).enumerate() {
-            let value = from_engine(field.type_oid, stored).map_err(engine)?;
-            let bytes = match value {
-                None => None,
-                Some(mut value) => {
-                    if let (type_oid::BPCHAR, PgValue::Text(text)) = (field.type_oid, &mut value) {
-                        pad(text, field.typmod);
-                    }
-                    let bytes = if formats.of(at) == 0 {
-                        output(field.type_oid, &value, &session).map(String::into_bytes)
-                    } else {
-                        binary::send(field.type_oid, &value)
-                    };
-                    Some(bytes.map_err(|e| refusal(e, ""))?)
-                }
-            };
-            written.push(bytes);
+            written.push(self.column(field, formats.of(at), stored, &session)?);
         }
         Ok(written)
+    }
+
+    /// A column's value, stored as `stored`, in `format`, as 19's output or send function writes it
+    /// (`None` for NULL).
+    pub(super) fn column(
+        &self,
+        field: &Field,
+        format: i16,
+        stored: &Value,
+        session: &amphora_pg_analysis::Session<'_>,
+    ) -> Result<Option<Vec<u8>>, PgError> {
+        let Some(mut value) = from_engine(field.type_oid, stored).map_err(engine)? else {
+            return Ok(None);
+        };
+        if let (type_oid::BPCHAR, PgValue::Text(text)) = (field.type_oid, &mut value) {
+            pad(text, field.typmod);
+        }
+        let bytes = if format == 0 {
+            output(field.type_oid, &value, session).map(String::into_bytes)
+        } else {
+            binary::send(field.type_oid, &value)
+        };
+        Ok(Some(bytes.map_err(|e| refusal(e, ""))?))
     }
 
     /// BEGIN, COMMIT and ROLLBACK, each in each block (xact.c's `BeginTransactionBlock`,
@@ -4446,6 +4454,26 @@ impl Statements for Executor {
                 self.finish_extended_unit(done, out)
             }
         }
+    }
+
+    /// A SELECT bound to the unnamed portal with no fused INSERT batch held before it, in a
+    /// transaction that hasn't failed; anything else is run a message at a time.
+    fn bind_execute(
+        &mut self,
+        unit: Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Flow>, PgError> {
+        if self.conn.is_none() || self.fused.is_some() || self.block == Block::Failed {
+            return Ok(None);
+        }
+        let Ok(prepared) = self.fetched(unit.statement) else {
+            return Ok(None);
+        };
+        let Some(id) = prepared.select() else {
+            return Ok(None);
+        };
+        let done = self.bind_paired(&prepared, id, unit, out);
+        self.finish_extended_unit(done, out).map(Some)
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {

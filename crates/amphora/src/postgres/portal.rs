@@ -13,7 +13,7 @@ use std::num::NonZero;
 use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
-use amphora_engine::{LimboError, Statement, StepResult, Value as Stored};
+use amphora_engine::{LimboError, Numeric, Statement, StepResult, Value as Stored, ValueRef};
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
@@ -28,7 +28,7 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{Block, Executor, Stop, aborted, complete, engine, refusal, unparsed};
-use super::extended::{Formats, Object, Values, text};
+use super::extended::{Formats, Object, Paired, Values, text};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::Charge;
 
@@ -215,6 +215,14 @@ impl Prepared {
     pub(super) fn take_kept(&self) -> Option<Compiled> {
         self.compiled.try_borrow_mut().ok()?.take()
     }
+
+    /// Its statement where it is a SELECT, which a [`Paired`] Bind and Execute may run as one.
+    pub(super) fn select(&self) -> Option<NodeId> {
+        match (self.what, &self.fields) {
+            (What::Optimizable, Some(_)) => self.statement,
+            _ => None,
+        }
+    }
 }
 
 /// What a compiled program is charged with: what the engine counts the statement holding
@@ -286,6 +294,103 @@ enum Run {
 enum Tag {
     Select,
     Show,
+}
+
+/// What an optimizable statement's run is, before it runs ([`Executor::planned`]).
+enum Planned {
+    /// What the planner leaves to the run refuses it there.
+    Refused(PgError),
+    /// A SELECT, whose program [`Executor::compiled`] gives.
+    Select(Lowered),
+    Change(Command, Lowered),
+}
+
+/// A Bind's result formats, which name none, one for every column, or one each.
+fn formats_fit(formats: &Formats, columns: usize) -> Result<(), PgError> {
+    if formats.given() > 1 && formats.given() != columns {
+        return Err(PgError::error(
+            SqlState::PROTOCOL_VIOLATION,
+            format!(
+                "bind message has {} result formats but query has {columns} columns",
+                formats.given()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Writes `value`, stored for a column of `type_oid`, in `format` as 19's output (`0`) or send
+/// (`1`) function writes it, where that is the engine's value as it is: an `int4` in range, an
+/// `int8`, a `bool`, a `text` (or, as text, a `varchar`), as `from_engine` and
+/// [`Executor::column`] would write them. `false`, having written nothing, for any other.
+fn write_direct(type_oid: u32, format: i16, value: ValueRef<'_>, out: &mut Vec<u8>) -> bool {
+    use std::io::Write as _;
+    let integer = match value {
+        ValueRef::Numeric(Numeric::Integer(integer)) => Some(integer),
+        _ => None,
+    };
+    match (type_oid, format, integer, value) {
+        (type_oid::INT4, 0, Some(integer), _) => {
+            i32::try_from(integer).is_ok_and(|integer| write!(out, "{integer}").is_ok())
+        }
+        (type_oid::INT4, 1, Some(integer), _) => match i32::try_from(integer) {
+            Ok(integer) => {
+                out.extend_from_slice(&integer.to_be_bytes());
+                true
+            }
+            Err(_) => false,
+        },
+        (type_oid::INT8, 0, Some(integer), _) => write!(out, "{integer}").is_ok(),
+        (type_oid::INT8, 1, Some(integer), _) => {
+            out.extend_from_slice(&integer.to_be_bytes());
+            true
+        }
+        (type_oid::BOOL, 0, Some(integer), _) => {
+            out.push(if integer == 0 { b'f' } else { b't' });
+            true
+        }
+        (type_oid::BOOL, 1, Some(integer), _) => {
+            out.push(u8::from(integer != 0));
+            true
+        }
+        (type_oid::TEXT | type_oid::VARCHAR, 0, _, ValueRef::Text(text))
+        | (type_oid::TEXT, 1, _, ValueRef::Text(text)) => {
+            out.extend_from_slice(text.as_str().as_bytes());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Frames the DataRow begun at `start` (its type, then room for its length and column count)
+/// with `columns` columns written after it.
+fn frame_row(out: &mut [u8], start: usize, columns: usize) -> Result<(), PgError> {
+    let count = i16::try_from(columns)
+        .map_err(|_| PgError::error(SqlState::INTERNAL_ERROR, "a row has too many columns"))?;
+    let length = out
+        .len()
+        .checked_sub(start)
+        .and_then(|len| len.checked_sub(1))
+        .and_then(|len| i32::try_from(len).ok())
+        .ok_or_else(too_long)?;
+    let length_at = start.checked_add(1).ok_or_else(too_long)?;
+    let count_at = start.checked_add(5).ok_or_else(too_long)?;
+    let end = start.checked_add(7).ok_or_else(too_long)?;
+    if let Some(slot) = out.get_mut(length_at..count_at) {
+        slot.copy_from_slice(&length.to_be_bytes());
+    }
+    if let Some(slot) = out.get_mut(count_at..end) {
+        slot.copy_from_slice(&count.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// A message past the protocol's length word (`pq_putmessage`'s `int32`).
+fn too_long() -> PgError {
+    PgError::error(
+        SqlState::new("54000"),
+        "out of memory: a message is longer than the protocol can frame",
+    )
 }
 
 impl Portal {
@@ -1009,16 +1114,19 @@ impl Executor {
 
     /// `FetchPreparedStatement` (src/backend/commands/prepare.c), and the unnamed statement.
     pub(super) fn fetched(&self, name: &str) -> Result<Rc<Prepared>, PgError> {
-        let (found, what) = if name.is_empty() {
-            let what = "unnamed prepared statement does not exist".to_owned();
-            (self.unnamed.as_ref(), what)
+        let found = if name.is_empty() {
+            self.unnamed.as_ref()
         } else {
-            let what = format!("prepared statement \"{name}\" does not exist");
-            (self.named.get(name), what)
+            self.named.get(name)
         };
-        found
-            .map(Rc::clone)
-            .ok_or_else(|| PgError::error(SqlState::UNDEFINED_PREPARED_STATEMENT, what))
+        found.map(Rc::clone).ok_or_else(|| {
+            let what = if name.is_empty() {
+                "unnamed prepared statement does not exist".to_owned()
+            } else {
+                format!("prepared statement \"{name}\" does not exist")
+            };
+            PgError::error(SqlState::UNDEFINED_PREPARED_STATEMENT, what)
+        })
     }
 
     /// Decodes a `Bind` message's parameters into engine row values without mutating session
@@ -1064,10 +1172,218 @@ impl Executor {
         &mut self,
         portal: &str,
         statement: &str,
-        mut values: Values<'_>,
+        values: Values<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let prepared = self.fetched(statement)?;
+        let (params, result_formats) = self.bound(portal, statement, &prepared, values)?;
+        let mut defined = self.define(portal, &prepared, &params)?;
+        if let Some(columns) = &defined.fields {
+            formats_fit(&result_formats, columns.len())?;
+            defined.formats = result_formats;
+        }
+        self.portals.insert(portal, defined);
+        wire::message(out, b'2', |_| {})
+    }
+
+    /// The Bind, Describe and Execute of `unit`, which binds `prepared`, a SELECT whose statement
+    /// is `id`: their answers as [`Self::bind`], [`Self::describe`] and [`Self::execute`] give
+    /// them, and the unnamed portal left as they leave it, but where `unit` ends it unseen, kept
+    /// not at all, so neither its rows nor its charge are made (`docs/design/postgres.md` §13).
+    pub(super) fn bind_paired(
+        &mut self,
+        prepared: &Rc<Prepared>,
+        id: NodeId,
+        unit: Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        let (params, formats) = self.bound("", unit.statement, prepared, unit.values)?;
+        let (planned, fields) = self.planned(prepared, id, &params)?;
+        // What the run refuses is answered at its Execute, as a portal's refusal is.
+        let program = match planned {
+            Planned::Select(lowered) => {
+                let (statement, keep) = self.compiled(prepared, &lowered)?;
+                Ok((statement, keep, lowered))
+            }
+            Planned::Refused(error) => Err(error),
+            Planned::Change(..) => Err(PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "a statement that returns rows was planned as one that changes them",
+            )),
+        };
+        let columns = fields.as_deref().unwrap_or_default();
+        formats_fit(&formats, columns.len())?;
+        let kept = !unit.portal_ends || self.block == Block::Explicit;
+        let held: Vec<Charge> = if kept {
+            let bytes = [std::mem::size_of::<Portal>(), field_bytes(columns)];
+            self.charge(bytes.into_iter().fold(0, usize::saturating_add))?
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        wire::message(out, b'2', |_| {})?;
+        if unit.describe {
+            self.start_command()?;
+            described(out, fields.as_deref(), &formats)?;
+        }
+        self.start_command()?;
+        let ran = match program {
+            Ok((mut statement, keep, lowered)) => {
+                let ran = self.send_run(&mut statement, columns, &formats, out);
+                if ran.is_ok() {
+                    keep.give_back(statement, lowered.sql);
+                } else {
+                    // The program and its text go before the charge they are counted in.
+                    drop(statement);
+                    drop(lowered);
+                    drop(keep);
+                }
+                ran
+            }
+            Err(error) => Err(error),
+        };
+        if kept {
+            self.portals.insert(
+                "",
+                Portal {
+                    fields,
+                    formats,
+                    run: Run::Rows {
+                        rows: Vec::new().into_iter(),
+                        refused: None,
+                        tag: Tag::Select,
+                    },
+                    _held: held,
+                },
+            );
+        } else {
+            self.portals.remove("");
+        }
+        if ran.is_ok() {
+            self.pipelining = true;
+        }
+        ran
+    }
+
+    /// The Execute of a paired SELECT's program: its rows, then its CommandComplete, as
+    /// [`collect`] and [`Self::send_rows`] give them. A row the engine's point lookup finds is
+    /// written from its borrow of the row ([`Statement::try_stream_point_fast`]), each column as
+    /// [`write_direct`] or else [`Executor::column`] writes it: no program runs, and no row is
+    /// kept.
+    fn send_run(
+        &self,
+        statement: &mut Statement,
+        columns: &[Field],
+        formats: &Formats,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        if (0..columns.len()).all(|at| matches!(formats.of(at), 0 | 1)) {
+            let start = out.len();
+            out.push(b'D');
+            out.extend_from_slice(&[0; 6]);
+            let session = self.analysis(None);
+            let mut written = 0usize;
+            let mut refused = None;
+            let streamed = statement.try_stream_point_fast(|at, value| {
+                let Some(field) = columns.get(at) else {
+                    return Ok(());
+                };
+                let wrote = self.write_column(field, formats.of(at), value, &session, out);
+                match wrote {
+                    Ok(()) => {
+                        written = written.saturating_add(1);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        refused = Some(error);
+                        Err(LimboError::InternalError("a column was refused".to_owned()))
+                    }
+                }
+            });
+            match (streamed, refused) {
+                (_, Some(error)) => {
+                    out.truncate(start);
+                    return Err(error);
+                }
+                (Err(error), None) => {
+                    out.truncate(start);
+                    return Err(engine(error));
+                }
+                (Ok(Some(true)), None) => {
+                    let framed = frame_row(out, start, written);
+                    if let Err(error) = framed {
+                        out.truncate(start);
+                        return Err(error);
+                    }
+                    return complete(out, "SELECT 1");
+                }
+                (Ok(Some(false)), None) => {
+                    out.truncate(start);
+                    return complete(out, "SELECT 0");
+                }
+                (Ok(None), None) => out.truncate(start),
+            }
+        }
+        let (rows, refused) = collect(statement);
+        for row in &rows {
+            self.data_row(columns, formats, row, out)?;
+        }
+        if let Some(error) = refused {
+            return Err(engine(error));
+        }
+        complete(out, &format!("SELECT {}", rows.len()))
+    }
+
+    /// A column of a DataRow, its length then its bytes: `value`, of `field`'s type, in `format`.
+    fn write_column(
+        &self,
+        field: &Field,
+        format: i16,
+        value: ValueRef<'_>,
+        session: &amphora_pg_analysis::Session<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), PgError> {
+        let at = out.len();
+        let body = at.checked_add(4).ok_or_else(too_long)?;
+        out.extend_from_slice(&[0; 4]);
+        if write_direct(field.type_oid, format, value, out) {
+            let len = out
+                .len()
+                .checked_sub(body)
+                .and_then(|len| i32::try_from(len).ok())
+                .ok_or_else(too_long)?;
+            if let Some(slot) = out.get_mut(at..body) {
+                slot.copy_from_slice(&len.to_be_bytes());
+            }
+            return Ok(());
+        }
+        out.truncate(at);
+        let owned = Stored::try_from(value).map_err(|_| {
+            PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail("Failed on request for a column's value.")
+        })?;
+        match self.column(field, format, &owned, session)? {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                let len = i32::try_from(bytes.len()).map_err(|_| too_long())?;
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// `exec_bind_message` up to `PortalStart` (postgres.c): the Bind's checks, the portal
+    /// undefined under its name in place of any there, the statement's snapshot, and the
+    /// parameters' values and the result's formats it gives.
+    fn bound(
+        &mut self,
+        portal: &str,
+        statement: &str,
+        prepared: &Prepared,
+        mut values: Values<'_>,
+    ) -> Result<(Vec<Option<Value>>, Formats), PgError> {
         self.start_command()?;
         let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
         let formats = values.formats()?;
@@ -1108,19 +1424,7 @@ impl Executor {
         }
         let result_formats = values.formats()?;
         values.end()?;
-        let mut defined = self.define(portal, &prepared, &params)?;
-        if let Some(columns) = &defined.fields {
-            if result_formats.given() > 1 && result_formats.given() != columns.len() {
-                return Err(violation(format!(
-                    "bind message has {} result formats but query has {} columns",
-                    result_formats.given(),
-                    columns.len()
-                )));
-            }
-            defined.formats = result_formats;
-        }
-        self.portals.insert(portal, defined);
-        wire::message(out, b'2', |_| {})
+        Ok((params, result_formats))
     }
 
     /// A parameter's value: `shown` is its text as the error's context shows it, once it has one.
@@ -1260,6 +1564,33 @@ impl Executor {
         Ok((statement, keep))
     }
 
+    /// What an optimizable statement, `id` of `prepared`, runs over its parameters' values
+    /// (`GetCachedPlan`), with its result's columns as the schema now has them.
+    fn planned(
+        &self,
+        prepared: &Rc<Prepared>,
+        id: NodeId,
+        params: &[Option<Value>],
+    ) -> Result<(Planned, Option<Vec<Field>>), PgError> {
+        let sql = prepared.sql.as_str();
+        let session = self.analysis(Some(self.began));
+        let (query, fields) = self.analysis_of(prepared, id, &session)?;
+        self.may_run(&query)?;
+        if query.locking.is_some() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "a SELECT that locks its rows is not supported through Bind",
+            ));
+        }
+        let planned = match lower(&query, &session, params) {
+            Err(error) if error.runs => Planned::Refused(refusal(error, sql)),
+            Err(error) => return Err(refusal(error, sql)),
+            Ok(lowered) if query.command == Command::Select => Planned::Select(lowered),
+            Ok(lowered) => Planned::Change(query.command, lowered),
+        };
+        Ok((planned, fields))
+    }
+
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
     fn define(
         &self,
@@ -1277,21 +1608,11 @@ impl Executor {
             },
             (What::Utility | What::Exit, Some(_)) => Run::Utility(Rc::clone(prepared)),
             (What::Optimizable, Some(id)) => {
-                let sql = prepared.sql.as_str();
-                let session = self.analysis(Some(self.began));
-                let (query, fields) = self.analysis_of(prepared, id, &session)?;
+                let (planned, fields) = self.planned(prepared, id, params)?;
                 analyzed = Some(fields);
-                self.may_run(&query)?;
-                if query.locking.is_some() {
-                    return Err(PgError::error(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        "a SELECT that locks its rows is not supported through Bind",
-                    ));
-                }
-                match lower(&query, &session, params) {
-                    Err(error) if error.runs => Run::Refused(refusal(error, sql)),
-                    Err(error) => return Err(refusal(error, sql)),
-                    Ok(lowered) if query.command == Command::Select => {
+                match planned {
+                    Planned::Refused(error) => Run::Refused(error),
+                    Planned::Select(lowered) => {
                         let (mut statement, keep) = self.compiled(prepared, &lowered)?;
                         let (rows, refused) = collect(&mut statement);
                         if refused.is_none() {
@@ -1312,9 +1633,9 @@ impl Executor {
                             tag: Tag::Select,
                         }
                     }
-                    Ok(lowered) => {
+                    Planned::Change(command, lowered) => {
                         held = change_bytes(&lowered);
-                        Run::Change(query.command, lowered, Rc::clone(prepared))
+                        Run::Change(command, lowered, Rc::clone(prepared))
                     }
                 }
             }

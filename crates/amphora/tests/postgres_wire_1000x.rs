@@ -1165,3 +1165,507 @@ fn a_child_another_session_made_refuses_truncate_and_drop_and_leaves_keys_on() {
     assert!(conn.get_auto_commit() && conn.foreign_keys_enabled());
     assert_eq!(count(&conn, "p"), vec![vec![Value::from_i64(1)]]);
 }
+
+/// A whole frontend message `input` begins with: its type, its body and its length.
+fn frame(input: &[u8]) -> Option<(u8, &[u8], usize)> {
+    let tag = *input.first()?;
+    let counted = u32::from_be_bytes(input.get(1..5)?.try_into().ok()?);
+    let len = 1 + usize::try_from(counted).ok()?;
+    Some((tag, input.get(5..len)?, len))
+}
+
+fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut framed = vec![tag];
+    framed.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    framed.extend_from_slice(body);
+    framed
+}
+
+/// A Bind of statement `name` to `portal` over text `params`, every result column in `format`.
+fn bind_message(portal: &str, name: &str, params: &[&str], format: i16) -> Vec<u8> {
+    let mut body = Vec::new();
+    cstring(&mut body, portal);
+    cstring(&mut body, name);
+    body.extend_from_slice(&0i16.to_be_bytes());
+    body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for param in params {
+        body.extend_from_slice(&i32::try_from(param.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(param.as_bytes());
+    }
+    body.extend_from_slice(&1i16.to_be_bytes());
+    body.extend_from_slice(&format.to_be_bytes());
+    message(b'B', &body)
+}
+
+fn execute_message(portal: &str, max_rows: i32) -> Vec<u8> {
+    let mut body = Vec::new();
+    cstring(&mut body, portal);
+    body.extend_from_slice(&max_rows.to_be_bytes());
+    message(b'E', &body)
+}
+
+fn describe_portal_message(portal: &str) -> Vec<u8> {
+    let mut body = vec![b'P'];
+    cstring(&mut body, portal);
+    message(b'D', &body)
+}
+
+fn sync_message() -> Vec<u8> {
+    message(b'S', &[])
+}
+
+/// Runs the extended messages of `input` as `Session::ready` does: a Bind that begins a
+/// [`Paired`] unit is offered whole to `bind_execute` when `pair`, every other message (and a
+/// unit it declines) is run alone, and after a refusal every message until Sync is skipped.
+/// Returns how many units ran paired.
+fn drive(executor: &mut Executor, input: &[u8], pair: bool, out: &mut Vec<u8>) -> usize {
+    use amphora::postgres::extended::Paired;
+    use amphora::postgres::session::Flow;
+    let (mut at, mut skip, mut paired) = (0, false, 0);
+    while let Some((tag, body, len)) = frame(&input[at..]) {
+        let rest = &input[at + len..];
+        at += len;
+        if tag == b'S' {
+            executor.sync(out).unwrap();
+            skip = false;
+            continue;
+        }
+        if skip {
+            continue;
+        }
+        if pair
+            && tag == b'B'
+            && let Some(unit) = Paired::read(body, rest, frame)
+        {
+            let then = unit.then;
+            if let Some(flow) = executor.bind_execute(unit, out).unwrap() {
+                paired += 1;
+                skip = flow == Flow::Refused;
+                at += then;
+                continue;
+            }
+        }
+        let flow = executor
+            .extended(Message::read(tag, body).unwrap(), out)
+            .unwrap();
+        skip = flow == Flow::Refused;
+    }
+    paired
+}
+
+/// The columns of each DataRow (`D`) in `out`: each `None` for NULL, else its bytes.
+fn data_rows(out: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
+    let mut rows = Vec::new();
+    let mut at = 0;
+    while let Some((tag, body, len)) = frame(&out[at..]) {
+        at += len;
+        if tag != b'D' {
+            continue;
+        }
+        let count = i16::from_be_bytes(body[0..2].try_into().unwrap());
+        let mut field = 2;
+        let mut row = Vec::new();
+        for _ in 0..count {
+            let size = i32::from_be_bytes(body[field..field + 4].try_into().unwrap());
+            field += 4;
+            if size < 0 {
+                row.push(None);
+            } else {
+                let size = usize::try_from(size).unwrap();
+                row.push(Some(body[field..field + size].to_vec()));
+                field += size;
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// The type of each message in `out`, in order.
+fn tags(out: &[u8]) -> Vec<u8> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some((tag, _, len)) = frame(&out[at..]) {
+        found.push(tag);
+        at += len;
+    }
+    found
+}
+
+/// A memory limit that counts how often it is read (`System::read` on a real host: the syscalls
+/// a charge costs).
+struct CountedLimit(Arc<std::sync::atomic::AtomicU64>);
+
+impl Readings for CountedLimit {
+    fn read(&self) -> Reading {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Reading {
+            limit: Some(64 * 1024 * 1024),
+            resident: None,
+        }
+    }
+}
+
+/// `w`, whose rows hold each edge of the column types a point read writes directly: the least
+/// and greatest `int4`, a negative and the greatest `int8`, both `bool`s, empty and non-ASCII
+/// `text`, and NULL in each.
+fn edge_rows(conn: &Arc<Connection>) {
+    conn.execute("CREATE TABLE w (k integer primary key, i4 int4, i8 int8, ok bool, s text)")
+        .unwrap();
+    for row in [
+        "(1, -2147483648, -9223372036854775807, true, '')",
+        "(2, 2147483647, 9223372036854775807, false, 'héllo wörld')",
+        "(3, NULL, NULL, NULL, NULL)",
+        "(4, -1, -1, true, 'a b')",
+    ] {
+        conn.execute(format!("INSERT INTO w (k, i4, i8, ok, s) VALUES {row}"))
+            .unwrap();
+    }
+}
+
+/// Sessions over `w`, each with `q` prepared: one charged to a budget counting its readings.
+fn point_sessions(
+    db: &Arc<amphora_engine::Database>,
+    conn: &Arc<Connection>,
+) -> (Executor, Executor, Arc<std::sync::atomic::AtomicU64>) {
+    let readings = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let budget = Budget::new(Box::new(CountedLimit(Arc::clone(&readings))));
+    let mut paired = executor(conn).charged_to(budget);
+    let mut alone = executor(&other_session(db));
+    for session in [&mut paired, &mut alone] {
+        assert_eq!(
+            parse_typed(
+                session,
+                "q",
+                "SELECT i4, i8, ok, s FROM w WHERE k = $1",
+                &[23]
+            ),
+            None
+        );
+    }
+    (paired, alone, readings)
+}
+
+/// T-PG.10.1 and AC-MB.1.2 (a prepared point SELECT's Bind and Execute answer from the engine's
+/// borrow of its row: no program runs, no row is kept, so nothing held is charged;
+/// docs/design/postgres.md section 13). Do: pipeline 64 Bind/Execute/Sync units of a point
+/// SELECT over found and missing keys, in text and then in binary, to a session charged to a
+/// budget that counts its readings. Expect: every unit runs paired, at most one reading of the
+/// budget across the 64, no VDBE instruction executed, and every byte the same as another session
+/// answering each message alone; the edge rows are their hand-worked bytes in both formats.
+#[test]
+fn paired_point_selects_answer_from_the_row_with_no_charge_and_no_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("paired.db"));
+    edge_rows(&conn);
+    let (mut paired, mut alone, readings) = point_sessions(&db, &conn);
+    let unit = |key: &str, format: i16| {
+        [
+            bind_message("", "q", &[key], format),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat()
+    };
+    let mut warm = Vec::new();
+    assert_eq!(drive(&mut paired, &unit("1", 0), true, &mut warm), 1);
+    for format in [0i16, 1] {
+        let input: Vec<u8> = (0..64)
+            .map(|at| unit(&(at % 6).to_string(), format))
+            .collect::<Vec<_>>()
+            .concat();
+        let read_before = readings.load(std::sync::atomic::Ordering::Relaxed);
+        let insns_before = conn.metrics.read().aggregate.insn_executed;
+        let (mut out, mut expected) = (Vec::new(), Vec::new());
+        assert_eq!(drive(&mut paired, &input, true, &mut out), 64, "all paired");
+        assert!(
+            readings.load(std::sync::atomic::Ordering::Relaxed) - read_before <= 1,
+            "the budget read at most once across 64 units"
+        );
+        assert_eq!(
+            conn.metrics.read().aggregate.insn_executed,
+            insns_before,
+            "no program ran"
+        );
+        assert_eq!(drive(&mut alone, &input, false, &mut expected), 0);
+        assert_eq!(
+            out, expected,
+            "format {format}: the bytes each message alone gives"
+        );
+        let read_before = readings.load(std::sync::atomic::Ordering::Relaxed);
+        let mut again = Vec::new();
+        drive(&mut paired, &input, false, &mut again);
+        assert_eq!(again, expected, "the same session alone answers the same");
+        assert!(
+            readings.load(std::sync::atomic::Ordering::Relaxed) - read_before >= 64,
+            "non-vacuity: each message alone charges its portal, reading the budget"
+        );
+        let rows = data_rows(&out);
+        let text = |s: &str| Some(s.as_bytes().to_vec());
+        let first: Vec<Option<Vec<u8>>> = if format == 0 {
+            vec![
+                text("-2147483648"),
+                text("-9223372036854775807"),
+                text("t"),
+                text(""),
+            ]
+        } else {
+            vec![
+                Some(i32::MIN.to_be_bytes().to_vec()),
+                Some((i64::MIN + 1).to_be_bytes().to_vec()),
+                Some(vec![1]),
+                Some(Vec::new()),
+            ]
+        };
+        assert_eq!(rows[0], first, "k = 1");
+        let second: Vec<Option<Vec<u8>>> = if format == 0 {
+            vec![
+                text("2147483647"),
+                text("9223372036854775807"),
+                text("f"),
+                text("héllo wörld"),
+            ]
+        } else {
+            vec![
+                Some(i32::MAX.to_be_bytes().to_vec()),
+                Some(i64::MAX.to_be_bytes().to_vec()),
+                Some(vec![0]),
+                text("héllo wörld"),
+            ]
+        };
+        assert_eq!(rows[1], second, "k = 2");
+        assert_eq!(rows[2], vec![None, None, None, None], "k = 3, all NULL");
+        // Keys 0 and 5 have no row: 64 units over keys 0..6 find rows for 1..=4 only.
+        let found = (0..64).filter(|at| (1..=4).contains(&(at % 6))).count();
+        assert_eq!(rows.len(), found, "a row for each found key");
+        let missing = out.windows(9).filter(|w| *w == b"SELECT 0\0").count();
+        assert_eq!(missing, 64 - found, "SELECT 0 for each missing key");
+    }
+}
+
+/// T-PG.10.1 (libpq's `PQsendQueryGuts` sends Bind, Describe of the portal, Execute; in pipeline
+/// mode one Sync ends 64 of them). Do: pipeline 64 Bind/Describe/Execute units then one Sync.
+/// Expect: all paired, the budget read at most once, every byte (RowDescription included) the
+/// same as each message alone gives.
+#[test]
+fn paired_units_with_a_describe_of_the_portal_answer_as_each_message_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("described.db"));
+    edge_rows(&conn);
+    let (mut paired, mut alone, readings) = point_sessions(&db, &conn);
+    let mut warm = Vec::new();
+    let unit = |key: &str| {
+        [
+            bind_message("", "q", &[key], 0),
+            describe_portal_message(""),
+            execute_message("", 0),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        drive(
+            &mut paired,
+            &[unit("2"), sync_message()].concat(),
+            true,
+            &mut warm
+        ),
+        1
+    );
+    let mut input: Vec<u8> = (0..64)
+        .map(|at| unit(&(at % 6).to_string()))
+        .collect::<Vec<_>>()
+        .concat();
+    input.extend(sync_message());
+    let read_before = readings.load(std::sync::atomic::Ordering::Relaxed);
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut paired, &input, true, &mut out), 64);
+    assert!(readings.load(std::sync::atomic::Ordering::Relaxed) - read_before <= 1);
+    drive(&mut alone, &input, false, &mut expected);
+    assert_eq!(out, expected);
+    assert_eq!(tags(&out).iter().filter(|tag| **tag == b'T').count(), 64);
+}
+
+/// T-PG.10.1 (what is not a paired unit runs a message at a time, as 19 runs it). Do: a Bind
+/// followed by an Execute of at most one row, of a named portal, a Describe of the statement
+/// between, an Execute of another portal. Expect: none read as a paired unit. Do: run each
+/// pipelined, and a unit in a transaction block whose portal a later Describe and Execute name,
+/// and a unit in a failed block, on both sessions. Expect: no unit of the first four paired,
+/// and every byte the same as each message alone gives.
+#[test]
+fn what_is_not_a_paired_unit_answers_as_each_message_alone() {
+    use amphora::postgres::extended::Paired;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("unpaired.db"));
+    edge_rows(&conn);
+    let (mut paired, mut alone, _) = point_sessions(&db, &conn);
+    let bind = bind_message("", "q", &["1"], 0);
+    let shapes = [
+        [execute_message("", 1), sync_message()].concat(),
+        [execute_message("other", 0), sync_message()].concat(),
+        [
+            message(b'D', b"Sq\0"),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+    ];
+    for rest in &shapes {
+        let (_, body, _) = frame(&bind).unwrap();
+        assert!(Paired::read(body, rest, frame).is_none());
+        let input = [bind.clone(), rest.clone()].concat();
+        let (mut out, mut expected) = (Vec::new(), Vec::new());
+        assert_eq!(drive(&mut paired, &input, true, &mut out), 0);
+        drive(&mut alone, &input, false, &mut expected);
+        assert_eq!(out, expected);
+    }
+    let named = [
+        bind_message("p", "q", &["1"], 0),
+        execute_message("p", 0),
+        sync_message(),
+    ]
+    .concat();
+    let (_, body, _) = frame(&named).unwrap();
+    assert!(Paired::read(body, &named[frame(&named).unwrap().2..], frame).is_none());
+    let tail = [execute_message("", 0), sync_message()].concat();
+    let ends = Paired::read(body_of(&bind), &tail, frame).unwrap();
+    assert!(ends.portal_ends, "a Sync after it ends its portal");
+    let kept = [execute_message("", 0), message(b'H', &[])].concat();
+    assert!(
+        !Paired::read(body_of(&bind), &kept, frame)
+            .unwrap()
+            .portal_ends
+    );
+
+    for session in [&mut paired, &mut alone] {
+        assert_eq!(run(session, "BEGIN"), Vec::<String>::new());
+    }
+    let block = [
+        bind.clone(),
+        execute_message("", 0),
+        sync_message(),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut paired, &block, true, &mut out), 1);
+    drive(&mut alone, &block, false, &mut expected);
+    assert_eq!(
+        out, expected,
+        "a block's portal stays for a later Describe and Execute"
+    );
+    for session in [&mut paired, &mut alone] {
+        assert_eq!(
+            run(session, "SELECT x FROM missing"),
+            vec!["42P01".to_owned()]
+        );
+    }
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(
+        drive(&mut paired, &block, true, &mut out),
+        0,
+        "a failed block's unit"
+    );
+    drive(&mut alone, &block, false, &mut expected);
+    assert_eq!(out, expected);
+    assert_eq!(sqlstates(&out).first().map(String::as_str), Some("25P02"));
+}
+
+fn body_of(framed: &[u8]) -> &[u8] {
+    frame(framed).unwrap().1
+}
+
+/// AC-T1.1.1 and T-PG.10.1 (a point read's answer waits on the commit it read, as every answer
+/// does: docs/design/postgres.md sections 12 and 13), and a schema change recompiles the paired
+/// unit's program. Do: another session commits a change to `w`'s row 4 that is not yet durable;
+/// read row 4 paired on one session and alone on another. Expect: the same row and the same
+/// fence on both. Do: make another table and drop it, then read paired again. Expect: the same
+/// bytes as alone.
+#[test]
+fn a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema() {
+    use amphora::postgres::execute::Committer;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("fence.db"));
+    edge_rows(&conn);
+    let (mut paired, mut alone, _) = point_sessions(&db, &conn);
+    let mut writer = executor(&other_session(&db)).with_committer(Committer::new(1));
+    assert_eq!(
+        run(&mut writer, "UPDATE w SET i4 = 7 WHERE k = 4"),
+        Vec::<String>::new()
+    );
+    let unit = [
+        bind_message("", "q", &["4"], 0),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let (mark_paired, mark_alone) = (paired.mark(), alone.mark());
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut paired, &unit, true, &mut out), 1);
+    drive(&mut alone, &unit, false, &mut expected);
+    assert_eq!(out, expected);
+    assert_eq!(paired.fence(mark_paired), alone.fence(mark_alone));
+    conn.execute("CREATE TABLE other (x int4)").unwrap();
+    conn.execute("DROP TABLE other").unwrap();
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut paired, &unit, true, &mut out), 1);
+    drive(&mut alone, &unit, false, &mut expected);
+    assert_eq!(out, expected);
+}
+
+/// T-PG.10.1 (pgbench's `select_only` reads `pgbench_accounts` by its `int4` key, a unique index
+/// beside the rowid: the engine's 2-hop point lookup). Do: pipeline 64 Bind/Execute/Sync units of
+/// `SELECT abalance FROM accounts WHERE aid = $1` over found and missing keys. Expect: all paired,
+/// no VDBE instruction executed, and every byte the same as each message alone gives.
+#[test]
+fn paired_reads_by_a_unique_integer_key_run_no_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("accounts.db"));
+    conn.execute("CREATE TABLE accounts (aid int4 primary key, abalance int4 not null)")
+        .unwrap();
+    for aid in 1..=8 {
+        conn.execute(format!(
+            "INSERT INTO accounts (aid, abalance) VALUES ({aid}, {})",
+            aid * -3
+        ))
+        .unwrap();
+    }
+    let mut paired = executor(&conn);
+    let mut alone = executor(&other_session(&db));
+    for session in [&mut paired, &mut alone] {
+        assert_eq!(
+            parse_typed(
+                session,
+                "a",
+                "SELECT abalance FROM accounts WHERE aid = $1",
+                &[23]
+            ),
+            None
+        );
+    }
+    let unit = |key: &str| {
+        [
+            bind_message("", "a", &[key], 0),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat()
+    };
+    assert_eq!(drive(&mut paired, &unit("1"), true, &mut Vec::new()), 1);
+    let input: Vec<u8> = (0..64)
+        .map(|at| unit(&(at % 10).to_string()))
+        .collect::<Vec<_>>()
+        .concat();
+    let insns_before = conn.metrics.read().aggregate.insn_executed;
+    let (mut out, mut expected) = (Vec::new(), Vec::new());
+    assert_eq!(drive(&mut paired, &input, true, &mut out), 64);
+    assert_eq!(
+        conn.metrics.read().aggregate.insn_executed,
+        insns_before,
+        "no program ran"
+    );
+    drive(&mut alone, &input, false, &mut expected);
+    assert_eq!(out, expected);
+    assert_eq!(data_rows(&out)[0], vec![Some(b"-3".to_vec())], "aid = 1");
+}
