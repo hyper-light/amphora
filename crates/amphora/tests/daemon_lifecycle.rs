@@ -1295,16 +1295,22 @@ fn pg_plaintext_pipelined_after_ssl_request_is_refused_08p01() {
 fn answer_to_pipelined_negotiation(
     pg_addr: SocketAddr,
     code: u32,
+    padding: usize,
 ) -> (Vec<u8>, Result<(), std::io::ErrorKind>) {
     let mut tcp = StdTcpStream::connect_timeout(&pg_addr, Duration::from_secs(5)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut sent = 8u32.to_be_bytes().to_vec();
     sent.extend_from_slice(&code.to_be_bytes());
     sent.extend_from_slice(&pg_startup_packet(PG_USER));
-    let query = b"SELECT 1\0";
+    let mut query = b"SELECT 1".to_vec();
+    if padding > 0 {
+        query.extend_from_slice(b" --");
+        query.resize(query.len() + padding, b'x');
+    }
+    query.push(0);
     sent.push(b'Q');
     sent.extend_from_slice(&u32::try_from(4 + query.len()).unwrap().to_be_bytes());
-    sent.extend_from_slice(query);
+    sent.extend_from_slice(&query);
     tcp.write_all(&sent).unwrap();
     let mut answered = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1317,6 +1323,11 @@ fn answer_to_pipelined_negotiation(
     };
     (answered, ended)
 }
+
+/// `answer_to_pipelined_negotiation`'s `padding`: bytes of a comment in the Query, so what came
+/// with the request is more than PostgreSQL's one read takes (`PQ_RECV_BUFFER_SIZE`, 8192 bytes,
+/// REL_19_0 src/backend/libpq/pqcomm.c) and less than two.
+const PAST_ONE_READ: usize = 12 * 1024;
 
 /// The answer of [`answer_to_pipelined_negotiation`] is PostgreSQL 19's refusal alone: one FATAL
 /// 08P01 ErrorResponse (never `N`, `S` or `G`, nothing of the StartupMessage or the Query), then a
@@ -1335,16 +1346,19 @@ fn assert_refused_08p01(answered: &[u8], ended: Result<(), std::io::ErrorKind>) 
 /// (`src/backend/tcop/backend_startup.c`) refuses bytes that came with an encryption request
 /// FATAL 08P01 whatever it answers the request: `N` to an `SSLRequest` on a server without TLS
 /// too, and to every `GSSENCRequest` (no GSSAPI here). Do: on a daemon without TLS, send each
-/// request pipelined with a StartupMessage and `SELECT 1`. Expect: the refusal alone. Do: send
-/// the `SSLRequest` alone, wait for its `N`, then log in. Expect: a session.
+/// request pipelined with a StartupMessage and `SELECT 1`, and again with more than PostgreSQL's one
+/// read of bytes (REV-PG-W1B-R2 #6). Expect: the refusal alone, closed, never reset. Do: send the
+/// `SSLRequest` alone, wait for its `N`, then log in. Expect: a session.
 #[test]
 fn pg_plaintext_pipelined_after_ssl_or_gssenc_request_without_tls_is_refused_08p01() {
     let dir = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(base_spec(dir.path())).unwrap();
     let pg_addr = daemon.pg_addr().unwrap();
     for code in [80_877_103u32, 80_877_104] {
-        let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, code);
-        assert_refused_08p01(&answered, ended);
+        for padding in [0, PAST_ONE_READ] {
+            let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, code, padding);
+            assert_refused_08p01(&answered, ended);
+        }
     }
 
     let mut waited = StdTcpStream::connect_timeout(&pg_addr, Duration::from_secs(5)).unwrap();
@@ -1377,8 +1391,10 @@ fn pg_plaintext_pipelined_after_gssenc_request_with_tls_is_refused_08p01() {
     spec.tls = Some(tls);
     let daemon = Daemon::start(spec).unwrap();
     let pg_addr = daemon.pg_addr().unwrap();
-    let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, 80_877_104);
-    assert_refused_08p01(&answered, ended);
+    for padding in [0, PAST_ONE_READ] {
+        let (answered, ended) = answer_to_pipelined_negotiation(pg_addr, 80_877_104, padding);
+        assert_refused_08p01(&answered, ended);
+    }
     daemon.shutdown().unwrap();
 }
 

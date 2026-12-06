@@ -390,9 +390,16 @@ impl PgTransport {
         Ok(())
     }
 
+    /// Ends the session's side: TLS's close_notify, or, on a plain socket, the bytes the client
+    /// sent that were never read taken first ([`take_unread`]) and the write side shut, so what
+    /// was answered last is not lost to a reset.
     pub(crate) async fn shutdown(&mut self) -> Result<(), TlsIoError> {
         match self {
-            Self::Plain(_) => Ok(()),
+            Self::Plain(stream) => {
+                take_unread(stream).map_err(TlsIoError::Socket)?;
+                let _ = stream.shutdown(hyper_rt::tcp::Shutdown::Write);
+                Ok(())
+            }
             Self::Tls(tls) => tls.shutdown().await,
         }
     }
@@ -881,16 +888,18 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                 } else {
                     total
                 };
-                // The frame waited for is charged before it is held; a charge already that size
-                // (the next message's header, query after query) is kept rather than taken again.
-                let charge = u64::try_from(wanted).unwrap_or(u64::MAX);
+                // What the input holds while it reads toward the frame (`read_window`, never less
+                // than its room) is charged before it is held; a charge already that size (the
+                // room, query after query) is kept rather than taken again.
+                let window = read_window(wanted, input.capacity());
+                let charge = u64::try_from(window).unwrap_or(u64::MAX);
                 if policy.charge_frames && held.as_ref().is_none_or(|c| c.bytes() != charge) {
                     drop(held.take());
                     match budget.take(Use::Sessions, charge) {
                         Ok(charge) => held = Some(charge),
                         Err(refusal) => {
                             let error = PgError::fatal(SqlState::OUT_OF_MEMORY, "out of memory")
-                                .with_detail(format!("Failed on request of size {total}."));
+                                .with_detail(format!("Failed on request of size {charge}."));
                             if let Err(error) = wire::error_response(&mut out, &error) {
                                 return Ended::Unwritable(error);
                             }
@@ -901,7 +910,6 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         }
                     }
                 }
-                let window = read_window(wanted, input.capacity());
                 match race_auth_deadline(conn.fill(&mut input, total, window), &mut auth_timer)
                     .await
                 {
@@ -1016,10 +1024,15 @@ const PQ_RECV_BUFFER_SIZE: usize = 8192;
 
 /// Whether the client sent bytes along with its `SSLRequest`: read ahead into `input`, or already
 /// waiting in the socket. A client sends nothing more until it reads the request's answer, so a
-/// byte there now came with the request. Those waiting are taken, up to what PostgreSQL's one read
-/// takes (`PQ_RECV_BUFFER_SIZE`), so the refusal's close is not a reset (RFC 1122 4.2.2.13) that a
-/// client may answer by dropping the refusal unread.
+/// byte there now came with the request; those waiting are taken ([`take_unread`]).
 fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_rt::RtError> {
+    Ok(!input.is_empty() || take_unread(plain)? > 0)
+}
+
+/// Takes the bytes waiting in `plain`'s socket without waiting for more, up to what PostgreSQL's
+/// one read takes (`PQ_RECV_BUFFER_SIZE`): a socket closed with bytes unread sends a reset, not a
+/// close (RFC 1122 4.2.2.13), and a client may drop the answer before it unread. How many it took.
+fn take_unread(plain: &TcpStream) -> Result<usize, hyper_rt::RtError> {
     let mut sent = [0u8; PQ_RECV_BUFFER_SIZE];
     let mut taken = 0usize;
     while taken < PQ_RECV_BUFFER_SIZE {
@@ -1031,7 +1044,7 @@ fn sent_with_ssl_request(plain: &TcpStream, input: &[u8]) -> Result<bool, hyper_
             _ => break,
         }
     }
-    Ok(!input.is_empty() || taken > 0)
+    Ok(taken)
 }
 
 /// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms
