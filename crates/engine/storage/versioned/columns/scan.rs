@@ -1697,7 +1697,7 @@ fn pack_8_f64(&[x0, x1, x2, x3, x4, x5, x6, x7]: &[f64; 8], pred: impl Fn(f64) -
 }
 
 /// Evaluates `pred` across contiguous `xs` into packed 64-bit `mask_words` (skipping zero words
-/// in 1 cycle and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
+/// in a single word check and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
 #[inline(always)]
 fn cmp_words_i64(xs: &[i64], mask_words: &mut [u64], pred: impl Fn(i64) -> bool) {
     let bits = word_bits();
@@ -1734,7 +1734,7 @@ fn cmp_words_i64(xs: &[i64], mask_words: &mut [u64], pred: impl Fn(i64) -> bool)
 }
 
 /// Evaluates `pred` across contiguous `xs: &[f64]` into packed 64-bit `mask_words` (skipping
-/// zero words in 1 cycle and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
+/// zero words in a single word check and evaluating full 64-row blocks in 8-wide SIMD-vectorizable chunks).
 #[inline(always)]
 fn cmp_words_f64(xs: &[f64], mask_words: &mut [u64], pred: impl Fn(f64) -> bool) {
     let bits = word_bits();
@@ -1877,7 +1877,7 @@ impl Filter {
             mask_words.fill(0);
             return false;
         }
-        // Intersect column validity first so all-NULL 64-row blocks skip data comparison in 1 cycle.
+        // Intersect column validity first so all-NULL 64-row blocks skip data comparison in a single word check.
         if let Some(valid) = &v.valid {
             for (wi, w) in mask_words.iter_mut().enumerate() {
                 if *w != 0 {
@@ -4117,7 +4117,8 @@ fn safe_int_bounds(cur: i64, lo: i64, hi: i64, max_n: usize) -> bool {
         && min_reach >= i128::from(i64::MIN)
 }
 
-/// 8-wide lane-unrolled `i64` sum (LLVM lowers straight to NEON `add.2d` / AVX2 `vpaddq`).
+/// 8-wide lane-unrolled `i64` sum (8 independent wrapping accumulator lanes structured for
+/// compiler auto-vectorization without `unsafe`).
 /// Caller must have proven via [`safe_int_bounds`] that no partial sum overflows `i64`.
 #[inline]
 fn simd_sum_i64_slice(xs: &[i64]) -> i64 {
@@ -4361,7 +4362,7 @@ fn simd_two_sum_f64_slice(xs: &[f64], s: &mut [f64; 4], c1: &mut [f64; 4], any_e
 
 /// Visits every selected, valid element of `xs` (`xs.len() == range.len()`) in exact ascending
 /// row order:
-/// - All-zero 64-row words skip in 1 cycle.
+/// - All-zero 64-row words skip in a single word check.
 /// - All-ones 64-row words (or unfiltered all-valid ranges) call `on_full_block(base_off, slice)`.
 /// - Partial words iterate only set bits via `trailing_zeros()`, calling `on_one(off, val)`.
 #[inline(always)]
@@ -4494,12 +4495,13 @@ struct SliceCtx<'a, T> {
 
 /// Folds `ctx.xs: &[i64]` into `sum` (and optional `avg_magnitude`) using 8-wide SIMD when
 /// granule `[lo, hi]` bounds prove zero possibility of intermediate `i64` overflow, falling back
-/// to exact per-row `fold_int` otherwise (still skipping empty 64-row blocks).
+/// to exact per-row `fold_int` otherwise (still skipping empty 64-row blocks). Returns `true`
+/// iff the bounded SIMD fast path actually executed over at least one non-NULL row.
 fn fold_sum_int_simd(
     sum: &mut SumState,
     mut avg_magnitude: Option<&mut u128>,
     ctx: SliceCtx<'_, i64>,
-) -> Result<()> {
+) -> Result<bool> {
     let SliceCtx {
         xs,
         range_start,
@@ -4564,7 +4566,7 @@ fn fold_sum_int_simd(
             }
             let (local_sum, local_pos, local_count) = state;
             if local_count == 0 {
-                return Ok(());
+                return Ok(false);
             }
             let (pos_add, neg_add) = if mixed_sign {
                 let p = u128::from(local_pos.unsigned_abs());
@@ -4596,7 +4598,7 @@ fn fold_sum_int_simd(
             sum.pos_sum = sum.pos_sum.saturating_add(pos_add);
             sum.neg_sum = sum.neg_sum.saturating_add(neg_add);
             sum.in_order = Some(ExactInt::Exact(next_cur));
-            return Ok(());
+            return Ok(true);
         }
     }
     let mut st = (sum, avg_magnitude);
@@ -4625,12 +4627,14 @@ fn fold_sum_int_simd(
             }
             sum.fold_int(x)
         },
-    )
+    )?;
+    Ok(false)
 }
 
 /// Folds `xs: &[f64]` into `sum` (`RealSums::Exact`) using 4-wide error-free TwoSum when
 /// granule bounds prove no overflow and every second-order error `e2` is identically zero;
-/// falls back seamlessly to `ExactSum::add` otherwise.
+/// falls back seamlessly to `ExactSum::add` otherwise. Returns `true` iff the 4-wide TwoSum
+/// fast path actually folded at least one non-NULL row without fallback.
 fn fold_exact_real_simd(
     sum: &mut SumState,
     xs: &[f64],
@@ -4639,7 +4643,7 @@ fn fold_exact_real_simd(
     sel: &Selection<'_>,
     summary: Option<&Summary>,
     max_n: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let finite_bound = match summary {
         Some(Summary {
             min: Some(Cell::Real(lo)),
@@ -4647,6 +4651,12 @@ fn fold_exact_real_simd(
             ..
         }) if lo.is_finite() && hi.is_finite() => {
             let max_abs = lo.abs().max(hi.abs());
+            // Triangle-inequality overflow proof for Knuth TwoSum (TAOCP vol. 2 §4.2.2,
+            // Theorem B; Ogita-Rump-Oishi 2005): over <= max_n terms with |x| <= max_abs,
+            // |sk| <= max_n * max_abs, |s_new| <= (max_n + 1) * max_abs,
+            // |v = s_new - sk| <= (2 * max_n + 1) * max_abs, and
+            // |x - v| <= (2 * max_n + 2) * max_abs. Keeping this below 2^1021
+            // (`EXACT_CARRY_UNIT`, < f64::MAX / 4) guarantees overflow-free TwoSum stages.
             let span = (max_n as f64) * 2.0 + 2.0;
             max_abs.is_finite() && (span * max_abs) < EXACT_CARRY_UNIT
         }
@@ -4676,7 +4686,7 @@ fn fold_exact_real_simd(
         )?;
         let (s, c1, any_e2, local_count) = st;
         if local_count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let [e0, e1, e2, e3] = any_e2;
         if (e0 | e1 | e2 | e3) == 0
@@ -4697,7 +4707,7 @@ fn fold_exact_real_simd(
             if matches!(sum.in_order, Some(ExactInt::Overflowed)) {
                 sum.in_order = Some(ExactInt::Exact(0));
             }
-            return Ok(());
+            return Ok(true);
         }
     }
     visit_masked_slice(
@@ -4713,11 +4723,13 @@ fn fold_exact_real_simd(
             Ok(())
         },
         |sum, _, x| sum.fold_real(x),
-    )
+    )?;
+    Ok(false)
 }
 
 /// Folds `xs: &[i64]` into `KbnSum` (`RealSums::Serial`) using 8-wide SIMD when `safe_int_bounds`
-/// proves zero overflow across the granule, else exact row-order `KbnSum::step_int`.
+/// proves zero overflow across the granule, else exact row-order `KbnSum::step_int`. Returns
+/// `true` iff the bounded 8-wide fast path folded at least one non-NULL row.
 fn fold_kbn_sum_int_simd(
     kbn: &mut KbnSum,
     xs: &[i64],
@@ -4726,7 +4738,7 @@ fn fold_kbn_sum_int_simd(
     sel: &Selection<'_>,
     summary: Option<&Summary>,
     max_n: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let cur_opt = match kbn.kind {
         KbnSumKind::Empty => Some(0i64),
         KbnSumKind::Int(x) => Some(x),
@@ -4771,8 +4783,9 @@ fn fold_kbn_sum_int_simd(
                 let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
                 kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
                 kbn.kind = KbnSumKind::Int(next);
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
     }
     visit_masked_slice(
@@ -4788,12 +4801,14 @@ fn fold_kbn_sum_int_simd(
             Ok(())
         },
         |kbn, _, x| kbn.step_int(x),
-    )
+    )?;
+    Ok(false)
 }
 
 /// Folds `xs: &[i64]` into `KbnAvg` (`RealSums::Serial`) using 8-wide SIMD when every running
 /// integer sum stays strictly below `KBN_EXACT_INTEGER_LIMIT` (`2^52`), where binary64 addition
-/// is provably exact (`corr == 0.0` at every step).
+/// is provably exact (`corr == 0.0` at every step). Returns `true` iff the 8-wide fast path
+/// folded at least one non-NULL row.
 fn fold_kbn_avg_int_simd(
     kbn: &mut KbnAvg,
     xs: &[i64],
@@ -4802,7 +4817,7 @@ fn fold_kbn_avg_int_simd(
     sel: &Selection<'_>,
     summary: Option<&Summary>,
     max_n: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let neg_zero_bits = (-0.0f64).to_bits();
     let exact_int_state = !kbn.poisoned
         && kbn.err == 0.0
@@ -4849,8 +4864,9 @@ fn fold_kbn_avg_int_simd(
                     let n_i64 = i64::try_from(local_count).map_err(|_| overflow())?;
                     kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
                     kbn.sum = cur_i.wrapping_add(local_sum) as f64;
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -4867,7 +4883,8 @@ fn fold_kbn_avg_int_simd(
             Ok(())
         },
         |kbn, _, x| kbn.step_int(x),
-    )
+    )?;
+    Ok(false)
 }
 
 /// Branchless KBN step over a finite `f64` where `s + r` is proven finite (bit-identical to
@@ -4887,6 +4904,7 @@ fn kbn_step_finite(s: &mut f64, err: &mut f64, r: f64) {
 
 /// Folds `xs: &[f64]` into `KbnSum` in exact row order, hoisting `KbnSumKind`/`is_finite`
 /// checks out of the inner loop whenever granule bounds prove every partial sum stays finite.
+/// Returns `true` iff the finite-bound hoisted fast path folded at least one non-NULL row.
 fn fold_kbn_sum_real_simd(
     kbn: &mut KbnSum,
     xs: &[f64],
@@ -4895,11 +4913,13 @@ fn fold_kbn_sum_real_simd(
     sel: &Selection<'_>,
     summary: Option<&Summary>,
     max_n: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let init = match kbn.kind {
         KbnSumKind::Empty => Some((0.0f64, 0.0f64)),
         KbnSumKind::Int(prev) => Some(kbn_split_int(prev)),
-        KbnSumKind::Float { sum, err, .. } if sum.is_finite() => Some((sum, err)),
+        KbnSumKind::Float { sum, err, .. } if sum.is_finite() && err.is_finite() => {
+            Some((sum, err))
+        }
         KbnSumKind::Float { .. } | KbnSumKind::Poisoned { .. } => None,
     };
     if let (
@@ -4913,7 +4933,11 @@ fn fold_kbn_sum_real_simd(
     {
         if lo.is_finite() && hi.is_finite() {
             let max_abs = lo.abs().max(hi.abs());
-            let bound = s.abs() + (max_n as f64) * max_abs;
+            // Triangle-inequality bound for `kbn_step_finite`: every partial sum `t = prev + r`
+            // satisfies `|t| <= bound`, so `|prev - t|` and `|r - t|` are bounded by `2 * bound`;
+            // requiring `bound < f64::MAX * 0.5` (`2 * bound < f64::MAX`) guarantees every step
+            // and compensation term stays finite without per-row `is_finite` checks.
+            let bound = s.abs() + err.abs() + (max_n as f64) * max_abs;
             if bound.is_finite() && bound < f64::MAX * 0.5 {
                 let mut st = (s, err, 0usize);
                 visit_masked_slice(
@@ -4944,8 +4968,9 @@ fn fold_kbn_sum_real_simd(
                         err: err_fin,
                         ovrfl: false,
                     };
+                    return Ok(true);
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -4962,10 +4987,12 @@ fn fold_kbn_sum_real_simd(
             Ok(())
         },
         |kbn, _, x| kbn.step_real(x),
-    )
+    )?;
+    Ok(false)
 }
 
 /// Folds `xs: &[f64]` into `KbnAvg` in exact row order with finite-bound branch hoisting.
+/// Returns `true` iff the finite-bound hoisted fast path folded at least one non-NULL row.
 fn fold_kbn_avg_real_simd(
     kbn: &mut KbnAvg,
     xs: &[f64],
@@ -4974,8 +5001,8 @@ fn fold_kbn_avg_real_simd(
     sel: &Selection<'_>,
     summary: Option<&Summary>,
     max_n: usize,
-) -> Result<()> {
-    if !kbn.poisoned && kbn.sum.is_finite() {
+) -> Result<bool> {
+    if !kbn.poisoned && kbn.sum.is_finite() && kbn.err.is_finite() {
         if let Some(Summary {
             min: Some(Cell::Real(lo)),
             max: Some(Cell::Real(hi)),
@@ -4984,7 +5011,10 @@ fn fold_kbn_avg_real_simd(
         {
             if lo.is_finite() && hi.is_finite() {
                 let max_abs = lo.abs().max(hi.abs());
-                let bound = kbn.sum.abs() + (max_n as f64) * max_abs;
+                // Triangle-inequality bound for `kbn_step_finite`: `|t| <= bound` implies
+                // `|prev - t| <= 2 * bound` and `|r - t| <= 2 * bound`, so `bound < f64::MAX * 0.5`
+                // (`2 * bound < f64::MAX`) proves every intermediate remains strictly finite.
+                let bound = kbn.sum.abs() + kbn.err.abs() + (max_n as f64) * max_abs;
                 if bound.is_finite() && bound < f64::MAX * 0.5 {
                     let mut st = (kbn.sum, kbn.err, 0usize);
                     visit_masked_slice(
@@ -5012,8 +5042,9 @@ fn fold_kbn_avg_real_simd(
                         kbn.numbers = kbn.numbers.checked_add(n_i64).ok_or_else(overflow)?;
                         kbn.sum = s_fin;
                         kbn.err = err_fin;
+                        return Ok(true);
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -5031,7 +5062,8 @@ fn fold_kbn_avg_real_simd(
             Ok(())
         },
         |kbn, _, x| kbn.step_real(x),
-    )
+    )?;
+    Ok(false)
 }
 
 #[inline(always)]
@@ -5093,7 +5125,8 @@ fn count_when_int(ws: &[i64], when: When) -> usize {
 
 /// Folds a single ungrouped `SUM(CASE ...)` over `sel` using contiguous typed column slices
 /// when the `WHEN` and `THEN`/`ELSE` arms are non-null `Int`/`Real` columns, falling back to
-/// `case_value`. Returns `true` when a contiguous typed path ran.
+/// `case_value`. Returns `true` only when the 8-wide predicate-count fast path ran and folded
+/// without per-row fallback.
 fn fold_case_ungrouped(
     acc: &mut Acc,
     k: Case,
@@ -5136,7 +5169,7 @@ fn fold_case_ungrouped(
                             _ => false,
                         };
                         if fast_done {
-                            return Ok(true);
+                            return Ok(total_rows > 0);
                         }
                         visit_masked_slice(
                             ws,
@@ -5164,7 +5197,7 @@ fn fold_case_ungrouped(
                                 }
                             },
                         )?;
-                        return Ok(true);
+                        return Ok(false);
                     }
                     (Arm::Column(tc), Arm::Integer(b)) => {
                         if let Some(tv) = g.column(tc).filter(|v| v.all_valid()) {
@@ -5173,14 +5206,14 @@ fn fold_case_ungrouped(
                                     fold_case_int_when_real_then_sel(
                                         acc, k.when, ws, rs, b, true, sel,
                                     )?;
-                                    return Ok(true);
+                                    return Ok(false);
                                 }
                             } else if let Some(is_all) = tv.as_i64_slice() {
                                 if let Some(is) = is_all.get(range) {
                                     fold_case_int_when_int_then_sel(
                                         acc, k.when, ws, is, b, true, sel,
                                     )?;
-                                    return Ok(true);
+                                    return Ok(false);
                                 }
                             }
                         }
@@ -5192,14 +5225,14 @@ fn fold_case_ungrouped(
                                     fold_case_int_when_real_then_sel(
                                         acc, k.when, ws, rs, a, false, sel,
                                     )?;
-                                    return Ok(true);
+                                    return Ok(false);
                                 }
                             } else if let Some(is_all) = ov.as_i64_slice() {
                                 if let Some(is) = is_all.get(range) {
                                     fold_case_int_when_int_then_sel(
                                         acc, k.when, ws, is, a, false, sel,
                                     )?;
-                                    return Ok(true);
+                                    return Ok(false);
                                 }
                             }
                         }
@@ -5444,7 +5477,7 @@ fn fold_ungrouped_agg(
                     .checked_add(u64::try_from(selected).map_err(|_| overflow())?)
                     .ok_or_else(overflow)?;
             }
-            return Ok(true);
+            return Ok(false);
         }
         Agg::SumCase(k) | Agg::SumCaseInOrder(k) => {
             return fold_case_ungrouped(acc, k, g, sel, at);
@@ -5458,20 +5491,21 @@ fn fold_ungrouped_agg(
         return Ok(false);
     };
     let summary = g.summary(c);
-    // All-NULL granule shortcut in O(1): COUNT(col)/SUM/AVG/MIN/MAX all ignore NULLs.
+    // All-NULL granule shortcut in O(1): COUNT(col)/SUM/AVG/MIN/MAX all ignore NULLs,
+    // and no SIMD kernel runs.
     if summary.is_some_and(|s| s.nulls >= g.rows) {
-        return Ok(v.as_i64_slice().is_some() || v.as_f64_slice().is_some());
+        return Ok(false);
     }
     let range = sel.range();
     let pos = |i: usize| at.saturating_add(u64::try_from(i).unwrap_or(u64::MAX));
     match (acc, &v.data) {
         (Acc::Count(n), _) => {
-            let k = match (&v.valid, sel) {
-                (None, _) => selected,
+            let (k, word_scan) = match (&v.valid, sel) {
+                (None, _) => (selected, false),
                 (Some(_), Selection::Range(r)) if r.start == 0 && r.end == g.rows => {
-                    summary.map_or(0, |s| g.rows.saturating_sub(s.nulls))
+                    (summary.map_or(0, |s| g.rows.saturating_sub(s.nulls)), false)
                 }
-                (Some(valid), Selection::Range(r)) => valid.count_ones_in(r.clone()),
+                (Some(valid), Selection::Range(r)) => (valid.count_ones_in(r.clone()), true),
                 (Some(valid), Selection::BitMask { range: r, words }) => {
                     let bits = word_bits();
                     let mut ones = 0usize;
@@ -5483,17 +5517,17 @@ fn fold_ungrouped_agg(
                             );
                         }
                     }
-                    ones
+                    (ones, true)
                 }
             };
             *n = n
                 .checked_add(u64::try_from(k).map_err(|_| overflow())?)
                 .ok_or_else(overflow)?;
-            return Ok(true);
+            return Ok(word_scan);
         }
         (Acc::SumInOrder(kbn), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_kbn_sum_real_simd(
+                return fold_kbn_sum_real_simd(
                     kbn,
                     xs,
                     range.start,
@@ -5501,13 +5535,12 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::SumInOrder(kbn), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_kbn_sum_int_simd(
+                return fold_kbn_sum_int_simd(
                     kbn,
                     xs,
                     range.start,
@@ -5515,13 +5548,12 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::AvgInOrder(kbn), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_kbn_avg_real_simd(
+                return fold_kbn_avg_real_simd(
                     kbn,
                     xs,
                     range.start,
@@ -5529,13 +5561,12 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::AvgInOrder(kbn), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_kbn_avg_int_simd(
+                return fold_kbn_avg_int_simd(
                     kbn,
                     xs,
                     range.start,
@@ -5543,13 +5574,12 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::Sum(sum), Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_sum_int_simd(
+                return fold_sum_int_simd(
                     sum,
                     None,
                     SliceCtx {
@@ -5560,13 +5590,12 @@ fn fold_ungrouped_agg(
                         summary,
                         max_n: selected,
                     },
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::Sum(sum), Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_exact_real_simd(
+                return fold_exact_real_simd(
                     sum,
                     xs,
                     range.start,
@@ -5574,14 +5603,13 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::Sum(_), Data::Text { .. }) => {}
         (Acc::Avg { sum, magnitude }, Data::Int(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_sum_int_simd(
+                return fold_sum_int_simd(
                     sum,
                     Some(magnitude),
                     SliceCtx {
@@ -5592,13 +5620,12 @@ fn fold_ungrouped_agg(
                         summary,
                         max_n: selected,
                     },
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::Avg { sum, .. }, Data::Real(xs)) => {
             if let Some(xs) = xs.get(range.clone()) {
-                fold_exact_real_simd(
+                return fold_exact_real_simd(
                     sum,
                     xs,
                     range.start,
@@ -5606,8 +5633,7 @@ fn fold_ungrouped_agg(
                     sel,
                     summary,
                     selected,
-                )?;
-                return Ok(true);
+                );
             }
         }
         (Acc::Avg { .. }, Data::Text { .. }) => {}
@@ -5618,7 +5644,7 @@ fn fold_ungrouped_agg(
                     if let Some(val) = if want_min { &s.min } else { &s.max } {
                         acc.fold(val, at)?;
                     }
-                    return Ok(true);
+                    return Ok(false);
                 }
             }
             if let Some(xs) = xs.get(range.clone()) {
@@ -5650,8 +5676,9 @@ fn fold_ungrouped_agg(
                 )?;
                 if let Some(val) = best {
                     acc.fold(&Cell::Int(val), pos(range.start))?;
+                    return Ok(true);
                 }
-                return Ok(true);
+                return Ok(false);
             }
         }
         (acc @ (Acc::Min(_) | Acc::Max(_)), Data::Real(xs)) => {
@@ -5661,7 +5688,7 @@ fn fold_ungrouped_agg(
                     if let Some(val) = if want_min { &s.min } else { &s.max } {
                         acc.fold(val, at)?;
                     }
-                    return Ok(true);
+                    return Ok(false);
                 }
             }
             let want = if want_min {
@@ -5694,8 +5721,9 @@ fn fold_ungrouped_agg(
                 )?;
                 if let Some(val) = best {
                     acc.fold(&Cell::Real(val), pos(range.start))?;
+                    return Ok(true);
                 }
-                return Ok(true);
+                return Ok(false);
             }
         }
         (acc @ (Acc::Min(_) | Acc::Max(_)), _) => {
@@ -10413,6 +10441,558 @@ mod tests {
         assert_eq!(
             packed, plain,
             "Packed must match Plain across untouched/queued/applied projections"
+        );
+    }
+
+    /// Direct unit tests for `simd_extreme_f64_slice` (earliest `-0.0` vs `+0.0`, `±Inf`, `NaN`,
+    /// 8-wide chunk and remainder boundaries) and filtered `Plan` `MIN`/`MAX` over `Data::Real`
+    /// with NULL masks and word boundaries against an independent scalar `reals` oracle.
+    #[test]
+    fn w3_7e_simd_extreme_f64_slice_and_filtered_real_min_max_match_reals_oracle() {
+        fn scalar_extreme(xs: &[f64], want_min: bool) -> Option<f64> {
+            let want = if want_min {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut best: Option<f64> = None;
+            for &x in xs {
+                if best.is_none_or(|cur| reals(x, cur) == want) {
+                    best = Some(x);
+                }
+            }
+            best
+        }
+
+        // Direct slice tests: empty, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 129.
+        assert_eq!(simd_extreme_f64_slice(&[], true), None);
+        assert_eq!(simd_extreme_f64_slice(&[], false), None);
+
+        let edge_slices: Vec<Vec<f64>> = vec![
+            vec![-0.0, 0.0],
+            vec![0.0, -0.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -0.0, 0.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, -0.0],
+            vec![-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0, -0.0, 0.0],
+            vec![-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0, 0.0, -0.0],
+            vec![
+                f64::INFINITY,
+                -0.0,
+                0.0,
+                f64::NEG_INFINITY,
+                1.5,
+                -1.5,
+                42.0,
+                -42.0,
+                0.25,
+            ],
+            vec![f64::NAN, -1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            vec![1.0, f64::NAN, -2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, -9.0],
+        ];
+        for xs in &edge_slices {
+            for want_min in [true, false] {
+                let got = simd_extreme_f64_slice(xs, want_min).unwrap();
+                let want = scalar_extreme(xs, want_min).unwrap();
+                if want.is_nan() {
+                    assert!(got.is_nan(), "want_min={want_min} xs={xs:?}");
+                } else {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "bit mismatch want_min={want_min} xs={xs:?}"
+                    );
+                }
+            }
+        }
+
+        for len in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 65, 129] {
+            for neg_first in [true, false] {
+                let mut xs: Vec<f64> = (0..len)
+                    .map(|i| ((i as f64) - (len as f64 / 2.0)) * 0.25)
+                    .collect();
+                if len >= 3 {
+                    xs[len - 2] = if neg_first { -0.0 } else { 0.0 };
+                    xs[len - 1] = if neg_first { 0.0 } else { -0.0 };
+                }
+                for want_min in [true, false] {
+                    let got = simd_extreme_f64_slice(&xs, want_min).unwrap();
+                    let want = scalar_extreme(&xs, want_min).unwrap();
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "len={len} neg_first={neg_first} want_min={want_min}"
+                    );
+                }
+            }
+        }
+
+        // Filtered Plan execution over Data::Real across word boundaries with NULL masks.
+        struct RealTestDec;
+        impl Decode for RealTestDec {
+            fn decode(
+                &self,
+                key: &[u8],
+                row: &[u8],
+                wanted: &Wanted,
+                out: &mut Vec<Cell>,
+            ) -> Result<()> {
+                let idx = i64::from_be_bytes(key.try_into().unwrap());
+                let pattern = row[0];
+                // col 0: integer key
+                out.push(if wanted.contains(0) {
+                    Cell::Int(idx)
+                } else {
+                    Cell::Null
+                });
+                // col 1: nullable REAL with -0.0, +0.0, +/-Inf
+                let r = if pattern == 1 && (idx % 3 == 0 || idx == 63 || idx == 64) {
+                    Cell::Null
+                } else if idx == 64 {
+                    Cell::Real(-0.0)
+                } else if idx == 65 {
+                    Cell::Real(0.0)
+                } else if idx == 2 {
+                    Cell::Real(f64::NEG_INFINITY)
+                } else if idx == 3 {
+                    Cell::Real(f64::INFINITY)
+                } else {
+                    Cell::Real(((idx % 37) as f64) * 0.5 - 5.0)
+                };
+                out.push(if wanted.contains(1) { r } else { Cell::Null });
+                Ok(())
+            }
+        }
+
+        for len in [63usize, 64, 65, 129] {
+            for pattern in [0u8, 1] {
+                let raw: Vec<(Vec<u8>, Vec<u8>)> = (0..len)
+                    .map(|i| ((i as i64).to_be_bytes().to_vec(), vec![pattern]))
+                    .collect();
+                let wanted = Wanted::of([0, 1]);
+                let g = Arc::new(Granule::build(&raw, &RealTestDec, &wanted).unwrap());
+                let filters = vec![
+                    Filter::Cmp {
+                        col: 0,
+                        op: Op::Ge,
+                        lit: Cell::Int(10),
+                    },
+                    Filter::Cmp {
+                        col: 1,
+                        op: Op::Ge,
+                        lit: Cell::Real(-10.0),
+                    },
+                ];
+                let q = Query {
+                    keys: KeyRange::default(),
+                    filters: filters.clone(),
+                    group: vec![],
+                    aggs: vec![Agg::Min(1), Agg::Max(1)],
+                    budget: usize::MAX,
+                };
+                let plan = Plan {
+                    granules: vec![Placed {
+                        at: 0,
+                        block: Some(0),
+                        granule: g.clone(),
+                    }],
+                    query: &q,
+                };
+                let mut partial = plan.empty();
+                plan.run(0..1, &mut partial).unwrap();
+                assert!(
+                    partial.counts.simd_granules > 0 && partial.counts.simd_rows == len as u64,
+                    "filtered REAL MIN/MAX must record SIMD execution: {:?}",
+                    partial.counts
+                );
+                let got = plan.finish(partial).unwrap();
+                assert_eq!(got.len(), 1);
+
+                // Independent scalar reals oracle.
+                let mut selected_reals = Vec::new();
+                for i in 0..len {
+                    let row_cells = vec![g.cell(0, i), g.cell(1, i)];
+                    if filters.iter().all(|f| f.matches(&row_cells)) {
+                        if let Cell::Real(x) = row_cells[1] {
+                            selected_reals.push(x);
+                        }
+                    }
+                }
+                let want_min = scalar_extreme(&selected_reals, true).map_or(Cell::Null, Cell::Real);
+                let want_max =
+                    scalar_extreme(&selected_reals, false).map_or(Cell::Null, Cell::Real);
+                let bit_eq = |a: &Cell, b: &Cell| match (a, b) {
+                    (Cell::Null, Cell::Null) => true,
+                    (Cell::Real(x), Cell::Real(y)) => x.to_bits() == y.to_bits(),
+                    _ => false,
+                };
+                assert!(
+                    bit_eq(&got[0][0], &want_min) && bit_eq(&got[0][1], &want_max),
+                    "len={len} pattern={pattern}: got={:?} want=({want_min:?}, {want_max:?})",
+                    got[0]
+                );
+            }
+        }
+    }
+
+    /// Direct unit tests for `fold_exact_real_simd`, `fold_kbn_sum_real_simd`, and
+    /// `fold_kbn_avg_real_simd` (unfiltered and `BitMask`-filtered, all-valid and nullable `Valid`,
+    /// bounded fast paths, nonzero TwoSum `e2` fallback, and extreme-magnitude / `±Inf` fallback)
+    /// against independent scalar `ExactSum` / `KbnSum` / `KbnAvg` oracles.
+    #[test]
+    fn w3_7e_real_simd_folds_exact_and_kbn_match_scalar_oracles() {
+        let cell_bit_eq = |a: &Cell, b: &Cell| match (a, b) {
+            (Cell::Null, Cell::Null) => true,
+            (Cell::Int(x), Cell::Int(y)) => x == y,
+            (Cell::Real(x), Cell::Real(y)) => x.to_bits() == y.to_bits(),
+            _ => false,
+        };
+
+        // Case 1: Bounded finite REALs across word boundaries, unfiltered & BitMask-filtered,
+        // with and without NULLs -> all three kernels must take their fast paths (`true`) and
+        // match scalar oracles bit-for-bit.
+        for len in [1usize, 7, 63, 64, 65, 129] {
+            let xs: Vec<f64> = (0..len).map(|i| ((i as f64) * 0.125) - 4.0).collect();
+            let summary = Summary {
+                min: Some(Cell::Real(xs.iter().copied().fold(f64::INFINITY, f64::min))),
+                max: Some(Cell::Real(
+                    xs.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                )),
+                nulls: 0,
+            };
+            let cells: Vec<Cell> = (0..len)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        Cell::Null
+                    } else {
+                        Cell::Real(xs[i])
+                    }
+                })
+                .collect();
+            let valid = Valid::of(&cells);
+            let mut mask_words = vec![0u64; len.div_ceil(64)];
+            for i in 0..len {
+                if i % 3 != 0 {
+                    mask_words[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+
+            for use_mask in [false, true] {
+                for use_valid in [false, true] {
+                    let sel = if use_mask {
+                        Selection::BitMask {
+                            range: 0..len,
+                            words: &mask_words,
+                        }
+                    } else {
+                        Selection::Range(0..len)
+                    };
+                    let val_opt = use_valid.then_some(&valid);
+                    let mut exact_oracle = ExactSum::default();
+                    let mut kbn_sum_oracle = KbnSum::new();
+                    let mut kbn_avg_oracle = KbnAvg::new();
+                    let mut selected_cnt = 0usize;
+                    for (i, &x) in xs.iter().enumerate() {
+                        let in_sel = !use_mask || ((mask_words[i / 64] >> (i % 64)) & 1) == 1;
+                        let in_val = !use_valid || valid.bit(i);
+                        if in_sel && in_val {
+                            exact_oracle.add(x).unwrap();
+                            kbn_sum_oracle.step_real(x).unwrap();
+                            kbn_avg_oracle.step_real(x).unwrap();
+                            selected_cnt += 1;
+                        }
+                    }
+
+                    let mut exact_state = SumState::new();
+                    let used_exact = fold_exact_real_simd(
+                        &mut exact_state,
+                        &xs,
+                        0,
+                        val_opt,
+                        &sel,
+                        Some(&summary),
+                        len,
+                    )
+                    .unwrap();
+                    let mut kbn_sum_state = KbnSum::new();
+                    let used_kbn_sum = fold_kbn_sum_real_simd(
+                        &mut kbn_sum_state,
+                        &xs,
+                        0,
+                        val_opt,
+                        &sel,
+                        Some(&summary),
+                        len,
+                    )
+                    .unwrap();
+                    let mut kbn_avg_state = KbnAvg::new();
+                    let used_kbn_avg = fold_kbn_avg_real_simd(
+                        &mut kbn_avg_state,
+                        &xs,
+                        0,
+                        val_opt,
+                        &sel,
+                        Some(&summary),
+                        len,
+                    )
+                    .unwrap();
+
+                    assert_eq!(used_exact, selected_cnt > 0);
+                    assert_eq!(used_kbn_sum, selected_cnt > 0);
+                    assert_eq!(used_kbn_avg, selected_cnt > 0);
+
+                    let want_exact = if selected_cnt == 0 {
+                        Cell::Null
+                    } else {
+                        exact_oracle.add(0.0).unwrap();
+                        Cell::Real(exact_oracle.value())
+                    };
+                    assert!(
+                        cell_bit_eq(&exact_state.finish_sum().unwrap(), &want_exact),
+                        "exact mismatch len={len} mask={use_mask} valid={use_valid}"
+                    );
+                    assert!(
+                        cell_bit_eq(
+                            &kbn_sum_state.finish().unwrap(),
+                            &kbn_sum_oracle.finish().unwrap()
+                        ),
+                        "kbn_sum mismatch len={len} mask={use_mask} valid={use_valid}"
+                    );
+                    assert!(
+                        cell_bit_eq(
+                            &kbn_avg_state.finish().unwrap(),
+                            &kbn_avg_oracle.finish().unwrap()
+                        ),
+                        "kbn_avg mismatch len={len} mask={use_mask} valid={use_valid}"
+                    );
+                }
+            }
+        }
+
+        // Case 2: Multi-scale values hitting the SAME lane (stride 4: 1e16 -> 1.0 -> 1e-16 ->
+        // -1e16) force nonzero second-order TwoSum error `e2 != 0` (`1.0 + 1e-16` drops `1e-16`
+        // below `ulp(1.0) = 2^-52`) -> `fold_exact_real_simd` must fall back cleanly (`false`)
+        // to `ExactSum` and match the scalar oracle bit-for-bit.
+        let mut cancel = Vec::with_capacity(64);
+        for _ in 0..4 {
+            cancel.extend_from_slice(&[1.0e16; 4]);
+            cancel.extend_from_slice(&[1.0; 4]);
+            cancel.extend_from_slice(&[1.0e-16; 4]);
+            cancel.extend_from_slice(&[-1.0e16; 4]);
+        }
+        let cancel_summary = Summary {
+            min: Some(Cell::Real(-1.0e16)),
+            max: Some(Cell::Real(1.0e16)),
+            nulls: 0,
+        };
+        let sel = Selection::Range(0..cancel.len());
+        let mut exact_cancel = SumState::new();
+        let used_two_sum = fold_exact_real_simd(
+            &mut exact_cancel,
+            &cancel,
+            0,
+            None,
+            &sel,
+            Some(&cancel_summary),
+            cancel.len(),
+        )
+        .unwrap();
+        assert!(
+            !used_two_sum,
+            "nonzero second-order TwoSum error must fall back and return false"
+        );
+        let mut oracle_cancel = ExactSum::default();
+        for &x in &cancel {
+            oracle_cancel.add(x).unwrap();
+        }
+        oracle_cancel.add(0.0).unwrap();
+        assert!(cell_bit_eq(
+            &exact_cancel.finish_sum().unwrap(),
+            &Cell::Real(oracle_cancel.value()),
+        ));
+
+        // Case 3: Extreme magnitudes / +/-Inf -> all three REAL folds reject fast path (`false`)
+        // and produce bit-identical fallback answers (including Inf + -Inf -> sticky NULL).
+        let huge = [
+            f64::MAX * 0.4,
+            f64::MAX * 0.4,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let huge_summary = Summary {
+            min: Some(Cell::Real(f64::NEG_INFINITY)),
+            max: Some(Cell::Real(f64::INFINITY)),
+            nulls: 0,
+        };
+        let sel_huge = Selection::Range(0..huge.len());
+        let mut s_ex = SumState::new();
+        let mut s_ks = KbnSum::new();
+        let mut s_ka = KbnAvg::new();
+        assert!(!fold_exact_real_simd(
+            &mut s_ex,
+            &huge,
+            0,
+            None,
+            &sel_huge,
+            Some(&huge_summary),
+            huge.len()
+        )
+        .unwrap());
+        assert!(!fold_kbn_sum_real_simd(
+            &mut s_ks,
+            &huge,
+            0,
+            None,
+            &sel_huge,
+            Some(&huge_summary),
+            huge.len()
+        )
+        .unwrap());
+        assert!(!fold_kbn_avg_real_simd(
+            &mut s_ka,
+            &huge,
+            0,
+            None,
+            &sel_huge,
+            Some(&huge_summary),
+            huge.len()
+        )
+        .unwrap());
+        let mut o_ex = ExactSum::default();
+        let mut o_ks = KbnSum::new();
+        let mut o_ka = KbnAvg::new();
+        for &x in &huge {
+            o_ex.add(x).unwrap();
+            o_ks.step_real(x).unwrap();
+            o_ka.step_real(x).unwrap();
+        }
+        assert_eq!(s_ks.finish().unwrap(), o_ks.finish().unwrap());
+        assert_eq!(s_ka.finish().unwrap(), o_ka.finish().unwrap());
+        assert!(matches!(s_ex.finish_sum().unwrap(), Cell::Real(x) if x.is_nan()));
+        assert!(o_ex.value().is_nan());
+    }
+
+    /// Honest `simd_granules` / `simd_rows` accounting:
+    /// - `SUM(alt)` over alternating `±2^62` (`safe_int_bounds == false`) falls back per row and
+    ///   reports `simd_granules == 0` while bounded `SUM(v)` reports `simd_granules > 0`.
+    /// - All-NULL columns and scalar CASE column-arm loops report `simd_granules == 0`, while
+    ///   integer-arm `SUM(CASE ...)` runs the 8-wide predicate count and reports `simd_granules > 0`.
+    #[test]
+    fn w3_7e_honest_simd_granules_accounting_on_fallbacks_nulls_and_case() {
+        struct AccountingDec;
+        impl Decode for AccountingDec {
+            fn decode(
+                &self,
+                key: &[u8],
+                _row: &[u8],
+                wanted: &Wanted,
+                out: &mut Vec<Cell>,
+            ) -> Result<()> {
+                let i = i64::from_be_bytes(key.try_into().unwrap());
+                // col 0: alternating +/- 2^62 (safe_int_bounds == false)
+                let alt = if i % 2 == 0 {
+                    1i64 << 62
+                } else {
+                    -(1i64 << 62)
+                };
+                out.push(if wanted.contains(0) {
+                    Cell::Int(alt)
+                } else {
+                    Cell::Null
+                });
+                // col 1: small bounded integer (safe_int_bounds == true)
+                out.push(if wanted.contains(1) {
+                    Cell::Int((i % 100) - 50)
+                } else {
+                    Cell::Null
+                });
+                // col 2: all-NULL integer column
+                out.push(Cell::Null);
+                // col 3: boolean flag 0/1
+                out.push(if wanted.contains(3) {
+                    Cell::Int(i % 2)
+                } else {
+                    Cell::Null
+                });
+                Ok(())
+            }
+        }
+
+        let n = 256usize;
+        let raw: Vec<(Vec<u8>, Vec<u8>)> = (0..n)
+            .map(|i| ((i as i64).to_be_bytes().to_vec(), vec![]))
+            .collect();
+        let wanted = Wanted::of([0, 1, 2, 3]);
+        let g = Arc::new(Granule::build(&raw, &AccountingDec, &wanted).unwrap());
+        let run_agg = |agg: Agg| -> (Cell, Counts) {
+            let q = Query {
+                keys: KeyRange::default(),
+                filters: vec![],
+                group: vec![],
+                aggs: vec![agg],
+                budget: usize::MAX,
+            };
+            let plan = Plan {
+                granules: vec![Placed {
+                    at: 0,
+                    block: Some(0),
+                    granule: g.clone(),
+                }],
+                query: &q,
+            };
+            let mut p = plan.empty();
+            plan.run(0..1, &mut p).unwrap();
+            let counts = p.counts;
+            let rows = plan.finish(p).unwrap();
+            (rows[0][0].clone(), counts)
+        };
+
+        // 1. Alternating +/- 2^62: safe_int_bounds false -> per-row fallback -> simd_granules == 0.
+        for agg in [Agg::Sum(0), Agg::SumInOrder(0)] {
+            let (val, counts) = run_agg(agg);
+            assert_eq!(val, Cell::Int(0));
+            assert_eq!(
+                counts.simd_granules, 0,
+                "{agg:?} over +/-2^62 must report simd_granules == 0: {counts:?}"
+            );
+            assert_eq!(counts.simd_rows, 0);
+        }
+
+        // 2. Bounded integer: safe_int_bounds true -> 8-wide fast path -> simd_granules > 0.
+        for agg in [Agg::Sum(1), Agg::SumInOrder(1)] {
+            let (_val, counts) = run_agg(agg);
+            assert_eq!(counts.simd_granules, 1, "{agg:?}: {counts:?}");
+            assert_eq!(counts.simd_rows, n as u64);
+        }
+
+        // 3. All-NULL column O(1) shortcut -> simd_granules == 0.
+        for agg in [Agg::Sum(2), Agg::SumInOrder(2), Agg::Min(2), Agg::Max(2)] {
+            let (val, counts) = run_agg(agg);
+            assert_eq!(val, Cell::Null);
+            assert_eq!(counts.simd_granules, 0, "all-NULL {agg:?}: {counts:?}");
+        }
+
+        // 4. CASE column-arm (scalar row-order loop) -> simd_granules == 0;
+        //    CASE integer-arm (8-wide predicate count) -> simd_granules == 1.
+        let case_col_arm = Case {
+            when: When::Truthy(3),
+            then: Arm::Column(1),
+            otherwise: Arm::Integer(0),
+        };
+        let (_v1, c_col) = run_agg(Agg::SumCase(case_col_arm));
+        assert_eq!(
+            c_col.simd_granules, 0,
+            "scalar CASE column-arm must report simd_granules == 0: {c_col:?}"
+        );
+        let case_int_arm = Case {
+            when: When::Truthy(3),
+            then: Arm::Integer(1),
+            otherwise: Arm::Integer(0),
+        };
+        let (v2, c_int) = run_agg(Agg::SumCase(case_int_arm));
+        assert_eq!(v2, Cell::Int((n / 2) as i64));
+        assert_eq!(
+            c_int.simd_granules, 1,
+            "8-wide integer-arm CASE must report simd_granules == 1: {c_int:?}"
         );
     }
 }

@@ -192,8 +192,9 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    PostgreSQL `19` widens `sum(bigint)` to `numeric`). The optimizer models
    `AccessMethodParams::ColumnarScan` in `translate/optimizer/cost.rs` only when an exact column
    copy exists and the query executes on the copy, using the copy's real per-granule zone-map
-   min/max summaries (stored in a memory-budgeted `ZoneMapCache` charged to `ZONE_MAPS` before
-   fallible `try_reserve` allocation, refunded on generation replacement, retirement, or drop,
+   min/max summaries (stored in a memory-budgeted `ZoneMapCache` backed by exact-capacity
+   per-column timestamped vectors charged to `ZONE_MAPS` before fallible `try_reserve_exact`
+   allocation, refunded on generation replacement, retirement, or drop,
    and counting refusals in `CopyCounts::zone_map_refusals` and decode or fallback skips in
    `CopyCounts::zone_map_fallbacks`; falling back to keeping all granules when predicates cannot
    be proven to skip), column projection width, queued deltas, and measured copy-vs-row scan rates
@@ -230,13 +231,18 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    `&[i64]` and `&[f64]` slices into a reusable packed `u64` selection bitmap intersected
    word-by-word with `Valid` (skipping all-zero words in one step, counting via `count_ones`, and
    scanning partial words via `trailing_zeros`). Ungrouped queries resolve their single
-   accumulator vector once per granule and sweep contiguous typed slices with safe, zero-`unsafe`,
-   lane-unrolled four-wide and eight-wide SIMD-vectorizable kernels (using granule min/max summary
-   bounds in `i128` to prove exact `i64` overflow freedom before lane-unrolled integer `SUM` and
-   `AVG`, error-free four-wide Knuth TwoSum with exact zero-residual proof and `ExactSum` fallback
-   under `RealSums::Exact`, finite-bound branch-hoisted KBN under `RealSums::Serial`, and exact
-   earliest-sign-bit `MIN`/`MAX`), while `Data::Mixed` and `Data::Text` fall back seamlessly and
-   `CopyCounts::simd_granules` / `CopyCounts::simd_rows` record vectorized granule execution;
+   accumulator vector once per granule and sweep contiguous typed slices with safe, zero-`unsafe`
+   [c11], scalar lane-unrolled four-wide and eight-wide auto-vectorizable kernels [c90] (using
+   granule min/max summary bounds in `i128` to prove exact `i64` overflow freedom before
+   lane-unrolled integer `SUM` and `AVG`, error-free four-wide Knuth TwoSum (Knuth, *TAOCP* vol.
+   `2` §4.2.2, Theorem B; cf. `docs/design/semantics.md` decision 2) with exact zero-residual proof
+   and `ExactSum` fallback under `RealSums::Exact` (Ogita, Rump, and Oishi, *"Accurate Sum and Dot
+   Product"*, SIAM J. Sci. Comput. `26(6)`, `2005`), finite-bound branch-hoisted KBN under
+   `RealSums::Serial` with triangle-inequality bound below `f64::MAX * 0.5`, and exact
+   earliest-sign-bit `MIN`/`MAX`), while `Data::Mixed`, `Data::Text`, all-NULL shortcuts, per-row
+   overflow/bound fallbacks, and scalar CASE column-arm loops fall back cleanly and
+   `CopyCounts::simd_granules` / `CopyCounts::simd_rows` count only granules where a vectorized
+   filter or aggregate kernel actually ran;
    single-column integer `GROUP BY` queries fold into a dense slot table backed by a direct offset array when the granule's
    key span fits within both the scanned row count and the statement's remaining `MemoryBudget`,
    charging the offset table to `MemoryBudget` / `Query::budget` before fallible reservation and

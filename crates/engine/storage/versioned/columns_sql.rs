@@ -399,11 +399,16 @@ impl ColZoneSummary {
     }
 }
 
+struct ColZoneEntry {
+    col: usize,
+    ts: Ts,
+    summaries: Vec<ColZoneSummary>,
+}
+
 struct ZoneMaps {
     generation: u64,
-    ts: Ts,
     blocks: usize,
-    cols: HashMap<usize, Vec<ColZoneSummary>>,
+    cols: Vec<ColZoneEntry>,
 }
 
 struct ZoneMapState {
@@ -433,7 +438,7 @@ impl ZoneMapCache {
     fn column_bytes(blocks: usize) -> Option<usize> {
         blocks
             .checked_mul(std::mem::size_of::<ColZoneSummary>())?
-            .checked_add(std::mem::size_of::<(usize, Vec<ColZoneSummary>)>())
+            .checked_add(std::mem::size_of::<ColZoneEntry>())
     }
 
     fn release_locked(&self, state: &mut ZoneMapState) {
@@ -528,8 +533,8 @@ impl ZoneMapCache {
             if self.room.take(ZONE_MAPS, need_u64).is_err() {
                 return false;
             }
-            let mut map = HashMap::new();
-            if map.try_reserve(unique_cols.len()).is_err() {
+            let mut entries = Vec::new();
+            if entries.try_reserve_exact(unique_cols.len()).is_err() {
                 self.room.give(need_u64);
                 return false;
             }
@@ -538,13 +543,12 @@ impl ZoneMapCache {
                     self.room.give(need_u64);
                     return false;
                 };
-                map.insert(col, summaries);
+                entries.push(ColZoneEntry { col, ts, summaries });
             }
             state.maps = Some(ZoneMaps {
                 generation: gen_id,
-                ts,
                 blocks,
-                cols: map,
+                cols: entries,
             });
             state.charged = need_u64;
             return true;
@@ -554,11 +558,10 @@ impl ZoneMapCache {
         let Some(existing) = maps.as_mut() else {
             return false;
         };
-        existing.ts = ts;
         let new_cols: Vec<usize> = unique_cols
             .iter()
             .copied()
-            .filter(|c| !existing.cols.contains_key(c))
+            .filter(|c| !existing.cols.iter().any(|e| e.col == *c))
             .collect();
         if !new_cols.is_empty() {
             let Some(extra) = new_cols.len().checked_mul(per_col_bytes) else {
@@ -569,9 +572,7 @@ impl ZoneMapCache {
                 return false;
             }
             let mut built = Vec::new();
-            if built.try_reserve_exact(new_cols.len()).is_err()
-                || existing.cols.try_reserve(new_cols.len()).is_err()
-            {
+            if built.try_reserve_exact(new_cols.len()).is_err() {
                 self.room.give(extra_u64);
                 return false;
             }
@@ -580,18 +581,22 @@ impl ZoneMapCache {
                     self.room.give(extra_u64);
                     return false;
                 };
-                built.push((col, summaries));
+                built.push(ColZoneEntry { col, ts, summaries });
             }
-            for (col, summaries) in built {
-                existing.cols.insert(col, summaries);
+            if existing.cols.try_reserve_exact(built.len()).is_err() {
+                self.room.give(extra_u64);
+                return false;
             }
+            existing.cols.extend(built);
             *charged = charged.saturating_add(extra_u64);
         }
-        // Refresh already-charged columns in place with zero heap allocation.
+        // Refresh already-charged columns in place with zero heap allocation, updating only the
+        // refreshed columns' timestamps so untouched columns never masquerade as current.
         for &col in &unique_cols {
             if !new_cols.contains(&col) {
-                if let Some(summaries) = existing.cols.get_mut(&col) {
-                    for slot in summaries.iter_mut() {
+                if let Some(entry) = existing.cols.iter_mut().find(|e| e.col == col) {
+                    entry.ts = ts;
+                    for slot in entry.summaries.iter_mut() {
                         *slot = ColZoneSummary {
                             rows: 0,
                             nulls: 0,
@@ -603,7 +608,7 @@ impl ZoneMapCache {
                         let Some(block_idx) = placed.block else {
                             continue;
                         };
-                        if let Some(slot) = summaries.get_mut(block_idx) {
+                        if let Some(slot) = entry.summaries.get_mut(block_idx) {
                             *slot = ColZoneSummary::from_summary(
                                 placed.granule.rows,
                                 placed.granule.summary(col),
@@ -626,17 +631,15 @@ impl ZoneMapCache {
     ) -> Vec<usize> {
         let state = self.inner.lock();
         match state.maps.as_ref() {
-            Some(zm)
-                if zm.generation == gen_id
-                    && zm.blocks == blocks
-                    && (queued == 0 || zm.ts == snap_ts) =>
-            {
-                needed
-                    .iter()
-                    .copied()
-                    .filter(|col| !zm.cols.contains_key(col))
-                    .collect()
-            }
+            Some(zm) if zm.generation == gen_id && zm.blocks == blocks => needed
+                .iter()
+                .copied()
+                .filter(|col| {
+                    !zm.cols
+                        .iter()
+                        .any(|e| e.col == *col && (queued == 0 || e.ts == snap_ts))
+                })
+                .collect(),
             _ => needed.to_vec(),
         }
     }
@@ -652,8 +655,9 @@ impl ZoneMapCache {
             let excluded = filters.iter().any(|filter| {
                 let col = filter_column(filter);
                 zm.cols
-                    .get(&col)
-                    .and_then(|per_block| per_block.get(block_idx))
+                    .iter()
+                    .find(|e| e.col == col)
+                    .and_then(|e| e.summaries.get(block_idx))
                     .is_some_and(|summary| summary.excludes(filter))
             });
             if excluded {
@@ -5624,12 +5628,15 @@ mod tests {
         let (_db, conn) = connect_in(Some(shared));
         create(&conn, SCHEMA, true);
         fill(&conn, 1, 2000);
-        // Take a snapshot BEFORE the column copy is built so its timestamp predates generation 1.
+        // Take a snapshot BEFORE an extra write and BEFORE the column copy is built, so
+        // generation 1's `made` timestamp strictly exceeds `old_snap.start` and forces
+        // `copy.columns.granules` to return `sources.fallbacks > 0`.
         let vdb = conn.versioned.as_ref().unwrap().storage().db();
         let old_snap = vdb.snapshot().unwrap();
+        fill(&conn, 2001, 2005);
         let tree = tree_of(root(&conn)).unwrap();
 
-        // Build & warm the copy on current snapshots.
+        // Build & warm the copy on current snapshots (made at ts > old_snap.start).
         for _ in 0..4 {
             let _ = rows(&conn, "SELECT SUM(v), COUNT(*) FROM t WHERE g >= 2");
         }
@@ -5638,8 +5645,8 @@ mod tests {
         let (_, _, blocks) = copy.columns.shape();
         assert!(blocks > 0);
 
-        // Passing `old_snap` (older than generation 1) forces `copy.columns.granules` into
-        // `sources.fallbacks > 0`, which must increment `zone_map_fallbacks` instead of silent 0.
+        // Passing `old_snap` (older than generation 1's `made` timestamp) forces
+        // `copy.columns.granules` into `sources.fallbacks > 0`, incrementing `zone_map_fallbacks`.
         let before = cp.counts();
         let skipped = count_skipped_granules(
             cp,
@@ -5670,21 +5677,84 @@ mod tests {
             "granule fallback during zone-map estimation must increment zone_map_fallbacks"
         );
 
-        // Generation replacement inside ZoneMapCache must refund the previous charge cleanly.
-        let held_before = cp.meter().held;
-        let gen_new = copy
-            .columns
-            .live()
-            .into_iter()
-            .max()
-            .unwrap_or(0)
-            .saturating_add(10);
-        assert!(copy.zone_maps.record(gen_new, 0, blocks, &[1], &[]));
-        assert!(copy.zone_maps.record(gen_new + 1, 0, blocks, &[1], &[]));
-        let held_after_same_width = cp.meter().held;
-        assert!(
-            held_after_same_width <= held_before,
-            "generation replacement must refund prior zone-map charge ({held_before} -> {held_after_same_width})"
+        // Isolated ZoneMapCache exact charge, per-column growth, per-column ts freshness,
+        // generation replacement refund, refusal zero-leak, and drop refund to 0.
+        let per_col = as_u64(ZoneMapCache::column_bytes(blocks).unwrap());
+        let one_col = as_u64(std::mem::size_of::<ZoneMaps>()).saturating_add(per_col);
+        assert!(per_col > 0 && one_col > per_col);
+
+        let zm_metered = Arc::new(Metered {
+            inner: Arc::new(Capped::new(u64::MAX / 2)),
+            meter: Mutex::new(Meter::default()),
+        });
+        let zm_cache = ZoneMapCache::new(zm_metered.clone());
+        assert_eq!(zm_metered.meter.lock().held, 0);
+
+        assert!(zm_cache.record(1, 10, blocks, &[1], &[]));
+        assert_eq!(
+            zm_metered.meter.lock().held,
+            one_col,
+            "first record must charge exact ZoneMaps + 1 column bytes"
+        );
+        assert!(zm_cache.record(1, 10, blocks, &[2], &[]));
+        assert_eq!(
+            zm_metered.meter.lock().held,
+            one_col + per_col,
+            "adding second column must charge exact per-column bytes"
+        );
+        // Refreshing col 1 at ts=11 must not reallocate and must keep col 2 stale at ts=10.
+        assert!(zm_cache.record(1, 11, blocks, &[1], &[]));
+        assert_eq!(zm_metered.meter.lock().held, one_col + per_col);
+        assert_eq!(zm_cache.missing_cols(1, 11, blocks, 1, &[1, 2]), vec![2]);
+
+        // Generation replacement must refund the 2-column charge and hold exact 1-column charge.
+        assert!(zm_cache.record(2, 12, blocks, &[1], &[]));
+        assert_eq!(
+            zm_metered.meter.lock().held,
+            one_col,
+            "generation replacement must refund prior charge cleanly"
+        );
+        drop(zm_cache);
+        assert_eq!(
+            zm_metered.meter.lock().held,
+            0,
+            "dropping ZoneMapCache must refund all ZONE_MAPS bytes to 0"
+        );
+
+        // Refusal at `one_col - 1` must return false and leak zero bytes.
+        let tight_metered = Arc::new(Metered {
+            inner: Arc::new(Capped::new(one_col - 1)),
+            meter: Mutex::new(Meter::default()),
+        });
+        let tight_cache = ZoneMapCache::new(tight_metered.clone());
+        assert!(!tight_cache.record(1, 10, blocks, &[1], &[]));
+        assert_eq!(tight_metered.meter.lock().held, 0);
+        assert_eq!(tight_metered.meter.lock().refused, 1);
+
+        // Live TableCopy zone_maps: adding a fresh column strictly increases meter.held by
+        // `per_col`, replacing the generation refunds back down, and DROP TABLE refunds to 0.
+        let gen_live = copy.columns.live().into_iter().max().unwrap_or(0);
+        assert!(copy.zone_maps.record(gen_live, 0, blocks, &[1], &[]));
+        let held_one = cp.meter().held;
+        assert!(copy.zone_maps.record(gen_live, 0, blocks, &[2], &[]));
+        let held_two = cp.meter().held;
+        assert_eq!(
+            held_two,
+            held_one + per_col,
+            "recording a second column on TableCopy::zone_maps must increase held by exact per_col"
+        );
+        assert!(copy.zone_maps.record(gen_live + 10, 0, blocks, &[1], &[]));
+        assert_eq!(
+            cp.meter().held,
+            held_one,
+            "replacing TableCopy::zone_maps generation must refund previous charge"
+        );
+        drop(copy);
+        conn.execute("DROP TABLE t").unwrap();
+        assert_eq!(
+            cp.meter().held,
+            0,
+            "DROP TABLE must refund all copy and ZONE_MAPS bytes to 0"
         );
     }
 }

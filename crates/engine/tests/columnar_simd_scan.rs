@@ -23,6 +23,7 @@ use amphora_engine::{
     PostgresDialect, RealSums, SqliteDialect, Value, IO,
 };
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -715,12 +716,141 @@ impl Source for RefusesWhat {
     }
 }
 
+/// Memory source wrapper that records total bytes taken specifically for `target` while
+/// delegating all accounting to `inner`.
+struct TracksWhat {
+    inner: Arc<Capped>,
+    target: &'static str,
+    taken: Arc<AtomicU64>,
+}
+
+impl Source for TracksWhat {
+    fn take(&self, what: &'static str, bytes: u64) -> amphora_engine::Result<()> {
+        self.inner.take(what, bytes)?;
+        if what == self.target {
+            self.taken.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn give(&self, bytes: u64) {
+        self.inner.give(bytes);
+    }
+
+    fn room(&self) -> amphora_engine::Result<u64> {
+        self.inner.room()
+    }
+}
+
+/// Per-query non-vacuity for REAL `SUM`/`AVG` SIMD kernels (unfiltered and filtered) AND honest
+/// `simd_granules` / `simd_rows` accounting when `safe_int_bounds` fails on alternating `±2^62`
+/// across both SQLite 3.54.1 and PostgreSQL 19.0 and both `RealSums::Serial` and `RealSums::Exact`.
+#[test]
+fn simd_columnar_real_sum_avg_and_honest_overflow_fallback_accounting() {
+    for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
+        let int_ty = dialect.int_type();
+        let real_ty = dialect.real_type();
+
+        let (_db_col, col) = open_versioned(dialect, None);
+        let (_db_row, row) = open_versioned(dialect, None);
+        let ddl = format!(
+            "CREATE TABLE rf (id {int_ty} PRIMARY KEY, k {int_ty}, v {int_ty}, \
+             alt {int_ty}, r {real_ty})"
+        );
+        col.execute(format!("{ddl} COLUMNAR")).unwrap();
+        row.execute(&ddl).unwrap();
+
+        let fill = "INSERT INTO rf SELECT value, value, (value % 50) - 25, \
+            CASE WHEN value % 2 = 0 THEN 4611686018427387904 ELSE -4611686018427387904 END, \
+            CASE WHEN value % 19 = 0 THEN NULL ELSE ((value % 113) * 0.125) - 6.0 END \
+            FROM generate_series(1, 3000)";
+        col.execute(fill).unwrap();
+        row.execute(fill).unwrap();
+
+        // Warm the columnar copy so every subsequent query executes directly against it.
+        for _ in 0..3 {
+            let _ = query_exact(&col, "SELECT SUM(v) FROM rf", &[]).unwrap();
+        }
+        let st = col.versioned_storage().unwrap();
+
+        let real_queries = [
+            "SELECT SUM(r) FROM rf",
+            "SELECT AVG(r) FROM rf",
+            "SELECT SUM(r), AVG(r) FROM rf",
+            "SELECT SUM(r), AVG(r) FROM rf WHERE k BETWEEN 200 AND 2500",
+        ];
+
+        for mode in [RealSums::Serial, RealSums::Exact] {
+            col.set_real_sums(mode);
+            row.set_real_sums(mode);
+
+            // 1. REAL SUM/AVG queries must be served by the copy (copy delta == 1) and run
+            //    SIMD/hoisted REAL kernels (simd_granules delta > 0, simd_rows delta > 0).
+            for sql in real_queries {
+                let want = query_exact(&row, sql, &[]);
+                let before = st.copy_counts();
+                let got = query_exact(&col, sql, &[]);
+                let after = st.copy_counts();
+                assert_eq!(got, want, "{dialect:?} {mode:?}: {sql}");
+                assert_eq!(
+                    after.copy - before.copy,
+                    1,
+                    "{dialect:?} {mode:?} REAL query must execute on columnar copy: {sql} ({before:?} -> {after:?})"
+                );
+                assert!(
+                    after.simd_granules > before.simd_granules
+                        && after.simd_rows > before.simd_rows,
+                    "{dialect:?} {mode:?} REAL query must report non-zero SIMD execution: {sql} ({before:?} -> {after:?})"
+                );
+            }
+
+            // 2. Honest fallback accounting: alternating ±2^62 fails `safe_int_bounds`, falls
+            //    back per row, and MUST report simd_granules delta == 0 while still served by copy.
+            let alt_sql = "SELECT SUM(alt) FROM rf";
+            let want_alt = query_exact(&row, alt_sql, &[]);
+            let before_alt = st.copy_counts();
+            let got_alt = query_exact(&col, alt_sql, &[]);
+            let after_alt = st.copy_counts();
+            assert_eq!(got_alt, want_alt, "{dialect:?} {mode:?}: {alt_sql}");
+            assert_eq!(
+                after_alt.copy - before_alt.copy,
+                1,
+                "{dialect:?} {mode:?} SUM(alt) must still execute on copy: {before_alt:?} -> {after_alt:?}"
+            );
+            assert_eq!(
+                after_alt.simd_granules - before_alt.simd_granules,
+                0,
+                "{dialect:?} {mode:?} SUM(alt) over ±2^62 must report simd_granules delta == 0: {before_alt:?} -> {after_alt:?}"
+            );
+            assert_eq!(
+                after_alt.simd_rows - before_alt.simd_rows,
+                0,
+                "{dialect:?} {mode:?} SUM(alt) over ±2^62 must report simd_rows delta == 0: {before_alt:?} -> {after_alt:?}"
+            );
+
+            // 3. Bounded integer SUM(v) takes the 8-wide SIMD fast path and reports simd_granules > 0.
+            let v_sql = "SELECT SUM(v) FROM rf";
+            let want_v = query_exact(&row, v_sql, &[]);
+            let before_v = st.copy_counts();
+            let got_v = query_exact(&col, v_sql, &[]);
+            let after_v = st.copy_counts();
+            assert_eq!(got_v, want_v, "{dialect:?} {mode:?}: {v_sql}");
+            assert_eq!(after_v.copy - before_v.copy, 1);
+            assert!(
+                after_v.simd_granules > before_v.simd_granules
+                    && (after_v.simd_rows - before_v.simd_rows) >= 3000,
+                "{dialect:?} {mode:?} bounded SUM(v) must report SIMD execution: {before_v:?} -> {after_v:?}"
+            );
+        }
+    }
+}
+
 /// REV-W3-7A-R2 budget & counter polish:
 /// 1. `TableCopy::zone_maps` charges `ZONE_MAPS` to `room`; when `room` refuses `ZONE_MAPS`,
 ///    zone-map recording skips gracefully, increments `CopyCounts.zone_map_refusals`, keeps every
 ///    SQL answer identical to the row-table oracle, and leaks zero bytes on drop.
-/// 2. When `room` grants `ZONE_MAPS`, `meter.held` reflects the charge and returns to `0` when
-///    the table is dropped.
+/// 2. When `room` grants `ZONE_MAPS`, `ZONE_MAPS` bytes are actually charged to `room`,
+///    `meter.held` reflects the charge, and returns to `0` when the table is dropped.
 #[test]
 fn zone_maps_budget_charging_refusal_counter_and_drop_refund() {
     for dialect in [EngineDialect::Sqlite, EngineDialect::Postgres] {
@@ -757,9 +887,14 @@ fn zone_maps_budget_charging_refusal_counter_and_drop_refund() {
             "{dialect:?} refusing ZONE_MAPS must increment zone_map_refusals: {counts:?}"
         );
 
-        // Now verify granting ZONE_MAPS charges room and refunds cleanly on DROP TABLE.
+        // Now verify granting ZONE_MAPS actually charges ZONE_MAPS bytes and refunds cleanly on DROP TABLE.
         let cap2 = Arc::new(Capped::new(u64::MAX / 2));
-        let shared2: Arc<dyn Source> = cap2.clone();
+        let zm_taken = Arc::new(AtomicU64::new(0));
+        let shared2: Arc<dyn Source> = Arc::new(TracksWhat {
+            inner: cap2.clone(),
+            target: ZONE_MAPS,
+            taken: zm_taken.clone(),
+        });
         let (_db_ok, ok_conn) = open_versioned(dialect, Some(shared2));
         ok_conn.execute(format!("{ddl} COLUMNAR")).unwrap();
         ok_conn.execute(fill).unwrap();
@@ -768,6 +903,10 @@ fn zone_maps_budget_charging_refusal_counter_and_drop_refund() {
         }
         let st = ok_conn.versioned_storage().unwrap();
         assert_eq!(st.copy_counts().zone_map_refusals, 0);
+        assert!(
+            zm_taken.load(Ordering::Acquire) > 0,
+            "{dialect:?} expected non-zero ZONE_MAPS charge to Source::take"
+        );
         let held_before_drop = st.copy_meter().held;
         assert!(
             held_before_drop > 0,
