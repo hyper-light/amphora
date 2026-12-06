@@ -93,6 +93,7 @@ pub(crate) mod constraints;
 pub(crate) mod cost;
 pub(crate) mod cost_fit;
 mod cost_params;
+pub(crate) mod diamond;
 pub(crate) mod join;
 pub(crate) mod learned_costs;
 pub(crate) mod lift_common_subexpressions;
@@ -1474,13 +1475,17 @@ fn apply_select_table_plan(
     table_plan: Option<TableAccessPlan>,
     resolver: &Resolver,
 ) -> Result<()> {
-    let Some(table_plan) = table_plan else {
+    let Some(mut table_plan) = table_plan else {
         return Ok(());
     };
-    let (lip_params, lip_base_rows, lip_filtered_rows) = (
+    if table_plan.sort_eliminated && diamond::has_cyclic_candidate(plan, resolver) {
+        table_plan.sort_eliminated = false;
+    }
+    let (lip_params, lip_base_rows, lip_filtered_rows, dp_plan_cost) = (
         table_plan.params.clone(),
         table_plan.base_rows.clone(),
         table_plan.filtered_rows.clone(),
+        table_plan.join.cost.0,
     );
     let (join_order, loop_order) = apply_table_access_plan(
         resolver,
@@ -1509,21 +1514,48 @@ fn apply_select_table_plan(
             allow_build_materialization,
             params: &lip_params,
         });
+    plan.table_references.set_predicate_transfer(transfer_plan);
+    // Amphora (W3-6A): upgrade cyclic equi-join cores and multi-branch hash-join diamonds to the
+    // unified Diamond `Lookup`/`Expand` + Free Join Lazy `COLT` execution plan before finalizing
+    // binary build-input materialization.
+    let applied_diamond = diamond::apply_diamond_colt_plan(
+        plan,
+        resolver,
+        &lip_base_rows,
+        &lip_filtered_rows,
+        &lip_params,
+        dp_plan_cost,
+    )?;
     // When an inner hash-join build table receives an RPT+ lookahead filter, materialize its
     // filtered rowids so `star::emit_builds`/`star::emit_probes` prune rows BEFORE `HashBuild`.
-    if allow_build_materialization && !transfer_plan.is_empty() {
+    // Diamond/COLT plans probe RPT+ directly inside each build scan without ephemeral copies.
+    if !applied_diamond
+        && allow_build_materialization
+        && !plan.table_references.predicate_transfer().is_empty()
+    {
+        let probe_targets: Vec<bool> = (0..plan.table_references.joined_tables().len())
+            .map(|idx| {
+                plan.table_references
+                    .predicate_transfer()
+                    .probes_for(idx)
+                    .is_some()
+            })
+            .collect();
         for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
             if let Operation::HashJoin(ref mut hj) = joined_table.op {
                 if hj.join_type == HashJoinType::Inner
                     && !hj.materialize_build_input
-                    && transfer_plan.probes_for(hj.build_table_idx).is_some()
+                    && hj.diamond_plan.is_none()
+                    && probe_targets
+                        .get(hj.build_table_idx)
+                        .copied()
+                        .unwrap_or(false)
                 {
                     hj.materialize_build_input = true;
                 }
             }
         }
     }
-    plan.table_references.set_predicate_transfer(transfer_plan);
     Ok(())
 }
 
@@ -4216,6 +4248,11 @@ pub(crate) mod bushy_test_hook {
         pub(crate) static PIN_HASH_JOINS: Cell<u64> = const { Cell::new(0) };
     }
 
+    /// Whether a bushy-plan test hook is actively pinning the join order or split.
+    pub(crate) fn is_active() -> bool {
+        PIN.with(Cell::get) || SPLIT.with(|split| split.get().is_some())
+    }
+
     /// Whether the pinned plan's table at `position`, of `tables`, probes a hash join.
     pub(crate) fn hash_join_pinned_at(position: usize, tables: usize) -> bool {
         match PIN_HASH_JOINS.with(Cell::get) {
@@ -6296,6 +6333,7 @@ fn apply_table_access_plan(
                             .find(|(probe_position, _)| *probe_position == i)
                             .map(|(_, group)| group.clone())
                             .unwrap_or_default(),
+                        diamond_plan: None,
                     });
             }
             AccessMethodParams::IndexMethod {

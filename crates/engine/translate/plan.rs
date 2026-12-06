@@ -3044,6 +3044,73 @@ pub struct HashJoinOp {
     /// one of them. Empty for a left-deep plan, whose build input is the tables before the probe.
     /// The loops before the probe that aren't in the group stay loops of the main plan.
     pub build_group: crate::translate::planner::TableMask,
+    /// Amphora (W3-6A): unified Diamond-Hardened `Lookup`/`Expand` + Free Join Lazy `COLT`
+    /// multi-way plan when this hash join drives a cyclic or n:m diamond subgraph.
+    pub diamond_plan: Option<Box<DiamondColtPlan>>,
+}
+
+/// Equality-predicate reference binding one join attribute of a Diamond/COLT build table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiamondKeyRef {
+    /// Index into `SelectPlan::where_clause` of the equality predicate.
+    pub where_clause_idx: usize,
+    /// Side of the binary equality belonging to the build table (opposite side is the probe).
+    pub build_side: BinaryExprSide,
+}
+
+/// One build-side relation in a unified Diamond/COLT plan, built into its own `HashTable`.
+#[derive(Debug, Clone)]
+pub struct DiamondBuildTable {
+    /// Index into `TableReferences::joined_tables()`.
+    pub table_idx: usize,
+    /// Internal table reference ID (also used as its `hash_table_id`).
+    pub table_id: TableInternalId,
+    /// Top-level lookup keys indexed by this table's `HashTable`.
+    pub lookup_keys: Vec<DiamondKeyRef>,
+    /// Secondary join attributes stored in affinity-normalized payload slots for Lazy `COLT`.
+    pub colt_keys: Vec<DiamondKeyRef>,
+}
+
+/// One member of a multi-way `DiamondStep::ColtIntersect` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColtIntersectMember {
+    /// Index into `DiamondColtPlan::build_tables`.
+    pub build_idx: usize,
+    /// Index into `DiamondBuildTable::colt_keys`.
+    pub colt_key_slot: usize,
+}
+
+/// One ordered execution step driven by `DiamondColtPlan::driving_table_idx`.
+#[derive(Debug, Clone)]
+pub enum DiamondStep {
+    /// O(1) `HashLookup` returning a compact handle without expanding payload rows.
+    Lookup { build_idx: usize },
+    /// Iterates surviving matches of an already-looked-up build table via `HashExpand`.
+    Expand { build_idx: usize },
+    /// Worst-case-optimal multi-way intersection over `>= 2` already-looked-up build tables
+    /// sharing one unbound join variable via Free Join Lazy `COLT`.
+    ColtIntersect {
+        members: Vec<ColtIntersectMember>,
+        /// Representative `where_clause` index used to resolve comparison collation.
+        collation_term_idx: usize,
+    },
+}
+
+/// Unified Diamond-Hardened `Lookup`/`Expand` + Free Join Lazy `COLT` multi-way join plan.
+#[derive(Debug, Clone)]
+pub struct DiamondColtPlan {
+    /// Anchor/driving table scanned in the outer loop.
+    pub driving_table_idx: usize,
+    /// Build-side tables built once via `Insn::Once` before scanning `driving_table_idx`.
+    pub build_tables: Vec<DiamondBuildTable>,
+    /// Ordered sequence of hoisted `Lookup`, `Expand`, and `ColtIntersect` steps.
+    pub steps: Vec<DiamondStep>,
+    /// All `where_clause` indices satisfied by this plan (marked `consumed = true`).
+    pub consumed_terms: Vec<usize>,
+    /// Derived cost weights from `CostModelParams` for lazy COLT sub-index gating.
+    pub colt_cost: crate::vdbe::hash_table::ColtCostParams,
+    /// True when at least one `ColtIntersect` step is present (cyclic WCOJ).
+    pub has_colt_intersection: bool,
 }
 
 /// Distinguishes union (OR) from intersection (AND) operations for multi-index scans.

@@ -48,7 +48,8 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::group_table;
 use crate::vdbe::hash_table::{
-    table_share, HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert,
+    colt_init_iter, colt_step_iter, table_share, HashEntry, HashInsertResult, HashTable,
+    HashTableConfig, PendingHashInsert,
 };
 use crate::vdbe::insn::InsertFlags;
 use crate::vdbe::metrics::HashJoinMetrics;
@@ -21913,6 +21914,248 @@ pub fn op_hash_next(
     }
 }
 
+/// Write payload values from a hash entry into registers using checked indexing.
+fn write_hash_payload_checked(
+    registers: &mut [Register],
+    entry: &HashEntry,
+    payload_dest_reg: Option<usize>,
+    num_payload: usize,
+) -> Result<()> {
+    let Some(dest_reg) = payload_dest_reg else {
+        return Ok(());
+    };
+    for (i, value) in entry.payload_values.iter().take(num_payload).enumerate() {
+        let slot = dest_reg.checked_add(i).ok_or(LimboError::IntegerOverflow)?;
+        let reg = registers.get_mut(slot).ok_or_else(|| {
+            LimboError::InternalError("diamond/COLT payload register out of range".to_string())
+        })?;
+        reg.try_clone_value_from(value)?;
+    }
+    Ok(())
+}
+
+/// Amphora (W3-6A): Diamond-Hardened O(1) `HashLookup` returning a compact handle without
+/// expanding payload rows. Loads spilled partitions re-entrantly under tight `statement_memory`.
+pub fn op_hash_lookup(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    timed_run(
+        program,
+        pager,
+        crate::translate::optimizer::learned_costs::Work::HashProbe,
+        || hash_lookup_run(state, insn),
+    )
+}
+
+fn hash_lookup_run(state: &mut ProgramState, insn: &Insn) -> InsnResult {
+    load_insn!(HashLookup { data }, insn);
+    let Some(hash_table) = state.hash_tables.get_mut(&data.hash_table_id) else {
+        state.pc = data.target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    };
+    let keys_end = data
+        .key_start_reg
+        .checked_add(data.num_keys)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let key_slice = state
+        .registers
+        .get(data.key_start_reg..keys_end)
+        .ok_or_else(|| LimboError::InternalError("HashLookup key registers out of range".into()))?;
+    if key_slice
+        .iter()
+        .any(|reg| matches!(reg.get_value(), Value::Null))
+    {
+        state.pc = data.target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    }
+    let probe_keys = hash_table.probe_keys_from(key_slice.iter().map(Register::get_value))?;
+
+    let matched = if hash_table.has_spilled() {
+        let partition_idx = hash_table.partition_for_keys(&probe_keys)?;
+        if !hash_table.is_partition_loaded(partition_idx) {
+            match hash_table
+                .load_spilled_partition(partition_idx, Some(&mut state.metrics.hash_join))?
+            {
+                IOResult::Done(()) => {}
+                IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
+            }
+        }
+        hash_table
+            .lookup_partition(
+                partition_idx,
+                &probe_keys,
+                Some(&mut state.metrics.hash_join),
+            )?
+            .is_some()
+    } else {
+        hash_table
+            .lookup(probe_keys, Some(&mut state.metrics.hash_join))?
+            .is_some()
+    };
+
+    state.pc = if matched {
+        next_pc(state)?
+    } else {
+        data.target_pc.as_offset_int()
+    };
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Amphora (W3-6A): Diamond-Hardened `HashExpand` yielding one surviving match from an active
+/// lookup handle into rowid and payload registers.
+pub fn op_hash_expand(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(HashExpand { data }, insn);
+    let Some(hash_table) = state.hash_tables.get_mut(&data.hash_table_id) else {
+        state.pc = data.target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    };
+    match hash_table.expand_next()? {
+        Some(entry) => {
+            let dest = state.registers.get_mut(data.dest_reg).ok_or_else(|| {
+                LimboError::InternalError("HashExpand dest register out of range".to_string())
+            })?;
+            dest.set_int(entry.rowid);
+            write_hash_payload_checked(
+                &mut state.registers,
+                entry,
+                data.payload_dest_reg,
+                data.num_payload,
+            )?;
+            state.record_rows_read(1);
+            state.pc = next_pc(state)?;
+        }
+        None => {
+            state.pc = data.target_pc.as_offset_int();
+        }
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Amphora (W3-6A): Free Join Lazy `COLT` multi-way intersection setup. Picks the smallest
+/// matching bucket dynamically and lazily builds flat sub-indexes on peers within budget.
+pub fn op_hash_colt_intersect(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    pager: &Arc<Pager>,
+) -> InsnResult {
+    timed_run(
+        program,
+        pager,
+        crate::translate::optimizer::learned_costs::Work::HashProbe,
+        || hash_colt_intersect_run(state, insn),
+    )
+}
+
+fn hash_colt_intersect_run(state: &mut ProgramState, insn: &Insn) -> InsnResult {
+    load_insn!(HashColtIntersect { data }, insn);
+    let init = colt_init_iter(
+        &mut state.hash_tables,
+        &data.members,
+        data.collation,
+        data.cost,
+    )?;
+    match init {
+        Some((_driver_pos, rows_avoided, iter)) => {
+            if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                leader.record_colt_intersection(rows_avoided);
+                leader.set_colt_iter(iter);
+                state.pc = next_pc(state)?;
+            } else {
+                state.pc = data.target_pc.as_offset_int();
+            }
+        }
+        None => {
+            state.pc = data.target_pc.as_offset_int();
+        }
+    }
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Amphora (W3-6A): Advance an active Lazy `COLT` multi-way intersection and materialize all
+/// participating tables' rowids and payloads into their cached registers.
+pub fn op_hash_colt_next(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(HashColtNext { data }, insn);
+    let Some(mut iter) = state
+        .hash_tables
+        .get_mut(&data.leader_hash_table_id)
+        .and_then(HashTable::take_colt_iter)
+    else {
+        state.pc = data.target_pc.as_offset_int();
+        return Ok(InsnFunctionStepResult::Step);
+    };
+
+    let step_res = colt_step_iter(&state.hash_tables, &mut iter);
+    match step_res {
+        Ok(Some(matches)) => {
+            for m in &matches {
+                let Some(out) = data.outputs.get(m.member_pos) else {
+                    if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                        leader.set_colt_iter(iter);
+                    }
+                    return Err(LimboError::InternalError(
+                        "HashColtNext output slot out of range".to_string(),
+                    )
+                    .into());
+                };
+                let Some(entry) = state
+                    .hash_tables
+                    .get(&m.hash_table_id)
+                    .and_then(|ht| ht.get_entry_by_handle(m.handle, m.entry_idx))
+                else {
+                    if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                        leader.set_colt_iter(iter);
+                    }
+                    return Err(LimboError::InternalError(
+                        "HashColtNext matched entry missing".to_string(),
+                    )
+                    .into());
+                };
+                let dest = state.registers.get_mut(out.dest_reg).ok_or_else(|| {
+                    LimboError::InternalError("HashColtNext dest register out of range".to_string())
+                })?;
+                dest.set_int(entry.rowid);
+                write_hash_payload_checked(
+                    &mut state.registers,
+                    entry,
+                    out.payload_dest_reg,
+                    out.num_payload,
+                )?;
+            }
+            if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                leader.record_colt_row_yielded();
+                leader.set_colt_iter(iter);
+            }
+            state.record_rows_read(1);
+            state.pc = next_pc(state)?;
+            Ok(InsnFunctionStepResult::Step)
+        }
+        Ok(None) => {
+            state.pc = data.target_pc.as_offset_int();
+            Ok(InsnFunctionStepResult::Step)
+        }
+        Err(err) => {
+            if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                leader.set_colt_iter(iter);
+            }
+            Err(err.into())
+        }
+    }
+}
+
 pub fn op_hash_close(
     _program: &Program,
     state: &mut ProgramState,
@@ -21921,6 +22164,22 @@ pub fn op_hash_close(
 ) -> InsnResult {
     load_insn!(HashClose { hash_table_id }, insn);
     if let Some(mut hash_table) = state.hash_tables.remove(hash_table_id) {
+        let stats = hash_table.diamond_colt_stats();
+        if stats.lookup_calls > 0 || stats.colt_intersections > 0 {
+            tracing::debug!(
+                target: "amphora::diamond_colt",
+                event = "hash_table_close",
+                hash_table_id = *hash_table_id,
+                lookup_calls = stats.lookup_calls,
+                lookup_empty_short_circuits = stats.lookup_empty_short_circuits,
+                expand_rows = stats.expand_rows,
+                colt_intersections = stats.colt_intersections,
+                colt_trie_builds = stats.colt_trie_builds,
+                colt_rows_yielded = stats.colt_rows_yielded,
+                colt_rows_avoided = stats.colt_rows_avoided,
+                colt_mem_bytes = stats.colt_mem_bytes,
+            );
+        }
         hash_table.close();
     }
     state.pc += 1;

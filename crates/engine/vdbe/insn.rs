@@ -312,6 +312,57 @@ pub struct HashBuildData {
     pub merge: bool,
 }
 
+/// Amphora (W3-6A): boxed payload for [`Insn::HashLookup`].
+#[derive(Debug, Clone)]
+pub struct HashLookupData {
+    pub hash_table_id: usize,
+    pub key_start_reg: usize,
+    pub num_keys: usize,
+    /// Jump target when no build row matches (or any lookup key is NULL).
+    pub target_pc: BranchOffset,
+}
+
+/// Amphora (W3-6A): boxed payload for [`Insn::HashExpand`].
+#[derive(Debug, Clone)]
+pub struct HashExpandData {
+    pub hash_table_id: usize,
+    pub dest_reg: usize,
+    pub payload_dest_reg: Option<usize>,
+    pub num_payload: usize,
+    /// Jump target when the active lookup handle has no more matching rows.
+    pub target_pc: BranchOffset,
+}
+
+/// Amphora (W3-6A): boxed payload for [`Insn::HashColtIntersect`].
+#[derive(Debug, Clone)]
+pub struct HashColtIntersectData {
+    /// Leader table ID (`members[0].hash_table_id`) that hosts the active `ColtIntersectionIter`.
+    pub leader_hash_table_id: usize,
+    pub members: Box<[super::hash_table::ColtMemberSpec]>,
+    pub collation: CollationSeq,
+    pub cost: super::hash_table::ColtCostParams,
+    /// Jump target when any member has no active matches.
+    pub target_pc: BranchOffset,
+}
+
+/// Per-member output register target for [`Insn::HashColtNext`].
+#[derive(Debug, Clone, Copy)]
+pub struct HashColtOutput {
+    pub hash_table_id: usize,
+    pub dest_reg: usize,
+    pub payload_dest_reg: Option<usize>,
+    pub num_payload: usize,
+}
+
+/// Amphora (W3-6A): boxed payload for [`Insn::HashColtNext`].
+#[derive(Debug, Clone)]
+pub struct HashColtNextData {
+    pub leader_hash_table_id: usize,
+    pub outputs: Box<[HashColtOutput]>,
+    /// Jump target when the multi-way COLT intersection is exhausted.
+    pub target_pc: BranchOffset,
+}
+
 /// Amphora (PL.13): one adaptive join's switch (boxed to keep Insn small). The three weights are
 /// the learned costs' at prepare (`optimizer::learned_costs`), in rows' visits; `build_rows` the
 /// inner table's rows as the statistics count them.
@@ -2538,6 +2589,30 @@ pub enum Insn {
         num_payload: usize,
     },
 
+    /// Amphora (W3-6A): Diamond-Hardened O(1) lookup returning a compact handle without
+    /// expanding payload rows; jumps to `data.target_pc` on miss or NULL key.
+    HashLookup {
+        data: Box<HashLookupData>,
+    },
+
+    /// Amphora (W3-6A): Diamond-Hardened expand advancing an active lookup handle by one match
+    /// and materializing its rowid/payload registers; jumps to `data.target_pc` when exhausted.
+    HashExpand {
+        data: Box<HashExpandData>,
+    },
+
+    /// Amphora (W3-6A): Free Join Lazy `COLT` multi-way intersection setup over `>= 2`
+    /// active lookup handles; picks the smallest bucket dynamically and lazily sub-indexes peers.
+    HashColtIntersect {
+        data: Box<HashColtIntersectData>,
+    },
+
+    /// Amphora (W3-6A): Advance an active Lazy `COLT` intersection iterator and write all
+    /// participating tables' rowids and payload registers; jumps to `data.target_pc` when done.
+    HashColtNext {
+        data: Box<HashColtNextData>,
+    },
+
     /// Free hash table resources.
     /// Closes the hash table referenced by hash_table_id and releases memory.
     HashClose {
@@ -3024,6 +3099,10 @@ impl InsnVariants {
             InsnVariants::HashBuildFinalize => execute::op_hash_build_finalize,
             InsnVariants::HashProbe => execute::op_hash_probe,
             InsnVariants::HashNext => execute::op_hash_next,
+            InsnVariants::HashLookup => execute::op_hash_lookup,
+            InsnVariants::HashExpand => execute::op_hash_expand,
+            InsnVariants::HashColtIntersect => execute::op_hash_colt_intersect,
+            InsnVariants::HashColtNext => execute::op_hash_colt_next,
             InsnVariants::HashClose => execute::op_hash_close,
             InsnVariants::HashClear => execute::op_hash_clear,
             InsnVariants::HashMarkMatched => execute::op_hash_mark_matched,
