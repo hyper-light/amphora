@@ -2201,7 +2201,6 @@ fn w2_3a_r2_preallocate_materialized_physically_fills_sparse_holes_and_reopened_
             files.preallocate(redo, target).unwrap();
             files.sync(redo).unwrap();
         }
-        let path = dir.path().join("redo-0-0");
         let reopened = Files::open(dir.path(), 1).unwrap();
         assert_eq!(
             reopened.file_sync_state(redo).unwrap().materialized_len,
@@ -2214,10 +2213,10 @@ fn w2_3a_r2_preallocate_materialized_physically_fills_sparse_holes_and_reopened_
             target
         );
 
-        let meta = std::fs::metadata(&path).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(dir.path().join("redo-0-0")).unwrap();
             let allocated_bytes = meta.blocks().saturating_mul(512);
             assert!(
                 allocated_bytes >= target,
