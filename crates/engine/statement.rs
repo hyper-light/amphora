@@ -760,20 +760,24 @@ impl Statement {
         self.state.io_completions.take()
     }
 
+    /// How long a run may take: the statement's override, else the connection's (`0`: no limit).
+    fn query_timeout(&self) -> Option<Duration> {
+        match self.query_timeout_override {
+            Some(timeout_override) => timeout_override,
+            None => match self.program.connection.get_query_timeout_ms() {
+                0 => None,
+                millis => Some(Duration::from_millis(millis)),
+            },
+        }
+    }
+
     fn arm_query_timeout_if_needed(&mut self) {
         if !matches!(self.state.execution_state, ProgramExecutionState::Init)
             || self.state.query_deadline.is_some()
         {
             return;
         }
-        let timeout = match self.query_timeout_override {
-            Some(timeout_override) => timeout_override,
-            None => match self.program.connection.get_query_timeout_ms() {
-                0 => None,
-                millis => Some(Duration::from_millis(millis)),
-            },
-        };
-        let Some(timeout) = timeout else {
+        let Some(timeout) = self.query_timeout() else {
             return;
         };
         self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
@@ -965,7 +969,6 @@ impl Statement {
             || self.generic.is_some()
             || self.custom_run.is_some()
             || self.cost_sample.is_some()
-            || self.query_timeout_override.is_some()
             || self.program.reads_parameter_values
         {
             return Ok(None);
@@ -980,12 +983,22 @@ impl Statement {
             || conn.is_interrupted()
             || conn.has_progress_handler()
             || self.pager.read_ended()
-            || conn.get_query_timeout_ms() != 0
             || !self.program.prepare_context.matches_connection(conn)
             || self.statistics_moved()
             || self.state.db_mv_store(conn).is_some()
         {
             return Ok(None);
+        }
+        // The VDBE checks its deadline as its run arms it, before its first instruction, and not
+        // again within a lookup (one check per `MAX_CHECK_INTERVAL` instructions, no progress
+        // handler here), so the same check here keeps its outcome: a deadline reached by then is
+        // the VDBE's to interrupt.
+        if let Some(timeout) = self.query_timeout() {
+            let io = &self.pager.io;
+            let armed = io.current_time_monotonic();
+            if io.current_time_monotonic().duration_since(armed) >= timeout {
+                return Ok(None);
+            }
         }
         let rowid = match plan.key {
             RowidKeySource::Const(v) => v,

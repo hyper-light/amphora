@@ -302,6 +302,14 @@ impl Storage {
         self.db.newest()
     }
 
+    /// [`Storage::newest`] without the publish gate, so a read fence never waits on a writer:
+    /// never past a commit still publishing, never back, and behind `newest` only by
+    /// parallel-epoch commits no seal has folded in yet (`newest` folds them in).
+    #[inline]
+    pub fn latest_published(&self) -> Ts {
+        self.db.v.clock.latest_published()
+    }
+
     /// Highest commit timestamp guaranteed durable on disk (`F_FULLFSYNC`).
     #[inline]
     pub fn durable_published(&self) -> Ts {
@@ -1862,12 +1870,14 @@ impl Switch {
         Ok(true)
     }
 
-    /// Executes a single-table autocommit `FULL`-durability `SeekRowid` point lookup directly on
-    /// the versioned B-link tree under a pinned safe durable snapshot (`AC-NS.2.1`), invoking
-    /// `decode` on the validated record bytes when found and non-overflowing. Returns
-    /// [`FastRowidOutcome::Fallback`] whenever any precondition does not hold (active explicit
-    /// transaction, schema cookie mismatch, `synchronous != FULL`, unsafe SSI snapshot, overflow
-    /// row, or missing tree) so the caller runs standard VDBE with zero semantic divergence.
+    /// Executes a single-table autocommit `SeekRowid` point lookup directly on the versioned
+    /// B-link tree (`AC-NS.2.1`), invoking `decode` on the validated record bytes when found and
+    /// non-overflowing. It reads the snapshot the standard path's read would ([`Switch::cursor`]):
+    /// at `FULL`, a pinned safe durable snapshot; in the other modes, which never wait on
+    /// durability to read, every commit published now. Returns [`FastRowidOutcome::Fallback`]
+    /// whenever any precondition does not hold (active explicit transaction, schema cookie
+    /// mismatch, a `FULL` read that must wait on durability, unsafe SSI snapshot, overflow row, or
+    /// missing tree) so the caller runs standard VDBE with zero semantic divergence.
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
@@ -1877,8 +1887,11 @@ impl Switch {
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
-        if self.sync_mode() != SyncMode::Full
-            || self.owes.load(Ordering::Acquire) != 0
+        let durable_read = match self.sync_mode() {
+            SyncMode::Full => true,
+            SyncMode::Off | SyncMode::Deferred => false,
+        };
+        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
             || !self.storage.schema_cookie_matches(schema_cookie)
         {
             return Ok(FastRowidOutcome::Fallback);
@@ -1916,7 +1929,12 @@ impl Switch {
                 acquired
             }
         };
-        let Some(snap) = self.db.v.clock.pin_leased_durable_read_snapshot(slot)? else {
+        let pinned = if durable_read {
+            self.db.v.clock.pin_leased_durable_read_snapshot(slot)?
+        } else {
+            self.db.v.clock.pin_leased_latest_read_snapshot(slot)?
+        };
+        let Some(snap) = pinned else {
             return Ok(FastRowidOutcome::Fallback);
         };
 
@@ -1929,7 +1947,7 @@ impl Switch {
         }
         let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
 
-        let safe = !self.needs_latest_snapshot(snap.start, false)
+        let safe = !(durable_read && self.needs_latest_snapshot(snap.start, false))
             && (!is_ssi
                 || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
                     && self.db.v.clock.has_no_older_open_txn(snap.start)));

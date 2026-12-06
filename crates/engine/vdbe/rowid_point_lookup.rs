@@ -13,7 +13,7 @@ use crate::error::LimboError;
 use crate::translate::emitter::TransactionMode;
 use crate::types::ValueIterator;
 use crate::vdbe::builder::{CursorKey, CursorType};
-use crate::vdbe::execute::apply_column_default;
+use crate::vdbe::execute::{apply_column_default, apply_real_affinity};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, Register, ValueIteratorExt};
 use crate::{Result, Value, MAIN_DB_ID};
@@ -39,6 +39,9 @@ pub(crate) enum RowidOutputOp {
         dest: usize,
         default: Option<Value>,
     },
+    /// Applies a REAL column's affinity (`Insn::RealAffinity`) to `dest`, which the `Column`
+    /// before it wrote.
+    RealAffinity { dest: usize },
 }
 
 /// Verified bytecode plan for a single-table read-only `SeekRowid` point lookup.
@@ -308,6 +311,13 @@ impl RowidPointLookupPlan {
                         });
                     }
                 }
+                Insn::RealAffinity { register }
+                    if outputs.iter().any(
+                        |op| matches!(op, RowidOutputOp::Column { dest, .. } if dest == register),
+                    ) =>
+                {
+                    outputs.push(RowidOutputOp::RealAffinity { dest: *register });
+                }
                 Insn::ResultRow { start_reg, count } => {
                     pc = pc.checked_add(1)?;
                     break (*start_reg, *count);
@@ -329,7 +339,9 @@ impl RowidPointLookupPlan {
         let mut written = vec![false; count];
         for op in &outputs {
             let dest = match op {
-                RowidOutputOp::RowId { dest } | RowidOutputOp::Column { dest, .. } => *dest,
+                RowidOutputOp::RowId { dest }
+                | RowidOutputOp::Column { dest, .. }
+                | RowidOutputOp::RealAffinity { dest } => *dest,
             };
             let rel = dest.checked_sub(start_reg)?;
             let slot = written.get_mut(rel)?;
@@ -436,6 +448,14 @@ impl RowidPointLookupPlan {
                             apply_column_default(default, reg)?;
                         }
                     }
+                }
+                RowidOutputOp::RealAffinity { dest } => {
+                    let reg = registers.get_mut(*dest).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "rowid point lookup: affinity register out of range".into(),
+                        )
+                    })?;
+                    apply_real_affinity(reg);
                 }
             }
         }
