@@ -10645,12 +10645,19 @@ fn tree_seen_at(dropped_at: Ts, at: Option<Ts>) -> bool {
 /// it answers only while the catalog is unchanged, and only for the snapshots and writes the
 /// tree is there for (`AC-NS.2.5`).
 pub(crate) struct HeldTree {
+    id: u64,
     vtree: Arc<VTree>,
     catalog_epoch: u64,
     dropped_at: Ts,
 }
 
 impl HeldTree {
+    /// The tree's id.
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The tree for a reader on a snapshot started at `at`, or for a write with `None`, while
     /// `v`'s catalog is as it was when the handle was taken; otherwise none, and the holder goes
     /// through the catalog, which refuses a dropped tree.
@@ -10686,7 +10693,8 @@ impl DropReady<'_> {
     /// (`AC-NS.2.5`): the current state and every snapshot started at or past `at` are refused
     /// it, one started before still reads it, and its slot retires once the low watermark
     /// reaches `at`. Takes `pending_drops` alone, so it runs under the publish lock: nothing
-    /// holding `pending_drops` waits for that lock.
+    /// holding `pending_drops` waits for that lock. Refused (`no tree`) for a tree another drop
+    /// marked first, so a tree has at most one entry in `pending_drops`.
     pub(super) fn mark(self, at: Ts) -> Result<()> {
         if at == TREE_NOT_DROPPED {
             return Err(LimboError::IntegerOverflow);
@@ -10695,8 +10703,14 @@ impl DropReady<'_> {
         pending
             .try_reserve(1)
             .map_err(|_| LimboError::OutOfMemory)?;
-        self.entry.dropped_at.store(at, Ordering::Release);
+        self.entry
+            .dropped_at
+            .compare_exchange(TREE_NOT_DROPPED, at, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| no_tree(self.slot_id.saturating_sub(1)))?;
         pending.push((self.slot_id, at));
+        self.v
+            .pending_drop_count
+            .store(pending.len(), Ordering::Release);
         self.v.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -10887,6 +10901,9 @@ pub struct Versioned {
     /// at)`: retired once the low watermark reaches its drop. At most one entry per tree id:
     /// [`DropReady::mark`] pushes it for a tree [`Versioned::ready_drop`] found not dropped.
     pending_drops: Mutex<Vec<(u64, Ts)>>,
+    /// `pending_drops`' length, stored under its lock at each change: read without the lock by
+    /// collection's gates ([`Versioned::has_pending_drops`]).
+    pending_drop_count: AtomicUsize,
     /// Monotonic count of mutations to `trees`, bumped under `tree_ddl`.
     catalog_epoch: AtomicU64,
     validation: Validation,
@@ -10986,6 +11003,7 @@ impl Versioned {
             tree_slots: AtomicUsize::new(trees),
             tree_ddl: Mutex::new(()),
             pending_drops: Mutex::new(Vec::new()),
+            pending_drop_count: AtomicUsize::new(0),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -11074,6 +11092,7 @@ impl Versioned {
             tree_slots: AtomicUsize::new(roots.len()),
             tree_ddl: Mutex::new(()),
             pending_drops: Mutex::new(Vec::new()),
+            pending_drop_count: AtomicUsize::new(0),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -11105,6 +11124,8 @@ impl Versioned {
                     .trees
                     .drop_tree_advancing(slot_id, &self.clock.op_workers)?;
                 pending.swap_remove(i);
+                self.pending_drop_count
+                    .store(pending.len(), Ordering::Release);
                 if retired.is_none() {
                     return Err(no_tree(slot_id.saturating_sub(1)));
                 }
@@ -11478,6 +11499,7 @@ impl Versioned {
         }
         let vtree = entry.clone_arc().ok_or_else(|| no_tree(id))?;
         Ok(HeldTree {
+            id,
             vtree,
             catalog_epoch,
             dropped_at,
@@ -11569,6 +11591,13 @@ impl Versioned {
             entry,
             slot_id,
         })
+    }
+
+    /// Whether a dropped tree waits for the snapshots older than its drop to close before its
+    /// slot retires: collection runs for it though no row has versions (`AC-NS.2.5`).
+    #[inline]
+    pub(crate) fn has_pending_drops(&self) -> bool {
+        self.pending_drop_count.load(Ordering::Acquire) > 0
     }
 
     /// What follows tree `id`'s drop once its record is durable: its writers forgotten, and each

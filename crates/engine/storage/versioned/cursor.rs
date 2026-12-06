@@ -35,7 +35,7 @@ use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
 use super::version::{
-    no_tree, GetIntoCtx, GetIntoState, HeldTree, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree,
+    GetIntoCtx, GetIntoState, HeldTree, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree,
 };
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
@@ -715,8 +715,8 @@ impl VersionedCursor {
                 (snap, Some(txn))
             }
         };
-        if !self.vtree.serves(Some(snap.start)) {
-            return Err(no_tree(self.tree));
+        if self.vtree.current(&self.db.v, Some(snap.start)).is_none() {
+            self.vtree = self.db.v.tree_arc(self.tree, &snap)?;
         }
         self.snap = snap;
         self.txn = txn;
@@ -1901,18 +1901,8 @@ impl VersionedCursor {
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
-        if let Some(vt) = self.vtree.current(&self.db.v, None) {
-            if let Some(rowid) = table_rowid {
-                self.db.v.observe_rowid_on_vtree(txn, vt, rowid)?;
-            }
-            self.db
-                .put_on_vtree(vt, &mut self.d, txn, self.tree, key, value)?;
-        } else {
-            if let Some(rowid) = table_rowid {
-                self.db.v.observe_rowid_for_txn(txn, self.tree, rowid)?;
-            }
-            self.db.put(&mut self.d, txn, self.tree, key, value)?;
-        }
+        self.db
+            .put_on_vtree(&self.vtree, &mut self.d, txn, key, value, table_rowid)?;
         self.order.check()
     }
 
@@ -1972,9 +1962,6 @@ impl VersionedCursor {
         if self.order.index.is_some() {
             return Ok(false);
         }
-        let Some(vt) = self.vtree.current(&self.db.v, None).cloned() else {
-            return Ok(false);
-        };
         let key = rowid_key(rowid);
         let shared = self.txn()?;
         let mut guard = shared.lock();
@@ -1984,9 +1971,8 @@ impl VersionedCursor {
         }
         let inserted =
             self.db
-                .put_if_absent_on_vtree(&vt, &mut self.d, txn, self.tree, &key, value)?;
+                .put_if_absent_on_vtree(&self.vtree, &mut self.d, txn, &key, value, rowid)?;
         if inserted {
-            self.db.v.observe_rowid_on_vtree(txn, &vt, rowid)?;
             drop(guard);
             self.order.check()?;
             self.leave();
@@ -2610,12 +2596,15 @@ mod tests {
         record_of(&blob(rowid))
     }
 
-    /// Do: commit row 1 of table tree `a`, open transaction `t` and snapshot `old`, drop `a`,
-    /// open a writing cursor for `t` and a reading one on `old` (both older than the drop),
-    /// insert row 2 through the first, seek row 1 through the second, then rebind it, recycled,
-    /// to a snapshot opened after the drop and seek row 1 again. Expect: the insert refused `no
-    /// tree`, `old` finds row 1, the recycled cursor refused `no tree`: a cursor's kept tree
-    /// serves only the snapshots and writes the tree is there for (AC-NS.2.5).
+    /// Do: commit row 1 of table tree `a`, open transaction `t` and snapshot `old`, open a
+    /// writing cursor `pw` and a reading one `pr` before the drop, drop `a`, open a writing
+    /// cursor for `t` and a reading one on `old` (both older than the drop), insert row 2
+    /// through the first, seek row 1 through the second, then rebind it, recycled, to a snapshot
+    /// opened after the drop and seek row 1 again; insert row 3 through `pw`'s rowid fast path,
+    /// seek row 1 through `pr`, then rebind `pr`, recycled, to a snapshot opened after the drop.
+    /// Expect: each insert refused `no tree`, `old` and `pr` find row 1, each recycled cursor
+    /// refused `no tree`: a cursor's kept tree serves only the snapshots and writes the tree is
+    /// there for, whether the cursor was opened before the drop or after it (AC-NS.2.5).
     #[test]
     fn a_cursor_never_writes_a_dropped_tree_nor_reads_it_past_the_drop() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
@@ -2651,6 +2640,22 @@ mod tests {
         db.commit(txn, &mut d, db.lane(), true).unwrap();
         let t = Arc::new(Mutex::new(Some(db.begin().unwrap())));
         let old = db.snapshot().unwrap();
+        let mut pw = VersionedCursor::new(
+            db.clone(),
+            a,
+            order.clone(),
+            Access::Write(Arc::new(Mutex::new(Some(db.begin().unwrap())))),
+            pager.clone(),
+        )
+        .unwrap();
+        let mut pr = VersionedCursor::new(
+            db.clone(),
+            a,
+            order.clone(),
+            Access::Read(db.snapshot().unwrap()),
+            pager.clone(),
+        )
+        .unwrap();
         db.drop_tree(&mut d, a).unwrap();
         let mut w = VersionedCursor::new(
             db.clone(),
@@ -2676,6 +2681,20 @@ mod tests {
             .rebind(Access::Read(new))
             .and_then(|()| r.seek_rowid_exact(rowid_key(1)).map(|_| ()));
         assert!(no_tree(&recycled, a), "{recycled:?}");
+        let fast = pw
+            .insert_rowid_if_absent(3, record_of(&[3]).get_payload())
+            .map(|_| ());
+        assert!(matches!(
+            pr.seek_rowid_exact(rowid_key(1)).unwrap(),
+            SeekResult::Found
+        ));
+        pr.rebind_idle();
+        let recycled = pr.rebind(Access::Read(db.snapshot().unwrap()));
+        assert!(no_tree(&fast, a), "insert {fast:?}, rebind {recycled:?}");
+        assert!(
+            no_tree(&recycled, a),
+            "insert {fast:?}, rebind {recycled:?}"
+        );
     }
 
     /// Rows 1 to 8, each [`long`], and two cursors on their table in one transaction: `w`, which

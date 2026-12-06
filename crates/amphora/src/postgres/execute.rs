@@ -5466,14 +5466,15 @@ mod tests {
         }
     }
 
-    /// AC-PG.1.4 (REV-PG-W1B-R4B P1 #3): Do: in A, BEGIN SERIALIZABLE, read `u` and add a row of
-    /// `t`; in B, add a row of `u`, then drop `u`; in A, read `u` again and COMMIT; read `t`.
-    /// Expect: A's reads are its snapshot's row 1; its COMMIT holds, with its row there, or is
-    /// refused `40001` (B's READ COMMITTED insert keeps no reads, so SSI counts it a reader of
-    /// A's row), with its row gone; never `XX000`: a commit's validation finds the order of a
-    /// table it read that was dropped since.
+    /// AC-PG.1.4 (REV-PG-W1B-R4B P1 #3, REV-PG-W1B-R5): Do: in A, BEGIN SERIALIZABLE, read `u`
+    /// and add a row of `t`; in B, add a row of `u`, then drop `u`; in A, read `u` again and
+    /// COMMIT; read `t`. Expect: A's reads are its snapshot's row 1; its COMMIT is refused
+    /// `40001`, never `XX000`, and its row of `t` is gone: a writer whose catalog changed since
+    /// its start is refused at commit (`SchemaConflict`) before its reads are validated. SSI's
+    /// validation finding the order of a tree dropped since its read is the engine's
+    /// `ns2_5_ssi_validation_finds_the_order_of_a_tree_dropped_since_its_read`.
     #[test]
-    fn a_serializable_reader_of_a_table_dropped_beside_it_commits() {
+    fn a_serializable_writer_beside_a_dropped_table_it_read_is_refused_40001() {
         use super::super::session::Statements;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("validated.db");
@@ -5509,17 +5510,11 @@ mod tests {
             assert_eq!(run(&mut b, sql).1, none, "{sql}");
         }
         assert_eq!(run(&mut a, "SELECT a FROM u"), one);
-        let committed = run(&mut a, "COMMIT").1;
-        assert!(
-            committed.is_empty() || committed == ["40001"],
-            "{committed:?}"
+        assert_eq!(run(&mut a, "COMMIT").1, vec!["40001".to_owned()]);
+        assert_eq!(
+            run(&mut b, "SELECT a FROM t"),
+            (Vec::<Option<String>>::new(), none)
         );
-        let rows = if committed.is_empty() {
-            one
-        } else {
-            (Vec::new(), none)
-        };
-        assert_eq!(run(&mut b, "SELECT a FROM t"), rows);
     }
 
     /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's

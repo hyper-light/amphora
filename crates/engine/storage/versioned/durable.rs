@@ -39,8 +39,8 @@ use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFram
 use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
 use super::version::{
     contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, FastCommitOpts,
-    FastRedoPayload, Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, Ts, Txn,
-    TxnScratch, Versioned,
+    FastRedoPayload, HeldTree, Locked, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot,
+    Ts, Txn, TxnScratch, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1909,7 +1909,9 @@ impl Database {
                 lane = routed;
                 let ready = self.redo.ready_framed(routed, ts, &frame, payload)?;
                 self.redo.push_framed(ready)?;
-                logged(ts)
+                // The record is in the log: memory left short of it would disagree with what
+                // recovery replays, so the log takes no more records.
+                logged(ts).inspect_err(|e| self.redo.poison(e))
             },
         )?;
         drop(compressed);
@@ -2374,43 +2376,66 @@ impl Database {
         self.put_overflow_tail(d, txn, tree, key, before, chunks)
     }
 
-    /// Like [`Database::put`] using a caller-cached `&VTree` (validated against `catalog_epoch`),
-    /// avoiding redundant `TreeTable` lookup and `ArcSwap::load` on hot cursor inserts.
+    /// Like [`Database::put`] through a cursor's kept tree, `table_rowid` observed by the tree's
+    /// rowid allocator first: the kept tree is used while it is current
+    /// ([`HeldTree::current`]), read under the gate, so a drop, which takes the gate exclusive,
+    /// is wholly before or wholly after the write; otherwise the tree as the catalog has it now,
+    /// refused (`no tree`) once dropped (`AC-NS.2.5`).
     pub(super) fn put_on_vtree(
         &self,
-        vt: &super::version::VTree,
+        held: &HeldTree,
         d: &mut Descender,
         txn: &mut Txn,
-        tree: u64,
         key: &[u8],
         value: &[u8],
+        table_rowid: Option<i64>,
     ) -> Result<Option<Vec<u8>>> {
-        let tree = self.user_tree(tree)?;
+        let tree = self.user_tree(held.id())?;
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
-        let before = vt.put(&self.v.pool, d, &self.v.clock, txn, key, head)?;
+        let mut put = |vt: &VTree| {
+            if let Some(rowid) = table_rowid {
+                self.v.observe_rowid_on_vtree(txn, vt, rowid)?;
+            }
+            vt.put(&self.v.pool, d, &self.v.clock, txn, key, head)
+        };
+        let before = match held.current(&self.v, None) {
+            Some(vt) => put(vt)?,
+            None => self.v.with_tree(tree, put)?,
+        };
         self.put_overflow_tail(d, txn, tree, key, before, chunks)
     }
 
-    /// Single-descent `NotExists + Put` for inline (non-overflow) rows on a cached `VTree`,
-    /// holding `gate.read()` identically to [`Database::put_on_vtree`].
+    /// Single-descent `NotExists + Put` of an inline (non-overflow) table row under `rowid`,
+    /// through a cursor's kept tree as [`Database::put_on_vtree`] uses it: whether it was put,
+    /// the rowid then observed by the tree's rowid allocator.
     pub(super) fn put_if_absent_on_vtree(
         &self,
-        vt: &super::version::VTree,
+        held: &HeldTree,
         d: &mut Descender,
         txn: &mut Txn,
-        tree: u64,
         key: &[u8],
         value: &[u8],
+        rowid: i64,
     ) -> Result<bool> {
-        let _tree = self.user_tree(tree)?;
+        let tree = self.user_tree(held.id())?;
         let (head, chunks) = overflow::split(key, value)?;
         if !chunks.is_empty() {
             return Ok(false);
         }
         let _changing = self.gate.read();
         self.v.attach_trees(txn);
-        vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)
+        let mut put = |vt: &VTree| {
+            let inserted = vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)?;
+            if inserted {
+                self.v.observe_rowid_on_vtree(txn, vt, rowid)?;
+            }
+            Ok(inserted)
+        };
+        match held.current(&self.v, None) {
+            Some(vt) => put(vt),
+            None => self.v.with_tree(tree, put),
+        }
     }
 
     fn put_overflow_tail(
@@ -3152,7 +3177,9 @@ impl Database {
                             }
                         }
                     }
-                    if (run_collect || ran_checkpoint) && db.v.versioned_rows() > 0 {
+                    if (run_collect || ran_checkpoint)
+                        && (db.v.versioned_rows() > 0 || db.v.has_pending_drops())
+                    {
                         db.collect_if_idle(&mut bg_descender);
                     }
                     drop(db);
@@ -3601,7 +3628,8 @@ impl Database {
         }
         let owed = c.peek_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if owed == 0 || owed < kept || self.v.versioned_rows() == 0 {
+        if !self.v.has_pending_drops() && (owed == 0 || owed < kept || self.v.versioned_rows() == 0)
+        {
             return;
         }
         bg.wake_collect();
@@ -3617,7 +3645,7 @@ impl Database {
         }
         let owed = c.drain_all_owed();
         let kept = c.kept.load(Ordering::Acquire);
-        if owed == 0 || owed < kept {
+        if (owed == 0 || owed < kept) && !self.v.has_pending_drops() {
             if owed > 0 {
                 c.owed.fetch_add(owed, Ordering::AcqRel);
             }
@@ -3764,7 +3792,7 @@ impl Database {
     /// published snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
         let _ = self.flush_durable_through(ts)?;
-        if self.v.versioned_rows() > 0
+        if (self.v.versioned_rows() > 0 || self.v.has_pending_drops())
             && self.v.clock.durable_published() >= self.v.clock.published()
         {
             self.collection.kept.store(0, Ordering::Release);
@@ -7930,10 +7958,9 @@ mod seal_settlement_tests {
             let mut d = Descender::new();
             let tree = db.user_tree(0).unwrap();
             let mut dropped = db.begin().unwrap();
-            let inserted =
-                db.v.with_tree(tree, |vt| {
-                    db.put_if_absent_on_vtree(vt, &mut d, &mut dropped, 0, b"K", b"dropped")
-                })
+            let held = db.v.tree_arc(tree, &dropped.snapshot()).unwrap();
+            let inserted = db
+                .put_if_absent_on_vtree(&held, &mut d, &mut dropped, b"K", b"dropped", 0)
                 .unwrap();
             assert!(inserted);
             drop(dropped);
@@ -7961,10 +7988,9 @@ mod seal_settlement_tests {
             let mut d = Descender::new();
             let tree = db.user_tree(0).unwrap();
             let mut dropped = db.begin().unwrap();
-            let inserted =
-                db.v.with_tree(tree, |vt| {
-                    db.put_if_absent_on_vtree(vt, &mut d, &mut dropped, 0, b"K", b"dropped")
-                })
+            let held = db.v.tree_arc(tree, &dropped.snapshot()).unwrap();
+            let inserted = db
+                .put_if_absent_on_vtree(&held, &mut d, &mut dropped, b"K", b"dropped", 0)
                 .unwrap();
             assert!(inserted);
             drop(dropped);
