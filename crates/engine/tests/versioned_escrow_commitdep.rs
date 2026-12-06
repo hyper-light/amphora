@@ -54,6 +54,7 @@ fn the_tpcb_branch_update_is_an_escrow_delta() {
     assert_eq!(
         classify_escrow_update(
             "bbalance",
+            "bid",
             &value,
             &[Guard::Where(&predicate)],
             &params(&[-4321, 7])
@@ -77,6 +78,7 @@ fn an_equality_in_a_check_is_never_a_key() {
     assert_eq!(
         classify_escrow_update(
             "bbalance",
+            "bid",
             &value,
             &[Guard::Where(&where_clause), Guard::Check(&check)],
             &params(&[])
@@ -87,6 +89,7 @@ fn an_equality_in_a_check_is_never_a_key() {
     assert_eq!(
         classify_escrow_update(
             "bbalance",
+            "bid",
             &value,
             &[Guard::Where(&where_clause), Guard::Check(&bounded_check)],
             &params(&[])
@@ -109,6 +112,7 @@ fn a_second_equality_in_the_where_is_refused() {
         assert_eq!(
             classify_escrow_update(
                 "bbalance",
+                "bid",
                 &value,
                 &[Guard::Where(&predicate)],
                 &params(&[3])
@@ -117,6 +121,68 @@ fn a_second_equality_in_the_where_is_refused() {
             "{sql}"
         );
     }
+}
+
+/// The row is looked up by its primary key `bid`: an equality on any other column (`status`, or
+/// the updated column itself) is a predicate the delta would never test. Expect each refused, and
+/// the key's own equality, either side, admitted.
+#[test]
+fn only_the_primary_keys_equality_is_a_key() {
+    for sql in [
+        "UPDATE pgbench_branches SET bbalance = bbalance + 1 WHERE status = 1",
+        "UPDATE pgbench_branches SET bbalance = bbalance + 1 WHERE tid = ?",
+        "UPDATE pgbench_branches SET bbalance = bbalance + 1 WHERE 1 = filler",
+    ] {
+        let (value, predicate) = parse_update(sql);
+        let predicate = predicate.unwrap();
+        assert_eq!(
+            classify_escrow_update(
+                "bbalance",
+                "bid",
+                &value,
+                &[Guard::Where(&predicate)],
+                &params(&[3])
+            ),
+            None,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "UPDATE pgbench_branches SET bbalance = bbalance + 1 WHERE bid = ?",
+        "UPDATE pgbench_branches SET bbalance = bbalance + 1 WHERE ? = BID",
+    ] {
+        let (value, predicate) = parse_update(sql);
+        let predicate = predicate.unwrap();
+        assert_eq!(
+            classify_escrow_update(
+                "bbalance",
+                "bid",
+                &value,
+                &[Guard::Where(&predicate)],
+                &params(&[3])
+            ),
+            Some(EscrowDelta {
+                delta: 1,
+                min_bound: None,
+                max_bound: None
+            }),
+            "{sql}"
+        );
+    }
+    let (value, predicate) =
+        parse_update("UPDATE pgbench_branches SET bid = bid + 1 WHERE bid = 1");
+    let predicate = predicate.unwrap();
+    assert_eq!(
+        classify_escrow_update(
+            "bid",
+            "bid",
+            &value,
+            &[Guard::Where(&predicate)],
+            &params(&[])
+        ),
+        None,
+        "an update of the key moves the row"
+    );
 }
 
 /// An `int4` column's escrow: reservations that could carry it past `i32::MAX` or below

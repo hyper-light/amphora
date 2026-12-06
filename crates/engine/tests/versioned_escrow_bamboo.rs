@@ -658,7 +658,7 @@ fn params(values: &[i64]) -> impl Fn(NonZeroU32) -> Option<i64> + '_ {
 fn classify_where(sql: &str, column: &str, values: &[i64]) -> Option<EscrowDelta> {
     let (value, predicate) = parse_update(sql);
     let guards: Vec<Guard<'_>> = predicate.iter().map(Guard::Where).collect();
-    classify_escrow_update(column, &value, &guards, &params(values))
+    classify_escrow_update(column, "id", &value, &guards, &params(values))
 }
 
 /// The classifier recognizes commutative `col = col ± d` updates from parsed SQL, turns `WHERE`
@@ -715,7 +715,7 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
     let predicate = predicate.unwrap();
     let no_params = params(&[]);
     assert_eq!(
-        classify_escrow_update("bal", &value, &[Guard::Check(&predicate)], &no_params),
+        classify_escrow_update("bal", "id", &value, &[Guard::Check(&predicate)], &no_params),
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(0),
@@ -723,7 +723,7 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         })
     );
     assert_eq!(
-        classify_escrow_update("bal", &value, &[Guard::Where(&predicate)], &no_params),
+        classify_escrow_update("bal", "id", &value, &[Guard::Where(&predicate)], &no_params),
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(-10),

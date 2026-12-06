@@ -235,6 +235,15 @@ a commit is durable when a flush that began after its record was appended ends, 
 flusher works today (store.md, decisions 2 and 8). Uncommitted changes are never logged and never
 written to the data file (decision 7), so recovery redoes and never undoes.
 
+An async caller waits for its commit with a waker (`Database::register_durable_waker`). The
+registration first raises the flush the flusher owes to the commit, then adds the waker to its
+shard (or lowers the timestamp of an entry whose waker it shares). Under the shard's lock it
+re-checks the durable watermark and the redo log's health. Only `Ok(false)` leaves the waker
+registered, to be woken by the flush that covers the commit or by a failed flush. `Ok(true)` (the
+commit became durable meanwhile) and `Err` (a flush failed) take back what the call added, so a
+caller that does not wait never pins a waker (`T-T1.3.1`,
+`a_registration_whose_recheck_finds_its_commit_durable_leaves_no_waker`).
+
 **Why.** Logging rows instead of pages cuts the log by what a page is to a row (4 KiB against the
 ~600 bytes of an `items` row, and far more for index entries), and logging at commit means aborted
 work costs no I/O.

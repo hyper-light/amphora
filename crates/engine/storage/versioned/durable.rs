@@ -977,6 +977,21 @@ impl WakerShard {
 #[derive(Default)]
 struct FlusherWork {
     stop: bool,
+    /// Tests hold the flusher at the top of its loop while this is set.
+    #[cfg(test)]
+    held: bool,
+    /// The flusher is parked by `held`.
+    #[cfg(test)]
+    parked: bool,
+}
+
+/// How to take back one registration, should its re-check find it need not wait.
+#[derive(Clone, Copy)]
+enum Undo {
+    /// It pushed the shard's last entry.
+    Pop,
+    /// It lowered the entry at `at`, a waker it shares, from `ts`.
+    Restore { at: usize, ts: Ts },
 }
 
 /// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
@@ -1015,6 +1030,10 @@ struct DurableFlusher {
     work_cv: parking_lot::Condvar,
     done_cv: parking_lot::Condvar,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Tests run this once inside [`DurableFlusher::register_waker`], between its first check
+    /// and its push: the window in which a flush or a poison lands unseen by the first check.
+    #[cfg(test)]
+    before_push: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DurableFlusher {
@@ -1036,6 +1055,8 @@ impl DurableFlusher {
             work_cv: parking_lot::Condvar::new(),
             done_cv: parking_lot::Condvar::new(),
             handle: Mutex::new(None),
+            #[cfg(test)]
+            before_push: parking_lot::Mutex::new(None),
         });
         let worker_flusher = Arc::clone(&flusher);
         let weak_db = Arc::downgrade(db);
@@ -1148,32 +1169,79 @@ impl DurableFlusher {
         }
     }
 
+    /// Registers `waker` to be woken once `ts` is durable or a flush fails. Only `Ok(false)`
+    /// leaves it registered: a return of `Ok(true)` or `Err` takes back what this call added,
+    /// so a caller that does not wait never pins a clone of its waker.
     fn register_waker(&self, db: &Database, ts: Ts, waker: &Waker) -> Result<bool> {
         if db.v.clock.durable_published() >= ts {
             return Ok(true);
         }
         self.current_error(&db.redo)?;
         self.requested.fetch_max(ts, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(hook) = self.before_push.lock().take() {
+            hook();
+        }
         let idx = self.waker_shard_idx(waker);
-        if let Some(shard) = self.waker_shards.get(idx) {
-            let mut list = shard.wakers.lock();
-            if let Some((existing_ts, _)) = list.iter_mut().find(|(_, w)| w.will_wake(waker)) {
-                if ts < *existing_ts {
-                    *existing_ts = ts;
-                }
-            } else {
-                list.push((ts, waker.clone()));
+        let shard = self.waker_shards.get(idx).ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "versioned storage: waker shard {idx} of {}",
+                self.waker_shards.len()
+            ))
+        })?;
+        let mut list = shard.wakers.lock();
+        let undo = match list.iter().position(|(_, w)| w.will_wake(waker)) {
+            Some(at) => {
+                let entry = list.get_mut(at).ok_or(LimboError::IntegerOverflow)?;
+                let before = entry.0;
+                entry.0 = before.min(ts);
+                Undo::Restore { at, ts: before }
             }
-            shard.has_waiters.store(true, Ordering::SeqCst);
+            None => {
+                list.push((ts, waker.clone()));
+                Undo::Pop
+            }
+        };
+        shard.has_waiters.store(true, Ordering::SeqCst);
+        // Dekker re-check, after the registration is visible: a flush that published `ts` before
+        // it is seen here; one after it finds the entry. Under the shard lock, so taking the
+        // entry back races no flusher drain.
+        let settled = if db.v.clock.durable_published() >= ts {
+            Ok(true)
+        } else {
+            self.current_error(&db.redo).map(|()| false)
+        };
+        if matches!(settled, Ok(false)) {
+            drop(list);
+            self.kick_if_sleeping();
+            return settled;
         }
-        self.kick_if_sleeping();
-        // Dekker re-check after registration closes the race where the flusher completed `ts`
-        // right before we inserted into the shard.
-        if db.v.clock.durable_published() >= ts {
-            return Ok(true);
+        match undo {
+            Undo::Pop => {
+                list.pop();
+            }
+            Undo::Restore { at, ts } => {
+                if let Some(entry) = list.get_mut(at) {
+                    entry.0 = ts;
+                }
+            }
         }
-        self.current_error(&db.redo)?;
-        Ok(false)
+        if list.is_empty() {
+            shard.has_waiters.store(false, Ordering::Release);
+        }
+        settled
+    }
+
+    /// Parks the flusher while a test holds it.
+    #[cfg(test)]
+    fn park_while_held(&self) {
+        let mut work = self.work.lock();
+        while work.held && !work.stop {
+            work.parked = true;
+            self.done_cv.notify_all();
+            self.work_cv.wait(&mut work);
+        }
+        work.parked = false;
     }
 
     fn wait_blocking(&self, db: &Database, ts: Ts) -> Result<()> {
@@ -1215,6 +1283,8 @@ impl DurableFlusher {
 
     fn run_loop(&self, weak_db: &Weak<Database>) {
         loop {
+            #[cfg(test)]
+            self.park_while_held();
             let Some(db) = weak_db.upgrade() else {
                 break;
             };
@@ -7899,6 +7969,272 @@ mod tests {
             "a waiter for the newest OFF commit took one flush"
         );
         assert!(db.v.clock.durable_published() >= newest_off);
+    }
+
+    /// Counts its wakes and lets a test wait for the next one.
+    #[derive(Default)]
+    struct Signal {
+        woken: parking_lot::Mutex<u32>,
+        cv: parking_lot::Condvar,
+    }
+
+    impl std::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.woken.lock() += 1;
+            self.cv.notify_all();
+        }
+    }
+
+    impl Signal {
+        fn woken(&self) -> u32 {
+            *self.woken.lock()
+        }
+
+        fn wait_for(&self, wakes: u32) {
+            let mut woken = self.woken.lock();
+            while *woken < wakes {
+                self.cv.wait(&mut woken);
+            }
+        }
+    }
+
+    /// The flusher, started and parked at the top of its loop: nothing flushes or wakes until
+    /// [`release_flusher`].
+    fn held_flusher(db: &Arc<Database>) -> Arc<DurableFlusher> {
+        let flusher = Arc::clone(db.durable_flusher());
+        let mut work = flusher.work.lock();
+        work.held = true;
+        flusher.work_cv.notify_all();
+        while !work.parked {
+            flusher.done_cv.wait(&mut work);
+        }
+        drop(work);
+        flusher
+    }
+
+    fn release_flusher(flusher: &DurableFlusher) {
+        flusher.work.lock().held = false;
+        flusher.work_cv.notify_all();
+    }
+
+    /// Wakers registered in every shard.
+    fn registered_wakers(flusher: &DurableFlusher) -> usize {
+        flusher
+            .waker_shards
+            .iter()
+            .map(|shard| shard.wakers.lock().len())
+            .sum()
+    }
+
+    /// One row committed to tree 0 without waiting for durability: its timestamp.
+    fn commit_row(db: &Database, key: &[u8]) -> Ts {
+        let mut d = Descender::new();
+        let mut t = db.begin().unwrap();
+        db.put(&mut d, &mut t, 0, key, b"v").unwrap();
+        db.commit(t, &mut d, db.lane(), false).unwrap()
+    }
+
+    /// One row committed to tree 0 that nobody asked to make durable: its timestamp.
+    fn undurable_commit(db: &Database, key: &[u8]) -> Ts {
+        let ts = commit_row(db, key);
+        assert!(db.v.clock.durable_published() < ts);
+        ts
+    }
+
+    /// T-T1.3.1: 32 threads each commit 16 rows without durability and wait for each with a
+    /// waker of their own, racing one another's flushes and the running flusher. Expect every
+    /// `Ok(false)` woken, every commit durable once its waiter goes on, and no waker left.
+    #[test]
+    fn racing_registrations_lose_no_wakeup_and_leave_no_waker() {
+        let disk = Arc::new(Simulated::new(5, 2).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = Arc::clone(db.durable_flusher());
+        let threads: Vec<_> = (0..32u8)
+            .map(|thread| {
+                let db = Arc::clone(&db);
+                std::thread::spawn(move || {
+                    let mut waited = 0u32;
+                    for round in 0..16u8 {
+                        let ts = commit_row(&db, &[thread, round]);
+                        let signal = Arc::new(Signal::default());
+                        let waker = Waker::from(Arc::clone(&signal));
+                        let registered = !db.register_durable_waker(ts, &waker).unwrap();
+                        if registered {
+                            signal.wait_for(1);
+                            waited += 1;
+                        }
+                        assert!(db.v.clock.durable_published() >= ts);
+                        assert_eq!(signal.woken(), u32::from(registered));
+                    }
+                    waited
+                })
+            })
+            .collect();
+        let waited: u32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        assert!(
+            waited > 0,
+            "no registration ever waited: the race was not run"
+        );
+        assert_eq!(registered_wakers(&flusher), 0);
+    }
+
+    /// T-T1.3.1: hold the flusher, commit without durability, register a waker for it. Expect
+    /// `Ok(false)` and the waker kept; on release, one wake, the commit durable and no waker left.
+    #[test]
+    fn a_waker_registered_while_the_flusher_is_held_is_woken_once_on_release() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let ts = undurable_commit(&db, b"k");
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+
+        assert!(!db.register_durable_waker(ts, &waker).unwrap());
+        assert_eq!(registered_wakers(&flusher), 1);
+        assert_eq!(signal.woken(), 0, "woken while the flusher was held");
+
+        release_flusher(&flusher);
+        signal.wait_for(1);
+        assert!(db.v.clock.durable_published() >= ts);
+        assert_eq!(registered_wakers(&flusher), 0);
+        assert!(db.register_durable_waker(ts, &waker).unwrap());
+        assert_eq!(registered_wakers(&flusher), 0);
+        assert_eq!(signal.woken(), 1);
+    }
+
+    /// T-T1.3.1: the commit becomes durable between the registration's first check and its push
+    /// (the Dekker re-check's window), with the flusher held so nothing drains the shard. Expect
+    /// `Ok(true)` and no waker left registered or woken.
+    #[test]
+    fn a_registration_whose_recheck_finds_its_commit_durable_leaves_no_waker() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let ts = undurable_commit(&db, b"k");
+        let flushing = Arc::clone(&db);
+        *flusher.before_push.lock() = Some(Box::new(move || {
+            flushing.flush_durable_through(ts).unwrap();
+        }));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+
+        assert!(db.register_durable_waker(ts, &waker).unwrap());
+        assert_eq!(
+            registered_wakers(&flusher),
+            0,
+            "a waker pinned past Ok(true)"
+        );
+        assert!(flusher
+            .waker_shards
+            .iter()
+            .all(|shard| !shard.has_waiters.load(Ordering::SeqCst)));
+        release_flusher(&flusher);
+        assert_eq!(signal.woken(), 0);
+    }
+
+    /// T-T1.3.1: a waker shared with a statement already waiting for a later commit is lowered by
+    /// a registration whose re-check then finds its own commit durable. Expect the shared entry
+    /// back at the later commit, kept, and woken once that commit is durable.
+    #[test]
+    fn a_shared_waker_lowered_by_a_registration_that_need_not_wait_is_restored() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let early = undurable_commit(&db, b"a");
+        let late = undurable_commit(&db, b"b");
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+        assert!(!db.register_durable_waker(late, &waker).unwrap());
+        let flushing = Arc::clone(&db);
+        *flusher.before_push.lock() = Some(Box::new(move || {
+            flushing.flush_durable_through(early).unwrap();
+        }));
+
+        assert!(db.register_durable_waker(early, &waker).unwrap());
+        let kept: Vec<Ts> = flusher
+            .waker_shards
+            .iter()
+            .flat_map(|shard| {
+                shard
+                    .wakers
+                    .lock()
+                    .iter()
+                    .map(|(ts, _)| *ts)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(kept, vec![late]);
+
+        release_flusher(&flusher);
+        signal.wait_for(1);
+        assert!(db.v.clock.durable_published() >= late);
+        assert_eq!(registered_wakers(&flusher), 0);
+    }
+
+    /// T-T1.3.1: the redo log is poisoned between the registration's first check and its push,
+    /// with the flusher held. Expect the poison's typed I/O error and no waker left registered.
+    #[test]
+    fn a_registration_whose_recheck_finds_the_log_poisoned_leaves_no_waker() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk, 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let ts = undurable_commit(&db, b"k");
+        let poisoning = Arc::clone(&db);
+        *flusher.before_push.lock() = Some(Box::new(move || {
+            poisoning.redo.poison(&LimboError::CompletionError(
+                crate::error::CompletionError::IOError(std::io::ErrorKind::Other, "held flush"),
+            ));
+        }));
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+
+        let got = db.register_durable_waker(ts, &waker);
+        assert!(
+            matches!(
+                got,
+                Err(LimboError::CompletionError(
+                    crate::error::CompletionError::IOError(std::io::ErrorKind::Other, "held flush")
+                ))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(registered_wakers(&flusher), 0, "a waker pinned past Err");
+        release_flusher(&flusher);
+    }
+
+    /// T-T1.3.1: a waker waits on a held flusher; the disk's sync barrier is armed to fail and
+    /// the flusher released. Expect the waker woken once, none left registered, and the next
+    /// registration refused with the disk's typed I/O error, leaving none registered.
+    #[test]
+    fn a_flush_failing_under_a_waiter_wakes_it_and_refuses_the_next_registration() {
+        let disk = Arc::new(Simulated::new(5, 1).unwrap());
+        let db = Arc::new(Database::open(disk.clone(), 2_000, 1, cmp).unwrap());
+        let flusher = held_flusher(&db);
+        let ts = undurable_commit(&db, b"k");
+        let signal = Arc::new(Signal::default());
+        let waker = Waker::from(Arc::clone(&signal));
+        assert!(!db.register_durable_waker(ts, &waker).unwrap());
+
+        disk.inject_fault_after(
+            0,
+            crate::storage::versioned::io_ring::FaultStage::SyncBarrier,
+        );
+        release_flusher(&flusher);
+        signal.wait_for(1);
+        assert!(db.v.clock.durable_published() < ts);
+        assert_eq!(registered_wakers(&flusher), 0);
+
+        let again = db.register_durable_waker(ts, &waker);
+        assert!(
+            matches!(again, Err(LimboError::CompletionError(_))),
+            "{again:?}"
+        );
+        assert_eq!(registered_wakers(&flusher), 0);
+        assert_eq!(signal.woken(), 1);
     }
 }
 

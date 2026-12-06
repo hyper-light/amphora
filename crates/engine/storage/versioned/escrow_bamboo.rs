@@ -377,16 +377,20 @@ pub enum Guard<'e> {
 ///
 /// Every `AND` term of every guard must be a bound on the column (`column [+-] k` compared by
 /// `>=`, `>`, `<=` or `<` with an integer, either side), save one term of the `WHERE`: an
-/// equality of another column with an integer, the row's key lookup, whose column the caller
-/// checks is the primary key it looks the row up by. Any other term (a second equality, which
-/// would be a predicate the delta never tests, or an equality in a `CHECK`, which constrains the
-/// row) returns `None`, and the update runs as a read-modify-write.
+/// equality of `key_column`, the primary key the caller looks the row up by, with an integer.
+/// Any other term (an equality of any other column, a second key equality, or an equality in a
+/// `CHECK`: each a predicate the delta would never test) returns `None`, as does an update of
+/// the key column itself; the update then runs as a read-modify-write.
 pub fn classify_escrow_update(
     column: &str,
+    key_column: &str,
     value: &Expr,
     guards: &[Guard<'_>],
     param: &dyn Fn(NonZeroU32) -> Option<i64>,
 ) -> Option<EscrowDelta> {
+    if column.eq_ignore_ascii_case(key_column) {
+        return None;
+    }
     let delta = match linear_in(column, value, param)? {
         Linear::Shifted(delta) => delta,
         Linear::Constant(_) => return None,
@@ -411,7 +415,7 @@ pub fn classify_escrow_update(
                     terms.push(lhs);
                     terms.push(rhs);
                 }
-                term => match bound_of(column, term, shift, param)? {
+                term => match bound_of(column, key_column, term, shift, param)? {
                     Bound::Key if looks_up && !key_seen => key_seen = true,
                     Bound::Key => return None,
                     Bound::Min(min) => {
@@ -508,9 +512,11 @@ fn linear_in(
 }
 
 /// A guard term's bound on the column's new value; `shift` is the delta when the term reads the
-/// column before the update. `None`: a term that is neither a bound nor a key equality.
+/// column before the update. `None`: a term that is neither a bound nor an equality of
+/// `key_column` with an integer.
 fn bound_of(
     column: &str,
+    key_column: &str,
     term: &Expr,
     shift: i64,
     param: &dyn Fn(NonZeroU32) -> Option<i64>,
@@ -520,12 +526,8 @@ fn bound_of(
     };
     let (lhs, rhs) = (unparenthesized(lhs), unparenthesized(rhs));
     if *op == Operator::Equals {
-        let other_column = |expr: &Expr| {
-            matches!(expr, Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..))
-                && !names_column(column, expr)
-        };
-        let keyed = (other_column(lhs) && constant(rhs, param).is_some())
-            || (other_column(rhs) && constant(lhs, param).is_some());
+        let keyed = (names_column(key_column, lhs) && constant(rhs, param).is_some())
+            || (names_column(key_column, rhs) && constant(lhs, param).is_some());
         return if keyed { Some(Bound::Key) } else { None };
     }
     let (offset, limit, op) = match (
