@@ -192,12 +192,20 @@ struct AcceptorState {
     accepted: Option<(Ballot, ProposalId)>,
 }
 
+/// Proposal stage [`ViewConsensus`] is awaiting from the cut detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingProposal {
+    Fast,
+    ClassicFallback,
+}
+
 /// Explicit state machine phase for one view-change consensus epoch.
 #[derive(Debug, Clone)]
 enum Phase {
     Fast {
         local_voted: bool,
     },
+    FastConflicted,
     Preparing {
         ballot: Ballot,
         preferred: ProposalId,
@@ -260,14 +268,36 @@ impl ViewConsensus {
     pub fn decided_proposal(&self) -> Option<&Proposal> {
         match self.phase {
             Phase::Decided { proposal } => self.proposal_by_id(proposal),
-            Phase::Fast { .. } | Phase::Preparing { .. } | Phase::Accepting { .. } => None,
+            Phase::Fast { .. }
+            | Phase::FastConflicted
+            | Phase::Preparing { .. }
+            | Phase::Accepting { .. } => None,
         }
     }
 
-    /// Whether this node has already cast its local fast-path vote for this epoch.
+    /// Whether this node has already moved past waiting to cast its local fast-path vote.
     #[must_use]
     pub fn has_fast_voted(&self) -> bool {
-        !matches!(self.phase, Phase::Fast { local_voted: false })
+        match self.phase {
+            Phase::Fast { local_voted } => local_voted,
+            Phase::FastConflicted
+            | Phase::Preparing { .. }
+            | Phase::Accepting { .. }
+            | Phase::Decided { .. } => true,
+        }
+    }
+
+    /// Which proposal stage, if any, this epoch still needs from the cut detector.
+    #[must_use]
+    pub(crate) const fn pending_proposal(&self) -> Option<PendingProposal> {
+        match self.phase {
+            Phase::Fast { local_voted: false } => Some(PendingProposal::Fast),
+            Phase::FastConflicted => Some(PendingProposal::ClassicFallback),
+            Phase::Fast { local_voted: true }
+            | Phase::Preparing { .. }
+            | Phase::Accepting { .. }
+            | Phase::Decided { .. } => None,
+        }
     }
 
     /// Casts this node's 1-RTT leaderless `FastVote` for `proposal` if still on the fast path
@@ -396,15 +426,7 @@ impl ViewConsensus {
             } => self.on_promise(ballot, voter, accepted),
             ConsensusMessage::Nack {
                 promised_ballot, ..
-            } => {
-                self.highest_seen_round = self.highest_seen_round.max(promised_ballot.round);
-                if self.is_decided() {
-                    return Ok(ConsensusStep::idle());
-                }
-                let mut step = ConsensusStep::idle();
-                step.nacked_by = Some(promised_ballot);
-                Ok(step)
-            }
+            } => Ok(self.on_nack(promised_ballot)),
             ConsensusMessage::Accept {
                 ballot, proposal, ..
             } => self.on_accept(ballot, proposal),
@@ -481,10 +503,26 @@ impl ViewConsensus {
                 .unwrap_or(0);
             let remaining = self.member_count.saturating_sub(self.fast_votes.len());
             if max_votes.saturating_add(remaining) < fq {
+                self.phase = Phase::FastConflicted;
                 step.fast_conflict = true;
             }
         }
         Ok(())
+    }
+
+    fn on_nack(&mut self, promised_ballot: Ballot) -> ConsensusStep {
+        self.highest_seen_round = self.highest_seen_round.max(promised_ballot.round);
+        let active_ballot = match self.phase {
+            Phase::Preparing { ballot, .. } | Phase::Accepting { ballot, .. } => Some(ballot),
+            Phase::Fast { .. } | Phase::FastConflicted | Phase::Decided { .. } => None,
+        };
+        let mut step = ConsensusStep::idle();
+        if let Some(current) = active_ballot
+            && promised_ballot > current
+        {
+            step.nacked_by = Some(promised_ballot);
+        }
+        step
     }
 
     fn on_prepare(&mut self, ballot: Ballot) -> Result<ConsensusStep, MembershipRefusal> {
@@ -552,6 +590,7 @@ impl ViewConsensus {
                 }
             }
             Phase::Fast { .. }
+            | Phase::FastConflicted
             | Phase::Preparing { .. }
             | Phase::Accepting { .. }
             | Phase::Decided { .. } => None,
@@ -713,6 +752,7 @@ impl ViewConsensus {
                 }
             }
             Phase::Fast { .. }
+            | Phase::FastConflicted
             | Phase::Preparing { .. }
             | Phase::Accepting { .. }
             | Phase::Decided { .. } => None,

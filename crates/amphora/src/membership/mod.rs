@@ -26,6 +26,7 @@ use hyper_timing::RoundBudget;
 
 use crate::reshard::NodeId;
 
+use consensus::PendingProposal;
 pub use consensus::{
     Ballot, ConsensusMessage, ConsensusOutbound, ConsensusStep, ViewConsensus, classic_quorum,
     fast_quorum,
@@ -596,9 +597,7 @@ impl RapidNode {
     #[must_use]
     pub fn next_wake_ns(&self) -> Option<u64> {
         match &self.lifecycle {
-            Lifecycle::Active(epoch)
-                if !epoch.consensus.has_fast_voted() && !epoch.consensus.is_decided() =>
-            {
+            Lifecycle::Active(epoch) if epoch.consensus.pending_proposal().is_some() => {
                 epoch.cut.next_judgement_ns()
             }
             Lifecycle::Active(_) | Lifecycle::Evicted => None,
@@ -775,7 +774,8 @@ impl RapidNode {
     }
 
     /// Evaluates pending Late Homework progress gates and bounded unstable-cut deferral timers
-    /// at `now_ns`, launching Fast-Paxos consensus if a stable cut becomes ready.
+    /// at `now_ns`, launching Fast-Paxos consensus (or classic Paxos fallback after a fast-path
+    /// split vote) once a stable cut becomes ready.
     ///
     /// # Errors
     /// Returns [`MembershipRefusal`] if consensus cannot propose.
@@ -1020,11 +1020,16 @@ impl RapidNode {
     ) -> Result<Vec<RapidAction>, MembershipRefusal> {
         let step = match &mut self.lifecycle {
             Lifecycle::Active(epoch) => {
-                if epoch.consensus.has_fast_voted() || epoch.consensus.is_decided() {
+                let Some(pending) = epoch.consensus.pending_proposal() else {
                     return Ok(Vec::new());
-                }
+                };
                 match epoch.cut.evaluate(now_ns) {
-                    CutDecision::Ready(proposal) => epoch.consensus.propose_fast(proposal)?,
+                    CutDecision::Ready(proposal) => match pending {
+                        PendingProposal::Fast => epoch.consensus.propose_fast(proposal)?,
+                        PendingProposal::ClassicFallback => {
+                            epoch.consensus.start_fallback(proposal)?
+                        }
+                    },
                     CutDecision::Deferred { .. } | CutDecision::None => {
                         return Ok(epoch
                             .cut

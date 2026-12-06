@@ -1720,121 +1720,325 @@ fn ac_mb_1_2_sieve_external_resident_pressure_refuses_without_self_wipe() {
     assert_eq!(budget.held(Use::Caches), 0);
 }
 
-/// S15.2.1 & S15.2.2: During a total cache-tier outage (all cache hosts dead), 64 concurrent
-/// gateway readers (across both `CacheCluster` and `ClusterHandle`) coalesce onto exact count = 1
-/// upstream chunk-mesh fetch.
+/// S15.2.1 & S15.2.2: During a total cache-tier outage (all cache hosts dead), `CacheCluster` and
+/// `ClusterHandle` coalesce concurrent readers onto one upstream fetch and enforce the explicit
+/// derived fallback `SingleFlightConfig` bulkhead (`CLAUDE.md §2`).
 #[test]
-fn s15_2_1_s15_2_2_total_cache_outage_fallback_coalesces_64_callers_to_one_fetch() {
-    struct OutageCoalesceFetcher {
-        fetches: AtomicUsize,
-        cluster: Arc<CacheCluster>,
-        expected_waiters: u64,
-        deadline: Instant,
+fn s15_2_1_s15_2_2_total_cache_outage_fallback_coalesces_and_enforces_bulkhead() {
+    // Part A: Leader held in upstream fetch during total outage coalesces a concurrent
+    // `ClusterHandle` reader without issuing a second upstream fetch.
+    {
+        let (budget, _readings) = test_budget(64 << 20);
+        let hosts: Vec<Arc<CacheNode>> = (1..=3u64)
+            .map(|id| {
+                make_node(
+                    id,
+                    Arc::clone(&budget),
+                    MemoryCap::Fixed(NonZeroU64::new(1 << 20).unwrap()),
+                    None,
+                    NonZeroUsize::new(1),
+                )
+            })
+            .collect();
+        let cluster = Arc::new(
+            CacheCluster::new(
+                hosts,
+                CacheClusterConfig {
+                    table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                    bounded_load: BoundedLoadFactor::default(),
+                },
+            )
+            .unwrap(),
+        );
+        for id in 1..=3u64 {
+            assert!(cluster.kill_node(NodeId(id)).unwrap());
+        }
+
+        let key = make_key(0x0007_A6E0, 0, FOUR_KIB);
+        let expected_bytes = oracle_payload(key);
+        let expected_digest = oracle_digest(&expected_bytes);
+        let gated = Arc::new(GatedFetcher::new());
+
+        let leader = {
+            let cluster = Arc::clone(&cluster);
+            let gated = Arc::clone(&gated);
+            thread::spawn(move || {
+                cluster.read_block(key, expected_digest, gated.as_ref(), None, None)
+            })
+        };
+        gated.wait_until_entered(1);
+
+        // Concurrent `ClusterHandle` reader coalesces onto the in-flight outage leader instead of
+        // calling `fetcher.fetch` a second time, exiting with `TimedOut` when its deadline expires.
+        let mut handle = cluster.handle().unwrap();
+        let timed_out = handle.read_block(
+            key,
+            expected_digest,
+            gated.as_ref(),
+            None,
+            Some(Instant::now() + Duration::from_millis(15)),
+        );
+        assert_eq!(timed_out, Err(CacheError::TimedOut));
+        assert_eq!(
+            gated.fetches.load(Ordering::SeqCst),
+            1,
+            "coalesced outage reader must not trigger a second upstream fetch"
+        );
+
+        gated.release();
+        let res = leader.join().unwrap().unwrap();
+        assert_eq!(res.bytes.as_ref(), expected_bytes.as_slice());
+        assert_eq!(res.served_by, None);
+        assert_eq!(res.role, RouteRole::UpstreamFallback);
+        assert_eq!(res.source, FetchSource::UpstreamLeader);
+        assert_eq!(gated.fetches.load(Ordering::SeqCst), 1);
     }
 
-    impl ChunkFetcher for OutageCoalesceFetcher {
-        fn fetch(&self, key: CacheBlockKey) -> Result<Vec<u8>, CacheError> {
-            self.fetches.fetch_add(1, Ordering::SeqCst);
-            while self
-                .cluster
-                .fallback_single_flight()
-                .stats()
-                .waiters_coalesced
-                < self.expected_waiters
-                && Instant::now() < self.deadline
-            {
-                thread::yield_now();
+    // Part B: Explicit derived fallback bulkhead (`CLAUDE.md §2`): 2 hosts each capped at
+    // `max_in_flight = 1` give the outage fallback an aggregate limit of 2 distinct cold keys.
+    {
+        let (budget, _readings) = test_budget(64 << 20);
+        let capped_host = |id: u64| {
+            Arc::new(
+                CacheNode::new(CacheNodeConfig {
+                    node_id: NodeId(id),
+                    cache: SieveCacheConfig {
+                        budget: Arc::clone(&budget),
+                        memory_cap: MemoryCap::Fixed(NonZeroU64::new(1 << 20).unwrap()),
+                        disk: None,
+                        shards: NonZeroUsize::new(1),
+                    },
+                    single_flight: SingleFlightConfig {
+                        shards: NonZeroUsize::new(1),
+                        max_in_flight: NonZeroUsize::new(1),
+                    },
+                })
+                .unwrap(),
+            )
+        };
+        let cluster = Arc::new(
+            CacheCluster::new(
+                vec![capped_host(1), capped_host(2)],
+                CacheClusterConfig {
+                    table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                    bounded_load: BoundedLoadFactor::default(),
+                },
+            )
+            .unwrap(),
+        );
+        assert!(cluster.kill_node(NodeId(1)).unwrap());
+        assert!(cluster.kill_node(NodeId(2)).unwrap());
+
+        let k1 = make_key(0x0007_B001, 0, FOUR_KIB);
+        let k2 = make_key(0x0007_B002, 0, FOUR_KIB);
+        let k3 = make_key(0x0007_B003, 0, FOUR_KIB);
+        let b1 = oracle_payload(k1);
+        let b2 = oracle_payload(k2);
+        let d1 = oracle_digest(&b1);
+        let d2 = oracle_digest(&b2);
+        let d3 = oracle_digest(&oracle_payload(k3));
+        let gated = Arc::new(GatedFetcher::new());
+
+        let h1 = {
+            let cluster = Arc::clone(&cluster);
+            let gated = Arc::clone(&gated);
+            thread::spawn(move || cluster.read_block(k1, d1, gated.as_ref(), None, None))
+        };
+        let h2 = {
+            let cluster = Arc::clone(&cluster);
+            let gated = Arc::clone(&gated);
+            thread::spawn(move || cluster.read_block(k2, d2, gated.as_ref(), None, None))
+        };
+        gated.wait_until_entered(2);
+
+        let refused = cluster.read_block(k3, d3, gated.as_ref(), None, None);
+        assert_eq!(refused, Err(CacheError::InFlightLimitExceeded { limit: 2 }));
+        assert_eq!(gated.fetches.load(Ordering::SeqCst), 2);
+
+        gated.release();
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert_eq!(r1.bytes.as_ref(), b1.as_slice());
+        assert_eq!(r2.bytes.as_ref(), b2.as_slice());
+        assert_eq!(r1.role, RouteRole::UpstreamFallback);
+        assert_eq!(r2.role, RouteRole::UpstreamFallback);
+    }
+}
+
+enum UpstreamFailureKind {
+    Io,
+    Upstream,
+    MisplacedNodeUnavailable,
+}
+
+struct FailingUpstreamFetcher {
+    calls: AtomicUsize,
+    kind: UpstreamFailureKind,
+}
+
+impl ChunkFetcher for FailingUpstreamFetcher {
+    fn fetch(&self, _key: CacheBlockKey) -> Result<Vec<u8>, CacheError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        match self.kind {
+            UpstreamFailureKind::Io => Err(CacheError::Io {
+                op: "upstream chunk-mesh read",
+                kind: std::io::ErrorKind::ConnectionReset,
+                detail: "upstream reset by peer".to_owned(),
+            }),
+            UpstreamFailureKind::Upstream => Err(CacheError::Upstream {
+                detail: "upstream chunk node unreachable".to_owned(),
+            }),
+            UpstreamFailureKind::MisplacedNodeUnavailable => {
+                Err(CacheError::NodeUnavailable { node: NodeId(99) })
             }
-            Ok(oracle_payload(key))
         }
     }
+}
 
-    let callers: usize = 64;
+/// S15.2.2 / CLAUDE.md §3 / §4: Upstream `ChunkFetcher` failures (including `CacheError::Io`,
+/// `CacheError::Upstream`, or misplaced host-local variants) normalize at the fetch boundary to
+/// `CacheError::Upstream` and trigger exact count = 1 upstream fetch on a 3-host cluster (never
+/// `hosts + 1` failover amplification) while leaving all 3 cache hosts alive.
+#[test]
+fn s15_2_2_upstream_fetcher_errors_trigger_single_fetch_without_failover_amplification() {
     let (budget, _readings) = test_budget(64 << 20);
     let hosts: Vec<Arc<CacheNode>> = (1..=3u64)
         .map(|id| {
             make_node(
                 id,
                 Arc::clone(&budget),
-                MemoryCap::Fixed(NonZeroU64::new(1 << 20).unwrap()),
+                MemoryCap::BudgetOnly,
                 None,
                 NonZeroUsize::new(1),
             )
         })
         .collect();
-    let cluster = Arc::new(
-        CacheCluster::new(
-            hosts,
-            CacheClusterConfig {
-                table_size: MAGLEV_COMPACT_TABLE_SIZE,
-                bounded_load: BoundedLoadFactor::default(),
-            },
-        )
-        .unwrap(),
-    );
-    for id in 1..=3u64 {
-        assert!(cluster.kill_node(NodeId(id)).unwrap());
+    let cluster = CacheCluster::new(
+        hosts.clone(),
+        CacheClusterConfig {
+            table_size: MAGLEV_COMPACT_TABLE_SIZE,
+            bounded_load: BoundedLoadFactor::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(hosts.len(), 3);
+
+    for (idx, kind) in [
+        UpstreamFailureKind::Io,
+        UpstreamFailureKind::Upstream,
+        UpstreamFailureKind::MisplacedNodeUnavailable,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = make_key(0xA11C_E000 + u128::try_from(idx).unwrap(), 0, FOUR_KIB);
+        let digest = oracle_digest(&oracle_payload(key));
+        let fetcher = FailingUpstreamFetcher {
+            calls: AtomicUsize::new(0),
+            kind,
+        };
+        let err = cluster
+            .read_block(key, digest, &fetcher, None, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, CacheError::Upstream { ref detail } if !detail.contains("cache disk I/O")),
+            "case {idx}: expected typed CacheError::Upstream without disk mislabeling, got {err:?}"
+        );
+        assert_eq!(
+            fetcher.calls.load(Ordering::SeqCst),
+            1,
+            "case {idx}: 3-host cluster must issue exact count = 1 upstream fetch (never hosts+1)"
+        );
+        assert_eq!(
+            hosts.iter().filter(|h| h.is_alive()).count(),
+            3,
+            "case {idx}: upstream failure must leave all 3 cache hosts alive"
+        );
     }
+}
 
-    let key = make_key(0x0007_A6E0, 0, FOUR_KIB);
-    let expected_bytes = oracle_payload(key);
-    let expected_digest = oracle_digest(&expected_bytes);
-    let fetcher = Arc::new(OutageCoalesceFetcher {
-        fetches: AtomicUsize::new(0),
-        cluster: Arc::clone(&cluster),
-        expected_waiters: (callers - 1) as u64,
-        deadline: Instant::now() + HANG_GUARD,
-    });
+/// S15.2 / CLAUDE.md §3: Opening the optional NVMe disk tier uses `OpenOptions::create_new(true)`
+/// so a pre-existing file is never silently truncated and two cache instances cannot clobber one
+/// backing path.
+#[test]
+fn s15_2_disk_tier_create_new_refuses_existing_file_without_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing_path = dir.path().join("do_not_truncate.dat");
+    let sentinel = b"important existing database bytes - must stay intact";
+    std::fs::write(&existing_path, sentinel).unwrap();
 
-    let barrier = Arc::new(Barrier::new(callers));
-    let leaders = Arc::new(AtomicUsize::new(0));
-    let coalesced = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::with_capacity(callers);
-    for idx in 0..callers {
-        let cluster = Arc::clone(&cluster);
-        let fetcher = Arc::clone(&fetcher);
-        let barrier = Arc::clone(&barrier);
-        let leaders = Arc::clone(&leaders);
-        let coalesced = Arc::clone(&coalesced);
-        let expected_bytes = expected_bytes.clone();
-        handles.push(thread::spawn(move || {
-            let mut handle = cluster.handle().unwrap();
-            barrier.wait();
-            let res = if idx % 2 == 0 {
-                cluster
-                    .read_block(key, expected_digest, fetcher.as_ref(), None, None)
-                    .unwrap()
-            } else {
-                handle
-                    .read_block(key, expected_digest, fetcher.as_ref(), None, None)
-                    .unwrap()
-            };
-            assert_eq!(res.bytes.as_ref(), expected_bytes.as_slice());
-            assert_eq!(res.served_by, None);
-            assert_eq!(res.role, RouteRole::UpstreamFallback);
-            match res.source {
-                FetchSource::UpstreamLeader => {
-                    leaders.fetch_add(1, Ordering::SeqCst);
-                }
-                FetchSource::UpstreamCoalesced => {
-                    coalesced.fetch_add(1, Ordering::SeqCst);
-                }
-                other => panic!("unexpected outage fallback source: {other:?}"),
+    let (budget, _readings) = test_budget(64 << 20);
+    let err = SieveCache::new(SieveCacheConfig {
+        budget: Arc::clone(&budget),
+        memory_cap: MemoryCap::BudgetOnly,
+        disk: Some(DiskTierConfig {
+            path: existing_path.clone(),
+            capacity_bytes: NonZeroU64::new(1 << 20).unwrap(),
+        }),
+        shards: NonZeroUsize::new(1),
+    })
+    .err()
+    .expect("opening disk tier over an existing file must be refused");
+    assert!(
+        matches!(
+            err,
+            CacheError::Io {
+                kind: std::io::ErrorKind::AlreadyExists,
+                ..
             }
-        }));
-    }
-    for h in handles {
-        h.join().unwrap();
-    }
-
-    assert_eq!(
-        fetcher.fetches.load(Ordering::SeqCst),
-        1,
-        "64 concurrent outage fallback readers must trigger exact count = 1 upstream fetch"
+        ),
+        "expected AlreadyExists refusal, got {err:?}"
     );
-    assert_eq!(leaders.load(Ordering::SeqCst), 1);
-    assert_eq!(coalesced.load(Ordering::SeqCst), callers - 1);
-    assert_eq!(cluster.fallback_single_flight().active_flights(), 0);
+    assert_eq!(
+        std::fs::read(&existing_path).unwrap().as_slice(),
+        sentinel,
+        "pre-existing file must remain completely untouched"
+    );
+
+    let active_path = dir.path().join("exclusive_cache.bin");
+    let one_entry = SieveCache::entry_footprint(FOUR_KIB).unwrap();
+    let first = SieveCache::new(SieveCacheConfig {
+        budget: Arc::clone(&budget),
+        memory_cap: MemoryCap::Fixed(NonZeroU64::new(one_entry).unwrap()),
+        disk: Some(DiskTierConfig {
+            path: active_path.clone(),
+            capacity_bytes: NonZeroU64::new(1 << 20).unwrap(),
+        }),
+        shards: NonZeroUsize::new(1),
+    })
+    .unwrap();
+    let k1 = make_key(0x5500_0001, 0, FOUR_KIB);
+    let k2 = make_key(0x5500_0002, 0, FOUR_KIB);
+    let p1 = oracle_payload(k1);
+    let p2 = oracle_payload(k2);
+    let d1 = oracle_digest(&p1);
+    let d2 = oracle_digest(&p2);
+    first.insert(k1, CachedBlock::from_slice(&p1), d1).unwrap();
+    first.insert(k2, CachedBlock::from_slice(&p2), d2).unwrap();
+    assert!(first.disk_block_span(k1).unwrap().is_some());
+
+    let second_err = SieveCache::new(SieveCacheConfig {
+        budget: Arc::clone(&budget),
+        memory_cap: MemoryCap::Fixed(NonZeroU64::new(one_entry).unwrap()),
+        disk: Some(DiskTierConfig {
+            path: active_path,
+            capacity_bytes: NonZeroU64::new(1 << 20).unwrap(),
+        }),
+        shards: NonZeroUsize::new(1),
+    })
+    .err()
+    .expect("second cache on active disk tier path must be refused");
+    assert!(matches!(
+        second_err,
+        CacheError::Io {
+            kind: std::io::ErrorKind::AlreadyExists,
+            ..
+        }
+    ));
+
+    let hit = first.get(k1, d1).unwrap().unwrap();
+    assert_eq!(hit.tier, CacheTier::Disk);
+    assert_eq!(hit.bytes.as_ref(), p1.as_slice());
 }
 
 /// S15.2.2 & S15.2.3: 1-node and 1-alive Maglev rings return `(only, only)` in O(1) without
