@@ -2234,10 +2234,10 @@ impl VersionedCursor {
                         .as_mut()
                         .ok_or_else(|| corrupt("a blob row unpinned"));
                 }
-                self.blob_expired = true;
                 if let Some(switch) = &switch {
                     switch.settle_external_refusal()?;
                 }
+                self.blob_expired = true;
                 return Err(LimboError::BlobHandleExpired);
             }
         }

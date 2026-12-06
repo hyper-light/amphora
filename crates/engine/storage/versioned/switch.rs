@@ -1651,10 +1651,12 @@ impl Switch {
         };
         match open {
             Some(txn) => {
-                let start = txn.lock().as_ref().map(|txn| txn.start);
-                if let Some(start) = start {
-                    self.settle_read_ts(start)?;
-                    self.read_at(start);
+                let seen = txn
+                    .lock()
+                    .as_ref()
+                    .map(|txn| txn.start.max(txn.max_seen_ts()));
+                if let Some(seen) = seen {
+                    self.settle_external_read(seen)?;
                 }
                 Ok(Reading::Txn(txn))
             }
@@ -2086,21 +2088,20 @@ impl Switch {
         }
     }
 
-    /// Makes durable, at `FULL`, every commit the open transaction's snapshot holds (T-T1.3.1):
-    /// a write's snapshot begins at `visible` unsettled, so what the write shows before its own
-    /// commit is durable (a `RETURNING` row, the rows `changes()` counts in an explicit
-    /// transaction, a constraint's refusal) waits here first. A snapshot at or below
-    /// `durable_published` costs the state lock and one `Acquire` load.
+    /// Settles every commit the open transaction's snapshot holds, as
+    /// [`Switch::settle_external_read`] settles a read (T-T1.3.1): a write's snapshot begins at
+    /// `visible` unsettled, so what the write shows before its own commit is durable (a
+    /// `RETURNING` row, the rows `changes()` counts in an explicit transaction, a constraint's
+    /// refusal) waits here at `FULL` until that snapshot is durable, is owed to the next `FULL`
+    /// reader at `OFF`, and at every mode is a dependency of the connection's next answer. A
+    /// snapshot at or below `durable_published` costs the state lock and one `Acquire` load.
     pub(crate) fn settle_open_snapshot(&self) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full {
-            return Ok(());
-        }
-        let start = self.state.lock().shared_txn().and_then(|txn| {
+        let seen = self.state.lock().shared_txn().and_then(|txn| {
             txn.lock()
                 .as_ref()
                 .map(|txn| txn.start.max(txn.max_seen_ts()))
         });
-        start.map_or(Ok(()), |start| self.settle_read_ts(start))
+        seen.map_or(Ok(()), |seen| self.settle_external_read(seen))
     }
 
     /// Ensures a `FULL` read at `start` exposes no commit until it is durable on disk
@@ -3188,7 +3189,8 @@ impl Switch {
         // are dropped, a failed commit's too. A commit whose flush failed may be durable, but its
         // log is then refused (the redo log is poisoned), so its trees stay for recovery to judge.
         // A failed commit's refusal is returned here; a rollback's, if an error caused it, where
-        // that error is returned (`Program::abort`), so a clean reset or drop depends on nothing.
+        // that error is returned (`Program::abort`, `Connection::renew_snapshot`,
+        // `Connection::record_versioned_refusal`), so a clean reset or drop depends on nothing.
         if ended.is_err() {
             self.refused();
         }
@@ -5860,5 +5862,76 @@ mod tests {
             switch.last_dependency_ts()
         );
         x.execute("ROLLBACK").unwrap();
+    }
+
+    /// Opens, on the second of three connections at `OFF` (`off`) or deferred sync, a write
+    /// transaction over the first's unsynced deferred commit, settles it with `settle`, and checks
+    /// what the settle owes: at `OFF`, a `FULL` read on the third shows the deferred row; at
+    /// deferred sync, the second's dependency is at least the snapshot its transaction has seen.
+    fn settles_an_open_write_over_a_deferred_commit(
+        settle: impl Fn(&super::Switch) -> crate::Result<()>,
+    ) {
+        for off in [true, false] {
+            let (c, storage) = connections_on_three_durable_rows(3);
+            let (w, x, r) = (&c[0], &c[1], &c[2]);
+            w.set_versioned_deferred_sync(true);
+            w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+            let deferred = w.last_versioned_commit_ts();
+            if off {
+                x.execute("PRAGMA synchronous = OFF").unwrap();
+            } else {
+                x.set_versioned_deferred_sync(true);
+            }
+            x.execute("BEGIN").unwrap();
+            x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
+            let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+            let seen = switch
+                .state
+                .lock()
+                .shared_txn()
+                .and_then(|txn| {
+                    txn.lock()
+                        .as_ref()
+                        .map(|txn| txn.start.max(txn.max_seen_ts()))
+                })
+                .unwrap();
+            assert!(seen >= deferred, "off={off}: the write's snapshot {seen}");
+            settle(&switch).unwrap();
+            assert!(
+                storage.durable_published() < deferred,
+                "off={off}: non-vacuity: the deferred commit is unsynced"
+            );
+            if off {
+                let rows = r
+                    .prepare("SELECT v FROM t WHERE id = 2")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                assert_eq!(rows, vec![vec![crate::Value::build_text("w")]]);
+            } else {
+                assert!(
+                    x.last_dependency_ts() >= seen,
+                    "dependency {} below the snapshot shown {seen}",
+                    x.last_dependency_ts()
+                );
+            }
+            x.execute("ROLLBACK").unwrap();
+        }
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #1): settle what an open write shows
+    /// ([`Switch::settle_open_snapshot`]) at `OFF` and at deferred sync. Expect: at `OFF` the
+    /// snapshot shown owed to `FULL` readers, at deferred sync a dependency of the connection.
+    #[test]
+    fn settle_open_snapshot_off_records_unflushed_external_and_deferred_records_seen() {
+        settles_an_open_write_over_a_deferred_commit(super::Switch::settle_open_snapshot);
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #2): answer an analytic read in an open write
+    /// ([`Switch::reading`]) at `OFF` and at deferred sync. Expect: at `OFF` the snapshot read owed
+    /// to `FULL` readers, at deferred sync a dependency of the connection.
+    #[test]
+    fn reading_open_txn_off_records_unflushed_external_and_deferred_tracks_seen() {
+        settles_an_open_write_over_a_deferred_commit(|switch| switch.reading(false).map(drop));
     }
 }

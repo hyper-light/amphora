@@ -3254,7 +3254,12 @@ impl Program {
                         state.full_row_settled = true;
                         ProgramStep::Row
                     }
-                    Err(e) => ProgramStep::Error(Box::new(e)),
+                    Err(e) => {
+                        if let Err(abort_err) = self.abort(pager, Some(&e), state, true) {
+                            tracing::error!("Abort failed during error handling: {abort_err}");
+                        }
+                        ProgramStep::Error(Box::new(e))
+                    }
                 }
             }
             other => other,

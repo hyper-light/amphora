@@ -3597,6 +3597,17 @@ impl Connection {
         first.map_or(Ok(()), Err)
     }
 
+    /// Amphora (T-T1.3.1): a refusal this connection returns for a statement it rolled back
+    /// outside `Program::abort` (a wait for a row's holder refused by deadlock, lock timeout or
+    /// the wait itself) depends, on every versioned storage it may span, on the newest commit
+    /// made ([`Switch::refused`](crate::storage::versioned::switch::Switch::refused)).
+    pub fn record_versioned_refusal(&self) {
+        let _ = self.each_versioned(|switch| {
+            switch.refused();
+            Ok(())
+        });
+    }
+
     /// Amphora (G7 step 2, `AC-NS.2.1`): reads the schema from the versioned storage's
     /// `sqlite_schema` (its tree 1) and makes it the database's, so every connection made after
     /// sees the tables a reopened database holds. Its read ends the storage's transaction it began.
@@ -8314,6 +8325,7 @@ impl Connection {
             pager.end_read_tx();
             switch.pager_read_begins();
             if let Err(e) = pager.begin_read_tx() {
+                self.record_versioned_refusal();
                 self.rollback_current_txn_state(&pager, true);
                 return Err(e);
             }

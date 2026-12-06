@@ -4326,6 +4326,9 @@ impl Statements for Executor {
             return Ok(Flow::Done);
         };
         if let Some(error) = self.wait_refused.take() {
+            if let Some(conn) = &self.conn {
+                conn.record_versioned_refusal();
+            }
             if let Some(running) = running {
                 self.undo(running)?;
             }
@@ -5580,5 +5583,69 @@ mod tests {
             code(LockError::Poisoned.postgres_error()),
             SqlState::INTERNAL_ERROR.code()
         );
+    }
+
+    /// T-T1.3.1 (REV-W2-0-PREP-R4 P2 #3): at deferred sync, an autocommit UPDATE waits for a row
+    /// another session's block holds; a third session then commits at deferred sync, unsynced.
+    /// Do: time the wait out. Expect: `55P03`, and the refused session's dependency at least that
+    /// commit, so its refusal is sent only once the commit is durable.
+    #[test]
+    fn a_lock_timeout_refusal_depends_on_the_newest_commit() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock_timeout.db");
+        let db = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let session = |conn: &Arc<Connection>| {
+            conn.set_versioned_deferred_sync(true);
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            Executor::new(Arc::clone(conn), "ada", zone, Box::new(system_clock))
+        };
+        let (h, w, c) = (
+            db.connect().unwrap(),
+            db.connect().unwrap(),
+            db.connect().unwrap(),
+        );
+        let (mut holder, mut waiter, mut other) = (session(&h), session(&w), session(&c));
+        let mut out = Vec::new();
+        for sql in [
+            "CREATE TABLE t (a int4 PRIMARY KEY, b int4)",
+            "INSERT INTO t (a, b) VALUES (1, 10)",
+            "BEGIN",
+            "UPDATE t SET b = 11 WHERE a = 1",
+        ] {
+            holder.simple_query(sql, &mut out).unwrap();
+        }
+        assert_eq!(sqlstates(&out), Vec::<String>::new());
+        out.clear();
+        let waits = waiter
+            .simple_query("UPDATE t SET b = 12 WHERE a = 1", &mut out)
+            .unwrap();
+        assert_eq!(waits, Flow::Waiting);
+        other
+            .simple_query("INSERT INTO t (a, b) VALUES (2, 20)", &mut out)
+            .unwrap();
+        let commit = c.last_versioned_commit_ts();
+        assert!(
+            w.last_dependency_ts() < commit,
+            "non-vacuity: the waiting statement's snapshot is older than the commit"
+        );
+        waiter.lock_timed_out();
+        out.clear();
+        waiter.resume(&mut out).unwrap();
+        assert_eq!(sqlstates(&out), vec!["55P03".to_owned()]);
+        assert!(
+            w.versioned_storage().unwrap().durable_published() < commit,
+            "non-vacuity: the commit is unsynced when the refusal is made"
+        );
+        assert!(
+            w.last_dependency_ts() >= commit,
+            "dependency {} below the newest commit {commit}",
+            w.last_dependency_ts()
+        );
+        holder.simple_query("ROLLBACK", &mut out).unwrap();
     }
 }
