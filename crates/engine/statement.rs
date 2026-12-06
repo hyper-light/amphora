@@ -662,16 +662,14 @@ impl Statement {
         self.state.subprogram_stmt_cache.values().map(Box::as_ref)
     }
 
-    /// Bytes held directly by this statement without descending into `state.subprogram_stmt_cache`
-    /// (used by [`ProgramState::heap_bytes`] to sum nested subprograms iteratively).
-    pub(crate) fn own_footprint_bytes(&self) -> usize {
+    fn footprint_with_state_bytes(&self, state_bytes: usize) -> usize {
         [
             size_of::<Self>(),
             self.program.prepared.heap_bytes(),
             self.generic
                 .as_ref()
                 .map_or(0, |generic| generic.prepared.heap_bytes()),
-            self.state.own_heap_bytes(),
+            state_bytes,
             self.fast_point_row.capacity(),
             self.fast_rowid_cache
                 .as_ref()
@@ -681,6 +679,12 @@ impl Statement {
         .fold(0, usize::saturating_add)
     }
 
+    /// Bytes held directly by this statement without descending into `state.subprogram_stmt_cache`
+    /// (used by [`ProgramState::heap_bytes`] to sum nested subprograms iteratively).
+    pub(crate) fn own_footprint_bytes(&self) -> usize {
+        self.footprint_with_state_bytes(self.state.own_heap_bytes())
+    }
+
     /// The bytes this statement holds, for a statement cache to charge its memory budget: itself,
     /// its compiled plan and the generic plan kept beside a custom one
     /// ([`vdbe::PreparedProgram::heap_bytes`]), its run's registers, bound parameters, retained
@@ -688,20 +692,7 @@ impl Statement {
     /// its allocated capacity. A compiled plan shared with another statement is counted in full by
     /// each.
     pub fn memory_footprint_bytes(&self) -> usize {
-        [
-            size_of::<Self>(),
-            self.program.prepared.heap_bytes(),
-            self.generic
-                .as_ref()
-                .map_or(0, |generic| generic.prepared.heap_bytes()),
-            self.state.heap_bytes(),
-            self.fast_point_row.capacity(),
-            self.fast_rowid_cache
-                .as_ref()
-                .map_or(0, |cache| cache.heap_bytes()),
-        ]
-        .into_iter()
-        .fold(0, usize::saturating_add)
+        self.footprint_with_state_bytes(self.state.heap_bytes())
     }
 
     pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
@@ -2309,13 +2300,18 @@ impl Statement {
                     }
                 }
             }
-            QueryMode::Explain => Cow::Borrowed(EXPLAIN_COLUMNS[idx]),
+            QueryMode::Explain => Cow::Borrowed(EXPLAIN_COLUMNS.get(idx).copied().unwrap_or("")),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Text,
-            } => Cow::Borrowed(EXPLAIN_QUERY_PLAN_COLUMNS[idx]),
+            } => Cow::Borrowed(EXPLAIN_QUERY_PLAN_COLUMNS.get(idx).copied().unwrap_or("")),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Json,
-            } => Cow::Borrowed(EXPLAIN_QUERY_PLAN_JSON_COLUMNS[idx]),
+            } => Cow::Borrowed(
+                EXPLAIN_QUERY_PLAN_JSON_COLUMNS
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(""),
+            ),
         }
     }
 

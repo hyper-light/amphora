@@ -801,7 +801,7 @@ mod tests {
     /// must stay consistent with `NOCASE`'s NUL-terminated comparison.
     #[test]
     fn pg_catalog_non_binary_collations_are_not_pushed_down_and_match_correctly() {
-        unsafe extern "C" fn by_len(
+        extern "C" fn by_len(
             _ctx: usize,
             _left_ptr: *const u8,
             left_len: usize,

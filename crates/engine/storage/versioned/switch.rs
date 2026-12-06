@@ -2734,6 +2734,27 @@ impl Switch {
         for_write: bool,
         opening: Opening,
     ) -> Result<VersionedCursor> {
+        self.cursor_with_access_lazy(
+            root_page,
+            index.map(|info| move || Ok(Some(info))),
+            pager,
+            for_write,
+            opening,
+        )
+    }
+
+    /// [`Switch::cursor_with_access`], deferring `make_index` until an index tree's order is not
+    /// already cached on this connection or recorded in `storage.orders`. An index tree opened
+    /// after reopen with no saved order slot yet allocates and persists its `KeyOrder` on first
+    /// open so later schema changes cannot silently reinterpret a non-empty tree.
+    pub fn cursor_with_access_lazy(
+        &self,
+        root_page: i64,
+        make_index: Option<impl FnOnce() -> Result<Option<Arc<IndexInfo>>>>,
+        pager: Arc<Pager>,
+        for_write: bool,
+        opening: Opening,
+    ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
         let (order, access) = {
             let mut state = self.state.lock();
@@ -2742,35 +2763,73 @@ impl Switch {
                 state.local_orders.clear();
                 state.local_orders_epoch = catalog_epoch;
             }
-            let order = match index {
-                Some(info) => {
+            let order = match make_index {
+                Some(make_info) => {
                     if let Some(cached) = state.local_orders.get(&tree) {
                         cached.clone()
                     } else {
-                        let order_for = |info: Arc<IndexInfo>| {
-                            if info.unique_int_be8 {
-                                KeyOrder::unique_int_be8(info)
-                            } else {
-                                KeyOrder::index(info)
-                            }
-                        };
-                        let slot = self.storage.orders.read().get(&tree).cloned();
-                        let resolved = match slot {
-                            Some(slot) => match slot.get() {
-                                Some(order) => order.clone(),
-                                None => {
-                                    // The tree's first cursor: its order recorded, durable, before
-                                    // a row of it is written, then kept.
-                                    let order = order_for(info);
-                                    self.db.order_tree(
-                                        &mut self.d.lock(),
-                                        tree,
-                                        encode_order(&order)?,
-                                    )?;
-                                    slot.get_or_init(|| order).clone()
+                        let existing_slot = self.storage.orders.read().get(&tree).cloned();
+                        let resolved = if let Some(order) =
+                            existing_slot.as_ref().and_then(|slot| slot.get())
+                        {
+                            order.clone()
+                        } else {
+                            // Cold path (first cursor on a newly created or reopened unrecorded
+                            // index tree): release `self.state` before reading the connection's
+                            // schema or logging `order_tree`.
+                            drop(state);
+                            let resolved = match make_info()? {
+                                Some(info) => {
+                                    let slot = match existing_slot {
+                                        Some(slot) => slot,
+                                        None => self
+                                            .storage
+                                            .orders
+                                            .write()
+                                            .entry(tree)
+                                            .or_insert_with(|| Arc::new(OnceLock::new()))
+                                            .clone(),
+                                    };
+                                    match slot.get() {
+                                        Some(order) => order.clone(),
+                                        None => {
+                                            let order = if info.unique_int_be8 {
+                                                KeyOrder::unique_int_be8(info)
+                                            } else {
+                                                KeyOrder::index(info)
+                                            };
+                                            self.db.order_tree(
+                                                &mut self.d.lock(),
+                                                tree,
+                                                encode_order(&order)?,
+                                            )?;
+                                            slot.get_or_init(|| order).clone()
+                                        }
+                                    }
                                 }
-                            },
-                            None => order_for(info),
+                                None => {
+                                    self.db.v.mark_tree_byte_order(tree);
+                                    KeyOrder::rowid()
+                                }
+                            };
+                            if resolved.is_byte_order() {
+                                self.db.v.mark_tree_byte_order(tree);
+                            }
+                            let mut state = self.state.lock();
+                            let latest_epoch = self.db.v.catalog_epoch();
+                            if state.local_orders_epoch != latest_epoch {
+                                state.local_orders.clear();
+                                state.local_orders_epoch = latest_epoch;
+                            }
+                            state.local_orders.insert(tree, resolved.clone());
+                            let access = self.access_for_open(&mut state, for_write, opening)?;
+                            return VersionedCursor::new(
+                                self.db.clone(),
+                                tree,
+                                resolved,
+                                access,
+                                pager,
+                            );
                         };
                         if resolved.is_byte_order() {
                             self.db.v.mark_tree_byte_order(tree);

@@ -1560,14 +1560,308 @@ fn check_non_strict_sqlite_unique_parity() {
     }
 }
 
+/// W2-1 (AC-NS.2.1): `ALTER COLUMN` flipping `UniqueIntBe8` eligibility (`true -> false` via
+/// dropping `NOT NULL` or changing `INTEGER -> TEXT`, and `false -> true` via adding `NOT NULL`),
+/// plus an unrecorded index tree opened for the first time after reopen and a failed `ALTER COLUMN`
+/// rollback, all rebuild into fresh B-tree roots and preserve exact SQLite semantics across reopen.
+fn check_unique_int_be8_alter_column_and_reopen_transitions() {
+    let open_sqlite = |path: &std::path::Path| -> (Arc<Database>, Arc<Connection>) {
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = connect(&db);
+        (db, conn)
+    };
+
+    // 1. Mirrors pool_bug/a_drop_not_null_then_insert_null.test (true -> false on autoindex).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alter-drop-nn.db");
+        {
+            let (_db, conn) = open_sqlite(&path);
+            conn.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER NOT NULL UNIQUE, val TEXT) STRICT",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 10, 'ten')").unwrap();
+
+            let mut stmt = conn.prepare("SELECT id, val FROM t WHERE k = ?").unwrap();
+            let _ = run_point(&mut stmt, 10);
+            let (got, executed) = run_point(&mut stmt, 10);
+            assert_eq!(executed, 0, "pre-ALTER STRICT NOT NULL UNIQUE uses 2-hop");
+            assert_eq!(
+                got,
+                vec![vec![
+                    format!("{:?}", Value::from_i64(1)),
+                    format!("{:?}", Value::build_text("ten")),
+                ]]
+            );
+
+            conn.execute("ALTER TABLE t ALTER COLUMN k TO k INTEGER")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (2, NULL, 'n1')")
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (3, NULL, 'n2')")
+                .unwrap();
+
+            let null_count = conn
+                .prepare("SELECT count(*) FROM t WHERE k IS NULL")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(null_count, vec![vec![Value::from_i64(2)]]);
+            let ten_rows = conn
+                .prepare("SELECT id FROM t WHERE k = 10")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(ten_rows, vec![vec![Value::from_i64(1)]]);
+            let check = conn
+                .prepare("PRAGMA integrity_check")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(check, vec![vec![Value::build_text("ok")]]);
+        }
+        // Reopen from disk and verify new rootpage + Record order survive.
+        let (_db, conn) = open_sqlite(&path);
+        conn.execute("INSERT INTO t VALUES (4, NULL, 'n3')")
+            .unwrap();
+        let null_count = conn
+            .prepare("SELECT count(*) FROM t WHERE k IS NULL")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(null_count, vec![vec![Value::from_i64(3)]]);
+        let ten_rows = conn
+            .prepare("SELECT id FROM t WHERE k = 10")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(ten_rows, vec![vec![Value::from_i64(1)]]);
+    }
+
+    // 2. Mirrors pool_bug/b_alter_type_to_text.test (true -> false on explicit UNIQUE index).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alter-type-text.db");
+        {
+            let (_db, conn) = open_sqlite(&path);
+            conn.execute(
+                "CREATE TABLE u(id INTEGER PRIMARY KEY, k INTEGER NOT NULL, val TEXT) STRICT",
+            )
+            .unwrap();
+            conn.execute("CREATE UNIQUE INDEX uk ON u(k)").unwrap();
+            conn.execute("INSERT INTO u VALUES (1, 10, 'ten')").unwrap();
+
+            let mut stmt = conn.prepare("SELECT id, val FROM u WHERE k = ?").unwrap();
+            let _ = run_point(&mut stmt, 10);
+            let (got, executed) = run_point(&mut stmt, 10);
+            assert_eq!(executed, 0, "pre-ALTER explicit UNIQUE index uses 2-hop");
+            assert_eq!(
+                got,
+                vec![vec![
+                    format!("{:?}", Value::from_i64(1)),
+                    format!("{:?}", Value::build_text("ten")),
+                ]]
+            );
+
+            conn.execute("ALTER TABLE u ALTER COLUMN k TO k TEXT NOT NULL")
+                .unwrap();
+            conn.execute("INSERT INTO u VALUES (2, 'abc', 'two')")
+                .unwrap();
+
+            let row2 = conn
+                .prepare("SELECT k FROM u WHERE id = 2")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(row2, vec![vec![Value::build_text("abc")]]);
+            let by_idx = conn
+                .prepare("SELECT id FROM u WHERE k = 'abc'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(by_idx, vec![vec![Value::from_i64(2)]]);
+            let by_converted = conn
+                .prepare("SELECT id FROM u WHERE k = '10'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(by_converted, vec![vec![Value::from_i64(1)]]);
+            let check = conn
+                .prepare("PRAGMA integrity_check")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(check, vec![vec![Value::build_text("ok")]]);
+        }
+        let (_db, conn) = open_sqlite(&path);
+        conn.execute("INSERT INTO u VALUES (3, 'xyz', 'three')")
+            .unwrap();
+        let by_idx = conn
+            .prepare("SELECT id FROM u WHERE k = 'xyz'")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(by_idx, vec![vec![Value::from_i64(3)]]);
+    }
+
+    // 3. Reverse transition (false -> true via adding NOT NULL) + durable reopen persistence.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alter-add-nn.db");
+        {
+            let (_db, conn) = open_sqlite(&path);
+            conn.execute(
+                "CREATE TABLE v(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, val TEXT) STRICT",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO v VALUES (1, 10, 'a'), (2, 20, 'b')")
+                .unwrap();
+
+            let mut pre_stmt = conn.prepare("SELECT val FROM v WHERE k = ?").unwrap();
+            let _ = run_point(&mut pre_stmt, 10);
+            let (pre_got, pre_exec) = run_point(&mut pre_stmt, 10);
+            assert!(
+                pre_exec > 0,
+                "nullable UNIQUE column must not compile 2-hop plan"
+            );
+            assert_eq!(pre_got, vec![vec![format!("{:?}", Value::build_text("a"))]]);
+
+            conn.execute("ALTER TABLE v ALTER COLUMN k TO k INTEGER NOT NULL")
+                .unwrap();
+
+            let mut post_stmt = conn.prepare("SELECT val FROM v WHERE k = ?").unwrap();
+            let _ = run_point(&mut post_stmt, 10);
+            let (got10, exec10) = run_point(&mut post_stmt, 10);
+            let (got20, exec20) = run_point(&mut post_stmt, 20);
+            assert_eq!(exec10, 0, "post-ALTER NOT NULL index uses 2-hop");
+            assert_eq!(exec20, 0, "post-ALTER NOT NULL index uses 2-hop");
+            assert_eq!(got10, vec![vec![format!("{:?}", Value::build_text("a"))]]);
+            assert_eq!(got20, vec![vec![format!("{:?}", Value::build_text("b"))]]);
+
+            let null_err = conn
+                .execute("INSERT INTO v VALUES (3, NULL, 'c')")
+                .unwrap_err();
+            assert!(
+                matches!(null_err, LimboError::Constraint(_)),
+                "expected NOT NULL constraint error, got {null_err:?}"
+            );
+        }
+        let (_db, conn) = open_sqlite(&path);
+        let mut reopened_stmt = conn.prepare("SELECT val FROM v WHERE k = ?").unwrap();
+        let _ = run_point(&mut reopened_stmt, 10);
+        let (got, executed) = run_point(&mut reopened_stmt, 20);
+        assert_eq!(
+            executed, 0,
+            "reopened post-ALTER UniqueIntBe8 index still skips VDBE"
+        );
+        assert_eq!(got, vec![vec![format!("{:?}", Value::build_text("b"))]]);
+    }
+
+    // 4. Unrecorded index tree opened for the first time after reopen persists its KeyOrder
+    //    (switch.rs lazy order recording) and handles subsequent ALTER COLUMN cleanly.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reopen-unrecorded.db");
+        {
+            let (_db, conn) = open_sqlite(&path);
+            // Create table + autoindex, then close without ever opening a cursor on the index.
+            conn.execute(
+                "CREATE TABLE empty_idx(id INTEGER PRIMARY KEY, k INTEGER NOT NULL UNIQUE, val TEXT) STRICT",
+            )
+            .unwrap();
+        }
+        {
+            let (_db, conn) = open_sqlite(&path);
+            conn.execute("INSERT INTO empty_idx VALUES (1, 42, 'ok')")
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT val FROM empty_idx WHERE k = ?")
+                .unwrap();
+            let _ = run_point(&mut stmt, 42);
+            let (got, executed) = run_point(&mut stmt, 42);
+            assert_eq!(
+                executed, 0,
+                "first-opened-after-reopen index must persist UniqueIntBe8 into storage.orders"
+            );
+            assert_eq!(got, vec![vec![format!("{:?}", Value::build_text("ok"))]]);
+
+            conn.execute("ALTER TABLE empty_idx ALTER COLUMN k TO k INTEGER")
+                .unwrap();
+            conn.execute("INSERT INTO empty_idx VALUES (2, NULL, 'null')")
+                .unwrap();
+        }
+        let (_db, conn) = open_sqlite(&path);
+        let rows = conn
+            .prepare("SELECT id, k, val FROM empty_idx ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    Value::from_i64(1),
+                    Value::from_i64(42),
+                    Value::build_text("ok"),
+                ],
+                vec![Value::from_i64(2), Value::Null, Value::build_text("null")],
+            ]
+        );
+    }
+
+    // 5. Failed ALTER COLUMN (duplicate collision on TEXT -> INTEGER) inside an explicit
+    //    transaction must leave the original schema and index intact.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alter-fail-dup.db");
+        let (_db, conn) = open_sqlite(&path);
+        conn.execute("CREATE TABLE dup(id INTEGER PRIMARY KEY, k TEXT NOT NULL UNIQUE) STRICT")
+            .unwrap();
+        conn.execute("INSERT INTO dup VALUES (1, '01'), (2, '1')")
+            .unwrap();
+        conn.execute("BEGIN").unwrap();
+        let err = conn
+            .execute("ALTER TABLE dup ALTER COLUMN k TO k INTEGER NOT NULL")
+            .unwrap_err();
+        assert!(
+            matches!(err, LimboError::Constraint(_)),
+            "expected UNIQUE constraint error on duplicate conversion, got {err:?}"
+        );
+        conn.execute("ROLLBACK").unwrap();
+        conn.execute("INSERT INTO dup VALUES (3, 'abc')").unwrap();
+        let rows = conn
+            .prepare("SELECT id, k FROM dup ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::from_i64(1), Value::build_text("01")],
+                vec![Value::from_i64(2), Value::build_text("1")],
+                vec![Value::from_i64(3), Value::build_text("abc")],
+            ]
+        );
+    }
+}
+
 /// W2-1 (AC-NS.2.1, AC-T1.3.6): runs the isolated SQL-level behavioral checks for `UniqueIntBe8`
 /// (uniqueness/DML/ranges/burst streaming, SSI conflicts & unsafe-snapshot fallback, durable
-/// reopen persistence, and non-`STRICT` SQLite flexible-typing parity) sequentially so parallel
-/// test execution stays well within macOS's default 256-FD soft limit.
+/// reopen persistence, non-`STRICT` SQLite flexible-typing parity, and `ALTER COLUMN` eligibility
+/// transitions) sequentially so parallel test execution stays well within macOS's default 256-FD
+/// soft limit.
 #[test]
 fn unique_int_be8_sql_dml_ranges_ssi_reopen_and_non_strict_parity() {
     check_unique_int_be8_dml_ranges_and_burst();
     check_unique_int_be8_ssi_conflicts();
     check_unique_int_be8_durable_reopen();
     check_non_strict_sqlite_unique_parity();
+    check_unique_int_be8_alter_column_and_reopen_transitions();
 }

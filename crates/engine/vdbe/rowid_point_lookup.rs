@@ -11,7 +11,6 @@ use std::num::NonZero;
 
 use crate::error::LimboError;
 use crate::numeric::{nonnan::NonNan, Numeric};
-use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::TransactionMode;
 use crate::types::ValueIterator;
 use crate::vdbe::builder::{CursorKey, CursorType};
@@ -19,7 +18,6 @@ use crate::vdbe::execute::{apply_column_default, apply_real_affinity};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, Register, ValueIteratorExt};
 use crate::{Result, Value, ValueRef, MAIN_DB_ID};
-use amphora_engine_parser::ast::SortOrder;
 
 /// How [`RowidPointLookupPlan`] reaches its row: directly by table rowid, or in two hops
 /// through a [`crate::storage::versioned::cursor::KeyOrder::UniqueIntBe8`] index tree whose
@@ -474,25 +472,7 @@ impl RowidPointLookupPlan {
             (CursorType::BTreeIndex(idx), CursorType::BTreeTable(t)) => (1usize, t, 0usize, idx),
             _ => return None,
         };
-        if !table.has_rowid
-            || !index.unique
-            || index.ephemeral
-            || !index.has_rowid
-            || index.is_backing_btree_index()
-            || index.where_clause.is_some()
-        {
-            return None;
-        }
-        let [idx_col] = index.columns.as_slice() else {
-            return None;
-        };
-        if idx_col.expr.is_some()
-            || idx_col.order != SortOrder::Asc
-            || !matches!(
-                idx_col.collation.unwrap_or_default(),
-                CollationSeq::Unset | CollationSeq::Binary
-            )
-        {
+        if !table.index_is_unique_int_be8(index) {
             return None;
         }
 

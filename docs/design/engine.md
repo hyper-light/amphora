@@ -392,14 +392,21 @@ PostgreSQL `int2`/`int4`/`int8` `NOT NULL` column, or a SQLite `STRICT` `INTEGER
 column (`Schema::index_is_unique_int_be8`)—stores each entry as an 8-byte sign-flipped big-endian
 key (`rowid_key(int)`) with the 8-byte big-endian table rowid as value, marked byte-ordered on the
 B-link tree and persisted with version byte `ORDER_V2_UNIQUE_INT_BE8 = 2` (while general indexes
-keep `ORDER_V1_RECORD = 1`). `VersionedCursor` translates between `[int, rowid]` records and
+keep `ORDER_V1_RECORD = 1`). A tree's `KeyOrder` is permanently fixed per tree ID once recorded
+on first open (including lazily recording an unrecorded index tree opened after reopen), and
+`ALTER TABLE ... ALTER COLUMN` rebuilds any index whose `UniqueIntBe8` eligibility flips
+(`true -> false`, such as dropping `NOT NULL` or changing `INTEGER -> TEXT`, or `false -> true`,
+such as adding `NOT NULL`) into a fresh B-tree root page, updates `sqlite_schema.rootpage`, and
+destroys the old root page so the new tree records the order the post-ALTER schema requires.
+`VersionedCursor` translates between `[int, rowid]` records and
 `(rowid_key(int), rowid_be8)` at its boundary while preserving full SQLite value-order seek
 semantics (NULLS order, floats, texts, blobs, ties). Non-`STRICT` SQLite tables never take
 `UniqueIntBe8`, preserving SQLite's flexible typing. Single-key equality `SELECT` statements over
-such indexes (`SeekGE` + `IdxGT` + `DeferredSeek` -> `ResultRow`) execute as 2-hop zero-VDBE,
+eligible indexes (`SeekGE` + `IdxGT` + `DeferredSeek` -> `ResultRow`) execute as 2-hop zero-VDBE,
 zero-allocation point lookups (`RowidPointLookupPlan` + `FastRowidCache`) on both `Statement::step`
 and `Statement::try_stream_point_fast` / `_in_burst`, with identical snapshot pinning and SSI
-safe-snapshot checks as 1-hop `SeekRowid` lookups.
+safe-snapshot checks as 1-hop `SeekRowid` lookups; non-eligible unique indexes skip 2-hop plan
+compilation at prepare time so they pay zero fast-path overhead at runtime.
 
 *Evidence.* `storage/versioned/conformance.rs`: random sequences of 2,000 operations each, in the
 executor's grammar (an insert after the seek for its key, a delete of the row the cursor is on, steps
