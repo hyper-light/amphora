@@ -42,7 +42,9 @@ use super::coalesce::{
 };
 use super::copy::{CopyIn, Then};
 use super::extended::{Formats, Message, Object, Values};
-use super::portal::{FusedInsertPlan, Portal, Prepared, collect, setting_field, stored_row_bytes};
+use super::portal::{
+    FusedInsertPlan, Portal, Portals, Prepared, collect, setting_field, stored_row_bytes,
+};
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
@@ -1262,8 +1264,8 @@ pub struct Executor {
     /// The prepared statements, and the unnamed one.
     pub(super) named: BTreeMap<String, Rc<Prepared>>,
     pub(super) unnamed: Option<Rc<Prepared>>,
-    /// The transaction's portals, the unnamed one under no name.
-    pub(super) portals: BTreeMap<String, Portal>,
+    /// The transaction's portals.
+    pub(super) portals: Portals,
     /// Whether an Execute has run since the last Sync (`XACT_FLAGS_PIPELINING`).
     pub(super) pipelining: bool,
     /// Buffered consecutive homogeneous `Bind+Execute` `INSERT`s awaiting bulk flush.
@@ -1283,6 +1285,8 @@ pub struct Executor {
     /// The tables the open transaction made or emptied, by OID (`rd_createSubid` and
     /// `rd_newRelfilelocatorSubid`, src/include/utils/rel.h): what COPY FREEZE asks for.
     fresh: BTreeSet<u32>,
+    /// The analyses of extended-protocol statements made, for [`Executor::analyses`].
+    pub(super) analyses: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1412,7 +1416,7 @@ impl Executor {
             settings: Transactional::default(),
             named: BTreeMap::new(),
             unnamed: None,
-            portals: BTreeMap::new(),
+            portals: Portals::default(),
             pipelining: false,
             fused: None,
             budget: None,
@@ -1422,11 +1426,12 @@ impl Executor {
             committing: None,
             copying: None,
             fresh: BTreeSet::new(),
+            analyses: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
 
-    fn conn(&self) -> Result<&Arc<Connection>, PgError> {
+    pub(super) fn conn(&self) -> Result<&Arc<Connection>, PgError> {
         self.conn.as_ref().ok_or_else(retired_connection_error)
     }
 
@@ -1486,6 +1491,12 @@ impl Executor {
     #[must_use]
     pub fn catalog_reads(&self) -> u64 {
         self.catalog.reads.get()
+    }
+
+    /// The analyses this session's Parse and Bind messages have made of their statements.
+    #[must_use]
+    pub fn analyses(&self) -> u64 {
+        self.analyses.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -2945,10 +2956,10 @@ impl Executor {
         }
         match portal {
             None => {
-                self.portals.insert(String::new(), Portal::undefined());
+                self.portals.insert("", Portal::undefined());
             }
             Some((name, charge)) => {
-                self.portals.insert(name, Portal::done_with_charge(charge));
+                self.portals.insert(&name, Portal::done_with_charge(charge));
             }
         }
     }
@@ -2984,7 +2995,7 @@ impl Executor {
                 carried_held.push(charge);
             }
             self.portals
-                .insert(portal, Portal::fused_insert(plan, values, carried_held));
+                .insert(&portal, Portal::fused_insert(plan, values, carried_held));
         } else {
             drop(values);
             drop(portal);

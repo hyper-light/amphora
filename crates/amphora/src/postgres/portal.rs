@@ -7,6 +7,8 @@
 //! it holds until its Executes are its rows, charged to the process's budget, and no reader
 //! (docs/design/postgres.md section 2, "Portals and long reads hold no connection between fetches").
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use amphora_engine::dialect::postgres::to_engine;
@@ -130,7 +132,18 @@ pub(super) struct Prepared {
     fields: Option<Vec<Field>>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
     pub(super) fused: Option<Rc<FusedInsertPlan>>,
+    /// Its analysis, which each Bind reuses while the schema it was made against stands
+    /// (`CachedPlanSource`'s query tree): none where it isn't an optimizable statement.
+    analyzed: RefCell<Option<Analyzed>>,
     _held: Option<Charge>,
+}
+
+/// A statement's analysis and the schema generation it was made at
+/// ([`amphora_engine::Connection::schema_generation`], which changes with every change to the
+/// schema and never repeats, so the analysis holds exactly while it is unchanged).
+struct Analyzed {
+    generation: u64,
+    query: Rc<Query>,
 }
 
 /// What a statement is, as the extended protocol tells them apart.
@@ -229,6 +242,75 @@ impl Portal {
         self.run = Run::Done;
         self._held.clear();
     }
+}
+
+/// A session's portals (portalmem.c's `PortalHashTable`): the unnamed one, which nearly every
+/// Bind names, in a slot of its own, so binding and running it allocates no name.
+#[derive(Default)]
+pub(super) struct Portals {
+    unnamed: Option<Portal>,
+    named: BTreeMap<String, Portal>,
+}
+
+impl Portals {
+    pub(super) fn get(&self, name: &str) -> Option<&Portal> {
+        if name.is_empty() {
+            self.unnamed.as_ref()
+        } else {
+            self.named.get(name)
+        }
+    }
+
+    pub(super) fn contains_key(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Puts `portal` under `name`, in place of any portal there.
+    pub(super) fn insert(&mut self, name: &str, portal: Portal) {
+        if name.is_empty() {
+            self.unnamed = Some(portal);
+        } else if let Some(slot) = self.named.get_mut(name) {
+            *slot = portal;
+        } else {
+            self.named.insert(name.to_owned(), portal);
+        }
+    }
+
+    pub(super) fn remove(&mut self, name: &str) -> Option<Portal> {
+        if name.is_empty() {
+            self.unnamed.take()
+        } else {
+            self.named.remove(name)
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.unnamed = None;
+        self.named.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.unnamed.is_none() && self.named.is_empty()
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &Portal> {
+        self.unnamed.iter().chain(self.named.values())
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Portal> {
+        self.unnamed.iter_mut().chain(self.named.values_mut())
+    }
+}
+
+/// What the analysis a statement keeps (from its Parse or a Bind, one at a time) is charged with
+/// the statement: its own size, the tree it analyzed (it holds an entry for each expression of that
+/// tree at most) and the result's columns (what a `*` expands to, beyond the tree), until the
+/// engine reports a statement's footprint itself.
+fn analyzed_bytes(tree: &Tree, fields: Option<&[Field]>) -> usize {
+    std::mem::size_of::<Analyzed>()
+        .saturating_add(std::mem::size_of::<Query>())
+        .saturating_add(tree.bytes())
+        .saturating_add(fields.map_or(0, field_bytes))
 }
 
 /// A result's columns' bytes as they are held.
@@ -421,6 +503,7 @@ impl Executor {
         let mut params = types.to_vec();
         let mut columns = None;
         let mut fused = None;
+        let mut analyzed = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
@@ -430,6 +513,8 @@ impl Executor {
             match (what, node) {
                 (What::Optimizable, _) => {
                     self.take_snapshot()?;
+                    let generation = self.conn()?.schema_generation();
+                    self.analyses.set(self.analyses.get().saturating_add(1));
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
@@ -437,7 +522,13 @@ impl Executor {
                     } else if query.command == Command::Insert {
                         fused = self.analyze_fused_insert(node, &query).map(Rc::new);
                     }
-                    params = query.params;
+                    params.clone_from(&query.params);
+                    // A Bind analyzes over the types analysis gave the parameters; this analysis
+                    // is that one only where the client gave them all.
+                    analyzed = (types == query.params.as_slice()).then(|| Analyzed {
+                        generation,
+                        query: Rc::new(query),
+                    });
                 }
                 (
                     _,
@@ -472,6 +563,11 @@ impl Executor {
             std::mem::size_of_val(params.as_slice()),
             columns.as_deref().map_or(0, field_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
+            if what == What::Optimizable {
+                analyzed_bytes(&tree, columns.as_deref())
+            } else {
+                0
+            },
         ];
         let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
         Ok(Prepared {
@@ -482,6 +578,7 @@ impl Executor {
             params,
             fields: columns,
             fused,
+            analyzed: RefCell::new(analyzed),
             _held: held,
         })
     }
@@ -690,7 +787,7 @@ impl Executor {
                 format!("cursor \"{portal}\" already exists"),
             ));
         }
-        self.portals.insert(portal.to_owned(), Portal::undefined());
+        self.portals.insert(portal, Portal::undefined());
         if count > 0 || prepared.what == What::Optimizable {
             self.take_snapshot()?;
         }
@@ -716,7 +813,7 @@ impl Executor {
             }
             defined.formats = result_formats;
         }
-        self.portals.insert(portal.to_owned(), defined);
+        self.portals.insert(portal, defined);
         wire::message(out, b'2', |_| {})
     }
 
@@ -757,6 +854,45 @@ impl Executor {
         }
     }
 
+    /// A statement's analysis at the schema's generation now (`RevalidateCachedQuery`,
+    /// plancache.c): the one kept while the schema stands, else one made again, whose result's
+    /// columns must be the statement's, and kept in its place.
+    fn analysis_of(
+        &self,
+        prepared: &Prepared,
+        id: NodeId,
+        session: &amphora_pg_analysis::Session<'_>,
+    ) -> Result<Rc<Query>, PgError> {
+        let generation = self.conn()?.schema_generation();
+        if let Ok(kept) = prepared.analyzed.try_borrow()
+            && let Some(kept) = kept.as_ref().filter(|kept| kept.generation == generation)
+        {
+            return Ok(Rc::clone(&kept.query));
+        }
+        let sql = prepared.sql.as_str();
+        self.analyses.set(self.analyses.get().saturating_add(1));
+        let query =
+            analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
+        let columns = match query.command {
+            Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
+            Command::Insert | Command::Update => None,
+        };
+        if columns != prepared.fields {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cached plan must not change result type",
+            ));
+        }
+        let query = Rc::new(query);
+        if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+            *kept = Some(Analyzed {
+                generation,
+                query: Rc::clone(&query),
+            });
+        }
+        Ok(query)
+    }
+
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
     fn define(
         &self,
@@ -775,23 +911,12 @@ impl Executor {
             (What::Optimizable, Some(id)) => {
                 let sql = prepared.sql.as_str();
                 let session = self.analysis(Some(self.began));
-                let query = analyze(&prepared.tree, id, &session, &prepared.params)
-                    .map_err(|e| refusal(e, sql))?;
+                let query = self.analysis_of(prepared, id, &session)?;
                 self.may_run(&query)?;
                 if query.locking.is_some() {
                     return Err(PgError::error(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "a SELECT that locks its rows is not supported through Bind",
-                    ));
-                }
-                let columns = match query.command {
-                    Command::Select => Some(fields(&query).map_err(|e| refusal(e, sql))?),
-                    Command::Insert | Command::Update => None,
-                };
-                if columns != prepared.fields {
-                    return Err(PgError::error(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        "cached plan must not change result type",
                     ));
                 }
                 match lower(&query, &session, params) {
@@ -909,7 +1034,7 @@ impl Executor {
         let ran = self.run_portal(name, &mut portal, max_rows, out);
         // A transaction's end takes its portals with it.
         if self.block != Block::None {
-            self.portals.insert(name.to_owned(), portal);
+            self.portals.insert(name, portal);
         }
         if ran.is_ok() {
             self.pipelining = true;
