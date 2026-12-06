@@ -1076,11 +1076,19 @@ fn file_pread_chunk(f: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::
     Ok(done)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Positional write calls this thread made through [`file_pwrite_chunk`].
+    static PWRITE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(unix)]
 fn file_pwrite_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let mut done = 0usize;
     while done < data.len() {
+        #[cfg(test)]
+        PWRITE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1127,6 +1135,8 @@ fn file_pwrite_chunk(f: &std::fs::File, offset: u64, data: &[u8]) -> std::io::Re
     use std::os::windows::fs::FileExt;
     let mut done = 0usize;
     while done < data.len() {
+        #[cfg(test)]
+        PWRITE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         let Some(at) = u64::try_from(done).ok().and_then(|d| offset.checked_add(d)) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1179,6 +1189,10 @@ fn sync_file_portable(
 /// 100% safe portable synchronous fallback [`IoRingBackend`] executing positional I/O and
 /// full platform durability barriers (`F_FULLFSYNC` on macOS, `fdatasync` on Linux,
 /// `FlushFileBuffers` on Windows) with zero hot-path allocations.
+///
+/// Slab banks are `AtomicU8` cells, which safe code cannot lend to the OS as `&[u8]`, so each
+/// operation moves its slice through `scratch` in one positional call. `scratch` grows to the
+/// largest slice submitted (a registered bank bounds it), charged to the banks' budget.
 pub struct PosixRingBackend {
     files: Vec<std::fs::File>,
     slabs: SlabBankRegistry,
@@ -1187,6 +1201,7 @@ pub struct PosixRingBackend {
     queued: VecDeque<QueuedOp>,
     ready: VecDeque<IoCompletion>,
     scratch: Box<[u8]>,
+    scratch_charged: u64,
 }
 
 impl PosixRingBackend {
@@ -1235,7 +1250,39 @@ impl PosixRingBackend {
             queued,
             ready,
             scratch: scratch.into_boxed_slice(),
+            scratch_charged: 0,
         })
+    }
+
+    /// Grows `scratch` to hold `len` bytes, charging the growth to the slab banks' budget: a
+    /// refusal is the budget's typed error, or [`LimboError::OutOfMemory`].
+    fn fit_scratch(&mut self, len: u32) -> Result<()> {
+        let need = usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+        let grow = need.saturating_sub(self.scratch.len());
+        if grow == 0 {
+            return Ok(());
+        }
+        let charge = u64::try_from(grow).map_err(|_| LimboError::IntegerOverflow)?;
+        let charged = self
+            .scratch_charged
+            .checked_add(charge)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Some(source) = &self.slabs.budget {
+            source.take("io_ring portable bounce buffer", charge)?;
+        }
+        let mut bigger = Vec::new();
+        if bigger.try_reserve_exact(need).is_err() {
+            if let Some(source) = &self.slabs.budget {
+                source.give(charge);
+            }
+            return Err(LimboError::OutOfMemory);
+        }
+        bigger.resize(need, 0u8);
+        self.scratch = bigger.into_boxed_slice();
+        if self.slabs.budget.is_some() {
+            self.scratch_charged = charged;
+        }
+        Ok(())
     }
 
     fn execute_one(&mut self, op: QueuedOp) -> IoCompletion {
@@ -1247,86 +1294,55 @@ impl PosixRingBackend {
                 },
             );
         };
-        let total = usize::try_from(op.slice.len).unwrap_or(0);
-        let chunk_cap = self.scratch.len().max(1);
+        let Some(buf) = usize::try_from(op.slice.len)
+            .ok()
+            .and_then(|n| self.scratch.get_mut(..n))
+        else {
+            return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
+        };
         match op.kind {
             QueuedOpKind::Read => {
-                let mut done = 0usize;
-                while done < total {
-                    let step = total.saturating_sub(done).min(chunk_cap);
-                    let Some(buf) = self.scratch.get_mut(..step) else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    let Some(at) = u64::try_from(done)
-                        .ok()
-                        .and_then(|d| op.file_off.checked_add(d))
-                    else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    let got = match file_pread_chunk(file, at, buf) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            return IoCompletion::failed(op.token, io_err_to_ring("pread", &e))
-                        }
-                    };
-                    if got == 0 {
-                        break;
-                    }
-                    let Some(buf_off) = u32::try_from(done)
-                        .ok()
-                        .and_then(|d| op.slice.buf_offset.checked_add(d))
-                    else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    let Some(slice_bytes) = self.scratch.get(..got) else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    if let Err(err) = self
-                        .slabs
-                        .write_bytes(op.slice.buf_idx, buf_off, slice_bytes)
-                    {
-                        return IoCompletion::failed(op.token, err);
-                    }
-                    done = done.saturating_add(got);
-                    if got < step {
-                        break;
-                    }
+                let got = match file_pread_chunk(file, op.file_off, buf) {
+                    Ok(n) => n,
+                    Err(e) => return IoCompletion::failed(op.token, io_err_to_ring("pread", &e)),
+                };
+                let Some(read) = self.scratch.get(..got) else {
+                    return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
+                };
+                if let Err(err) =
+                    self.slabs
+                        .write_bytes(op.slice.buf_idx, op.slice.buf_offset, read)
+                {
+                    return IoCompletion::failed(op.token, err);
                 }
-                IoCompletion::ok(op.token, u32::try_from(done).unwrap_or(u32::MAX))
+                IoCompletion::ok(op.token, u32::try_from(got).unwrap_or(u32::MAX))
             }
             QueuedOpKind::Write { hint: _, sync } => {
-                let mut done = 0usize;
-                while done < total {
-                    let step = total.saturating_sub(done).min(chunk_cap);
-                    let Some(buf_off) = u32::try_from(done)
-                        .ok()
-                        .and_then(|d| op.slice.buf_offset.checked_add(d))
-                    else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    let Some(buf) = self.scratch.get_mut(..step) else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    if let Err(err) = self.slabs.read_bytes(op.slice.buf_idx, buf_off, buf) {
-                        return IoCompletion::failed(op.token, err);
-                    }
-                    let Some(at) = u64::try_from(done)
-                        .ok()
-                        .and_then(|d| op.file_off.checked_add(d))
-                    else {
-                        return IoCompletion::failed(op.token, IoRingError::OffsetOverflow);
-                    };
-                    if let Err(e) = file_pwrite_chunk(file, at, buf) {
-                        return IoCompletion::failed(op.token, io_err_to_ring("pwrite", &e));
-                    }
-                    done = done.saturating_add(step);
+                if let Err(err) = self
+                    .slabs
+                    .read_bytes(op.slice.buf_idx, op.slice.buf_offset, buf)
+                {
+                    return IoCompletion::failed(op.token, err);
+                }
+                if let Err(e) = file_pwrite_chunk(file, op.file_off, buf) {
+                    return IoCompletion::failed(op.token, io_err_to_ring("pwrite", &e));
                 }
                 if sync {
                     if let Err(err) = sync_file_portable(file, self.config.sync_mode) {
                         return IoCompletion::failed(op.token, err);
                     }
                 }
-                IoCompletion::ok(op.token, u32::try_from(done).unwrap_or(u32::MAX))
+                IoCompletion::ok(op.token, op.slice.len)
+            }
+        }
+    }
+}
+
+impl Drop for PosixRingBackend {
+    fn drop(&mut self) {
+        if let Some(source) = &self.slabs.budget {
+            if self.scratch_charged > 0 {
+                source.give(self.scratch_charged);
             }
         }
     }
@@ -1342,6 +1358,7 @@ impl IoRingBackend for PosixRingBackend {
             }
             .into());
         }
+        self.fit_scratch(dst.len)?;
         let _ = self.slabs.begin_in_flight(dst.buf_idx)?;
         self.queued.push_back(QueuedOp {
             token,
@@ -1368,6 +1385,7 @@ impl IoRingBackend for PosixRingBackend {
             }
             .into());
         }
+        self.fit_scratch(src.len)?;
         let _ = self.slabs.begin_in_flight(src.buf_idx)?;
         self.queued.push_back(QueuedOp {
             token,
@@ -5526,5 +5544,50 @@ mod tests {
         assert_eq!(out[0], IoCompletion::ok(3, 2048));
         assert!(ready.is_empty());
         assert_eq!(drain_ready_queue(&mut ready, &mut out), 0);
+    }
+
+    /// Do: through the portable backend, write a 64 KiB slice of distinct bytes with its barrier,
+    /// then read it back into another slice. Expect: one positional write call for the whole
+    /// slice (not one per OS page), and the read returns every byte written.
+    #[test]
+    fn t4_posix_backend_writes_a_multi_page_slice_in_one_call() {
+        const LEN: u32 = 64 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_ring_file(&dir.path().join("posix.dat"), true).unwrap();
+        let cfg = IoRingConfig::for_host(8, 2, 1).unwrap();
+        let mut posix = PosixRingBackend::open(vec![file], cfg, None, None).unwrap();
+        let len = usize::try_from(LEN).unwrap();
+        let bank = posix.register_slab_bank(len * 2).unwrap();
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
+        posix.slab_registry().write_bytes(bank, 0, &bytes).unwrap();
+        let mut cq = [IoCompletion::ok(0, 0); 2];
+
+        let before = PWRITE_CALLS.with(std::cell::Cell::get);
+        let whole = RegisteredSlice {
+            file_idx: 0,
+            buf_idx: bank,
+            buf_offset: 0,
+            len: LEN,
+        };
+        posix
+            .submit_write_and_sync(1, 0, whole, WriteStreamHint::VirtualLogAppend, true)
+            .unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(1, LEN));
+        assert_eq!(PWRITE_CALLS.with(std::cell::Cell::get) - before, 1);
+
+        let back = RegisteredSlice {
+            buf_offset: LEN,
+            ..whole
+        };
+        posix.submit_read(2, 0, back).unwrap();
+        assert_eq!(posix.flush_and_wait(1, &mut cq).unwrap(), 1);
+        assert_eq!(cq[0], IoCompletion::ok(2, LEN));
+        let mut got = vec![0u8; len];
+        posix
+            .slab_registry()
+            .read_bytes(bank, LEN, &mut got)
+            .unwrap();
+        assert!(got == bytes, "read back differs from what was written");
     }
 }
