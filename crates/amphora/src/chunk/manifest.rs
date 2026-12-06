@@ -8,8 +8,11 @@ use std::time::Instant;
 
 use amphora_api::{Cond, Consistency, Records, Refusal, Rev, Tx, Write};
 use amphora_erasure::{Clay, ErasureError, Lrc, LrcProfile, ShardDigests};
-use hyper_seal::keys::{RECORD, Wrapped};
+use hmac::{Hmac, Mac};
+use hyper_seal::keys::{COMMITMENT, RECORD, Wrapped};
+use hyper_seal::{SealError, Secret32, TAG};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 
 use super::{ChunkError, SegmentId, StripeId};
 use crate::reshard::NodeId;
@@ -22,7 +25,10 @@ pub const MANIFEST_FAMILY: &str = "amphora.chunk.manifest";
 pub enum Tier {
     /// Read and repaired often: local groups keep a repair to a few reads.
     Hot,
-    /// Kept long and repaired rarely: Clay's repair moves the fewest bytes across the network.
+    /// Kept long and repaired rarely: Clay(14,10) is minimum-storage regenerating, so a repair
+    /// can be served by sub-chunks of each helper rather than whole shards. This mesh's transport
+    /// moves whole shards (a `Get` returns one), so a repair here reads every surviving shard;
+    /// the sub-chunk reads wait on a transport that serves byte ranges.
     Archival,
 }
 
@@ -99,18 +105,57 @@ impl CodecKind {
         }
     }
 
-    /// The shards that must each sit on a domain of their own: an LRC's local-group members (its
-    /// globals may share), every shard of Clay, which has no local groups.
+    /// The fate-disjoint domains a stripe needs: one per shard, except that LRC(4,2,1)'s two local
+    /// parities may share one. Losing that domain and any other then costs the stripe at most one
+    /// data shard beside the two local parities, which the global parity rebuilds; every other
+    /// sharing loses a pair LRC(4,2,1) cannot rebuild (a data shard with the global parity, then
+    /// its group's other data shard).
     #[must_use]
     pub const fn disjoint_shards(self) -> usize {
         match self {
-            Self::Lrc12_2_2 => LrcProfile::Lrc12_2_2
-                .data_shards()
-                .saturating_add(LrcProfile::Lrc12_2_2.local_groups()),
             Self::Lrc4_2_1 => LrcProfile::Lrc4_2_1
                 .data_shards()
                 .saturating_add(LrcProfile::Lrc4_2_1.local_groups()),
-            Self::Clay14_10 => self.total_shards(),
+            Self::Lrc12_2_2 | Self::Clay14_10 => self.total_shards(),
+        }
+    }
+
+    /// The slot, of `members` fate-disjoint ones, shard `shard` sits on: its own with a member per
+    /// shard; on LRC(4,2,1)'s six, data shards on the first four, the global parity on the fifth,
+    /// and the two local parities together on the sixth ([`Self::disjoint_shards`]). `None` for a
+    /// shard past the stripe or too few members.
+    const fn slot(self, shard: usize, members: usize) -> Option<usize> {
+        let total = self.total_shards();
+        if shard >= total {
+            return None;
+        }
+        if members >= total {
+            return Some(shard);
+        }
+        let Self::Lrc4_2_1 = self else {
+            return None;
+        };
+        let data = LrcProfile::Lrc4_2_1.data_shards();
+        let locals = LrcProfile::Lrc4_2_1.local_groups();
+        if members != self.disjoint_shards() {
+            return None;
+        }
+        if shard < data {
+            Some(shard)
+        } else if shard < data.saturating_add(locals) {
+            members.checked_sub(1)
+        } else {
+            shard.checked_sub(locals)
+        }
+    }
+
+    /// The byte that names the codec in a manifest's commitment: its variant's place, as postcard
+    /// writes it, so codecs are only ever appended.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Lrc12_2_2 => 0,
+            Self::Lrc4_2_1 => 1,
+            Self::Clay14_10 => 2,
         }
     }
 
@@ -182,9 +227,8 @@ pub struct Placement(Vec<NodeId>);
 
 impl Placement {
     /// Spreads `codec`'s shards over `members`, one node per fate-disjoint domain (a copyset of
-    /// [`crate::placement::copyset::Copysets`]): shard `i` on member `i mod width`, so with a
-    /// member per shard every shard is alone, and with fewer the globals, last in shard order,
-    /// share the first members' domains.
+    /// [`crate::placement::copyset::Copysets`]): with a member per shard every shard is alone, and
+    /// LRC(4,2,1) on six puts its two local parities on one ([`CodecKind::disjoint_shards`]).
     ///
     /// # Errors
     /// [`ChunkError::InsufficientDomains`] for fewer members than the codec's local groups need,
@@ -206,8 +250,8 @@ impl Placement {
         let width = members.len().min(codec.total_shards());
         let nodes = (0..codec.total_shards())
             .map(|shard| {
-                shard
-                    .checked_rem(width)
+                codec
+                    .slot(shard, width)
                     .and_then(|slot| members.get(slot).copied())
                     .ok_or(ChunkError::InsufficientDomains {
                         domains: members.len(),
@@ -216,6 +260,30 @@ impl Placement {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self(nodes))
+    }
+
+    /// Whether this is the placement [`Self::spread`] makes for `codec` over its own nodes: each
+    /// node in one domain, and shards sharing a node only where `codec` lets them.
+    fn is_spread_of(&self, codec: CodecKind) -> bool {
+        let width = self
+            .0
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let mut members = vec![None; width];
+        for (shard, node) in self.0.iter().enumerate() {
+            let Some(member) = codec
+                .slot(shard, width)
+                .and_then(|slot| members.get_mut(slot))
+            else {
+                return false;
+            };
+            member.get_or_insert(*node);
+        }
+        members
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|members| Self::spread(codec, &members).as_ref() == Ok(self))
     }
 
     /// The node of shard `shard`.
@@ -230,16 +298,63 @@ impl Placement {
     }
 }
 
-/// The segment's data key, wrapped under the cell's key, and the GCM tag of the sealed segment.
+/// The segment's data key, wrapped under the cell's key, the GCM tag of the sealed segment, and
+/// the key's commitment to the manifest fields the tag does not cover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedKey {
     /// [`Wrapped::encode`]'s record: the parent key's ID and generation (the key epoch), and the
     /// data key under AES-256-KW.
     pub record: Vec<u8>,
-    pub tag: [u8; hyper_seal::TAG],
+    pub tag: [u8; TAG],
+    /// [`SealedKey::commit`]'s HMAC-SHA-256 under the data key.
+    pub commitment: [u8; COMMITMENT],
 }
 
+/// What starts every manifest commitment, so a MAC made under the same key for anything else
+/// never verifies as one.
+const COMMIT_LABEL: &[u8] = b"amphora.chunk.manifest.v1";
+
 impl SealedKey {
+    /// The data key `secret`'s commitment to a stripe's identity, codec and lengths: HMAC-SHA-256
+    /// (RFC 2104) over the label, segment, generation, attempt, codec, payload and shard lengths.
+    /// GCM authenticates the sealed bytes and the segment; this binds the key to the rest, so a
+    /// manifest rewritten in Meta (a payload cut short, another codec, another generation) and a
+    /// key that is not the one sealed are caught before anything opens.
+    ///
+    /// # Errors
+    /// [`ChunkError::Seal`] when the MAC refuses the key.
+    pub fn commit(
+        secret: &Secret32,
+        stripe: &StripeId,
+        codec: CodecKind,
+        payload_len: u64,
+        shard_len: u64,
+    ) -> Result<[u8; COMMITMENT], ChunkError> {
+        Ok(Self::mac(secret, stripe, codec, payload_len, shard_len)?
+            .finalize()
+            .into_bytes()
+            .into())
+    }
+
+    fn mac(
+        secret: &Secret32,
+        stripe: &StripeId,
+        codec: CodecKind,
+        payload_len: u64,
+        shard_len: u64,
+    ) -> Result<Hmac<Sha256>, ChunkError> {
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.bytes())
+            .map_err(|_| ChunkError::Seal(SealError::Seal))?;
+        mac.update(COMMIT_LABEL);
+        mac.update(&stripe.segment.0);
+        mac.update(&stripe.generation.to_le_bytes());
+        mac.update(&stripe.attempt);
+        mac.update(&[codec.tag()]);
+        mac.update(&payload_len.to_le_bytes());
+        mac.update(&shard_len.to_le_bytes());
+        Ok(mac)
+    }
+
     /// The wrapped key the record holds.
     ///
     /// # Errors
@@ -273,6 +388,36 @@ impl SegmentManifest {
         Ok(self.key.wrapped()?.generation)
     }
 
+    /// The generation a stripe replacing this one is staged at.
+    ///
+    /// # Errors
+    /// [`ChunkError::Overflow`] past `u64`.
+    pub fn next_generation(&self) -> Result<u64, ChunkError> {
+        self.stripe
+            .generation
+            .checked_add(1)
+            .ok_or(ChunkError::Overflow { what: "generation" })
+    }
+
+    /// Whether `secret`, unwrapped from this manifest's key record, committed to its stripe, codec
+    /// and lengths, compared in constant time.
+    ///
+    /// # Errors
+    /// [`ChunkError::Tampered`] when it did not, [`ChunkError::Seal`] when the MAC refuses the key.
+    pub fn check_commitment(&self, secret: &Secret32) -> Result<(), ChunkError> {
+        SealedKey::mac(
+            secret,
+            &self.stripe,
+            self.codec,
+            self.payload_len,
+            self.shard_len,
+        )?
+        .verify_slice(&self.key.commitment)
+        .map_err(|_| ChunkError::Tampered {
+            segment: self.stripe.segment,
+        })
+    }
+
     /// The digests as the codec checks them.
     #[must_use]
     pub fn shard_digests(&self) -> ShardDigests {
@@ -287,13 +432,25 @@ impl SegmentManifest {
         postcard::to_allocvec(self).map_err(|_| ChunkError::MalformedManifest { why: "encode" })
     }
 
-    /// Parses a manifest from Meta, refusing one whose parts disagree with its codec.
+    /// Parses a manifest from Meta, refusing one longer than any manifest, with bytes past its
+    /// end, or whose parts disagree with its codec: its digests and placement, the shard length
+    /// its payload needs, a stripe past memory, or sealed bytes past one GCM message.
     ///
     /// # Errors
     /// [`ChunkError::MalformedManifest`] naming what does not hold.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChunkError> {
-        let manifest: Self = postcard::from_bytes(bytes)
+        if bytes.len() > MAX_ENCODED_MANIFEST_BYTES {
+            return Err(ChunkError::MalformedManifest {
+                why: "longer than any manifest",
+            });
+        }
+        let (manifest, rest): (Self, &[u8]) = postcard::take_from_bytes(bytes)
             .map_err(|_| ChunkError::MalformedManifest { why: "postcard" })?;
+        if !rest.is_empty() {
+            return Err(ChunkError::MalformedManifest {
+                why: "bytes past the manifest",
+            });
+        }
         let total = manifest.codec.total_shards();
         if manifest.digests.len() != total {
             return Err(ChunkError::MalformedManifest {
@@ -303,6 +460,11 @@ impl SegmentManifest {
         if manifest.placement.nodes().len() != total {
             return Err(ChunkError::MalformedManifest {
                 why: "placement count",
+            });
+        }
+        if !manifest.placement.is_spread_of(manifest.codec) {
+            return Err(ChunkError::MalformedManifest {
+                why: "placement shares a domain its codec does not allow",
             });
         }
         if manifest.key.record.len() != RECORD {
@@ -316,17 +478,66 @@ impl SegmentManifest {
             })?;
         let expected = manifest
             .codec
-            .codec()?
-            .shard_len(payload_len, manifest.codec.data_shards())?;
+            .codec()
+            .and_then(|codec| codec.shard_len(payload_len, manifest.codec.data_shards()))
+            .map_err(|_| ChunkError::MalformedManifest {
+                why: "payload length",
+            })?;
         if u64::try_from(expected).ok() != Some(manifest.shard_len) {
             return Err(ChunkError::MalformedManifest {
                 why: "shard length not the codec's for the payload",
+            });
+        }
+        if total.checked_mul(expected).is_none() {
+            return Err(ChunkError::MalformedManifest {
+                why: "stripe past memory",
+            });
+        }
+        let sealed = manifest
+            .codec
+            .data_shards()
+            .checked_mul(expected)
+            .and_then(|sealed| u64::try_from(sealed).ok());
+        if sealed.is_none_or(|sealed| sealed > GCM_MAX_PLAINTEXT) {
+            return Err(ChunkError::MalformedManifest {
+                why: "sealed bytes past one GCM message",
             });
         }
         manifest.key.wrapped()?;
         Ok(manifest)
     }
 }
+
+/// The most bytes one AES-GCM invocation seals: 2^39 - 256 bits, 2^36 - 32 bytes (NIST SP
+/// 800-38D §5.2.1.1).
+const GCM_MAX_PLAINTEXT: u64 = 0xF_FFFF_FFE0;
+
+/// Postcard's widest `u64` varint (its wire format: 7 bits a byte).
+const VARINT_U64: usize = 10;
+/// Postcard's widest `u32` varint.
+const VARINT_U32: usize = 5;
+/// A sequence's length, postcard's varint, for any length under 128.
+const SEQ_LEN: usize = 1;
+/// The widest stripe's shards.
+const MAX_SHARDS: usize = CodecKind::Lrc12_2_2.total_shards();
+
+/// The longest manifest [`SegmentManifest::encode`] writes: postcard writes fixed arrays and
+/// newtypes as their bytes, and a codec as its variant's varint, one byte; every count is the
+/// widest stripe's. A test encodes a manifest of every field's widest value and finds this length.
+pub const MAX_ENCODED_MANIFEST_BYTES: usize = 16
+    + VARINT_U64
+    + 16
+    + SEQ_LEN
+    + VARINT_U64
+    + VARINT_U64
+    + SEQ_LEN
+    + MAX_SHARDS * VARINT_U32
+    + SEQ_LEN
+    + MAX_SHARDS * VARINT_U64
+    + SEQ_LEN
+    + RECORD
+    + TAG
+    + COMMITMENT;
 
 /// Manifests in Meta, through Amphora's records API.
 pub struct ManifestStore<'a, R: Records + ?Sized> {
@@ -354,19 +565,29 @@ impl<'a, R: Records + ?Sized> ManifestStore<'a, R> {
             Consistency::Linearizable,
             until,
         )?;
-        row.map(|row| Ok((SegmentManifest::decode(&row.value)?, row.rev)))
-            .transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let manifest = SegmentManifest::decode(&row.value)?;
+        if manifest.stripe.segment != segment {
+            return Err(ChunkError::MalformedManifest {
+                why: "another segment's manifest",
+            });
+        }
+        Ok(Some((manifest, row.rev)))
     }
 
     /// Publishes `manifest` if its segment's row is still where its writer read it: absent for
-    /// `read: None`, at that revision for `Some`.
+    /// `read: None`, and for `Some` the manifest read at that revision, which `manifest` must
+    /// supersede with a later generation, so a segment's generations only rise.
     ///
     /// # Errors
+    /// [`ChunkError::StaleGeneration`] for a generation not past the one read,
     /// [`ChunkError::ManifestRaced`] when another writer published first, or Meta's refusal.
     pub fn publish(
         &self,
         manifest: &SegmentManifest,
-        read: Option<Rev>,
+        read: Option<(&SegmentManifest, Rev)>,
         until: Instant,
     ) -> Result<Rev, ChunkError> {
         let segment = manifest.stripe.segment;
@@ -377,7 +598,14 @@ impl<'a, R: Records + ?Sized> ManifestStore<'a, R> {
                 family: family.clone(),
                 key: key.clone(),
             },
-            Some(rev) => Cond::At {
+            Some((prior, _)) if manifest.stripe.generation <= prior.stripe.generation => {
+                return Err(ChunkError::StaleGeneration {
+                    segment,
+                    generation: manifest.stripe.generation,
+                    published: prior.stripe.generation,
+                });
+            }
+            Some((_, rev)) => Cond::At {
                 family: family.clone(),
                 key: key.clone(),
                 rev,

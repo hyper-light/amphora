@@ -22,9 +22,14 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use amphora::chunk::client::{self, SegmentWrite};
-use amphora::chunk::manifest::{CodecKind, ManifestStore, Placement, SegmentManifest, Tier};
-use amphora::chunk::server::{ChunkServer, Fault, MemoryMesh};
-use amphora::chunk::{ChunkError, ChunkKey, ChunkReply, ChunkRequest, ChunkTransport, SegmentId};
+use amphora::chunk::manifest::{
+    CodecKind, MANIFEST_FAMILY, MAX_ENCODED_MANIFEST_BYTES, ManifestStore, Placement,
+    SegmentManifest, Tier,
+};
+use amphora::chunk::server::{ChunkServer, Fault, MemoryMesh, MemorySession};
+use amphora::chunk::{
+    ChunkError, ChunkKey, ChunkReply, ChunkRequest, ChunkTransport, SegmentId, StripeId,
+};
 use amphora::identity::embedded_ca::{CaConfig, EmbeddedCa, KeySeed};
 use amphora::identity::rbac::{AuthRefusal, ClusterOp};
 use amphora::identity::spiffe::{SpiffeId, TrustDomain, VerifiedSpiffePeer};
@@ -32,8 +37,8 @@ use amphora::identity::{IdentitySource, SvidRequest};
 use amphora::placement::copyset::{CopysetSpec, Copysets, DomainKind, FailureDomain};
 use amphora::reshard::NodeId;
 use amphora_api::sim::{SimLimits, SimRecords};
-use amphora_api::{Changes, Consistency, Page, Records, Refusal, Rev, Row, Scan, Tx};
-use amphora_erasure::{ShardMask, crc32c};
+use amphora_api::{Changes, Consistency, Page, Records, Refusal, Rev, Row, Scan, Tx, Write};
+use amphora_erasure::{ErasureError, ShardMask, crc32c};
 use hyper_seal::keys::WrappingKey;
 
 /// 2026-05-28T20:26:40Z: the simulated clock the identities are issued at.
@@ -42,9 +47,11 @@ const DOMAIN: &str = "amphora.test";
 const CELL: u32 = 7;
 /// Room for every stripe a scenario writes on one node.
 const NODE_CAPACITY: u64 = 1 << 24;
-/// Keys this test process holds at once: each of its seven tests, run in parallel, holds its cell
-/// key and one segment key.
-const KEYS_HELD: usize = 7 * 2;
+/// The tests in this file that hold keys.
+const KEYED_TESTS: usize = 15;
+/// Keys this test process holds at once: each keyed test, run in parallel, holds its cell key and
+/// one segment key.
+const KEYS_HELD: usize = KEYED_TESTS * 2;
 
 fn until() -> Instant {
     Instant::now() + Duration::from_secs(60)
@@ -165,7 +172,7 @@ fn write(
     cell: &mut Cell,
     writer: &VerifiedSpiffePeer,
     write: SegmentWrite<'_>,
-    read: Option<u64>,
+    read: Option<(&SegmentManifest, Rev)>,
 ) -> Result<client::Published, ChunkError> {
     let meta = ManifestStore::new(&cell.records);
     let mut transport = cell.mesh.session(writer.clone());
@@ -368,7 +375,7 @@ fn s14_4_3_competing_compactors_one_winner_and_no_orphans_after_collection() {
     let meta = ManifestStore::new(&cell.records);
     let (read_manifest, read_rev) = meta.load(id, until()).unwrap().unwrap();
     assert_eq!(read_rev, base.rev);
-    let next = read_manifest.stripe.generation + 1;
+    let next = read_manifest.next_generation().unwrap();
     let compacted_a = payload(2, 2_500);
     let compacted_b = payload(3, 2_400);
     let staged_a = client::stage(
@@ -403,7 +410,7 @@ fn s14_4_3_competing_compactors_one_winner_and_no_orphans_after_collection() {
         &mut cell.mesh.session(compactor_a.clone()),
         &meta,
         staged_a,
-        Some(read_rev),
+        Some((&read_manifest, read_rev)),
         until(),
     )
     .unwrap();
@@ -414,7 +421,7 @@ fn s14_4_3_competing_compactors_one_winner_and_no_orphans_after_collection() {
         &mut cell.mesh.session(compactor_b.clone()),
         &meta,
         staged_b,
-        Some(read_rev),
+        Some((&read_manifest, read_rev)),
         until(),
     );
     assert_eq!(
@@ -446,7 +453,7 @@ fn s14_4_3_competing_compactors_one_winner_and_no_orphans_after_collection() {
         &cell.cell_key,
         SegmentWrite {
             segment: id,
-            generation: winner.manifest.stripe.generation + 1,
+            generation: winner.manifest.next_generation().unwrap(),
             payload: &in_flight,
             codec,
             placement: placement.clone(),
@@ -472,7 +479,14 @@ fn s14_4_3_competing_compactors_one_winner_and_no_orphans_after_collection() {
     let read = client::read(&mut collector, &meta, &cell.cell_key, id, until()).unwrap();
     assert_eq!(read.payload, compacted_a);
 
-    let c = client::publish(&mut collector, &meta, staged_c, Some(winner.rev), until()).unwrap();
+    let c = client::publish(
+        &mut collector,
+        &meta,
+        staged_c,
+        Some((&winner.manifest, winner.rev)),
+        until(),
+    )
+    .unwrap();
     let collected = client::collect(&mut collector, &meta, id, &cell.nodes, until()).unwrap();
     assert_eq!(collected.deleted, 16);
     let after = chunks(&mut collector, &cell.nodes, id);
@@ -544,8 +558,8 @@ fn s14_4_4_six_hosts_select_lrc_4_2_1_fewer_refused_and_rbac_denies() {
     let placement = Placement::spread(codec, members).unwrap();
     let used: BTreeSet<NodeId> = placement.nodes().iter().copied().collect();
     assert_eq!(used.len(), 6, "every host holds a shard");
-    // LRC(4,2,1) layout: shard 6 is the global parity, the only shard sharing a host.
-    assert_eq!(placement.node(6), placement.node(0));
+    // LRC(4,2,1) layout: shards 4 and 5 are the local parities, the only two sharing a host.
+    assert_eq!(placement.node(4), placement.node(5));
     assert_eq!(
         Placement::spread(codec, &members[..5]),
         Err(ChunkError::InsufficientDomains {
@@ -610,6 +624,7 @@ fn s14_4_4_six_hosts_select_lrc_4_2_1_fewer_refused_and_rbac_denies() {
     let resolver = peer(&mut ca, "resolver", CELL, 201);
     let foreign_chunk = peer(&mut ca, "chunk", CELL + 1, 202);
     let local_chunk = peer(&mut ca, "chunk", CELL, 203);
+    let cache = peer(&mut ca, "cache", CELL, 204);
     let refused = client::stage(
         &mut cell.mesh.session(gateway.clone()),
         &cell.cell_key,
@@ -689,32 +704,60 @@ fn s14_4_4_six_hosts_select_lrc_4_2_1_fewer_refused_and_rbac_denies() {
             ))
         ));
     }
-    for request in [ChunkRequest::Get { key: chunk }, ChunkRequest::Scrub] {
-        for denied in [&gateway, &resolver] {
+    for denied in [&gateway, &resolver] {
+        assert!(matches!(
+            cell.mesh
+                .session(denied.clone())
+                .call(node, ChunkRequest::Get { key: chunk }),
+            Err(ChunkError::Denied(AuthRefusal::RoleNotAuthorized {
+                op: ClusterOp::ChunkRead,
+                ..
+            }))
+        ));
+    }
+    // A scrub or a listing walks every chunk a node holds: the cell's own writers' business.
+    let surveys = [ChunkRequest::Scrub, ChunkRequest::List { segment: id }];
+    for request in &surveys {
+        for denied in [&gateway, &resolver, &cache] {
             assert!(matches!(
                 cell.mesh
                     .session(denied.clone())
                     .call(node, request.clone()),
                 Err(ChunkError::Denied(AuthRefusal::RoleNotAuthorized {
-                    op: ClusterOp::ChunkRead,
+                    op: ClusterOp::ChunkWrite,
                     ..
                 }))
             ));
         }
+        assert!(matches!(
+            cell.mesh
+                .session(foreign_chunk.clone())
+                .call(node, request.clone()),
+            Err(ChunkError::Denied(AuthRefusal::CrossCellNotAuthorized {
+                local_cell_id: CELL,
+                op: ClusterOp::ChunkWrite,
+                ..
+            }))
+        ));
     }
-    assert_eq!(
-        cell.mesh
-            .session(local_chunk.clone())
-            .call(node, ChunkRequest::Get { key: chunk }),
-        Ok(ChunkReply::Shard(shard))
-    );
-    assert_eq!(
-        cell.mesh
-            .session(foreign_chunk)
-            .call(node, ChunkRequest::Scrub),
-        Ok(ChunkReply::Scrubbed { damaged: vec![] }),
-        "chunk reads span cells"
-    );
+    for request in &write_ops {
+        assert!(matches!(
+            cell.mesh.session(cache.clone()).call(node, request.clone()),
+            Err(ChunkError::Denied(AuthRefusal::RoleNotAuthorized {
+                op: ClusterOp::ChunkWrite,
+                ..
+            }))
+        ));
+    }
+    for reader in [&local_chunk, &foreign_chunk, &cache] {
+        assert_eq!(
+            cell.mesh
+                .session(reader.clone())
+                .call(node, ChunkRequest::Get { key: chunk }),
+            Ok(ChunkReply::Shard(shard.clone())),
+            "a shard read spans cells and roles that read chunks"
+        );
+    }
 }
 
 /// S14.4.3's boundary (CLAUDE.md §6, hostile input to every parser): hand Meta's manifest parser
@@ -771,11 +814,53 @@ fn manifest_parser_refuses_hostile_bytes() {
     assert!(malformed(SegmentManifest::decode(
         &shrunk.encode().unwrap()
     )));
-    let mut clipped = published.manifest;
+    let mut clipped = published.manifest.clone();
     clipped.key.record.truncate(10);
     assert!(malformed(SegmentManifest::decode(
         &clipped.encode().unwrap()
     )));
+
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(
+        malformed(SegmentManifest::decode(&trailing)),
+        "a trailing byte"
+    );
+    let mut oversized = good.clone();
+    oversized.resize(MAX_ENCODED_MANIFEST_BYTES + 1, 0);
+    assert!(
+        malformed(SegmentManifest::decode(&oversized)),
+        "past the longest manifest"
+    );
+    let one_node = vec![NodeId(1); 16];
+    let repeated: Vec<NodeId> = (1..=15).chain([1]).map(NodeId).collect();
+    for nodes in [one_node, repeated] {
+        let mut shared = published.manifest.clone();
+        shared.placement = postcard::from_bytes(&postcard::to_allocvec(&nodes).unwrap()).unwrap();
+        assert!(
+            malformed(SegmentManifest::decode(&shared.encode().unwrap())),
+            "{nodes:?}: shards sharing a node"
+        );
+    }
+    let mut widest = published.manifest.clone();
+    widest.stripe.generation = u64::MAX;
+    widest.payload_len = u64::MAX;
+    widest.shard_len = u64::MAX;
+    widest.digests = vec![u32::MAX; 16];
+    widest.placement =
+        postcard::from_bytes(&postcard::to_allocvec(&vec![NodeId(u64::MAX); 16]).unwrap()).unwrap();
+    assert_eq!(
+        widest.encode().unwrap().len(),
+        MAX_ENCODED_MANIFEST_BYTES,
+        "the bound is the longest manifest the encoder writes"
+    );
+    let mut huge = published.manifest;
+    huge.payload_len = u64::MAX;
+    huge.shard_len = u64::MAX.div_ceil(12);
+    assert!(
+        malformed(SegmentManifest::decode(&huge.encode().unwrap())),
+        "sealed bytes past one GCM message (NIST SP 800-38D 5.2.1.1)"
+    );
 }
 
 /// The archival tier (item 14.4: Clay(14,10) when 14 domains and the archival tier are asked for):
@@ -835,11 +920,28 @@ fn archival_clay_14_10_reads_through_four_losses_and_repairs_clean() {
     assert_eq!(shards_of(&mut transport, &manifest), original);
 }
 
-/// Meta that commits a transaction and then answers `Timeout`, as a deadline that lapses after the
-/// commit landed does ("a submitted transaction may still commit").
-struct CommitsThenTimesOut(SimRecords);
+/// Meta whose commits end in `refusal`: after landing when `lands`, as a deadline that lapses after
+/// the commit does ("a submitted transaction may still commit"), or without landing.
+struct RefusingMeta {
+    records: SimRecords,
+    lands: bool,
+    refusal: Refusal,
+}
 
-impl Records for CommitsThenTimesOut {
+impl RefusingMeta {
+    fn new(lands: bool, refusal: Refusal) -> Self {
+        Self {
+            records: SimRecords::new(SimLimits {
+                rows: 64,
+                versions: 256,
+            }),
+            lands,
+            refusal,
+        }
+    }
+}
+
+impl Records for RefusingMeta {
     fn get(
         &self,
         family: &str,
@@ -847,14 +949,16 @@ impl Records for CommitsThenTimesOut {
         at: Consistency,
         until: Instant,
     ) -> Result<Option<Row>, Refusal> {
-        self.0.get(family, key, at, until)
+        self.records.get(family, key, at, until)
     }
     fn scan(&self, family: &str, scan: Scan, until: Instant) -> Result<Page, Refusal> {
-        self.0.scan(family, scan, until)
+        self.records.scan(family, scan, until)
     }
     fn commit(&self, tx: Tx, until: Instant) -> Result<Rev, Refusal> {
-        self.0.commit(tx, until)?;
-        Err(Refusal::Timeout)
+        if self.lands {
+            self.records.commit(tx, until)?;
+        }
+        Err(self.refusal.clone())
     }
     fn changes(
         &self,
@@ -863,19 +967,19 @@ impl Records for CommitsThenTimesOut {
         limit: usize,
         until: Instant,
     ) -> Result<Changes, Refusal> {
-        self.0.changes(family, after, limit, until)
+        self.records.changes(family, after, limit, until)
     }
     fn wait(&self, family: &str, after: Rev, until: Instant) -> Result<Rev, Refusal> {
-        self.0.wait(family, after, until)
+        self.records.wait(family, after, until)
     }
     fn changed(&self, family: &str, after: Rev, until: Instant) -> Result<Option<Rev>, Refusal> {
-        self.0.changed(family, after, until)
+        self.records.changed(family, after, until)
     }
     fn head(&self, until: Instant) -> Result<Rev, Refusal> {
-        self.0.head(until)
+        self.records.head(until)
     }
     fn compact(&self, before: Rev, until: Instant) -> Result<(), Refusal> {
-        self.0.compact(before, until)
+        self.records.compact(before, until)
     }
 }
 
@@ -887,10 +991,7 @@ fn publish_with_unknown_outcome_keeps_its_shards() {
     let mut ca = ca();
     let writer = peer(&mut ca, "log", CELL, 100);
     let mut cell = cell(16);
-    let records = CommitsThenTimesOut(SimRecords::new(SimLimits {
-        rows: 64,
-        versions: 256,
-    }));
+    let records = RefusingMeta::new(true, Refusal::Timeout);
     let meta = ManifestStore::new(&records);
     let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
     let placement = Placement::spread(codec, &cell.nodes).unwrap();
@@ -918,4 +1019,589 @@ fn publish_with_unknown_outcome_keeps_its_shards() {
     );
     let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
     assert_eq!(read.payload, bytes);
+}
+
+/// S14.4.3's other ends of a failed publish: one Meta refuses as full certainly did not land, so
+/// its shards are taken back; one whose outcome is unknown and did not land keeps them, reads as
+/// no manifest, and its shards are collected once a later generation publishes.
+#[test]
+fn a_certain_publish_failure_takes_back_and_an_unknown_one_is_collected_later() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let id = segment(22);
+    let bytes = payload(22, 1_800);
+    let write_at = |generation| SegmentWrite {
+        segment: id,
+        generation,
+        payload: &bytes,
+        codec,
+        placement: placement.clone(),
+    };
+
+    let full = RefusingMeta::new(false, Refusal::Full { limit: 1 });
+    let mut transport = cell.mesh.session(writer.clone());
+    let staged = client::stage(&mut transport, &cell.cell_key, write_at(0)).unwrap();
+    let outcome = client::publish(
+        &mut transport,
+        &ManifestStore::new(&full),
+        staged,
+        None,
+        until(),
+    );
+    assert_eq!(outcome, Err(ChunkError::Meta(Refusal::Full { limit: 1 })));
+    assert!(
+        chunks(&mut transport, &cell.nodes, id).is_empty(),
+        "a refusal that certainly did not land takes every shard back"
+    );
+
+    let unknown = RefusingMeta::new(false, Refusal::UnknownOutcome);
+    let unknown_meta = ManifestStore::new(&unknown);
+    let staged = client::stage(&mut transport, &cell.cell_key, write_at(0)).unwrap();
+    let orphan = staged.manifest.stripe;
+    let outcome = client::publish(&mut transport, &unknown_meta, staged, None, until());
+    assert_eq!(outcome, Err(ChunkError::Meta(Refusal::UnknownOutcome)));
+    assert_eq!(chunks(&mut transport, &cell.nodes, id).len(), 16);
+    assert_eq!(
+        client::read(&mut transport, &unknown_meta, &cell.cell_key, id, until()),
+        Err(ChunkError::NoManifest { segment: id })
+    );
+
+    let meta = ManifestStore::new(&cell.records);
+    let staged = client::stage(&mut transport, &cell.cell_key, write_at(1)).unwrap();
+    let published = client::publish(&mut transport, &meta, staged, None, until()).unwrap();
+    let collected = client::collect(&mut transport, &meta, id, &cell.nodes, until()).unwrap();
+    assert_eq!(
+        collected.deleted, 16,
+        "the stripe whose publish never landed"
+    );
+    let left = chunks(&mut transport, &cell.nodes, id);
+    assert_eq!(left.len(), 16);
+    assert!(
+        left.iter()
+            .all(|key| key.stripe == published.manifest.stripe && key.stripe != orphan)
+    );
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until()).unwrap();
+    assert_eq!(read.payload, bytes);
+}
+
+/// S14.4.3's staging rollback: stage onto a cell whose ninth node has no room; expect the stage
+/// refused with that node's `Full` and every shard already put taken back.
+#[test]
+fn a_stage_refused_midway_takes_back_its_shards() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let full = cell.nodes[8];
+    cell.mesh.add(ChunkServer::new(full, CELL, 1));
+    let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let id = segment(23);
+    let bytes = payload(23, 1_200);
+    let mut transport = cell.mesh.session(writer.clone());
+    let refused = client::stage(
+        &mut transport,
+        &cell.cell_key,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+    );
+    assert!(
+        matches!(refused, Err(ChunkError::Full { node, .. }) if node == full),
+        "{refused:?}"
+    );
+    assert!(chunks(&mut transport, &cell.nodes, id).is_empty());
+}
+
+/// Rewrites `manifest`'s Meta row unconditionally: what a party that can write Meta, but holds no
+/// segment key, can do.
+fn overwrite(records: &SimRecords, segment: SegmentId, manifest: &SegmentManifest) {
+    records
+        .commit(
+            Tx {
+                conds: vec![],
+                writes: vec![Write::Put {
+                    family: MANIFEST_FAMILY.to_owned(),
+                    key: segment.0.to_vec(),
+                    value: manifest.encode().unwrap(),
+                }],
+            },
+            until(),
+        )
+        .unwrap();
+}
+
+/// S14.4.1's key commitment: rewrite a published Clay(14,10) manifest's payload length in Meta from
+/// 5,000 to 2,561 bytes, a length whose shard length is the same, so the parser alone accepts it;
+/// expect the read refused as tampered, never the segment silently cut short.
+#[test]
+fn a_payload_length_rewritten_in_meta_is_tampered_not_truncated() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(14);
+    let codec = CodecKind::Clay14_10;
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(55, 5_000);
+    let id = segment(55);
+    let published = write(
+        &mut cell,
+        &writer,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+        None,
+    )
+    .unwrap();
+    let mut forged = published.manifest.clone();
+    forged.payload_len = 2_561;
+    assert_eq!(
+        SegmentManifest::decode(&forged.encode().unwrap()),
+        Ok(forged.clone()),
+        "the parser alone cannot tell"
+    );
+    overwrite(&cell.records, id, &forged);
+    let meta = ManifestStore::new(&cell.records);
+    let read = client::read(
+        &mut cell.mesh.session(writer.clone()),
+        &meta,
+        &cell.cell_key,
+        id,
+        until(),
+    );
+    assert_eq!(read, Err(ChunkError::Tampered { segment: id }));
+}
+
+/// A difference whose CRC-32C contribution is zero: the CRC-32C (Castagnoli) generator polynomial,
+/// reflected, so XORing it into any shard at any offset leaves the shard's CRC-32C unchanged.
+const CRC_PRESERVING: [u8; 5] = [0x01, 0x03, 0x83, 0x6B, 0xF2];
+
+/// `bytes` with [`CRC_PRESERVING`] XORed in at its start.
+fn forge(bytes: &[u8]) -> Vec<u8> {
+    let mut forged = bytes.to_vec();
+    for (byte, delta) in forged.iter_mut().zip(CRC_PRESERVING) {
+        *byte ^= delta;
+    }
+    forged
+}
+
+/// S14.4.2's write-back boundary: lose data shard 0 and XOR shard 1 with a CRC-32C-preserving
+/// difference, so shard 1 passes its digest and shard 0 rebuilds from it to bytes that pass theirs;
+/// expect the read refused as tampered and shard 0's node never given the forged bytes.
+#[test]
+fn a_crc_preserving_forgery_is_tampered_and_never_written_back() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let codec = CodecKind::Lrc12_2_2;
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(77, 4_096);
+    let id = segment(77);
+    let manifest = write(
+        &mut cell,
+        &writer,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+        None,
+    )
+    .unwrap()
+    .manifest;
+    let original = shards_of(&mut cell.mesh.session(writer.clone()), &manifest);
+
+    let (lost_node, lost) = key(&manifest, 0);
+    cell.mesh
+        .inject(Fault::Lose {
+            node: lost_node,
+            key: lost,
+        })
+        .unwrap();
+    let (forged_node, forged) = key(&manifest, 1);
+    for (at, delta) in CRC_PRESERVING.iter().enumerate() {
+        for bit in (0..8u64).filter(|bit| delta >> bit & 1 == 1) {
+            cell.mesh
+                .inject(Fault::FlipBit {
+                    node: forged_node,
+                    key: forged,
+                    bit: at as u64 * 8 + bit,
+                })
+                .unwrap();
+        }
+    }
+    let mut transport = cell.mesh.session(writer.clone());
+    let served = match transport.call(forged_node, ChunkRequest::Get { key: forged }) {
+        Ok(ChunkReply::Shard(bytes)) => bytes,
+        other => panic!("get answered {other:?}"),
+    };
+    assert_eq!(served, forge(&original[1]), "the forgery passes its node");
+    assert_eq!(crc32c(&served), manifest.digests[1]);
+
+    let meta = ManifestStore::new(&cell.records);
+    let read = client::read(&mut transport, &meta, &cell.cell_key, id, until());
+    assert_eq!(read, Err(ChunkError::Tampered { segment: id }));
+    assert_eq!(
+        transport.call(lost_node, ChunkRequest::Get { key: lost }),
+        Err(ChunkError::Missing {
+            node: lost_node,
+            key: lost
+        }),
+        "nothing is written back before the MAC opens"
+    );
+}
+
+/// S14.4.4's fault tolerance: a six-host cell's LRC(4,2,1) stripe with any two of its hosts down;
+/// expect all fifteen pairs read back bit-identical, and an LRC(12,2,2) stripe on fewer hosts than
+/// shards refused.
+#[test]
+fn six_hosts_lrc_4_2_1_reads_through_every_two_host_loss() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(6);
+    let codec = CodecKind::for_domains(cell.nodes.len(), Tier::Hot).unwrap();
+    assert_eq!(codec, CodecKind::Lrc4_2_1);
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(46, 1_500);
+    let id = segment(46);
+    write(
+        &mut cell,
+        &writer,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+        None,
+    )
+    .unwrap();
+    let meta = ManifestStore::new(&cell.records);
+    let mut pairs = 0;
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let down = [cell.nodes[a], cell.nodes[b]];
+            for node in down {
+                cell.mesh.inject(Fault::Down { node }).unwrap();
+            }
+            let read = client::read(
+                &mut cell.mesh.session(writer.clone()),
+                &meta,
+                &cell.cell_key,
+                id,
+                until(),
+            );
+            assert_eq!(
+                read.map(|read| read.payload),
+                Ok(bytes.clone()),
+                "{down:?} down"
+            );
+            for node in down {
+                cell.mesh.inject(Fault::Up { node }).unwrap();
+            }
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, 15);
+
+    let sixteen: Vec<NodeId> = (1..=16).map(NodeId).collect();
+    assert_eq!(
+        Placement::spread(CodecKind::Lrc12_2_2, &sixteen[..14]),
+        Err(ChunkError::InsufficientDomains {
+            domains: 14,
+            needed: 16
+        })
+    );
+}
+
+/// S14.4.3's ordering: after generation 1 publishes, stage generation 1 again and then generation
+/// 0, each against the published manifest; expect each refused with its shards taken back and the
+/// published manifest unchanged.
+#[test]
+fn publish_refuses_a_generation_not_past_the_published_one() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let id = segment(31);
+    let bytes = payload(31, 900);
+    let write_at = |generation| SegmentWrite {
+        segment: id,
+        generation,
+        payload: &bytes,
+        codec,
+        placement: placement.clone(),
+    };
+    let base = write(&mut cell, &writer, write_at(0), None).unwrap();
+    let meta = ManifestStore::new(&cell.records);
+    let mut transport = cell.mesh.session(writer.clone());
+    let staged = client::stage(&mut transport, &cell.cell_key, write_at(1)).unwrap();
+    let read = Some((&base.manifest, base.rev));
+    let current = client::publish(&mut transport, &meta, staged, read, until()).unwrap();
+
+    for generation in [1, 0] {
+        let staged = client::stage(&mut transport, &cell.cell_key, write_at(generation)).unwrap();
+        let read = Some((&current.manifest, current.rev));
+        assert_eq!(
+            client::publish(&mut transport, &meta, staged, read, until()),
+            Err(ChunkError::StaleGeneration {
+                segment: id,
+                generation,
+                published: 1
+            })
+        );
+    }
+    assert_eq!(
+        meta.load(id, until()).unwrap(),
+        Some((current.manifest.clone(), current.rev))
+    );
+    assert_eq!(
+        chunks(&mut transport, &cell.nodes, id).len(),
+        32,
+        "the base and current stripes only: the refused ones were taken back"
+    );
+}
+
+/// A transport whose nodes, asked for one segment's chunks, also name another segment's.
+struct ListsForeign<'a> {
+    inner: MemorySession<'a>,
+    foreign: SegmentId,
+}
+
+impl ChunkTransport for ListsForeign<'_> {
+    fn call(&mut self, node: NodeId, request: ChunkRequest) -> Result<ChunkReply, ChunkError> {
+        let ChunkRequest::List { segment } = request else {
+            return self.inner.call(node, request);
+        };
+        let mut listed = Vec::new();
+        for asked in [segment, self.foreign] {
+            match self
+                .inner
+                .call(node, ChunkRequest::List { segment: asked })?
+            {
+                ChunkReply::Listed(keys) => listed.extend(keys),
+                other => return Ok(other),
+            }
+        }
+        Ok(ChunkReply::Listed(listed))
+    }
+}
+
+/// S14.4.3's segment binding: collect one segment through nodes that also list another segment's
+/// chunks, and load a segment whose Meta row holds another segment's manifest; expect the foreign
+/// chunks left alone and the misfiled manifest refused.
+#[test]
+fn collection_and_loading_hold_to_their_segment() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(16);
+    let codec = CodecKind::for_domains(16, Tier::Hot).unwrap();
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let (mine, theirs) = (segment(41), segment(42));
+    let (my_bytes, their_bytes) = (payload(41, 700), payload(42, 800));
+    for (id, bytes) in [(mine, &my_bytes), (theirs, &their_bytes)] {
+        write(
+            &mut cell,
+            &writer,
+            SegmentWrite {
+                segment: id,
+                generation: 0,
+                payload: bytes,
+                codec,
+                placement: placement.clone(),
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let meta = ManifestStore::new(&cell.records);
+    let mut hostile = ListsForeign {
+        inner: cell.mesh.session(writer.clone()),
+        foreign: theirs,
+    };
+    let collected = client::collect(&mut hostile, &meta, mine, &cell.nodes, until()).unwrap();
+    assert_eq!(collected.deleted, 0, "nothing of {mine:?} is superseded");
+    let mut transport = cell.mesh.session(writer.clone());
+    assert_eq!(chunks(&mut transport, &cell.nodes, theirs).len(), 16);
+    let read = client::read(&mut transport, &meta, &cell.cell_key, theirs, until()).unwrap();
+    assert_eq!(read.payload, their_bytes);
+
+    let (their_manifest, _) = meta.load(theirs, until()).unwrap().unwrap();
+    overwrite(&cell.records, mine, &their_manifest);
+    assert!(matches!(
+        meta.load(mine, until()),
+        Err(ChunkError::MalformedManifest { .. })
+    ));
+    assert!(matches!(
+        client::collect(&mut transport, &meta, mine, &cell.nodes, until()),
+        Err(ChunkError::MalformedManifest { .. })
+    ));
+    assert_eq!(chunks(&mut transport, &cell.nodes, mine).len(), 16);
+}
+
+/// A chunk node's own bounds (CLAUDE.md §2, §3): an empty shard is refused, a shard is charged its
+/// entry as well as its bytes, and a heal never replaces an intact shard with other bytes, even
+/// ones of the same CRC-32C.
+#[test]
+fn a_chunk_node_refuses_empty_shards_charges_entries_and_keeps_intact_shards() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let stripe = StripeId {
+        segment: segment(80),
+        generation: 0,
+        attempt: [8; 16],
+    };
+    let chunk = |shard| ChunkKey { stripe, shard };
+    let bytes = payload(80, 64);
+    let digest = crc32c(&bytes);
+
+    let mut exact = ChunkServer::new(NodeId(1), CELL, bytes.len() as u64);
+    let empty = exact.handle(
+        &writer,
+        ChunkRequest::Put {
+            key: chunk(0),
+            bytes: vec![],
+            digest: crc32c(&[]),
+        },
+    );
+    assert_eq!(empty, Err(ChunkError::EmptyShard { key: chunk(0) }));
+    let refused = exact.handle(
+        &writer,
+        ChunkRequest::Put {
+            key: chunk(0),
+            bytes: bytes.clone(),
+            digest,
+        },
+    );
+    assert!(
+        matches!(refused, Err(ChunkError::Full { .. })),
+        "room for the bytes and not their entry: {refused:?}"
+    );
+    assert_eq!(exact.used(), 0);
+
+    let mut server = ChunkServer::new(NodeId(1), CELL, NODE_CAPACITY);
+    let put = ChunkRequest::Put {
+        key: chunk(1),
+        bytes: bytes.clone(),
+        digest,
+    };
+    assert_eq!(server.handle(&writer, put), Ok(ChunkReply::Stored));
+    assert!(server.used() > bytes.len() as u64);
+    let forged = forge(&bytes);
+    assert_eq!(crc32c(&forged), digest);
+    assert_eq!(
+        server.handle(
+            &writer,
+            ChunkRequest::Heal {
+                key: chunk(1),
+                bytes: forged,
+                digest,
+            },
+        ),
+        Err(ChunkError::Conflict { key: chunk(1) })
+    );
+    assert_eq!(
+        server.handle(&writer, ChunkRequest::Get { key: chunk(1) }),
+        Ok(ChunkReply::Shard(bytes.clone()))
+    );
+    assert_eq!(
+        server.handle(
+            &writer,
+            ChunkRequest::Heal {
+                key: chunk(1),
+                bytes: bytes.clone(),
+                digest,
+            },
+        ),
+        Ok(ChunkReply::Healed),
+        "healing an intact shard with its own bytes changes nothing"
+    );
+    let empty_heal = server.handle(
+        &writer,
+        ChunkRequest::Heal {
+            key: chunk(1),
+            bytes: vec![],
+            digest,
+        },
+    );
+    assert_eq!(empty_heal, Err(ChunkError::EmptyShard { key: chunk(1) }));
+    assert_eq!(
+        server.handle(&writer, ChunkRequest::Delete { key: chunk(1) }),
+        Ok(ChunkReply::Deleted { existed: true })
+    );
+    assert_eq!(server.used(), 0, "a delete releases what the put charged");
+}
+
+/// A transport that counts the shard reads it serves.
+struct CountsGets<'a> {
+    inner: MemorySession<'a>,
+    gets: usize,
+}
+
+impl ChunkTransport for CountsGets<'_> {
+    fn call(&mut self, node: NodeId, request: ChunkRequest) -> Result<ChunkReply, ChunkError> {
+        if matches!(request, ChunkRequest::Get { .. }) {
+            self.gets += 1;
+        }
+        self.inner.call(node, request)
+    }
+}
+
+/// The archival tier's bound (item 14.4): lose five of a Clay(14,10) stripe's data shards, one
+/// more than its four parities rebuild; expect the read refused as too many losses once it has read
+/// the ten data shards, never fetching parities it could not use.
+#[test]
+fn archival_clay_refuses_five_losses_before_reading_its_parities() {
+    let mut ca = ca();
+    let writer = peer(&mut ca, "log", CELL, 100);
+    let mut cell = cell(14);
+    let codec = CodecKind::Clay14_10;
+    let placement = Placement::spread(codec, &cell.nodes).unwrap();
+    let bytes = payload(15, 3_000);
+    let id = segment(15);
+    let manifest = write(
+        &mut cell,
+        &writer,
+        SegmentWrite {
+            segment: id,
+            generation: 0,
+            payload: &bytes,
+            codec,
+            placement,
+        },
+        None,
+    )
+    .unwrap()
+    .manifest;
+    for shard in 0..5 {
+        let (node, key) = key(&manifest, shard);
+        cell.mesh.inject(Fault::Lose { node, key }).unwrap();
+    }
+    let meta = ManifestStore::new(&cell.records);
+    let mut counting = CountsGets {
+        inner: cell.mesh.session(writer.clone()),
+        gets: 0,
+    };
+    let read = client::read(&mut counting, &meta, &cell.cell_key, id, until());
+    assert_eq!(
+        read,
+        Err(ChunkError::Erasure(ErasureError::InsufficientShards {
+            lost: 5,
+            tolerable: 4
+        }))
+    );
+    assert_eq!(counting.gets, 10, "the data shards and no parity");
 }

@@ -1,12 +1,14 @@
 //! A chunk node: sealed shards and their CRC-32C digests, under a byte capacity, served behind the
-//! cell-scoped role check of item 14.7 (a gateway never writes a stripe, a node of another cell
-//! never writes this cell's), every request judged before its payload is read.
+//! cell-scoped role check of item 14.7 (a gateway or cache never writes, scrubs or lists a stripe,
+//! a node of another cell never does so to this cell's), every request judged before its payload
+//! is read.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
 
 use amphora_erasure::crc32c;
 
-use super::{ChunkError, ChunkKey, ChunkReply, ChunkRequest, ChunkTransport};
+use super::{ChunkError, ChunkKey, ChunkReply, ChunkRequest, ChunkTransport, SegmentId, StripeId};
 use crate::identity::rbac::authorize_in_cell;
 use crate::identity::spiffe::VerifiedSpiffePeer;
 use crate::reshard::NodeId;
@@ -68,14 +70,34 @@ impl ChunkServer {
             ChunkRequest::Delete { key } => Ok(self.delete(key)),
             ChunkRequest::Scrub => Ok(self.scrub()),
             ChunkRequest::Heal { key, bytes, digest } => self.heal(key, bytes, digest),
-            ChunkRequest::List { segment } => Ok(ChunkReply::Listed(
-                self.shards
-                    .keys()
-                    .filter(|key| key.stripe.segment == segment)
-                    .copied()
-                    .collect(),
-            )),
+            ChunkRequest::List { segment } => Ok(self.list(segment)),
         }
+    }
+
+    /// Every key of `segment`'s chunks, read off the ordered map's range of that segment.
+    fn list(&self, segment: SegmentId) -> ChunkReply {
+        let first = ChunkKey {
+            stripe: StripeId {
+                segment,
+                generation: u64::MIN,
+                attempt: [u8::MIN; 16],
+            },
+            shard: u8::MIN,
+        };
+        let last = ChunkKey {
+            stripe: StripeId {
+                segment,
+                generation: u64::MAX,
+                attempt: [u8::MAX; 16],
+            },
+            shard: u8::MAX,
+        };
+        ChunkReply::Listed(
+            self.shards
+                .range(first..=last)
+                .map(|(key, _)| *key)
+                .collect(),
+        )
     }
 
     fn put(
@@ -84,6 +106,9 @@ impl ChunkServer {
         bytes: Vec<u8>,
         digest: u32,
     ) -> Result<ChunkReply, ChunkError> {
+        if bytes.is_empty() {
+            return Err(ChunkError::EmptyShard { key });
+        }
         if crc32c(&bytes) != digest {
             return Err(ChunkError::Corrupt { key });
         }
@@ -94,7 +119,7 @@ impl ChunkServer {
                 Err(ChunkError::Conflict { key })
             };
         }
-        self.charge(0, &bytes)?;
+        self.charge(0, cost(&bytes))?;
         self.shards.insert(key, Stored { bytes, digest });
         Ok(ChunkReply::Stored)
     }
@@ -113,7 +138,7 @@ impl ChunkServer {
     fn delete(&mut self, key: ChunkKey) -> ChunkReply {
         let removed = self.shards.remove(&key);
         if let Some(stored) = &removed {
-            self.used = self.used.saturating_sub(len_u64(&stored.bytes));
+            self.used = self.used.saturating_sub(cost(&stored.bytes));
         }
         ChunkReply::Deleted {
             existed: removed.is_some(),
@@ -131,15 +156,19 @@ impl ChunkServer {
         }
     }
 
-    /// Replaces a stored shard's bytes with ones matching the digest it was stored with: a heal
-    /// restores what the shard was, and never changes what it is.
+    /// Replaces a damaged shard's bytes with ones matching the digest it was stored with: a heal
+    /// restores what the shard was, and never changes what it is. A shard that still matches its
+    /// digest is intact and keeps its bytes; other bytes of the same CRC-32C are a conflict.
     fn heal(
         &mut self,
         key: ChunkKey,
         bytes: Vec<u8>,
         digest: u32,
     ) -> Result<ChunkReply, ChunkError> {
-        let stored_len = match self.shards.get(&key) {
+        if bytes.is_empty() {
+            return Err(ChunkError::EmptyShard { key });
+        }
+        let released = match self.shards.get(&key) {
             None => {
                 return Err(ChunkError::Missing {
                     node: self.node,
@@ -147,19 +176,26 @@ impl ChunkServer {
                 });
             }
             Some(stored) if stored.digest != digest => return Err(ChunkError::Conflict { key }),
-            Some(stored) => len_u64(&stored.bytes),
+            Some(stored) if crc32c(&stored.bytes) == stored.digest => {
+                return if stored.bytes == bytes {
+                    Ok(ChunkReply::Healed)
+                } else {
+                    Err(ChunkError::Conflict { key })
+                };
+            }
+            Some(stored) => cost(&stored.bytes),
         };
         if crc32c(&bytes) != digest {
             return Err(ChunkError::Corrupt { key });
         }
-        self.charge(stored_len, &bytes)?;
+        self.charge(released, cost(&bytes))?;
         self.shards.insert(key, Stored { bytes, digest });
         Ok(ChunkReply::Healed)
     }
 
-    /// Charges `bytes` against the capacity in place of `released` bytes it replaces.
-    fn charge(&mut self, released: u64, bytes: &[u8]) -> Result<(), ChunkError> {
-        let asked = len_u64(bytes);
+    /// Charges an entry costing `asked` against the capacity in place of one costing `released`
+    /// that it replaces.
+    fn charge(&mut self, released: u64, asked: u64) -> Result<(), ChunkError> {
         let used = self
             .used
             .checked_sub(released)
@@ -176,8 +212,11 @@ impl ChunkServer {
     }
 }
 
-fn len_u64(bytes: &[u8]) -> u64 {
-    u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+/// What a stored shard costs its node: its bytes and its entry, the key and the record holding
+/// them, saturating at `u64::MAX`, past any capacity.
+fn cost(bytes: &[u8]) -> u64 {
+    let entry = size_of::<ChunkKey>().saturating_add(size_of::<Stored>());
+    u64::try_from(bytes.len().saturating_add(entry)).unwrap_or(u64::MAX)
 }
 
 /// A fault a simulation injects into the mesh: what a disk or a network does to a chunk node.
@@ -210,8 +249,9 @@ impl MemoryMesh {
         Self::default()
     }
 
-    /// Adds a node; a node already present is replaced.
+    /// Adds a node, up; a node already present is replaced.
     pub fn add(&mut self, server: ChunkServer) {
+        self.down.remove(&server.node());
         self.servers.insert(server.node(), server);
     }
 

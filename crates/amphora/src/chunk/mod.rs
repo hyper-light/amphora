@@ -72,12 +72,18 @@ pub enum ChunkRequest {
 }
 
 impl ChunkRequest {
-    /// The operation the role check judges this request as.
+    /// The operation the role check judges this request as: a shard read by key spans cells and
+    /// roles that read chunks; a scrub or a listing walks every chunk the node holds, and like a
+    /// write is the node's own cell's writers' alone.
     #[must_use]
     pub const fn op(&self) -> ClusterOp {
         match self {
-            Self::Get { .. } | Self::Scrub | Self::List { .. } => ClusterOp::ChunkRead,
-            Self::Put { .. } | Self::Delete { .. } | Self::Heal { .. } => ClusterOp::ChunkWrite,
+            Self::Get { .. } => ClusterOp::ChunkRead,
+            Self::Put { .. }
+            | Self::Delete { .. }
+            | Self::Heal { .. }
+            | Self::Scrub
+            | Self::List { .. } => ClusterOp::ChunkWrite,
         }
     }
 }
@@ -123,6 +129,8 @@ pub enum ChunkError {
     Corrupt { key: ChunkKey },
     #[error("chunk {key:?} is stored with other bytes")]
     Conflict { key: ChunkKey },
+    #[error("chunk {key:?} has no bytes")]
+    EmptyShard { key: ChunkKey },
     #[error("node {node:?} is unreachable")]
     Unreachable { node: NodeId },
     #[error("node {node:?} holds {used} of {capacity} bytes and refuses {asked} more")]
@@ -134,6 +142,12 @@ pub enum ChunkError {
     },
     #[error("segment {segment:?}'s manifest moved to {at:?} first")]
     ManifestRaced { segment: SegmentId, at: Option<Rev> },
+    #[error("segment {segment:?} generation {generation} is not past published {published}")]
+    StaleGeneration {
+        segment: SegmentId,
+        generation: u64,
+        published: u64,
+    },
     #[error("segment {segment:?} has no manifest")]
     NoManifest { segment: SegmentId },
     #[error("Meta refused: {0}")]
