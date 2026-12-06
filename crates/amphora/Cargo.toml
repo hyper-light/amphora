@@ -49,6 +49,10 @@ required-features = ["cli"]
 
 [dependencies]
 amphora-api = { path = "../api" }
+# The chunk mesh's codecs: LRC(12,2,2), LRC(4,2,1) and Clay(14,10) over GF(2^8) (chunk/).
+amphora-erasure = { path = "../erasure" }
+# The chunk mesh seals each segment under a key of its own, wrapped by the cell's (chunk/).
+hyper-seal = "0.1.0"
 amphora-engine-parser.workspace = true
 # PostgreSQL 19's parser, analysis and catalog: what a session's statements are lowered by
 # (docs/design/postgres.md, section 11's unit 9).
