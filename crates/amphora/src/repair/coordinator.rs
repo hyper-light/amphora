@@ -71,6 +71,19 @@ struct Host {
     state: HostState,
     /// Shards placed on the host, which replacement choice evens out.
     load: u64,
+    /// A repair write to the host failed since the last view or reset: it is chosen only when no
+    /// other candidate is left.
+    write_failed: bool,
+}
+
+/// Shards, each with a host.
+type ShardHosts = Vec<(usize, NodeId)>;
+
+/// A repair write that did not land as written.
+struct WriteFailure {
+    /// Whether the host took the bytes, leaving a copy to delete.
+    landed: bool,
+    error: RepairError,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +120,11 @@ pub struct RepairStats {
     pub evictions_frozen_budget: u64,
     pub rejoins: u64,
     pub quarantined: u64,
+    /// Repair writes that failed or read back wrong, each retried on another host.
+    pub write_failures: u64,
+    /// Copies of failed or abandoned repair writes the store could not delete, left for its
+    /// garbage collection.
+    pub strays_left: u64,
 }
 
 /// What installing a view changed.
@@ -136,7 +154,8 @@ pub struct RepairReport {
     pub placed: Vec<(usize, NodeId)>,
     /// The shards whose bytes were read.
     pub reads: ShardMask,
-    /// Old copies the store could not delete, left for its garbage collection.
+    /// Copies the store could not delete, left for its garbage collection: old copies, then
+    /// those of writes that read back wrong.
     pub unreleased: Vec<(usize, NodeId)>,
 }
 
@@ -176,6 +195,8 @@ pub struct RepairCoordinator {
     guard: QuorumGuard,
     pacer: RepairPacer,
     view: Option<ViewId>,
+    /// The latest `now_ns` a view or a tick brought.
+    clock_ns: Option<u64>,
     hosts: BTreeMap<NodeId, Host>,
     stripes: BTreeMap<u64, Stripe>,
     queue: BTreeSet<RepairPriority>,
@@ -218,6 +239,7 @@ impl RepairCoordinator {
             guard,
             pacer,
             view: None,
+            clock_ns: None,
             hosts: BTreeMap::new(),
             stripes: BTreeMap::new(),
             queue: BTreeSet::new(),
@@ -246,6 +268,7 @@ impl RepairCoordinator {
                 domain,
                 state: HostState::Live,
                 load: 0,
+                write_failed: false,
             },
         );
         if self.unpark_all() {
@@ -328,6 +351,37 @@ impl RepairCoordinator {
         Ok(())
     }
 
+    /// Stops tracking stripe `stripe_id` (its segment deleted or compacted away): it leaves the
+    /// queue, its shards leave their hosts' loads, and a scrubber cursor on it moves on to the
+    /// next stripe. Returns whether it was tracked.
+    pub fn untrack_stripe(&mut self, stripe_id: u64) -> bool {
+        let Some(stripe) = self.stripes.remove(&stripe_id) else {
+            return false;
+        };
+        if let Some(queued) = stripe.queued {
+            self.queue.remove(&queued);
+        }
+        for node in &stripe.record.placement {
+            if let Some(host) = self.hosts.get_mut(node) {
+                host.load = host.load.saturating_sub(1);
+            }
+        }
+        true
+    }
+
+    /// Clears every host's failed-write mark, so each is chosen again on load alone. Returns how
+    /// many were marked.
+    pub fn clear_write_failures(&mut self) -> usize {
+        let mut cleared = 0_usize;
+        for host in self.hosts.values_mut() {
+            if host.write_failed {
+                cleared = cleared.saturating_add(1);
+                host.write_failed = false;
+            }
+        }
+        cleared
+    }
+
     /// Installs Rapid's linearized view `snapshot` (crate::membership).
     ///
     /// # Errors
@@ -348,10 +402,12 @@ impl RepairCoordinator {
     /// Installs view `view_id` whose members are `live`: a registered host missing from it turns
     /// `Absent` from `now_ns`, and a missing host back in it turns `Live`, which cancels every
     /// repair its absence queued. A draining host that leaves the view stops draining and comes
-    /// back `Live`. Members that are not registered chunk hosts are ignored.
+    /// back `Live`. Members that are not registered chunk hosts are ignored. Every host's
+    /// failed-write mark is cleared.
     ///
     /// # Errors
-    /// [`RepairError::StaleView`] for a view not newer than the installed one.
+    /// [`RepairError::StaleView`] for a view not newer than the installed one;
+    /// [`RepairError::ClockRegressed`] for a `now_ns` before an earlier view's or tick's.
     pub fn apply_view(
         &mut self,
         now_ns: u64,
@@ -366,6 +422,8 @@ impl RepairCoordinator {
                 offered: view_id,
             });
         }
+        self.advance_clock(now_ns)?;
+        self.clear_write_failures();
         let mut departed = 0_usize;
         let mut rejoined = 0_usize;
         for (id, host) in &mut self.hosts {
@@ -401,28 +459,31 @@ impl RepairCoordinator {
 
     /// Declares dead every host whose grace window has run out by `now_ns`, as far as the guard
     /// allows: one in a correlated outage stays `Absent` (`FrozenSystemic`), as does one past the
-    /// eviction rate budget (`FrozenBudget`), until a later tick.
+    /// eviction rate budget (`FrozenBudget`), until a later tick. The earliest departed go first.
     ///
     /// # Errors
+    /// [`RepairError::ClockRegressed`] for a `now_ns` before an earlier view's or tick's;
     /// [`RepairError::Codec`] or [`RepairError::Overflow`] from re-keying the queue.
     pub fn tick(&mut self, now_ns: u64) -> Result<TickReport, RepairError> {
+        self.advance_clock(now_ns)?;
         let grace = self.config.grace_window_ns;
-        let expired: Vec<NodeId> = self
+        let mut expired: Vec<(u64, NodeId)> = self
             .hosts
             .iter()
             .filter_map(|(id, host)| match host.state {
                 HostState::Absent { since_ns }
-                    if since_ns
-                        .checked_add(grace)
-                        .is_none_or(|deadline| deadline <= now_ns) =>
+                    if now_ns
+                        .checked_sub(since_ns)
+                        .is_some_and(|elapsed| elapsed >= grace) =>
                 {
-                    Some(*id)
+                    Some((since_ns, *id))
                 }
                 _ => None,
             })
             .collect();
+        expired.sort_unstable();
         let mut report = TickReport::default();
-        for id in expired {
+        for (_, id) in expired {
             let voters = self
                 .hosts
                 .values()
@@ -519,7 +580,8 @@ impl RepairCoordinator {
         Ok(self.chunks_on(host))
     }
 
-    /// Returns draining host `host` to service; moves not yet made are dropped from the queue.
+    /// Returns draining host `host` to service; moves not yet made are dropped from the queue,
+    /// and stripes parked for want of a host are queued again, the host a candidate once more.
     ///
     /// # Errors
     /// [`RepairError::UnknownHost`]; [`RepairError::NotDraining`].
@@ -532,6 +594,7 @@ impl RepairCoordinator {
             return Err(RepairError::NotDraining { host });
         }
         entry.state = HostState::Live;
+        self.unpark_all();
         self.requeue_all()
     }
 
@@ -575,15 +638,17 @@ impl RepairCoordinator {
     ///
     /// A rebuild reads only the shards [`Lrc::plan`] names (a lost data shard or local parity: the
     /// rest of its local group), checks each against its digest, widens the rebuild to any found
-    /// damaged or unreadable, rebuilds, checks the rebuilt bytes, writes each onto a live host
-    /// fate-disjoint from the rest of the stripe, reads it back, and only then moves the
-    /// placement.
+    /// damaged or unreadable (reading each peer once), rebuilds, checks the rebuilt bytes, writes
+    /// each onto a live host fate-disjoint from the rest of the stripe, reads it back, and only
+    /// then moves the placement. A write that fails or reads back wrong marks its host and goes to
+    /// the next candidate; a peer found damaged is quarantined however the repair ends.
     ///
     /// # Errors
-    /// [`RepairError::Unrecoverable`] or [`RepairError::NoFateDisjointHost`], after which the
-    /// stripe waits for the next membership change; [`RepairError::Store`] or
-    /// [`RepairError::WriteVerify`] for a write that did not land, leaving the stripe queued and
-    /// its placement unchanged; [`RepairError::ClockRegressed`] from the pacer.
+    /// [`RepairError::Unrecoverable`], [`RepairError::NoFateDisjointHost`] or
+    /// [`RepairError::RebuildMismatch`], after which the stripe waits for the next membership
+    /// change; [`RepairError::Store`] or [`RepairError::WriteVerify`] once every candidate host
+    /// failed its write, leaving the stripe queued, its placement unchanged and the copies it
+    /// wrote removed; [`RepairError::ClockRegressed`] from the pacer.
     pub fn repair_next(
         &mut self,
         now_ns: u64,
@@ -623,12 +688,8 @@ impl RepairCoordinator {
                     }
                 }
             };
-            let bytes = u64::try_from(reads.saturating_add(writes))
-                .ok()
-                .and_then(|shards| shards.checked_mul(shard_len))
-                .ok_or(RepairError::Overflow {
-                    what: "repair bytes",
-                })?;
+            let admitted = reads.saturating_add(writes);
+            let bytes = shard_bytes(admitted, shard_len)?;
             match self.pacer.admit(now_ns, tier, bytes)? {
                 Pace::Go => {}
                 Pace::WakeAt(at) => return Ok(RepairStep::WakeAt(at)),
@@ -637,7 +698,7 @@ impl RepairCoordinator {
             return if need.rebuild.is_empty() {
                 self.relocate(stripe_id, tier, need.moving, store)
             } else {
-                self.rebuild(stripe_id, tier, need.rebuild, store)
+                self.rebuild(stripe_id, tier, need.rebuild, admitted, store)
             };
         }
         Ok(RepairStep::Idle)
@@ -804,17 +865,26 @@ impl RepairCoordinator {
             }
         }
         let missing = settled.union(waiting);
-        let priority = RepairPriority::new(stripe_id, stripe.record.profile, missing.count())?;
-        let rebuild = match priority.tier() {
+        let profile = stripe.record.profile;
+        let urgency = RepairPriority::new(stripe_id, profile, missing.count())?;
+        let rebuild = match urgency.tier() {
             RepairTier::Emergency => missing,
             RepairTier::Degraded => settled,
             RepairTier::Background => ShardMask::EMPTY,
         };
-        if rebuild.is_empty() && moving.is_empty() {
+        if !rebuild.is_empty() {
+            return Ok(Some(Need {
+                priority: urgency,
+                rebuild,
+                moving,
+            }));
+        }
+        if moving.is_empty() {
             return Ok(None);
         }
+        // Only a move can run: it is Tier 2 work, however many shards wait out a grace window.
         Ok(Some(Need {
-            priority,
+            priority: RepairPriority::new(stripe_id, profile, 0)?,
             rebuild,
             moving,
         }))
@@ -872,9 +942,16 @@ impl RepairCoordinator {
         }
     }
 
-    /// The least-loaded live host fate-disjoint from every host in `keep` and holding no shard of
-    /// the stripe (lowest id on a tie), so a lost host's shards spread over the whole cell.
-    fn choose_host(&self, record: &StripeRecord, keep: &[NodeId]) -> Option<NodeId> {
+    /// A live host fate-disjoint from every host in `keep`, holding no shard of the stripe and
+    /// not in `tried`: one with no failed write first, then the least loaded, then the lowest id,
+    /// so a lost host's shards spread over the whole cell and a host that fails writes is the
+    /// last resort.
+    fn choose_host(
+        &self,
+        record: &StripeRecord,
+        keep: &[NodeId],
+        tried: &[NodeId],
+    ) -> Option<NodeId> {
         let keep_domains: Vec<FailureDomain> = keep
             .iter()
             .filter_map(|node| self.hosts.get(node).map(|host| host.domain))
@@ -885,19 +962,139 @@ impl RepairCoordinator {
                 host.state == HostState::Live
                     && !record.placement.contains(id)
                     && !keep.contains(id)
+                    && !tried.contains(id)
                     && keep_domains.iter().all(|domain| {
                         shared_fate(domain, &host.domain, self.config.fate_level).is_none()
                     })
             })
-            .min_by_key(|(id, host)| (host.load, **id))
+            .min_by_key(|(id, host)| (host.write_failed, host.load, **id))
             .map(|(id, _)| *id)
     }
 
+    /// Writes each shard of `shards`, its bytes in `buffers` by shard index, onto its own live
+    /// host fate-disjoint from `keep` and from the others, and reads each back against its
+    /// digest. Every shard's host is chosen before anything is written. A host whose write fails
+    /// is marked and the shard goes to the next candidate; once none is left, the copies already
+    /// written are removed and the last failure returned. Returns each shard's host, and the
+    /// copies of failed writes the store could not delete.
+    fn place(
+        &mut self,
+        record: &StripeRecord,
+        mut keep: Vec<NodeId>,
+        shards: ShardMask,
+        buffers: &[Vec<u8>],
+        store: &mut impl ChunkStore,
+    ) -> Result<(ShardHosts, ShardHosts), RepairError> {
+        let stripe_id = record.stripe_id;
+        let mut planned = Vec::with_capacity(shards.count());
+        for shard in shards.iter() {
+            let Some(host) = self.choose_host(record, &keep, &[]) else {
+                self.park(stripe_id);
+                return Err(RepairError::NoFateDisjointHost {
+                    stripe: stripe_id,
+                    shard,
+                });
+            };
+            keep.push(host);
+            planned.push((shard, host));
+        }
+        let mut check = vec![0; record.shard_len];
+        let mut placed = Vec::with_capacity(planned.len());
+        let mut strays = Vec::new();
+        for (shard, first) in planned {
+            let bytes = buffers.get(shard).ok_or(RepairError::Codec {
+                stripe: stripe_id,
+                source: ErasureError::ShardIndexOutOfRange {
+                    index: shard,
+                    shards: buffers.len(),
+                },
+            })?;
+            let mut host = first;
+            let mut tried = Vec::new();
+            let mut outcome = Err(RepairError::NoFateDisjointHost {
+                stripe: stripe_id,
+                shard,
+            });
+            // Each failure adds a host to `tried`, so the candidates run out within the cell.
+            for _ in 0..=self.hosts.len() {
+                match self.write_verified(record, shard, host, bytes, &mut check, store) {
+                    Ok(()) => {
+                        outcome = Ok(host);
+                        break;
+                    }
+                    Err(WriteFailure { landed, error }) => {
+                        self.stats.write_failures = self.stats.write_failures.saturating_add(1);
+                        if let Some(entry) = self.hosts.get_mut(&host) {
+                            entry.write_failed = true;
+                        }
+                        if landed && store.remove(host, stripe_id, shard).is_err() {
+                            strays.push((shard, host));
+                        }
+                        tried.push(host);
+                        keep.retain(|node| *node != host);
+                        outcome = Err(error);
+                        let Some(next) = self.choose_host(record, &keep, &tried) else {
+                            break;
+                        };
+                        keep.push(next);
+                        host = next;
+                    }
+                }
+            }
+            match outcome {
+                Ok(host) => placed.push((shard, host)),
+                Err(error) => {
+                    for (written, node) in &placed {
+                        if store.remove(*node, stripe_id, *written).is_err() {
+                            strays.push((*written, *node));
+                        }
+                    }
+                    self.stats.strays_left = self
+                        .stats
+                        .strays_left
+                        .saturating_add(u64::try_from(strays.len()).unwrap_or(u64::MAX));
+                    return Err(error);
+                }
+            }
+        }
+        self.stats.strays_left = self
+            .stats
+            .strays_left
+            .saturating_add(u64::try_from(strays.len()).unwrap_or(u64::MAX));
+        Ok((placed, strays))
+    }
+
+    /// Adds `damaged` to stripe `stripe_id`'s quarantine, without re-keying it.
+    fn record_damaged(&mut self, stripe_id: u64, damaged: ShardMask) -> Result<(), RepairError> {
+        let stripe = self
+            .stripes
+            .get_mut(&stripe_id)
+            .ok_or(RepairError::UnknownStripe { stripe: stripe_id })?;
+        stripe.quarantined = stripe.quarantined.union(damaged);
+        self.stats.quarantined = self
+            .stats
+            .quarantined
+            .saturating_add(u64::try_from(damaged.count()).unwrap_or(u64::MAX));
+        Ok(())
+    }
+
+    fn advance_clock(&mut self, now_ns: u64) -> Result<(), RepairError> {
+        if let Some(last_ns) = self.clock_ns
+            && now_ns < last_ns
+        {
+            return Err(RepairError::ClockRegressed { last_ns, now_ns });
+        }
+        self.clock_ns = Some(now_ns);
+        Ok(())
+    }
+
+    /// Rebuilds `wanted`, whose repair the pacer admitted as `admitted` shards of I/O.
     fn rebuild(
         &mut self,
         stripe_id: u64,
         tier: RepairTier,
         wanted: ShardMask,
+        admitted: usize,
         store: &mut impl ChunkStore,
     ) -> Result<RepairStep, RepairError> {
         let record = self
@@ -912,6 +1109,7 @@ impl RepairCoordinator {
         let mut buffers: Vec<Vec<u8>> = vec![vec![0; record.shard_len]; total];
         let mut lost = wanted;
         let mut damaged = ShardMask::EMPTY;
+        let mut verified = ShardMask::EMPTY;
         let mut reads = ShardMask::EMPTY;
         let mut planned = false;
         for _ in 0..total {
@@ -920,6 +1118,9 @@ impl RepairCoordinator {
             };
             let mut widened = ShardMask::EMPTY;
             for peer in plan.reads().iter() {
+                if verified.contains(peer) {
+                    continue;
+                }
                 let host = *record.placement.get(peer).ok_or(codec_error(
                     ErasureError::ShardIndexOutOfRange {
                         index: peer,
@@ -936,18 +1137,20 @@ impl RepairCoordinator {
                 self.count_read(record.shard_len);
                 match store.read(host, stripe_id, peer, buffer) {
                     Ok(()) => match record.digests.verify(peer, buffer) {
-                        Ok(()) => {}
+                        Ok(()) => verified = verified.with(peer).map_err(codec_error)?,
                         Err(ErasureError::CorruptedShard { .. }) => {
                             damaged = damaged.with(peer).map_err(codec_error)?;
                             widened = widened.with(peer).map_err(codec_error)?;
                         }
                         Err(source) => return Err(codec_error(source)),
                     },
-                    Err(
-                        StoreError::Unreachable { .. }
-                        | StoreError::Missing { .. }
-                        | StoreError::LengthMismatch { .. },
-                    ) => widened = widened.with(peer).map_err(codec_error)?,
+                    Err(StoreError::Missing { .. } | StoreError::LengthMismatch { .. }) => {
+                        damaged = damaged.with(peer).map_err(codec_error)?;
+                        widened = widened.with(peer).map_err(codec_error)?;
+                    }
+                    Err(StoreError::Unreachable { .. }) => {
+                        widened = widened.with(peer).map_err(codec_error)?;
+                    }
                 }
             }
             if widened.is_empty() {
@@ -956,6 +1159,7 @@ impl RepairCoordinator {
             }
             lost = lost.union(widened);
         }
+        self.record_damaged(stripe_id, damaged)?;
         if !planned {
             self.park(stripe_id);
             return Err(RepairError::Unrecoverable {
@@ -978,55 +1182,31 @@ impl RepairCoordinator {
                         shards: total,
                     }))?;
             if record.digests.verify(shard, bytes).is_err() {
+                self.park(stripe_id);
                 return Err(RepairError::RebuildMismatch {
                     stripe: stripe_id,
                     shard,
                 });
             }
         }
-        if !damaged.is_empty() {
-            let stripe = self
-                .stripes
-                .get_mut(&stripe_id)
-                .ok_or(RepairError::UnknownStripe { stripe: stripe_id })?;
-            stripe.quarantined = stripe.quarantined.union(damaged);
-            self.stats.quarantined = self
-                .stats
-                .quarantined
-                .saturating_add(u64::try_from(damaged.count()).unwrap_or(u64::MAX));
-            self.requeue(stripe_id)?;
+        self.requeue(stripe_id)?;
+        let moved = reads.count().saturating_add(lost.count());
+        if let Some(extra) = moved.checked_sub(admitted).filter(|extra| *extra > 0) {
+            let shard_len = u64::try_from(record.shard_len).map_err(|_| RepairError::Overflow {
+                what: "shard length",
+            })?;
+            self.pacer.charge(tier, shard_bytes(extra, shard_len)?)?;
         }
-        let mut keep: Vec<NodeId> = record
+        let keep: Vec<NodeId> = record
             .placement
             .iter()
             .enumerate()
             .filter(|(shard, _)| !lost.contains(*shard))
             .map(|(_, node)| *node)
             .collect();
-        let mut placed = Vec::with_capacity(lost.count());
-        for shard in lost.iter() {
-            let Some(host) = self.choose_host(&record, &keep) else {
-                self.park(stripe_id);
-                return Err(RepairError::NoFateDisjointHost {
-                    stripe: stripe_id,
-                    shard,
-                });
-            };
-            keep.push(host);
-            placed.push((shard, host));
-        }
-        let mut check = vec![0; record.shard_len];
-        for (shard, host) in &placed {
-            let bytes =
-                buffers
-                    .get(*shard)
-                    .ok_or(codec_error(ErasureError::ShardIndexOutOfRange {
-                        index: *shard,
-                        shards: total,
-                    }))?;
-            self.write_verified(&record, *shard, *host, bytes, &mut check, store)?;
-        }
-        let unreleased = self.commit(stripe_id, &placed, store)?;
+        let (placed, strays) = self.place(&record, keep, lost, &buffers, store)?;
+        let mut unreleased = self.commit(stripe_id, &placed, store)?;
+        unreleased.extend(strays);
         self.stats.repairs = self.stats.repairs.saturating_add(1);
         self.stats.shards_rebuilt = self
             .stats
@@ -1052,45 +1232,44 @@ impl RepairCoordinator {
             .stripe(stripe_id)
             .cloned()
             .ok_or(RepairError::UnknownStripe { stripe: stripe_id })?;
-        let mut buffer = vec![0; record.shard_len];
-        let mut check = vec![0; record.shard_len];
-        let mut keep: Vec<NodeId> = record
-            .placement
-            .iter()
-            .enumerate()
-            .filter(|(shard, _)| !moving.contains(*shard))
-            .map(|(_, node)| *node)
-            .collect();
-        let mut placed = Vec::with_capacity(moving.count());
+        let codec_error = |source| RepairError::Codec {
+            stripe: stripe_id,
+            source,
+        };
+        let total = record.profile.total_shards();
+        let mut buffers: Vec<Vec<u8>> = vec![vec![0; record.shard_len]; total];
         let mut reads = ShardMask::EMPTY;
         for shard in moving.iter() {
             let from = *record
                 .placement
                 .get(shard)
                 .ok_or(RepairError::UnknownStripe { stripe: stripe_id })?;
-            reads = reads.with(shard).map_err(|source| RepairError::Codec {
-                stripe: stripe_id,
-                source,
-            })?;
+            let buffer =
+                buffers
+                    .get_mut(shard)
+                    .ok_or(codec_error(ErasureError::ShardIndexOutOfRange {
+                        index: shard,
+                        shards: total,
+                    }))?;
+            reads = reads.with(shard).map_err(codec_error)?;
             self.count_read(record.shard_len);
-            let sound = store.read(from, stripe_id, shard, &mut buffer).is_ok()
-                && record.digests.verify(shard, &buffer).is_ok();
+            let sound = store.read(from, stripe_id, shard, buffer).is_ok()
+                && record.digests.verify(shard, buffer).is_ok();
             if !sound {
                 self.quarantine(stripe_id, shard)?;
                 return Ok(RepairStep::Quarantined { stripe_id, shard });
             }
-            let Some(to) = self.choose_host(&record, &keep) else {
-                self.park(stripe_id);
-                return Err(RepairError::NoFateDisjointHost {
-                    stripe: stripe_id,
-                    shard,
-                });
-            };
-            self.write_verified(&record, shard, to, &buffer, &mut check, store)?;
-            keep.push(to);
-            placed.push((shard, to));
         }
-        let unreleased = self.commit(stripe_id, &placed, store)?;
+        let keep: Vec<NodeId> = record
+            .placement
+            .iter()
+            .enumerate()
+            .filter(|(shard, _)| !moving.contains(*shard))
+            .map(|(_, node)| *node)
+            .collect();
+        let (placed, strays) = self.place(&record, keep, moving, &buffers, store)?;
+        let mut unreleased = self.commit(stripe_id, &placed, store)?;
+        unreleased.extend(strays);
         self.stats.moves = self
             .stats
             .moves
@@ -1113,21 +1292,30 @@ impl RepairCoordinator {
         bytes: &[u8],
         check: &mut [u8],
         store: &mut impl ChunkStore,
-    ) -> Result<(), RepairError> {
-        store.write(host, record.stripe_id, shard, bytes)?;
+    ) -> Result<(), WriteFailure> {
+        store
+            .write(host, record.stripe_id, shard, bytes)
+            .map_err(|source| WriteFailure {
+                landed: false,
+                error: RepairError::Store(source),
+            })?;
         self.stats.bytes_written = self
             .stats
             .bytes_written
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        store.read(host, record.stripe_id, shard, check)?;
-        if record.digests.verify(shard, check).is_err() {
-            return Err(RepairError::WriteVerify {
+        let error = match store.read(host, record.stripe_id, shard, check) {
+            Ok(()) if record.digests.verify(shard, check).is_ok() => return Ok(()),
+            Ok(()) => RepairError::WriteVerify {
                 stripe: record.stripe_id,
                 shard,
                 host,
-            });
-        }
-        Ok(())
+            },
+            Err(source) => RepairError::Store(source),
+        };
+        Err(WriteFailure {
+            landed: true,
+            error,
+        })
     }
 
     /// Moves each `placed` shard's placement to its new host, then deletes the old copy where its
@@ -1189,4 +1377,14 @@ impl RepairCoordinator {
             .bytes_read
             .saturating_add(u64::try_from(shard_len).unwrap_or(u64::MAX));
     }
+}
+
+/// The bytes of `shards` shards of `shard_len` bytes each.
+fn shard_bytes(shards: usize, shard_len: u64) -> Result<u64, RepairError> {
+    u64::try_from(shards)
+        .ok()
+        .and_then(|shards| shards.checked_mul(shard_len))
+        .ok_or(RepairError::Overflow {
+            what: "repair bytes",
+        })
 }

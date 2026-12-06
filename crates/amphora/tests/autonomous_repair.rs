@@ -42,7 +42,11 @@ struct MemStore {
     writes: u64,
     removes: u64,
     reads_by_stripe: HashMap<u64, u64>,
+    /// Every read asked for, answered or not.
+    reads_by_chunk: HashMap<(NodeId, u64, usize), u64>,
     refuse_writes: bool,
+    /// Hosts whose disks keep a write with its first byte flipped.
+    corrupt_writes_on: BTreeSet<NodeId>,
 }
 
 impl ChunkStore for MemStore {
@@ -53,6 +57,10 @@ impl ChunkStore for MemStore {
         shard: usize,
         out: &mut [u8],
     ) -> Result<(), StoreError> {
+        *self
+            .reads_by_chunk
+            .entry((host, stripe, shard))
+            .or_default() += 1;
         let bytes = self
             .chunks
             .get(&(host, stripe, shard))
@@ -87,7 +95,11 @@ impl ChunkStore for MemStore {
             return Err(StoreError::Unreachable { host });
         }
         self.writes += 1;
-        self.chunks.insert((host, stripe, shard), bytes.to_vec());
+        let mut kept = bytes.to_vec();
+        if self.corrupt_writes_on.contains(&host) {
+            kept[0] ^= 0xFF;
+        }
+        self.chunks.insert((host, stripe, shard), kept);
         Ok(())
     }
 
@@ -1206,4 +1218,528 @@ fn boundary_validation_and_typed_refusals() {
         drain.begin(&[]),
         Err(RepairError::DrainTransition { .. })
     ));
+}
+
+/// Chunks of `stripe` the store holds on a host its placement does not name.
+fn off_placement(cell: &Cell, stripe: u64) -> Vec<(NodeId, usize)> {
+    let record = cell.coordinator.stripe(stripe).unwrap();
+    let mut strays: Vec<(NodeId, usize)> = cell
+        .store
+        .chunks
+        .keys()
+        .filter(|(host, id, shard)| *id == stripe && record.placement[*shard] != *host)
+        .map(|(host, _, shard)| (*host, *shard))
+        .collect();
+    strays.sort_unstable();
+    strays
+}
+
+/// DISTRIBUTED.md item 15.4 (REV-W2-10 P1): a live spare whose disk corrupts every write does not
+/// stall the cell. Five stripes lose host 0, and the least-loaded spare, host 16, reads back wrong.
+/// Expect all five rebuilt onto spares 17..19, host 16 tried once and its bad copy deleted, and
+/// every byte back.
+#[test]
+fn broken_write_target_is_passed_over_and_its_copy_removed() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, grace, guard(8, None), 8);
+    let placement: Vec<NodeId> = (0..16).map(NodeId).collect();
+    for stripe in 1..=5 {
+        cell.add_stripe(&lrc, stripe, 64, placement.clone());
+    }
+    cell.store.corrupt_writes_on.insert(NodeId(16));
+    cell.view_without(&[0]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+
+    let reports = cell.drive();
+    let mut repaired: Vec<u64> = reports.iter().map(|r| r.stripe_id).collect();
+    repaired.sort_unstable();
+    assert_eq!(repaired, vec![1, 2, 3, 4, 5]);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.placed.len() == 1 && r.placed[0].0 == 0 && r.placed[0].1 != NodeId(16))
+    );
+    assert_eq!(
+        cell.coordinator.stats().write_failures,
+        1,
+        "a host that failed a write is the last resort"
+    );
+    assert!(
+        !cell
+            .store
+            .chunks
+            .keys()
+            .any(|(host, _, _)| *host == NodeId(16)),
+        "the bad copy is deleted"
+    );
+    cell.assert_intact();
+    assert_eq!(cell.coordinator.clear_write_failures(), 1);
+    assert_eq!(cell.coordinator.clear_write_failures(), 0);
+}
+
+/// DISTRIBUTED.md item 15.4 (REV-W2-10 P1): a stripe whose rebuilt bytes miss their recorded
+/// digest is parked, not retried ahead of everything else. Stripe 1's digest of shard 0 is wrong
+/// and host 0 dies. Expect `RebuildMismatch` for stripe 1 once, then stripes 2..5 rebuilt.
+#[test]
+fn rebuild_mismatch_parks_its_stripe_and_the_rest_repair() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, grace, guard(8, None), 8);
+    let placement: Vec<NodeId> = (0..16).map(NodeId).collect();
+    let shards = encode(&lrc, 1, 64);
+    let refs: Vec<&[u8]> = shards.iter().map(Vec::as_slice).collect();
+    let mut digests = ShardDigests::of(&refs).as_slice().to_vec();
+    digests[0] ^= 0xDEAD_BEEF;
+    for (shard, (host, bytes)) in placement.iter().zip(&shards).enumerate() {
+        cell.store.chunks.insert((*host, 1, shard), bytes.clone());
+    }
+    cell.coordinator
+        .track_stripe(StripeRecord {
+            stripe_id: 1,
+            profile: LrcProfile::Lrc12_2_2,
+            shard_len: 64,
+            placement: placement.clone(),
+            digests: ShardDigests::from_digests(digests),
+        })
+        .unwrap();
+    for stripe in 2..=5 {
+        cell.add_stripe(&lrc, stripe, 64, placement.clone());
+    }
+    cell.view_without(&[0]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+
+    assert_eq!(
+        cell.attempt(),
+        Err(RepairError::RebuildMismatch {
+            stripe: 1,
+            shard: 0
+        })
+    );
+    let repaired: Vec<u64> = cell.drive().iter().map(|r| r.stripe_id).collect();
+    assert_eq!(repaired, vec![2, 3, 4, 5]);
+    assert_eq!(cell.coordinator.stripe(1).unwrap().placement, placement);
+}
+
+/// DISTRIBUTED.md item 15.4 "Foreground-Headroom Dynamic Throttling" (REV-W2-10 P1): Tier 0 bytes
+/// moved at the floor while the AIMD rate is zero are not owed by Tier 1 afterwards. After 60 s of
+/// Tier 0 under a spike and 1 s of quiet ramp back to the ceiling, expect Tier 1 at >= 80% of the
+/// ceiling at once; Tier 1 still waits while Tier 0 bytes are owed; and a rate too low to pay a
+/// debt within the clock's range awaits telemetry instead of failing.
+#[test]
+fn tier0_bytes_never_black_out_tier1_and_a_tiny_rate_awaits_telemetry() {
+    let mut pacer = spike_pacer();
+    let max = 1_000_000_000_u64;
+    let chunk = 1 << 20;
+    let mut now = 0;
+    for _ in 0..20 {
+        now += 50 * MS;
+        pacer.observe_foreground(now, MS, 4).unwrap();
+    }
+    for _ in 0..30 {
+        now += 50 * MS;
+        pacer.observe_foreground(now, 10 * MS, 160).unwrap();
+    }
+    assert_eq!(pacer.rate_bytes_per_sec(RepairTier::Degraded), 0);
+    let tier0 = transfer(
+        &mut pacer,
+        RepairTier::Emergency,
+        chunk,
+        now,
+        now + 60 * SEC,
+    );
+    assert!(tier0 >= 60 * 50_000_000 - chunk, "{tier0} Tier 0 bytes");
+    now += 60 * SEC;
+    for _ in 0..20 {
+        now += 50 * MS;
+        pacer.observe_foreground(now, MS, 4).unwrap();
+    }
+    assert_eq!(pacer.rate_bytes_per_sec(RepairTier::Degraded), max);
+    let recovered = transfer(&mut pacer, RepairTier::Degraded, chunk, now, now + SEC);
+    assert!(
+        recovered * 10 >= max * 8,
+        "{recovered} Tier 1 bytes in the first quiet second"
+    );
+    now += 2 * SEC;
+    assert_eq!(pacer.admit(now, RepairTier::Emergency, chunk), Ok(Pace::Go));
+    assert!(
+        matches!(pacer.admit(now, RepairTier::Degraded, chunk), Ok(Pace::WakeAt(at)) if at > now),
+        "Tier 1 waits out Tier 0's bytes"
+    );
+
+    let mut crawling = spike_pacer();
+    let mut now = 0;
+    for _ in 0..64 {
+        if crawling.rate_bytes_per_sec(RepairTier::Degraded) == 1 {
+            break;
+        }
+        now += 50 * MS;
+        crawling.observe_foreground(now, 10 * MS, 160).unwrap();
+    }
+    assert_eq!(crawling.rate_bytes_per_sec(RepairTier::Degraded), 1);
+    transfer(
+        &mut crawling,
+        RepairTier::Emergency,
+        chunk,
+        now,
+        now + 10 * SEC,
+    );
+    now += 11 * SEC;
+    assert_eq!(
+        crawling.admit(now, RepairTier::Degraded, 100_000_000_000),
+        Ok(Pace::Go),
+        "Tier 0's 500 MB are not Tier 1's debt"
+    );
+    assert_eq!(
+        crawling.admit(now, RepairTier::Degraded, 1),
+        Ok(Pace::AwaitTelemetry),
+        "100 GB at 1 B/s is paid past the clock's range"
+    );
+    assert_eq!(
+        crawling.admit(now, RepairTier::Emergency, chunk),
+        Ok(Pace::Go)
+    );
+}
+
+/// DISTRIBUTED.md item 15.4 (REV-W2-10 P2): a stripe parked because its only spare was draining
+/// is queued again when that drain is aborted. Expect the rebuild onto the returned host.
+#[test]
+fn abort_drain_requeues_stripes_parked_for_want_of_a_host() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(17, own_rack, DomainKind::Rack, grace, guard(8, None), 4);
+    cell.add_stripe(&lrc, 1, 64, (0..16).map(NodeId).collect());
+    cell.coordinator.begin_drain(NodeId(16)).unwrap();
+    cell.view_without(&[0]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+    assert_eq!(
+        cell.attempt(),
+        Err(RepairError::NoFateDisjointHost {
+            stripe: 1,
+            shard: 0
+        })
+    );
+    assert_eq!(cell.coordinator.queue().count(), 0);
+
+    cell.coordinator.abort_drain(NodeId(16)).unwrap();
+    let report = cell.step();
+    assert_eq!(report.placed, vec![(0, NodeId(16))]);
+    cell.assert_intact();
+}
+
+/// DISTRIBUTED.md item 15.4, CLAUDE.md §3 (REV-W2-10 P2): a rebuild that proves a peer corrupt and
+/// then finds the stripe unrecoverable keeps the proof. Hosts 0..2 leave while shard 3 is
+/// corrupt; expect `Unrecoverable` with shard 3 quarantined, and once 0..2 rejoin, shard 3
+/// rebuilt.
+#[test]
+fn unrecoverable_rebuild_keeps_the_damage_it_found() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, 30 * SEC, guard(8, None), 4);
+    cell.add_stripe(&lrc, 1, 64, (0..16).map(NodeId).collect());
+    cell.store.chunks.get_mut(&(NodeId(3), 1, 3)).unwrap()[0] ^= 0x01;
+    cell.view_without(&[0, 1, 2]);
+    assert_eq!(
+        cell.attempt(),
+        Err(RepairError::Unrecoverable { stripe: 1, lost: 4 })
+    );
+    assert_eq!(cell.coordinator.stats().quarantined, 1);
+
+    cell.view_without(&[]);
+    let head = *cell.coordinator.queue().next().unwrap();
+    assert_eq!(
+        (head.stripe_id, head.missing_chunks, head.tier()),
+        (1, 1, RepairTier::Degraded)
+    );
+    let report = cell.step();
+    assert_eq!(
+        report.placed.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![3]
+    );
+    cell.assert_intact();
+}
+
+/// DISTRIBUTED.md item 15.4 strict tiers (REV-W2-10 P2): a drain move on a stripe whose other
+/// loss is still inside its grace window is Tier 2 work. Expect the dead host's Tier 1 rebuild of
+/// stripe 2 first, then stripe 1's move as Tier 2.
+#[test]
+fn drain_move_beside_a_grace_window_loss_stays_tier_2() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(24, own_rack, DomainKind::Rack, grace, guard(8, None), 4);
+    let mut first = vec![NodeId(0), NodeId(1)];
+    first.extend((3..17).map(NodeId));
+    cell.add_stripe(&lrc, 1, 64, first);
+    let mut second = vec![NodeId(2)];
+    second.extend((3..18).map(NodeId));
+    cell.add_stripe(&lrc, 2, 64, second);
+    cell.view_without(&[2]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+    cell.coordinator.begin_drain(NodeId(1)).unwrap();
+    cell.view_without(&[0, 2]);
+
+    let order: Vec<(u64, RepairTier)> = cell
+        .coordinator
+        .queue()
+        .map(|p| (p.stripe_id, p.tier()))
+        .collect();
+    assert_eq!(
+        order,
+        vec![(2, RepairTier::Degraded), (1, RepairTier::Background)]
+    );
+    let rebuilt = cell.step();
+    assert_eq!((rebuilt.stripe_id, rebuilt.tier), (2, RepairTier::Degraded));
+    let moved = cell.step();
+    assert_eq!(
+        (moved.stripe_id, moved.tier, moved.placed.len()),
+        (1, RepairTier::Background, 1)
+    );
+}
+
+/// DISTRIBUTED.md item 15.4 grace window (REV-W2-10 P2, P3, P4): a deadline past the clock's
+/// range never expires, as `next_wake_ns` says; a clock that goes back is refused; and past the
+/// eviction budget the earliest departure is declared dead first, whatever the node ids.
+#[test]
+fn grace_deadline_past_the_clock_never_expires_and_earliest_departure_dies_first() {
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(8, own_rack, DomainKind::Rack, grace, guard(8, None), 4);
+    let t0 = u64::MAX - 10;
+    cell.now = t0;
+    cell.view_without(&[0]);
+    assert_eq!(cell.coordinator.next_wake_ns(t0), None);
+    assert!(cell.coordinator.tick(t0).unwrap().declared_dead.is_empty());
+    assert!(
+        cell.coordinator
+            .tick(u64::MAX)
+            .unwrap()
+            .declared_dead
+            .is_empty()
+    );
+    assert_eq!(
+        cell.coordinator.host_state(NodeId(0)),
+        Some(HostState::Absent { since_ns: t0 })
+    );
+    assert_eq!(
+        cell.coordinator.tick(t0),
+        Err(RepairError::ClockRegressed {
+            last_ns: u64::MAX,
+            now_ns: t0
+        })
+    );
+
+    let mut cell = Cell::new(8, own_rack, DomainKind::Rack, grace, guard(1, None), 4);
+    cell.view_without(&[5]);
+    cell.now += SEC;
+    cell.view_without(&[5, 2]);
+    cell.now += grace + SEC;
+    let report = cell.coordinator.tick(cell.now).unwrap();
+    assert_eq!(report.declared_dead, vec![NodeId(5)]);
+    assert_eq!(report.frozen_budget, 1);
+    let next = ViewId(cell.view + 1);
+    assert_eq!(
+        cell.coordinator
+            .apply_view(cell.now - 1, next, &BTreeSet::new()),
+        Err(RepairError::ClockRegressed {
+            last_ns: cell.now,
+            now_ns: cell.now - 1
+        })
+    );
+}
+
+/// DISTRIBUTED.md item 15.4, scrubber parity (REV-W2-10 P2, P3): a live peer that no longer holds
+/// its shard counts as damaged, and widening reads each peer once. Host 0 dies and shard 3 is gone
+/// from host 3; expect the stripe Tier 0 with shard 3 quarantined after a failed write, and no
+/// chunk read twice in either attempt.
+#[test]
+fn vanished_peer_is_quarantined_and_widening_reads_each_peer_once() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, grace, guard(8, None), 4);
+    cell.add_stripe(&lrc, 1, 64, (0..16).map(NodeId).collect());
+    cell.store.chunks.remove(&(NodeId(3), 1, 3));
+    cell.view_without(&[0]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+
+    cell.store.refuse_writes = true;
+    assert!(matches!(
+        cell.attempt(),
+        Err(RepairError::Store(StoreError::Unreachable { .. }))
+    ));
+    let head = *cell.coordinator.queue().next().unwrap();
+    assert_eq!(
+        (head.missing_chunks, head.tier()),
+        (2, RepairTier::Emergency),
+        "the vanished peer counts as missing"
+    );
+    assert_eq!(cell.coordinator.stats().quarantined, 1);
+    assert!(
+        cell.store.reads_by_chunk.values().all(|reads| *reads == 1),
+        "{:?}",
+        cell.store.reads_by_chunk
+    );
+
+    cell.store.refuse_writes = false;
+    cell.store.reads_by_chunk.clear();
+    let report = cell.step();
+    assert_eq!(
+        report.placed.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 3]
+    );
+    assert!(cell.store.reads_by_chunk.values().all(|reads| *reads == 1));
+    cell.assert_intact();
+}
+
+/// DISTRIBUTED.md item 15.4, CLAUDE.md §3 (REV-W2-10 P2): power-off takes two consecutive empty
+/// censuses, and the books a drain starts from are checked: no voterless group, no group twice.
+#[test]
+fn drain_power_off_takes_two_consecutive_empty_censuses_and_books_are_checked() {
+    let mut drain = NodeDrain::new(NodeId(0));
+    drain.begin(&[]).unwrap();
+    assert_eq!(drain.verify(DrainCensus::default()), Ok(Vec::new()));
+    assert_eq!(drain.state(), DrainState::VerifiedEmpty);
+    let dirty = DrainCensus {
+        sole_or_unreplaced_chunks: 1,
+        ..DrainCensus::default()
+    };
+    assert!(matches!(
+        drain.verify(dirty),
+        Err(RepairError::DrainNotEmpty { .. })
+    ));
+    assert_eq!(drain.state(), DrainState::Replicating);
+    assert_eq!(drain.verify(DrainCensus::default()), Ok(Vec::new()));
+    assert_eq!(
+        drain.verify(DrainCensus::default()),
+        Ok(vec![DrainAction::PowerOff])
+    );
+    assert_eq!(drain.state(), DrainState::SafeToPowerOff);
+
+    let mut voterless = NodeDrain::new(NodeId(1));
+    assert_eq!(
+        voterless.begin(&[HostedReplica {
+            group: GroupId(1),
+            voters: 0,
+            leader: false,
+        }]),
+        Err(RepairError::ZeroConfig {
+            field: "HostedReplica::voters"
+        })
+    );
+    assert_eq!(voterless.state(), DrainState::Active);
+
+    let replica = |voters, leader| HostedReplica {
+        group: GroupId(7),
+        voters,
+        leader,
+    };
+    let mut twice = NodeDrain::new(NodeId(2));
+    assert_eq!(
+        twice.begin(&[replica(3, true), replica(4, false)]),
+        Err(RepairError::DuplicateGroup { group: GroupId(7) })
+    );
+    assert_eq!(twice.state(), DrainState::Active);
+    twice.begin(&[replica(3, true)]).unwrap();
+    twice.leadership_transferred(GroupId(7)).unwrap();
+    assert!(matches!(
+        twice.remove_replica(&guard(1, None), GroupId(7), false),
+        Ok(ShrinkDecision::EvenQuorumCliff { .. })
+    ));
+}
+
+/// DISTRIBUTED.md item 15.4, CLAUDE.md §3 (REV-W2-10 P3): a move or rebuild that stops halfway
+/// leaves no copy off the stripe's placement. Two draining hosts, one holding a corrupt shard:
+/// expect the shard quarantined before anything is written. Two dead hosts whose second shard
+/// every remaining spare corrupts: expect the first shard's good copy deleted, the placement and
+/// queue unchanged, and the rebuild landing once writes are sound.
+#[test]
+fn moves_and_rebuilds_stopped_halfway_leave_no_copy_off_the_placement() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let placement: Vec<NodeId> = (0..16).map(NodeId).collect();
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, 30 * SEC, guard(8, None), 4);
+    cell.add_stripe(&lrc, 1, 64, placement.clone());
+    cell.coordinator.begin_drain(NodeId(0)).unwrap();
+    cell.coordinator.begin_drain(NodeId(1)).unwrap();
+    cell.store.chunks.get_mut(&(NodeId(1), 1, 1)).unwrap()[0] ^= 0x80;
+    assert_eq!(
+        cell.attempt(),
+        Ok(RepairStep::Quarantined {
+            stripe_id: 1,
+            shard: 1
+        })
+    );
+    assert_eq!(cell.store.writes, 0, "every moving shard is read first");
+    assert_eq!(off_placement(&cell, 1), Vec::new());
+
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, 30 * SEC, guard(8, None), 4);
+    cell.add_stripe(&lrc, 1, 64, placement.clone());
+    cell.store
+        .corrupt_writes_on
+        .extend([NodeId(17), NodeId(18), NodeId(19)]);
+    cell.view_without(&[0, 1]);
+    assert_eq!(
+        cell.attempt(),
+        Err(RepairError::WriteVerify {
+            stripe: 1,
+            shard: 1,
+            host: NodeId(19)
+        })
+    );
+    assert_eq!(cell.coordinator.stripe(1).unwrap().placement, placement);
+    assert_eq!(off_placement(&cell, 1), Vec::new());
+    assert_eq!(cell.coordinator.stats().write_failures, 3);
+    assert_eq!(
+        cell.coordinator.queue().count(),
+        1,
+        "the stripe stays queued"
+    );
+
+    cell.store.corrupt_writes_on.clear();
+    let report = cell.step();
+    assert_eq!(
+        report.placed.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(report.unreleased, vec![(0, NodeId(0)), (1, NodeId(1))]);
+    assert_eq!(
+        off_placement(&cell, 1),
+        vec![(NodeId(0), 0), (NodeId(1), 1)],
+        "only the old copies on the absent hosts, which the report names"
+    );
+    cell.assert_intact();
+}
+
+/// DISTRIBUTED.md item 15.4, CLAUDE.md §2 (REV-W2-10 P3): a stripe whose segment is gone can be
+/// untracked: it leaves the queue and frees its slot under `max_stripes`.
+#[test]
+fn untrack_stripe_frees_its_slot_and_queue_entry() {
+    let lrc = Lrc::new(LrcProfile::Lrc12_2_2);
+    let grace = 30 * SEC;
+    let mut cell = Cell::new(20, own_rack, DomainKind::Rack, grace, guard(8, None), 2);
+    let placement: Vec<NodeId> = (0..16).map(NodeId).collect();
+    cell.add_stripe(&lrc, 1, 64, placement.clone());
+    cell.add_stripe(&lrc, 2, 64, placement.clone());
+    cell.view_without(&[0]);
+    cell.now += grace;
+    cell.coordinator.tick(cell.now).unwrap();
+    assert_eq!(cell.coordinator.queue().count(), 2);
+
+    assert!(cell.coordinator.untrack_stripe(1));
+    assert!(!cell.coordinator.untrack_stripe(1));
+    assert_eq!(cell.coordinator.stripe(1), None);
+    assert_eq!(
+        cell.coordinator
+            .queue()
+            .map(|p| p.stripe_id)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    cell.originals.remove(&1);
+    cell.add_stripe(&lrc, 3, 64, placement);
+    let repaired: Vec<u64> = cell.drive().iter().map(|r| r.stripe_id).collect();
+    assert_eq!(repaired, vec![2, 3]);
+    assert_eq!(cell.coordinator.chunks_on(NodeId(0)), 0);
+    cell.assert_intact();
 }

@@ -9,6 +9,9 @@
 //!                                     +-> BlockedByQuorumGuard   (any non-final state) -> Aborted
 //! ```
 //!
+//! A census that finds anything left sends `VerifiedEmpty` back to `Replicating`: power-off takes
+//! two empty censuses in a row.
+//!
 //! A replica leaves its group only as [`QuorumGuard::check_shrink`] allows: removing it without a
 //! promoted replacement from a group of 3 or 5 would leave an even quorum (2 or 4), which loses
 //! fault tolerance, so the drain blocks until the replacement joins in the same joint change.
@@ -121,18 +124,29 @@ impl NodeDrain {
     /// Starts the drain over `replicas`: leadership transfers first.
     ///
     /// # Errors
-    /// [`RepairError::DrainTransition`] unless `Active`.
+    /// [`RepairError::DrainTransition`] unless `Active`; [`RepairError::ZeroConfig`] for a replica
+    /// of a group with no voters; [`RepairError::DuplicateGroup`] for a group listed twice.
     pub fn begin(&mut self, replicas: &[HostedReplica]) -> Result<Vec<DrainAction>, RepairError> {
         self.require_state(&[DrainState::Active], "begin")?;
+        let mut books = BTreeMap::new();
+        for replica in replicas {
+            if replica.voters == 0 {
+                return Err(RepairError::ZeroConfig {
+                    field: "HostedReplica::voters",
+                });
+            }
+            if books.insert(replica.group, replica.voters).is_some() {
+                return Err(RepairError::DuplicateGroup {
+                    group: replica.group,
+                });
+            }
+        }
         self.leaders = replicas
             .iter()
             .filter(|replica| replica.leader)
             .map(|replica| replica.group)
             .collect();
-        self.replicas = replicas
-            .iter()
-            .map(|replica| (replica.group, replica.voters))
-            .collect();
+        self.replicas = books;
         self.state = DrainState::Draining;
         if self.leaders.is_empty() {
             return Ok(self.leadership_done());
@@ -218,11 +232,13 @@ impl NodeDrain {
     }
 
     /// Checks `census`, taken from the authoritative sources, against the drain's own books:
-    /// the first empty census reaches `VerifiedEmpty`, a second one `SafeToPowerOff`.
+    /// the first empty census reaches `VerifiedEmpty`, a second consecutive one `SafeToPowerOff`.
     ///
     /// # Errors
-    /// [`RepairError::DrainNotEmpty`] while the books or the census show anything left, the
-    /// state unchanged; [`RepairError::DrainTransition`] before replication or after the end.
+    /// [`RepairError::DrainNotEmpty`] while the books or the census show anything left: a drain
+    /// in `VerifiedEmpty` goes back to `Replicating`, so power-off waits for two empty censuses
+    /// in a row, and any other state is kept; [`RepairError::DrainTransition`] before
+    /// replication or after the end.
     pub fn verify(&mut self, census: DrainCensus) -> Result<Vec<DrainAction>, RepairError> {
         self.require_state(
             &[
@@ -238,6 +254,9 @@ impl NodeDrain {
             ..DrainCensus::default()
         };
         if !books.is_empty() || !census.is_empty() {
+            if self.state == DrainState::VerifiedEmpty {
+                self.state = DrainState::Replicating;
+            }
             return Err(RepairError::DrainNotEmpty {
                 census: DrainCensus {
                     live_leaders: census.live_leaders.max(books.live_leaders),

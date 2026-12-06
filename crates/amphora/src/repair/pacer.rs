@@ -7,9 +7,11 @@
 //! ceiling and the AIMD steps; none is picked here.
 //!
 //! Debt is held in byte-nanoseconds (`bytes × 10^9`) and drains by the rate in bytes per second
-//! each nanosecond, so a rate change applies to the debt still owed with no rounding drift. The
-//! emergency bucket runs at the larger of the AIMD rate and the Tier 0 floor; Tier 0 bytes are
-//! charged to the background bucket as well, so Tier 1 and 2 never add to them.
+//! each nanosecond, so a rate change applies to the debt still owed with no rounding drift. Tier 0
+//! bytes go to the emergency bucket, which drains at the larger of the AIMD rate and the Tier 0
+//! floor; Tier 1 and 2 bytes go to the background bucket, which drains at the AIMD rate. Tier 1
+//! and 2 wait out both buckets, so they never add to Tier 0's bytes, and Tier 0's bytes, paid at
+//! Tier 0's rate, never pile up behind the slower one.
 
 use super::{RepairError, RepairTier};
 
@@ -84,7 +86,8 @@ pub enum Pace {
     Go,
     /// Ask again at this monotonic instant.
     WakeAt(u64),
-    /// The rate is zero: nothing is admitted until a foreground observation raises it.
+    /// The rate is zero, or so low that what is owed would be paid past the last instant the
+    /// clock counts: nothing is admitted until a foreground observation raises it.
     AwaitTelemetry,
 }
 
@@ -100,25 +103,27 @@ impl Debt {
             .saturating_sub(u128::from(elapsed_ns).saturating_mul(u128::from(rate)));
     }
 
-    fn charge(&mut self, bytes: u64) -> Result<(), RepairError> {
-        self.0 = u128::from(bytes)
+    /// The debt with `bytes` more owed.
+    fn charged(self, bytes: u64) -> Result<Self, RepairError> {
+        u128::from(bytes)
             .checked_mul(NANOS_PER_SEC)
             .and_then(|scaled| self.0.checked_add(scaled))
+            .map(Self)
             .ok_or(RepairError::Overflow {
                 what: "repair debt",
-            })?;
-        Ok(())
+            })
     }
 
-    /// When the debt is paid at `rate`, from `now_ns`.
-    fn paid_at(self, now_ns: u64, rate: u64) -> Result<u64, RepairError> {
-        let wait = self.0.div_ceil(u128::from(rate));
-        u64::try_from(wait)
-            .ok()
-            .and_then(|wait| now_ns.checked_add(wait))
-            .ok_or(RepairError::Overflow {
-                what: "repair wake",
-            })
+    /// Nanoseconds until the debt is paid at `rate`: zero when nothing is owed, `u128::MAX`
+    /// (never) at a zero rate.
+    fn wait_ns(self, rate: u64) -> u128 {
+        let rate = u128::from(rate);
+        match (self.0.checked_div(rate), self.0.checked_rem(rate)) {
+            (Some(whole), Some(0)) => whole,
+            (Some(whole), Some(_)) => whole.saturating_add(1),
+            _ if self.0 == 0 => 0,
+            _ => u128::MAX,
+        }
     }
 }
 
@@ -247,11 +252,11 @@ impl RepairPacer {
     }
 
     /// Whether a `tier` transfer of `bytes` may start at `now_ns`; when it may, its bytes are
-    /// charged.
+    /// charged. Tier 0 waits out its own bucket; Tier 1 and 2 wait out both.
     ///
     /// # Errors
     /// [`RepairError::ClockRegressed`] for a `now_ns` before an earlier call's;
-    /// [`RepairError::Overflow`] for debt or a wake past what the counters hold.
+    /// [`RepairError::Overflow`] for debt past what the counter holds, nothing charged.
     pub fn admit(
         &mut self,
         now_ns: u64,
@@ -263,18 +268,38 @@ impl RepairPacer {
         if rate == 0 {
             return Ok(Pace::AwaitTelemetry);
         }
-        let bucket = match tier {
-            RepairTier::Emergency => self.emergency,
-            RepairTier::Degraded | RepairTier::Background => self.background,
+        let emergency_wait = self
+            .emergency
+            .wait_ns(self.rate_bytes_per_sec(RepairTier::Emergency));
+        let wait = match tier {
+            RepairTier::Emergency => emergency_wait,
+            RepairTier::Degraded | RepairTier::Background => {
+                self.background.wait_ns(rate).max(emergency_wait)
+            }
         };
-        if bucket.0 > 0 {
-            return bucket.paid_at(now_ns, rate).map(Pace::WakeAt);
+        if wait > 0 {
+            return Ok(u64::try_from(wait)
+                .ok()
+                .and_then(|wait| now_ns.checked_add(wait))
+                .map_or(Pace::AwaitTelemetry, Pace::WakeAt));
         }
-        if tier == RepairTier::Emergency {
-            self.emergency.charge(bytes)?;
-        }
-        self.background.charge(bytes)?;
+        self.charge(tier, bytes)?;
         Ok(Pace::Go)
+    }
+
+    /// Charges `bytes` to `tier`'s bucket for a transfer already admitted that found, once
+    /// started, it had more to move (a rebuild widened past a damaged peer); later admissions
+    /// wait them out.
+    ///
+    /// # Errors
+    /// [`RepairError::Overflow`] for debt past what the counter holds, nothing charged.
+    pub(super) fn charge(&mut self, tier: RepairTier, bytes: u64) -> Result<(), RepairError> {
+        let bucket = match tier {
+            RepairTier::Emergency => &mut self.emergency,
+            RepairTier::Degraded | RepairTier::Background => &mut self.background,
+        };
+        *bucket = bucket.charged(bytes)?;
+        Ok(())
     }
 
     fn advance(&mut self, now_ns: u64) -> Result<(), RepairError> {

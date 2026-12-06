@@ -99,7 +99,9 @@ pub enum StripeDefect {
     EmptyShards,
 }
 
-/// Why repair refused an operation. Every refusal leaves the coordinator's state as it was.
+/// Why repair refused an operation. A refusal leaves the coordinator's state as it was, but for
+/// what a failed repair learned: shards found damaged are quarantined, hosts whose writes failed
+/// are marked, and a stripe that can't be repaired now is parked.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RepairError {
     #[error("{field} must be nonzero")]
@@ -165,6 +167,8 @@ pub enum RepairError {
     },
     #[error("group {group:?} is not hosted by the draining node")]
     UnknownGroup { group: GroupId },
+    #[error("group {group:?} is listed twice among the draining node's replicas")]
+    DuplicateGroup { group: GroupId },
     #[error("group {group:?} has its only voter on the draining node; promote a replacement first")]
     SoleReplica { group: GroupId },
     #[error("the drained node still holds {census:?}")]
