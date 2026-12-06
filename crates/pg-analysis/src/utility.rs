@@ -416,8 +416,9 @@ fn add_primary_key(
 /// DEFERRABLE (SET CONSTRAINTS can't move it), NOT VALID (the engine checks every row) and NOT
 /// ENFORCED. 19's check of the key's columns' types against their operator families (42804) needs
 /// the casts' catalog: a key of columns of one type, or of two integer types, passes it, and any
-/// other is refused 0A000. The engine keeps no key's name, so 19's check of the name against the
-/// table's constraints (42710) is not made.
+/// other is refused 0A000. The engine writes `CONSTRAINT <name>` into the table's stored SQL, but
+/// the keys it holds in memory carry no name, so 19's check of the name against the table's
+/// constraints (42710) is not made.
 fn add_foreign_key(
     tree: &Tree,
     table: &str,

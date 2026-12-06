@@ -864,3 +864,162 @@ fn every_references_clause_takes_its_last_action() {
         );
     }
 }
+
+/// Do: add keys naming one VIRTUAL generated column twice, `(v, v)`, and a stored column on both
+/// sides of it, `(x, v, x)`, to tables that hold rows. Expect: no panic; each place of the key is
+/// checked with the column's computed value: rows whose key has a parent let the key in and it is
+/// then enforced on writes, a table holding a row whose key has none refuses it.
+/// (T-PG.9.3; REV-PG-W3A-R2 P1 #1)
+#[test]
+fn a_key_naming_a_virtual_column_twice_is_checked_at_every_place() {
+    let db = TestDb::new(Storage::Wal);
+    db.ok("CREATE TABLE p(a INT, b INT, PRIMARY KEY(a, b))");
+    db.ok("CREATE TABLE q(a INT, b INT, c INT, PRIMARY KEY(a, b, c))");
+    for table in ["c", "orphans", "c3", "orphans3"] {
+        db.ok(&format!(
+            "CREATE TABLE {table}(x INT, v INT GENERATED ALWAYS AS (x + 1) VIRTUAL)"
+        ));
+    }
+    db.ok("INSERT INTO p VALUES (2, 2), (2, 3)");
+    db.ok("INSERT INTO q VALUES (1, 2, 1), (1, 2, 2)");
+    db.ok("INSERT INTO c(x) VALUES (1), (NULL)");
+    db.ok("INSERT INTO orphans(x) VALUES (1), (2)");
+    db.ok("INSERT INTO c3(x) VALUES (1)");
+    db.ok("INSERT INTO orphans3(x) VALUES (1), (3)");
+
+    db.ok("ALTER TABLE c ADD FOREIGN KEY (v, v) REFERENCES p(a, b)");
+    db.fk_violation("ALTER TABLE orphans ADD FOREIGN KEY (v, v) REFERENCES p(a, b)");
+    db.ok("ALTER TABLE c3 ADD FOREIGN KEY (x, v, x) REFERENCES q(a, b, c)");
+    db.fk_violation("ALTER TABLE orphans3 ADD FOREIGN KEY (x, v, x) REFERENCES q(a, b, c)");
+
+    assert_eq!(
+        db.keys("c"),
+        vec![
+            key("p", "v", "a", "NO ACTION", "NO ACTION"),
+            key("p", "v", "b", "NO ACTION", "NO ACTION"),
+        ]
+    );
+    assert_eq!(db.keys("orphans"), Vec::<Vec<Value>>::new());
+    assert_eq!(db.keys("orphans3"), Vec::<Vec<Value>>::new());
+    db.fk_violation("INSERT INTO c(x) VALUES (2)");
+    db.ok("INSERT INTO c(x) VALUES (1)");
+    db.fk_violation("INSERT INTO c3(x) VALUES (2)");
+    db.ok("INSERT INTO c3(x) VALUES (1)");
+}
+
+/// Do: add a key on a VIRTUAL column computed from two other VIRTUAL columns, `v3 = v1 + v2`, of a
+/// table that also has a VIRTUAL column the key does not read, to a table whose row computes
+/// `v3 = 102`: first against a parent holding only 200, then against one holding 102. Expect: the
+/// key checks 102: it is refused against 200 and added against 102, then enforced on writes.
+/// (T-PG.9.3; REV-PG-W3A-R2 P1 #2)
+#[test]
+fn a_key_on_a_virtual_column_of_virtual_columns_checks_its_computed_value() {
+    for (other, parent) in [("b + 999", 200), ("b + 100", 200), ("v1 + v1", 200)] {
+        let db = TestDb::new(Storage::Wal);
+        db.ok("CREATE TABLE p(id INTEGER PRIMARY KEY)");
+        db.ok(&format!(
+            "CREATE TABLE c(a INT, b INT, v1 INT AS (a + 1) VIRTUAL, v2 INT AS (b + 100) VIRTUAL, \
+             v3 INT AS (v1 + v2) VIRTUAL, v_other INT AS ({other}) VIRTUAL)"
+        ));
+        db.ok("INSERT INTO c(a, b) VALUES (1, 0)");
+        assert_eq!(
+            db.rows("SELECT v1, v2, v3 FROM c"),
+            vec![vec![int(2), int(100), int(102)]],
+            "{other}"
+        );
+        db.ok(&format!("INSERT INTO p VALUES ({parent})"));
+        db.fk_violation("ALTER TABLE c ADD FOREIGN KEY (v3) REFERENCES p(id)");
+        assert_eq!(db.keys("c"), Vec::<Vec<Value>>::new(), "{other}");
+
+        db.ok("INSERT INTO p VALUES (102)");
+        db.ok("ALTER TABLE c ADD FOREIGN KEY (v3) REFERENCES p(id)");
+        assert_eq!(
+            db.keys("c"),
+            vec![key("p", "v3", "id", "NO ACTION", "NO ACTION")],
+            "{other}"
+        );
+        db.fk_violation("INSERT INTO c(a, b) VALUES (5, 5)");
+        db.ok("INSERT INTO c(a, b) VALUES (0, 1)");
+    }
+}
+
+/// Do: interrupt `ALTER TABLE c ADD FOREIGN KEY` at each VM step in turn, on main tables inside
+/// BEGIN and in autocommit and on TEMP tables inside BEGIN, on WAL, Pager MVCC and Versioned
+/// storage, then roll back what is left and turn foreign keys on. Expect: every interrupted ALTER
+/// leaves no key: the table's row and its keys are as before and a row whose parent does not exist
+/// goes in. The sweep ends at the first step past the statement's end, where the ALTER succeeds and
+/// its key holds. (TEMP in autocommit is left out: an autocommit TEMP schema change interrupted
+/// after its SetCookie leaves every later TEMP statement refused SchemaUpdated, ADD COLUMN alike.)
+/// (T-PG.9.3; REV-PG-W3A-R2 P1 #3)
+#[test]
+fn an_interrupted_add_leaves_no_key_behind() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    for storage in STORAGES {
+        for (explicit, temp) in [(true, ""), (false, ""), (true, "TEMP ")] {
+            let db = TestDb::new(storage);
+            db.ok(&format!("CREATE {temp}TABLE p(id INTEGER PRIMARY KEY)"));
+            db.ok(&format!(
+                "CREATE {temp}TABLE c(id INTEGER PRIMARY KEY, pid INT)"
+            ));
+            db.ok("INSERT INTO p VALUES (1)");
+            db.ok("INSERT INTO c VALUES (1, 1)");
+            let schema = if temp.is_empty() { "main" } else { "temp" };
+            let table_sql = || {
+                db.rows(&format!(
+                    "SELECT sql FROM {schema}.sqlite_schema WHERE type = 'table' AND name = 'c'"
+                ))
+            };
+            let before = table_sql();
+            assert_eq!(before.len(), 1, "{storage:?} {schema}: c's row");
+            let mut interrupted = 0u64;
+            loop {
+                if explicit {
+                    db.ok("BEGIN");
+                }
+                let steps = Arc::new(AtomicU64::new(0));
+                let counted = Arc::clone(&steps);
+                db.conn().set_progress_handler(
+                    1,
+                    Some(Box::new(move || {
+                        counted.fetch_add(1, Ordering::SeqCst) >= interrupted
+                    })),
+                );
+                let outcome = db
+                    .conn()
+                    .execute("ALTER TABLE c ADD FOREIGN KEY (pid) REFERENCES p(id)");
+                db.conn().set_progress_handler(0, None);
+                match outcome {
+                    Ok(()) => break,
+                    Err(LimboError::Interrupt) => {}
+                    Err(other) => panic!("{storage:?} step {interrupted}: {other:?}"),
+                }
+                if !db.conn().get_auto_commit() {
+                    db.ok("ROLLBACK");
+                }
+                db.ok("PRAGMA foreign_keys = ON");
+                let at = format!("{storage:?} {schema} explicit={explicit} step {interrupted}");
+                assert_eq!(table_sql(), before, "{at}");
+                assert_eq!(db.keys("c"), Vec::<Vec<Value>>::new(), "{at}");
+                if let Err(e) = db.conn().execute("INSERT INTO c VALUES (2, 999)") {
+                    panic!("{at}: a phantom key refused a row: {e:?}");
+                }
+                db.ok("DELETE FROM c WHERE id = 2");
+                interrupted += 1;
+            }
+            assert!(
+                interrupted > 0,
+                "{storage:?} {schema}: no step was interrupted"
+            );
+            if explicit {
+                db.ok("COMMIT");
+            }
+            assert_ne!(table_sql(), before, "{storage:?} {schema}: c's row");
+            assert_eq!(
+                db.keys("c"),
+                vec![key("p", "pid", "id", "NO ACTION", "NO ACTION")],
+                "{storage:?} {schema} explicit={explicit}"
+            );
+            db.fk_violation("INSERT INTO c VALUES (3, 999)");
+        }
+    }
+}

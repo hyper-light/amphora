@@ -27,7 +27,7 @@ use crate::{
             emit_check_constraints, emit_columns_and_dependencies, gencol::compute_virtual_columns,
             Resolver,
         },
-        expr::{emit_table_column_for_dml, translate_expr, walk_expr, walk_expr_mut, WalkControl},
+        expr::{translate_expr, walk_expr, walk_expr_mut, WalkControl},
         fkeys::{
             build_index_affinity_string, emit_fk_restrict_halt, open_read_index, open_read_table,
         },
@@ -940,18 +940,13 @@ fn emit_add_foreign_key_validation(
         let reg = key
             .checked_add(at)
             .ok_or_else(|| LimboError::InternalError("FK key register overflow".to_string()))?;
-        match (&virtual_ctx, child.columns().get(column)) {
-            (Some(ctx), Some(col)) if col.is_virtual_generated() => emit_table_column_for_dml(
-                program,
-                child_cursor,
-                ctx.clone(),
-                col,
-                column,
-                reg,
-                resolver,
-                child,
-            )?,
-            _ => program.emit_column_or_rowid(child_cursor, column, reg),
+        match &virtual_ctx {
+            Some(ctx) => program.emit_insn(Insn::Copy {
+                src_reg: ctx.to_column_reg(column),
+                dst_reg: reg,
+                extra_amount: 0,
+            }),
+            None => program.emit_column_or_rowid(child_cursor, column, reg),
         }
         program.emit_insn(Insn::IsNull {
             reg,
@@ -1007,12 +1002,21 @@ fn emit_add_foreign_key_validation(
     Ok(())
 }
 
+/// The registers holding the `rootpage` and `sql` of the `sqlite_schema` row
+/// [`emit_add_foreign_key_schema_rewrite`] rewrote: NULL until it rewrites one.
+struct RewrittenTableRow {
+    root_page: usize,
+    sql: usize,
+}
+
 /// Rewrites `table`'s `sqlite_schema` row with the key `added_sql` (an `ALTER TABLE .. ADD
-/// CONSTRAINT`) adds, through `limbo_add_foreign_key` (`op_function`), which also gives the held
-/// table the keys that row parses to. The stored definition is parsed and the constraint appended
-/// to its AST, as ALTER COLUMN and RENAME rewrite a row, so the constraint's name and what the
-/// dialect keeps beside the definition (PostgreSQL's `pg_class` OID and key layout) survive.
-/// Every other row is written back as read.
+/// CONSTRAINT`) adds, through `limbo_add_foreign_key` (`op_function`), which only computes the new
+/// row. The stored definition is parsed and the constraint appended to its AST, as ALTER COLUMN
+/// and RENAME rewrite a row, so the constraint's name and what the dialect keeps beside the
+/// definition (PostgreSQL's `pg_class` OID and key layout) survive. A row the function leaves as it
+/// read is not written. The held table takes its keys from the returned registers only after the
+/// schema cookie is set (`Insn::SetTableForeignKeys`), so a statement that stops before that
+/// leaves the held schema as it was.
 fn emit_add_foreign_key_schema_rewrite(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1020,18 +1024,34 @@ fn emit_add_foreign_key_schema_rewrite(
     database_id: usize,
     table: &str,
     added_sql: &str,
-) -> Result<()> {
+) -> Result<RewrittenTableRow> {
     let overflow = || LimboError::InternalError("ALTER TABLE register overflow".to_string());
-    let database = i64::try_from(database_id)
-        .map_err(|_| LimboError::InternalError(format!("database id {database_id} too large")))?;
     let sqlite_schema = resolver
         .with_schema(database_id, |s| s.get_btree_table(SQLITE_TABLEID))
         .ok_or_else(|| {
             LimboError::ParseError("sqlite_schema table not found in schema".to_string())
         })?;
+    let schema_column = |name: &str| {
+        sqlite_schema
+            .get_column(name)
+            .map(|(at, _)| at)
+            .ok_or_else(|| LimboError::InternalError(format!("sqlite_schema has no {name}")))
+    };
+    let root_page_column = schema_column("rootpage")?;
+    let sql_column = schema_column("sql")?;
     let row_len = sqlite_schema.columns().len();
     let row_len_u32 = u32::try_from(row_len).map_err(|_| overflow())?;
-    let arg_count = row_len.checked_add(3).ok_or_else(overflow)?;
+    let arg_count = row_len.checked_add(2).ok_or_else(overflow)?;
+    let rewritten = RewrittenTableRow {
+        root_page: program.alloc_register(),
+        sql: program.alloc_register(),
+    };
+    for reg in [rewritten.root_page, rewritten.sql] {
+        program.emit_insn(Insn::Null {
+            dest: reg,
+            dest_end: None,
+        });
+    }
     let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(sqlite_schema.clone()));
     program.emit_insn(Insn::OpenWrite {
         cursor_id,
@@ -1047,10 +1067,8 @@ fn emit_add_foreign_key_schema_rewrite(
         }
         let table_reg = args.checked_add(row_len).ok_or_else(overflow)?;
         let added_reg = table_reg.checked_add(1).ok_or_else(overflow)?;
-        let database_reg = added_reg.checked_add(1).ok_or_else(overflow)?;
         program.emit_string8(table.to_string(), table_reg);
         program.emit_string8(added_sql.to_string(), added_reg);
-        program.emit_int(database, database_reg);
         let out = program.alloc_registers(row_len);
         program.emit_insn(Insn::Function {
             constant_mask: 0,
@@ -1061,6 +1079,16 @@ fn emit_add_foreign_key_schema_rewrite(
                 arg_count,
                 collation: None,
             },
+        });
+        let read_sql = args.checked_add(sql_column).ok_or_else(overflow)?;
+        let new_sql = out.checked_add(sql_column).ok_or_else(overflow)?;
+        let unchanged = program.allocate_label();
+        program.emit_insn(Insn::Eq {
+            lhs: read_sql,
+            rhs: new_sql,
+            target_pc: unchanged,
+            flags: CmpInsFlags::default().null_eq(),
+            collation: None,
         });
         let record = program.alloc_register();
         program.emit_insn(Insn::MakeRecord {
@@ -1083,10 +1111,22 @@ fn emit_add_foreign_key_schema_rewrite(
             key_reg: rowid,
             record_reg: record,
             flag: crate::vdbe::insn::InsertFlags(0),
-            table_name: table.to_string(),
+            table_name: SQLITE_TABLEID.to_string(),
         });
+        program.emit_insn(Insn::Copy {
+            src_reg: args.checked_add(root_page_column).ok_or_else(overflow)?,
+            dst_reg: rewritten.root_page,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::Copy {
+            src_reg: new_sql,
+            dst_reg: rewritten.sql,
+            extra_amount: 0,
+        });
+        program.preassign_label_to_next_insn(unchanged);
         Ok(())
-    })
+    })?;
+    Ok(rewritten)
 }
 
 pub fn translate_alter_table(
@@ -1898,7 +1938,7 @@ pub fn translate_alter_table(
                 body: ast::AlterTableBody::AddConstraint(added.clone()),
             })
             .to_string();
-            emit_add_foreign_key_schema_rewrite(
+            let rewritten = emit_add_foreign_key_schema_rewrite(
                 program,
                 resolver,
                 connection,
@@ -1911,6 +1951,12 @@ pub fn translate_alter_table(
                 cookie: Cookie::SchemaVersion,
                 value: next_schema_version,
                 p5: 0,
+            });
+            program.emit_insn(Insn::SetTableForeignKeys {
+                db: database_id,
+                table: table_name.to_owned(),
+                root_page: rewritten.root_page,
+                sql: rewritten.sql,
             });
         }
         ast::AlterTableBody::RenameTo(renamed) => {

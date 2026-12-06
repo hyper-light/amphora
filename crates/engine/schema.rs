@@ -2844,14 +2844,13 @@ impl Schema {
             return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
-        let mut child_pos: Vec<usize> = Vec::try_with_capacity_ext(fk.child_columns.len())?;
-        for cname in fk.child_columns.iter() {
-            let (i, _) = child
-                .get_column(cname)
-                .ok_or_else(|| fk_mismatch_err(&child.name, &parent_tbl.name))?;
-            child_pos
-                .push_within_capacity(i)
-                .expect("child FK position vector was preallocated to fk.child_columns.len()");
+        let child_pos: Vec<usize> = fk
+            .child_columns
+            .iter()
+            .map_while(|cname| child.get_column(cname).map(|(i, _)| i))
+            .try_collect()?;
+        if child_pos.len() != fk.child_columns.len() {
+            return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
         // Resolve parent columns: explicit list, or default to parent's PK columns.
@@ -2878,14 +2877,12 @@ impl Schema {
 
         // A parent key column is a column the parent declares, even one named rowid, _rowid_ or
         // oid; SQLite's sqlite3FkLocateIndex finds no key for a name the parent does not declare.
-        let mut parent_pos: Vec<usize> = Vec::try_with_capacity_ext(parent_cols.len())?;
-        for pc in parent_cols.iter() {
-            let Some((p, _)) = parent_tbl.get_column(pc) else {
-                return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
-            };
-            parent_pos
-                .push_within_capacity(p)
-                .expect("parent FK position vector was preallocated to parent_cols.len()");
+        let parent_pos: Vec<usize> = parent_cols
+            .iter()
+            .map_while(|pc| parent_tbl.get_column(pc).map(|(p, _)| p))
+            .try_collect()?;
+        if parent_pos.len() != parent_cols.len() {
+            return Err(fk_mismatch_err(&child.name, &parent_tbl.name));
         }
 
         // A single-column parent key is the rowid when it is an INTEGER PRIMARY KEY rowid alias.
@@ -4524,6 +4521,23 @@ impl BTreeTable {
         }
         Ok(deps)
     }
+
+    /// `targets` and every column they transitively read, stored or VIRTUAL: the columns a row
+    /// context holds to compute `targets`.
+    pub(crate) fn columns_needed_for(
+        &self,
+        targets: impl IntoIterator<Item = usize>,
+    ) -> Result<ColumnMask> {
+        let graph = self.column_graph()?;
+        let mut needed = ColumnMask::default();
+        for target in targets {
+            needed.set(target)?;
+            if let Some(read) = graph.dependencies.get(target) {
+                needed.union_with(read)?;
+            }
+        }
+        Ok(needed)
+    }
 }
 
 fn push_on_conflict_clause(sql: &mut String, conflict_clause: Option<ResolveType>) {
@@ -4570,6 +4584,11 @@ impl<'a> ColumnsTopologicalSort<'a> {
         self.topological_sort
             .iter()
             .map(|&idx| (idx, &self.columns[idx]))
+    }
+
+    /// Keeps only the columns `keep` holds, in the same order.
+    pub fn retain(&mut self, keep: &ColumnMask) {
+        self.topological_sort.retain(|&idx| keep.get(idx));
     }
 }
 

@@ -11837,22 +11837,6 @@ fn alter_text_arg(state: &ProgramState, start_reg: usize, offset: usize) -> Resu
     }
 }
 
-/// The database id argument at `offset` of an ALTER TABLE function.
-fn alter_database_arg(state: &ProgramState, start_reg: usize, offset: usize) -> Result<usize> {
-    match start_reg
-        .checked_add(offset)
-        .and_then(|at| state.registers.get(at))
-        .map(|reg| reg.get_value())
-    {
-        Some(Value::Numeric(Numeric::Integer(id))) => usize::try_from(*id).map_err(|_| {
-            LimboError::InternalError(format!("ALTER TABLE database id {id} out of range"))
-        }),
-        other => Err(LimboError::InternalError(format!(
-            "ALTER TABLE function argument {offset} is not a database id: {other:?}"
-        ))),
-    }
-}
-
 /// The constraint an `ALTER TABLE .. ADD CONSTRAINT` statement's text adds.
 fn added_table_constraint(alter_sql: &str) -> Result<ast::NamedTableConstraint> {
     match Parser::new(alter_sql.as_bytes()).next_cmd()? {
@@ -14156,25 +14140,12 @@ pub fn op_function(
                         {
                             let added =
                                 added_table_constraint(&alter_text_arg(state, *start_reg, 6)?)?;
-                            let database = alter_database_arg(state, *start_reg, 7)?;
-                            let dialect = program.connection.dialect();
-                            let rewritten = table_sql_with_added_constraint(
-                                dialect.as_ref(),
+                            Some(table_sql_with_added_constraint(
+                                program.connection.dialect().as_ref(),
                                 *root_page,
                                 sql.as_str(),
                                 added,
-                            )?;
-                            // The held table takes the keys a reopen parses from the new row and
-                            // keeps everything else it holds (dropped and hidden columns).
-                            let keys = dialect
-                                .parse_table_sql(&rewritten, *root_page)?
-                                .foreign_keys;
-                            program
-                                .connection
-                                .with_database_schema_mut(database, |schema| {
-                                    schema.set_table_foreign_keys(&table, keys)
-                                })??;
-                            Some(rewritten)
+                            )?)
                         }
                         _ => None,
                     };
@@ -20685,6 +20656,55 @@ pub fn op_add_column(
     })??;
 
     state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// ALTER TABLE ADD CONSTRAINT's last step, run once the schema cookie is set: the held table takes
+/// the foreign keys a reopen parses from its rewritten `sqlite_schema` row and keeps all else it
+/// holds (a column's dropped, hidden and NOT NULL state).
+pub fn op_set_table_foreign_keys(
+    program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(
+        SetTableForeignKeys {
+            db,
+            table,
+            root_page,
+            sql,
+        },
+        insn
+    );
+    let root_page = match state.registers.get(*root_page).map(|reg| reg.get_value()) {
+        Some(Value::Numeric(Numeric::Integer(page))) => *page,
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "ALTER TABLE ADD CONSTRAINT rewrote no row of {table}: rootpage {other:?}"
+            ))
+            .into())
+        }
+    };
+    let sql = match state.registers.get(*sql).map(|reg| reg.get_value()) {
+        Some(Value::Text(sql)) => sql.as_str().to_string(),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "ALTER TABLE ADD CONSTRAINT rewrote no row of {table}: sql {other:?}"
+            ))
+            .into())
+        }
+    };
+    let keys = program
+        .connection
+        .dialect()
+        .parse_table_sql(&sql, root_page)?
+        .foreign_keys;
+    let table = normalize_ident(table);
+    program
+        .connection
+        .with_database_schema_mut(*db, |schema| schema.set_table_foreign_keys(&table, keys))??;
+    state.pc = state.pc.checked_add(1).or_overflow()?;
     Ok(InsnFunctionStepResult::Step)
 }
 
