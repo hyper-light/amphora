@@ -755,6 +755,46 @@ struct BlobPin {
 }
 
 impl VersionedCursor {
+    /// Heap bytes owned by this cursor beside itself (descender routing cache, copied leaf rows,
+    /// joined overflow buffer, and positioned key/record buffers).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let rows_bytes = self
+            .rows
+            .low
+            .as_ref()
+            .map_or(0, Vec::capacity)
+            .saturating_add(self.rows.high.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.rows.edge.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.rows.bytes.capacity())
+            .saturating_add(self.rows.at.capacity().saturating_mul(std::mem::size_of::<(
+                usize,
+                usize,
+                usize,
+            )>()))
+            .saturating_add(self.rows.joined.value.capacity());
+        let at_bytes = match &self.at {
+            At::Put(k) | At::Gap(k) if k.spilled() => k.capacity(),
+            _ => 0,
+        };
+        let blob_bytes = self
+            .blob
+            .as_ref()
+            .map_or(0, |b| b.key.capacity().saturating_add(b.value.capacity()));
+        [
+            std::mem::size_of::<Self>(),
+            self.d.heap_bytes(),
+            rows_bytes,
+            at_bytes,
+            self.record.as_ref().map_or(0, |r| r.get_payload().len()),
+            self.moved.as_ref().map_or(0, Vec::capacity),
+            blob_bytes,
+            self.prefix_lo_buf.as_ref().map_or(0, RecordBuf::capacity),
+            self.prefix_hi_buf.as_ref().map_or(0, RecordBuf::capacity),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
+
     /// A cursor on tree `tree` of `db`, whose keys `order` orders (the order its comparison was
     /// opened with).
     pub fn new(
@@ -2074,47 +2114,57 @@ impl VersionedCursor {
         }
         let forward = matches!(op, SeekOp::GE { .. } | SeekOp::GT);
         let below = matches!(op, SeekOp::GE { .. } | SeekOp::LT);
-        let key = match probe {
-            IntProbe::Int(i) => rowid_key(i),
-            IntProbe::Between(_, ceil) if below => rowid_key(ceil),
-            IntProbe::Between(floor, _) => rowid_key(floor),
-            IntProbe::BeforeAll | IntProbe::AfterAll => rowid_key(0),
-        };
-        // With a rowid, the integer's own row may still come first: the walk starts at it and
-        // leaves it below when its rowid falls the other side of the probe's.
-        let with_rowid = matches!(probe, IntProbe::Int(_)) && rowid.is_some();
-        let point = match probe {
-            IntProbe::BeforeAll => Point::First,
-            IntProbe::AfterAll => Point::Last,
-            IntProbe::Int(_) if with_rowid && forward => Point::Below(&key),
-            IntProbe::Int(_) if with_rowid => Point::Above(&key),
-            IntProbe::Int(_) | IntProbe::Between(..) if below => Point::Below(&key),
-            IntProbe::Int(_) | IntProbe::Between(..) => Point::Above(&key),
-        };
-        let mut found = self.place(&point, op)?;
-        if let (IntProbe::Int(_), Some(rowid), true) = (probe, rowid, found) {
-            let row = match self.current()? {
-                Some((at, value)) if at == key.as_slice() => Some(int_key_row(at, value)?.1),
-                _ => None,
-            };
-            if let Some(row_rowid) = row {
-                let order = IntProbe::order_of(row_rowid, rowid);
-                let kept = match op {
-                    SeekOp::GE { .. } => order != Ordering::Less,
-                    SeekOp::GT => order == Ordering::Greater,
-                    SeekOp::LE { .. } => order != Ordering::Greater,
-                    SeekOp::LT => order == Ordering::Less,
+        let found = match probe {
+            IntProbe::BeforeAll => self.place(&Point::First, op)?,
+            IntProbe::AfterAll => self.place(&Point::Last, op)?,
+            IntProbe::Between(floor, ceil) => {
+                let key = rowid_key(if below { ceil } else { floor });
+                let point = if below {
+                    Point::Below(&key)
+                } else {
+                    Point::Above(&key)
                 };
-                if !kept {
-                    let past = if forward {
-                        Point::Above(&key)
-                    } else {
-                        Point::Below(&key)
-                    };
-                    found = self.place(&past, op)?;
-                }
+                self.place(&point, op)?
             }
-        }
+            IntProbe::Int(i) => {
+                let key = rowid_key(i);
+                // With a rowid, start inclusively on the integer's own row and step past it below
+                // if its rowid falls on the excluded side of the probe.
+                let inclusive = if rowid.is_some() { forward } else { below };
+                let point = if inclusive {
+                    Point::Below(&key)
+                } else {
+                    Point::Above(&key)
+                };
+                let mut found = self.place(&point, op)?;
+                if let (Some(rowid), true) = (rowid, found) {
+                    let row = match self.current()? {
+                        Some((at, value)) if at == key.as_slice() => {
+                            Some(int_key_row(at, value)?.1)
+                        }
+                        _ => None,
+                    };
+                    if let Some(row_rowid) = row {
+                        let order = IntProbe::order_of(row_rowid, rowid);
+                        let kept = match op {
+                            SeekOp::GE { .. } => order != Ordering::Less,
+                            SeekOp::GT => order == Ordering::Greater,
+                            SeekOp::LE { .. } => order != Ordering::Greater,
+                            SeekOp::LT => order == Ordering::Less,
+                        };
+                        if !kept {
+                            let past = if forward {
+                                Point::Above(&key)
+                            } else {
+                                Point::Below(&key)
+                            };
+                            found = self.place(&past, op)?;
+                        }
+                    }
+                }
+                found
+            }
+        };
         Ok(if found {
             SeekResult::Found
         } else {

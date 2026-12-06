@@ -1477,9 +1477,9 @@ unsafe impl Sync for ProgramState {}
 crate::assert::assert_send_sync!(ProgramState);
 
 impl ProgramState {
-    /// The bytes this run's state holds on the heap beside itself: its registers and the text,
-    /// blob and record buffers they own, and its cursor slots, each at its allocated capacity.
-    pub(crate) fn heap_bytes(&self) -> usize {
+    /// Heap bytes held directly by this run's state (excluding cached subprogram statements,
+    /// which [`ProgramState::heap_bytes`] sums iteratively without recursion).
+    pub(crate) fn own_heap_bytes(&self) -> usize {
         let held = self.registers.iter().fold(0usize, |n, register| {
             n.saturating_add(match register {
                 Register::Value(value) => value_heap_bytes(value),
@@ -1487,14 +1487,54 @@ impl ProgramState {
                 Register::Aggregate(_) => 0,
             })
         });
+        let params_held = self
+            .parameters
+            .iter()
+            .fold(0usize, |n, value| n.saturating_add(value_heap_bytes(value)));
+        let versioned_held = self.versioned_kept.iter().fold(0usize, |n, slot| {
+            n.saturating_add(slot.as_ref().map_or(0, cursor_heap_bytes))
+        });
+        let ephemeral_held = self.ephemeral_kept.values().fold(0usize, |n, cursor| {
+            n.saturating_add(cursor_heap_bytes(cursor))
+        });
         [
             array_bytes::<Register>(self.registers.len()),
             held,
             array_bytes::<Option<Cursor>>(self.cursors.capacity()),
             array_bytes::<i64>(self.cursor_seqs.capacity()),
+            array_bytes::<Value>(self.parameters.capacity()),
+            params_held,
+            self.recycled_record_buf
+                .as_ref()
+                .map_or(0, crate::types::RecordBuf::capacity),
+            array_bytes::<Option<Cursor>>(self.versioned_kept.capacity()),
+            versioned_held,
+            array_bytes::<(usize, Cursor)>(self.ephemeral_kept.capacity()),
+            ephemeral_held,
+            array_bytes::<(usize, Box<Statement>)>(self.subprogram_stmt_cache.capacity()),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
+    }
+
+    /// The bytes this run's state holds on the heap beside itself: its registers, bound
+    /// parameters, recycled record buffer, retained versioned/ephemeral cursors, cursor slots,
+    /// and cached subprogram statements, each at its allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut total = self.own_heap_bytes();
+        if self.subprogram_stmt_cache.is_empty() {
+            return total;
+        }
+        let mut stack: Vec<&Statement> = self
+            .subprogram_stmt_cache
+            .values()
+            .map(Box::as_ref)
+            .collect();
+        while let Some(sub) = stack.pop() {
+            total = total.saturating_add(sub.own_footprint_bytes());
+            stack.extend(sub.cached_subprograms());
+        }
+        total
     }
 
     pub fn new(max_registers: usize, max_cursors: usize) -> Self {
@@ -2939,6 +2979,28 @@ fn value_heap_bytes(value: &Value) -> usize {
         },
         Value::Blob(blob) => blob.capacity(),
         Value::Null | Value::Numeric(_) => 0,
+    }
+}
+
+/// Heap bytes owned by a retained cursor (`versioned_kept` or `ephemeral_kept`).
+fn cursor_heap_bytes(cursor: &Cursor) -> usize {
+    match cursor {
+        Cursor::BTree(..) => size_of::<crate::storage::btree::BTreeCursor>(),
+        Cursor::Dyn(inner, ..) => {
+            if let Some(vc) = (inner.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<crate::storage::versioned::cursor::VersionedCursor>()
+            {
+                vc.heap_bytes()
+            } else {
+                0
+            }
+        }
+        Cursor::Pseudo(..) => size_of::<crate::pseudo::PseudoCursor>(),
+        Cursor::Sorter(..) => size_of::<crate::vdbe::sorter::Sorter>(),
+        Cursor::MaterializedView(..) => {
+            size_of::<crate::incremental::cursor::MaterializedViewCursor>()
+        }
+        Cursor::IndexMethod(..) | Cursor::Virtual(..) | Cursor::NullRow => 0,
     }
 }
 

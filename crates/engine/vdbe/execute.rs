@@ -1438,13 +1438,13 @@ pub fn op_open_read(
                 return Ok(InsnFunctionStepResult::Step);
             }
             if let Some(cursor) = versioned_cursor(
-                &program.connection,
+                program,
+                *db,
                 switch,
                 cursor_type,
                 *root_page,
                 &pager,
                 for_write,
-                opening,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
@@ -1459,13 +1459,13 @@ pub fn op_open_read(
             return Ok(InsnFunctionStepResult::Step);
         }
         if let Some(cursor) = versioned_cursor(
-            &program.connection,
+            program,
+            *db,
             &switch,
             cursor_type,
             *root_page,
             &pager,
             for_write,
-            opening,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -16628,14 +16628,15 @@ fn try_reuse_versioned_cursor(
 /// Amphora (G7 step 2, `AC-NS.2.1`): with the connection's switch on, the cursor on the versioned
 /// storage's tree at `root_page` for a table or an index; `None` for a cursor of another kind.
 fn versioned_cursor(
-    conn: &Arc<Connection>,
+    program: &Program,
+    db: usize,
     switch: &crate::storage::versioned::switch::Switch,
     cursor_type: &CursorType,
     root_page: i64,
     pager: &Arc<Pager>,
     for_write: bool,
-    opening: crate::storage::versioned::switch::Opening,
 ) -> Result<Option<Cursor>> {
+    let conn = &program.connection;
     let index = match cursor_type {
         CursorType::BTreeTable(table) if table.has_rowid => None,
         // A WITHOUT ROWID table is keyed by its primary key's record, as the pager's cursor keys it.
@@ -16647,11 +16648,23 @@ fn versioned_cursor(
         )
         .index_info
         .clone(),
-        CursorType::BTreeIndex(index) => Some(Arc::new(IndexInfo::new_from_index(index)?)),
+        CursorType::BTreeIndex(index) => {
+            let unique_int_be8 =
+                conn.with_schema(db, |schema| schema.index_is_unique_int_be8(index));
+            Some(Arc::new(
+                IndexInfo::new_from_index(index)?.with_unique_int_be8(unique_int_be8),
+            ))
+        }
         _ => return Ok(None),
     };
     let cursor = switch
-        .cursor_with_access(root_page, index, pager.clone(), for_write, opening)?
+        .cursor_with_access(
+            root_page,
+            index,
+            pager.clone(),
+            for_write,
+            program.opening(),
+        )?
         .watched_by(conn);
     Ok(Some(Cursor::new_btree_dyn(Box::new(cursor))))
 }
@@ -16760,15 +16773,9 @@ pub fn op_open_write(
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
-                if let Some(cursor) = versioned_cursor(
-                    &program.connection,
-                    switch,
-                    cursor_type,
-                    root_page,
-                    &pager,
-                    true,
-                    opening,
-                )? {
+                if let Some(cursor) =
+                    versioned_cursor(program, *db, switch, cursor_type, root_page, &pager, true)?
+                {
                     replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -16780,15 +16787,9 @@ pub fn op_open_write(
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
-            if let Some(cursor) = versioned_cursor(
-                &program.connection,
-                &switch,
-                cursor_type,
-                root_page,
-                &pager,
-                true,
-                opening,
-            )? {
+            if let Some(cursor) =
+                versioned_cursor(program, *db, &switch, cursor_type, root_page, &pager, true)?
+            {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);

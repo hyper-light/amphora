@@ -636,9 +636,13 @@ pub fn decode_order(bytes: &[u8]) -> Result<KeyOrder> {
         return Err(bad("a unique integer order on an index of another shape"));
     }
     let info = Arc::new(
-        IndexInfo::new(keys, has_rowid, num_cols, is_unique).map_err(|_| {
-            LimboError::InternalError("versioned storage: no memory for an index's order".into())
-        })?,
+        IndexInfo::new(keys, has_rowid, num_cols, is_unique)
+            .map_err(|_| {
+                LimboError::InternalError(
+                    "versioned storage: no memory for an index's order".into(),
+                )
+            })?
+            .with_unique_int_be8(version == ORDER_V2_UNIQUE_INT_BE8),
     );
     Ok(if version == ORDER_V2_UNIQUE_INT_BE8 {
         KeyOrder::unique_int_be8(info)
@@ -713,12 +717,39 @@ pub enum Renewal {
 /// `WorkerSlot::in_use` CAS churn, and `Descender` inner-page cache rebuilds across
 /// `Statement::reset()`.
 #[derive(Default)]
+struct FastIndexCache {
+    tree_id: u64,
+    vtree: Option<HeldTree>,
+    descender: Descender,
+}
+
+impl FastIndexCache {
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.descender.heap_bytes())
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct FastRowidCache {
     tree_id: u64,
     vtree: Option<HeldTree>,
     descender: Descender,
+    /// Lazily allocated only for 2-hop [`KeyOrder::UniqueIntBe8`] lookups so 1-hop statements
+    /// pay only one pointer when idle.
+    index: Option<Box<FastIndexCache>>,
     scratch: Vec<u8>,
     leased_slot: Option<(Arc<WorkerTable>, usize)>,
+}
+
+impl FastRowidCache {
+    /// Bytes owned by this cached fast-path state (the boxed cache itself, its scratch buffer,
+    /// and its cached table/index descender routing tables).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.scratch.capacity())
+            .saturating_add(self.descender.heap_bytes())
+            .saturating_add(self.index.as_ref().map_or(0, |idx| idx.heap_bytes()))
+    }
 }
 
 impl Drop for FastRowidCache {
@@ -1233,13 +1264,22 @@ impl Switch {
     /// A refusal returned here (a serialization failure, a failed commit, a statement or
     /// transaction rolled back after a write conflict or a constraint's refusal) may name a commit
     /// newer than the transaction's snapshot, which the switch is not told: it depends on the
-    /// newest commit made, which bounds it, while that is past `durable_published`. A refusal can
-    /// name a commit whose status reads committed before `visible` shows it: the bound is the
-    /// clock's [`newest_committed`](super::version::Clock::newest_committed), which covers those
-    /// without taking the publish gate a committing writer holds.
+    /// newest published commit, which bounds it, while that is past `durable_published`. When
+    /// `newest_committed` is already published (`<= published()`), the lock-free fast path records
+    /// it directly; only in the brief in-flight publish window (or after a failed status write
+    /// where `committed_floor` moved ahead of `visible`) does it fall back to `db.newest()`.
     #[inline]
     pub(crate) fn refused(&self) {
-        let newest = self.db.v.clock.newest_committed();
+        let nc = self.db.v.clock.newest_committed();
+        let durable = self.db.durable_published();
+        if nc <= durable {
+            return;
+        }
+        if nc <= self.db.v.clock.published() {
+            self.depend_on(nc);
+            return;
+        }
+        let newest = self.db.newest();
         if newest > self.db.durable_published() {
             self.depend_on(newest);
         }
@@ -2301,11 +2341,11 @@ impl Switch {
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
-        root_page: i64,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         schema_cookie: u32,
-        rowid: i64,
+        key: i64,
         cache: &mut FastRowidCache,
-        decode: impl FnMut(&[u8]) -> Result<()>,
+        decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         let mode = self.sync_mode();
         let durable_read = match mode {
@@ -2317,9 +2357,6 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let Ok(tree) = tree_of(root_page) else {
-            return Ok(FastRowidOutcome::Fallback);
-        };
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
@@ -2380,7 +2417,7 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let outcome = self.read_point_on(tree, rowid, &snap, cache, decode)?;
+        let outcome = self.read_point_on_route(route, key, &snap, cache, decode)?;
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
             return Ok(outcome);
@@ -2396,6 +2433,111 @@ impl Switch {
         }
         self.read_at(snap.start);
         Ok(outcome)
+    }
+
+    /// Reads one point lookup along `route` at `snap`: either directly on the table tree or in
+    /// two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree.
+    #[inline]
+    fn read_point_on_route(
+        &self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        key: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
+    ) -> Result<FastRowidOutcome> {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let Ok(tree) = tree_of(table_root) else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                self.read_point_on(tree, key, snap, cache, |val_bytes| decode(key, val_bytes))
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root))
+                else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                let idx_cache = cache
+                    .index
+                    .get_or_insert_with(|| Box::new(FastIndexCache::default()));
+                let held = idx_cache.tree_id == index_tree
+                    && idx_cache
+                        .vtree
+                        .as_ref()
+                        .is_some_and(|h| h.current(&self.db.v, Some(snap.start)).is_some());
+                if !held {
+                    let is_unique_int = self
+                        .storage
+                        .orders
+                        .read()
+                        .get(&index_tree)
+                        .and_then(|slot| slot.get())
+                        .is_some_and(|order| matches!(order, KeyOrder::UniqueIntBe8(_)));
+                    if !is_unique_int {
+                        return Ok(FastRowidOutcome::Fallback);
+                    }
+                    let Ok(vt) = self.db.v.tree_arc(index_tree, snap) else {
+                        return Ok(FastRowidOutcome::Fallback);
+                    };
+                    idx_cache.tree_id = index_tree;
+                    idx_cache.vtree = Some(vt);
+                    idx_cache.descender = Descender::new();
+                }
+                let Some(idx_vt) = idx_cache
+                    .vtree
+                    .as_ref()
+                    .and_then(|h| h.current(&self.db.v, Some(snap.start)))
+                else {
+                    return Ok(FastRowidOutcome::Fallback);
+                };
+                let key8 = rowid_key(key);
+                let mut found_rowid: Option<i64> = None;
+                let hop1 = idx_vt.read_value_fast(
+                    super::version::FastReadCtx {
+                        pool: &self.db.v.pool,
+                        descender: &mut idx_cache.descender,
+                        clock: &self.db.v.clock,
+                        snap,
+                        scratch: &mut cache.scratch,
+                    },
+                    &key8,
+                    |val_bytes| {
+                        if overflow::continues(&key8, val_bytes) {
+                            return Ok(false);
+                        }
+                        let bytes: [u8; 8] = val_bytes.try_into().map_err(|_| {
+                            LimboError::Corrupt(
+                                "versioned cursor: a unique integer index row's rowid not 8 bytes"
+                                    .into(),
+                            )
+                        })?;
+                        found_rowid = Some(i64::from_be_bytes(bytes));
+                        Ok(true)
+                    },
+                )?;
+                let rowid = match hop1 {
+                    Some(true) => match found_rowid {
+                        Some(rowid) => rowid,
+                        None => return Ok(FastRowidOutcome::Fallback),
+                    },
+                    Some(false) => return Ok(FastRowidOutcome::Fallback),
+                    None => return Ok(FastRowidOutcome::NotFound),
+                };
+                match self.read_point_on(table_tree, rowid, snap, cache, |val_bytes| {
+                    decode(rowid, val_bytes)
+                })? {
+                    FastRowidOutcome::Found => Ok(FastRowidOutcome::Found),
+                    FastRowidOutcome::NotFound | FastRowidOutcome::Fallback => {
+                        Ok(FastRowidOutcome::Fallback)
+                    }
+                }
+            }
+        }
     }
 
     /// The row at `rowid` in `tree` as `snap` shows it, through the statement's held tree and
@@ -2541,11 +2683,11 @@ impl Switch {
     pub(crate) fn read_rowid_point_in_burst(
         &self,
         burst: &ReadBurstGuard<'_>,
-        root_page: i64,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
         schema_cookie: u32,
-        rowid: i64,
+        key: i64,
         cache: &mut FastRowidCache,
-        decode: impl FnMut(&[u8]) -> Result<()>,
+        decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         if !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
@@ -2559,10 +2701,7 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let Ok(tree) = tree_of(root_page) else {
-            return Ok(FastRowidOutcome::Fallback);
-        };
-        let outcome = self.read_point_on(tree, rowid, &burst.snap, cache, decode)?;
+        let outcome = self.read_point_on_route(route, key, &burst.snap, cache, decode)?;
         if outcome != FastRowidOutcome::Fallback {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {
@@ -2608,6 +2747,13 @@ impl Switch {
                     if let Some(cached) = state.local_orders.get(&tree) {
                         cached.clone()
                     } else {
+                        let order_for = |info: Arc<IndexInfo>| {
+                            if info.unique_int_be8 {
+                                KeyOrder::unique_int_be8(info)
+                            } else {
+                                KeyOrder::index(info)
+                            }
+                        };
                         let slot = self.storage.orders.read().get(&tree).cloned();
                         let resolved = match slot {
                             Some(slot) => match slot.get() {
@@ -2615,7 +2761,7 @@ impl Switch {
                                 None => {
                                     // The tree's first cursor: its order recorded, durable, before
                                     // a row of it is written, then kept.
-                                    let order = KeyOrder::index(info);
+                                    let order = order_for(info);
                                     self.db.order_tree(
                                         &mut self.d.lock(),
                                         tree,
@@ -2624,7 +2770,7 @@ impl Switch {
                                     slot.get_or_init(|| order).clone()
                                 }
                             },
-                            None => KeyOrder::index(info),
+                            None => order_for(info),
                         };
                         if resolved.is_byte_order() {
                             self.db.v.mark_tree_byte_order(tree);
@@ -6074,32 +6220,33 @@ mod tests {
                     })
                     .unwrap()
             };
-            let (switch, deferred) = if off {
-                let deferred = commit_deferred();
+            if off {
                 x.execute("PRAGMA synchronous = OFF").unwrap();
-                x.execute("BEGIN").unwrap();
-                x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
-                (x.versioned_for(crate::MAIN_DB_ID).unwrap(), deferred)
             } else {
                 x.set_versioned_deferred_sync(true);
-                x.execute("BEGIN").unwrap();
-                x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
-                let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
-                let opened = seen_by(&switch);
-                let deferred = commit_deferred();
-                assert!(
-                    opened < deferred,
-                    "non-vacuity: the write opened at {opened}, before the deferred commit {deferred}"
-                );
-                let shared = switch.state.lock().shared_txn().cloned().unwrap();
-                let mut guard = shared.lock();
-                switch.db.v.clock.renew(guard.as_mut().unwrap()).unwrap();
-                drop(guard);
-                (switch, deferred)
-            };
+            }
+            x.execute("BEGIN").unwrap();
+            x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
+            let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+            let opened = seen_by(&switch);
+            let deferred = commit_deferred();
+            assert!(
+                opened < deferred,
+                "off={off}: non-vacuity: the write opened at {opened}, before the deferred commit {deferred}"
+            );
+            let shared = switch.state.lock().shared_txn().cloned().unwrap();
+            let mut guard = shared.lock();
+            switch.db.v.clock.renew(guard.as_mut().unwrap()).unwrap();
+            drop(guard);
             let seen = seen_by(&switch);
             assert!(seen >= deferred, "off={off}: the write's snapshot {seen}");
-            if !off {
+            if off {
+                assert!(
+                    switch.db.unflushed_external_ts() < deferred,
+                    "non-vacuity: unflushed_external_ts {} already covers deferred commit {deferred}",
+                    switch.db.unflushed_external_ts()
+                );
+            } else {
                 assert!(
                     x.last_dependency_ts() < seen,
                     "non-vacuity: dependency {} already covers the snapshot shown {seen}",
@@ -6143,5 +6290,45 @@ mod tests {
     #[test]
     fn reading_open_txn_off_records_unflushed_external_and_deferred_tracks_seen() {
         settles_an_open_write_over_a_deferred_commit(|switch| switch.reading(false).map(drop));
+    }
+
+    /// T-T1.3.1 (REV-W2-1A P1 #1): simulate `committed_floor > visible` (an unpublished combiner
+    /// commit or a failed status write leaving a phantom floor) and call [`Switch::refused`].
+    /// Expect: the connection's dependency never exceeds `visible`, while an already-published
+    /// undurable commit is still recorded.
+    #[test]
+    fn w2_1_refused_never_depends_on_an_unpublished_committed_floor() {
+        let (w, r, storage) = two_on_one_durable_row();
+        let switch = r.versioned_for(crate::MAIN_DB_ID).unwrap();
+        let visible = switch.db.v.clock.published();
+        let phantom = visible + 10;
+        switch.db.v.clock.raise_committed_floor_for_test(phantom);
+        assert_eq!(switch.db.v.clock.newest_committed(), phantom);
+        assert_eq!(switch.db.v.clock.published(), visible);
+        switch.refused();
+        assert!(
+            switch.last_dependency_ts() <= visible,
+            "refused depended on unpublished committed_floor {}: visible is {visible}",
+            switch.last_dependency_ts()
+        );
+
+        w.execute("PRAGMA synchronous = OFF").unwrap();
+        w.execute("UPDATE t SET v = 'w' WHERE id = 1").unwrap();
+        let undurable = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < undurable,
+            "non-vacuity: the OFF commit is still unflushed"
+        );
+        let published = switch.db.v.clock.published();
+        assert!(published >= undurable);
+        let phantom2 = published + 10;
+        switch.db.v.clock.raise_committed_floor_for_test(phantom2);
+        assert_eq!(switch.db.v.clock.newest_committed(), phantom2);
+        switch.refused();
+        assert_eq!(
+            switch.last_dependency_ts(),
+            published,
+            "refused must record the published watermark {published}, never phantom {phantom2}"
+        );
     }
 }

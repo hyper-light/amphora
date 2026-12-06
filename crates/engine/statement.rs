@@ -658,11 +658,35 @@ impl Statement {
         self.tail_offset
     }
 
+    pub(crate) fn cached_subprograms(&self) -> impl Iterator<Item = &Statement> {
+        self.state.subprogram_stmt_cache.values().map(Box::as_ref)
+    }
+
+    /// Bytes held directly by this statement without descending into `state.subprogram_stmt_cache`
+    /// (used by [`ProgramState::heap_bytes`] to sum nested subprograms iteratively).
+    pub(crate) fn own_footprint_bytes(&self) -> usize {
+        [
+            size_of::<Self>(),
+            self.program.prepared.heap_bytes(),
+            self.generic
+                .as_ref()
+                .map_or(0, |generic| generic.prepared.heap_bytes()),
+            self.state.own_heap_bytes(),
+            self.fast_point_row.capacity(),
+            self.fast_rowid_cache
+                .as_ref()
+                .map_or(0, |cache| cache.heap_bytes()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     /// The bytes this statement holds, for a statement cache to charge its memory budget: itself,
     /// its compiled plan and the generic plan kept beside a custom one
-    /// ([`vdbe::PreparedProgram::heap_bytes`]), its run's registers and cursor slots, and the
-    /// buffers its point-lookup fast path keeps, each at its allocated capacity. A compiled plan
-    /// shared with another statement is counted in full by each.
+    /// ([`vdbe::PreparedProgram::heap_bytes`]), its run's registers, bound parameters, retained
+    /// cursors and cached subprograms, and the buffers its point-lookup fast path keeps, each at
+    /// its allocated capacity. A compiled plan shared with another statement is counted in full by
+    /// each.
     pub fn memory_footprint_bytes(&self) -> usize {
         [
             size_of::<Self>(),
@@ -672,9 +696,9 @@ impl Statement {
                 .map_or(0, |generic| generic.prepared.heap_bytes()),
             self.state.heap_bytes(),
             self.fast_point_row.capacity(),
-            self.fast_rowid_cache.as_ref().map_or(0, |_| {
-                size_of::<crate::storage::versioned::switch::FastRowidCache>()
-            }),
+            self.fast_rowid_cache
+                .as_ref()
+                .map_or(0, |cache| cache.heap_bytes()),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)
@@ -1037,16 +1061,38 @@ impl Statement {
         }
     }
 
-    /// Counts a fast point lookup's run as the VDBE's run of the plan counts it: one table seek,
-    /// and one row read when it found one.
+    /// Counts a fast point lookup's run as the VDBE's run of the plan counts it: one seek for a
+    /// direct rowid lookup (or one index seek plus one deferred table seek on a 2-hop hit), and
+    /// one row read when it found one.
     #[inline]
-    fn count_fast_point(&mut self, found: bool) {
+    fn count_fast_point(
+        &mut self,
+        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        found: bool,
+    ) {
+        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         self.runs_since_planned = self.runs_since_planned.saturating_add(1);
         if found {
             self.state.metrics.rows_read = self.state.metrics.rows_read.wrapping_add(1);
         }
-        self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
-        self.state.metrics.btree_table_seeks = self.state.metrics.btree_table_seeks.wrapping_add(1);
+        match route {
+            PointLookupRoute::Rowid { .. } => {
+                self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+                self.state.metrics.btree_table_seeks =
+                    self.state.metrics.btree_table_seeks.wrapping_add(1);
+            }
+            PointLookupRoute::UniqueIntIndex { .. } => {
+                self.state.metrics.btree_index_seeks =
+                    self.state.metrics.btree_index_seeks.wrapping_add(1);
+                if found {
+                    self.state.metrics.btree_table_seeks =
+                        self.state.metrics.btree_table_seeks.wrapping_add(1);
+                    self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(2);
+                } else {
+                    self.state.metrics.btree_seeks = self.state.metrics.btree_seeks.wrapping_add(1);
+                }
+            }
+        }
     }
 
     /// Runs this statement's point lookup without the VDBE when the fast path serves it (a
@@ -1101,7 +1147,7 @@ impl Statement {
         {
             return Ok(None);
         }
-        let Some(rowid) = self.fast_point_rowid() else {
+        let Some(key) = self.fast_point_rowid() else {
             return Ok(None);
         };
         let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
@@ -1119,23 +1165,19 @@ impl Statement {
         // A read retried over a concurrent change hands its bytes again: `visit` sees only the
         // last, once the read is done.
         let row = &mut self.fast_point_row;
-        let keep = |record_bytes: &[u8]| {
+        let mut found_rowid = key;
+        let keep = |rowid: i64, record_bytes: &[u8]| {
+            found_rowid = rowid;
             row.clear();
             row.extend_from_slice(record_bytes);
             Ok(())
         };
+        let route = plan.route;
         let read = match burst {
-            Some(burst) => switch.read_rowid_point_in_burst(
-                burst,
-                plan.root_page,
-                plan.schema_cookie,
-                rowid,
-                cache,
-                keep,
-            ),
-            None => {
-                switch.read_rowid_point_fast(plan.root_page, plan.schema_cookie, rowid, cache, keep)
+            Some(burst) => {
+                switch.read_rowid_point_in_burst(burst, route, plan.schema_cookie, key, cache, keep)
             }
+            None => switch.read_rowid_point_fast(route, plan.schema_cookie, key, cache, keep),
         };
         // An interrupt taken while this statement was the connection's running root ends the
         // run: going idle below would clear it, and a fallback's step would never see it.
@@ -1146,7 +1188,7 @@ impl Statement {
         }
         let visited = match read {
             Ok(FastRowidOutcome::Found) => plan
-                .visit_row(rowid, &self.fast_point_row, &mut visit)
+                .visit_row(key, found_rowid, &self.fast_point_row, &mut visit)
                 .map(|()| Some(true)),
             Ok(FastRowidOutcome::NotFound) => Ok(Some(false)),
             Ok(FastRowidOutcome::Fallback) => Ok(None),
@@ -1154,7 +1196,7 @@ impl Statement {
         };
         match visited {
             Ok(Some(found)) => {
-                self.count_fast_point(found);
+                self.count_fast_point(route, found);
                 self.query_timeout_override = None;
                 self.program
                     .connection
@@ -1172,7 +1214,7 @@ impl Statement {
     fn try_step_rowid_point_fast(&mut self) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{FastRowidCache, FastRowidOutcome};
 
-        let Some(rowid) = self.fast_point_rowid() else {
+        let Some(key) = self.fast_point_rowid() else {
             return Ok(None);
         };
         let Some(plan) = self.program.rowid_point_lookup.as_ref() else {
@@ -1186,7 +1228,7 @@ impl Statement {
             conn.start_root_statement()?;
             self.counted_as_active_root = true;
         }
-        let root_page = plan.root_page;
+        let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
         let count = plan.count;
@@ -1199,10 +1241,13 @@ impl Statement {
         // register is written before a row is), so a hit after it reuses their buffers.
         self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let read =
-            switch.read_rowid_point_fast(root_page, schema_cookie, rowid, cache, |record_bytes| {
-                plan.decode_row(rowid, record_bytes, registers)
-            });
+        let read = switch.read_rowid_point_fast(
+            route,
+            schema_cookie,
+            key,
+            cache,
+            |rowid, record_bytes| plan.decode_row(key, rowid, record_bytes, registers),
+        );
         // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the
         // row, or going idle on a miss (which clears it), would drop it.
         if self.program.connection.is_interrupted() {
@@ -1226,7 +1271,7 @@ impl Statement {
                     self.clear_fast_rowid_registers();
                     return Ok(None);
                 }
-                self.count_fast_point(true);
+                self.count_fast_point(route, true);
                 self.fast_rowid_state = FastRowidState::YieldedRow;
                 self.busy = true;
                 self.has_returned_row = true;
@@ -1234,7 +1279,7 @@ impl Statement {
                 Ok(Some(StepResult::Row))
             }
             FastRowidOutcome::NotFound => {
-                self.count_fast_point(false);
+                self.count_fast_point(route, false);
                 self.fast_rowid_state = FastRowidState::Done;
                 self.busy = false;
                 self.state.execution_state = ProgramExecutionState::Done;

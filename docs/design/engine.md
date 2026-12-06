@@ -385,6 +385,22 @@ index's placed by the executor's record comparison with SQLite's tie-breakers
 the record found equals the key. A delete leaves the cursor in the removed row's gap: the next row is
 the first after it, the previous the last before it.
 
+*Compact unique-integer indexes (`KeyOrder::UniqueIntBe8`, `ORDER_V2_UNIQUE_INT_BE8`, W2-1).*
+A persistent unique index on a single ascending non-expression column of a rowid table (non-partial,
+`BINARY` collation) whose schema guarantees every indexed value is a non-NULL integer—any
+PostgreSQL `int2`/`int4`/`int8` `NOT NULL` column, or a SQLite `STRICT` `INTEGER`/`INT` `NOT NULL`
+column (`Schema::index_is_unique_int_be8`)—stores each entry as an 8-byte sign-flipped big-endian
+key (`rowid_key(int)`) with the 8-byte big-endian table rowid as value, marked byte-ordered on the
+B-link tree and persisted with version byte `ORDER_V2_UNIQUE_INT_BE8 = 2` (while general indexes
+keep `ORDER_V1_RECORD = 1`). `VersionedCursor` translates between `[int, rowid]` records and
+`(rowid_key(int), rowid_be8)` at its boundary while preserving full SQLite value-order seek
+semantics (NULLS order, floats, texts, blobs, ties). Non-`STRICT` SQLite tables never take
+`UniqueIntBe8`, preserving SQLite's flexible typing. Single-key equality `SELECT` statements over
+such indexes (`SeekGE` + `IdxGT` + `DeferredSeek` -> `ResultRow`) execute as 2-hop zero-VDBE,
+zero-allocation point lookups (`RowidPointLookupPlan` + `FastRowidCache`) on both `Statement::step`
+and `Statement::try_stream_point_fast` / `_in_burst`, with identical snapshot pinning and SSI
+safe-snapshot checks as 1-hop `SeekRowid` lookups.
+
 *Evidence.* `storage/versioned/conformance.rs`: random sequences of 2,000 operations each, in the
 executor's grammar (an insert after the seek for its key, a delete of the row the cursor is on, steps
 from a row or a write, every seek kind with `TryAdvance` followed by its step), on the current

@@ -1064,4 +1064,510 @@ fn statement_footprints_count_what_the_statement_holds() {
         after > before,
         "a run holding row 4 left {before} at {after}"
     );
+    // Warm the fast path so `fast_rowid_cache` and `fast_point_row` are populated, then reset:
+    // the retained fast-path buffers and recycled cursor state must still be counted post-reset.
+    stmt.reset().unwrap();
+    let _ = stream_point(&mut stmt, 4).unwrap();
+    stmt.reset().unwrap();
+    let after_reset = stmt.memory_footprint_bytes();
+    assert!(
+        after_reset > before,
+        "post-reset retained buffers fell from {after_reset} back to {before}"
+    );
+
+    // Bound parameters owned by `ProgramState::parameters` must be reflected in the footprint.
+    let mut param_stmt = conn.prepare("SELECT ?").unwrap();
+    let base_param = param_stmt.memory_footprint_bytes();
+    let payload = "p".repeat(16 * 1024);
+    param_stmt
+        .bind_at(NonZeroUsize::new(1).unwrap(), Value::build_text(payload))
+        .unwrap();
+    let with_param = param_stmt.memory_footprint_bytes();
+    assert!(
+        with_param >= base_param + 16 * 1024,
+        "16 KiB bound parameter grew footprint from {base_param} to {with_param}"
+    );
+    param_stmt.clear_bindings();
+    let after_clear = param_stmt.memory_footprint_bytes();
+    assert!(
+        after_clear < with_param,
+        "clearing 16 KiB parameter left footprint at {after_clear} (was {with_param})"
+    );
+}
+
+/// A key-domain table in each dialect whose lookups by the unique integer key the fast path
+/// must serve: PostgreSQL's pgbench_accounts with its key added by ALTER TABLE, and a SQLite
+/// STRICT table with an INTEGER NOT NULL column under CREATE UNIQUE INDEX.
+fn unique_int_keyed(dir: &tempfile::TempDir, dialect: Dialect) -> (Arc<Database>, Arc<Connection>) {
+    let path = dir.path().join("unique-int.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let opts = match dialect {
+        Dialect::Sqlite => OpenOptions::new(Arc::new(SqliteDialect)),
+        Dialect::Postgres => OpenOptions::new(Arc::new(PostgresDialect::new())),
+    };
+    let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+    let conn = connect(&db);
+    match dialect {
+        Dialect::Postgres => {
+            conn.execute(
+                "CREATE TABLE pgbench_accounts(aid int4 NOT NULL, bid int4, abalance int4, filler char(84))",
+            )
+            .unwrap();
+            // The PostgreSQL front end lowers `ALTER TABLE pgbench_accounts ADD PRIMARY KEY (aid)`
+            // to this unique index (crates/pg-analysis/src/utility.rs, ChooseIndexName's `_pkey`).
+            conn.execute(
+                "CREATE UNIQUE INDEX \"pgbench_accounts_pkey\" ON \"pgbench_accounts\"(\"aid\")",
+            )
+            .unwrap();
+        }
+        Dialect::Sqlite => {
+            conn.execute(
+                "CREATE TABLE pgbench_accounts(id INTEGER PRIMARY KEY, aid INTEGER NOT NULL, bid INTEGER, abalance INTEGER, filler TEXT) STRICT",
+            )
+            .unwrap();
+            conn.execute("CREATE UNIQUE INDEX pgbench_accounts_aid ON pgbench_accounts(aid)")
+                .unwrap();
+        }
+    }
+    for (n, aid) in [i64::from(i32::MIN), -1, 0, 1, i64::from(i32::MAX)]
+        .into_iter()
+        .enumerate()
+    {
+        let sql = match dialect {
+            Dialect::Postgres => {
+                format!("INSERT INTO pgbench_accounts VALUES ({aid}, 1, {n}, '')")
+            }
+            Dialect::Sqlite => format!(
+                "INSERT INTO pgbench_accounts VALUES ({}, {aid}, 1, {n}, '')",
+                n + 100
+            ),
+        };
+        conn.execute(sql).unwrap();
+    }
+    (db, conn)
+}
+
+/// W2-1 (AC-NS.2.1, T-NS.2.6): look pgbench_accounts up by `aid` in both dialects, at the key
+/// domain's edges and a miss. Expect: each lookup runs no VDBE instruction on the step path and
+/// streamed, answers as the VDBE does, and allocates nothing once warm.
+#[test]
+fn unique_int_key_lookups_skip_the_vdbe_in_both_dialects() {
+    let point = |dialect: Dialect| match dialect {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = unique_int_keyed(&dir, dialect);
+        let mut stmt = conn.prepare(point(dialect)).unwrap();
+        let _ = run_point(&mut stmt, 0);
+        for aid in [i64::from(i32::MIN), -1, 0, 1, i64::from(i32::MAX), 7] {
+            let want = vdbe_rows(&conn, point(dialect), aid);
+            let (got, executed) = run_point(&mut stmt, aid);
+            assert_eq!(got, want, "{dialect:?}: aid {aid} answers as the VDBE");
+            assert_eq!(
+                executed, 0,
+                "{dialect:?}: aid {aid} ran no VDBE instruction"
+            );
+            stmt.reset().unwrap();
+            let streamed = stream_point(&mut stmt, aid)
+                .unwrap_or_else(|| panic!("{dialect:?}: aid {aid} streamed"));
+            assert_eq!(
+                streamed, want,
+                "{dialect:?}: aid {aid} streams the VDBE's row"
+            );
+            stmt.reset().unwrap();
+        }
+        for aid in [-1, 0, 1, 7] {
+            let _ = run_point(&mut stmt, aid);
+            let allocated = allocations_in(|| {
+                bind_id(&mut stmt, aid);
+                loop {
+                    match stmt.step().unwrap() {
+                        StepResult::Row => {
+                            let row = stmt.row().unwrap();
+                            for i in 0..row.len() {
+                                let _ = row.get_value(i);
+                            }
+                        }
+                        StepResult::Done => break,
+                        other => panic!("{dialect:?}: unexpected step {other:?}"),
+                    }
+                }
+            });
+            assert_eq!(
+                allocated, 0,
+                "{dialect:?}: warm lookup of aid {aid} allocated"
+            );
+        }
+    }
+}
+
+/// W2-1 (AC-NS.2.1): duplicate-key enforcement (`23505` / UNIQUE constraint), non-key and key
+/// `UPDATE`, `DELETE`, `ORDER BY` / `BETWEEN` range scans, multi-column selection, non-integer
+/// bind fallbacks, and burst streaming (`try_stream_point_fast_in_burst`) over `UniqueIntBe8`
+/// indexes in both dialects.
+fn check_unique_int_be8_dml_ranges_and_burst() {
+    let point = |dialect: Dialect| match dialect {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    let pair = |dialect: Dialect| match dialect {
+        Dialect::Postgres => "SELECT aid, abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT aid, abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = unique_int_keyed(&dir, dialect);
+
+        // 1. Duplicate key insert must be refused with a UNIQUE constraint error.
+        let dup_sql = match dialect {
+            Dialect::Postgres => "INSERT INTO pgbench_accounts VALUES (0, 1, 99, '')",
+            Dialect::Sqlite => "INSERT INTO pgbench_accounts VALUES (999, 0, 1, 99, '')",
+        };
+        let dup_err = conn.execute(dup_sql).unwrap_err();
+        assert!(
+            matches!(dup_err, LimboError::Constraint(_)),
+            "{dialect:?}: expected Constraint error on duplicate aid, got {dup_err:?}"
+        );
+
+        let mut stmt = conn.prepare(point(dialect)).unwrap();
+        let _ = run_point(&mut stmt, 0);
+
+        // 2. Non-key UPDATE: fast lookup and burst stream both see the updated row.
+        conn.execute("UPDATE pgbench_accounts SET abalance = 999 WHERE aid = 1")
+            .unwrap();
+        let (got, executed) = run_point(&mut stmt, 1);
+        assert_eq!(executed, 0, "{dialect:?}: post-UPDATE lookup skips VDBE");
+        assert_eq!(got, vdbe_rows(&conn, point(dialect), 1));
+        assert_eq!(got, vec![vec![format!("{:?}", Value::from_i64(999))]]);
+
+        // 3. Key-column UPDATE: old key disappears, new key resolves cleanly with 0 VDBE insns.
+        conn.execute("UPDATE pgbench_accounts SET aid = 42 WHERE aid = 1")
+            .unwrap();
+        let (old_got, old_exec) = run_point(&mut stmt, 1);
+        assert_eq!(old_exec, 0, "{dialect:?}: old key miss skips VDBE");
+        assert!(old_got.is_empty(), "{dialect:?}: stale key 1 returned rows");
+        let (new_got, new_exec) = run_point(&mut stmt, 42);
+        assert_eq!(new_exec, 0, "{dialect:?}: moved key hit skips VDBE");
+        assert_eq!(new_got, vec![vec![format!("{:?}", Value::from_i64(999))]]);
+
+        // 4. DELETE: deleted key misses cleanly without disturbing neighbors.
+        conn.execute("DELETE FROM pgbench_accounts WHERE aid = -1")
+            .unwrap();
+        let (del_got, del_exec) = run_point(&mut stmt, -1);
+        assert_eq!(del_exec, 0, "{dialect:?}: deleted key miss skips VDBE");
+        assert!(del_got.is_empty());
+
+        // 5. Multi-column projection (`SELECT aid, abalance`) skips VDBE and matches VDBE.
+        let mut pair_stmt = conn.prepare(pair(dialect)).unwrap();
+        let _ = run_point(&mut pair_stmt, 0);
+        let (pair_got, pair_exec) = run_point(&mut pair_stmt, 42);
+        assert_eq!(pair_exec, 0, "{dialect:?}: 2-col UniqueIntBe8 skips VDBE");
+        assert_eq!(pair_got, vdbe_rows(&conn, pair(dialect), 42));
+
+        // 6. Burst streaming (`try_stream_point_fast_in_burst`) across hits and misses.
+        {
+            let burst = conn
+                .begin_read_burst()
+                .unwrap()
+                .expect("clean autocommit connection begins read burst");
+            for aid in [i64::from(i32::MIN), -1, 0, 1, 42, i64::from(i32::MAX)] {
+                stmt.reset().unwrap();
+                stmt.bind_at(NonZeroUsize::new(1).unwrap(), Value::from_i64(aid))
+                    .unwrap();
+                let before = stmt.metrics().insn_executed;
+                let mut row = Vec::new();
+                let served = stmt
+                    .try_stream_point_fast_in_burst(&burst, |i, val| {
+                        assert_eq!(i, row.len());
+                        row.push(format!("{:?}", val.to_owned().unwrap()));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(stmt.metrics().insn_executed - before, 0);
+                let got = match served.unwrap_or_else(|| panic!("{dialect:?}: aid {aid} burst")) {
+                    true => vec![row],
+                    false => Vec::new(),
+                };
+                assert_eq!(
+                    got,
+                    vdbe_rows(&conn, point(dialect), aid),
+                    "{dialect:?}: burst aid {aid}"
+                );
+            }
+            let _ = burst.finish().unwrap();
+        }
+
+        // 7. `ORDER BY aid` and `BETWEEN` range scans preserve signed 64-bit integer order.
+        let ordered = conn
+            .prepare("SELECT aid FROM pgbench_accounts ORDER BY aid")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec![
+                vec![Value::from_i64(i64::from(i32::MIN))],
+                vec![Value::from_i64(0)],
+                vec![Value::from_i64(42)],
+                vec![Value::from_i64(i64::from(i32::MAX))],
+            ],
+            "{dialect:?}: ORDER BY aid"
+        );
+        let ranged = conn
+            .prepare("SELECT aid, abalance FROM pgbench_accounts WHERE aid BETWEEN -1 AND 42 ORDER BY aid")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            ranged,
+            vec![
+                vec![Value::from_i64(0), Value::from_i64(2)],
+                vec![Value::from_i64(42), Value::from_i64(999)],
+            ],
+            "{dialect:?}: BETWEEN range scan"
+        );
+
+        // 8. Non-integer binds (`NULL`, float) fall back cleanly without misreading.
+        for bad_bind in [Value::Null, Value::from_f64(0.5)] {
+            stmt.reset().unwrap();
+            stmt.bind_at(NonZeroUsize::new(1).unwrap(), bad_bind)
+                .unwrap();
+            let before = stmt.metrics().insn_executed;
+            let rows = stmt.run_collect_rows().unwrap();
+            assert!(rows.is_empty(), "{dialect:?}: non-matching bind");
+            assert!(
+                stmt.metrics().insn_executed > before,
+                "{dialect:?}: non-integer bind falls back to VDBE"
+            );
+        }
+    }
+}
+
+/// W2-1 (AC-NS.2.1, AC-T1.3.6): SERIALIZABLE 2-hop `UniqueIntBe8` lookups fall back to VDBE
+/// read tracking when a snapshot is unsafe, and concurrent write-skew through the `UniqueIntBe8`
+/// index is caught with `LimboError::SerializationFailure`.
+fn check_unique_int_be8_ssi_conflicts() {
+    let point = |dialect: Dialect| match dialect {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = unique_int_keyed(&dir, dialect);
+        conn.set_isolation(Level::Serializable);
+
+        let mut stmt = conn.prepare(point(dialect)).unwrap();
+        let _ = run_point(&mut stmt, 0);
+        let (got, executed) = run_point(&mut stmt, 0);
+        assert_eq!(executed, 0, "{dialect:?}: quiet SSI 2-hop lookup is fast");
+        assert_eq!(got, vec![vec![format!("{:?}", Value::from_i64(2))]]);
+
+        // Open an uncommitted writer on aid=0 and advance the clock with a third connection so
+        // `conn`'s snapshot is no longer safe-snapshot eligible.
+        let writer = connect(&db);
+        writer.set_isolation(Level::Serializable);
+        writer.execute("BEGIN").unwrap();
+        writer
+            .execute("UPDATE pgbench_accounts SET abalance = 777 WHERE aid = 0")
+            .unwrap();
+        let third = connect(&db);
+        let ins_sql = match dialect {
+            Dialect::Postgres => "INSERT INTO pgbench_accounts VALUES (55, 1, 55, '')",
+            Dialect::Sqlite => "INSERT INTO pgbench_accounts VALUES (555, 55, 1, 55, '')",
+        };
+        third.execute(ins_sql).unwrap();
+
+        stmt.reset().unwrap();
+        assert_eq!(
+            stream_point(&mut stmt, 0),
+            None,
+            "{dialect:?}: unsafe SSI snapshot does not stream 2-hop"
+        );
+        let (rows_during, exec_during) = run_point(&mut stmt, 0);
+        assert!(
+            exec_during > 0,
+            "{dialect:?}: unsafe SSI snapshot falls back to VDBE"
+        );
+        assert_eq!(rows_during, vec![vec![format!("{:?}", Value::from_i64(2))]]);
+
+        writer.execute("COMMIT").unwrap();
+        let (rows_after, exec_after) = run_point(&mut stmt, 0);
+        assert_eq!(
+            exec_after, 0,
+            "{dialect:?}: quiet SSI 2-hop resumes fast path"
+        );
+        assert_eq!(
+            rows_after,
+            vec![vec![format!("{:?}", Value::from_i64(777))]]
+        );
+
+        // Classic SERIALIZABLE write skew through the UniqueIntBe8 index:
+        // T1 reads aid=0 and writes aid=1; T2 reads aid=1 and writes aid=0.
+        let t1 = connect(&db);
+        let t2 = connect(&db);
+        t1.set_isolation(Level::Serializable);
+        t2.set_isolation(Level::Serializable);
+        t1.execute("BEGIN").unwrap();
+        t2.execute("BEGIN").unwrap();
+        let _ = t1
+            .prepare("SELECT abalance FROM pgbench_accounts WHERE aid = 0")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let _ = t2
+            .prepare("SELECT abalance FROM pgbench_accounts WHERE aid = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        t1.execute("UPDATE pgbench_accounts SET abalance = 1001 WHERE aid = 1")
+            .unwrap();
+        t2.execute("UPDATE pgbench_accounts SET abalance = 1002 WHERE aid = 0")
+            .unwrap();
+        t1.execute("COMMIT").unwrap();
+        let conflict = t2.execute("COMMIT");
+        assert!(
+            matches!(conflict, Err(LimboError::SerializationFailure)),
+            "{dialect:?}: expected SerializationFailure on write skew, got {conflict:?}"
+        );
+        let _ = t2.execute("ROLLBACK");
+    }
+}
+
+/// W2-1 (AC-NS.2.1): `ORDER_V2_UNIQUE_INT_BE8` survives a clean close and durable reopen from
+/// disk in both dialects, and 2-hop lookups continue executing `0` VDBE instructions and `0` warm
+/// allocations after reopen.
+fn check_unique_int_be8_durable_reopen() {
+    let point = |dialect: Dialect| match dialect {
+        Dialect::Postgres => "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+        Dialect::Sqlite => "SELECT abalance FROM pgbench_accounts WHERE aid = ?",
+    };
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (_db, conn) = unique_int_keyed(&dir, dialect);
+            conn.execute("UPDATE pgbench_accounts SET abalance = 888 WHERE aid = 0")
+                .unwrap();
+            conn.execute("DELETE FROM pgbench_accounts WHERE aid = -1")
+                .unwrap();
+        }
+        let path = dir.path().join("unique-int.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = match dialect {
+            Dialect::Sqlite => OpenOptions::new(Arc::new(SqliteDialect)),
+            Dialect::Postgres => OpenOptions::new(Arc::new(PostgresDialect::new())),
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let conn = connect(&db);
+        let mut stmt = conn.prepare(point(dialect)).unwrap();
+        let _ = run_point(&mut stmt, 0);
+        for aid in [i64::from(i32::MIN), -1, 0, 1, i64::from(i32::MAX), 7] {
+            let want = vdbe_rows(&conn, point(dialect), aid);
+            let (got, executed) = run_point(&mut stmt, aid);
+            assert_eq!(got, want, "{dialect:?}: reopened aid {aid} matches VDBE");
+            assert_eq!(
+                executed, 0,
+                "{dialect:?}: reopened aid {aid} still skips VDBE"
+            );
+            stmt.reset().unwrap();
+            let streamed = stream_point(&mut stmt, aid)
+                .unwrap_or_else(|| panic!("{dialect:?}: reopened aid {aid} streamed"));
+            assert_eq!(streamed, want, "{dialect:?}: reopened aid {aid} stream");
+            stmt.reset().unwrap();
+        }
+        let _ = run_point(&mut stmt, 0);
+        let allocated = allocations_in(|| {
+            bind_id(&mut stmt, 0);
+            loop {
+                match stmt.step().unwrap() {
+                    StepResult::Row => {
+                        let row = stmt.row().unwrap();
+                        let _ = row.get_value(0);
+                    }
+                    StepResult::Done => break,
+                    other => panic!("{dialect:?}: unexpected reopened step {other:?}"),
+                }
+            }
+        });
+        assert_eq!(
+            allocated, 0,
+            "{dialect:?}: warm reopened lookup allocated {allocated}"
+        );
+    }
+}
+
+/// W2-1 (never-trade-functionality): a non-`STRICT` SQLite table with `UNIQUE` on an `INTEGER
+/// NOT NULL` column must NOT use `UniqueIntBe8`, preserving SQLite 3.54.1 flexible typing for
+/// TEXT and REAL values alongside integers.
+fn check_non_strict_sqlite_unique_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flex.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        io,
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = connect(&db);
+    conn.execute("CREATE TABLE flex (id INTEGER PRIMARY KEY, aid INTEGER NOT NULL, val TEXT)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX flex_aid ON flex(aid)")
+        .unwrap();
+    conn.execute("INSERT INTO flex VALUES (1, 'abc', 'text-row')")
+        .unwrap();
+    conn.execute("INSERT INTO flex VALUES (2, 3.5, 'real-row')")
+        .unwrap();
+    conn.execute("INSERT INTO flex VALUES (3, 42, 'int-row')")
+        .unwrap();
+    conn.execute("INSERT INTO flex VALUES (4, -7, 'neg-row')")
+        .unwrap();
+
+    let mut stmt = conn.prepare("SELECT val FROM flex WHERE aid = ?").unwrap();
+    // Warm schema cookie on run 0, then verify non-STRICT index falls back to VDBE (`executed > 0`)
+    // and never activates the `UniqueIntBe8` 2-hop stream path.
+    let _ = run_point(&mut stmt, 42);
+    let (got_int, executed) = run_point(&mut stmt, 42);
+    assert!(
+        executed > 0,
+        "non-STRICT SQLite unique index must not take UniqueIntBe8 fast path"
+    );
+    assert_eq!(
+        got_int,
+        vec![vec![format!("{:?}", Value::from_text("int-row"))]]
+    );
+    stmt.reset().unwrap();
+    assert_eq!(
+        stream_point(&mut stmt, 42),
+        None,
+        "non-STRICT SQLite unique index must decline 2-hop streaming"
+    );
+
+    for (bind, want) in [
+        (Value::build_text("abc"), Some("text-row")),
+        (Value::from_f64(3.5), Some("real-row")),
+        (Value::from_i64(-7), Some("neg-row")),
+        (Value::Null, None),
+    ] {
+        stmt.reset().unwrap();
+        stmt.bind_at(NonZeroUsize::new(1).unwrap(), bind).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        match want {
+            Some(v) => assert_eq!(rows, vec![vec![Value::build_text(v)]]),
+            None => assert!(rows.is_empty()),
+        }
+    }
+}
+
+/// W2-1 (AC-NS.2.1, AC-T1.3.6): runs the isolated SQL-level behavioral checks for `UniqueIntBe8`
+/// (uniqueness/DML/ranges/burst streaming, SSI conflicts & unsafe-snapshot fallback, durable
+/// reopen persistence, and non-`STRICT` SQLite flexible-typing parity) sequentially so parallel
+/// test execution stays well within macOS's default 256-FD soft limit.
+#[test]
+fn unique_int_be8_sql_dml_ranges_ssi_reopen_and_non_strict_parity() {
+    check_unique_int_be8_dml_ranges_and_burst();
+    check_unique_int_be8_ssi_conflicts();
+    check_unique_int_be8_durable_reopen();
+    check_non_strict_sqlite_unique_parity();
 }

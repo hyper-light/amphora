@@ -11,6 +11,7 @@ use std::num::NonZero;
 
 use crate::error::LimboError;
 use crate::numeric::{nonnan::NonNan, Numeric};
+use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::TransactionMode;
 use crate::types::ValueIterator;
 use crate::vdbe::builder::{CursorKey, CursorType};
@@ -18,8 +19,18 @@ use crate::vdbe::execute::{apply_column_default, apply_real_affinity};
 use crate::vdbe::insn::Insn;
 use crate::vdbe::{BranchOffset, Register, ValueIteratorExt};
 use crate::{Result, Value, ValueRef, MAIN_DB_ID};
+use amphora_engine_parser::ast::SortOrder;
 
-/// Source of the integer rowid probed by [`RowidPointLookupPlan`].
+/// How [`RowidPointLookupPlan`] reaches its row: directly by table rowid, or in two hops
+/// through a [`crate::storage::versioned::cursor::KeyOrder::UniqueIntBe8`] index tree whose
+/// 8-byte value gives the table rowid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointLookupRoute {
+    Rowid { table_root: i64 },
+    UniqueIntIndex { index_root: i64, table_root: i64 },
+}
+
+/// Source of the integer key probed by [`RowidPointLookupPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowidKeySource {
     /// Bound 1-based SQL parameter (`Insn::Variable`).
@@ -31,8 +42,10 @@ pub(crate) enum RowidKeySource {
 /// One output register populated from the sought row before `ResultRow`.
 #[derive(Debug, Clone)]
 pub(crate) enum RowidOutputOp {
-    /// Populates `dest` with the row's integer rowid.
+    /// Populates `dest` with the table row's integer rowid.
     RowId { dest: usize },
+    /// Populates `dest` with the probed integer index key (equal to rowid on 1-hop plans).
+    IndexKey { dest: usize },
     /// Decodes record column `column` into `dest`, falling back to `default` when the record is
     /// shorter than `column + 1`.
     Column {
@@ -45,11 +58,12 @@ pub(crate) enum RowidOutputOp {
     RealAffinity { dest: usize },
 }
 
-/// Where a result column's value comes from: the last `RowId` or `Column` op writing its
-/// register.
+/// Where a result column's value comes from: the last `RowId`, `IndexKey`, or `Column` op writing
+/// its register.
 #[derive(Debug, Clone)]
 pub(crate) enum RowidOutputSource {
     RowId,
+    IndexKey,
     Column {
         column: usize,
         default: Option<Value>,
@@ -64,10 +78,11 @@ pub(crate) struct ResolvedOutput {
     real_affinity: bool,
 }
 
-/// Verified bytecode plan for a single-table read-only `SeekRowid` point lookup.
+/// Verified bytecode plan for a single-table read-only `SeekRowid` or 2-hop `UniqueIntBe8`
+/// index point lookup.
 #[derive(Debug, Clone)]
 pub(crate) struct RowidPointLookupPlan {
-    pub(crate) root_page: i64,
+    pub(crate) route: PointLookupRoute,
     pub(crate) schema_cookie: u32,
     pub(crate) key: RowidKeySource,
     pub(crate) start_reg: usize,
@@ -90,8 +105,13 @@ fn branch_pc(offset: BranchOffset, len: usize) -> Option<usize> {
 }
 
 /// Verifies that `start_pc` reaches a clean `Halt { err_code: 0, on_error: None, description_reg: None }`
-/// through only optional `Noop`, `Close { cursor_id }`, or forward `Goto` instructions.
-fn reaches_clean_halt(insns: &[(Insn, usize)], start_pc: usize, cursor_id: usize) -> bool {
+/// through only optional `Noop`, `Close` on the plan's cursor(s), or forward `Goto` instructions.
+fn reaches_clean_halt(
+    insns: &[(Insn, usize)],
+    start_pc: usize,
+    cursor_a: usize,
+    cursor_b: Option<usize>,
+) -> bool {
     let mut pc = start_pc;
     for _ in 0..insns.len() {
         let Some((insn, _)) = insns.get(pc) else {
@@ -104,7 +124,7 @@ fn reaches_clean_halt(insns: &[(Insn, usize)], start_pc: usize, cursor_id: usize
                 };
                 pc = next;
             }
-            Insn::Close { cursor_id: cid } if *cid == cursor_id => {
+            Insn::Close { cursor_id: cid } if *cid == cursor_a || cursor_b == Some(*cid) => {
                 let Some(next) = pc.checked_add(1) else {
                     return false;
                 };
@@ -131,69 +151,166 @@ fn reaches_clean_halt(insns: &[(Insn, usize)], start_pc: usize, cursor_id: usize
     false
 }
 
+/// Parsed `Init` -> `Transaction(Read, MAIN_DB_ID)` -> optional hoisted key -> `Goto` epilogue.
+struct InitEpilogue {
+    body_pc: usize,
+    schema_cookie: u32,
+    hoisted_key: Option<(RowidKeySource, usize)>,
+}
+
+/// Parses Step 1 (`Init` -> `Transaction(Read, MAIN_DB_ID)` -> optional hoisted key -> `Goto`).
+fn parse_init_epilogue(insns: &[(Insn, usize)]) -> Option<InitEpilogue> {
+    let Some((Insn::Init { target_pc }, _)) = insns.first() else {
+        return None;
+    };
+    let mut init_pc = branch_pc(*target_pc, insns.len())?;
+    while matches!(insns.get(init_pc), Some((Insn::Noop, _))) {
+        init_pc = init_pc.checked_add(1)?;
+    }
+    let Some((
+        Insn::Transaction {
+            db: MAIN_DB_ID,
+            tx_mode: TransactionMode::Read,
+            schema_cookie,
+        },
+        _,
+    )) = insns.get(init_pc)
+    else {
+        return None;
+    };
+    let schema_cookie = *schema_cookie;
+    let mut after_tx = init_pc.checked_add(1)?;
+    let mut hoisted_key: Option<(RowidKeySource, usize)> = None;
+    let pc = loop {
+        match insns.get(after_tx)? {
+            (Insn::Noop, _) => {
+                after_tx = after_tx.checked_add(1)?;
+            }
+            (Insn::Variable { index, dest }, _) if hoisted_key.is_none() => {
+                hoisted_key = Some((RowidKeySource::Param(*index), *dest));
+                after_tx = after_tx.checked_add(1)?;
+            }
+            (Insn::Integer { value, dest }, _) if hoisted_key.is_none() => {
+                hoisted_key = Some((RowidKeySource::Const(*value), *dest));
+                after_tx = after_tx.checked_add(1)?;
+            }
+            (Insn::Int64 { out_reg, value, .. }, _) if hoisted_key.is_none() => {
+                hoisted_key = Some((RowidKeySource::Const(*value), *out_reg));
+                after_tx = after_tx.checked_add(1)?;
+            }
+            (Insn::Goto { target_pc }, _) => {
+                break branch_pc(*target_pc, insns.len())?;
+            }
+            _ => return None,
+        }
+    };
+    Some(InitEpilogue {
+        body_pc: pc,
+        schema_cookie,
+        hoisted_key,
+    })
+}
+
+fn load_inline_key(
+    insns: &[(Insn, usize)],
+    pc: &mut usize,
+    hoisted_key: Option<(RowidKeySource, usize)>,
+) -> Option<(RowidKeySource, usize)> {
+    while matches!(insns.get(*pc), Some((Insn::Noop, _))) {
+        *pc = pc.checked_add(1)?;
+    }
+    if let Some(hoisted) = hoisted_key {
+        return Some(hoisted);
+    }
+    let loaded = match insns.get(*pc)? {
+        (Insn::Variable { index, dest }, _) => (RowidKeySource::Param(*index), *dest),
+        (Insn::Integer { value, dest }, _) => (RowidKeySource::Const(*value), *dest),
+        (Insn::Int64 { out_reg, value, .. }, _) => (RowidKeySource::Const(*value), *out_reg),
+        _ => return None,
+    };
+    *pc = pc.checked_add(1)?;
+    Some(loaded)
+}
+
+fn resolve_outputs(
+    outputs: &[RowidOutputOp],
+    start_reg: usize,
+    count: usize,
+    max_registers: usize,
+) -> Option<Box<[ResolvedOutput]>> {
+    if count == 0 || start_reg.checked_add(count)? > max_registers {
+        return None;
+    }
+    let mut results: Vec<Option<ResolvedOutput>> = vec![None; count];
+    for op in outputs {
+        let (dest, source) = match op {
+            RowidOutputOp::RowId { dest } => (*dest, Some(RowidOutputSource::RowId)),
+            RowidOutputOp::IndexKey { dest } => (*dest, Some(RowidOutputSource::IndexKey)),
+            RowidOutputOp::Column {
+                column,
+                dest,
+                default,
+            } => (
+                *dest,
+                Some(RowidOutputSource::Column {
+                    column: *column,
+                    default: default.clone(),
+                }),
+            ),
+            RowidOutputOp::RealAffinity { dest } => (*dest, None),
+        };
+        let slot = results.get_mut(dest.checked_sub(start_reg)?)?;
+        match source {
+            Some(source) => {
+                *slot = Some(ResolvedOutput {
+                    source,
+                    real_affinity: false,
+                })
+            }
+            None => slot.as_mut()?.real_affinity = true,
+        }
+    }
+    results.into_iter().collect::<Option<Box<[_]>>>()
+}
+
+/// Whether `affinities` is a single-column affinity string that leaves `Value::Integer` untouched
+/// (`Numeric` `'C'`, `Integer` `'D'`, or `Blob`/`NONE` `'A'`).
+fn affinity_is_int_noop(affinities: &str) -> bool {
+    matches!(
+        affinities.as_bytes(),
+        [b'A' | b'a' | b'C' | b'c' | b'D' | b'd']
+    )
+}
+
 impl RowidPointLookupPlan {
     /// Analyzes `insns` once at program build time and returns `Some(plan)` iff the program is a
-    /// pure single-table `MAIN_DB_ID` `SeekRowid` point-lookup `SELECT`.
+    /// pure single-table `MAIN_DB_ID` `SeekRowid` point-lookup `SELECT` or a 2-hop
+    /// `UniqueIntBe8`-candidate index -> `DeferredSeek` -> table point-lookup `SELECT`.
     pub(crate) fn for_program(
         insns: &[(Insn, usize)],
         cursor_ref: &[(Option<CursorKey>, CursorType)],
         max_registers: usize,
     ) -> Option<Self> {
-        if cursor_ref.len() != 1 || insns.len() < 5 {
+        if insns.len() < 5 {
             return None;
         }
-        let Some((_, CursorType::BTreeTable(table))) = cursor_ref.first() else {
-            return None;
-        };
-        if !table.has_rowid {
-            return None;
-        }
-
-        // Step 1: pc 0 must be `Init { target_pc }` jumping to `Transaction(Read, db=0)` + `Goto`.
-        let Some((Insn::Init { target_pc }, _)) = insns.first() else {
-            return None;
-        };
-        let mut init_pc = branch_pc(*target_pc, insns.len())?;
-        while matches!(insns.get(init_pc), Some((Insn::Noop, _))) {
-            init_pc = init_pc.checked_add(1)?;
-        }
-        let Some((
-            Insn::Transaction {
-                db: MAIN_DB_ID,
-                tx_mode: TransactionMode::Read,
-                schema_cookie,
-            },
-            _,
-        )) = insns.get(init_pc)
-        else {
-            return None;
-        };
-        let schema_cookie = *schema_cookie;
-        let mut after_tx = init_pc.checked_add(1)?;
-        let mut hoisted_key: Option<(RowidKeySource, usize)> = None;
-        let mut pc = loop {
-            match insns.get(after_tx)? {
-                (Insn::Noop, _) => {
-                    after_tx = after_tx.checked_add(1)?;
-                }
-                (Insn::Variable { index, dest }, _) if hoisted_key.is_none() => {
-                    hoisted_key = Some((RowidKeySource::Param(*index), *dest));
-                    after_tx = after_tx.checked_add(1)?;
-                }
-                (Insn::Integer { value, dest }, _) if hoisted_key.is_none() => {
-                    hoisted_key = Some((RowidKeySource::Const(*value), *dest));
-                    after_tx = after_tx.checked_add(1)?;
-                }
-                (Insn::Int64 { out_reg, value, .. }, _) if hoisted_key.is_none() => {
-                    hoisted_key = Some((RowidKeySource::Const(*value), *out_reg));
-                    after_tx = after_tx.checked_add(1)?;
-                }
-                (Insn::Goto { target_pc }, _) => {
-                    break branch_pc(*target_pc, insns.len())?;
-                }
-                _ => return None,
+        match cursor_ref {
+            [(_, CursorType::BTreeTable(table))] if table.has_rowid => {
+                Self::for_rowid_program(insns, max_registers)
             }
-        };
+            [(_, first), (_, second)] => {
+                Self::for_two_hop_program(insns, first, second, max_registers)
+            }
+            _ => None,
+        }
+    }
+
+    fn for_rowid_program(insns: &[(Insn, usize)], max_registers: usize) -> Option<Self> {
+        let InitEpilogue {
+            body_pc: mut pc,
+            schema_cookie,
+            hoisted_key,
+        } = parse_init_epilogue(insns)?;
 
         // Step 2: `OpenRead { cursor_id: 0, root_page, db: MAIN_DB_ID }`.
         while matches!(insns.get(pc), Some((Insn::Noop, _))) {
@@ -214,33 +331,15 @@ impl RowidPointLookupPlan {
             return None;
         }
         let cursor_id = *cursor_id;
-        let root_page = *root_page;
+        let table_root = *root_page;
         pc = pc.checked_add(1)?;
 
-        // Step 3: Load rowid key from parameter or integer constant (either hoisted into the
-        // `Init` epilogue above or emitted inline right after `OpenRead`).
-        while matches!(insns.get(pc), Some((Insn::Noop, _))) {
-            pc = pc.checked_add(1)?;
-        }
-        let (key, key_reg) = if let Some(hoisted) = hoisted_key {
-            hoisted
-        } else {
-            let loaded = match insns.get(pc)? {
-                (Insn::Variable { index, dest }, _) => (RowidKeySource::Param(*index), *dest),
-                (Insn::Integer { value, dest }, _) => (RowidKeySource::Const(*value), *dest),
-                (Insn::Int64 { out_reg, value, .. }, _) => {
-                    (RowidKeySource::Const(*value), *out_reg)
-                }
-                _ => return None,
-            };
-            pc = pc.checked_add(1)?;
-            loaded
-        };
+        // Step 3: Load rowid key from parameter or integer constant.
+        let (key, key_reg) = load_inline_key(insns, &mut pc, hoisted_key)?;
 
-        // Step 4: Optional `IsNull` / `MustBeInt` guards on `key_reg` that jump to clean halt,
-        // followed immediately by `SeekRowid`.
+        // Step 4: Optional `IsNull` / `MustBeInt` guards on `key_reg`, then `SeekRowid`.
         let mut guard_miss: Option<usize> = None;
-        let seek_miss = loop {
+        let _seek_miss = loop {
             let (insn, _) = insns.get(pc)?;
             match insn {
                 Insn::Noop => {
@@ -248,7 +347,7 @@ impl RowidPointLookupPlan {
                 }
                 Insn::IsNull { reg, target_pc } if *reg == key_reg => {
                     let target = branch_pc(*target_pc, insns.len())?;
-                    if !reaches_clean_halt(insns, target, cursor_id) {
+                    if !reaches_clean_halt(insns, target, cursor_id, None) {
                         return None;
                     }
                     guard_miss = Some(target);
@@ -259,7 +358,7 @@ impl RowidPointLookupPlan {
                     target_pc: Some(target_pc),
                 } if *reg == key_reg => {
                     let target = branch_pc(*target_pc, insns.len())?;
-                    if !reaches_clean_halt(insns, target, cursor_id) {
+                    if !reaches_clean_halt(insns, target, cursor_id, None) {
                         return None;
                     }
                     guard_miss = Some(target);
@@ -271,11 +370,11 @@ impl RowidPointLookupPlan {
                     target_pc,
                 } if *cid == cursor_id && *src_reg == key_reg => {
                     let target = branch_pc(*target_pc, insns.len())?;
-                    if !reaches_clean_halt(insns, target, cursor_id) {
+                    if !reaches_clean_halt(insns, target, cursor_id, None) {
                         return None;
                     }
                     if let Some(prev) = guard_miss {
-                        if prev != target && !reaches_clean_halt(insns, prev, cursor_id) {
+                        if prev != target && !reaches_clean_halt(insns, prev, cursor_id, None) {
                             return None;
                         }
                     }
@@ -285,10 +384,8 @@ impl RowidPointLookupPlan {
                 _ => return None,
             }
         };
-        let _ = seek_miss;
 
-        // Step 5: Collect output-populating ops (`RowId`, `Column`, `ColumnRange`, or `Copy` of
-        // `key_reg`) up to `ResultRow`.
+        // Step 5: Collect output-populating ops up to `ResultRow`.
         let mut outputs = Vec::new();
         let (start_reg, count) = loop {
             let (insn, _) = insns.get(pc)?;
@@ -349,49 +446,295 @@ impl RowidPointLookupPlan {
             pc = pc.checked_add(1)?;
         };
 
-        if count == 0 || start_reg.checked_add(count)? > max_registers {
-            return None;
-        }
         // Step 6: Tail after `ResultRow` must reach clean `Halt` with no loop back.
-        if !reaches_clean_halt(insns, pc, cursor_id) {
+        if !reaches_clean_halt(insns, pc, cursor_id, None) {
             return None;
         }
-        // Step 7: Every output op must target `[start_reg .. start_reg + count)` and every slot in
-        // `[start_reg .. start_reg + count)` must be written by a `RowId` or `Column` so stale
-        // registers are never exposed; each slot ends as the last such op leaves it, converted
-        // by a REAL affinity that follows that op.
-        let mut results: Vec<Option<ResolvedOutput>> = vec![None; count];
-        for op in &outputs {
-            let (dest, source) = match op {
-                RowidOutputOp::RowId { dest } => (*dest, Some(RowidOutputSource::RowId)),
-                RowidOutputOp::Column {
+        let results = resolve_outputs(&outputs, start_reg, count, max_registers)?;
+
+        Some(Self {
+            route: PointLookupRoute::Rowid { table_root },
+            schema_cookie,
+            key,
+            start_reg,
+            count,
+            outputs: outputs.into_boxed_slice(),
+            results,
+        })
+    }
+
+    fn for_two_hop_program(
+        insns: &[(Insn, usize)],
+        first: &CursorType,
+        second: &CursorType,
+        max_registers: usize,
+    ) -> Option<Self> {
+        let (table_cid, table, idx_cid, index) = match (first, second) {
+            (CursorType::BTreeTable(t), CursorType::BTreeIndex(idx)) => (0usize, t, 1usize, idx),
+            (CursorType::BTreeIndex(idx), CursorType::BTreeTable(t)) => (1usize, t, 0usize, idx),
+            _ => return None,
+        };
+        if !table.has_rowid
+            || !index.unique
+            || index.ephemeral
+            || !index.has_rowid
+            || index.is_backing_btree_index()
+            || index.where_clause.is_some()
+        {
+            return None;
+        }
+        let [idx_col] = index.columns.as_slice() else {
+            return None;
+        };
+        if idx_col.expr.is_some()
+            || idx_col.order != SortOrder::Asc
+            || !matches!(
+                idx_col.collation.unwrap_or_default(),
+                CollationSeq::Unset | CollationSeq::Binary
+            )
+        {
+            return None;
+        }
+
+        let InitEpilogue {
+            body_pc: mut pc,
+            schema_cookie,
+            hoisted_key,
+        } = parse_init_epilogue(insns)?;
+
+        // Step 2: Two `OpenRead` instructions on `MAIN_DB_ID` (in either order) opening the table
+        // and the unique index.
+        let mut table_root: Option<i64> = None;
+        let mut index_root: Option<i64> = None;
+        for _ in 0..2 {
+            while matches!(insns.get(pc), Some((Insn::Noop, _))) {
+                pc = pc.checked_add(1)?;
+            }
+            let Some((
+                Insn::OpenRead {
+                    cursor_id,
+                    root_page,
+                    db: MAIN_DB_ID,
+                },
+                _,
+            )) = insns.get(pc)
+            else {
+                return None;
+            };
+            if *root_page <= 0 {
+                return None;
+            }
+            if *cursor_id == table_cid && table_root.is_none() {
+                table_root = Some(*root_page);
+            } else if *cursor_id == idx_cid && index_root.is_none() {
+                index_root = Some(*root_page);
+            } else {
+                return None;
+            }
+            pc = pc.checked_add(1)?;
+        }
+        let table_root = table_root?;
+        let index_root = index_root?;
+
+        // Step 3: Load index key from parameter or integer constant.
+        let (key, key_reg) = load_inline_key(insns, &mut pc, hoisted_key)?;
+
+        // Step 4: Optional `IsNull` / `MustBeInt` / int-no-op `Affinity`, then `SeekGE` + `IdxGT`.
+        loop {
+            let (insn, _) = insns.get(pc)?;
+            match insn {
+                Insn::Noop => {
+                    pc = pc.checked_add(1)?;
+                }
+                Insn::IsNull { reg, target_pc } if *reg == key_reg => {
+                    let target = branch_pc(*target_pc, insns.len())?;
+                    if !reaches_clean_halt(insns, target, table_cid, Some(idx_cid)) {
+                        return None;
+                    }
+                    pc = pc.checked_add(1)?;
+                }
+                Insn::MustBeInt {
+                    reg,
+                    target_pc: Some(target_pc),
+                } if *reg == key_reg => {
+                    let target = branch_pc(*target_pc, insns.len())?;
+                    if !reaches_clean_halt(insns, target, table_cid, Some(idx_cid)) {
+                        return None;
+                    }
+                    pc = pc.checked_add(1)?;
+                }
+                Insn::Affinity {
+                    start_reg,
+                    count,
+                    affinities,
+                } if *start_reg == key_reg
+                    && count.get() == 1
+                    && affinity_is_int_noop(affinities) =>
+                {
+                    pc = pc.checked_add(1)?;
+                }
+                Insn::SeekGE {
+                    is_index: true,
+                    cursor_id,
+                    start_reg,
+                    num_regs: 1,
+                    target_pc,
+                    null_matching_mask,
+                    ..
+                } if *cursor_id == idx_cid
+                    && *start_reg == key_reg
+                    && null_matching_mask.is_empty() =>
+                {
+                    let target = branch_pc(*target_pc, insns.len())?;
+                    if !reaches_clean_halt(insns, target, table_cid, Some(idx_cid)) {
+                        return None;
+                    }
+                    pc = pc.checked_add(1)?;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+
+        while matches!(insns.get(pc), Some((Insn::Noop, _))) {
+            pc = pc.checked_add(1)?;
+        }
+        let idx_gt_pc = pc;
+        let Some((
+            Insn::IdxGT {
+                cursor_id,
+                start_reg,
+                num_regs: 1,
+                target_pc,
+            },
+            _,
+        )) = insns.get(pc)
+        else {
+            return None;
+        };
+        if *cursor_id != idx_cid || *start_reg != key_reg {
+            return None;
+        }
+        let gt_target = branch_pc(*target_pc, insns.len())?;
+        if !reaches_clean_halt(insns, gt_target, table_cid, Some(idx_cid)) {
+            return None;
+        }
+        pc = pc.checked_add(1)?;
+
+        // Step 5: `DeferredSeek` + output-populating ops up to `ResultRow`.
+        let mut deferred_seek_seen = false;
+        let mut outputs = Vec::new();
+        let (start_reg, count) = loop {
+            let (insn, _) = insns.get(pc)?;
+            match insn {
+                Insn::Noop => {}
+                Insn::DeferredSeek {
+                    index_cursor_id,
+                    table_cursor_id,
+                } if !deferred_seek_seen
+                    && *index_cursor_id == idx_cid
+                    && *table_cursor_id == table_cid =>
+                {
+                    deferred_seek_seen = true;
+                }
+                Insn::RowId {
+                    cursor_id: cid,
+                    dest,
+                } if deferred_seek_seen && *cid == table_cid => {
+                    outputs.push(RowidOutputOp::RowId { dest: *dest });
+                }
+                Insn::IdxRowId {
+                    cursor_id: cid,
+                    dest,
+                } if *cid == idx_cid => {
+                    outputs.push(RowidOutputOp::RowId { dest: *dest });
+                }
+                Insn::Column {
+                    cursor_id: cid,
+                    column: 0,
+                    dest,
+                    ..
+                } if *cid == idx_cid => {
+                    outputs.push(RowidOutputOp::IndexKey { dest: *dest });
+                }
+                Insn::Copy {
+                    src_reg,
+                    dst_reg,
+                    extra_amount: 0,
+                } if *src_reg == key_reg => {
+                    outputs.push(RowidOutputOp::IndexKey { dest: *dst_reg });
+                }
+                Insn::Column {
+                    cursor_id: cid,
                     column,
                     dest,
                     default,
-                } => (
-                    *dest,
-                    Some(RowidOutputSource::Column {
+                } if deferred_seek_seen && *cid == table_cid => {
+                    outputs.push(RowidOutputOp::Column {
                         column: *column,
+                        dest: *dest,
                         default: default.clone(),
-                    }),
-                ),
-                RowidOutputOp::RealAffinity { dest } => (*dest, None),
-            };
-            let slot = results.get_mut(dest.checked_sub(start_reg)?)?;
-            match source {
-                Some(source) => {
-                    *slot = Some(ResolvedOutput {
-                        source,
-                        real_affinity: false,
-                    })
+                    });
                 }
-                None => slot.as_mut()?.real_affinity = true,
+                Insn::ColumnRange {
+                    cursor_id: cid,
+                    start_column,
+                    dest,
+                    defaults,
+                } if deferred_seek_seen && *cid == table_cid => {
+                    for (offset, default) in defaults.iter().enumerate() {
+                        outputs.push(RowidOutputOp::Column {
+                            column: start_column.checked_add(offset)?,
+                            dest: dest.checked_add(offset)?,
+                            default: default.clone(),
+                        });
+                    }
+                }
+                Insn::RealAffinity { register }
+                    if outputs.iter().any(
+                        |op| matches!(op, RowidOutputOp::Column { dest, .. } if dest == register),
+                    ) =>
+                {
+                    outputs.push(RowidOutputOp::RealAffinity { dest: *register });
+                }
+                Insn::ResultRow { start_reg, count } => {
+                    pc = pc.checked_add(1)?;
+                    break (*start_reg, *count);
+                }
+                _ => return None,
             }
+            pc = pc.checked_add(1)?;
+        };
+
+        // Step 6: Optional `Next(idx_cid) -> idx_gt_pc` (guaranteed single match by unique key),
+        // then clean `Halt`.
+        while matches!(insns.get(pc), Some((Insn::Noop, _))) {
+            pc = pc.checked_add(1)?;
         }
-        let results = results.into_iter().collect::<Option<Box<[_]>>>()?;
+        if let Some((
+            Insn::Next {
+                cursor_id,
+                pc_if_next,
+                ..
+            },
+            _,
+        )) = insns.get(pc)
+        {
+            if *cursor_id != idx_cid || branch_pc(*pc_if_next, insns.len()) != Some(idx_gt_pc) {
+                return None;
+            }
+            pc = pc.checked_add(1)?;
+        }
+        if !reaches_clean_halt(insns, pc, table_cid, Some(idx_cid)) {
+            return None;
+        }
+        let results = resolve_outputs(&outputs, start_reg, count, max_registers)?;
 
         Some(Self {
-            root_page,
+            route: PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            },
             schema_cookie,
             key,
             start_reg,
@@ -407,6 +750,7 @@ impl RowidPointLookupPlan {
     #[inline]
     pub(crate) fn decode_row(
         &self,
+        key: i64,
         rowid: i64,
         record_bytes: &[u8],
         registers: &mut [Register],
@@ -454,6 +798,14 @@ impl RowidPointLookupPlan {
                         )
                     })?;
                     reg.set_int(rowid);
+                }
+                RowidOutputOp::IndexKey { dest } => {
+                    let reg = registers.get_mut(*dest).ok_or_else(|| {
+                        LimboError::InternalError(
+                            "rowid point lookup: output register out of range".into(),
+                        )
+                    })?;
+                    reg.set_int(key);
                 }
                 RowidOutputOp::Column {
                     column,
@@ -508,6 +860,7 @@ impl RowidPointLookupPlan {
     /// allocated.
     pub(crate) fn visit_row(
         &self,
+        key: i64,
         rowid: i64,
         record_bytes: &[u8],
         mut visit: impl FnMut(usize, ValueRef<'_>) -> Result<()>,
@@ -516,6 +869,7 @@ impl RowidPointLookupPlan {
         for (index, result) in self.results.iter().enumerate() {
             let value = match &result.source {
                 RowidOutputSource::RowId => ValueRef::Numeric(Numeric::Integer(rowid)),
+                RowidOutputSource::IndexKey => ValueRef::Numeric(Numeric::Integer(key)),
                 RowidOutputSource::Column { column, default } => {
                     let needs_fresh = match &iter {
                         Some((_, next_col)) => *column < *next_col,

@@ -9,6 +9,7 @@ use crate::dialect::postgres::{split_stored, type_modifier};
 use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::sync::RwLock;
+use crate::translate::collate::CollationSeq;
 use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
 use crate::{Connection, LimboError, Result, Value};
 use amphora_engine_ext::{
@@ -18,6 +19,7 @@ use amphora_pg_catalog::data::{
     PG_ATTRIBUTE, PG_CLASS, PG_INHERITS, PG_NAMESPACE, PG_PARTITIONED_TABLE, PG_TYPE,
 };
 use amphora_pg_catalog::{Catalog, Datum};
+use std::cmp::Ordering;
 
 /// The `pg_catalog` relations served so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,10 +110,11 @@ impl Probe {
 }
 
 /// The value an equality looks up, as far as a row can be passed over without comparing it the
-/// way the statement does. The statement still tests every row the scan returns, under its own
-/// affinity and collation, so a row is passed over only where no comparison could keep it: an
-/// integer column against an integer, and a text column against text where the strings differ
-/// past the trailing spaces and ASCII case that `RTRIM` and `NOCASE` ignore.
+/// way the statement does. The planner only marks a `pg_catalog` equality usable when the
+/// comparison uses the column's `BINARY` collation, and the statement still tests every row the
+/// scan returns (`omit: false`). As defense-in-depth, text filtering keeps any row that could
+/// match under `BINARY`, `RTRIM`, or NUL-terminated ASCII `NOCASE` (`CollationSeq::NoCase`), and
+/// passes over rows only where none of those comparisons could keep them.
 #[derive(Debug)]
 enum Key<'a> {
     Integer(i64),
@@ -128,8 +131,10 @@ impl<'a> Key<'a> {
     }
 
     fn texts_may_match(a: &str, b: &str) -> bool {
-        a.trim_end_matches(' ')
-            .eq_ignore_ascii_case(b.trim_end_matches(' '))
+        CollationSeq::NoCase.compare_strings(a, b) == Ordering::Equal
+            || CollationSeq::Rtrim.compare_strings(a, b) == Ordering::Equal
+            || a.trim_end_matches(' ')
+                .eq_ignore_ascii_case(b.trim_end_matches(' '))
     }
 
     /// Whether a built-in row's `datum` may equal the key: what is not compared is kept.
@@ -213,23 +218,25 @@ impl InternalVirtualTable for PgCatalogTable {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.usable && c.op == ConstraintOp::Eq)
-            .find_map(|(i, c)| {
+            .filter_map(|(i, c)| {
                 let column = usize::try_from(c.column_index).ok()?;
                 self.0
                     .lookup_columns()
                     .find(|&(at, _)| at == column)
                     .map(|(_, rows)| (i, column, rows))
-            });
+            })
+            .min_by_key(|&(_, _, rows)| rows);
         let (probe, rows) = match lookup {
             Some((_, column, rows)) => (Probe::Equal { column }, rows),
             None => (Probe::Scan, self.0.catalog().rows.len()),
         };
+        let estimated_rows = u32::try_from(rows).unwrap_or(u32::MAX);
         Ok(IndexInfo {
             idx_num: probe.idx_num()?,
             idx_str: None,
             order_by_consumed: false,
-            estimated_cost: rows as f64,
-            estimated_rows: u32::try_from(rows).unwrap_or(u32::MAX),
+            estimated_cost: f64::from(estimated_rows),
+            estimated_rows,
             constraint_usages: constraints
                 .iter()
                 .enumerate()
@@ -769,5 +776,87 @@ mod tests {
             query(&conn, &by_oid),
             vec![vec![Value::build_text("accounts")]]
         );
+    }
+
+    /// REV-W2-1A P3 #2: when `best_index` sees both `relname = ?` and `oid = ?`, it chooses the
+    /// unique `oid` (`1` row) regardless of constraint order.
+    #[test]
+    fn pg_catalog_best_index_prefers_unique_oid_over_relname() {
+        let class = PgCatalogTable::new(PgCatalog::Class);
+        let oid = PG_CLASS.column("oid").unwrap();
+        let constraints = [eq("relname", &PG_CLASS, true), eq("oid", &PG_CLASS, true)];
+        let info = class.best_index(&constraints, &[]).unwrap();
+        assert_eq!(
+            Probe::from_idx_num(info.idx_num).unwrap(),
+            Probe::Equal { column: oid }
+        );
+        assert_eq!(info.estimated_rows, 1);
+        assert_eq!(info.estimated_cost, 1.0);
+        assert_eq!(info.constraint_usages[0].argv_index, None);
+        assert_eq!(info.constraint_usages[1].argv_index, Some(1));
+    }
+
+    /// REV-W2-1A P1 #2: non-`BINARY` collations (ICU `Locale`, `Custom`, and `NOCASE` with NUL
+    /// bytes) must never be falsely pushed into `PgCatalogTable::best_index`, and `texts_may_match`
+    /// must stay consistent with `NOCASE`'s NUL-terminated comparison.
+    #[test]
+    fn pg_catalog_non_binary_collations_are_not_pushed_down_and_match_correctly() {
+        unsafe extern "C" fn by_len(
+            _ctx: usize,
+            _left_ptr: *const u8,
+            left_len: usize,
+            _right_ptr: *const u8,
+            right_len: usize,
+        ) -> i32 {
+            match left_len.cmp(&right_len) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir);
+        conn.register_external_collation("by_len".to_string(), 0, by_len, None);
+        conn.execute("CREATE TABLE t01 (id int4)").unwrap();
+
+        // 1. ICU Locale collation: numeric ordering (`en-u-kn-true`) matches 't1' to 't01', and
+        // default-ignorable code points in `en-US` match 'pg_class\u{200B}' to 'pg_class'.
+        // Putting COLLATE on the RHS keeps `relname` as a bare column constraint so the optimizer
+        // extracts it and marks `constraint.usable = false` due to collation mismatch.
+        let locale_num_sql =
+            "SELECT relname FROM pg_class WHERE relname = 't1' COLLATE \"en-u-kn-true\"";
+        assert_eq!(scan_of(&conn, locale_num_sql), Probe::Scan);
+        assert_eq!(
+            query(&conn, locale_num_sql),
+            vec![vec![Value::build_text("t01")]]
+        );
+        let locale_ign_sql =
+            "SELECT relname FROM pg_class WHERE relname = 'pg_class\u{200B}' COLLATE \"en-US\"";
+        assert_eq!(scan_of(&conn, locale_ign_sql), Probe::Scan);
+        assert_eq!(
+            query(&conn, locale_ign_sql),
+            vec![vec![Value::build_text("pg_class")]]
+        );
+
+        // 2. Custom collation: matches any 8-byte relname including 'pg_class'.
+        let custom_sql = "SELECT relname FROM pg_class WHERE relname = 'XXXXXXXX' COLLATE by_len";
+        assert_eq!(scan_of(&conn, custom_sql), Probe::Scan);
+        let custom_rows = query(&conn, custom_sql);
+        assert!(
+            custom_rows.contains(&vec![Value::build_text("pg_class")]),
+            "custom collation must find pg_class, got {custom_rows:?}"
+        );
+
+        // 3. NOCASE collation (including NUL bytes): must not push down, and `texts_may_match`
+        // must stay consistent with SQLite's NUL-terminated `nocase_cmp`.
+        let nocase_sql = "SELECT relname FROM pg_class WHERE relname = 'PG_CLASS' COLLATE NOCASE";
+        assert_eq!(scan_of(&conn, nocase_sql), Probe::Scan);
+        assert_eq!(
+            query(&conn, nocase_sql),
+            vec![vec![Value::build_text("pg_class")]]
+        );
+        assert!(super::Key::texts_may_match("pg_class\0a", "PG_CLASS\0b"));
+        assert!(super::Key::texts_may_match("a\0 ", "A\0x"));
     }
 }
