@@ -288,8 +288,8 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
 4. **Which way is the default is open.** The A/B harness (`columns_sql::tests::ab`, T-CB.4.1) forces
    each way's failure mode: a laptop's cap with one big table, many tables under a small cap, steady
    pressure, bursty pressure that frees memory in small pieces, a table that grows while its copy
-   waits, and a huge cap with many tables; and at fleet scale, 64 tables in half a copy's room, and
-   64 growing tables given room for every copy at once and then none, so copies are bought and let
+   waits, and a huge cap with many tables; and at fleet scale, `64` tables in half a copy's room, and
+   `64` growing tables given room for every copy at once and then none, so copies are bought and let
    go together. The scenarios are defined once (`storage::versioned::columns_ab`, AC-CB.4.3) for the
    test and the DuckDB driver; each record says what its scenario forces, counts the copies' trace
    events by reason, and gives the last copy let go with its refusal, the copies still waiting, and
@@ -304,7 +304,7 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    reset) and set again after, so a copy that must grow with its table meets the cap, not the rows;
    the A/B test checks that no growing table's write is refused and that, under waves, copies a wave
    bought are let go in a round after it (T-CB.4.3). The same driver
-   runs the concurrency ladder (`--ladder`, AC-CB.4.5): 1, 8, 32, 128, 512, 2048 and 4096 clients at
+   runs the concurrency ladder (`--ladder`, AC-CB.4.5): `1`, `8`, `32`, `128`, `512`, `2048` and `4096` clients at
    once on each engine, each its own connection and thread, one record a step with p50, p99 and
    p99.9, and the client's threads, connections, peak resident bytes and own share of the time, to
    show whether the client bounds the top step. Only statements a copy could answer are weighed
