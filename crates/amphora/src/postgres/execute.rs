@@ -1768,71 +1768,86 @@ impl Executor {
         self.run(command, lowered, out)
     }
 
-    /// The order a utility's parts run in. A TRUNCATE of several tables (`ExecuteTruncate`,
-    /// tablecmds.c) empties them as one, so 19 accepts `TRUNCATE p, c` whichever way the list names
-    /// a parent and its child; each part here is a DELETE whose keys the engine checks, so a table
-    /// whose rows reference another table of the list is emptied first. Tables whose keys reference
-    /// each other in a cycle keep their order, and the engine refuses what that would leave (23503).
-    fn emptying_order<'u>(&self, utility: &'u Utility) -> Vec<&'u str> {
-        let given: Vec<&str> = utility.sql.iter().map(String::as_str).collect();
-        let (Effect::Emptied(oids), Some(conn)) = (&utility.effect, &self.conn) else {
-            return given;
-        };
-        if oids.len() != given.len() || given.len() < 2 {
-            return given;
+    /// The tables a TRUNCATE empties or a DROP TABLE drops, as the engine names them: none for
+    /// another utility.
+    fn tables_of(&self, utility: &Utility) -> Result<Vec<String>, PgError> {
+        match &utility.effect {
+            Effect::Emptied(oids) => oids
+                .iter()
+                .map(|oid| {
+                    self.catalog
+                        .name(*oid)
+                        .map(|(_, name)| name)
+                        .ok_or_else(|| {
+                            PgError::error(
+                                SqlState::new("42P01"),
+                                format!("relation with OID {oid} does not exist"),
+                            )
+                        })
+                })
+                .collect(),
+            Effect::None if utility.tag == "DROP TABLE" => utility
+                .sql
+                .iter()
+                .map(|sql| {
+                    sql.strip_prefix("DROP TABLE ")
+                        .and_then(unquoted)
+                        .ok_or_else(|| {
+                            PgError::error(
+                                SqlState::INTERNAL_ERROR,
+                                format!("a DROP TABLE names no table: {sql}"),
+                            )
+                        })
+                })
+                .collect(),
+            Effect::None | Effect::Created(_) | Effect::Keyed(_) => Ok(Vec::new()),
         }
-        let names: Vec<Option<String>> = oids
-            .iter()
-            .map(|oid| self.catalog.name(*oid).map(|(_, name)| name))
-            .collect();
-        let at = |table: &str| {
-            names.iter().position(|name| {
-                name.as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(table))
-            })
-        };
+    }
+
+    /// `heap_truncate_check_FKs` (src/backend/catalog/heap.c) for a TRUNCATE, and
+    /// `reportDependentObjects` (src/backend/catalog/dependency.c) for a DROP TABLE: a key of a
+    /// table outside `tables` that references one of them refuses the statement (0A000, 2BP01).
+    /// A key of a table of the list, one referencing its own table included, goes with its rows.
+    fn refuse_outside_keys(&self, utility: &Utility, tables: &[String]) -> Result<(), PgError> {
+        let conn = self.conn()?;
+        conn.maybe_update_schema();
         let schema = conn.current_schema();
-        // `references[i]`: the tables of the list table `i`'s keys reference; `waits[j]`: how many
-        // keys of the list's other tables reference table `j` and are not emptied yet.
-        let mut references: Vec<Vec<usize>> = Vec::with_capacity(names.len());
-        let mut waits = vec![0usize; names.len()];
-        for (child, name) in names.iter().enumerate() {
-            let mut parents = Vec::new();
-            let keys = name
-                .as_deref()
-                .and_then(|name| schema.resolved_fks_for_child(name).ok())
-                .unwrap_or_default();
-            for key in keys {
-                if let Some(parent) = at(&key.fk.parent_table).filter(|parent| *parent != child)
-                    && let Some(wait) = waits.get_mut(parent)
-                {
-                    *wait = wait.saturating_add(1);
-                    parents.push(parent);
-                }
+        let listed = |name: &str| tables.iter().find(|table| table.eq_ignore_ascii_case(name));
+        for table in schema.tables.values() {
+            let Some(child) = table.btree() else {
+                continue;
+            };
+            if listed(&child.name).is_some() {
+                continue;
             }
-            references.push(parents);
+            let Some(parent) = child
+                .foreign_keys
+                .iter()
+                .find_map(|key| listed(&key.parent_table))
+            else {
+                continue;
+            };
+            let child = &child.name;
+            return Err(match utility.effect {
+                Effect::Emptied(_) => PgError::error(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "cannot truncate a table referenced in a foreign key constraint",
+                )
+                .with_detail(format!("Table \"{child}\" references \"{parent}\"."))
+                .with_hint(format!(
+                    "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
+                )),
+                Effect::None | Effect::Created(_) | Effect::Keyed(_) => PgError::error(
+                    SqlState::new("2BP01"),
+                    format!("cannot drop table {parent} because other objects depend on it"),
+                )
+                .with_detail(format!(
+                    "a foreign key of table {child} depends on table {parent}"
+                ))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."),
+            });
         }
-        let mut order = Vec::with_capacity(given.len());
-        let mut emptied = vec![false; given.len()];
-        for _ in 0..given.len() {
-            let next = (0..given.len())
-                .find(|k| emptied.get(*k) == Some(&false) && waits.get(*k) == Some(&0));
-            let Some(next) = next else { break };
-            if let Some(done) = emptied.get_mut(next) {
-                *done = true;
-            }
-            order.push(next);
-            for parent in references.get(next).into_iter().flatten() {
-                if let Some(wait) = waits.get_mut(*parent) {
-                    *wait = wait.saturating_sub(1);
-                }
-            }
-        }
-        order.extend((0..given.len()).filter(|k| emptied.get(*k) == Some(&false)));
-        order
-            .into_iter()
-            .filter_map(|k| given.get(k).copied())
-            .collect()
+        Ok(())
     }
 
     /// Runs a utility statement's parts, all or none, and its notices and tag.
@@ -1844,15 +1859,33 @@ impl Executor {
         // wrap their work in one transaction.
         let own = self.block == Block::None
             && (utility.sql.len() > 1 || (self.committer.is_some() && !utility.sql.is_empty()));
+        let tables = self.tables_of(utility)?;
         if own {
             self.conn()?.execute("BEGIN").map_err(engine)?;
         }
-        let mut ran = Ok(());
-        for sql in self.emptying_order(utility) {
-            ran = self.change_schema(sql);
-            if ran.is_err() {
-                break;
+        let mut ran = if tables.is_empty() {
+            Ok(())
+        } else {
+            self.refuse_outside_keys(utility, &tables)
+        };
+        // Every key referencing a table of the list is then the list's own, so the rows go as 19's
+        // TRUNCATE and DROP TABLE take them: no key of theirs is checked or acted on
+        // (`ExecuteTruncate` fires no RI trigger), whatever the list's order or its keys' graph.
+        let keys = self.conn()?.foreign_keys_enabled();
+        let unkeyed = ran.is_ok() && !tables.is_empty();
+        if unkeyed {
+            self.conn()?.set_foreign_keys_enabled(false);
+        }
+        if ran.is_ok() {
+            for sql in &utility.sql {
+                ran = self.change_schema(sql);
+                if ran.is_err() {
+                    break;
+                }
             }
+        }
+        if unkeyed {
+            self.conn()?.set_foreign_keys_enabled(keys);
         }
         let keyed_index = match &utility.effect {
             Effect::Keyed(index) => Some(index.clone()),
@@ -4624,6 +4657,13 @@ fn retired_connection_error() -> PgError {
     )
 }
 
+/// `name` as pg-analysis's `quoted` wrote it: in double quotes, each one inside it doubled.
+fn unquoted(text: &str) -> Option<String> {
+    text.strip_prefix('"')?
+        .strip_suffix('"')
+        .map(|name| name.replace("\"\"", "\""))
+}
+
 fn map_utility_error(error: PgError, keyed_index: Option<&str>) -> PgError {
     match keyed_index {
         Some(index) if error.code == SqlState::new("23505") => PgError::error(
@@ -5771,9 +5811,8 @@ mod tests {
     /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's
     /// always are (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), each refusal
     /// `foreign_key_violation` (`23503`, src/backend/utils/errcodes.txt). The keys are made on the
-    /// engine's own connection: the PG layer of this tree refuses a key `0A000` until PG-W3A's
-    /// `ALTER TABLE ADD FOREIGN KEY` lands (and a DELETE of a referenced table `0A000` until its
-    /// actions do). Do: make `p` and `c` referencing it; in a session, add a row of `c` naming no
+    /// engine's own connection, before the session starts. Do: make `p` and `c` referencing it; in
+    /// a session, add a row of `c` naming no
     /// row of `p`. Expect: `23503`, nothing added. Do: add the row of `p`, then the row of `c`.
     /// Expect: both added.
     #[test]

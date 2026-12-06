@@ -619,7 +619,7 @@ impl Executor {
             match (what, node) {
                 (What::Optimizable, _) => {
                     self.take_snapshot()?;
-                    let generation = self.conn()?.schema_generation();
+                    let generation = self.schema_generation_now()?;
                     self.analyses.set(self.analyses.get().saturating_add(1));
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
@@ -630,8 +630,10 @@ impl Executor {
                     }
                     params.clone_from(&query.params);
                     // A Bind analyzes over the types analysis gave the parameters; this analysis
-                    // is that one only where the client gave them all.
-                    analyzed = (types == query.params.as_slice()).then(|| Analyzed {
+                    // is that one only where the client gave them all, and only while the schema
+                    // it read stood until it ended.
+                    let stood = self.schema_generation_now()? == generation;
+                    analyzed = (stood && types == query.params.as_slice()).then(|| Analyzed {
                         generation,
                         query: Rc::new(query),
                     });
@@ -961,6 +963,15 @@ impl Executor {
         }
     }
 
+    /// The connection's schema generation once it took up any schema another connection committed
+    /// (`AcceptInvalidationMessages`, which `RevalidateCachedQuery` runs before it trusts a kept
+    /// query tree): the schema an analysis or program made now is made against.
+    fn schema_generation_now(&self) -> Result<u64, PgError> {
+        let conn = self.conn()?;
+        conn.maybe_update_schema();
+        Ok(conn.schema_generation())
+    }
+
     /// A statement's analysis at the schema's generation now (`RevalidateCachedQuery`,
     /// plancache.c): the one kept while the schema stands, else one made again, whose result's
     /// columns must be the statement's, and kept in its place.
@@ -970,7 +981,7 @@ impl Executor {
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
     ) -> Result<Rc<Query>, PgError> {
-        let generation = self.conn()?.schema_generation();
+        let generation = self.schema_generation_now()?;
         if let Ok(kept) = prepared.analyzed.try_borrow()
             && let Some(kept) = kept.as_ref().filter(|kept| kept.generation == generation)
         {
@@ -991,7 +1002,9 @@ impl Executor {
             ));
         }
         let query = Rc::new(query);
-        if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
+        if self.schema_generation_now()? == generation
+            && let Ok(mut kept) = prepared.analyzed.try_borrow_mut()
+        {
             *kept = Some(Analyzed {
                 generation,
                 query: Rc::clone(&query),
@@ -1009,15 +1022,17 @@ impl Executor {
         home: &Rc<Prepared>,
         lowered: &Lowered,
     ) -> Result<(Statement, Keep), PgError> {
-        let conn = self.conn()?;
-        let generation = conn.schema_generation();
-        let (mut statement, held) = match home.take_compiled(&lowered.sql, generation) {
-            Some(kept) => kept,
+        let now = self.schema_generation_now()?;
+        let (mut statement, held, generation) = match home.take_compiled(&lowered.sql, now) {
+            Some((statement, held)) => (statement, held, now),
             None => {
                 self.compiles.set(self.compiles.get().saturating_add(1));
+                let conn = self.conn()?;
                 let statement = conn.prepare(&lowered.sql).map_err(engine)?;
                 let held = self.charge(compiled_bytes(&statement))?;
-                (statement, held)
+                // The schema the program was compiled against: `prepare` takes up one another
+                // connection committed since `now`.
+                (statement, held, conn.schema_generation())
             }
         };
         bind_lowered(&mut statement, lowered).map_err(engine)?;

@@ -387,7 +387,10 @@ fn a_prepared_statement_is_analyzed_once_per_schema() {
         Ok(vec!["0".to_owned()])
     );
     let parsed = session.analyses();
-    assert!(parsed >= 1, "the statement was analyzed");
+    assert_eq!(
+        parsed, 2,
+        "the Parse's analysis, which typed $1, and the first Bind's, which is kept"
+    );
     for k in 1..16 {
         assert_eq!(
             bind_execute(&mut session, "s", &[&k.to_string()]),
@@ -445,7 +448,7 @@ fn a_typed_parse_analysis_serves_every_bind() {
         None
     );
     let parsed = session.analyses();
-    assert!(parsed >= 1, "the Parse analyzed its statement");
+    assert_eq!(parsed, 1, "the Parse analyzed its statement once");
     for k in 0..16 {
         assert_eq!(
             bind_execute(&mut session, "s", &[&k.to_string()]),
@@ -594,4 +597,201 @@ fn a_compiled_program_is_charged_and_refused_where_there_is_no_room_53200() {
     assert_eq!(run(&mut session, "SELECT 1"), Vec::<String>::new());
     drop(session);
     assert_eq!(short.held(Use::Sessions), 0, "nothing held once it is gone");
+}
+
+/// The rows `table` holds, read on `conn`.
+fn count(conn: &Arc<Connection>, table: &str) -> Vec<Vec<Value>> {
+    conn.prepare(format!("SELECT count(*) FROM {table}"))
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+}
+
+/// T-PG.10.1 (REV-W2-4A P1 #1: a kept analysis holds only while the schema stands, as another
+/// session changes it too: `RevalidateCachedQuery` takes up invalidation messages before it
+/// trusts its query tree, src/backend/utils/cache/plancache.c). Do: Parse `SELECT v FROM t WHERE
+/// k = $1` (`v` int4), Bind and Execute it; on another connection change `v` to text; Bind it
+/// again. Expect: `10`, then `0A000` (`cached plan must not change result type`), never the old
+/// program's answer.
+#[test]
+fn another_sessions_change_of_a_result_columns_type_refuses_the_next_bind_0a000() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("retyped.db"));
+    let mut session = executor(&conn);
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    assert_eq!(
+        parse_typed(&mut session, "s", "SELECT v FROM t WHERE k = $1", &[23]),
+        None
+    );
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    other_session(&db)
+        .execute("ALTER TABLE t ALTER COLUMN v TO v text")
+        .unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Err("0A000".to_owned())
+    );
+}
+
+/// T-PG.10.1 (REV-W2-4A P1 #1, as above, for a column another session renames: the analysis made
+/// again finds no column of the name, `errorMissingColumn`, src/backend/parser/parse_relation.c).
+/// Do: Parse `SELECT v FROM t WHERE k = $1`, Bind and Execute it; on another connection rename
+/// `v` to `w`; Bind it again. Expect: `10`, then `42703`, never the old program's answer.
+#[test]
+fn another_sessions_rename_of_a_column_refuses_the_next_bind_42703() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_pg_engine(&dir.path().join("widened.db"));
+    let mut session = executor(&conn);
+    conn.execute("CREATE TABLE t (k integer primary key, v integer)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    assert_eq!(
+        parse_typed(&mut session, "s", "SELECT v FROM t WHERE k = $1", &[23]),
+        None
+    );
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Ok(vec!["10".to_owned()])
+    );
+    other_session(&db)
+        .execute("ALTER TABLE t RENAME COLUMN v TO w")
+        .unwrap();
+    assert_eq!(
+        bind_execute(&mut session, "s", &["1"]),
+        Err("42703".to_owned())
+    );
+}
+
+/// AC-PG.9.3 (REV-W2-4A P1 #2: TRUNCATE of a table a table outside its list references is
+/// refused `0A000`, `heap_truncate_check_FKs`, src/backend/catalog/heap.c; it fires no key's
+/// action). Do: make `p` and `c` referencing it `ON DELETE CASCADE`, a row in each, then
+/// `TRUNCATE p`. Expect: `0A000`, and both rows still there. Do: `TRUNCATE p, c`. Expect: both
+/// empty.
+#[test]
+fn truncate_of_a_table_an_unlisted_table_references_is_refused_0a000() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("truncate.db"));
+    conn.execute("CREATE TABLE p (id int4 primary key)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c (id int4 primary key, pid int4 references p(id) on delete cascade)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (10, 1)").unwrap();
+    let mut session = executor(&conn);
+    assert_eq!(run(&mut session, "TRUNCATE p"), vec!["0A000".to_owned()]);
+    assert_eq!(count(&conn, "p"), vec![vec![Value::from_i64(1)]]);
+    assert_eq!(
+        count(&conn, "c"),
+        vec![vec![Value::from_i64(1)]],
+        "no cascade"
+    );
+    assert_eq!(run(&mut session, "TRUNCATE p, c"), Vec::<String>::new());
+    assert_eq!(count(&conn, "p"), vec![vec![Value::from_i64(0)]]);
+    assert_eq!(count(&conn, "c"), vec![vec![Value::from_i64(0)]]);
+}
+
+/// AC-PG.9.3 (REV-W2-4A P1 #2: TRUNCATE empties a table whose key references itself `ON DELETE
+/// RESTRICT`, as 19's, which checks no row's key). Do: make `s` whose `up` references `s`
+/// `ON DELETE RESTRICT`, three rows each referencing the one before, then `TRUNCATE s`. Expect:
+/// no refusal, and `s` empty.
+#[test]
+fn truncate_empties_a_table_whose_restrict_key_references_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("self.db"));
+    conn.execute(
+        "CREATE TABLE s (id int4 primary key, up int4 references s(id) on delete restrict)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO s VALUES (1, NULL)").unwrap();
+    conn.execute("INSERT INTO s VALUES (2, 1)").unwrap();
+    conn.execute("INSERT INTO s VALUES (3, 2)").unwrap();
+    let mut session = executor(&conn);
+    assert_eq!(run(&mut session, "TRUNCATE s"), Vec::<String>::new());
+    assert_eq!(count(&conn, "s"), vec![vec![Value::from_i64(0)]]);
+}
+
+/// AC-PG.9.3 (REV-W2-4A P2 #1: a TRUNCATE's list empties as one whatever its keys' graph, a cycle
+/// under a parent of the list included: `ExecuteTruncate` checks no row's key). Do: make `p` with
+/// a row, and `a` and `b`, each referencing the other and `p`, with a row of each naming `p`'s;
+/// `TRUNCATE p, a, b`. Expect: no refusal, and all three empty. Do: the same with `a`'s and `b`'s
+/// rows naming each other too. Expect: the same.
+#[test]
+fn truncate_empties_a_parent_of_a_cycle_listed_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("cycle.db"));
+    for sql in [
+        "CREATE TABLE p (id int4 primary key)",
+        "CREATE TABLE a (id int4 primary key, pid int4 references p(id), bid int4 references b(id))",
+        "CREATE TABLE b (id int4 primary key, pid int4 references p(id), aid int4 references a(id))",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let mut session = executor(&conn);
+    let cycles = [
+        [
+            "INSERT INTO a VALUES (1, 1, NULL)",
+            "INSERT INTO b VALUES (1, 1, NULL)",
+            "",
+        ],
+        [
+            "INSERT INTO a VALUES (1, 1, NULL)",
+            "INSERT INTO b VALUES (1, 1, 1)",
+            "UPDATE a SET bid = 1",
+        ],
+    ];
+    for rows in cycles {
+        conn.execute("INSERT INTO p VALUES (1)").unwrap();
+        for sql in rows.into_iter().filter(|sql| !sql.is_empty()) {
+            conn.execute(sql).unwrap();
+        }
+        assert_eq!(run(&mut session, "TRUNCATE p, a, b"), Vec::<String>::new());
+        for table in ["p", "a", "b"] {
+            assert_eq!(
+                count(&conn, table),
+                vec![vec![Value::from_i64(0)]],
+                "{table}"
+            );
+        }
+    }
+}
+
+/// AC-PG.9.3 (REV-W2-4A P1 #2: DROP TABLE without CASCADE of a table another table's key
+/// references is refused `2BP01`, `reportDependentObjects`, src/backend/catalog/dependency.c;
+/// it deletes no row). Do: make `p` and `c` referencing it `ON DELETE CASCADE`, a row in each,
+/// then `DROP TABLE IF EXISTS p`. Expect: `2BP01`, both tables and rows still there. Do:
+/// `DROP TABLE IF EXISTS p, c`. Expect: no refusal.
+#[test]
+fn drop_of_a_table_an_unlisted_table_references_is_refused_2bp01() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("drop.db"));
+    conn.execute("CREATE TABLE p (id int4 primary key)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c (id int4 primary key, pid int4 references p(id) on delete cascade)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (10, 1)").unwrap();
+    let mut session = executor(&conn);
+    assert_eq!(
+        run(&mut session, "DROP TABLE IF EXISTS p"),
+        vec!["2BP01".to_owned()]
+    );
+    assert_eq!(count(&conn, "p"), vec![vec![Value::from_i64(1)]]);
+    assert_eq!(
+        count(&conn, "c"),
+        vec![vec![Value::from_i64(1)]],
+        "no cascade"
+    );
+    assert_eq!(
+        run(&mut session, "DROP TABLE IF EXISTS p, c"),
+        Vec::<String>::new()
+    );
 }
