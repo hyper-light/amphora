@@ -1155,7 +1155,7 @@ fn tcp_message(
             assert_eq!(peer.stream().config().unwrap().max_early_data_size, 0);
             let named = (peer.peer(), peer.role());
             let handshake = peer.stream().conn().unwrap().handshake_kind();
-            let mut received = peer.receive()?;
+            let mut received = peer.receive(until)?;
             let opened = (received.kind, received.class);
             let mut asked = vec![0u8; request.len()];
             received.read_exact(&mut asked).map_err(io_refused)?;
@@ -1168,9 +1168,7 @@ fn tcp_message(
             let mut peer = dialer.connect(at_dialer, socket, peer, until)?;
             assert!(!peer.stream().config().unwrap().enable_early_data);
             let handshake = peer.stream().conn().unwrap().handshake_kind();
-            let stream = peer.send(kind)?;
-            stream.write_all(request).map_err(io_refused)?;
-            stream.flush().map_err(io_refused)?;
+            let stream = peer.send(kind, request, until)?;
             let mut reply = vec![0u8; request.len()];
             stream.read_exact(&mut reply).map_err(io_refused)?;
             Ok((reply, handshake))
@@ -1287,11 +1285,12 @@ fn overlapping(
                 .map(|_| {
                     let (accepted, _) = socket.accept().unwrap();
                     let mut peer = listener.accept(members, accepted, until).unwrap();
-                    let mut received = peer.receive().unwrap();
+                    let mut received = peer.receive(until).unwrap();
                     let mut byte = [0u8; 1];
                     received.read_exact(&mut byte).unwrap();
                     received.write_all(&byte).unwrap();
                     received.flush().unwrap();
+                    drop(received);
                     peer
                 })
                 .collect();
@@ -1307,9 +1306,7 @@ fn overlapping(
             .map(|at| {
                 let socket = std::net::TcpStream::connect(address).unwrap();
                 let mut peer = dialer.connect(members, socket, 2, until).unwrap();
-                let stream = peer.send(Kind::Query).unwrap();
-                stream.write_all(&[at]).unwrap();
-                stream.flush().unwrap();
+                let stream = peer.send(Kind::Query, &[at], until).unwrap();
                 let mut byte = [0u8; 1];
                 stream.read_exact(&mut byte).unwrap();
                 assert_eq!(byte, [at]);
@@ -1411,11 +1408,12 @@ fn early_dial(
         let served = scope.spawn(|| {
             let (accepted, _) = socket.accept().unwrap();
             let mut peer = listener.accept(members, accepted, until).unwrap();
-            let mut received = peer.receive().unwrap();
+            let mut received = peer.receive(until).unwrap();
             let mut asked = vec![0u8; request.len()];
             received.read_exact(&mut asked).unwrap();
             received.write_all(&asked).unwrap();
             received.flush().unwrap();
+            drop(received);
             peer.stream().conn().unwrap().handshake_kind()
         });
         let socket = Recorded {
@@ -1428,6 +1426,9 @@ fn early_dial(
         let mut stream = hyper_tls::StreamOwned::new(conn, &mut *client, socket);
         stream
             .write_all(&Amphora::kind_code(Kind::Query).to_be_bytes())
+            .unwrap();
+        stream
+            .write_all(&u64::try_from(request.len()).unwrap().to_be_bytes())
             .unwrap();
         stream.write_all(request).unwrap();
         stream.flush().unwrap();
@@ -1558,6 +1559,141 @@ fn s14_5_4_the_tcp_fallback_holds_each_peer_to_the_directory() {
         Ok(((1, Role::Gateway), (Kind::Query, Class::Query), resumed))
     );
     assert_eq!(dialed, Ok((b"m".to_vec(), resumed)));
+}
+
+/// One TCP fallback connection from node 1, named `one_as` in node 2's directory, to node 2: node
+/// 1 runs `dial` on its side, node 2 runs `serve` on its, and node 1 holds its connection until
+/// node 2 is done. Returns what `serve` came to.
+fn tcp_connection<T: Send>(
+    one_as: Role,
+    serve: impl FnOnce(&mut quic::TcpPeer<network::Accepted>, Instant) -> T + Send,
+    dial: impl FnOnce(&mut quic::TcpPeer<network::Dialed>, Instant),
+) -> T {
+    let two = Two::new();
+    let (at_one, at_two) = (two.members(Role::Member), two.members(one_as));
+    let dialer = quic::tcp_dialer(&two.network(1)).unwrap();
+    let listener = quic::tcp_listener(&two.network(2)).unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(120);
+    std::thread::scope(|scope| {
+        let served = scope.spawn(|| {
+            let (accepted, _) = socket.accept().unwrap();
+            let mut peer = listener.accept(&at_two, accepted, until).unwrap();
+            serve(&mut peer, until)
+        });
+        let socket = std::net::TcpStream::connect(address).unwrap();
+        let mut peer = dialer.connect(&at_one, socket, 2, until).unwrap();
+        dial(&mut peer, until);
+        let served = served.join().unwrap();
+        drop(peer);
+        served
+    })
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R3 P3), do: node 1, a gateway in node 2's directory,
+/// sends a vote whose body is a whole query message, then a query. Expect: node 2 refuses the
+/// vote `AuthRefusal::RoleNotAuthorized` before a byte of its body is read, and everything after
+/// it `TcpRefusal::Closed`: neither the smuggled query nor the next is read as a message. Before
+/// it, the vote's body was read as the next message, a query.
+#[test]
+fn s14_5_4_a_tcp_fallback_connection_refuses_everything_after_a_refused_message() {
+    let mut smuggled = Amphora::kind_code(Kind::Query).to_be_bytes().to_vec();
+    smuggled.extend_from_slice(&1u64.to_be_bytes());
+    smuggled.push(b'q');
+    let served = tcp_connection(
+        Role::Gateway,
+        |peer, until| [(); 3].map(|()| peer.receive(until).map(|received| received.kind)),
+        |peer, until| {
+            peer.send(Kind::Vote, &smuggled, until).unwrap();
+            peer.send(Kind::Query, b"q", until).unwrap();
+        },
+    );
+    assert_eq!(
+        served,
+        [
+            Err(TcpRefusal::Auth(AuthRefusal::RoleNotAuthorized)),
+            Err(TcpRefusal::Closed),
+            Err(TcpRefusal::Closed),
+        ]
+    );
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R3 P3), do: node 1 sends an empty query, then a
+/// query's code with a length one past the query class's frame bound, then a query. Expect: the
+/// first served, its body empty; the second refused `TcpRefusal::TooLarge` with its length and
+/// the bound, before a byte of its body is read; the third `TcpRefusal::Closed`. Before it, a
+/// body was cut at the bound unannounced and the rest read as the next message.
+#[test]
+fn s14_5_4_a_tcp_fallback_message_past_its_frame_bound_is_refused_before_its_body() {
+    let bound = Amphora::frame_bound(Class::Query);
+    let served = tcp_connection(
+        Role::Member,
+        |peer, until| {
+            let first = peer.receive(until).map(|mut received| {
+                let mut body = Vec::new();
+                received.read_to_end(&mut body).unwrap();
+                (received.kind, body)
+            });
+            let rest = [(); 2].map(|()| peer.receive(until).map(|received| received.kind));
+            (first, rest)
+        },
+        |peer, until| {
+            let stream = peer.send(Kind::Query, b"", until).unwrap();
+            stream
+                .write_all(&Amphora::kind_code(Kind::Query).to_be_bytes())
+                .unwrap();
+            stream.write_all(&(bound + 1).to_be_bytes()).unwrap();
+            stream.flush().unwrap();
+            peer.send(Kind::Query, b"q", until).unwrap();
+        },
+    );
+    assert_eq!(
+        served,
+        (
+            Ok((Kind::Query, Vec::new())),
+            [
+                Err(TcpRefusal::TooLarge {
+                    length: bound + 1,
+                    bound
+                }),
+                Err(TcpRefusal::Closed),
+            ]
+        )
+    );
+}
+
+/// S14.5.4 over the TCP fallback (REV-P14-5-R3 P3), do: node 1 sends a query of `abc` and one of
+/// `def`; node 2 reads the first whole, then, on another connection, one byte of it before letting
+/// it go. Expect: read whole, the second is served with its body; let go unread, the second is
+/// refused `TcpRefusal::Closed`, the first's rest never read as a message.
+#[test]
+fn s14_5_4_a_tcp_fallback_message_let_go_unread_closes_its_connection() {
+    for whole in [true, false] {
+        let served = tcp_connection(
+            Role::Member,
+            |peer, until| {
+                let mut received = peer.receive(until).unwrap();
+                let mut body = vec![0u8; if whole { 3 } else { 1 }];
+                received.read_exact(&mut body).unwrap();
+                drop(received);
+                peer.receive(until).map(|mut received| {
+                    let mut body = Vec::new();
+                    received.read_to_end(&mut body).unwrap();
+                    (received.kind, body)
+                })
+            },
+            |peer, until| {
+                peer.send(Kind::Query, b"abc", until).unwrap();
+                peer.send(Kind::Query, b"def", until).unwrap();
+            },
+        );
+        if whole {
+            assert_eq!(served, Ok((Kind::Query, b"def".to_vec())));
+        } else {
+            assert_eq!(served, Err(TcpRefusal::Closed));
+        }
+    }
 }
 
 /// S14.5.4, do: a node the authority certified but node 2's directory does not name connects to

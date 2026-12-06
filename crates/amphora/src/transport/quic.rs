@@ -7,7 +7,8 @@
 //! Nothing here runs in an unreplicated node: it is types and pure functions until a replicated
 //! node builds an endpoint from them, so `--role all` makes no socket, thread or transport state.
 
-use super::network::{Accepted, CertificateDer, Credentials, Dialed, Dialer, Listener};
+use super::common::{Wire, remaining};
+use super::network::{Accepted, CertificateDer, Credentials, Dialed, Dialer, Listener, Mutual};
 use crate::database::replicated::MESSAGE_BYTES;
 use crate::replication::{COMMAND_BYTES, image_envelope};
 use hyper_transport::congestion::{BbrConfig, Congestion};
@@ -17,6 +18,7 @@ use hyper_transport::{
     Refusal,
 };
 use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
 use std::time::{Duration, Instant};
 
 /// A class of message between nodes, most urgent first (DISTRIBUTED.md item 14.5, P0 to P3):
@@ -314,6 +316,15 @@ pub enum TcpRefusal {
     /// A message opened with a code that names no kind ([`Amphora::kind_of`]).
     #[error("a message opened with kind code {0}, which names no kind")]
     UnknownKind(u16),
+    /// A message's body is longer than its class's frame bound ([`Amphora::frame_bound`]),
+    /// refused before a byte of it is read.
+    #[error("a message's body of {length} bytes is past its class's frame bound of {bound}")]
+    TooLarge { length: u64, bound: u64 },
+    /// The connection was left mid-message, by a refusal or a failure on it or by a body or an
+    /// answer left unfinished: what it holds next is no message's start, so nothing more is read
+    /// from it or written to it.
+    #[error("the TCP fallback's connection was left mid-message")]
+    Closed,
 }
 
 fn io_refusal(error: std::io::Error) -> TcpRefusal {
@@ -358,7 +369,12 @@ impl TcpListener {
             .accept(socket, until)
             .map_err(TcpRefusal::Connection)?;
         let (peer, role) = members.accepted(&stream)?;
-        Ok(TcpPeer { stream, peer, role })
+        Ok(TcpPeer {
+            stream,
+            peer,
+            role,
+            broken: false,
+        })
     }
 }
 
@@ -380,18 +396,25 @@ impl TcpDialer {
             .connect(socket, server, until)
             .map_err(TcpRefusal::Connection)?;
         let role = members.dialed(&stream, peer)?;
-        Ok(TcpPeer { stream, peer, role })
+        Ok(TcpPeer {
+            stream,
+            peer,
+            role,
+            broken: false,
+        })
     }
 }
 
 /// A TCP fallback connection to a peer the directory named at its handshake, with the role it
 /// gave it. A message opens with its kind's wire code ([`Amphora::kind_code`], two bytes
-/// big-endian, as QUIC's head carries it); its body follows, as long as its class's frame bound
-/// at most ([`Amphora::frame_bound`]).
+/// big-endian, as QUIC's head carries it) and its body's length (eight bytes big-endian), no more
+/// than its class's frame bound ([`Amphora::frame_bound`]); its body follows.
 pub struct TcpPeer<S> {
     stream: S,
     peer: PeerId,
     role: Role,
+    /// Whether the connection was left mid-message ([`TcpRefusal::Closed`]).
+    broken: bool,
 }
 
 impl<S> TcpPeer<S> {
@@ -411,54 +434,166 @@ impl<S> TcpPeer<S> {
     }
 }
 
-impl<S: std::io::Read + std::io::Write> TcpPeer<S> {
-    /// Opens a message of `kind` to the peer: the stream its body is written to and its answer
-    /// read from.
-    pub fn send(&mut self, kind: Kind) -> Result<&mut S, TcpRefusal> {
-        self.stream
-            .write_all(&Amphora::kind_code(kind).to_be_bytes())
-            .map_err(io_refusal)?;
+impl<C, F> TcpPeer<Mutual<C, F>>
+where
+    Mutual<C, F>: std::io::Read + std::io::Write,
+{
+    /// Sends a message of `kind` with `body` to the peer by `until`: the stream its answer is read
+    /// from, each read and write on it held to `until` as well. A connection left mid-message is
+    /// refused [`TcpRefusal::Closed`], and a failure leaves it so.
+    pub fn send(
+        &mut self,
+        kind: Kind,
+        body: &[u8],
+        until: Instant,
+    ) -> Result<&mut Mutual<C, F>, TcpRefusal> {
+        if self.broken {
+            return Err(TcpRefusal::Closed);
+        }
+        self.broken = true;
+        within(&mut self.stream, until)?;
+        // A length past u64's reads as its largest, which every class's bound refuses.
+        let length = u64::try_from(body.len()).unwrap_or(u64::MAX).to_be_bytes();
+        let code = Amphora::kind_code(kind).to_be_bytes();
+        for bytes in [code.as_slice(), length.as_slice(), body] {
+            self.stream.write_all(bytes).map_err(io_refusal)?;
+        }
+        self.stream.flush().map_err(io_refusal)?;
+        self.broken = false;
         Ok(&mut self.stream)
     }
 
-    /// The next message the peer opens, its kind authorized for the peer's role ([`authorize`])
-    /// before a byte of its body is read: a kind the role may not send is refused
-    /// [`AuthRefusal::RoleNotAuthorized`], as QUIC's receiver refuses it.
-    pub fn receive(&mut self) -> Result<Received<'_, S>, TcpRefusal> {
+    /// The next message the peer opens by `until`, its kind authorized for the peer's role
+    /// ([`authorize`]) and its length held to its class's frame bound before a byte of its body
+    /// is read: a kind the role may not send is refused [`AuthRefusal::RoleNotAuthorized`], as
+    /// QUIC's receiver refuses it, and a longer body [`TcpRefusal::TooLarge`]. A refusal or a
+    /// failure leaves the connection mid-message, as does the message's body or its answer left
+    /// unfinished: what comes next is refused [`TcpRefusal::Closed`], never read as a message.
+    pub fn receive(&mut self, until: Instant) -> Result<Received<'_, Mutual<C, F>>, TcpRefusal> {
+        if self.broken {
+            return Err(TcpRefusal::Closed);
+        }
+        self.broken = true;
+        within(&mut self.stream, until)?;
         let mut code = [0u8; 2];
         self.stream.read_exact(&mut code).map_err(io_refusal)?;
         let code = u16::from_be_bytes(code);
         let kind = Amphora::kind_of(code).ok_or(TcpRefusal::UnknownKind(code))?;
         let class = authorize(kind, self.role)?;
+        let mut length = [0u8; 8];
+        self.stream.read_exact(&mut length).map_err(io_refusal)?;
+        let length = u64::from_be_bytes(length);
+        let bound = Amphora::frame_bound(class);
+        if length > bound {
+            return Err(TcpRefusal::TooLarge { length, bound });
+        }
         Ok(Received {
             kind,
             class,
-            body: std::io::Read::take(&mut self.stream, Amphora::frame_bound(class)),
+            peer: self,
+            until,
+            unread: length,
+            failed: false,
         })
     }
 }
 
+/// Each read and write on `stream` held to `until`.
+fn within<C, F>(stream: &mut Mutual<C, F>, until: Instant) -> Result<(), TcpRefusal>
+where
+    Mutual<C, F>: std::io::Read + std::io::Write,
+{
+    let left = remaining(until).map_err(TcpRefusal::Connection)?;
+    stream.read_within(left).map_err(io_refusal)?;
+    stream.write_within(left).map_err(io_refusal)
+}
+
 /// A message a TCP fallback peer opened, authorized: its kind, the class it is served in, and
-/// its body, read up to its class's frame bound, with the stream it is answered on.
+/// its body, read to its length and no further, with the stream it is answered on, each read and
+/// write held to the deadline it was received by. Dropped with its body unread or after a failed
+/// read or write, it leaves its connection mid-message ([`TcpRefusal::Closed`]).
 pub struct Received<'a, S> {
     pub kind: Kind,
     pub class: Class,
-    body: std::io::Take<&'a mut S>,
+    peer: &'a mut TcpPeer<S>,
+    until: Instant,
+    unread: u64,
+    failed: bool,
 }
 
-impl<S: std::io::Read> std::io::Read for Received<'_, S> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.body.read(buf)
+impl<C, F> Received<'_, Mutual<C, F>>
+where
+    Mutual<C, F>: std::io::Read + std::io::Write,
+{
+    /// `result`, marking the message failed when it is an error other than an interruption.
+    fn noted<T>(&mut self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(error) = &result
+            && error.kind() != std::io::ErrorKind::Interrupted
+        {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn held(&mut self) -> std::io::Result<()> {
+        let left =
+            remaining(self.until).map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let left = self.noted(left)?;
+        let held = self.peer.stream.read_within(left);
+        self.noted(held)?;
+        let held = self.peer.stream.write_within(left);
+        self.noted(held)
     }
 }
 
-impl<S: std::io::Write> std::io::Write for Received<'_, S> {
+impl<C, F> std::io::Read for Received<'_, Mutual<C, F>>
+where
+    Mutual<C, F>: std::io::Read + std::io::Write,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let room = usize::try_from(self.unread)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let Some(buf) = buf.get_mut(..room) else {
+            return Ok(0);
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.held()?;
+        let read = self.peer.stream.read(buf);
+        let read = self.noted(read)?;
+        if read == 0 {
+            self.failed = true;
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.unread = self
+            .unread
+            .saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
+        Ok(read)
+    }
+}
+
+impl<C, F> std::io::Write for Received<'_, Mutual<C, F>>
+where
+    Mutual<C, F>: std::io::Read + std::io::Write,
+{
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.body.get_mut().write(buf)
+        self.held()?;
+        let written = self.peer.stream.write(buf);
+        self.noted(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.body.get_mut().flush()
+        self.held()?;
+        let flushed = self.peer.stream.flush();
+        self.noted(flushed)
+    }
+}
+
+impl<S> Drop for Received<'_, S> {
+    fn drop(&mut self) {
+        self.peer.broken = self.unread != 0 || self.failed;
     }
 }
 
@@ -779,12 +914,10 @@ mod tests {
         let ask = |dialing: &TcpDialer| -> Result<u8, TcpRefusal> {
             let socket = std::net::TcpStream::connect(address).unwrap();
             let mut peer = dialing.connect(&members, socket, 2, until())?;
-            let stream = peer.send(Kind::Query)?;
+            let stream = peer.send(Kind::Query, &[7], until())?;
             let io = |e: std::io::Error| {
                 TcpRefusal::Connection(amphora_api::Refusal::Unavailable(e.to_string()))
             };
-            stream.write_all(&[7]).map_err(io)?;
-            stream.flush().map_err(io)?;
             let mut byte = [0u8; 1];
             stream.read_exact(&mut byte).map_err(io)?;
             Ok(byte[0])
@@ -795,11 +928,12 @@ mod tests {
                     .map(|_| -> Result<PeerId, TcpRefusal> {
                         let (accepted, _) = socket.accept().unwrap();
                         let mut peer = listener.accept(&members, accepted, until())?;
-                        let mut received = peer.receive()?;
+                        let mut received = peer.receive(until())?;
                         let mut byte = [0u8; 1];
                         received.read_exact(&mut byte).unwrap();
                         received.write_all(&byte).unwrap();
                         received.flush().unwrap();
+                        drop(received);
                         Ok(peer.peer())
                     })
                     .collect::<Vec<_>>()
