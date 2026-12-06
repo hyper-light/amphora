@@ -1190,9 +1190,12 @@ impl DurableFlusher {
             ))
         })?;
         let mut list = shard.wakers.lock();
-        let undo = match list.iter().position(|(_, w)| w.will_wake(waker)) {
-            Some(at) => {
-                let entry = list.get_mut(at).ok_or(LimboError::IntegerOverflow)?;
+        let shared = list
+            .iter_mut()
+            .enumerate()
+            .find(|(_, (_, w))| w.will_wake(waker));
+        let undo = match shared {
+            Some((at, entry)) => {
                 let before = entry.0;
                 entry.0 = before.min(ts);
                 Undo::Restore { at, ts: before }
