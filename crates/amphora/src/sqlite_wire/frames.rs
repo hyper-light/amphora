@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use amphora_api::Refusal;
 use serde::Serialize;
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 
 use crate::memory::{Budget, Use};
 use crate::serve::SqlAnswer;
@@ -23,6 +24,10 @@ pub(crate) struct FrameReader {
     wanted: usize,
     /// The room the last read filled whole, doubled: what the next read offers.
     burst: usize,
+    /// Cumulative bytes read in the current uninterrupted chain of full reads.
+    chain: usize,
+    /// Whether the most recent `filled` call filled the burst room whole (more bytes still queued).
+    last_full: bool,
     peaks: Peaks,
     held: Held,
     max: usize,
@@ -65,6 +70,8 @@ impl FrameReader {
             taken: 0,
             wanted: LENGTH_BYTES,
             burst: LENGTH_BYTES,
+            chain: 0,
+            last_full: false,
             peaks: Peaks::default(),
             held: Held { budget, bytes: 0 },
             max,
@@ -131,8 +138,15 @@ impl FrameReader {
         self.buf.drain(..self.taken.min(self.buf.len()));
         self.taken = 0;
         let held = self.buf.len();
-        if held == 0 {
-            let keep = self.peaks.settle();
+        if held == 0 && !self.last_full {
+            let settled = self.peaks.settle();
+            // Keep one byte past the settled burst size so a steady-size burst produces a short
+            // read (`read < room`) without oscillating between `B` and `2*B`.
+            let keep = if settled > 0 {
+                settled.saturating_add(1).min(self.max.max(LENGTH_BYTES))
+            } else {
+                0
+            };
             self.burst = keep.max(LENGTH_BYTES).min(self.max.max(LENGTH_BYTES));
             self.buf.shrink_to(keep);
             if self.held.cover(self.buf.capacity()).is_err() {
@@ -176,12 +190,19 @@ impl FrameReader {
     pub(crate) fn filled(&mut self, room: usize, read: usize) {
         let held = self.buf.len().saturating_sub(room);
         self.buf.truncate(held.saturating_add(read));
-        self.peaks.saw(self.buf.len());
-        if read == room {
+        let cap = self.max.max(LENGTH_BYTES);
+        self.chain = self.chain.saturating_add(read).min(cap);
+        self.peaks.saw(self.buf.len().max(self.chain));
+        let filled_burst = read == room && self.buf.len() <= self.burst.saturating_mul(2);
+        self.last_full = filled_burst;
+        if filled_burst {
             self.burst = self
                 .burst
+                .max(self.buf.len().saturating_mul(2))
                 .max(room.saturating_mul(2))
-                .min(self.max.max(LENGTH_BYTES));
+                .min(cap);
+        } else {
+            self.chain = 0;
         }
     }
 }
@@ -241,6 +262,88 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.budget.give(Use::Sessions, self.bytes);
+    }
+}
+
+/// `SqlRequest::ExecRead` and `SqlRequest::ExecWrite` variant indices in postcard wire order
+/// (`crate::serve::SqlRequest` variants are append-only).
+const EXEC_READ_TAG: u8 = 4;
+const EXEC_WRITE_TAG: u8 = 5;
+
+/// A prepared-statement request decoded directly into a caller-reused parameter buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparedExec {
+    Read(u32),
+    Write(u32),
+}
+
+struct BoundedParamsInto<'a>(&'a mut Vec<amphora_api::Value>);
+
+impl<'de> DeserializeSeed<'de> for BoundedParamsInto<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct BoundedVisitor<'a>(&'a mut Vec<amphora_api::Value>);
+
+        impl<'de> Visitor<'de> for BoundedVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "at most {} parameters", amphora_api::TX_MAX)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                if seq.size_hint().is_some_and(|n| n > amphora_api::TX_MAX) {
+                    return Err(de::Error::custom("transport sequence exceeds bound"));
+                }
+                for _ in 0..amphora_api::TX_MAX {
+                    match seq.next_element()? {
+                        Some(value) => self.0.push(value),
+                        None => return Ok(()),
+                    }
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("transport sequence exceeds bound"));
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedVisitor(self.0))
+    }
+}
+
+/// Decodes a `SqlRequest::ExecRead` or `SqlRequest::ExecWrite` frame straight into `params`,
+/// reusing its backing allocation across frames in a burst while enforcing `amphora_api::TX_MAX`.
+/// Returns `None` for any other `SqlRequest` variant so the caller falls through to
+/// `postcard::from_bytes::<SqlRequest>`.
+pub(crate) fn decode_prepared_exec(
+    payload: &[u8],
+    params: &mut Vec<amphora_api::Value>,
+) -> Option<Result<PreparedExec, postcard::Error>> {
+    let (&tag, rest) = payload.split_first()?;
+    let is_read = match tag {
+        EXEC_READ_TAG => true,
+        EXEC_WRITE_TAG => false,
+        _ => return None,
+    };
+    params.clear();
+    let mut de = postcard::Deserializer::from_bytes(rest);
+    let parsed = (|| -> Result<u32, postcard::Error> {
+        let id = u32::deserialize(&mut de)?;
+        BoundedParamsInto(params).deserialize(&mut de)?;
+        Ok(id)
+    })();
+    match parsed {
+        Ok(id) => Some(Ok(if is_read {
+            PreparedExec::Read(id)
+        } else {
+            PreparedExec::Write(id)
+        })),
+        Err(err) => {
+            *params = Vec::new();
+            Some(Err(err))
+        }
     }
 }
 
@@ -420,6 +523,31 @@ impl FrameWriter {
     pub(crate) fn push<T: Serialize>(&mut self, value: &T) -> Result<usize, Refusal> {
         self.reserve(framed_size(value)?)?;
         self.encode(value)
+    }
+
+    /// Encodes a single-table `Tables` answer with zero columns and zero rows (a non-`RETURNING`
+    /// write reply) directly into `self.buf` with zero `Vec<Table>` allocation.
+    pub(crate) fn push_empty_table(
+        &mut self,
+        affected: u64,
+        last_insert_rowid: i64,
+    ) -> Result<(), Refusal> {
+        let rowid = zigzag(last_insert_rowid);
+        let payload = 4usize
+            .saturating_add(varint_len(affected))
+            .saturating_add(varint_len(rowid));
+        let frame = LENGTH_BYTES.saturating_add(payload);
+        self.reserve(frame)?;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
+        varint(&mut self.buf, TABLES);
+        varint(&mut self.buf, 1);
+        self.buf.push(0);
+        self.buf.push(0);
+        varint(&mut self.buf, affected);
+        varint(&mut self.buf, rowid);
+        let _ = self.seal(at)?;
+        Ok(())
     }
 
     /// Appends `refusal`'s answer as one frame, never refused for the budget: charged while the
@@ -1360,5 +1488,200 @@ mod tests {
             expected_miss.len()
         );
         assert_eq!(&miss_bytes[4..], expected_miss.as_slice());
+    }
+
+    /// W2C (`T-T1.3.1`, `AC-MB.1.2`): `decode_prepared_exec` matches `postcard::from_bytes` across
+    /// all 5 `Value` variants, reuses the caller's `Vec<Value>` with 0 reallocations across a
+    /// 64-frame burst, returns `None` for non-exec variants, and drops capacity to 0 on error or
+    /// `TX_MAX` overflow.
+    #[test]
+    fn decode_prepared_exec_matches_postcard_reuses_buffer_and_enforces_tx_max() {
+        use crate::serve::SqlRequest;
+
+        let cases = [
+            (
+                PreparedExec::Read(7),
+                SqlRequest::ExecRead {
+                    id: 7,
+                    params: vec![
+                        Value::Null,
+                        Value::Integer(-42),
+                        Value::Real(2.5),
+                        Value::Text("abc-λ".into()),
+                        Value::Blob(vec![0, 1, 255]),
+                    ],
+                },
+            ),
+            (
+                PreparedExec::Write(99),
+                SqlRequest::ExecWrite {
+                    id: 99,
+                    params: vec![Value::Integer(1), Value::Text("row".into())],
+                },
+            ),
+            (
+                PreparedExec::Read(0),
+                SqlRequest::ExecRead {
+                    id: 0,
+                    params: vec![],
+                },
+            ),
+        ];
+        let mut scratch = Vec::new();
+        for (want_exec, req) in cases {
+            let encoded = postcard::to_allocvec(&req).unwrap();
+            let got = decode_prepared_exec(&encoded, &mut scratch)
+                .expect("ExecRead/ExecWrite handled")
+                .unwrap();
+            assert_eq!(got, want_exec);
+            let want_params = match req {
+                SqlRequest::ExecRead { params, .. } | SqlRequest::ExecWrite { params, .. } => {
+                    params
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(scratch, want_params);
+        }
+
+        // Warm 64-frame ExecRead reuse: pointer and capacity stay invariant (0 reallocs).
+        let first_frame = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: 3,
+            params: vec![Value::Integer(1)],
+        })
+        .unwrap();
+        assert_eq!(
+            decode_prepared_exec(&first_frame, &mut scratch)
+                .unwrap()
+                .unwrap(),
+            PreparedExec::Read(3)
+        );
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+        for k in 2..=64i64 {
+            let frame = postcard::to_allocvec(&SqlRequest::ExecRead {
+                id: 3,
+                params: vec![Value::Integer(k)],
+            })
+            .unwrap();
+            assert_eq!(
+                decode_prepared_exec(&frame, &mut scratch).unwrap().unwrap(),
+                PreparedExec::Read(3)
+            );
+            assert_eq!(scratch, [Value::Integer(k)]);
+            assert_eq!(scratch.as_ptr(), ptr_before, "frame {k}: no realloc");
+            assert_eq!(scratch.capacity(), cap_before, "frame {k}: cap stable");
+        }
+
+        // Non-exec variants return None.
+        for other in [
+            SqlRequest::Hello {
+                oldest: 1,
+                newest: 4,
+            },
+            SqlRequest::ClosePrepared { id: 1 },
+            SqlRequest::Prepare {
+                sql: "SELECT 1".into(),
+            },
+        ] {
+            let encoded = postcard::to_allocvec(&other).unwrap();
+            assert!(decode_prepared_exec(&encoded, &mut scratch).is_none());
+        }
+
+        // TX_MAX + 1 elements rejected and scratch capacity dropped to 0.
+        let mut over = vec![EXEC_READ_TAG, 0];
+        varint(&mut over, u64::try_from(amphora_api::TX_MAX + 1).unwrap());
+        over.extend(std::iter::repeat_n(0u8, amphora_api::TX_MAX + 1));
+        assert!(decode_prepared_exec(&over, &mut scratch).unwrap().is_err());
+        assert_eq!(scratch.capacity(), 0);
+    }
+
+    /// W2C (`T-T1.3.1`): `FrameWriter::push_empty_table` matches postcard's encoding of a single
+    /// empty-columns/empty-rows `SqlAnswer::Tables` across edge `affected` and `last_insert_rowid`
+    /// values.
+    #[test]
+    fn push_empty_table_matches_postcard_across_bounds() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        for (affected, rowid) in [
+            (0u64, 0i64),
+            (1, 42),
+            (12345, -99),
+            (u64::MAX, i64::MIN),
+            (7, i64::MAX),
+        ] {
+            let mut writer = FrameWriter::new(Arc::clone(&budget));
+            writer.push_empty_table(affected, rowid).unwrap();
+            let expected = postcard::to_allocvec(&SqlAnswer::Tables(vec![Table {
+                columns: vec![],
+                rows: vec![],
+                affected,
+                last_insert_rowid: rowid,
+            }]))
+            .unwrap();
+            let bytes = writer.bytes();
+            assert_eq!(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
+                expected.len()
+            );
+            assert_eq!(&bytes[4..], expected.as_slice());
+        }
+    }
+
+    /// W2C (`AC-MB.1.1`, `T-T1.3.1`): fixed-size 64-frame pipelines grow `FrameReader` to read all
+    /// 64 frames in one `room()` call without getting trapped at 1 frame per read or oscillating
+    /// buffer capacity between `B` and `2*B`.
+    #[test]
+    fn a_reader_reaches_steady_single_read_on_fixed_size_pipelines_without_oscillating() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&budget));
+
+        let mut burst = Vec::new();
+        for k in 0..64u8 {
+            let payload = [k; 8];
+            burst.extend_from_slice(&8u32.to_le_bytes());
+            burst.extend_from_slice(&payload);
+        }
+
+        let feed_burst = |reader: &mut FrameReader| -> usize {
+            let mut off = 0usize;
+            let mut reads = 0usize;
+            let mut frames = 0usize;
+            while frames < 64 {
+                while let Next::Frame(_) = reader.next().unwrap() {
+                    frames += 1;
+                }
+                if frames == 64 {
+                    break;
+                }
+                let room = reader.room().unwrap();
+                let room_len = room.len();
+                let n = room_len.min(burst.len() - off);
+                room[..n].copy_from_slice(&burst[off..off + n]);
+                reader.filled(room_len, n);
+                off += n;
+                reads += 1;
+            }
+            reads
+        };
+
+        // Warmup bursts settle `Peaks` to `burst.len() + 1` (and allocate that settled capacity on
+        // the third burst's `room()` call).
+        assert!(feed_burst(&mut reader) >= 1);
+        assert!(feed_burst(&mut reader) >= 1);
+        assert_eq!(feed_burst(&mut reader), 1);
+        let cap_settled = reader.buf.capacity();
+        for round in 0..4 {
+            assert_eq!(
+                feed_burst(&mut reader),
+                1,
+                "round {round}: steady fixed-size pipeline must arrive in 1 read"
+            );
+            assert_eq!(
+                reader.buf.capacity(),
+                cap_settled,
+                "round {round}: capacity must not oscillate"
+            );
+        }
     }
 }
