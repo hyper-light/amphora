@@ -13,7 +13,7 @@
 
 use amphora_engine::storage::versioned::escrow_bamboo::{
     classify_escrow_update, BambooCoordinator, CommitDep, DepOutcome, EscrowDelta, EscrowSlot,
-    EscrowTable, Guard, Op, Retirement, TxnId,
+    EscrowTable, Guard, IntDomain, Op, Retirement, TxnId,
 };
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
@@ -617,7 +617,7 @@ fn escrow_table_claims_are_bounded_and_refused_past_capacity() {
     thread::scope(|s| {
         for claimant in 0..16i64 {
             let (table, claims, refused) = (&table, &claims, &refused);
-            s.spawn(move || match table.claim(claimant * 10) {
+            s.spawn(move || match table.claim(claimant * 10, IntDomain::Int8) {
                 Ok(id) => {
                     let slot = table.slot(id).unwrap();
                     assert_eq!(slot.committed(), claimant * 10);
@@ -658,7 +658,7 @@ fn params(values: &[i64]) -> impl Fn(NonZeroU32) -> Option<i64> + '_ {
 fn classify_where(sql: &str, column: &str, values: &[i64]) -> Option<EscrowDelta> {
     let (value, predicate) = parse_update(sql);
     let guards: Vec<Guard<'_>> = predicate.iter().map(Guard::Where).collect();
-    classify_escrow_update(column, &value, &guards, &params(values))
+    classify_escrow_update(column, "id", &value, &guards, &params(values))
 }
 
 /// The classifier recognizes commutative `col = col ± d` updates from parsed SQL, turns `WHERE`
@@ -675,7 +675,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(0),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -687,7 +689,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: 5,
             min_bound: None,
-            max_bound: Some(100)
+            max_bound: Some(100),
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -695,7 +699,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: 1,
             min_bound: None,
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
@@ -707,7 +713,9 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
         Some(EscrowDelta {
             delta: -3,
             min_bound: Some(11),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
 
@@ -715,19 +723,23 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
     let predicate = predicate.unwrap();
     let no_params = params(&[]);
     assert_eq!(
-        classify_escrow_update("bal", &value, &[Guard::Check(&predicate)], &no_params),
+        classify_escrow_update("bal", "id", &value, &[Guard::Check(&predicate)], &no_params),
         Some(EscrowDelta {
             delta: -10,
             min_bound: Some(0),
-            max_bound: None
+            max_bound: None,
+            where_min: None,
+            where_max: None,
         })
     );
     assert_eq!(
-        classify_escrow_update("bal", &value, &[Guard::Where(&predicate)], &no_params),
+        classify_escrow_update("bal", "id", &value, &[Guard::Where(&predicate)], &no_params),
         Some(EscrowDelta {
             delta: -10,
-            min_bound: Some(-10),
-            max_bound: None
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(-10),
+            where_max: None,
         })
     );
 
@@ -741,8 +753,10 @@ fn classifier_recognizes_commutative_updates_and_their_bounds() {
             key: vec![0x2a],
             col_idx: 1,
             delta: -10,
-            min_bound: Some(0),
-            max_bound: None
+            min_bound: None,
+            max_bound: None,
+            where_min: Some(0),
+            where_max: None,
         }
     );
 }

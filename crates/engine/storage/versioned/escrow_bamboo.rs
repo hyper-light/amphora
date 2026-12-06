@@ -32,15 +32,61 @@ pub struct EscrowSlot {
     committed: AtomicI64,
     floor: AtomicI64,
     ceil: AtomicI64,
+    /// The least and greatest value of the slot's [`IntDomain`]: written when the slot is made
+    /// or claimed ([`EscrowTable::claim`]), before its id is handed out.
+    least: AtomicI64,
+    greatest: AtomicI64,
+}
+
+/// The integers a column's type holds: an outcome outside them is an overflow (SQLSTATE
+/// `22003`, PostgreSQL 19 §8.1.1 "Integer Types"), not a bound's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntDomain {
+    /// PostgreSQL `int4` / `integer`: `i32::MIN..=i32::MAX`.
+    Int4,
+    /// PostgreSQL `int8` / `bigint`, and SQLite's `INTEGER`: `i64::MIN..=i64::MAX`.
+    Int8,
+}
+
+impl IntDomain {
+    /// The least and greatest value the type holds.
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            Self::Int4 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Self::Int8 => (i64::MIN, i64::MAX),
+        }
+    }
 }
 
 impl EscrowSlot {
     pub fn new(committed: i64) -> Self {
+        Self::holding(committed, IntDomain::Int8)
+    }
+
+    fn holding(committed: i64, domain: IntDomain) -> Self {
+        let (least, greatest) = domain.range();
         Self {
             committed: AtomicI64::new(committed),
             floor: AtomicI64::new(committed),
             ceil: AtomicI64::new(committed),
+            least: AtomicI64::new(least),
+            greatest: AtomicI64::new(greatest),
         }
+    }
+
+    /// A slot for a row's stored value of a `domain` column. A stored SQL `NULL` takes none
+    /// (`NULL + d` is `NULL`: the update runs as a read-modify-write); a column declared nullable
+    /// whose stored value is an integer takes one like any other. A stored value outside `domain`
+    /// is refused with [`LimboError::IntegerOverflow`].
+    pub fn seeded(stored: Option<i64>, domain: IntDomain) -> Result<Option<Self>, LimboError> {
+        let Some(committed) = stored else {
+            return Ok(None);
+        };
+        let (least, greatest) = domain.range();
+        if committed < least || committed > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
+        Ok(Some(Self::holding(committed, domain)))
     }
 
     /// The value every committed delta has been applied to.
@@ -59,7 +105,8 @@ impl EscrowSlot {
     }
 
     /// Reserves `delta`, admitted only when every outcome in which it commits stays inside
-    /// `[min_bound, max_bound]` and inside `i64`.
+    /// `[min_bound, max_bound]` and inside the slot's [`IntDomain`]: bounds tested once the new
+    /// value is computed, as a column `CHECK` is.
     ///
     /// The edge the delta moves (the floor for a withdrawal, the ceiling for a deposit) is tested
     /// and moved by one compare-exchange, so no later combination of commits and aborts can carry
@@ -68,14 +115,40 @@ impl EscrowSlot {
     /// them, so neither bound can be broken.
     ///
     /// Refusals: [`LimboError::Constraint`] for a bound, [`LimboError::IntegerOverflow`] for an
-    /// outcome outside `i64`, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
+    /// outcome outside the domain, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
     pub fn try_reserve(
         &self,
         delta: i64,
         min_bound: Option<i64>,
         max_bound: Option<i64>,
     ) -> Result<EscrowReservation<'_>, LimboError> {
-        if let (Some(min), Some(max)) = (min_bound, max_bound) {
+        self.reserve(EscrowDelta {
+            delta,
+            min_bound,
+            max_bound,
+            where_min: None,
+            where_max: None,
+        })
+    }
+
+    /// Reserves a classified update's delta: its `WHERE` bounds on the column as read before the
+    /// update are tested first, exactly, since the statement evaluates them before it computes
+    /// the new value (a row they rule out is unmatched, a [`LimboError::Constraint`], even where
+    /// the new value would overflow); then the domain and the bounds tested after, as
+    /// [`EscrowSlot::try_reserve`] tests them.
+    pub fn reserve(&self, d: EscrowDelta) -> Result<EscrowReservation<'_>, LimboError> {
+        let delta = d.delta;
+        // A `WHERE` bound is tested on the edge the delta moves, so a minimum holds only for a
+        // withdrawal and a maximum only for a deposit: one against the delta, or on a zero
+        // delta, lets opposite predicates both pass (G2 write skew).
+        if (d.where_min.is_some() && delta >= 0) || (d.where_max.is_some() && delta <= 0) {
+            return Err(LimboError::InvalidArgument(format!(
+                "escrow delta {delta} has a WHERE bound against its direction"
+            )));
+        }
+        let min = d.min_bound.into_iter().chain(d.where_min).max();
+        let max = d.max_bound.into_iter().chain(d.where_max).min();
+        if let (Some(min), Some(max)) = (min, max) {
             if min > max {
                 return Err(LimboError::InvalidArgument(format!(
                     "escrow bounds are empty: minimum {min} is above maximum {max}"
@@ -88,32 +161,52 @@ impl EscrowSlot {
         } else {
             (&self.ceil, &self.floor)
         };
+        let shift = i128::from(delta);
         let mut edge = moving.load(Ordering::Acquire);
         loop {
-            let moved = edge.checked_add(delta).ok_or(LimboError::IntegerOverflow)?;
-            let other = opposite
-                .load(Ordering::Acquire)
-                .checked_add(delta)
+            // Outcomes in `i128`, where no `i64` sum overflows: a `WHERE` bound is compared with
+            // the true outcome before the domain refuses it.
+            let moved = i128::from(edge)
+                .checked_add(shift)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let other = i128::from(opposite.load(Ordering::Acquire))
+                .checked_add(shift)
                 .ok_or(LimboError::IntegerOverflow)?;
             let (lowest, highest) = if withdrawal {
                 (moved, other)
             } else {
                 (other, moved)
             };
-            if let Some(min) = min_bound {
-                if lowest < min {
-                    return Err(LimboError::Constraint(format!(
-                        "escrow delta {delta} could leave {lowest}, below its minimum {min}"
-                    )));
-                }
+            let below = |bound: Option<i64>| bound.filter(|&min| lowest < i128::from(min));
+            let above = |bound: Option<i64>| bound.filter(|&max| highest > i128::from(max));
+            if let Some(min) = below(d.where_min) {
+                return Err(LimboError::Constraint(format!(
+                    "escrow delta {delta} could leave {lowest}, below its minimum {min}"
+                )));
             }
-            if let Some(max) = max_bound {
-                if highest > max {
-                    return Err(LimboError::Constraint(format!(
-                        "escrow delta {delta} could leave {highest}, above its maximum {max}"
-                    )));
-                }
+            if let Some(max) = above(d.where_max) {
+                return Err(LimboError::Constraint(format!(
+                    "escrow delta {delta} could leave {highest}, above its maximum {max}"
+                )));
             }
+            let (least, greatest) = (
+                self.least.load(Ordering::Acquire),
+                self.greatest.load(Ordering::Acquire),
+            );
+            if lowest < i128::from(least) || highest > i128::from(greatest) {
+                return Err(LimboError::IntegerOverflow);
+            }
+            if let Some(min) = below(d.min_bound) {
+                return Err(LimboError::Constraint(format!(
+                    "escrow delta {delta} could leave {lowest}, below its minimum {min}"
+                )));
+            }
+            if let Some(max) = above(d.max_bound) {
+                return Err(LimboError::Constraint(format!(
+                    "escrow delta {delta} could leave {highest}, above its maximum {max}"
+                )));
+            }
+            let moved = i64::try_from(moved).map_err(|_| LimboError::IntegerOverflow)?;
             match moving.compare_exchange_weak(edge, moved, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Ok(EscrowReservation { slot: self, delta }),
                 Err(current) => edge = current,
@@ -221,9 +314,14 @@ impl EscrowTable {
         }
     }
 
-    /// Claims the next free slot holding `initial`, or refuses with
+    /// Claims the next free slot holding `initial` of a `domain` column. Refuses with
+    /// [`LimboError::IntegerOverflow`] an `initial` outside `domain`, claiming nothing, and with
     /// [`LimboError::MemoryBudget`] when every slot is claimed.
-    pub fn claim(&self, initial: i64) -> Result<EscrowSlotId, LimboError> {
+    pub fn claim(&self, initial: i64, domain: IntDomain) -> Result<EscrowSlotId, LimboError> {
+        let (least, greatest) = domain.range();
+        if initial < least || initial > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
         let limit = self.slots.len();
         let mut index = self.claimed.load(Ordering::Acquire);
         loop {
@@ -244,6 +342,8 @@ impl EscrowTable {
         let slot = self.slots.get(index).ok_or_else(|| {
             LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
         })?;
+        slot.least.store(least, Ordering::Release);
+        slot.greatest.store(greatest, Ordering::Release);
         slot.committed.store(initial, Ordering::Release);
         slot.floor.store(initial, Ordering::Release);
         slot.ceil.store(initial, Ordering::Release);
@@ -293,16 +393,24 @@ pub enum Op {
         delta: i64,
         min_bound: Option<i64>,
         max_bound: Option<i64>,
+        where_min: Option<i64>,
+        where_max: Option<i64>,
     },
 }
 
 /// A commutative update recognized by [`classify_escrow_update`]: the delta and the bounds the
-/// column's new value must stay inside.
+/// column's new value must stay inside ([`EscrowSlot::reserve`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EscrowDelta {
     pub delta: i64,
+    /// Bounds tested once the new value is computed: a column `CHECK`, or a `WHERE` term that
+    /// computes the new value itself (`column + delta`), which overflows before it compares.
     pub min_bound: Option<i64>,
     pub max_bound: Option<i64>,
+    /// The `WHERE`'s bounds on the column as read before the update (`column >= k`), as bounds
+    /// on the new value: tested before the new value is, on the edge the delta moves alone.
+    pub where_min: Option<i64>,
+    pub where_max: Option<i64>,
 }
 
 impl EscrowDelta {
@@ -314,6 +422,8 @@ impl EscrowDelta {
             delta: self.delta,
             min_bound: self.min_bound,
             max_bound: self.max_bound,
+            where_min: self.where_min,
+            where_max: self.where_max,
         }
     }
 }
@@ -330,15 +440,28 @@ pub enum Guard<'e> {
 /// Recognizes `SET column = column + d` (or `d + column`, `column - d`) on an integer column, with
 /// `d` an integer literal or a bound parameter that `param` resolves, as a commutative delta.
 ///
-/// Every `AND` term of every guard must be either a bound on the column (`column [+-] k` compared
-/// by `>=`, `>`, `<=` or `<` with an integer, either side) or an equality on another column (the
-/// row's key); any other term returns `None`, and the update runs as a read-modify-write.
+/// Every `AND` term of every guard must be a bound on the column (`column` compared by `>=`, `>`,
+/// `<=` or `<` with an integer, either side; in the `WHERE`, `column [+-] d` with `d` the delta
+/// too), save one term of the `WHERE`: an equality of `key_column`, the primary key the caller
+/// looks the row up by, with an integer. Any other term (an equality of any other column, a
+/// second key equality, an equality in a `CHECK`: each a predicate the delta would never test;
+/// or a sum other than the outcome, which can overflow before it is compared) returns `None`, as
+/// do bounds no value meets and an update of the key column itself; the update then runs as a
+/// read-modify-write. So does a `WHERE` bound against the delta's direction (a floor on a
+/// deposit, a ceiling on a withdrawal, any bound on a zero delta): [`EscrowSlot::reserve`] moves
+/// only the edge the delta moves and reads the other unsynchronized, sound for a bound every
+/// reservation shares (a `CHECK`) but not for two statements' opposite predicates, whose
+/// reservations would both pass and together break both (G2 write skew).
 pub fn classify_escrow_update(
     column: &str,
+    key_column: &str,
     value: &Expr,
     guards: &[Guard<'_>],
     param: &dyn Fn(NonZeroU32) -> Option<i64>,
 ) -> Option<EscrowDelta> {
+    if column.eq_ignore_ascii_case(key_column) {
+        return None;
+    }
     let delta = match linear_in(column, value, param)? {
         Linear::Shifted(delta) => delta,
         Linear::Constant(_) => return None,
@@ -347,12 +470,15 @@ pub fn classify_escrow_update(
         delta,
         min_bound: None,
         max_bound: None,
+        where_min: None,
+        where_max: None,
     };
     let mut terms: Vec<&Expr> = Vec::new();
+    let mut key_seen = false;
     for guard in guards {
-        let (expr, shift) = match guard {
-            Guard::Where(expr) => (*expr, delta),
-            Guard::Check(expr) => (*expr, 0),
+        let (expr, shift, looks_up) = match guard {
+            Guard::Where(expr) => (*expr, delta, true),
+            Guard::Check(expr) => (*expr, 0, false),
         };
         terms.clear();
         terms.push(expr);
@@ -362,16 +488,36 @@ pub fn classify_escrow_update(
                     terms.push(lhs);
                     terms.push(rhs);
                 }
-                term => match bound_of(column, term, shift, param)? {
-                    Bound::Key => {}
-                    Bound::Min(min) => {
-                        found.min_bound = Some(found.min_bound.map_or(min, |held| held.max(min)));
+                term => match bound_of(column, key_column, term, shift, param)? {
+                    Bound::Key if looks_up && !key_seen => key_seen = true,
+                    Bound::Key => return None,
+                    Bound::Min { .. } if looks_up && delta >= 0 => return None,
+                    Bound::Max { .. } if looks_up && delta <= 0 => return None,
+                    Bound::Min { edge, bare } => {
+                        let held = if looks_up && bare {
+                            &mut found.where_min
+                        } else {
+                            &mut found.min_bound
+                        };
+                        *held = Some(held.map_or(edge, |held| held.max(edge)));
                     }
-                    Bound::Max(max) => {
-                        found.max_bound = Some(found.max_bound.map_or(max, |held| held.min(max)));
+                    Bound::Max { edge, bare } => {
+                        let held = if looks_up && bare {
+                            &mut found.where_max
+                        } else {
+                            &mut found.max_bound
+                        };
+                        *held = Some(held.map_or(edge, |held| held.min(edge)));
                     }
                 },
             }
+        }
+    }
+    let min = found.min_bound.into_iter().chain(found.where_min).max();
+    let max = found.max_bound.into_iter().chain(found.where_max).min();
+    if let (Some(min), Some(max)) = (min, max) {
+        if min > max {
+            return None;
         }
     }
     Some(found)
@@ -385,8 +531,16 @@ enum Linear {
 
 enum Bound {
     Key,
-    Min(i64),
-    Max(i64),
+    /// A floor on the new value; `bare`: the term reads the column alone, computing nothing.
+    Min {
+        edge: i64,
+        bare: bool,
+    },
+    /// A ceiling on the new value; `bare` as for `Min`.
+    Max {
+        edge: i64,
+        bare: bool,
+    },
 }
 
 fn unparenthesized(mut expr: &Expr) -> &Expr {
@@ -399,9 +553,11 @@ fn unparenthesized(mut expr: &Expr) -> &Expr {
     expr
 }
 
+/// Whether `expr` names `column` unqualified. A qualified name (`other.bal`) may name another
+/// table's column of the same name, so it never matches.
 fn names_column(column: &str, expr: &Expr) -> bool {
     let name: &Name = match expr {
-        Expr::Id(name) | Expr::Name(name) | Expr::Qualified(_, name) => name,
+        Expr::Id(name) | Expr::Name(name) => name,
         _ => return false,
     };
     name.as_str().eq_ignore_ascii_case(column)
@@ -458,9 +614,11 @@ fn linear_in(
 }
 
 /// A guard term's bound on the column's new value; `shift` is the delta when the term reads the
-/// column before the update. `None`: a term that is neither a bound nor a key equality.
+/// column before the update. `None`: a term that is neither a bound nor an equality of
+/// `key_column` with an integer.
 fn bound_of(
     column: &str,
+    key_column: &str,
     term: &Expr,
     shift: i64,
     param: &dyn Fn(NonZeroU32) -> Option<i64>,
@@ -470,12 +628,8 @@ fn bound_of(
     };
     let (lhs, rhs) = (unparenthesized(lhs), unparenthesized(rhs));
     if *op == Operator::Equals {
-        let other_column = |expr: &Expr| {
-            matches!(expr, Expr::Id(_) | Expr::Name(_) | Expr::Qualified(..))
-                && !names_column(column, expr)
-        };
-        let keyed = (other_column(lhs) && constant(rhs, param).is_some())
-            || (other_column(rhs) && constant(lhs, param).is_some());
+        let keyed = (names_column(key_column, lhs) && constant(rhs, param).is_some())
+            || (names_column(key_column, rhs) && constant(lhs, param).is_some());
         return if keyed { Some(Bound::Key) } else { None };
     }
     let (offset, limit, op) = match (
@@ -486,14 +640,27 @@ fn bound_of(
         (Linear::Constant(limit), Linear::Shifted(offset)) => (offset, limit, mirrored(*op)?),
         _ => return None,
     };
+    // `column + offset` overflows the column's type, an error (SQLSTATE `22003`), before it is
+    // compared; the slot tests only the outcome against the type, so only a term computing nothing
+    // or the outcome itself (`offset` the delta, the column read before the update) is a bound.
+    if offset != 0 && offset != shift {
+        return None;
+    }
     // `column + offset OP limit` with the column read before the update is
     // `new_value OP limit - offset + shift`, since `new_value = column + shift`.
     let edge = limit.checked_sub(offset)?.checked_add(shift)?;
+    let bare = offset == 0;
     match op {
-        Operator::GreaterEquals => Some(Bound::Min(edge)),
-        Operator::Greater => Some(Bound::Min(edge.checked_add(1)?)),
-        Operator::LessEquals => Some(Bound::Max(edge)),
-        Operator::Less => Some(Bound::Max(edge.checked_sub(1)?)),
+        Operator::GreaterEquals => Some(Bound::Min { edge, bare }),
+        Operator::Greater => Some(Bound::Min {
+            edge: edge.checked_add(1)?,
+            bare,
+        }),
+        Operator::LessEquals => Some(Bound::Max { edge, bare }),
+        Operator::Less => Some(Bound::Max {
+            edge: edge.checked_sub(1)?,
+            bare,
+        }),
         _ => None,
     }
 }

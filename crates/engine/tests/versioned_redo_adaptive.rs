@@ -4,9 +4,11 @@
 
 use amphora_engine::storage::versioned::{
     blink::{Comparator, Descender},
-    disk::{Disk, File, Simulated},
+    disk::{Disk, File, Files, Simulated},
     durable::Database,
+    io_ring::FaultStage,
     memory::{self, Capped},
+    page::PAGE_SIZE,
     pool::Room,
     redo::{
         self, adaptive_doubling_steps, adaptive_min_horizon, adaptive_next_step,
@@ -1113,5 +1115,137 @@ fn w4_c2b_hostile_lz4_corruption_bombs_and_bit_flips_fail_closed_corrupt() {
                 );
             }
         }
+    }
+}
+
+/// W2-3A: `preallocate_materialized` + `write_sync_in_place` on redo turn files (`Simulated` and
+/// real `Files`) preserves `MAGIC_V2` (`FLAG_RAW` and `FLAG_LZ4`) records across power cuts,
+/// injected sync failures, prior unflushed `write_at` writes, and directory reopen (`T-T1.3.1`).
+#[test]
+fn w2_3a_redo_preallocate_materialized_in_place_overwrite_and_power_cut_recovery() {
+    let page = memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE);
+    let page_u64 = u64::try_from(page).unwrap();
+
+    let build_v2_record = |ts: u64, key: &[u8], val: &[u8], compress: bool| -> Vec<u8> {
+        let mut raw = Vec::new();
+        redo::encode_op_into(
+            &mut raw,
+            &Op::Put {
+                tree: 0,
+                key: key.to_vec(),
+                value: val.to_vec(),
+            },
+        )
+        .unwrap();
+        let (frame, body) = if compress {
+            let lz4 = lz4_flex::block::compress(&raw);
+            assert!(lz4.len() < raw.len());
+            let f = PreparedFrame::prepare_lz4(raw.len(), &lz4, 1).unwrap();
+            (f, lz4)
+        } else {
+            let f = PreparedFrame::prepare_raw(&raw, 1).unwrap();
+            (f, raw)
+        };
+        let hdr = frame.stamp(ts);
+        let mut out = Vec::with_capacity(HEAD_V2 + body.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&body);
+        out
+    };
+
+    let rec1 = build_v2_record(1, b"k1", b"raw-payload-1", false);
+    let rec2 = build_v2_record(2, b"k2", &[b'Z'; 512], true);
+    let rec3 = build_v2_record(3, b"k3", b"raw-payload-3", false);
+
+    // Part A: `Simulated` redo lane with injected sync failure, prior `write_at`, and power cut.
+    {
+        let disk = Arc::new(Simulated::new(2026, 2).unwrap());
+        let redo0 = File::Redo { lane: 0, turn: 0 };
+        assert!(disk.file_sync_state(redo0).unwrap().metadata_dirty);
+
+        disk.preallocate_materialized(redo0, page_u64 * 2).unwrap();
+        assert!(!disk.file_sync_state(redo0).unwrap().metadata_dirty);
+        assert_eq!(disk.barrier_counts().full_metadata, 1);
+
+        // Write rec1 via non-sync `write_at`, then rec2 contiguously via `write_sync_in_place`:
+        // `has_prior_unflushed_writes` MUST trigger `WholeFileData` so rec1 survives power cut!
+        disk.write_at(redo0, 0, &rec1).unwrap();
+        assert!(
+            disk.file_sync_state(redo0)
+                .unwrap()
+                .has_prior_unflushed_writes
+        );
+        let off2 = u64::try_from(rec1.len()).unwrap();
+        disk.write_sync_in_place(redo0, off2, &rec2).unwrap();
+        assert_eq!(disk.barrier_counts().whole_file_data, 1);
+        assert_eq!(disk.barrier_counts().in_place_data_sync, 0);
+
+        // Now clean -> rec3 takes `InPlaceDataSync`.
+        let off3 = off2 + u64::try_from(rec2.len()).unwrap();
+        disk.write_sync_in_place(redo0, off3, &rec3).unwrap();
+        assert_eq!(disk.barrier_counts().in_place_data_sync, 1);
+
+        // Injected sync failure during an extending write keeps `metadata_dirty == true`.
+        disk.inject_fault_after(0, FaultStage::SyncBarrier);
+        assert!(disk
+            .write_sync_in_place(redo0, page_u64 * 2, &rec3)
+            .is_err());
+        assert!(disk.file_sync_state(redo0).unwrap().metadata_dirty);
+        disk.clear_fault();
+
+        disk.power_cut().unwrap();
+        let raw_after = read_raw_redo(&*disk, 0, 0);
+        let (decoded, consumed) = redo::decode_all(&raw_after).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(consumed, rec1.len() + rec2.len() + rec3.len());
+        assert_eq!(decoded[0].ts, 1);
+        assert_eq!(decoded[1].ts, 2);
+        assert_eq!(decoded[2].ts, 3);
+    }
+
+    // Part B: Real OS `Files` with `preallocate_materialized` + `write_sync_in_place` -> full
+    // `Database::open` recovery on reopened directory!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let redo0 = File::Redo { lane: 0, turn: 0 };
+        {
+            // Seed valid initial checkpoint metadata (ts = 0) before exercising raw redo
+            // materialization + in-place overwrite on `redo-0-0`.
+            let init_files = Arc::new(Files::open(dir.path(), 1).unwrap());
+            let init_db = Database::open(init_files, 128, 1, cmp).unwrap();
+            drop(init_db);
+
+            let files = Files::open(dir.path(), 1).unwrap();
+            files.preallocate_materialized(redo0, page_u64 * 2).unwrap();
+            let st = files.file_sync_state(redo0).unwrap();
+            assert!(!st.metadata_dirty);
+            assert_eq!(st.materialized_len, page_u64 * 2);
+            files.write_sync_in_place(redo0, 0, &rec1).unwrap();
+            files
+                .write_sync_in_place(redo0, u64::try_from(rec1.len()).unwrap(), &rec2)
+                .unwrap();
+            let counts = files.barrier_counts(redo0).unwrap();
+            assert_eq!(counts.total(), 3);
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(counts.full_metadata, 3);
+                assert_eq!(counts.in_place_data_sync, 0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert_eq!(counts.full_metadata, 1);
+                assert_eq!(counts.in_place_data_sync + counts.fallbacks, 2);
+            }
+        }
+        let reopened_files = Arc::new(Files::open(dir.path(), 1).unwrap());
+        let db = Database::open(reopened_files, 128, 1, cmp).unwrap();
+        let rows = read_all_rows(&db, 0);
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (b"k1".to_vec(), b"raw-payload-1".to_vec()),
+                (b"k2".to_vec(), vec![b'Z'; 512]),
+            ])
+        );
     }
 }

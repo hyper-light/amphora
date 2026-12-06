@@ -6,7 +6,7 @@
 //! src/backend/commands/vacuum.c). Every other clause of them refuses `0A000`.
 
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_catalog::{Kind, TypeError, column_type};
+use amphora_pg_catalog::{TypeError, column_type};
 use amphora_pg_parser::tree::{ColumnDef, Constraint, CreateStmt, Node, NodeId, Tree, Val};
 
 use crate::lower::quoted;
@@ -165,7 +165,7 @@ fn create_table(tree: &Tree, s: &CreateStmt, session: &Session<'_>) -> Result<Ut
             ));
         }
     }
-    if session.relations.relation(public, table).is_some() {
+    if session.relations.try_relation(public, table)?.is_some() {
         return Err(Error::new(
             sqlstate::DUPLICATE_TABLE,
             format!("relation \"{table}\" already exists"),
@@ -616,14 +616,7 @@ pub(crate) fn user_table(
     name: &str,
 ) -> Result<Option<u32>, Error> {
     let relations = session.relations;
-    let found = match schema {
-        Some(schema) => relations
-            .namespace(schema)
-            .and_then(|ns| relations.relation(ns, name)),
-        None => session
-            .path
-            .resolve(Kind::Relation, |ns| relations.relation(ns, name)),
-    };
+    let found = session.relation(schema, name)?;
     if let Some(oid) = found
         && let Some((namespace, _)) = relations.name(oid)
         && relations.namespace("public") != Some(namespace)

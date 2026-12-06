@@ -48,7 +48,7 @@ use super::epoch_slots::{
     EpochGuard, TreeSlotState, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED,
     STATUS_OPEN, STATUS_PENDING_BIT,
 };
-use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTable};
+use super::escrow_bamboo::{EscrowReservation, EscrowSlot, EscrowSlotId, EscrowTable, IntDomain};
 use super::hdcc_caracal::{HotKeyController, HotKeySketch};
 use super::memory::{self, ReclaimGuard, Source};
 use super::page::{self, Flags};
@@ -614,6 +614,9 @@ type WritingShard = CachePadded<Mutex<FxHashMap<u64, TreeWriting>>>;
 pub struct Clock {
     /// Every commit at or below it is published: snapshots begin here (writer-hot).
     visible: CachePadded<AtomicU64>,
+    /// Highest timestamp a serialized commit took, raised before its status reads committed and
+    /// so before `visible` moves to its batch: [`Clock::newest_committed`] misses none in between.
+    committed_floor: CachePadded<AtomicU64>,
     /// Highest commit timestamp known to be both published (`<= visible`) and durable on disk
     /// (reader-hot, isolated from writer-mutated `visible`).
     durable_visible: CachePadded<AtomicU64>,
@@ -2816,6 +2819,13 @@ struct Reads {
     /// Bitmask of `tree & 63` over all entries in `points` and `spans` for 1-instruction
     /// disjoint-tree pruning during validation.
     tree_mask: u64,
+    /// Bitmask of `tree & 63` over `whole_trees`: a negative prefilter only, since trees `1` and
+    /// `65` share a bit.
+    whole_mask: u64,
+    /// The trees a span from the least key to the greatest covers (`AC-NS.2.1`): exact
+    /// membership for [`Reads::whole`], so each kept read costs O(1) however many spans are kept.
+    /// Its capacity is charged with the reads' buffers ([`whole_set_bytes`]).
+    whole_trees: FxHashSet<u64>,
     /// True once `points` has been sorted by `(tree, t.tree.compare())` prior to validation.
     points_sorted: bool,
     /// Whether a read went unkept: the budget refused even the whole-tree span after the
@@ -2825,6 +2835,31 @@ struct Reads {
     /// The most reads held before a [`Reads::clear`] since the scratch last sampled it: the
     /// transaction's read-set size for the pooled buffers' EWMA contraction.
     used: usize,
+    /// Entries [`Reads::whole`] examined: its work, counted for its O(1) bound (`AC-NS.2.1`).
+    #[cfg(test)]
+    whole_probes: std::sync::atomic::AtomicU64,
+}
+
+/// A read [`Reads::keep`] keeps, borrowed: its keys are copied only once it is kept.
+enum Kept<'k> {
+    /// The lookup of one key.
+    Point(&'k [u8]),
+    /// The keys from `from` to `to`, both included (none: from the least, to the greatest).
+    Span {
+        from: Option<&'k [u8]>,
+        to: Option<&'k [u8]>,
+    },
+    /// The last kept span, of the same tree, grown to `end`: ahead (its `to`) or behind (its
+    /// `from`).
+    Join { ahead: bool, end: Option<&'k [u8]> },
+}
+
+/// The bytes a span read from `from` to `to` keeps.
+fn span_bytes(from: Option<&[u8]>, to: Option<&[u8]>) -> u64 {
+    let ends = from
+        .map_or(0, <[u8]>::len)
+        .saturating_add(to.map_or(0, <[u8]>::len));
+    u64::try_from(size_of::<Span>().saturating_add(ends)).unwrap_or(u64::MAX)
 }
 
 /// The keys of a tree from `from` to `to`, both included (none: from the least, to the greatest).
@@ -2834,36 +2869,124 @@ struct Span {
     to: Option<ReadKey>,
 }
 
+/// Bytes a `FxHashSet<u64>` of `capacity` holds: the buckets hashbrown gives that capacity
+/// ([`swiss_buckets`]), each a `u64` and one control byte, plus one SIMD group of trailing control
+/// bytes, 16 on SSE2, the widest (hashbrown `raw/mod.rs`, `Group::WIDTH`).
+fn whole_set_bytes(capacity: usize) -> u64 {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = swiss_buckets(capacity).unwrap_or(usize::MAX);
+    let bytes = buckets
+        .saturating_mul(size_of::<u64>().saturating_add(1))
+        .saturating_add(size_of::<u128>());
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
 impl Reads {
-    /// Whether the whole of tree `tree` is read: no narrower read of it needs keeping.
+    /// Whether the whole of tree `tree` is read: no narrower read of it needs keeping. O(1):
+    /// `whole_mask` rules most trees out in one instruction and `whole_trees` decides the rest.
+    #[inline]
     fn whole(&self, tree: u64) -> bool {
-        self.spans
-            .iter()
-            .any(|s| s.tree == tree && s.from.is_none() && s.to.is_none())
+        if (self.whole_mask & tree_bit(tree)) == 0 {
+            return false;
+        }
+        #[cfg(test)]
+        self.whole_probes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.whole_trees.contains(&tree)
+    }
+
+    /// Room in `whole_trees` for one more tree, taken before a read that makes a tree whole
+    /// changes anything, so a refusal leaves the reads as they were. The set's capacity is charged
+    /// as the points' and spans' capacity is: the span itself at its read, the buffers' slack when
+    /// the transaction ends ([`Reads::capacity_bytes`]).
+    fn reserve_whole(&mut self) -> Result<()> {
+        self.whole_trees
+            .try_reserve(1)
+            .map_err(|_| LimboError::OutOfMemory)
+    }
+
+    /// Records that a kept span covers the whole of `tree`, in room [`Reads::reserve_whole`] took.
+    fn note_whole(&mut self, tree: u64) {
+        self.whole_trees.insert(tree);
+        self.whole_mask |= tree_bit(tree);
+    }
+
+    /// Whether keeping `read` leaves a span of its tree from the least key to the greatest: a
+    /// scan of both ends, or a walk whose joined ends reach both.
+    fn makes_whole(&self, read: &Kept<'_>) -> bool {
+        match read {
+            Kept::Point(_) => false,
+            Kept::Span { from, to } => from.is_none() && to.is_none(),
+            Kept::Join { ahead, end } => {
+                end.is_none()
+                    && self.spans.last().is_some_and(|last| {
+                        if *ahead {
+                            last.from.is_none()
+                        } else {
+                            last.to.is_none()
+                        }
+                    })
+            }
+        }
+    }
+
+    fn add(&mut self, tree: u64, read: Kept<'_>) {
+        match read {
+            Kept::Point(key) => self.push_point(tree, key),
+            Kept::Span { from, to } => self.spans.push(Span {
+                tree,
+                from: from.map(ReadKey::from_slice),
+                to: to.map(ReadKey::from_slice),
+            }),
+            Kept::Join { ahead, end } => {
+                if let Some(last) = self.spans.last_mut() {
+                    let slot = if ahead { &mut last.to } else { &mut last.from };
+                    match (slot.as_mut(), end) {
+                        (Some(buf), Some(bytes)) => {
+                            buf.clear();
+                            buf.extend_from_slice(bytes);
+                        }
+                        (_, Some(bytes)) => *slot = Some(ReadKey::from_slice(bytes)),
+                        (_, None) => *slot = None,
+                    }
+                }
+            }
+        }
     }
 
     /// Keeps a read the budget lets it keep; past it, every read of `tree` becomes the whole tree
     /// (PostgreSQL's escalation of predicate locks to the relation: a superset of what was read,
     /// so a validation refuses at least what it would have). `bytes` charged via lock-free `payer`.
+    /// Room for a whole tree is taken before anything changes: a refusal changes nothing.
     fn keep(
         &mut self,
         payer: &mut CreditPayer<'_>,
         bytes: &mut u64,
         tree: u64,
         size: usize,
-        add: impl FnOnce(&mut Self),
+        read: Kept<'_>,
     ) -> Result<()> {
         if self.lost || self.whole(tree) {
             return Ok(());
         }
+        let whole = self.makes_whole(&read);
+        if whole {
+            self.reserve_whole()?;
+        }
         match payer.reserve("a transaction's reads", size) {
             Ok(n) => {
-                add(self);
+                self.add(tree, read);
                 self.tree_mask |= tree_bit(tree);
                 *bytes = bytes.saturating_add(n);
+                if whole {
+                    self.note_whole(tree);
+                }
                 Ok(())
             }
             Err(LimboError::MemoryBudget(_)) => {
+                self.reserve_whole()?;
                 let mut freed = 0u64;
                 self.points.retain(|(t, k)| {
                     if *t == tree {
@@ -2894,6 +3017,7 @@ impl Reads {
                 self.spans.push(whole);
                 self.tree_mask |= tree_bit(tree);
                 *bytes = bytes.saturating_add(n);
+                self.note_whole(tree);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -2925,14 +3049,18 @@ impl Reads {
             .max(self.points.len().saturating_add(self.spans.len()));
         self.points.clear();
         self.spans.clear();
+        self.whole_trees.clear();
         self.tree_mask = 0;
+        self.whole_mask = 0;
         self.points_sorted = false;
         self.lost = false;
     }
 
     /// Bytes the emptied buffers still hold.
     fn capacity_bytes(&self) -> u64 {
-        capacity_bytes(&self.points).saturating_add(capacity_bytes(&self.spans))
+        capacity_bytes(&self.points)
+            .saturating_add(capacity_bytes(&self.spans))
+            .saturating_add(whole_set_bytes(self.whole_trees.capacity()))
     }
 
     /// Whether these reads hold any point or span on `tree` (1-instruction bitmask check).
@@ -3054,12 +3182,7 @@ fn point_bytes(key: &[u8]) -> u64 {
 impl Span {
     /// The bytes a span read keeps.
     fn bytes(&self) -> u64 {
-        let ends = self
-            .from
-            .as_ref()
-            .map_or(0, ReadKey::len)
-            .saturating_add(self.to.as_ref().map_or(0, ReadKey::len));
-        u64::try_from(size_of::<Span>().saturating_add(ends)).unwrap_or(u64::MAX)
+        span_bytes(self.from.as_deref(), self.to.as_deref())
     }
 }
 
@@ -4426,6 +4549,7 @@ impl Txn {
                 && self.reads.used == 0
                 && self.reads.points.capacity() == 0
                 && self.reads.spans.capacity() == 0
+                && self.reads.whole_trees.capacity() == 0
                 && self.trees.is_empty()
                 && self.trees.capacity() == 0
                 && self.locked.is_empty()
@@ -4735,6 +4859,14 @@ impl Txn {
             update_scratch_ewma(&mut self.ewma_reads_len, used_reads);
             contract_emptied(&mut self.reads.points, self.ewma_reads_len);
             contract_emptied(&mut self.reads.spans, self.ewma_reads_len);
+            if u64::try_from(self.reads.whole_trees.capacity()).unwrap_or(u64::MAX)
+                > self
+                    .ewma_reads_len
+                    .saturating_mul(SCRATCH_HIGH_WATER_MULTIPLIER)
+                || memory::has_waiters()
+            {
+                self.reads.whole_trees = FxHashSet::default();
+            }
             contract_emptied(&mut self.trees, self.ewma_trees_len);
             let retained = self
                 .reads
@@ -5063,6 +5195,7 @@ impl Clock {
         let par_lane_shift = par_lane_count.trailing_zeros();
         Self {
             visible: CachePadded(AtomicU64::new(0)),
+            committed_floor: CachePadded(AtomicU64::new(0)),
             durable_visible: CachePadded(AtomicU64::new(0)),
             unflushed_external_ts: AtomicU64::new(0),
             durable_bounded: AtomicBool::new(false),
@@ -5997,10 +6130,13 @@ impl Clock {
                 .compare_exchange(seal_ts, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    /// The newest timestamp a commit holds: `visible`, or past it a commit of the parallel epoch
-    /// not yet sealed into it. Reads the lanes before `visible`, and a seal ([`Clock::seal_locked`])
-    /// publishes `visible` before it zeroes the lanes, so a lane read as zeroed by a seal is
-    /// followed by a `visible` that holds what the seal folded in: no commit is missed.
+    /// The newest timestamp a commit holds: `visible`; past it a commit of the parallel epoch not
+    /// yet sealed into it, or a serialized commit whose batch has not yet moved `visible`
+    /// (`committed_floor`, raised before its status reads committed). Reads the lanes before
+    /// `visible`, and a seal ([`Clock::seal_locked`]) publishes `visible` before it zeroes the
+    /// lanes, so a lane read as zeroed by a seal is followed by a `visible` that holds what the
+    /// seal folded in: no commit is missed. An upper bound, not an exact watermark: it may pass
+    /// `visible` by one where a commit's status write failed after `committed_floor` was raised.
     pub(crate) fn newest_committed(&self) -> Ts {
         let unsealed = self
             .par_lanes
@@ -6009,7 +6145,9 @@ impl Clock {
             .max()
             .unwrap_or(0);
         std::sync::atomic::fence(Ordering::SeqCst);
-        unsealed.max(self.visible.load(Ordering::SeqCst))
+        unsealed
+            .max(self.visible.load(Ordering::SeqCst))
+            .max(self.committed_floor.load(Ordering::Acquire))
     }
 
     /// Highest commit timestamp published on the parallel path (valid under
@@ -6339,7 +6477,9 @@ impl Clock {
         Ok(self.known_pinned(writer, &guard))
     }
 
-    /// Records a commit status word under the caller-held `Clock::publish` lock.
+    /// Records a commit status word under the caller-held `Clock::publish` lock, after raising
+    /// `committed_floor` to `ts`: whoever reads the status committed reads a
+    /// [`Clock::newest_committed`] that covers it, before `visible` moves to the batch.
     #[inline]
     fn mark_committed_status_raw(
         &self,
@@ -6347,6 +6487,7 @@ impl Clock {
         overflow: Option<&Arc<OverflowStates>>,
         ts: Ts,
     ) -> Result<()> {
+        self.committed_floor.fetch_max(ts, Ordering::Release);
         let raw = txn_id ^ TX;
         if let Some(overflow) = overflow {
             overflow.set_status(raw, ts)?;
@@ -8894,10 +9035,13 @@ impl VTree {
             lease: &mut txn.credit_lease,
             budget: cb,
         };
-        txn.reads
-            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.push_point(tree, key);
-            })?;
+        txn.reads.keep(
+            &mut payer,
+            &mut txn.read_bytes,
+            tree,
+            size,
+            Kept::Point(key),
+        )?;
         Ok(row)
     }
 
@@ -8923,23 +9067,22 @@ impl VTree {
         let to = if rows.len() < most {
             None
         } else {
-            rows.last().map(|(k, _)| ReadKey::from_slice(k))
+            rows.last().map(|(k, _)| k.as_slice())
         };
-        let span = Span {
-            tree: self.id,
-            from: from.map(ReadKey::from_slice),
-            to,
-        };
-        let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
+        let size =
+            usize::try_from(span_bytes(from, to)).map_err(|_| LimboError::IntegerOverflow)?;
         let cb = clock.budget.credit_budget();
         let mut payer = CreditPayer {
             lease: &mut txn.credit_lease,
             budget: cb,
         };
-        txn.reads
-            .keep(&mut payer, &mut txn.read_bytes, self.id, size, |r| {
-                r.spans.push(span);
-            })?;
+        txn.reads.keep(
+            &mut payer,
+            &mut txn.read_bytes,
+            self.id,
+            size,
+            Kept::Span { from, to },
+        )?;
         Ok(rows)
     }
 
@@ -11177,7 +11320,7 @@ impl Versioned {
     /// Retires each dropped tree no open snapshot reads any longer (its drop at or before the low
     /// watermark), then reclaims any retired slots whose `drop_epoch` has been passed by all
     /// active operation guards, dropping `TreeTable`'s `Arc<VTree>` outside all DDL locks.
-    fn reclaim_dropped_trees(&self) -> Result<()> {
+    pub(super) fn reclaim_dropped_trees(&self) -> Result<()> {
         {
             let _ddl = self.tree_ddl.lock();
             let mut pending = self.pending_drops.lock();
@@ -11667,10 +11810,12 @@ impl Versioned {
     }
 
     /// Whether a dropped tree waits for the snapshots older than its drop to close before its
-    /// slot retires: collection runs for it though no row has versions (`AC-NS.2.5`).
+    /// slot retires, or a retired slot waits for the operation epochs that may still read it:
+    /// collection runs for either though no row has versions (`AC-NS.2.5`).
     #[inline]
     pub(crate) fn has_pending_drops(&self) -> bool {
         self.pending_drop_count.load(Ordering::Acquire) > 0
+            || self.trees.pending_retired_count() > 0
     }
 
     /// What follows tree `id`'s drop once its record is durable: its writers forgotten, and each
@@ -12601,7 +12746,19 @@ impl Versioned {
                 txn.read_bytes = read_bytes;
                 (Reads::default(), 0)
             } else {
-                (reads, read_bytes)
+                // Validation reads the points and spans alone: the whole-tree set goes back to
+                // `txn`'s pooled reads, emptied, with its capacity's charge and this
+                // transaction's read count for the scratch's sizing, before the commit
+                // publishes; the kept commit is charged for the rest.
+                txn.reads.whole_trees = std::mem::take(&mut reads.whole_trees);
+                txn.reads.whole_trees.clear();
+                txn.reads.used = reads
+                    .used
+                    .max(reads.points.len().saturating_add(reads.spans.len()));
+                reads.whole_mask = 0;
+                let whole_bytes = whole_set_bytes(txn.reads.whole_trees.capacity()).min(read_bytes);
+                txn.read_bytes = whole_bytes;
+                (reads, read_bytes.saturating_sub(whole_bytes))
             }
         } else {
             (Reads::default(), 0)
@@ -13661,33 +13818,24 @@ impl Versioned {
             budget: cb,
         };
         if let Some((ahead, grown)) = joined {
-            return txn
-                .reads
-                .keep(&mut payer, &mut txn.read_bytes, tree, grown, |r| {
-                    if let Some(last) = r.spans.last_mut() {
-                        let slot = if ahead { &mut last.to } else { &mut last.from };
-                        let src = if ahead { to } else { from };
-                        match (slot.as_mut(), src) {
-                            (Some(buf), Some(bytes)) => {
-                                buf.clear();
-                                buf.extend_from_slice(bytes);
-                            }
-                            (_, Some(bytes)) => *slot = Some(ReadKey::from_slice(bytes)),
-                            (_, None) => *slot = None,
-                        }
-                    }
-                });
+            let end = if ahead { to } else { from };
+            return txn.reads.keep(
+                &mut payer,
+                &mut txn.read_bytes,
+                tree,
+                grown,
+                Kept::Join { ahead, end },
+            );
         }
-        let span = Span {
+        let size =
+            usize::try_from(span_bytes(from, to)).map_err(|_| LimboError::IntegerOverflow)?;
+        txn.reads.keep(
+            &mut payer,
+            &mut txn.read_bytes,
             tree,
-            from: from.map(ReadKey::from_slice),
-            to: to.map(ReadKey::from_slice),
-        };
-        let size = usize::try_from(span.bytes()).map_err(|_| LimboError::IntegerOverflow)?;
-        txn.reads
-            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.spans.push(span);
-            })
+            size,
+            Kept::Span { from, to },
+        )
     }
 
     /// Keeps, for `txn`'s commit's validation, that a point lookup read `key` in `tree`.
@@ -13702,10 +13850,13 @@ impl Versioned {
             lease: &mut txn.credit_lease,
             budget: cb,
         };
-        txn.reads
-            .keep(&mut payer, &mut txn.read_bytes, tree, size, |r| {
-                r.push_point(tree, key);
-            })
+        txn.reads.keep(
+            &mut payer,
+            &mut txn.read_bytes,
+            tree,
+            size,
+            Kept::Point(key),
+        )
     }
 
     /// Validates against commits in `recent` with `c.ts > pre.after_ts`, folding SSI `out_first`
@@ -14564,10 +14715,13 @@ impl Versioned {
             if let Some(subsumed) = txn.changed.get(sp.changed..restore_end) {
                 for (tree, key) in subsumed {
                     let size = size_of::<(u64, ReadKey)>().saturating_add(key.len());
-                    txn.reads
-                        .keep(&mut payer, &mut txn.read_bytes, *tree, size, |r| {
-                            r.push_point(*tree, key);
-                        })?;
+                    txn.reads.keep(
+                        &mut payer,
+                        &mut txn.read_bytes,
+                        *tree,
+                        size,
+                        Kept::Point(key),
+                    )?;
                 }
             }
         }
@@ -15163,7 +15317,7 @@ impl Versioned {
             return Err(LimboError::OutOfMemory);
         }
         key_buf.extend_from_slice(key);
-        let slot_id = match state.table.claim(initial) {
+        let slot_id = match state.table.claim(initial, IntDomain::Int8) {
             Ok(id) => id,
             Err(e) => {
                 drop(key_buf);
@@ -19717,6 +19871,35 @@ mod tests {
         assert_eq!(clock.published(), ts);
     }
 
+    /// AC-NS.2.1: a serialized commit is the newest committed from the moment its status reads
+    /// committed. Do: under the exclusive publish lock, record a transaction's status committed at
+    /// the next timestamp without moving `visible`, as a batch does before its last commit.
+    /// Expect: `newest_committed` returns that timestamp while `published` still reads the one
+    /// before; once `visible` moves, both agree.
+    #[test]
+    fn newest_committed_covers_a_commit_before_visible_moves_to_its_batch() {
+        let clock = Clock::new(1 << 20);
+        let mut txn = clock.begin().unwrap();
+        let (guard, last) = clock.lock_publish_exclusive();
+        let ts = last + 1;
+        clock
+            .mark_committed_status_raw(txn.id, txn.overflow.as_ref(), ts)
+            .unwrap();
+        assert_eq!(clock.published(), last, "visible has not moved");
+        assert_eq!(
+            clock.newest_committed(),
+            ts,
+            "a commit whose status reads committed is not missed"
+        );
+        clock.epoch_base.store(ts, Ordering::Release);
+        clock.visible.store(ts, Ordering::Release);
+        drop(guard);
+        assert_eq!(clock.published(), ts);
+        assert_eq!(clock.newest_committed(), ts);
+        txn.finalized = true;
+        let _ = clock.forget(&mut txn, false, true).unwrap();
+    }
+
     /// T-T1.3.1: a reserved `Op::EpochSeal` stays unsettled, holding `durable_visible` below its
     /// epoch, until it is written and settled.
     #[test]
@@ -20343,6 +20526,355 @@ mod tests {
             t.get(&v.pool, &mut d, &v.clock, &reader.snapshot(), b"k")
                 .unwrap(),
             Some(b"v0".to_vec())
+        );
+    }
+}
+
+#[cfg(test)]
+mod whole_tree_reads {
+    use super::*;
+
+    /// `AC-NS.2.5`: drop a tree while an operation epoch is held, so its slot retires but can't be
+    /// reclaimed yet; expect `has_pending_drops` true for the retired slot alone (collection must
+    /// still run for it), and false once the epoch ends and the slot is reclaimed.
+    #[test]
+    fn a_retired_slot_awaiting_its_epoch_is_a_pending_drop() {
+        let v = Versioned::new(64, 2, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        let epoch = v.clock.op_workers.enter_reclaim_epoch().unwrap();
+        v.drop_tree(1).unwrap();
+        assert_eq!(v.pending_drop_count.load(Ordering::Acquire), 0);
+        assert!(
+            v.trees.pending_retired_count() > 0,
+            "the held epoch keeps the slot"
+        );
+        assert!(
+            v.has_pending_drops(),
+            "a retired slot is still owed a collection"
+        );
+        drop(epoch);
+        v.reclaim_dropped_trees().unwrap();
+        assert_eq!(v.trees.pending_retired_count(), 0);
+        assert!(!v.has_pending_drops());
+    }
+
+    fn bytes_order() -> Versioned {
+        Versioned::new(4096, 66, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Precision)
+    }
+
+    fn precision() -> Rules {
+        Rules {
+            validation: Some(Validation::Precision),
+            waits: false,
+            follows: false,
+        }
+    }
+
+    /// `AC-NS.2.1`: read tree `3` whole, then empty the reads for reuse. Expect tree `3` no longer
+    /// whole (mask and set emptied, the set's room kept and counted in the buffers' bytes), a
+    /// narrow read of it kept again, and every byte the reads took given back once the
+    /// transaction ends.
+    #[test]
+    fn emptied_reads_forget_whole_trees_and_give_back_their_charge() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        let held = v.clock.budget().held();
+        let mut r = v.clock.begin().unwrap();
+        r.isolate(precision());
+        v.keep_read(&mut r, 3, None, None).unwrap();
+        assert!(r.reads.whole(3));
+        let room = r.reads.whole_trees.capacity();
+        assert!(room > 0);
+        r.reads.clear();
+        assert!(!r.reads.whole(3), "emptied reads hold no whole tree");
+        assert_eq!(r.reads.whole_mask, 0);
+        assert!(r.reads.whole_trees.is_empty());
+        assert_eq!(r.reads.whole_trees.capacity(), room, "room kept for reuse");
+        assert!(r.reads.capacity_bytes() >= whole_set_bytes(room));
+        v.keep_point(&mut r, 3, b"k").unwrap();
+        assert_eq!(
+            r.reads.points.len(),
+            1,
+            "a narrow read of tree 3 is kept again"
+        );
+        v.abort(r, &mut d).unwrap();
+        assert_eq!(
+            v.clock.budget().held(),
+            held,
+            "the reads' charge given back"
+        );
+    }
+
+    /// `AC-NS.2.1`: under SSI with a reader open, a transaction reads tree 3 whole, writes a row
+    /// and commits keeping its scratch, three rounds over one scratch. Expect the kept commit to
+    /// hold the whole-tree span but no whole-tree set (capacity 0), the scratch to keep the set
+    /// emptied with its room, and the budget's holding the same after each round once the reader
+    /// is gone and a later commit prunes what was kept for it.
+    #[test]
+    fn an_ssi_commit_pools_its_whole_tree_set_in_the_scratch_not_the_kept_commit() {
+        let _global = crate::storage::versioned::memory::test_global_memory_lock();
+        let v = Versioned::new(4096, 4, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Ssi);
+        let t = v.tree(0).unwrap();
+        let mut d = Descender::new();
+        let mut scratch = Some(TxnScratch::new(v.clock.budget()));
+        let mut held_after = Vec::new();
+        for _ in 0..3 {
+            let reader = v.clock.begin().unwrap();
+            let mut w = v.clock.begin_with_scratch(scratch.take().unwrap()).unwrap();
+            v.keep_read(&mut w, 3, None, None).unwrap();
+            assert!(w.reads.whole(3));
+            t.put(&v.pool, &mut d, &v.clock, &mut w, b"k", b"v")
+                .unwrap();
+            let (_, kept_scratch) = v
+                .commit_logged_returning_scratch(w, &mut d, |_| Ok(()), |_, _, ()| Ok(()))
+                .unwrap();
+            let kept_scratch = kept_scratch.unwrap();
+            assert!(
+                kept_scratch.reads.whole_trees.capacity() > 0,
+                "the whole-tree set's room went back to the scratch"
+            );
+            assert!(kept_scratch.reads.whole_trees.is_empty());
+            {
+                let recent = v.recent.read();
+                assert!(
+                    recent.iter().any(|c| !c.reads.spans.is_empty()),
+                    "the whole-tree span kept for the reader"
+                );
+                assert!(recent.iter().all(|c| c.reads.whole_trees.capacity() == 0));
+            }
+            v.abort(reader, &mut d).unwrap();
+            let mut later = v.clock.begin().unwrap();
+            t.put(&v.pool, &mut d, &v.clock, &mut later, b"j", b"v")
+                .unwrap();
+            v.commit(later, &mut d).unwrap();
+            v.collect(&mut d).unwrap();
+            held_after.push(v.clock.budget().held());
+            scratch = Some(kept_scratch);
+        }
+        assert!(
+            held_after.windows(2).all(|w| w[0] == w[1]),
+            "the budget's holding drifted: {held_after:?}"
+        );
+        let with_scratch = v.clock.budget().held();
+        drop(scratch);
+        assert!(v.clock.budget().held() <= with_scratch);
+    }
+
+    /// `AC-NS.2.1`: a walk kept as a span from the least key to `m`, then one from `m` to the
+    /// greatest. Expect the two joined into one span of the whole tree, the tree whole, and a
+    /// later point read of it not kept.
+    #[test]
+    fn two_partial_spans_joined_to_both_ends_read_the_whole_tree() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        let mut r = v.clock.begin().unwrap();
+        r.isolate(precision());
+        v.keep_read(&mut r, 3, None, Some(b"m")).unwrap();
+        assert!(!r.reads.whole(3), "half a tree is not the whole");
+        v.keep_read(&mut r, 3, Some(b"m"), None).unwrap();
+        assert!(r.reads.whole(3));
+        assert_eq!(r.reads.spans.len(), 1, "the walk joined into one span");
+        assert!(r
+            .reads
+            .spans
+            .iter()
+            .all(|s| s.tree == 3 && s.from.is_none() && s.to.is_none()));
+        v.keep_point(&mut r, 3, b"z").unwrap();
+        assert!(r.reads.points.is_empty(), "the whole tree stands for it");
+        v.abort(r, &mut d).unwrap();
+    }
+
+    /// `AC-NS.2.1`: tree `65` read whole, then tree `1` (sharing its mask bit) read row by row
+    /// past the budget. Expect tree `1` escalated to its own whole span beside tree `65`'s, both
+    /// whole, no point of tree `1` left and no read lost.
+    #[test]
+    fn escalating_tree_1_beside_whole_tree_65_keeps_both_whole() {
+        let v = Versioned::new(4096, 66, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .unwrap()
+            .with_validation(Validation::Precision)
+            .with_budget(64 * 1024);
+        let mut d = Descender::new();
+        let mut r = v.clock.begin().unwrap();
+        r.isolate(precision());
+        v.keep_read(&mut r, 65, None, None).unwrap();
+        let point = point_bytes(&[0, 0]);
+        let room = v.clock.budget().limit() - v.clock.budget().held();
+        let filler_rows = usize::try_from((room - 8 * point) / point).unwrap();
+        let filler = v
+            .clock
+            .budget
+            .reserve("test filler", filler_rows * usize::try_from(point).unwrap())
+            .unwrap();
+        for k in 0..4096u16 {
+            v.keep_point(&mut r, 1, &k.to_be_bytes()).unwrap();
+        }
+        v.clock.budget.release(filler);
+        assert!(r.reads.whole(1), "tree 1 escalated");
+        assert!(r.reads.whole(65), "tree 65 still whole");
+        assert!(r.reads.points.iter().all(|(t, _)| *t != 1));
+        let whole_spans: Vec<u64> = r
+            .reads
+            .spans
+            .iter()
+            .filter(|s| s.from.is_none() && s.to.is_none())
+            .map(|s| s.tree)
+            .collect();
+        assert_eq!(whole_spans, vec![65, 1]);
+        assert!(!r.reads.lost);
+        v.abort(r, &mut d).unwrap();
+    }
+
+    /// `AC-NS.2.1`: mark trees `65, 129, …` (each `1 + 64k`, all sharing tree `1`'s `tree & 63`
+    /// bit) whole, expect tree `1` still read narrowly, each of its kept reads probed at most
+    /// once whether 4 or 16,384 colliding trees are whole, and every one of its reads kept.
+    #[test]
+    fn a_tree_read_whole_never_stands_for_one_sharing_its_bit_and_costs_one_probe() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        for colliding in [4u64, 64, 1024, 16_384] {
+            let mut r = v.clock.begin().unwrap();
+            r.isolate(precision());
+            for k in 1..=colliding {
+                v.keep_read(&mut r, 1 + 64 * k, None, None).unwrap();
+            }
+            assert!(r.reads.whole(65), "tree 65 was read whole");
+            assert!(r.reads.whole(1 + 64 * colliding));
+            assert!(!r.reads.whole(1), "tree 1 shares 65's bit, not its read");
+            let before = r
+                .reads
+                .whole_probes
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let reads = 1_000u64;
+            for i in 0..reads {
+                v.keep_point(&mut r, 1, &i.to_be_bytes()).unwrap();
+            }
+            assert_eq!(
+                r.reads
+                    .whole_probes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    - before,
+                reads,
+                "one probe per kept read with {colliding} colliding trees whole"
+            );
+            let kept = r.reads.points.iter().filter(|(t, _)| *t == 1).count();
+            assert_eq!(kept, 1_000, "every read of tree 1 kept");
+            v.abort(r, &mut d).unwrap();
+        }
+    }
+
+    /// `AC-NS.2.1`: an index build's interleaved walk (a source-table row span, then an index
+    /// probe span, a million times) keeps each read with at most one probe of the whole-tree
+    /// set, never a pass over the spans already kept (the quadratic stall of `pgbench -i`).
+    #[test]
+    fn a_million_interleaved_spans_cost_at_most_one_probe_each() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        let mut r = v.clock.begin().unwrap();
+        r.isolate(precision());
+        let rows = 1_000_000u64;
+        for i in 0..rows {
+            let from = i.to_be_bytes();
+            let to = (i + 1).to_be_bytes();
+            v.keep_read(&mut r, 0, Some(&from), Some(&to)).unwrap();
+            v.keep_read(&mut r, 1, Some(&to), Some(&to)).unwrap();
+        }
+        assert!(
+            r.reads
+                .whole_probes
+                .load(std::sync::atomic::Ordering::Relaxed)
+                <= 2 * rows,
+            "at most one probe per kept read: {}",
+            r.reads
+                .whole_probes
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(!r.reads.lost, "every read stands for what was read");
+        v.abort(r, &mut d).unwrap();
+    }
+
+    /// `AC-NS.2.1`: tree `65` read whole and tree `1` read at one key; another transaction's
+    /// commit changes that key; expect the reader's commit refused (the colliding whole read never
+    /// absorbs tree `1`'s), and a disjoint change to tree `65`'s neighbour committing alone.
+    #[test]
+    fn a_whole_read_of_tree_65_keeps_validation_of_tree_1() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        let t1 = v.tree(1).unwrap();
+        let t0 = v.tree(0).unwrap();
+        {
+            let mut tx = v.clock.begin().unwrap();
+            t1.put(&v.pool, &mut d, &v.clock, &mut tx, b"k1", b"v0")
+                .unwrap();
+            v.commit(tx, &mut d).unwrap();
+        }
+        let mut r = v.clock.begin().unwrap();
+        r.isolate(precision());
+        v.keep_read(&mut r, 65, None, None).unwrap();
+        assert!(t1
+            .read(&v.pool, &mut d, &v.clock, &mut r, b"k1")
+            .unwrap()
+            .is_some());
+        let mut w = v.clock.begin().unwrap();
+        t1.put(&v.pool, &mut d, &v.clock, &mut w, b"k1", b"v1")
+            .unwrap();
+        v.commit(w, &mut d).unwrap();
+        t0.put(&v.pool, &mut d, &v.clock, &mut r, b"x", b"y")
+            .unwrap();
+        let got = v.commit(r, &mut d);
+        assert!(
+            matches!(got, Err(LimboError::SerializationFailure)),
+            "tree 1's read conflict must survive tree 65's whole read: {got:?}"
+        );
+    }
+
+    /// `AC-NS.2.1`: an index build (`validate_fully`) reads its source table whole; a concurrent
+    /// commit adds a row to it; expect the build's commit refused.
+    #[test]
+    fn an_index_build_reading_its_table_whole_is_refused_beside_a_new_row() {
+        let v = bytes_order();
+        let mut d = Descender::new();
+        let source = v.tree(1).unwrap();
+        let index = v.tree(2).unwrap();
+        {
+            let mut tx = v.clock.begin().unwrap();
+            for i in 0u64..64 {
+                source
+                    .put(&v.pool, &mut d, &v.clock, &mut tx, &i.to_be_bytes(), b"v")
+                    .unwrap();
+            }
+            v.commit(tx, &mut d).unwrap();
+        }
+        let mut build = v.clock.begin().unwrap();
+        build.isolate(Rules {
+            validation: Some(Validation::Snapshot),
+            waits: false,
+            follows: false,
+        });
+        build.validate_fully();
+        v.keep_read(&mut build, 1, None, None).unwrap();
+        assert!(build.reads.whole(1));
+        let mut w = v.clock.begin().unwrap();
+        source
+            .put(
+                &v.pool,
+                &mut d,
+                &v.clock,
+                &mut w,
+                &99u64.to_be_bytes(),
+                b"new",
+            )
+            .unwrap();
+        v.commit(w, &mut d).unwrap();
+        index
+            .put(&v.pool, &mut d, &v.clock, &mut build, b"ix", b"")
+            .unwrap();
+        let got = v.commit(build, &mut d);
+        assert!(
+            matches!(got, Err(LimboError::SerializationFailure)),
+            "a build that read its table whole must see the concurrent row: {got:?}"
         );
     }
 }

@@ -3,7 +3,6 @@
 //! inner and left joins of these) with WHERE, GROUP BY, ORDER BY and LIMIT, UPDATE of a column, INSERT of a VALUES row,
 //! and INSERT of a SELECT from one generate_series. Every other clause refuses `0A000`.
 
-use amphora_pg_catalog::Kind;
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::tree::{LockStrength, LockWait, Node, NodeId, SelectStmt, Tree, Val};
 
@@ -918,16 +917,11 @@ impl Analysis<'_> {
             return Err(Error::unsupported(&format!("a name in database {catalog}")).at(*location));
         }
         let relations = self.session.relations;
-        let found = match schemaname {
-            Some(schema) => relations
-                .namespace(schema)
-                .and_then(|ns| relations.relation(ns, relname)),
-            None => self
-                .session
-                .path
-                .resolve(Kind::Relation, |ns| relations.relation(ns, relname)),
-        };
-        let Some(oid) = found else {
+        let Some(oid) = self
+            .session
+            .relation(schemaname.as_deref(), relname)
+            .map_err(|e| e.at(*location))?
+        else {
             let name = schemaname
                 .as_ref()
                 .map_or_else(|| relname.clone(), |s| format!("{s}.{relname}"));

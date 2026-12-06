@@ -235,6 +235,20 @@ a commit is durable when a flush that began after its record was appended ends, 
 flusher works today (store.md, decisions 2 and 8). Uncommitted changes are never logged and never
 written to the data file (decision 7), so recovery redoes and never undoes.
 
+An async caller waits for its commit with a waker (`Database::register_durable_waker`). The
+registration first raises the flush the flusher owes to the commit, then adds the waker to its
+shard (or lowers the timestamp of an entry whose waker it shares). Under the shard's lock it
+re-checks the durable watermark and the redo log's health. Only `Ok(false)` leaves the waker
+registered, to be woken by the flush that covers the commit or by a failed flush. `Ok(true)` (the
+commit became durable meanwhile) and `Err` (a flush failed) take back what the call added, so a
+caller that does not wait never pins a waker (`T-T1.3.1`,
+`a_registration_whose_recheck_finds_its_commit_durable_leaves_no_waker`). The registration's
+publish and the wake's scan each follow a `SeqCst` fence (Dekker), and every advance of the
+durable watermark wakes the waiters it satisfies: one on a committing or syncing thread wakes them
+itself (`Database::advance_durable_and_wake`), and the flusher re-checks the watermark and the
+error flag after it marks itself asleep, so a flush that lands between its last wake and its sleep
+leaves no waiter parked (`a_flush_while_the_flusher_is_between_wake_and_sleep_wakes_a_blocking_waiter`).
+
 **Why.** Logging rows instead of pages cuts the log by what a page is to a row (4 KiB against the
 ~600 bytes of an `items` row, and far more for index entries), and logging at commit means aborted
 work costs no I/O.
@@ -402,7 +416,17 @@ versions and their heads, each transaction's write and read records, the commits
 validation) is charged to one budget, reserved before anything changes and refused past it with a
 typed `MemoryBudget`, the change refused whole. Commits are kept for validation only while a
 transaction begun before them is open: a read-only snapshot never validates. A transaction's reads
-that the budget can't take become its whole tree, one span. The budget is the shell's
+that the budget can't take become its whole tree, one span. Whether a tree is already read whole is
+one check per kept read however many spans are kept (`Reads::whole`: a `tree & 63` bitmask rules
+most trees out, and a set of the trees read whole decides the rest, so trees 1 and 65 never stand
+for each other). The set's room is taken before a read that makes a tree whole changes anything,
+so a refused allocation leaves the reads as they were; its capacity is charged as the points' and
+spans' backing capacity is, with the pooled read buffers' slack when the transaction ends. A
+commit kept for validation keeps the points and spans alone: before the commit publishes, the
+set goes back to the transaction's pooled buffers, emptied, with its capacity's charge, and the
+kept commit is charged for the rest. An index build's walk of its source table beside its
+index probes keeps a million spans in linear time and still validates every one
+(`Txn::validate_fully`, `AC-NS.2.1`). The budget is the shell's
 (`Versioned::with_budget`, the process's memory as `crates/amphora/src/memory.rs` learns it where
 it runs); until the shell opens this storage, the pool's own bytes.
 
@@ -500,7 +524,12 @@ writes the tree is there for; a commit's buffered writes, checkpoints' correctio
 version clearing see the current state, and commit validation, which needs only a tree's order,
 finds it while the slot is there. The slot is retired (`TreeTable::drop_tree_advancing`, then epoch
 reclamation) once the low watermark (`Clock::low_watermark`) reaches the drop, at the next collection
-or drop; until then it waits in `Versioned::pending_drops`, at most one entry per tree id, and a
+or drop; until then it waits in `Versioned::pending_drops`, at most one entry per tree id. A drop, or
+a retired slot still waiting for the operation epochs that may read it, keeps collection owed
+(`Versioned::has_pending_drops`); when no row versions are owed the background collection retires
+and reclaims them alone (`Versioned::reclaim_dropped_trees`) rather than sweeping every live tree's
+heads. A tree's order is recorded only while the tree is live (`Database::order_tree` checks it
+under the exclusive gate), so no order of a dropped tree reaches the log or `orders`. A
 versioned index's key order stays with the switch (`Switch::check` reads by it). `Versioned::drop_tree`, for a
 tree no reader can have seen (recovery's replay, a making whose record failed), drops it for every
 snapshot at once.
