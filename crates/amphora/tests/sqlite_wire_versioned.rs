@@ -2114,3 +2114,448 @@ fn pipelined_tcp_and_uds_p64_and_p256_survive_sigkill_with_zero_mismatches() {
     let mut post_client = server.connect(Transport::Uds).unwrap();
     check(&mut post_client, "post-SIGKILL");
 }
+
+/// Budget readings that count every `Readings::read()` call from foreground and request-serving
+/// threads while serving a mutable limit. Excludes `amphora-vckpt`
+/// (`crates/engine/storage/versioned/durable.rs`), the asynchronous background GC/checkpoint
+/// thread that takes `Use::Caches` during undo-slab compaction independently of the wire loop.
+struct CountingLimit {
+    limit: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl amphora::memory::Readings for CountingLimit {
+    fn read(&self) -> amphora::memory::Reading {
+        if std::thread::current().name() != Some("amphora-vckpt") {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        amphora::memory::Reading {
+            limit: Some(self.limit.load(std::sync::atomic::Ordering::SeqCst)),
+            resident: None,
+        }
+    }
+}
+
+/// W2C (`AC-MB.1.1`, `AC-MB.1.2`, `T-T1.3.1`): a warm 64-frame pipelined `ExecRead` burst over
+/// both TCP and UDS calls `Readings::read()` at most once (burst high-water `Use::Queues` charge
+/// reuse), drops `Use::Queues` back to 0 immediately after the burst ends, and still refuses a
+/// later oversized frame in a burst cleanly with `Refusal::TooLarge` while answering every frame
+/// before and after it.
+#[test]
+fn pipelined_exec_read_burst_reads_budget_once_and_refuses_oversized_tail() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = amphora::memory::Budget::new(Box::new(CountingLimit {
+        limit: Arc::clone(&limit),
+        reads: Arc::clone(&reads),
+    }));
+    assert_eq!(budget.held(amphora::memory::Use::Sessions), 0);
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let seed: Vec<Statement> = (1..=64)
+        .map(|id| {
+            st(
+                "INSERT INTO t (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Integer(id * 7)],
+            )
+        })
+        .collect();
+    setup.write(seed).unwrap();
+    drop(setup);
+
+    for use_uds in [false, true] {
+        let mut tcp_conn;
+        let mut uds_conn;
+        let pipe: &mut dyn amphora::serve::SqlPipe = if use_uds {
+            uds_conn = amphora::daemon::LocalOwnerClient::connect(
+                daemon.local_path().unwrap(),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            &mut uds_conn
+        } else {
+            tcp_conn = tcp(&daemon);
+            &mut tcp_conn
+        };
+        let (sel, _) = pipe.prepare("SELECT v FROM t WHERE id = ?1").unwrap();
+        let batch: Vec<SqlRequest> = (1..=64)
+            .map(|id| SqlRequest::ExecRead {
+                id: sel,
+                params: vec![Value::Integer(id)],
+            })
+            .collect();
+
+        // Warm FrameReader (2 bursts) and FrameWriter (2 full-burst rounds) Peaks plus statement
+        // fast-path caches so steady-state pipelining does zero buffer growth.
+        for _ in 0..4 {
+            let warmup = pipe.pipeline(&batch).unwrap();
+            assert_eq!(warmup.len(), 64);
+        }
+
+        assert_eq!(
+            budget.held(amphora::memory::Use::Queues),
+            0,
+            "uds={use_uds}: idle connection must hold 0 Use::Queues bytes before burst"
+        );
+        reads.store(0, Ordering::SeqCst);
+        let answers = pipe.pipeline(&batch).unwrap();
+        let read_calls = reads.load(Ordering::SeqCst);
+        assert_eq!(answers.len(), 64, "uds={use_uds}");
+        for (i, ans) in answers.into_iter().enumerate() {
+            let id = i64::try_from(i).unwrap() + 1;
+            assert_eq!(
+                table_of(ans).rows,
+                [[Value::Integer(id * 7)]],
+                "uds={use_uds} key={id}"
+            );
+        }
+        assert!(
+            read_calls <= 1,
+            "uds={use_uds}: 64-frame warm ExecRead burst must call Readings::read() at most once, got {read_calls}"
+        );
+        assert_eq!(
+            budget.held(amphora::memory::Use::Queues),
+            0,
+            "uds={use_uds}: Use::Queues must drop to 0 immediately after burst"
+        );
+
+        // Oversized later frame in the same burst (1000 NULLs = ~1 KiB on wire, >= 32 KiB decoded)
+        // under a 16 KiB headroom limit must be refused TooLarge while surrounding frames succeed.
+        let mut tight_batch: Vec<SqlRequest> = (1..=63)
+            .map(|id| SqlRequest::ExecRead {
+                id: sel,
+                params: vec![Value::Integer(id)],
+            })
+            .collect();
+        tight_batch.push(SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Null; 1000],
+        });
+        tight_batch.push(SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(64)],
+        });
+        limit.store(held_total(&budget) + (16 << 10), Ordering::SeqCst);
+        let tight_answers = pipe.pipeline(&tight_batch).unwrap();
+        limit.store(1 << 40, Ordering::SeqCst);
+        assert_eq!(tight_answers.len(), 65, "uds={use_uds}");
+        let mut tight_iter = tight_answers.into_iter();
+        for i in 0..63 {
+            let id = i64::from(i) + 1;
+            let ans = tight_iter.next().unwrap();
+            assert_eq!(
+                table_of(ans).rows,
+                [[Value::Integer(id * 7)]],
+                "uds={use_uds} prefix key={id}"
+            );
+        }
+        let oversized_ans = tight_iter.next().unwrap();
+        assert!(
+            matches!(oversized_ans, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+            "uds={use_uds}: oversized frame 64 must be refused TooLarge, got {oversized_ans:?}"
+        );
+        let trailing_ans = tight_iter.next().unwrap();
+        assert_eq!(
+            table_of(trailing_ans).rows,
+            [[Value::Integer(64 * 7)]],
+            "uds={use_uds}: trailing frame 65 after refusal must still succeed"
+        );
+        assert_eq!(
+            budget.held(amphora::memory::Use::Queues),
+            0,
+            "uds={use_uds}: Use::Queues must be 0 after tight burst with refusal"
+        );
+    }
+}
+
+/// W2C (`AC-MB.1.1`, `AC-MB.1.2`, `T-T1.3.1`): a warm 64-frame pipelined `ExecWrite` burst calls
+/// `Readings::read()` at most once for request charging, drops `Use::Queues` back to 0 immediately
+/// after the drain, refuses a later oversized frame cleanly with `Refusal::TooLarge`, and preserves
+/// exact durability fencing across daemon restart.
+#[test]
+fn pipelined_exec_write_burst_reads_budget_once_and_preserves_durability() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = amphora::memory::Budget::new(Box::new(CountingLimit {
+        limit: Arc::clone(&limit),
+        reads: Arc::clone(&reads),
+    }));
+    assert_eq!(budget.held(amphora::memory::Use::Sessions), 0);
+    {
+        let daemon = Daemon::start_versioned(ServerSpec {
+            budget: Some(Arc::clone(&budget)),
+            ..spec(dir.path())
+        })
+        .unwrap();
+
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        let _ = pipe
+            .ask(&SqlRequest::Write(vec![st(
+                "CREATE TABLE w (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                vec![],
+            )]))
+            .unwrap();
+        let seed: Vec<Statement> = (1..=64)
+            .map(|id| {
+                st(
+                    "INSERT INTO w (id, v) VALUES (?1, ?2)",
+                    vec![Value::Integer(id), Value::Integer(0)],
+                )
+            })
+            .collect();
+        let _ = pipe.ask(&SqlRequest::Write(seed)).unwrap();
+
+        let (upd, _) = pipe.prepare("UPDATE w SET v = ?2 WHERE id = ?1").unwrap();
+
+        let raw = daemon.sqlite().connect().unwrap();
+        let storage = raw.versioned_storage().unwrap();
+
+        // Warm FrameReader (2 bursts), FrameWriter (2 full-burst rounds), and versioned storage
+        // shard credits using the exact same varint width as the measured batch so steady-state
+        // pipelining does zero buffer growth. Pin a read snapshot before the final warmup round so
+        // async `amphora-vckpt` cannot evict the 64 warm `VTree` heads and drain
+        // `HierarchicalBudget::pooled_idle` between warmup and measurement.
+        for round in 1..=4i64 {
+            if round == 4 {
+                raw.execute("BEGIN").unwrap();
+                let _ = raw
+                    .prepare("SELECT count(*) FROM w")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+            }
+            let warmup: Vec<SqlRequest> = (1..=64)
+                .map(|id| SqlRequest::ExecWrite {
+                    id: upd,
+                    params: vec![Value::Integer(id), Value::Integer(id * 100 + round)],
+                })
+                .collect();
+            let ans = pipe.pipeline(&warmup).unwrap();
+            assert_eq!(ans.len(), 64);
+            for a in ans {
+                assert_eq!(table_of(a).affected, 1);
+            }
+        }
+
+        let durable_before = storage.durable_published();
+
+        assert_eq!(
+            budget.held(amphora::memory::Use::Queues),
+            0,
+            "idle connection must hold 0 Use::Queues bytes before write burst"
+        );
+        let batch: Vec<SqlRequest> = (1..=64)
+            .map(|id| SqlRequest::ExecWrite {
+                id: upd,
+                params: vec![Value::Integer(id), Value::Integer(id * 100 + 7)],
+            })
+            .collect();
+        reads.store(0, Ordering::SeqCst);
+        let answers = pipe.pipeline(&batch).unwrap();
+        let read_calls = reads.load(Ordering::SeqCst);
+        raw.execute("ROLLBACK").unwrap();
+        assert_eq!(answers.len(), 64);
+        for a in answers {
+            assert_eq!(table_of(a).affected, 1);
+        }
+        assert!(
+            read_calls <= 1,
+            "64-frame warm ExecWrite burst must call Readings::read() at most once, got {read_calls}"
+        );
+        assert_eq!(
+            budget.held(amphora::memory::Use::Queues),
+            0,
+            "Use::Queues must drop to 0 immediately after write drain"
+        );
+        assert!(
+            storage.durable_published() > durable_before,
+            "acknowledged pipelined writes must advance durable_published (before={durable_before}, after={})",
+            storage.durable_published()
+        );
+
+        // Oversized later ExecWrite frame in a tight burst must be refused TooLarge while
+        // surrounding writes commit cleanly and Use::Queues returns to 0.
+        let tight_writes = vec![
+            SqlRequest::ExecWrite {
+                id: upd,
+                params: vec![Value::Integer(1), Value::Integer(9001)],
+            },
+            SqlRequest::ExecWrite {
+                id: upd,
+                params: vec![Value::Null; 1000],
+            },
+            SqlRequest::ExecWrite {
+                id: upd,
+                params: vec![Value::Integer(2), Value::Integer(9002)],
+            },
+        ];
+        limit.store(held_total(&budget) + (16 << 10), Ordering::SeqCst);
+        let tight_ans = pipe.pipeline(&tight_writes).unwrap();
+        limit.store(1 << 40, Ordering::SeqCst);
+        let [w0, w1, w2]: [SqlAnswer; 3] = tight_ans.try_into().unwrap();
+        assert_eq!(table_of(w0).affected, 1);
+        assert!(
+            matches!(w1, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+            "oversized ExecWrite must be refused TooLarge, got {w1:?}"
+        );
+        assert_eq!(table_of(w2).affected, 1);
+        assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+
+        drop(storage);
+        drop(raw);
+        drop(conn);
+        daemon.shutdown().unwrap();
+    }
+
+    // Reopen on the same data directory and confirm every acknowledged write survived durability.
+    let reopened = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut check = tcp(&reopened);
+    let rows = check
+        .read(st("SELECT id, v FROM w ORDER BY id", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 64);
+    for (idx, row) in rows.into_iter().enumerate() {
+        let id = i64::try_from(idx).unwrap() + 1;
+        let expected = match id {
+            1 => 9001,
+            2 => 9002,
+            other => other * 100 + 7,
+        };
+        assert_eq!(
+            row,
+            vec![Value::Integer(id), Value::Integer(expected)],
+            "durable row id={id}"
+        );
+    }
+}
+
+/// W2C (`AC-MB.1.2`, `CLAUDE.md §2`, `T-T1.3.1`): `Session` prepared-statement and SQL caches
+/// charge `Statement::memory_footprint_bytes()` (+ SQL key capacity / column metadata), refuse
+/// cleanly with `Refusal::TooLarge` when a tight budget sits between the old static estimate and
+/// the real statement footprint, and refund `Use::Sessions` to exact 0 when closed and dropped.
+#[test]
+fn prepared_cache_charges_memory_footprint_refuses_tight_budget_and_refunds_zero() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = amphora::memory::Budget::new(Box::new(CountingLimit {
+        limit: Arc::clone(&limit),
+        reads: Arc::clone(&reads),
+    }));
+    assert_eq!(budget.held(amphora::memory::Use::Sessions), 0);
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![
+            st(
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b INTEGER, c BLOB)",
+                vec![],
+            ),
+            st("INSERT INTO p VALUES (1, 'alpha', 10, x'0102')", vec![]),
+        ])
+        .unwrap();
+    drop(setup);
+
+    // Wait for setup connection's FrameReader/FrameWriter/Session to drop so Use::Sessions is 0.
+    let wait_sessions_zero = |budget: &Arc<amphora::memory::Budget>, label: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while budget.held(amphora::memory::Use::Sessions) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{label}: Use::Sessions never returned to 0 (still {})",
+                budget.held(amphora::memory::Use::Sessions)
+            );
+            std::thread::yield_now();
+        }
+    };
+    wait_sessions_zero(&budget, "after setup drop");
+
+    let sql1 = "SELECT id, a, b, c FROM p WHERE id = ?1";
+    let sql2 = "SELECT id, a, b, c FROM p WHERE id = ?1 AND b >= 0";
+    let raw = daemon.sqlite().connect().unwrap();
+    let oracle1 = raw.prepare(sql1).unwrap().memory_footprint_bytes();
+    let oracle2 = raw.prepare(sql2).unwrap().memory_footprint_bytes();
+    drop(raw);
+    assert!(
+        oracle1 > sql1.len() + 2048,
+        "non-vacuity: compiled Statement::memory_footprint_bytes ({oracle1}) must exceed old static estimate"
+    );
+    assert!(
+        oracle2 > sql2.len() + 2048,
+        "non-vacuity: second Statement::memory_footprint_bytes ({oracle2}) must exceed old static estimate"
+    );
+
+    let mut conn = tcp(&daemon);
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let sessions_before = budget.held(amphora::memory::Use::Sessions);
+    let (id1, cols1) = pipe.prepare(sql1).unwrap();
+    assert_eq!(cols1, ["id", "a", "b", "c"]);
+    let sessions_after = budget.held(amphora::memory::Use::Sessions);
+    let delta = sessions_after.saturating_sub(sessions_before);
+    assert!(
+        delta >= u64::try_from(oracle1).unwrap(),
+        "prepared statement charge delta ({delta}) must cover Statement::memory_footprint_bytes() ({oracle1})"
+    );
+
+    // Tight budget: strictly more headroom than the old static estimate (~600 B) yet strictly less
+    // than `oracle2` so Prepare MUST refuse TooLarge with exact footprint charging.
+    let tight_headroom = u64::try_from(oracle2 / 2).unwrap();
+    assert!(
+        tight_headroom > 1024,
+        "non-vacuity: tight headroom {tight_headroom} > 1 KiB"
+    );
+    limit.store(held_total(&budget) + tight_headroom, Ordering::SeqCst);
+    let refused_prepare = pipe.ask(&SqlRequest::Prepare {
+        sql: sql2.to_owned(),
+    });
+    limit.store(1 << 40, Ordering::SeqCst);
+    let refused_ans = refused_prepare.unwrap();
+    assert!(
+        matches!(refused_ans, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "Prepare exceeding tight budget must refuse TooLarge, got {refused_ans:?}"
+    );
+    // Refused prepare must leave zero leaked charge and keep existing statement working.
+    assert_eq!(
+        pipe.exec_read(id1, vec![Value::Integer(1)]).unwrap().rows,
+        [[
+            Value::Integer(1),
+            Value::Text("alpha".into()),
+            Value::Integer(10),
+            Value::Blob(vec![1, 2]),
+        ]]
+    );
+
+    // Close prepared statement and drop connection -> Use::Sessions must refund to exact 0.
+    pipe.close_prepared(id1).unwrap();
+    drop(conn);
+    wait_sessions_zero(&budget, "after close and disconnect");
+}

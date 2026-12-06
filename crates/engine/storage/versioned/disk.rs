@@ -230,6 +230,13 @@ fn align_up_u64(value: u64, align: usize) -> Result<u64> {
     }
 }
 
+/// Where `len` bytes written at `offset` end.
+fn span_end(offset: u64, len: usize) -> Result<u64> {
+    offset
+        .checked_add(u64::try_from(len).map_err(|_| LimboError::IntegerOverflow)?)
+        .ok_or(LimboError::IntegerOverflow)
+}
+
 /// The disk's own failure, typed as one (`Redo::poison` keeps it as `Failure::Disk`).
 fn io(what: &'static str, e: std::io::Error) -> LimboError {
     crate::error::io_error(e, what)
@@ -1394,37 +1401,39 @@ impl ShardedReadRings {
     }
 }
 
-/// Per-lane redo ring channel opened lazily on first active I/O so unused lanes hold zero file
-/// descriptors, zero kernel ring descriptors, and zero worker threads on high-core-count hosts.
-enum LaneChannel {
+/// One redo file's ring channel, opened lazily on its first I/O so an unused lane or turn holds
+/// zero file descriptors, kernel ring descriptors and worker threads. Every turn file has its own
+/// channel and lock: a barrier on one turn never queues behind I/O on the other, so a lane's
+/// active-turn flushes overlap a checkpoint's cut of its retired turn (`docs/design/engine.md`
+/// §16.3).
+enum TurnChannel {
     Unopened {
         probe: ProbeOverride,
     },
     Active {
         ch: RingChannel,
-        /// Current allocated file length per turn (`0`/`1`), used to geometrically pre-extend
-        /// active redo files (`CLRS §17.4`) so steady-state `write_sync` barriers avoid per-flush
-        /// EOF metadata updates on APFS/ext4/NTFS.
-        allocated: [u64; 2],
+        /// The file's allocated length, used to geometrically pre-extend it (`CLRS §17.4`) so
+        /// steady-state `write_sync` barriers avoid per-flush EOF metadata updates on
+        /// APFS/ext4/NTFS.
+        allocated: u64,
     },
 }
 
-impl LaneChannel {
+/// A turn channel registers its one redo file at index 0.
+const TURN_FILE: u16 = 0;
+
+impl TurnChannel {
     fn ensure_active_with_alloc(
         &mut self,
         dir: &DirAnchor,
         lane: usize,
-    ) -> Result<(&mut RingChannel, &mut [u64; 2])> {
+        turn: usize,
+    ) -> Result<(&mut RingChannel, &mut u64)> {
         if let Self::Unopened { probe } = self {
-            let f0 = dir.open_file(&redo_name(lane, 0))?;
-            let f1 = dir.open_file(&redo_name(lane, 1))?;
-            let len0 = f0.metadata().map_err(|e| io("a length", e))?.len();
-            let len1 = f1.metadata().map_err(|e| io("a length", e))?.len();
-            let ch = RingChannel::open(vec![f0, f1], *probe)?;
-            *self = Self::Active {
-                ch,
-                allocated: [len0, len1],
-            };
+            let f = dir.open_file(&redo_name(lane, turn))?;
+            let len = f.metadata().map_err(|e| io("a length", e))?.len();
+            let ch = RingChannel::open(vec![f], *probe)?;
+            *self = Self::Active { ch, allocated: len };
         }
         match self {
             Self::Active { ch, allocated } => Ok((ch, allocated)),
@@ -1434,8 +1443,14 @@ impl LaneChannel {
         }
     }
 
-    fn ensure_active(&mut self, dir: &DirAnchor, lane: usize) -> Result<&mut RingChannel> {
-        self.ensure_active_with_alloc(dir, lane).map(|(ch, _)| ch)
+    fn ensure_active(
+        &mut self,
+        dir: &DirAnchor,
+        lane: usize,
+        turn: usize,
+    ) -> Result<&mut RingChannel> {
+        self.ensure_active_with_alloc(dir, lane, turn)
+            .map(|(ch, _)| ch)
     }
 }
 
@@ -1456,9 +1471,9 @@ fn lane_of(name: &str) -> Option<usize> {
 /// The files in a directory: `data`, `journal`, `journal-next`, each lane's `redo-<lane>-0`
 /// and `redo-<lane>-1`, and `spill`. Writes, flushes, and truncates execute through
 /// registered-buffer [`IoRingBackend`] channels (`base_ring` for `data`/`journal`/`journal-next`,
-/// lazy `spill_ring` for `spill`, lazy per-lane `lane_rings` for redo); concurrent reads on
-/// `File::Data` never serialize behind `base_ring` (lock-free `pread`/`preadv` on Unix; per-core
-/// lazy sharded ring channels on Windows).
+/// lazy `spill_ring` for `spill`, a lazy `redo_rings` channel for each redo file); concurrent
+/// reads on `File::Data` never serialize behind `base_ring` (lock-free `pread`/`preadv` on Unix;
+/// per-core lazy sharded ring channels on Windows).
 pub struct Files {
     dir: DirAnchor,
     base_ring: Mutex<RingChannel>,
@@ -1467,7 +1482,8 @@ pub struct Files {
     base_read_files: BaseReadFiles,
     #[cfg(not(unix))]
     data_read_rings: ShardedReadRings,
-    lane_rings: Vec<Mutex<LaneChannel>>,
+    /// `redo-<lane>-<turn>`'s channel at `2 * lane + turn`.
+    redo_rings: Vec<Mutex<TurnChannel>>,
     caps: BackendCapabilities,
     lanes: usize,
 }
@@ -1515,9 +1531,13 @@ impl Files {
         };
         let base_files = vec![data_file, journal_file, journal_next_file];
 
-        let mut lane_rings = Vec::with_capacity(held);
-        for _ in 0..held {
-            lane_rings.push(Mutex::new(LaneChannel::Unopened { probe }));
+        let redo_files = held.checked_mul(2).ok_or(LimboError::IntegerOverflow)?;
+        let mut redo_rings = Vec::new();
+        redo_rings
+            .try_reserve_exact(redo_files)
+            .map_err(|_| LimboError::OutOfMemory)?;
+        for _ in 0..redo_files {
+            redo_rings.push(Mutex::new(TurnChannel::Unopened { probe }));
         }
 
         let base_channel = RingChannel::open(base_files, probe)?;
@@ -1536,7 +1556,7 @@ impl Files {
             base_read_files,
             #[cfg(not(unix))]
             data_read_rings,
-            lane_rings,
+            redo_rings,
             caps,
             lanes: held,
         })
@@ -1566,18 +1586,15 @@ impl Files {
                     })
                 }
             },
-            File::Redo { lane, turn } => {
-                let (mu, local) = self.lane_ring(lane, turn)?;
-                match &*mu.lock() {
-                    LaneChannel::Active { ch, .. } => Ok(ch.file_state(local)?.snapshot()),
-                    LaneChannel::Unopened { .. } => Ok(FileSyncSnapshot {
-                        metadata_dirty: true,
-                        has_prior_unflushed_writes: false,
-                        durable_len: 0,
-                        materialized_len: 0,
-                    }),
-                }
-            }
+            File::Redo { lane, turn } => match &*self.turn_ring(lane, turn)?.lock() {
+                TurnChannel::Active { ch, .. } => Ok(ch.file_state(TURN_FILE)?.snapshot()),
+                TurnChannel::Unopened { .. } => Ok(FileSyncSnapshot {
+                    metadata_dirty: true,
+                    has_prior_unflushed_writes: false,
+                    durable_len: 0,
+                    materialized_len: 0,
+                }),
+            },
         }
     }
 
@@ -1593,28 +1610,33 @@ impl Files {
                     Ok(BarrierCounts::new())
                 }
             },
-            File::Redo { lane, turn } => {
-                let (mu, _) = self.lane_ring(lane, turn)?;
-                match &*mu.lock() {
-                    LaneChannel::Active { ch, .. } => Ok(ch.barrier_counts()),
-                    LaneChannel::Unopened { .. } => Ok(BarrierCounts::new()),
-                }
-            }
+            File::Redo { lane, turn } => match &*self.turn_ring(lane, turn)?.lock() {
+                TurnChannel::Active { ch, .. } => Ok(ch.barrier_counts()),
+                TurnChannel::Unopened { .. } => Ok(BarrierCounts::new()),
+            },
         }
     }
 
-    fn lane_ring(&self, lane: usize, turn: usize) -> Result<(&Mutex<LaneChannel>, u16)> {
-        if lane >= self.lanes || turn >= 2 {
+    /// `redo-<lane>-<turn>`'s own channel.
+    fn turn_ring(&self, lane: usize, turn: usize) -> Result<&Mutex<TurnChannel>> {
+        if lane >= self.lanes {
             return Err(LimboError::InternalError(format!(
                 "versioned storage: no redo lane {lane} among {}",
                 self.lanes
             )));
         }
-        let mu = self.lane_rings.get(lane).ok_or_else(|| {
+        if turn >= 2 {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: invalid redo turn {turn}"
+            )));
+        }
+        let at = lane
+            .checked_mul(2)
+            .and_then(|l| l.checked_add(turn))
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.redo_rings.get(at).ok_or_else(|| {
             LimboError::InternalError("versioned storage: a missing redo ring".into())
-        })?;
-        let local = u16::try_from(turn).map_err(|_| LimboError::IntegerOverflow)?;
-        Ok((mu, local))
+        })
     }
 
     fn with_active_ring<T>(
@@ -1632,10 +1654,9 @@ impl Files {
                 f(ch, 0)
             }
             File::Redo { lane, turn } => {
-                let (mu, local) = self.lane_ring(lane, turn)?;
-                let mut guard = mu.lock();
-                let ch = guard.ensure_active(&self.dir, lane)?;
-                f(ch, local)
+                let mut guard = self.turn_ring(lane, turn)?.lock();
+                let ch = guard.ensure_active(&self.dir, lane, turn)?;
+                f(ch, TURN_FILE)
             }
         }
     }
@@ -1990,15 +2011,14 @@ impl Disk for Files {
             return ch.slot.read_at(&mut *ch.backend, 0, offset, buf);
         }
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            if matches!(*guard, LaneChannel::Unopened { .. })
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            if matches!(*guard, TurnChannel::Unopened { .. })
                 && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
             {
                 return Ok(0);
             }
-            let ch = guard.ensure_active(&self.dir, lane)?;
-            return ch.slot.read_at(&mut *ch.backend, local, offset, buf);
+            let ch = guard.ensure_active(&self.dir, lane, turn)?;
+            return ch.slot.read_at(&mut *ch.backend, TURN_FILE, offset, buf);
         }
         self.with_active_ring(file, |ch, local_idx| {
             ch.slot.read_at(&mut *ch.backend, local_idx, offset, buf)
@@ -2007,22 +2027,16 @@ impl Disk for Files {
 
     fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
             ch.write_bytes(
-                local,
+                TURN_FILE,
                 offset,
                 data,
                 file.stream_hint(),
                 WriteSyncMode::NoSync,
             )?;
-            let end = offset
-                .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
-                .ok_or(LimboError::IntegerOverflow)?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = (*slot).max(end);
-            }
+            *allocated = (*allocated).max(span_end(offset, data.len())?);
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -2047,15 +2061,14 @@ impl Disk for Files {
             return preadv(f, offset, bufs).map_err(|e| io("a read of a run", e));
         }
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            if matches!(*guard, LaneChannel::Unopened { .. })
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            if matches!(*guard, TurnChannel::Unopened { .. })
                 && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
             {
                 return Ok(0);
             }
-            let ch = guard.ensure_active(&self.dir, lane)?;
-            return preadv(ch.file(local)?, offset, bufs).map_err(|e| io("a read of a run", e));
+            let ch = guard.ensure_active(&self.dir, lane, turn)?;
+            return preadv(ch.file(TURN_FILE)?, offset, bufs).map_err(|e| io("a read of a run", e));
         }
         self.with_active_ring(file, |ch, local_idx| {
             preadv(ch.file(local_idx)?, offset, bufs).map_err(|e| io("a read of a run", e))
@@ -2064,15 +2077,14 @@ impl Disk for Files {
 
     fn sync(&self, file: File) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            if matches!(*guard, LaneChannel::Unopened { .. })
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            if matches!(*guard, TurnChannel::Unopened { .. })
                 && self.dir.existing_len(&redo_name(lane, turn))?.is_none()
             {
                 return Ok(());
             }
-            let ch = guard.ensure_active(&self.dir, lane)?;
-            return ch.sync_file(local, file.stream_hint());
+            let ch = guard.ensure_active(&self.dir, lane, turn)?;
+            return ch.sync_file(TURN_FILE, file.stream_hint());
         }
         self.with_active_ring(file, |ch, local_idx| {
             ch.sync_file(local_idx, file.stream_hint())
@@ -2083,36 +2095,31 @@ impl Disk for Files {
         let File::Redo { lane, turn } = file else {
             return Ok(());
         };
-        let (mu, local) = self.lane_ring(lane, turn)?;
-        let mut guard = mu.lock();
-        let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-        if let Some(slot) = allocated.get_mut(turn) {
-            if min_end > *slot {
-                let page = u64::try_from(PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
-                let next_alloc = min_end
-                    .checked_next_power_of_two()
-                    .unwrap_or(min_end)
-                    .max(page);
-                ch.file_state(local)?.mark_metadata_dirty();
-                ch.file(local)?
-                    .set_len(next_alloc)
-                    .map_err(|e| io("a preallocate", e))?;
-                ch.file_state(local)?.record_preallocate(next_alloc);
-                *slot = (*slot).max(next_alloc);
-            }
+        let mut guard = self.turn_ring(lane, turn)?.lock();
+        let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
+        if min_end > *allocated {
+            let page = u64::try_from(PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
+            let next_alloc = min_end
+                .checked_next_power_of_two()
+                .unwrap_or(min_end)
+                .max(page);
+            ch.file_state(TURN_FILE)?.mark_metadata_dirty();
+            ch.file(TURN_FILE)?
+                .set_len(next_alloc)
+                .map_err(|e| io("a preallocate", e))?;
+            ch.file_state(TURN_FILE)?.record_preallocate(next_alloc);
+            *allocated = (*allocated).max(next_alloc);
         }
         Ok(())
     }
 
     fn preallocate_materialized(&self, file: File, target_len: u64) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            let final_len = ch.preallocate_materialized(local, target_len, file.stream_hint())?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = (*slot).max(final_len);
-            }
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
+            let final_len =
+                ch.preallocate_materialized(TURN_FILE, target_len, file.stream_hint())?;
+            *allocated = (*allocated).max(final_len);
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -2123,22 +2130,16 @@ impl Disk for Files {
 
     fn write_sync_in_place(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
             ch.write_bytes(
-                local,
+                TURN_FILE,
                 offset,
                 data,
                 file.stream_hint(),
                 WriteSyncMode::InPlace,
             )?;
-            let end = offset
-                .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
-                .ok_or(LimboError::IntegerOverflow)?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = (*slot).max(end);
-            }
+            *allocated = (*allocated).max(span_end(offset, data.len())?);
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -2154,22 +2155,16 @@ impl Disk for Files {
 
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
             ch.write_bytes(
-                local,
+                TURN_FILE,
                 offset,
                 data,
                 file.stream_hint(),
                 WriteSyncMode::WholeFile,
             )?;
-            let end = offset
-                .checked_add(u64::try_from(data.len()).map_err(|_| LimboError::IntegerOverflow)?)
-                .ok_or(LimboError::IntegerOverflow)?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = (*slot).max(end);
-            }
+            *allocated = (*allocated).max(span_end(offset, data.len())?);
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -2185,16 +2180,13 @@ impl Disk for Files {
 
     fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            let wrote = ch.write_vectored_sync(local, offset, slices, file.stream_hint())?;
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
+            let wrote = ch.write_vectored_sync(TURN_FILE, offset, slices, file.stream_hint())?;
             let end = offset
                 .checked_add(wrote)
                 .ok_or(LimboError::IntegerOverflow)?;
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = (*slot).max(end);
-            }
+            *allocated = (*allocated).max(end);
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {
@@ -2214,14 +2206,12 @@ impl Disk for Files {
             return guard.file_len(&self.dir, "spill");
         }
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let guard = mu.lock();
-            return match &*guard {
-                LaneChannel::Unopened { .. } => {
+            return match &*self.turn_ring(lane, turn)?.lock() {
+                TurnChannel::Unopened { .. } => {
                     Ok(self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0))
                 }
-                LaneChannel::Active { ch, .. } => Ok(ch
-                    .file(local)?
+                TurnChannel::Active { ch, .. } => Ok(ch
+                    .file(TURN_FILE)?
                     .metadata()
                     .map_err(|e| io("a length", e))?
                     .len()),
@@ -2255,21 +2245,20 @@ impl Disk for Files {
             return Ok(());
         }
         if let File::Redo { lane, turn } = file {
-            let (mu, local) = self.lane_ring(lane, turn)?;
-            let mut guard = mu.lock();
-            if matches!(*guard, LaneChannel::Unopened { .. })
+            let mut guard = self.turn_ring(lane, turn)?.lock();
+            if matches!(*guard, TurnChannel::Unopened { .. })
                 && len == 0
                 && self.dir.existing_len(&redo_name(lane, turn))?.unwrap_or(0) == 0
             {
                 return Ok(());
             }
-            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane)?;
-            ch.file_state(local)?.mark_metadata_dirty();
-            ch.file(local)?.set_len(len).map_err(|e| io("a cut", e))?;
-            ch.file_state(local)?.record_truncate(len);
-            if let Some(slot) = allocated.get_mut(turn) {
-                *slot = len;
-            }
+            let (ch, allocated) = guard.ensure_active_with_alloc(&self.dir, lane, turn)?;
+            ch.file_state(TURN_FILE)?.mark_metadata_dirty();
+            ch.file(TURN_FILE)?
+                .set_len(len)
+                .map_err(|e| io("a cut", e))?;
+            ch.file_state(TURN_FILE)?.record_truncate(len);
+            *allocated = len;
             return Ok(());
         }
         self.with_active_ring(file, |ch, local_idx| {

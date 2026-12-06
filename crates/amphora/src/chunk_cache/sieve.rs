@@ -30,7 +30,9 @@ pub enum MemoryCap {
 /// Optional local NVMe circular-file backing for evicted RAM blocks.
 ///
 /// Cached blocks are immutable, cryptographically verified copies of Item 14.4 chunk-mesh
-/// segments, so writes incur zero `fsync` / `sync_data` durability barriers.
+/// segments, so writes incur zero `fsync` / `sync_data` durability barriers. `path` must not
+/// already exist: the backing file is created exclusively (`OpenOptions::create_new(true)`) so
+/// existing files are never silently truncated and two nodes cannot clobber one backing file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskTierConfig {
     pub path: PathBuf,
@@ -383,10 +385,9 @@ impl DiskTierState {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&config.path)
-            .map_err(|err| CacheError::io("open disk cache file", &err))?;
+            .map_err(|err| CacheError::io("create disk cache file", &err))?;
         Ok(Self {
             path: config.path.clone(),
             file,
@@ -682,7 +683,8 @@ impl SieveCache {
     /// Creates a new two-tier `SIEVE` cache.
     ///
     /// # Errors
-    /// Returns [`CacheError::Io`] if optional disk backing cannot be opened.
+    /// Returns [`CacheError::Io`] if optional disk backing cannot be created exclusively
+    /// (including [`std::io::ErrorKind::AlreadyExists`] when `path` already exists).
     pub fn new(config: SieveCacheConfig) -> Result<Self, CacheError> {
         let shard_count = config.shards.map_or_else(
             || std::thread::available_parallelism().map_or(1, NonZeroUsize::get),

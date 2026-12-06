@@ -3,6 +3,7 @@
 //! coalescing, and deterministic failover across cache hosts and the upstream [`ChunkFetcher`]
 //! (`docs/design/DISTRIBUTED.md`, Phase 15 Item 15.2: `S15.2.1`–`S15.2.3`).
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -18,8 +19,50 @@ pub trait ChunkFetcher: Send + Sync {
     /// Fetches raw bytes for `key` from the underlying chunk-mesh storage tier.
     ///
     /// # Errors
-    /// Returns a typed [`CacheError`] when the upstream chunk mesh fails or is unreachable.
+    /// Implementations should return [`CacheError::Upstream`] (or [`CacheError::TimedOut`],
+    /// [`CacheError::Cancelled`], [`CacheError::DigestMismatch`], or
+    /// [`CacheError::BlockLengthMismatch`]) when the upstream chunk mesh fails or is unreachable.
+    /// [`CacheError::Io`] is reserved for cache-host local disk-tier faults; any non-upstream
+    /// error variant returned here is normalized to [`CacheError::Upstream`] at the fetch boundary
+    /// so an upstream failure never triggers cache-host failover amplification or marks healthy
+    /// cache hosts dead.
     fn fetch(&self, key: CacheBlockKey) -> Result<Vec<u8>, CacheError>;
+}
+
+fn normalize_upstream_error(err: CacheError) -> CacheError {
+    match err {
+        err @ (CacheError::Upstream { .. }
+        | CacheError::Cancelled
+        | CacheError::TimedOut
+        | CacheError::DigestMismatch { .. }
+        | CacheError::BlockLengthMismatch { .. }) => err,
+        CacheError::Io { op, kind, detail } => CacheError::Upstream {
+            detail: format!("{op} ({kind:?}): {detail}"),
+        },
+        other => CacheError::Upstream {
+            detail: other.to_string(),
+        },
+    }
+}
+
+fn fetch_verified_upstream(
+    key: CacheBlockKey,
+    expected: BlockDigest,
+    fetcher: &dyn ChunkFetcher,
+) -> Result<Vec<u8>, CacheError> {
+    let raw = fetcher.fetch(key).map_err(normalize_upstream_error)?;
+    let expected_len = usize::try_from(key.block_len()).map_err(|_| CacheError::Overflow {
+        what: "upstream block len",
+    })?;
+    if raw.len() != expected_len {
+        return Err(CacheError::BlockLengthMismatch {
+            key,
+            expected: key.block_len(),
+            actual: raw.len(),
+        });
+    }
+    expected.verify_block(key, &raw)?;
+    Ok(raw)
 }
 
 /// Which path satisfied a [`CacheNode::get_or_fetch`] call.
@@ -331,19 +374,7 @@ impl CacheNode {
                     }
                     Err(other) => return Err(other),
                 }
-                let raw = fetcher.fetch(key)?;
-                let expected_len =
-                    usize::try_from(key.block_len()).map_err(|_| CacheError::Overflow {
-                        what: "upstream block len",
-                    })?;
-                if raw.len() != expected_len {
-                    return Err(CacheError::BlockLengthMismatch {
-                        key,
-                        expected: key.block_len(),
-                        actual: raw.len(),
-                    });
-                }
-                expected.verify_block(key, &raw)?;
+                let raw = fetch_verified_upstream(key, expected, fetcher)?;
                 self.metrics
                     .upstream_fetches
                     .fetch_add(1, Ordering::Relaxed);
@@ -483,8 +514,7 @@ impl ClusterSnapshot {
                     failovers = failovers.saturating_add(1);
                 }
                 Err(
-                    err @ (CacheError::Io { .. }
-                    | CacheError::InFlightLimitExceeded { .. }
+                    err @ (CacheError::InFlightLimitExceeded { .. }
                     | CacheError::LockPoisoned { .. }),
                 ) => {
                     tracing::warn!(
@@ -504,19 +534,7 @@ impl ClusterSnapshot {
         // fetcher through cluster-level single-flight coalescing (`S15.2.1`) so concurrent outage
         // readers trigger one upstream fetch and observe zero cache-tier errors.
         let outcome = fallback_sf.execute(key, expected, cancel, deadline, || {
-            let raw = fetcher.fetch(key)?;
-            let expected_len =
-                usize::try_from(key.block_len()).map_err(|_| CacheError::Overflow {
-                    what: "upstream fallback len",
-                })?;
-            if raw.len() != expected_len {
-                return Err(CacheError::BlockLengthMismatch {
-                    key,
-                    expected: key.block_len(),
-                    actual: raw.len(),
-                });
-            }
-            expected.verify_block(key, &raw)?;
+            let raw = fetch_verified_upstream(key, expected, fetcher)?;
             Ok(CachedBlock::from_vec(raw))
         })?;
         let source = if outcome.coalesced {
@@ -546,16 +564,48 @@ pub struct CacheCluster {
 impl CacheCluster {
     /// Creates a new [`CacheCluster`] from an initial set of [`CacheNode`]s.
     ///
+    /// The cluster's total-outage fallback [`SingleFlight`] receives an explicit `max_in_flight`
+    /// bulkhead (`CLAUDE.md §2`): the aggregate sum of per-host `SingleFlight` caps when all
+    /// hosts configure one, or `config.table_size` otherwise, refusing excess concurrent distinct
+    /// outage keys with [`CacheError::InFlightLimitExceeded`].
+    ///
     /// # Errors
     /// Propagates [`MaglevRing`] construction errors (empty, duplicate, invalid table size).
     pub fn new(hosts: Vec<Arc<CacheNode>>, config: CacheClusterConfig) -> Result<Self, CacheError> {
         let snapshot = ClusterSnapshot::build(hosts, config.table_size, config.bounded_load)?;
+        let fallback_config =
+            Self::derive_fallback_single_flight_config(&snapshot.hosts, config.table_size);
         Ok(Self {
             epoch: AtomicU64::new(1),
             config,
             current: RwLock::new(Arc::new(snapshot)),
-            fallback_single_flight: SingleFlight::new(SingleFlightConfig::default()),
+            fallback_single_flight: SingleFlight::new(fallback_config),
         })
+    }
+
+    fn derive_fallback_single_flight_config(
+        hosts: &[Arc<CacheNode>],
+        table_size: usize,
+    ) -> SingleFlightConfig {
+        let mut aggregate: usize = 0;
+        let mut all_capped = !hosts.is_empty();
+        for host in hosts {
+            if let Some(limit) = host.single_flight().max_in_flight() {
+                aggregate = aggregate.saturating_add(limit);
+            } else {
+                all_capped = false;
+                break;
+            }
+        }
+        let max_in_flight = if all_capped {
+            NonZeroUsize::new(aggregate.max(1))
+        } else {
+            NonZeroUsize::new(table_size.max(1))
+        };
+        SingleFlightConfig {
+            shards: None,
+            max_in_flight,
+        }
     }
 
     #[must_use]
@@ -563,8 +613,9 @@ impl CacheCluster {
         self.epoch.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     #[must_use]
-    pub fn fallback_single_flight(&self) -> &SingleFlight {
+    pub(crate) fn fallback_single_flight(&self) -> &SingleFlight {
         &self.fallback_single_flight
     }
 
@@ -752,5 +803,194 @@ impl ClusterHandle {
     #[must_use]
     pub const fn cached_epoch(&self) -> u64 {
         self.cached_epoch
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::chunk_cache::{MAGLEV_COMPACT_TABLE_SIZE, MemoryCap};
+    use crate::memory::{Budget, Reading, Readings};
+
+    struct FixedReadings;
+    impl Readings for FixedReadings {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(64 << 20),
+                resident: Some(0),
+            }
+        }
+    }
+
+    fn make_host(
+        node_id: u64,
+        budget: Arc<Budget>,
+        max_in_flight: Option<NonZeroUsize>,
+    ) -> Arc<CacheNode> {
+        Arc::new(
+            CacheNode::new(CacheNodeConfig {
+                node_id: NodeId(node_id),
+                cache: SieveCacheConfig {
+                    budget,
+                    memory_cap: MemoryCap::Fixed(NonZeroU64::new(1 << 20).unwrap()),
+                    disk: None,
+                    shards: NonZeroUsize::new(1),
+                },
+                single_flight: SingleFlightConfig {
+                    shards: NonZeroUsize::new(1),
+                    max_in_flight,
+                },
+            })
+            .unwrap(),
+        )
+    }
+
+    /// S15.2.1 & S15.2.2: 64 concurrent outage fallback readers across `CacheCluster` and
+    /// `ClusterHandle` coalesce onto exact count = 1 upstream fetch with zero active flights left.
+    #[test]
+    fn total_outage_fallback_coalesces_64_callers_exact() {
+        struct OutageCoalesceFetcher {
+            fetches: AtomicUsize,
+            cluster: Arc<CacheCluster>,
+            expected_waiters: u64,
+            deadline: Instant,
+        }
+
+        impl ChunkFetcher for OutageCoalesceFetcher {
+            fn fetch(&self, key: CacheBlockKey) -> Result<Vec<u8>, CacheError> {
+                self.fetches.fetch_add(1, Ordering::SeqCst);
+                while self
+                    .cluster
+                    .fallback_single_flight()
+                    .stats()
+                    .waiters_coalesced
+                    < self.expected_waiters
+                    && Instant::now() < self.deadline
+                {
+                    thread::yield_now();
+                }
+                Ok(vec![0x5Au8; usize::try_from(key.block_len()).unwrap()])
+            }
+        }
+
+        let callers: usize = 64;
+        let budget = Budget::new(Box::new(FixedReadings));
+        let hosts: Vec<Arc<CacheNode>> = (1..=3u64)
+            .map(|id| make_host(id, Arc::clone(&budget), None))
+            .collect();
+        let cluster = Arc::new(
+            CacheCluster::new(
+                hosts,
+                CacheClusterConfig {
+                    table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                    bounded_load: BoundedLoadFactor::default(),
+                },
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cluster.fallback_single_flight().max_in_flight(),
+            Some(MAGLEV_COMPACT_TABLE_SIZE)
+        );
+        for id in 1..=3u64 {
+            assert!(cluster.kill_node(NodeId(id)).unwrap());
+        }
+
+        let key = CacheBlockKey::from_u128(0x0007_A6E0, 0, 4096).unwrap();
+        let expected_bytes = vec![0x5Au8; 4096];
+        let expected_digest = BlockDigest::compute(&expected_bytes);
+        let fetcher = Arc::new(OutageCoalesceFetcher {
+            fetches: AtomicUsize::new(0),
+            cluster: Arc::clone(&cluster),
+            expected_waiters: u64::try_from(callers - 1).unwrap(),
+            deadline: Instant::now() + Duration::from_secs(30),
+        });
+
+        let barrier = Arc::new(Barrier::new(callers));
+        let leaders = Arc::new(AtomicUsize::new(0));
+        let coalesced = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(callers);
+        for idx in 0..callers {
+            let cluster = Arc::clone(&cluster);
+            let fetcher = Arc::clone(&fetcher);
+            let barrier = Arc::clone(&barrier);
+            let leaders = Arc::clone(&leaders);
+            let coalesced = Arc::clone(&coalesced);
+            let expected_bytes = expected_bytes.clone();
+            handles.push(thread::spawn(move || {
+                let mut handle = cluster.handle().unwrap();
+                barrier.wait();
+                let res = if idx % 2 == 0 {
+                    cluster
+                        .read_block(key, expected_digest, fetcher.as_ref(), None, None)
+                        .unwrap()
+                } else {
+                    handle
+                        .read_block(key, expected_digest, fetcher.as_ref(), None, None)
+                        .unwrap()
+                };
+                assert_eq!(res.bytes.as_ref(), expected_bytes.as_slice());
+                assert_eq!(res.served_by, None);
+                assert_eq!(res.role, RouteRole::UpstreamFallback);
+                match res.source {
+                    FetchSource::UpstreamLeader => {
+                        leaders.fetch_add(1, Ordering::SeqCst);
+                    }
+                    FetchSource::UpstreamCoalesced => {
+                        coalesced.fetch_add(1, Ordering::SeqCst);
+                    }
+                    other => panic!("unexpected outage fallback source: {other:?}"),
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(leaders.load(Ordering::SeqCst), 1);
+        assert_eq!(coalesced.load(Ordering::SeqCst), callers - 1);
+        assert_eq!(cluster.fallback_single_flight().active_flights(), 0);
+    }
+
+    /// CLAUDE.md §2: `fallback_single_flight` inherits the aggregate host `max_in_flight` cap
+    /// when all hosts set one, and defaults to `config.table_size` otherwise (never unbounded).
+    #[test]
+    fn fallback_single_flight_has_explicit_derived_bound() {
+        let budget = Budget::new(Box::new(FixedReadings));
+        let capped_hosts: Vec<Arc<CacheNode>> = (1..=3u64)
+            .map(|id| make_host(id, Arc::clone(&budget), NonZeroUsize::new(4)))
+            .collect();
+        let capped = CacheCluster::new(
+            capped_hosts,
+            CacheClusterConfig {
+                table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                bounded_load: BoundedLoadFactor::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.fallback_single_flight().max_in_flight(), Some(12));
+
+        let uncapped_hosts: Vec<Arc<CacheNode>> = (1..=2u64)
+            .map(|id| make_host(id, Arc::clone(&budget), None))
+            .collect();
+        let uncapped = CacheCluster::new(
+            uncapped_hosts,
+            CacheClusterConfig {
+                table_size: MAGLEV_COMPACT_TABLE_SIZE,
+                bounded_load: BoundedLoadFactor::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            uncapped.fallback_single_flight().max_in_flight(),
+            Some(MAGLEV_COMPACT_TABLE_SIZE)
+        );
     }
 }

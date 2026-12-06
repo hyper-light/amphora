@@ -889,7 +889,7 @@ flowchart LR
     - For each turn `t in 0..2`: if `pending.records[t] == 0 || pending.last_ts[t] <= lane_durable`, turn `t` holds zero un-durable commits (contributes `u64::MAX`, setting `pending.first_ts[t] = 0`); else if `pending.first_ts[t] > lane_durable`, return `pending.first_ts[t]` in O(1); else (`pending.first_ts[t] <= lane_durable < pending.last_ts[t]`, when a concurrent commit landed in the remaining turn during a retry checkpoint) walk the 41-byte `MAGIC_V2` headers already in `pending.bytes[t]` (stepping `41 + body_len` bytes and reading `ts` at bytes `17..25`) to find the exact smallest `ts > lane_durable`, updating `pending.first_ts[t]` to that timestamp. Return the minimum across turns `0..2`.
     - On `Redo::push(ts)` (under `Clock::publish` and `lane.pending.lock()`): if `pending.first_ts[turn] == 0`, set `pending.first_ts[turn] = ts`; set `pending.last_ts[turn] = ts`; execute `lane.dirty_since_ts.fetch_min(ts, Ordering::AcqRel)` before releasing `lane.pending` and storing `self.appended`.
     - On `flush_through` completion (still holding `lane.ends.lock()`, after `disk.write_sync` succeeds): first advance `let d = lane.durable.fetch_max(through, Ordering::AcqRel).max(through);`; then briefly lock `lane.pending`, compute `next_dirty = earliest_undurable(&mut pending, d)`, and execute `lane.dirty_since_ts.store(next_dirty, Ordering::Release)` before releasing `lane.ends`.
-    - On `Redo::cut(disk, turn, covered)` (`redo.rs:505-529`, holding `lane.ends` and `lane.pending`): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate and sync turn `turn`, advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
+    - On `Redo::cut(disk, turn, covered)` (`redo.rs`, holding `lane.ends` for its bookkeeping): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate turn `turn` with no barrier after releasing `lane.ends`, under `lane.cutting` (§16.3, *The cut truncates off `lane.ends`*), advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
   - `durable: AtomicU64` — initialized to **`replay.newest`**; every commit pushed to this lane with timestamp `<= durable` is durable on disk.
 - **Lock-free clean-lane skip rule in `Redo::sync(disk, own_lane, ts)`:**
   - Because `Clock::publish` assigns strictly consecutive timestamps (`version.rs:879-890`) and `Redo::push` writes `last_pushed_ts` and `dirty_since_ts` with `Release` before `Clock::publish` releases, any thread entering `Redo::sync(disk, own_lane, ts)` after its own commit `ts` published is guaranteed by release-acquire transitivity to observe every commit `ts' <= ts` pushed to every lane `j`.
@@ -1066,6 +1066,78 @@ Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine |
 **Sources.** Apache Cassandra `CASSANDRA-6809`, `CASSANDRA-8771`, `CASSANDRA-8729` (CommitLog recycling regression & replay corruption); Linux `statx(2)` (`STATX_DIOALIGN`, Linux 6.1+); Apple `fcntl(2)` (`F_NOCACHE`, `F_FULLFSYNC`); Microsoft Win32 `CreateFileW` (`FILE_FLAG_NO_BUFFERING`, `FILE_FLAG_WRITE_THROUGH`) and `GetFileInformationByHandleEx` (`FileStorageInfo`).
 
 **Falsified by.** Paired quiesced A/B on shipped features showing cyclic rings fail to beat background pre-allocated fresh turn files (in which case cyclic rings are dropped and background pre-allocated fresh turn files ship); reopening a 4-commit ring file written with `B_write = 4096` on a host with `B_read = 16384` (either intact or with offset `0` torn mid-wraparound) failing to decode all durable commits `[1, 2, 3, 4]` identically; a mixed-stride or invalid/misaligned-`block_stride` or `generation == 0` verified ring file (explicitly including a `32 KiB` ring with a verified `16 KiB`-stride frame in `[0, 16384)` and a `4 KiB`-stride frame at `20480`, `24576`, or `28672`, or an authenticated frame with misaligned/non-power-of-two `block_stride` or `generation == 0`) failing to reject with `LimboError::Corrupt`; any **checksum-incomplete / unverified** cut of an unsynced first ring append (`0` verified frames, where `block_hash` fails — explicitly including cuts at bytes `1, 2, 3, 4, 16, 32, 40, 64, 96` starting with `b"ARNG"` and zeroed thereafter, tears inside `payload_len` bytes `9..15` of a recycled 1-block slot overwriting `payload_len = 4048` (`0xd0 0x0f..`) with `payload_len = 255` (`0xff 0x00..`) leaving out-of-range unverified `payload_len = 4095 > file_len - 40`, AND a 17-byte torn overwrite of a checkpointed single-slot ring from `generation = 255` to `256` leaving unverified `generation == 0` with valid `block_stride` and zero bytes past `span`) failing with `LimboError::Corrupt` instead of classifying as an accepted empty torn first write and running `reinit_for_host_stride` (`truncate(0) + sync`, host-aligned pre-allocation + `sync`, `file_stride = Some(B_host)`) before accepting an append; a cut in trailing zero padding (e.g., at byte `40 + payload_len = 100` of a 4096-byte frame, byte-identical to an acknowledged frame whose `block_hash` and inner `MAGIC_V2` checksums both pass) being discarded as empty instead of replayed normally under the verified-frame branch; a zero-verified-frame file carrying wrong-format/garbage offset-0 magic (`b"ARDO"`, `b"ARD2"`, `b"XXXX"`, `b"A\x01\0\0"`) or non-zero bytes past a torn first-write prefix (e.g., two damaged frames in an `8192`-byte ring or non-zero trailing bytes past `span`) opening silently instead of failing closed with `LimboError::Corrupt`; any legal `MAGIC_V2` record (up to `HEAD_V2 + u32::MAX = 4,294,967,336` bytes) failing to encode in the outer `RING_MAGIC` `payload_len: u64` header or any multi-record batch splitting mid-record across frames; a bounded watchdog test where concurrent `write_sync` writers hit a full ring across multiple lanes (plus `make_tree`/`log_alone` under `gate.write()`, a refused-checkpoint/blocked-growth disk case, and wrapped growth with end-of-ring padding such as `live = [(2B, 2B), (0, 2B)]` in a `5B` ring) hanging, deadlocking inside `Redo::cut()`, losing pending records, overwriting un-checkpointed blocks, or failing to return a typed `LimboError::DatabaseFull`/I/O error immediately; any acknowledged commit lost across 10,000-seed torn wraparound or wrapped-growth relocation crash tests (`T-T1.3.1`, `T-T1.4.1`); or any `+unsafe` introduced outside `uring.rs`/`memory.rs`.
+
+**Status (`W2-3B2`, 2026-12-06): turn files stay the shipped layout; the ring is not wired.**
+- *The gate has not run.* No paired A/B of `RedoRing` (`redo_ring.rs`) against turn files has been
+  measured: the only host available for this change had a load average of 11.8–21.4 on 18 cores,
+  against the `< 2` this section and `CLAUDE.md §7` require. By this section's own rule the turn
+  files (`redo-<lane>-<turn>`) remain the one native redo layout, and `RedoRing` and
+  `AdaptiveCohortSizer` stay unwired: built and tested in `crates/engine/tests/versioned_redo_ring.rs`,
+  but on no commit or recovery path.
+- *What `CP2`'s `sample` showed, and what changed for it.* On `simple_update_tcp_c32_p256`
+  (212,299 TPS), 1,625 of 1,902 samples (85.4%) of the `amphora-macos-ioring` thread sat in
+  `fcntl(F_FULLFSYNC)` on one channel, and `Redo::cut` held `lane.ends` across `ftruncate(0)` of
+  the retired turn (7.4–19.6 ms tails on APFS), stalling that lane's flushes. Two changes follow:
+  1. *One channel per turn file* (`disk.rs`, `Files::redo_rings`, `TurnChannel`): `redo-<lane>-0`
+     and `redo-<lane>-1` each have their own `IoRingBackend`, lock and allocated length, where
+     both turns of a lane used to share one. A barrier on one turn never queues behind I/O on
+     the other. Each channel opens lazily, so a lane whose second turn is used pays one more
+     kernel ring handle (a `kqueue` on macOS, an `io_uring` on Linux, an I/O ring or completion
+     port on Windows), one more registered slab bank and, on macOS, one more
+     `amphora-macos-ioring` worker thread than when both turns shared a channel; a lane whose
+     second turn is never used holds one file descriptor fewer, its second file never opened.
+  2. *The cut truncates off `lane.ends`* (`redo.rs`, `Redo::cut`): it does its bookkeeping
+     under `lane.ends`, takes `lane.cutting` (lock order `ends` -> `cutting`), refuses if the log
+     is already poisoned, sets `owed_cut[turn]`, releases `ends`, and only then truncates the
+     retired turn on its own channel. `owed_cut[turn]` is set and cleared only under `cutting`:
+     a second cut of the same turn (which `switch` hands back while the first is unfinished)
+     queues on `cutting` and raises the flag only after the first has cleared it, so a flush
+     never finds it clear while a truncation is still to run.
+     The lane's flushes to its active turn neither wait for the truncation nor share its file
+     lock. A flush about to write a turn still owed its cut (an append that read the turn
+     before a switch) waits on `cutting` first (`Redo::await_cut`), so nothing is written to a
+     file ahead of its truncation. The `ftruncate(0)` itself still runs, on the checkpoint's
+     thread: removing it needs either the ring or fresh pre-allocated turn files, and that is
+     what the A/B decides.
+
+```mermaid
+sequenceDiagram
+    participant C as Redo::cut (checkpoint thread)
+    participant E as lane.ends
+    participant K as lane.cutting
+    participant F as flush of the active turn 1
+    participant D0 as redo-L-0 channel
+    participant D1 as redo-L-1 channel
+    C->>E: lock: clear turn 0's pending, offsets[0] = 0, durable = max(durable, covered)
+    C->>K: lock, owed_cut[0] = true
+    C->>E: unlock
+    par the cut truncates the retired turn
+        C->>D0: ftruncate(0)
+    and the lane keeps flushing
+        F->>E: lock: turn_to_flush = 1, await_cut(1) finds nothing owed
+        F->>D1: pwrite + F_FULLFSYNC / fdatasync / FlushFileBuffers
+        F->>E: unlock
+    end
+    C->>K: owed_cut[0] = false, unlock
+```
+- *Proven by* `crates/engine/tests/versioned_redo_ring.rs`:
+  `a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one` (a cut parked
+  inside its truncation of turn 0 while a flush of turn 1 on the same lane completes),
+  `a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing` (the process stops
+  before the parked truncation runs, the power is cut over 16 seeds, and recovery from the
+  checkpoint replays exactly the acknowledged commits after it),
+  `a_flush_to_the_turn_being_cut_waits_for_its_truncation` (a flush to the turn a parked cut
+  is truncating writes nothing until the truncation is done, and returns its error if it fails),
+  `a_second_cut_of_the_same_turn_never_truncates_an_acknowledged_commit` (two cuts of one turn
+  queued on `cutting` keep a commit flushed between them), and, on real files (`F_FULLFSYNC` on
+  macOS), `each_turn_file_owns_its_barrier_channel`,
+  `concurrent_flushes_to_both_turns_keep_each_files_bytes` and
+  `a_turn_file_cut_to_nothing_is_preallocated_again`.
+- *Next.* Run the paired A/B on a quiet host (`loadavg < 2`, alternating reps, real barriers):
+  variant A is fresh, pre-allocated turn files with the cut's truncation moved to background
+  preparation; variant B is `RedoRing` in place of both turn files with `AdaptiveCohortSizer`
+  sizing its cohorts. Report median, p99, CV, bytes per flush, flushes per second and
+  crash-recovery parity for each. Then wire the winner and delete the loser.
 
 ---
 

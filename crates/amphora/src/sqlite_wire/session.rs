@@ -52,11 +52,17 @@ impl ColumnMeta {
     }
 
     fn byte_size(&self) -> usize {
-        let name_bytes = self.names.iter().fold(0usize, |sum, name| {
-            sum.saturating_add(name.capacity())
-                .saturating_add(std::mem::size_of::<String>())
-        });
-        name_bytes.saturating_add(self.encoded.capacity())
+        let names_vec = self
+            .names
+            .capacity()
+            .saturating_mul(std::mem::size_of::<String>());
+        let names_buf = self
+            .names
+            .iter()
+            .fold(0usize, |sum, name| sum.saturating_add(name.capacity()));
+        names_vec
+            .saturating_add(names_buf)
+            .saturating_add(self.encoded.capacity())
     }
 }
 
@@ -98,7 +104,7 @@ struct Cached {
     reads: bool,
     bound_params: usize,
     needs_reset: bool,
-    base_bytes: usize,
+    key_capacity: usize,
     columns: ColumnMeta,
     charge: SessionCharge,
 }
@@ -109,9 +115,30 @@ struct Prepared {
     reads: bool,
     bound_params: usize,
     needs_reset: bool,
-    base_bytes: usize,
     columns: ColumnMeta,
     charge: SessionCharge,
+}
+
+/// Exact heap footprint of a [`Prepared`] entry: its `Box<Prepared>` shell outside `Statement`,
+/// `Statement::memory_footprint_bytes()` (which includes `size_of::<Statement>()`, compiled plan,
+/// SQL text capacity, registers, cursors, and point-lookup buffers), and cached column metadata.
+fn prepared_bytes(statement: &Statement, columns: &ColumnMeta) -> usize {
+    std::mem::size_of::<Prepared>()
+        .saturating_sub(std::mem::size_of::<Statement>())
+        .saturating_add(statement.memory_footprint_bytes())
+        .saturating_add(columns.byte_size())
+}
+
+/// Exact heap footprint of a [`Cached`] entry in `Statements::cache`, adding the map's owned SQL
+/// key `String` capacity beside `Statement::memory_footprint_bytes()` and cached column metadata.
+fn cached_bytes(key_capacity: usize, statement: &Statement, columns: &ColumnMeta) -> usize {
+    std::mem::size_of::<String>()
+        .saturating_add(key_capacity)
+        .saturating_add(
+            std::mem::size_of::<Cached>().saturating_sub(std::mem::size_of::<Statement>()),
+        )
+        .saturating_add(statement.memory_footprint_bytes())
+        .saturating_add(columns.byte_size())
 }
 
 /// A session's prepared statements by id. Closed ids are reused (LIFO) before growing the table;
@@ -126,6 +153,29 @@ struct Slots {
 const SLOT_BYTES: usize = std::mem::size_of::<Option<Box<Prepared>>>() + std::mem::size_of::<u32>();
 
 impl Slots {
+    fn ensure_room(&mut self, budget: &Arc<Budget>) -> Result<(), Refusal> {
+        if !self.free.is_empty() || self.slots.len() < self.slots.capacity() {
+            return Ok(());
+        }
+        let _ = u32::try_from(self.slots.len())
+            .map_err(|_| amphora_api::invalid("prepared statements", "more than u32 ids"))?;
+        let grown = self.slots.capacity().saturating_mul(2).max(1);
+        let bytes = grown.saturating_mul(SLOT_BYTES);
+        match &mut self.charge {
+            Some(charge) => charge.cover(bytes)?,
+            None => {
+                let mut charge = SessionCharge::new(Arc::clone(budget), 0);
+                charge.cover(bytes)?;
+                self.charge = Some(charge);
+            }
+        }
+        let more = grown.saturating_sub(self.slots.len());
+        self.slots.reserve_exact(more);
+        self.free
+            .reserve_exact(grown.saturating_sub(self.free.len()));
+        Ok(())
+    }
+
     fn insert(&mut self, budget: &Arc<Budget>, prepared: Prepared) -> Result<u32, Refusal> {
         if let Some(id) = self.free.pop() {
             let slot = usize::try_from(id)
@@ -137,24 +187,9 @@ impl Slots {
             *slot = Some(Box::new(prepared));
             return Ok(id);
         }
+        self.ensure_room(budget)?;
         let id = u32::try_from(self.slots.len())
             .map_err(|_| amphora_api::invalid("prepared statements", "more than u32 ids"))?;
-        if self.slots.len() == self.slots.capacity() {
-            let grown = self.slots.capacity().saturating_mul(2).max(1);
-            let bytes = grown.saturating_mul(SLOT_BYTES);
-            match &mut self.charge {
-                Some(charge) => charge.cover(bytes)?,
-                None => {
-                    let mut charge = SessionCharge::new(Arc::clone(budget), 0);
-                    charge.cover(bytes)?;
-                    self.charge = Some(charge);
-                }
-            }
-            let more = grown.saturating_sub(self.slots.len());
-            self.slots.reserve_exact(more);
-            self.free
-                .reserve_exact(grown.saturating_sub(self.free.len()));
-        }
         self.slots.push(Some(Box::new(prepared)));
         Ok(id)
     }
@@ -210,6 +245,16 @@ impl AsOp for (u32, Vec<Value>) {
     }
 }
 
+/// Outcome of a write request: either zero-alloc `Affected` for single non-`RETURNING` writes or
+/// full `Tables` for `RETURNING` and multi-statement writes.
+pub(crate) enum WriteReply {
+    Affected {
+        affected: u64,
+        last_insert_rowid: i64,
+    },
+    Tables(Vec<Table>),
+}
+
 /// Outcome of attempting to stream a point lookup inside a [`ReadBurst`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BurstStep {
@@ -254,26 +299,39 @@ enum Control {
 struct Statements {
     budget: Arc<Budget>,
     cache: HashMap<String, Cached>,
+    cache_schema_gen: u64,
     prepared: Slots,
     clock: u64,
 }
 
 impl Statements {
-    fn new(budget: Arc<Budget>) -> Self {
+    fn new(budget: Arc<Budget>, schema_gen: u64) -> Self {
         Self {
             budget,
             cache: HashMap::new(),
+            cache_schema_gen: schema_gen,
             prepared: Slots::default(),
             clock: 0,
         }
     }
 
-    fn charge(&mut self, bytes: usize) -> Result<SessionCharge, Ran> {
-        let mut held = SessionCharge::new(Arc::clone(&self.budget), 0);
+    /// Drops ad-hoc SQL cache entries compiled before a schema mutation so stale-schema bytecode
+    /// (including one-shot DDL such as `CREATE TABLE`) releases its `Use::Sessions` charge
+    /// immediately rather than pinning dead statements until LRU eviction.
+    #[inline]
+    fn drop_stale_cache(&mut self, conn: &Connection) {
+        let schema_gen = conn.schema_generation();
+        if schema_gen != self.cache_schema_gen {
+            self.cache = HashMap::new();
+            self.cache_schema_gen = schema_gen;
+        }
+    }
+
+    fn cover_or_evict(&mut self, held: &mut SessionCharge, bytes: usize) -> Result<(), Ran> {
         loop {
             match held.cover(bytes) {
-                Ok(()) => return Ok(held),
-                Err(refusal) => {
+                Ok(()) => return Ok(()),
+                Err(refusal @ Refusal::TooLarge { .. }) => {
                     let Some(oldest) = self
                         .cache
                         .iter()
@@ -284,6 +342,33 @@ impl Statements {
                     };
                     self.cache.remove(&oldest);
                 }
+                Err(refusal) => return Err(Ran::Refused(refusal)),
+            }
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<SessionCharge, Ran> {
+        let mut held = SessionCharge::new(Arc::clone(&self.budget), 0);
+        self.cover_or_evict(&mut held, bytes)?;
+        Ok(held)
+    }
+
+    fn insert_prepared(&mut self, prepared: Prepared) -> Result<u32, Refusal> {
+        loop {
+            match self.prepared.ensure_room(&self.budget) {
+                Ok(()) => return self.prepared.insert(&self.budget, prepared),
+                Err(refusal @ Refusal::TooLarge { .. }) => {
+                    let Some(oldest) = self
+                        .cache
+                        .iter()
+                        .min_by_key(|(_, cached)| cached.used)
+                        .map(|(key, _)| key.clone())
+                    else {
+                        return Err(refusal);
+                    };
+                    self.cache.remove(&oldest);
+                }
+                Err(refusal) => return Err(refusal),
             }
         }
     }
@@ -299,7 +384,7 @@ impl Statements {
             return Ok(());
         }
         let next = ColumnMeta::from_statement(&prepared.statement, schema_cookie);
-        let total = prepared.base_bytes.saturating_add(next.byte_size());
+        let total = prepared_bytes(&prepared.statement, &next);
         prepared.charge.cover(total)?;
         prepared.columns = next;
         Ok(())
@@ -310,35 +395,43 @@ impl Statements {
             return Ok(());
         }
         let next = ColumnMeta::from_statement(&cached.statement, schema_cookie);
-        let total = cached.base_bytes.saturating_add(next.byte_size());
+        let total = cached_bytes(cached.key_capacity, &cached.statement, &next);
         cached.charge.cover(total)?;
         cached.columns = next;
         Ok(())
     }
 
     fn compile(&mut self, conn: &Arc<Connection>, storage: &Storage, sql: &str) -> Result<(), Ran> {
+        self.drop_stale_cache(conn);
         if self.cache.contains_key(sql) {
             return Ok(());
         }
         crate::sql::validate_autocommit(sql).map_err(Ran::Sql)?;
         let reads = crate::sql::selects(sql).map_err(Ran::Sql)?;
-        let base_bytes = sql.len().saturating_add(std::mem::size_of::<Cached>());
-        let pre_charge = self.charge(base_bytes)?;
+        let pre_bytes = sql.len().saturating_add(std::mem::size_of::<Cached>());
+        let mut charge = self.charge(pre_bytes)?;
         let statement = conn.prepare(sql).map_err(Ran::Engine)?;
         let schema_cookie = storage.header_metadata().schema_cookie;
         let columns = ColumnMeta::from_statement(&statement, schema_cookie);
-        let total_bytes = base_bytes.saturating_add(columns.byte_size());
-        drop(pre_charge);
-        let charge = self.charge(total_bytes)?;
+        let key = sql.to_owned();
+        let key_capacity = key.capacity();
+        let total_bytes = cached_bytes(key_capacity, &statement, &columns);
+        if let Err(ran) = self.cover_or_evict(&mut charge, total_bytes) {
+            drop(key);
+            drop(columns);
+            drop(statement);
+            drop(charge);
+            return Err(ran);
+        }
         self.cache.insert(
-            sql.to_owned(),
+            key,
             Cached {
                 statement,
                 used: self.clock,
                 reads,
                 bound_params: 0,
                 needs_reset: false,
-                base_bytes,
+                key_capacity,
                 columns,
                 charge,
             },
@@ -377,11 +470,12 @@ pub(crate) struct ReadBurst<'s> {
 
 impl ReadBurst<'_> {
     /// Streams prepared point lookup `id` directly into `writer` on the burst's pinned snapshot,
-    /// moving owned `params` directly into `Statement::bind_at` with zero `value.clone()`.
+    /// draining `params` straight into `Statement::bind_at` so callers reuse `params`' backing
+    /// buffer with zero heap allocation on warm bursts.
     pub(crate) fn try_stream_prepared(
         &mut self,
         id: u32,
-        params: Vec<Value>,
+        params: &mut Vec<Value>,
         writer: &mut FrameWriter,
     ) -> Result<BurstStep, Refusal> {
         let prepared = self
@@ -411,11 +505,11 @@ impl ReadBurst<'_> {
     }
 
     /// Streams ad-hoc SQL point lookup `sql` directly into `writer` on the burst's pinned
-    /// snapshot, moving owned `params` into `Statement::bind_at` with zero `value.clone()`.
+    /// snapshot, draining `params` into `Statement::bind_at` with zero `value.clone()`.
     pub(crate) fn try_stream_sql(
         &mut self,
         sql: &str,
-        params: Vec<Value>,
+        mut params: Vec<Value>,
         writer: &mut FrameWriter,
     ) -> Result<BurstStep, Refusal> {
         self.statements
@@ -440,7 +534,7 @@ impl ReadBurst<'_> {
                 needs_reset: &mut cached.needs_reset,
                 columns: &cached.columns,
             },
-            params,
+            &mut params,
             &self.guard,
             self.timeout,
             writer,
@@ -478,11 +572,12 @@ impl Session {
             commit: compile("COMMIT")?,
             rollback: compile("ROLLBACK")?,
         });
+        let schema_gen = conn.schema_generation();
         Ok(Self {
             conn,
             storage,
             controls,
-            statements: Statements::new(budget),
+            statements: Statements::new(budget, schema_gen),
             timeout_ms: 0,
         })
     }
@@ -573,14 +668,16 @@ impl Session {
         self.storage.kick_durable_flusher();
     }
 
-    /// Compiles and validates `sql` into a prepared statement id, charging `Use::Sessions`.
+    /// Compiles and validates `sql` into a prepared statement id, charging `Use::Sessions` for the
+    /// exact `Statement::memory_footprint_bytes()`, shell, column metadata, and slot table.
     pub(crate) fn prepare(&mut self, sql: &str) -> Result<(u32, Vec<String>), Refusal> {
+        self.statements.drop_stale_cache(&self.conn);
         crate::sql::validate_autocommit(sql).map_err(|e| Ran::Sql(e).refusal(0))?;
         let reads = crate::sql::selects(sql).map_err(|e| Ran::Sql(e).refusal(0))?;
-        let base_bytes = sql.len().saturating_add(std::mem::size_of::<Prepared>());
-        let pre_charge = self
+        let pre_bytes = sql.len().saturating_add(std::mem::size_of::<Prepared>());
+        let mut charge = self
             .statements
-            .charge(base_bytes)
+            .charge(pre_bytes)
             .map_err(|ran| ran.refusal(0))?;
         let statement = self
             .conn
@@ -590,24 +687,21 @@ impl Session {
         let columns = ColumnMeta::from_statement(&statement, schema_cookie);
         crate::serve::columns_fit(&columns.names)?;
         let out_columns = columns.names.clone();
-        let total_bytes = base_bytes.saturating_add(columns.byte_size());
-        drop(pre_charge);
-        let charge = self
-            .statements
-            .charge(total_bytes)
-            .map_err(|ran| ran.refusal(0))?;
-        let id = self.statements.prepared.insert(
-            &self.statements.budget,
-            Prepared {
-                statement,
-                reads,
-                bound_params: 0,
-                needs_reset: false,
-                base_bytes,
-                columns,
-                charge,
-            },
-        )?;
+        let total_bytes = prepared_bytes(&statement, &columns);
+        if let Err(ran) = self.statements.cover_or_evict(&mut charge, total_bytes) {
+            drop(columns);
+            drop(statement);
+            drop(charge);
+            return Err(ran.refusal(0));
+        }
+        let id = self.statements.insert_prepared(Prepared {
+            statement,
+            reads,
+            bound_params: 0,
+            needs_reset: false,
+            columns,
+            charge,
+        })?;
         Ok((id, out_columns))
     }
 
@@ -649,8 +743,8 @@ impl Session {
         let start = writer.len();
         let outcome = match self.try_begin_read_burst(left)? {
             Some(mut burst) => {
-                let owned_params: Vec<Value> = params.to_vec();
-                match burst.try_stream_prepared(id, owned_params, writer) {
+                let mut owned_params: Vec<Value> = params.to_vec();
+                match burst.try_stream_prepared(id, &mut owned_params, writer) {
                     Ok(BurstStep::Encoded) => match burst.finish() {
                         Ok(_) => LocalBurst::Done(Ok(true)),
                         Err(LimboError::SerializationFailure) => {
@@ -700,19 +794,19 @@ impl Session {
         table.end_encoded(&prepared.columns.encoded, 0, 0)
     }
 
-    /// Runs prepared statement `id` with owned `params` (zero `value.clone()`), encoding straight
+    /// Runs prepared statement `id` draining `params` (zero `value.clone()`), encoding straight
     /// into `writer` via cached column names.
     pub(crate) async fn read_into_owned(
         &mut self,
         id: u32,
-        params: Vec<Value>,
+        params: &mut Vec<Value>,
         writer: &mut FrameWriter,
         until: Instant,
     ) -> Result<bool, Refusal> {
         self.roll_back().await?;
         let mut table = writer.begin_table()?;
         let ran = self
-            .step_prepared_owned(id, params, Access::Read, until, &mut table)
+            .step_prepared_drain(id, params, Access::Read, until, &mut table)
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
@@ -725,26 +819,26 @@ impl Session {
         table.end_encoded(&prepared.columns.encoded, 0, 0)
     }
 
-    /// Runs ad-hoc SQL `request` with owned `params` straight into `writer` via cached column
+    /// Runs ad-hoc SQL `sql` with owned `params` straight into `writer` via cached column
     /// names (zero `Vec<Vec<Value>>` materialization when the frame fits `RESULT_MAX`).
     pub(crate) async fn read_sql_into_owned(
         &mut self,
-        request: WireStatement,
+        sql: &str,
+        mut params: Vec<Value>,
         writer: &mut FrameWriter,
         until: Instant,
     ) -> Result<bool, Refusal> {
         self.roll_back().await?;
-        let sql = request.sql;
         let mut table = writer.begin_table()?;
         let ran = self
-            .step_sql_owned(&sql, request.params, Access::Read, until, &mut table)
+            .step_sql_drain(sql, &mut params, Access::Read, until, &mut table)
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
         let cookie = self.storage.header_metadata().schema_cookie;
         let cached = self
             .statements
-            .touch_cached_mut(&sql)
+            .touch_cached_mut(sql)
             .map_err(|ran| ran.refusal(0))?;
         Statements::refresh_cached_columns(cached, cookie)?;
         table.end_encoded(&cached.columns.encoded, 0, 0)
@@ -862,15 +956,17 @@ impl Session {
     ) -> Result<Vec<Table>, Refusal> {
         self.roll_back().await?;
         let mut conflicted: Option<String> = None;
-        loop {
+        let result = loop {
             let ran = self.transact(ops, until).await;
-            self.end_open_transaction("SQL write").await?;
+            if let Err(refusal) = self.end_open_transaction("SQL write").await {
+                break Err(refusal);
+            }
             let why = match ran {
-                Ok(tables) => return Ok(tables),
+                Ok(tables) => break Ok(tables),
                 Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
                     conflicted.take().unwrap_or_default()
                 }
-                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Refused(refusal)) => break Err(refusal),
                 Err(Failed::Conflict(error)) if Instant::now() < until => {
                     conflicted = Some(error.to_string());
                     yield_now().await;
@@ -878,28 +974,32 @@ impl Session {
                 }
                 Err(Failed::Conflict(error)) => error.to_string(),
             };
-            return Err(Refusal::Serialization {
+            break Err(Refusal::Serialization {
                 what: "SQL write".into(),
                 why,
             });
-        }
+        };
+        self.statements.drop_stale_cache(&self.conn);
+        result
     }
 
-    /// Runs a single prepared write with owned `params`, moving TEXT/BLOB buffers straight into
-    /// `Statement::bind_at` once (preserving them across `reset`/`reprepare` on conflict retries).
+    /// Runs a single prepared write draining `params` directly into `Statement::bind_at` once
+    /// (preserving them across `reset`/`reprepare` on conflict retries) and returning
+    /// [`WriteReply::Affected`] with zero `Vec<Table>` allocation when the statement has no
+    /// result columns.
     pub(crate) async fn write_exec_owned(
         &mut self,
         id: u32,
-        params: Vec<Value>,
+        params: &mut Vec<Value>,
         until: Instant,
-    ) -> Result<Vec<Table>, Refusal> {
+    ) -> Result<WriteReply, Refusal> {
         self.roll_back().await?;
         let returns_rows = {
             let prepared = self
                 .statements
                 .prepared_mut(id)
                 .map_err(|ran| ran.refusal(0))?;
-            bind_owned(&mut prepared.statement, &mut prepared.bound_params, params)
+            bind_drain(&mut prepared.statement, &mut prepared.bound_params, params)
                 .map_err(|ran| ran.refusal(0))?;
             prepared.statement.num_columns() > 0
         };
@@ -912,12 +1012,12 @@ impl Session {
         &mut self,
         mut statements: Vec<WireStatement>,
         until: Instant,
-    ) -> Result<Vec<Table>, Refusal> {
+    ) -> Result<WriteReply, Refusal> {
         if statements.len() != 1 {
-            return self.write(&statements, until).await;
+            return self.write(&statements, until).await.map(WriteReply::Tables);
         }
-        let Some(only) = statements.pop() else {
-            return self.write(&statements, until).await;
+        let Some(mut only) = statements.pop() else {
+            return self.write(&statements, until).await.map(WriteReply::Tables);
         };
         self.roll_back().await?;
         self.statements
@@ -928,8 +1028,12 @@ impl Session {
                 .statements
                 .touch_cached_mut(&only.sql)
                 .map_err(|ran| ran.refusal(0))?;
-            bind_owned(&mut cached.statement, &mut cached.bound_params, only.params)
-                .map_err(|ran| ran.refusal(0))?;
+            bind_drain(
+                &mut cached.statement,
+                &mut cached.bound_params,
+                &mut only.params,
+            )
+            .map_err(|ran| ran.refusal(0))?;
             cached.statement.num_columns() > 0
         };
         self.retry_single_bound_write(BoundTarget::Sql(&only.sql), returns_rows, until)
@@ -941,13 +1045,13 @@ impl Session {
         &mut self,
         mut ops: Vec<(u32, Vec<Value>)>,
         until: Instant,
-    ) -> Result<Vec<Table>, Refusal> {
+    ) -> Result<WriteReply, Refusal> {
         if ops.len() == 1
-            && let Some((id, params)) = ops.pop()
+            && let Some((id, mut params)) = ops.pop()
         {
-            return self.write_exec_owned(id, params, until).await;
+            return self.write_exec_owned(id, &mut params, until).await;
         }
-        self.write(&ops, until).await
+        self.write(&ops, until).await.map(WriteReply::Tables)
     }
 
     async fn retry_single_bound_write(
@@ -955,19 +1059,21 @@ impl Session {
         target: BoundTarget<'_>,
         returns_rows: bool,
         until: Instant,
-    ) -> Result<Vec<Table>, Refusal> {
+    ) -> Result<WriteReply, Refusal> {
         let mut conflicted: Option<String> = None;
-        loop {
+        let result = loop {
             let ran = self
                 .transact_single_bound(target, returns_rows, until)
                 .await;
-            self.end_open_transaction("SQL write").await?;
+            if let Err(refusal) = self.end_open_transaction("SQL write").await {
+                break Err(refusal);
+            }
             let why = match ran {
-                Ok(table) => return Ok(vec![table]),
+                Ok(reply) => break Ok(reply),
                 Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
                     conflicted.take().unwrap_or_default()
                 }
-                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Refused(refusal)) => break Err(refusal),
                 Err(Failed::Conflict(error)) if Instant::now() < until => {
                     conflicted = Some(error.to_string());
                     yield_now().await;
@@ -975,11 +1081,13 @@ impl Session {
                 }
                 Err(Failed::Conflict(error)) => error.to_string(),
             };
-            return Err(Refusal::Serialization {
+            break Err(Refusal::Serialization {
                 what: "SQL write".into(),
                 why,
             });
-        }
+        };
+        self.statements.drop_stale_cache(&self.conn);
+        result
     }
 
     async fn transact_single_bound(
@@ -987,13 +1095,24 @@ impl Session {
         target: BoundTarget<'_>,
         returns_rows: bool,
         until: Instant,
-    ) -> Result<Table, Failed> {
+    ) -> Result<WriteReply, Failed> {
         let mut rows = Rows::default();
         if !returns_rows {
-            return self
-                .one_bound(target, Access::Write, until, &mut rows)
-                .await
-                .map_err(|ran| Failed::of(ran, 0));
+            let ran = match target {
+                BoundTarget::Prepared(id) => {
+                    self.step_already_bound_prepared(id, Access::Write, until, &mut rows)
+                        .await
+                }
+                BoundTarget::Sql(sql) => {
+                    self.step_already_bound_sql(sql, Access::Write, until, &mut rows)
+                        .await
+                }
+            };
+            ran.map_err(|ran| Failed::of(ran, 0))?;
+            return Ok(WriteReply::Affected {
+                affected: u64::try_from(self.conn.changes()).unwrap_or(0),
+                last_insert_rowid: self.conn.last_insert_rowid(),
+            });
         }
         self.control(Control::Begin, Some(until))
             .await
@@ -1006,7 +1125,7 @@ impl Session {
             Ok(table) => self
                 .control(Control::Commit, Some(until))
                 .await
-                .map(|()| table)
+                .map(|()| WriteReply::Tables(vec![table]))
                 .map_err(|ran| Failed::of(ran, 1)),
             Err(failed) => Err(failed),
         };
@@ -1248,10 +1367,10 @@ impl Session {
         .await
     }
 
-    async fn step_prepared_owned(
+    async fn step_prepared_drain(
         &mut self,
         id: u32,
-        params: Vec<Value>,
+        params: &mut Vec<Value>,
         access: Access,
         until: Instant,
         sink: &mut impl Sink,
@@ -1265,7 +1384,7 @@ impl Session {
             )));
         }
         let left = left(until)?;
-        bind_owned(&mut prepared.statement, &mut prepared.bound_params, params)?;
+        bind_drain(&mut prepared.statement, &mut prepared.bound_params, params)?;
         step_statement(
             conn,
             &mut prepared.statement,
@@ -1305,10 +1424,10 @@ impl Session {
         .await
     }
 
-    async fn step_sql_owned(
+    async fn step_sql_drain(
         &mut self,
         sql: &str,
-        params: Vec<Value>,
+        params: &mut Vec<Value>,
         access: Access,
         until: Instant,
         sink: &mut impl Sink,
@@ -1323,7 +1442,7 @@ impl Session {
             )));
         }
         let left = left(until)?;
-        bind_owned(&mut cached.statement, &mut cached.bound_params, params)?;
+        bind_drain(&mut cached.statement, &mut cached.bound_params, params)?;
         step_statement(
             conn,
             &mut cached.statement,
@@ -1402,7 +1521,7 @@ struct CompiledSlot<'a> {
 
 fn stream_in_burst(
     slot: CompiledSlot<'_>,
-    params: Vec<Value>,
+    params: &mut Vec<Value>,
     guard: &ReadBurstGuard<'_>,
     timeout: Duration,
     writer: &mut FrameWriter,
@@ -1417,7 +1536,7 @@ fn stream_in_burst(
         statement.reset().map_err(|e| Ran::Engine(e).refusal(0))?;
         *needs_reset = false;
     }
-    bind_owned(statement, bound_params, params).map_err(|ran| ran.refusal(0))?;
+    bind_drain(statement, bound_params, params).map_err(|ran| ran.refusal(0))?;
     if timeout < Duration::from_millis(1) {
         statement.set_query_timeout_override(Some(Some(timeout)));
     }
@@ -1462,16 +1581,16 @@ fn native_owned(value: Value) -> amphora_engine::Value {
     }
 }
 
-fn bind_owned(
+fn bind_drain(
     statement: &mut Statement,
     bound_params: &mut usize,
-    params: Vec<Value>,
+    params: &mut Vec<Value>,
 ) -> Result<(), Ran> {
     let count = params.len();
     if *bound_params > count {
         statement.clear_bindings();
     }
-    for (at, value) in params.into_iter().enumerate() {
+    for (at, value) in params.drain(..).enumerate() {
         let index = at
             .checked_add(1)
             .and_then(NonZeroUsize::new)
@@ -2251,7 +2370,7 @@ mod tests {
             .unwrap()
             .expect("burst pins durable snapshot");
         assert!(matches!(
-            burst.try_stream_prepared(sel, vec![Value::Integer(1)], &mut point_writer),
+            burst.try_stream_prepared(sel, &mut vec![Value::Integer(1)], &mut point_writer),
             Ok(BurstStep::Encoded)
         ));
         let burst_fence = burst.finish().unwrap();
@@ -2280,7 +2399,8 @@ mod tests {
             .prepare("SELECT count(*) FROM t WHERE v = 200")
             .unwrap();
         assert!(
-            block_on(vdbe_reader.read_into_owned(cnt_id, vec![], &mut vdbe_writer, far())).unwrap()
+            block_on(vdbe_reader.read_into_owned(cnt_id, &mut vec![], &mut vdbe_writer, far()))
+                .unwrap()
         );
         let vdbe_fence = vdbe_reader
             .fence(mark)
@@ -2319,7 +2439,7 @@ mod tests {
             .unwrap()
             .expect("burst pins latest on OFF floor");
         assert!(matches!(
-            burst.try_stream_prepared(sel, vec![Value::Integer(1)], &mut off_writer),
+            burst.try_stream_prepared(sel, &mut vec![Value::Integer(1)], &mut off_writer),
             Ok(BurstStep::Encoded)
         ));
         let off_fence = burst
@@ -2341,5 +2461,265 @@ mod tests {
             panic!("expected tables");
         };
         assert_eq!(off_tables.pop().unwrap().rows, [[Value::Integer(300)]]);
+    }
+
+    /// W2C (`AC-MB.1.2`, `CLAUDE.md §2`): `Session::prepare` and ad-hoc SQL caching charge exact
+    /// `Statement::memory_footprint_bytes()` (+ SQL key capacity & column metadata), evict LRU
+    /// ad-hoc cache entries under tight budget, refuse `Refusal::TooLarge` without leaking charge,
+    /// and refund `Use::Sessions` to exact 0 on close/drop.
+    #[test]
+    fn session_caches_charge_statement_footprint_evict_and_refund_zero() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        block_on(session.write(
+            &[
+                sql("CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b INTEGER)"),
+                sql("INSERT INTO p VALUES (1, 'x', 7)"),
+            ],
+            far(),
+        ))
+        .unwrap();
+        // Reset session so setup ad-hoc cache entries are cleared before measurement.
+        drop(session);
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let raw = db.connect().unwrap();
+        let sql_cached = "SELECT a, b FROM p WHERE id = 1";
+        let sql_prep = "SELECT id, a, b FROM p WHERE id = ?1";
+        let oracle_cached = raw.prepare(sql_cached).unwrap().memory_footprint_bytes();
+        let oracle_prep = raw.prepare(sql_prep).unwrap().memory_footprint_bytes();
+        drop(raw);
+
+        // 1. Ad-hoc SQL cache charges >= Statement::memory_footprint_bytes() + key capacity.
+        let got = block_on(session.read(Op::Sql(&sql(sql_cached)), far())).unwrap();
+        assert_eq!(got.rows, [[Value::Text("x".into()), Value::Integer(7)]]);
+        let held_cached = budget.held(Use::Sessions);
+        assert!(
+            held_cached >= u64::try_from(oracle_cached + sql_cached.len()).unwrap(),
+            "cached charge {held_cached} must cover footprint {oracle_cached} + key"
+        );
+
+        // 2. Tight budget that fits `sql_prep` ONLY by evicting `sql_cached`: prepare succeeds
+        //    after evicting the LRU ad-hoc cache entry.
+        let non_sessions = budget.held(Use::Caches) + budget.held(Use::Queues);
+        let room_for_prep_only =
+            non_sessions + u64::try_from(oracle_prep + oracle_cached / 2 + 1024).unwrap();
+        fed.set(Some(room_for_prep_only), Some(0));
+        let (id, cols) = session.prepare(sql_prep).unwrap();
+        assert_eq!(cols, ["id", "a", "b"]);
+        assert!(
+            session.statements.cache.is_empty(),
+            "tight budget must evict ad-hoc SQL cache to make room for prepare"
+        );
+        let held_after_prep = budget.held(Use::Sessions);
+        assert!(
+            held_after_prep >= u64::try_from(oracle_prep).unwrap(),
+            "prepared charge {held_after_prep} must cover footprint {oracle_prep}"
+        );
+
+        // 3. Even tighter budget (< oracle_prep / 2 headroom): second prepare refuses TooLarge
+        //    with zero leaked charge.
+        let too_tight = non_sessions + held_after_prep + u64::try_from(oracle_prep / 2).unwrap();
+        fed.set(Some(too_tight), Some(0));
+        let refused = session.prepare("SELECT id, a, b FROM p WHERE id = ?1 AND b > 0");
+        assert!(
+            matches!(refused, Err(Refusal::TooLarge { .. })),
+            "tight prepare must refuse TooLarge, got {refused:?}"
+        );
+        assert_eq!(
+            budget.held(Use::Sessions),
+            held_after_prep,
+            "refused prepare must leak 0 bytes"
+        );
+
+        fed.set(Some(4 << 30), Some(0));
+        session.close(id).unwrap();
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "closing prepared statement must refund Use::Sessions to exact 0"
+        );
+    }
+
+    /// W2C (`AC-MB.1.1`, `T-T1.3.1`): a warm 64-frame `ReadBurst::try_stream_prepared` +
+    /// `PointFrame::finish` performs 0 `Readings::read()` calls and 0 `FrameWriter`/`Vec<Value>`
+    /// reallocations.
+    #[test]
+    fn warm_read_burst_point_lookup_does_zero_budget_reads_and_reuses_buffers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let reads = Arc::new(AtomicU64::new(0));
+        struct SharedCounted(Arc<AtomicU64>);
+        impl crate::memory::Readings for SharedCounted {
+            fn read(&self) -> crate::memory::Reading {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                crate::memory::Reading {
+                    limit: Some(4 << 30),
+                    resident: Some(0),
+                }
+            }
+        }
+        let budget = Budget::new(Box::new(SharedCounted(Arc::clone(&reads))));
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut setup = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let mark = setup.mark();
+        let mut stmts = vec![sql(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        )];
+        for id in 1..=64i64 {
+            stmts.push(WireStatement {
+                sql: "INSERT INTO t (id, v) VALUES (?1, ?2)".into(),
+                params: vec![Value::Integer(id), Value::Integer(id * 5)],
+            });
+        }
+        block_on(setup.write(&stmts, far())).unwrap();
+        let seed_ts = setup.fence(mark).unwrap();
+        block_on(setup.durable_through(seed_ts)).unwrap();
+        drop(setup);
+
+        let mut reader = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let (sel, _) = reader.prepare("SELECT v FROM t WHERE id = ?1").unwrap();
+        assert_eq!(
+            read_encoded(&mut reader, &budget, sel, 1).rows,
+            [[Value::Integer(5)]]
+        );
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        let mut params = Vec::with_capacity(1);
+
+        // Two warmup bursts settle FrameWriter Peaks and fast_rowid_cache / fast_point_row.
+        for _ in 0..2 {
+            let at = writer.len();
+            let mut burst = reader
+                .try_begin_read_burst(Duration::from_secs(30))
+                .unwrap()
+                .unwrap();
+            for id in 1..=64i64 {
+                params.clear();
+                params.push(Value::Integer(id));
+                assert!(matches!(
+                    burst.try_stream_prepared(sel, &mut params, &mut writer),
+                    Ok(BurstStep::Encoded)
+                ));
+            }
+            assert_eq!(burst.finish().unwrap(), None);
+            writer.answered_batch(at, None, 64);
+            let ready = writer.ready(u64::MAX);
+            writer.sent(ready);
+        }
+
+        let params_ptr = params.as_ptr();
+        let params_cap = params.capacity();
+        reads.store(0, Ordering::SeqCst);
+
+        let at = writer.len();
+        let mut burst = reader
+            .try_begin_read_burst(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        for id in 1..=64i64 {
+            params.clear();
+            params.push(Value::Integer(id));
+            assert!(matches!(
+                burst.try_stream_prepared(sel, &mut params, &mut writer),
+                Ok(BurstStep::Encoded)
+            ));
+        }
+        assert_eq!(burst.finish().unwrap(), None);
+        writer.answered_batch(at, None, 64);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "warm 64-frame ReadBurst::try_stream_prepared + PointFrame::finish must perform 0 Readings::read()"
+        );
+        assert_eq!(
+            params.as_ptr(),
+            params_ptr,
+            "params buffer reused with 0 reallocs"
+        );
+        assert_eq!(params.capacity(), params_cap);
+
+        let mut rest = writer.bytes();
+        for id in 1..=64i64 {
+            let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let SqlAnswer::Tables(mut tables) = postcard::from_bytes(&rest[4..4 + len]).unwrap()
+            else {
+                panic!("expected table");
+            };
+            assert_eq!(tables.pop().unwrap().rows, [[Value::Integer(id * 5)]]);
+            rest = &rest[4 + len..];
+        }
+        assert!(rest.is_empty());
+        let ready = writer.ready(u64::MAX);
+        writer.sent(ready);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// W2C (`AC-MB.1.2`, `CLAUDE.md §2`): DDL that mutates the connection schema immediately drops
+    /// stale ad-hoc SQL cache entries and refunds their `Use::Sessions` charge to 0 while keeping
+    /// explicitly prepared statements alive across schema changes.
+    #[test]
+    fn ddl_invalidates_stale_ad_hoc_sql_cache_and_refunds_sessions_budget() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("state.db"), Arc::clone(&budget)).unwrap();
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        // Single-statement DDL via `write_sql_owned` bumps schema_generation and must not leave
+        // the compiled CREATE TABLE pinned in `Statements::cache`.
+        block_on(session.write_sql_owned(
+            vec![sql(
+                "CREATE TABLE wide (id INTEGER PRIMARY KEY, a TEXT, b INTEGER)",
+            )],
+            far(),
+        ))
+        .unwrap();
+        assert!(
+            session.statements.cache.is_empty(),
+            "DDL must drop stale ad-hoc cache entries immediately"
+        );
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "stale DDL cache charge must refund to 0 immediately"
+        );
+
+        // Ad-hoc DML/SELECT is cached normally while schema is unchanged.
+        block_on(session.write_sql_owned(vec![sql("INSERT INTO wide VALUES (1, 'v', 7)")], far()))
+            .unwrap();
+        assert_eq!(session.statements.cache.len(), 1);
+        assert!(budget.held(Use::Sessions) > 0);
+
+        // Explicitly prepared statement survives subsequent DDL while stale ad-hoc cache clears.
+        let (sel_id, cols) = session.prepare("SELECT * FROM wide WHERE id = ?1").unwrap();
+        assert_eq!(cols, ["id", "a", "b"]);
+        block_on(session.write_sql_owned(
+            vec![sql("ALTER TABLE wide ADD COLUMN extra INTEGER DEFAULT 9")],
+            far(),
+        ))
+        .unwrap();
+        assert!(session.statements.cache.is_empty());
+        let got = read_encoded(&mut session, &budget, sel_id, 1);
+        assert_eq!(got.columns, ["id", "a", "b", "extra"]);
+        assert_eq!(
+            got.rows,
+            [[
+                Value::Integer(1),
+                Value::Text("v".into()),
+                Value::Integer(7),
+                Value::Integer(9),
+            ]]
+        );
+        session.close(sel_id).unwrap();
+        assert_eq!(budget.held(Use::Sessions), 0);
     }
 }
