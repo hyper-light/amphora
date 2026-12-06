@@ -32,11 +32,14 @@ pub struct EscrowSlot {
     committed: AtomicI64,
     floor: AtomicI64,
     ceil: AtomicI64,
-    domain: IntDomain,
+    /// The least and greatest value of the slot's [`IntDomain`]: written when the slot is made
+    /// or claimed ([`EscrowTable::claim`]), before its id is handed out.
+    least: AtomicI64,
+    greatest: AtomicI64,
 }
 
 /// The integers a column's type holds: an outcome outside them is an overflow (SQLSTATE
-/// `22003`, PostgreSQL 16 §8.1.1 "Integer Types"), not a bound's refusal.
+/// `22003`, PostgreSQL 19 §8.1.1 "Integer Types"), not a bound's refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntDomain {
     /// PostgreSQL `int4` / `integer`: `i32::MIN..=i32::MAX`.
@@ -61,11 +64,13 @@ impl EscrowSlot {
     }
 
     fn holding(committed: i64, domain: IntDomain) -> Self {
+        let (least, greatest) = domain.range();
         Self {
             committed: AtomicI64::new(committed),
             floor: AtomicI64::new(committed),
             ceil: AtomicI64::new(committed),
-            domain,
+            least: AtomicI64::new(least),
+            greatest: AtomicI64::new(greatest),
         }
     }
 
@@ -141,7 +146,10 @@ impl EscrowSlot {
             } else {
                 (other, moved)
             };
-            let (least, greatest) = self.domain.range();
+            let (least, greatest) = (
+                self.least.load(Ordering::Acquire),
+                self.greatest.load(Ordering::Acquire),
+            );
             if lowest < least || highest > greatest {
                 return Err(LimboError::IntegerOverflow);
             }
@@ -266,9 +274,14 @@ impl EscrowTable {
         }
     }
 
-    /// Claims the next free slot holding `initial`, or refuses with
+    /// Claims the next free slot holding `initial` of a `domain` column. Refuses with
+    /// [`LimboError::IntegerOverflow`] an `initial` outside `domain`, claiming nothing, and with
     /// [`LimboError::MemoryBudget`] when every slot is claimed.
-    pub fn claim(&self, initial: i64) -> Result<EscrowSlotId, LimboError> {
+    pub fn claim(&self, initial: i64, domain: IntDomain) -> Result<EscrowSlotId, LimboError> {
+        let (least, greatest) = domain.range();
+        if initial < least || initial > greatest {
+            return Err(LimboError::IntegerOverflow);
+        }
         let limit = self.slots.len();
         let mut index = self.claimed.load(Ordering::Acquire);
         loop {
@@ -289,6 +302,8 @@ impl EscrowTable {
         let slot = self.slots.get(index).ok_or_else(|| {
             LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
         })?;
+        slot.least.store(least, Ordering::Release);
+        slot.greatest.store(greatest, Ordering::Release);
         slot.committed.store(initial, Ordering::Release);
         slot.floor.store(initial, Ordering::Release);
         slot.ceil.store(initial, Ordering::Release);
@@ -375,12 +390,14 @@ pub enum Guard<'e> {
 /// Recognizes `SET column = column + d` (or `d + column`, `column - d`) on an integer column, with
 /// `d` an integer literal or a bound parameter that `param` resolves, as a commutative delta.
 ///
-/// Every `AND` term of every guard must be a bound on the column (`column [+-] k` compared by
-/// `>=`, `>`, `<=` or `<` with an integer, either side), save one term of the `WHERE`: an
-/// equality of `key_column`, the primary key the caller looks the row up by, with an integer.
-/// Any other term (an equality of any other column, a second key equality, or an equality in a
-/// `CHECK`: each a predicate the delta would never test) returns `None`, as does an update of
-/// the key column itself; the update then runs as a read-modify-write.
+/// Every `AND` term of every guard must be a bound on the column (`column` compared by `>=`, `>`,
+/// `<=` or `<` with an integer, either side; in the `WHERE`, `column [+-] d` with `d` the delta
+/// too), save one term of the `WHERE`: an equality of `key_column`, the primary key the caller
+/// looks the row up by, with an integer. Any other term (an equality of any other column, a
+/// second key equality, an equality in a `CHECK`: each a predicate the delta would never test;
+/// or a sum other than the outcome, which can overflow before it is compared) returns `None`, as
+/// do bounds no value meets and an update of the key column itself; the update then runs as a
+/// read-modify-write.
 pub fn classify_escrow_update(
     column: &str,
     key_column: &str,
@@ -426,6 +443,11 @@ pub fn classify_escrow_update(
                     }
                 },
             }
+        }
+    }
+    if let (Some(min), Some(max)) = (found.min_bound, found.max_bound) {
+        if min > max {
+            return None;
         }
     }
     Some(found)
@@ -538,6 +560,12 @@ fn bound_of(
         (Linear::Constant(limit), Linear::Shifted(offset)) => (offset, limit, mirrored(*op)?),
         _ => return None,
     };
+    // `column + offset` overflows the column's type, an error (SQLSTATE `22003`), before it is
+    // compared; the slot tests only the outcome against the type, so only a term computing nothing
+    // or the outcome itself (`offset` the delta, the column read before the update) is a bound.
+    if offset != 0 && offset != shift {
+        return None;
+    }
     // `column + offset OP limit` with the column read before the update is
     // `new_value OP limit - offset + shift`, since `new_value = column + shift`.
     let edge = limit.checked_sub(offset)?.checked_add(shift)?;

@@ -413,8 +413,12 @@ typed `MemoryBudget`, the change refused whole. Commits are kept for validation 
 transaction begun before them is open: a read-only snapshot never validates. A transaction's reads
 that the budget can't take become its whole tree, one span. Whether a tree is already read whole is
 one check per kept read however many spans are kept (`Reads::whole`: a `tree & 63` bitmask rules
-most trees out, and a set of the trees read whole, charged with the reads, decides the rest, so
-trees 1 and 65 never stand for each other); an index build's walk of its source table beside its
+most trees out, and a set of the trees read whole decides the rest, so trees 1 and 65 never stand
+for each other). The set's room is taken before a read that makes a tree whole changes anything,
+so a refused allocation leaves the reads as they were; its capacity is charged as the points' and
+spans' backing capacity is, with the pooled read buffers' slack when the transaction ends. A
+commit kept for validation keeps the points and spans alone: the set goes back to the pooled
+buffers, emptied. An index build's walk of its source table beside its
 index probes keeps a million spans in linear time and still validates every one
 (`Txn::validate_fully`, `AC-NS.2.1`). The budget is the shell's
 (`Versioned::with_budget`, the process's memory as `crates/amphora/src/memory.rs` learns it where

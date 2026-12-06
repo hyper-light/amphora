@@ -13,7 +13,7 @@
 
 use amphora_engine::storage::versioned::escrow_bamboo::{
     classify_escrow_update, BambooCoordinator, CommitDep, DepOutcome, EscrowDelta, EscrowSlot,
-    EscrowTable, Guard, Op, Retirement, TxnId,
+    EscrowTable, Guard, IntDomain, Op, Retirement, TxnId,
 };
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
@@ -617,7 +617,7 @@ fn escrow_table_claims_are_bounded_and_refused_past_capacity() {
     thread::scope(|s| {
         for claimant in 0..16i64 {
             let (table, claims, refused) = (&table, &claims, &refused);
-            s.spawn(move || match table.claim(claimant * 10) {
+            s.spawn(move || match table.claim(claimant * 10, IntDomain::Int8) {
                 Ok(id) => {
                     let slot = table.slot(id).unwrap();
                     assert_eq!(slot.committed(), claimant * 10);

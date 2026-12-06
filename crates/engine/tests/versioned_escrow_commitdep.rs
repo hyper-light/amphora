@@ -13,7 +13,9 @@ use amphora_engine::storage::versioned::{
     blink::{Comparator, Descender},
     disk::Simulated,
     durable::Database,
-    escrow_bamboo::{classify_escrow_update, EscrowDelta, EscrowSlot, Guard, IntDomain},
+    escrow_bamboo::{
+        classify_escrow_update, EscrowDelta, EscrowSlot, EscrowTable, Guard, IntDomain,
+    },
 };
 use amphora_engine::LimboError;
 use amphora_engine_parser::ast::{Cmd, Expr, Stmt};
@@ -185,6 +187,97 @@ fn only_the_primary_keys_equality_is_a_key() {
     );
 }
 
+/// `AC-NS.2.1`: bounds no value meets (`WHERE b >= 10 AND b <= 5`, or a `CHECK` against a
+/// `WHERE`) match no row, so the update runs as a read-modify-write that updates none. Expect no
+/// escrow delta; bounds that meet in one value still classify.
+#[test]
+fn bounds_no_value_meets_are_not_an_escrow_delta() {
+    let classify = |sql: &str, check: Option<&str>| {
+        let (value, where_clause) = parse_update(sql);
+        let where_clause = where_clause.unwrap();
+        let check = check.map(parse_predicate);
+        let mut guards = vec![Guard::Where(&where_clause)];
+        if let Some(check) = &check {
+            guards.push(Guard::Check(check));
+        }
+        classify_escrow_update("b", "id", &value, &guards, &params(&[]))
+    };
+    assert_eq!(
+        classify(
+            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 10 AND b <= 5",
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        classify(
+            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 10",
+            Some("UPDATE t SET b = 0 WHERE b <= 5")
+        ),
+        None
+    );
+    assert_eq!(
+        classify(
+            "UPDATE t SET b = b + 0 WHERE id = 1 AND b >= 5 AND b <= 5",
+            None
+        ),
+        Some(EscrowDelta {
+            delta: 0,
+            min_bound: Some(5),
+            max_bound: Some(5)
+        })
+    );
+}
+
+/// `AC-NS.2.1`: `b + 100 >= 0` computes `b + 100` in the column's type before it compares, an
+/// overflow (SQLSTATE `22003`) near the type's top that a bound on the outcome never raises.
+/// Expect a guard sum other than the update's own outcome refused as an escrow delta, in the
+/// `WHERE` and in a `CHECK`; the outcome itself (`WHERE b + 5 <= 100` for `b = b + 5`) and a bare
+/// column still classify.
+#[test]
+fn a_guard_sum_that_can_overflow_is_not_an_escrow_delta() {
+    let classify = |sql: &str, check: Option<&str>| {
+        let (value, where_clause) = parse_update(sql);
+        let where_clause = where_clause.unwrap();
+        let check = check.map(parse_predicate);
+        let mut guards = vec![Guard::Where(&where_clause)];
+        if let Some(check) = &check {
+            guards.push(Guard::Check(check));
+        }
+        classify_escrow_update("b", "id", &value, &guards, &params(&[]))
+    };
+    assert_eq!(
+        classify("UPDATE t SET b = b + 5 WHERE id = 1 AND b + 100 >= 0", None),
+        None
+    );
+    assert_eq!(
+        classify(
+            "UPDATE t SET b = b + 5 WHERE id = 1",
+            Some("UPDATE t SET b = 0 WHERE b + 100 >= 0")
+        ),
+        None
+    );
+    assert_eq!(
+        classify(
+            "UPDATE t SET b = b + 5 WHERE id = 1 AND b + 5 <= 100",
+            Some("UPDATE t SET b = 0 WHERE b >= 0")
+        ),
+        Some(EscrowDelta {
+            delta: 5,
+            min_bound: Some(0),
+            max_bound: Some(100)
+        })
+    );
+    assert_eq!(
+        classify("UPDATE t SET b = b - 5 WHERE id = 1 AND b >= 5", None),
+        Some(EscrowDelta {
+            delta: -5,
+            min_bound: Some(0),
+            max_bound: None
+        })
+    );
+}
+
 /// An `int4` column's escrow: reservations that could carry it past `i32::MAX` or below
 /// `i32::MIN` are refused as overflow (SQLSTATE `22003`), not as a bound; the same deltas on an
 /// `int8` column are admitted.
@@ -234,6 +327,40 @@ fn an_int4_column_refuses_an_outcome_outside_i32() {
     ));
 }
 
+/// `AC-NS.2.1`: an escrow table hosts an `int4` column's slots (`pgbench_branches.bbalance`).
+/// Expect a claim of a value outside `int4` refused as overflow with no slot taken, and a claimed
+/// `int4` slot refusing a reservation past `i32::MAX` that an `int8` slot of the same table admits.
+#[test]
+fn an_escrow_table_claims_int4_slots() {
+    let table = EscrowTable::new(2);
+    assert!(matches!(
+        table.claim(i64::from(i32::MAX) + 1, IntDomain::Int4),
+        Err(LimboError::IntegerOverflow)
+    ));
+    let near_top = i64::from(i32::MAX) - 10;
+    let int4 = table.claim(near_top, IntDomain::Int4).unwrap();
+    let int8 = table.claim(near_top, IntDomain::Int8).unwrap();
+    let int4 = table.slot(int4).unwrap();
+    assert!(matches!(
+        int4.try_reserve(11, None, None),
+        Err(LimboError::IntegerOverflow)
+    ));
+    assert_eq!(
+        int4.try_reserve(10, None, None).unwrap().commit().unwrap(),
+        i64::from(i32::MAX)
+    );
+    assert_eq!(
+        table
+            .slot(int8)
+            .unwrap()
+            .try_reserve(11, None, None)
+            .unwrap()
+            .commit()
+            .unwrap(),
+        i64::from(i32::MAX) + 1
+    );
+}
+
 /// A stored `NULL` takes no escrow slot (`NULL + d` is `NULL`: the update stays a
 /// read-modify-write); a nullable column's stored `0`, as `pgbench -i` writes `bbalance`, takes
 /// one and conserves every delta.
@@ -252,16 +379,37 @@ fn a_stored_null_takes_no_slot_and_a_stored_zero_does() {
     assert_eq!(zero.committed(), 1);
 }
 
-/// `AC-NS.2.5`: drop a tree, then record an order for it. Expect the order refused, a tree
-/// still live ordered, and a reopen that recovers with no order for the dropped tree.
+/// `AC-NS.2.5`: drop a tree, then record an order for it. Expect the order refused `no tree`, a
+/// tree still live ordered, and a reopen that recovers the live tree's order and none for the
+/// dropped tree.
 #[test]
 fn ordering_a_dropped_tree_is_refused() {
     let disk = Arc::new(Simulated::new(71, 1).unwrap());
-    let mut d = Descender::new();
-    let db = Database::open(disk, 64, 1, cmp).unwrap();
-    let live = db.make_tree(&mut d, cmp()).unwrap();
-    let dropped = db.make_tree(&mut d, cmp()).unwrap();
-    db.drop_tree(&mut d, dropped).unwrap();
-    assert!(db.order_tree(&mut d, dropped, b"bytes".to_vec()).is_err());
-    db.order_tree(&mut d, live, b"bytes".to_vec()).unwrap();
+    let (live, dropped);
+    {
+        let mut d = Descender::new();
+        let db = Database::open(disk.clone(), 64, 1, cmp).unwrap();
+        live = db.make_tree(&mut d, cmp()).unwrap();
+        dropped = db.make_tree(&mut d, cmp()).unwrap();
+        db.drop_tree(&mut d, dropped).unwrap();
+        let refused = db.order_tree(&mut d, dropped, b"bytes".to_vec());
+        assert!(
+            matches!(&refused, Err(LimboError::InternalError(m))
+                if *m == format!("versioned storage: no tree {dropped}")),
+            "{refused:?}"
+        );
+        db.order_tree(&mut d, live, b"bytes".to_vec()).unwrap();
+    }
+    let recovered = std::sync::Mutex::new(Vec::new());
+    let db = Database::open_ordered(disk, 64, 1, cmp, |tree, order| {
+        recovered.lock().unwrap().push((tree, order.to_vec()));
+        Ok(cmp())
+    })
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        recovered.into_inner().unwrap(),
+        vec![(live, b"bytes".to_vec())],
+        "the live tree's order recovers and the dropped tree has none"
+    );
 }
