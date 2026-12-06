@@ -1192,13 +1192,13 @@ impl Switch {
     /// A refusal returned here (a serialization failure, a failed commit, a statement or
     /// transaction rolled back after a write conflict or a constraint's refusal) may name a commit
     /// newer than the transaction's snapshot, which the switch is not told: it depends on the
-    /// newest commit made, which bounds it, while that is past `durable_published`. A commit
-    /// marks its status committed under the publish gate before it publishes `visible`, so a
-    /// refusal can name a commit `visible` does not show yet: the bound is read under the gate
-    /// ([`Storage::newest`]), and no caller holds it.
+    /// newest commit made, which bounds it, while that is past `durable_published`. A refusal can
+    /// name a commit whose status reads committed before `visible` shows it: the bound is the
+    /// clock's [`newest_committed`](super::version::Clock::newest_committed), which covers those
+    /// without taking the publish gate a committing writer holds.
     #[inline]
     pub(crate) fn refused(&self) {
-        let newest = self.db.newest();
+        let newest = self.db.v.clock.newest_committed();
         if newest > self.db.durable_published() {
             self.depend_on(newest);
         }
@@ -5868,6 +5868,9 @@ mod tests {
     /// transaction over the first's unsynced deferred commit, settles it with `settle`, and checks
     /// what the settle owes: at `OFF`, a `FULL` read on the third shows the deferred row; at
     /// deferred sync, the second's dependency is at least the snapshot its transaction has seen.
+    /// At deferred sync the write opens before the deferred commit and its snapshot is then moved
+    /// past it on the clock alone (as a READ COMMITTED renewal or an EvalPlanQual follow moves it),
+    /// so nothing but `settle` can raise the dependency to what it has seen (REV-W2-0-PREP-R5 P3).
     fn settles_an_open_write_over_a_deferred_commit(
         settle: impl Fn(&super::Switch) -> crate::Result<()>,
     ) {
@@ -5875,27 +5878,54 @@ mod tests {
             let (c, storage) = connections_on_three_durable_rows(3);
             let (w, x, r) = (&c[0], &c[1], &c[2]);
             w.set_versioned_deferred_sync(true);
-            w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
-            let deferred = w.last_versioned_commit_ts();
-            if off {
+            let commit_deferred = || {
+                w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+                w.last_versioned_commit_ts()
+            };
+            let seen_by = |switch: &super::Switch| {
+                switch
+                    .state
+                    .lock()
+                    .shared_txn()
+                    .and_then(|txn| {
+                        txn.lock()
+                            .as_ref()
+                            .map(|txn| txn.start.max(txn.max_seen_ts()))
+                    })
+                    .unwrap()
+            };
+            let (switch, deferred) = if off {
+                let deferred = commit_deferred();
                 x.execute("PRAGMA synchronous = OFF").unwrap();
+                x.execute("BEGIN").unwrap();
+                x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
+                (x.versioned_for(crate::MAIN_DB_ID).unwrap(), deferred)
             } else {
                 x.set_versioned_deferred_sync(true);
-            }
-            x.execute("BEGIN").unwrap();
-            x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
-            let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
-            let seen = switch
-                .state
-                .lock()
-                .shared_txn()
-                .and_then(|txn| {
-                    txn.lock()
-                        .as_ref()
-                        .map(|txn| txn.start.max(txn.max_seen_ts()))
-                })
-                .unwrap();
+                x.execute("BEGIN").unwrap();
+                x.execute("INSERT INTO t VALUES (4, 'x')").unwrap();
+                let switch = x.versioned_for(crate::MAIN_DB_ID).unwrap();
+                let opened = seen_by(&switch);
+                let deferred = commit_deferred();
+                assert!(
+                    opened < deferred,
+                    "non-vacuity: the write opened at {opened}, before the deferred commit {deferred}"
+                );
+                let shared = switch.state.lock().shared_txn().cloned().unwrap();
+                let mut guard = shared.lock();
+                switch.db.v.clock.renew(guard.as_mut().unwrap()).unwrap();
+                drop(guard);
+                (switch, deferred)
+            };
+            let seen = seen_by(&switch);
             assert!(seen >= deferred, "off={off}: the write's snapshot {seen}");
+            if !off {
+                assert!(
+                    x.last_dependency_ts() < seen,
+                    "non-vacuity: dependency {} already covers the snapshot shown {seen}",
+                    x.last_dependency_ts()
+                );
+            }
             settle(&switch).unwrap();
             assert!(
                 storage.durable_published() < deferred,
