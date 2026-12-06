@@ -5121,11 +5121,12 @@ mod tests {
         let conn = db
             .connect(crate::ConnectOpts::new().with_versioned_storage())
             .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.db().stop_background_checkpoint();
         fill_rows(&conn, "t", 0..64, &wide);
         sql_rows(&conn, "PRAGMA journal_mode=mvcc");
         assert!(conn.mv_store().is_some());
 
-        let storage = conn.versioned_storage().unwrap();
         let before = unsettled(&storage);
         assert!(before.0 > 0 && before.1 > 0, "{before:?}");
         let seq_before = *storage.db().last.lock();
