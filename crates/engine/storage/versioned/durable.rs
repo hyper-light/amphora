@@ -1826,13 +1826,14 @@ impl Database {
         if logged.is_err() {
             self.v.drop_tree(id)?;
         }
-        logged.map(|()| id)
+        logged.map(|_| id)
     }
 
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
-    /// refused (`Busy`) while a transaction still open has changed one of its rows. Its pages
-    /// stay in the file, unreferenced: the pool keeps no free list yet. Row changes and
-    /// checkpoints wait for it.
+    /// refused (`Busy`) while a transaction still open has changed one of its rows. A snapshot
+    /// started before the record's timestamp still reads the tree
+    /// ([`Versioned::drop_tree_at`]). Its pages stay in the file, unreferenced: the pool keeps no
+    /// free list yet. Row changes and checkpoints wait for it.
     pub fn drop_tree(&self, d: &mut Descender, tree: u64) -> Result<()> {
         let tree = self.user_tree(tree)?;
         let _alone = self.gate.write();
@@ -1840,9 +1841,9 @@ impl Database {
         if self.v.open_changes(tree)? {
             return Err(LimboError::Busy);
         }
-        self.log_alone(d, Op::Dropped { tree })?;
+        let at = self.log_alone(d, Op::Dropped { tree })?;
         self.orders.lock().remove(&tree);
-        self.v.drop_tree(tree)
+        self.v.drop_tree_at(tree, at)
     }
 
     /// Records tree `tree`'s order, `order` as the opener encodes it (G7 step 2, `AC-NS.2.1`),
@@ -1861,8 +1862,9 @@ impl Database {
         Ok(())
     }
 
-    /// Logs `op` alone at the next timestamp, durable, under the gate held exclusive.
-    fn log_alone(&self, d: &mut Descender, op: Op) -> Result<()> {
+    /// Logs `op` alone at the next timestamp, durable, under the gate held exclusive: that
+    /// timestamp.
+    fn log_alone(&self, d: &mut Descender, op: Op) -> Result<Ts> {
         let mut ops_stream = Vec::new();
         let op_len = redo::op_encoded_len(&op)?;
         ops_stream
@@ -1892,7 +1894,7 @@ impl Database {
         drop(compressed);
         self.redo.sync_arc(&self.disk, lane, ts)?;
         self.v.clock.advance_durable(ts);
-        Ok(())
+        Ok(ts)
     }
 
     fn write_header(disk: &dyn Disk, stamp: &Stamp) -> Result<()> {
@@ -2077,9 +2079,9 @@ impl Database {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.user_tree(tree)?;
-        let Some(mut value) = self
-            .v
-            .with_tree(tree, |t| t.get(&self.v.pool, d, &self.v.clock, snap, key))?
+        let Some(mut value) = self.v.with_tree_at(tree, snap, |t| {
+            t.get(&self.v.pool, d, &self.v.clock, snap, key)
+        })?
         else {
             return Ok(None);
         };
@@ -2109,7 +2111,7 @@ impl Database {
         rows.resize(keys.len(), None);
         let mut by_snapshot: Vec<usize> = Vec::new();
         let past = || corrupt("a probe of a key past its batch");
-        self.v.with_tree(tree, |t| {
+        self.v.with_tree_at(tree, snap, |t| {
             t.tree()
                 .read_many(&self.v.pool, d, sched, keys, interrupted, |i, cell| {
                     match cell {
@@ -2210,7 +2212,7 @@ impl Database {
         most: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.user_tree(tree)?;
-        let rows = self.v.with_tree(tree, |t| {
+        let rows = self.v.with_tree_at(tree, snap, |t| {
             t.scan(&self.v.pool, d, &self.v.clock, snap, from, most)
         })?;
         self.joined(d, snap, tree, rows)
@@ -2228,7 +2230,7 @@ impl Database {
         bytes: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let tree = self.user_tree(tree)?;
-        let rows = self.v.with_tree(tree, |t| {
+        let rows = self.v.with_tree_at(tree, snap, |t| {
             t.page(&self.v.pool, d, &self.v.clock, snap, after, bytes)
         })?;
         self.joined(d, snap, tree, rows)
@@ -6037,6 +6039,62 @@ mod tests {
             Database::open(disk, 2_000, 1, cmp),
             Err(LimboError::Corrupt(_))
         ));
+    }
+
+    /// Do: write a row to trees `a` and `b`, open snapshot `old`, drop `a`, open snapshot `new`.
+    /// Expect: `old` reads and scans `a`'s row; `new` and a write are refused `a`, and `a` is not
+    /// retired. Do: checkpoint with `old` open, close both, collect. Expect: `a` retired. Do:
+    /// reopen. Expect: `a` refused, `b`'s row there (AC-NS.2.5).
+    #[test]
+    fn ns2_5_drop_tree_leaves_the_tree_to_snapshots_older_than_the_drop() {
+        let refused = |got: Result<Option<Vec<u8>>>, tree: u64| {
+            matches!(got, Err(LimboError::InternalError(m))
+                if m == format!("versioned storage: no tree {tree}"))
+        };
+        let disk = Arc::new(Simulated::new(37, 1).unwrap());
+        let (a, b);
+        {
+            let db = Database::open(disk.clone(), 2_000, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            a = db.make_tree(&mut d, cmp()).unwrap();
+            b = db.make_tree(&mut d, cmp()).unwrap();
+            for t in [a, b] {
+                let mut txn = db.begin().unwrap();
+                db.put(&mut d, &mut txn, t, b"k", b"v").unwrap();
+                db.commit(txn, &mut d, db.lane(), true).unwrap();
+            }
+            let old = db.snapshot().unwrap();
+            db.drop_tree(&mut d, a).unwrap();
+            let new = db.snapshot().unwrap();
+            assert_eq!(db.get(&mut d, &old, a, b"k").unwrap(), Some(b"v".to_vec()));
+            assert_eq!(
+                db.scan(&mut d, &old, a, None, 8).unwrap(),
+                vec![(b"k".to_vec(), b"v".to_vec())]
+            );
+            assert!(refused(db.get(&mut d, &new, a, b"k"), a));
+            let mut txn = db.begin().unwrap();
+            assert!(db.put(&mut d, &mut txn, a, b"k", b"x").is_err());
+            db.abort(txn, &mut d).unwrap();
+            assert!(
+                !db.v.tree_retired(a),
+                "a snapshot older than the drop is open"
+            );
+            db.checkpoint().unwrap();
+            assert_eq!(db.get(&mut d, &old, a, b"k").unwrap(), Some(b"v".to_vec()));
+            db.close_snapshot(old);
+            db.close_snapshot(new);
+            db.collect(&mut d).unwrap();
+            assert!(
+                db.v.tree_retired(a),
+                "no snapshot older than the drop is open"
+            );
+        }
+        let db = Database::open(disk, 2_000, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let snap = db.snapshot().unwrap();
+        assert!(refused(db.get(&mut d, &snap, a, b"k"), a));
+        assert_eq!(db.get(&mut d, &snap, b, b"k").unwrap(), Some(b"v".to_vec()));
+        db.close_snapshot(snap);
     }
 
     /// Do: for many crash points, a workload that makes trees, writes long and short rows to them

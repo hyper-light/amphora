@@ -694,6 +694,15 @@ that changes the catalog (CREATE TABLE, ALTER TABLE) is validated by the storage
 against the writers); and a transaction that wrote rows and stayed open while another session's schema change
 committed is refused at COMMIT, as before (PG20).
 
+**A table dropped beside its readers** (REV-PG-W1B-R7, `AC-NS.2.5`). DROP TABLE commits without waiting for the
+transactions reading the table, where 19 takes `AccessExclusiveLock` on it and so waits for their
+`AccessShareLock`s (`RemoveRelations`, src/backend/commands/tablecmds.c). The storage keeps the dropped table's
+tree for every snapshot that began before the drop committed (`Versioned::drop_tree_at`, engine.md decision 12), so a
+REPEATABLE READ or SERIALIZABLE transaction, or a READ COMMITTED statement whose snapshot was taken before the drop,
+reads the table as its snapshot saw it, never `XX000`; a snapshot begun at or after the drop is refused the tree, and
+a statement whose schema is taken after it answers `42P01` (a READ COMMITTED statement takes its schema again when the
+catalog moved before its snapshot). The difference from 19 is that the drop does not wait: the readers keep reading.
+
 **EvalPlanQual, deadlocks and lock_timeout** (lane PG22, unit 15). 19's rule, read in REL_19_0: `ExecUpdate` calls
 `table_tuple_update`, which waits for the transaction that holds the row; where that one committed a change
 (`TM_Updated`), a READ COMMITTED statement locks the row's last version and runs the plan's quals on it alone

@@ -2962,7 +2962,7 @@ impl Reads {
             }
             if self.may_cover(tree) {
                 let w_slice = sorted_writes.get(w_start..w_end).unwrap_or(&[]);
-                let hit = v.with_tree_pinned(tree, guard, |t| {
+                let hit = v.with_tree_pinned(tree, None, guard, |t| {
                     let byte_order = t.tree.is_byte_order();
                     if has_points {
                         if self.points_sorted {
@@ -10622,7 +10622,13 @@ struct TreeSlotEntry {
     tree: arc_swap::ArcSwapOption<VTree>,
     #[cfg(shuttle)]
     tree: Mutex<Option<Arc<VTree>>>,
+    /// The commit timestamp of the tree's drop, [`TREE_NOT_DROPPED`] while it is not dropped: a
+    /// snapshot started before it still reads the tree (`AC-NS.2.5`).
+    dropped_at: AtomicU64,
 }
+
+/// [`TreeSlotEntry::dropped_at`] of a tree not dropped: no snapshot starts at or after it.
+const TREE_NOT_DROPPED: Ts = Ts::MAX;
 
 impl TreeSlotEntry {
     fn new(tree: Arc<VTree>) -> Self {
@@ -10630,13 +10636,26 @@ impl TreeSlotEntry {
         {
             Self {
                 tree: arc_swap::ArcSwapOption::from(Some(tree)),
+                dropped_at: AtomicU64::new(TREE_NOT_DROPPED),
             }
         }
         #[cfg(shuttle)]
         {
             Self {
                 tree: Mutex::new(Some(tree)),
+                dropped_at: AtomicU64::new(TREE_NOT_DROPPED),
             }
+        }
+    }
+
+    /// Whether the tree is there for a reader on a snapshot started at `at`, or, with `None`,
+    /// for the current state, which a dropped tree has left (`AC-NS.2.5`).
+    #[inline]
+    fn seen_at(&self, at: Option<Ts>) -> bool {
+        let dropped_at = self.dropped_at.load(Ordering::Acquire);
+        match at {
+            None => dropped_at == TREE_NOT_DROPPED,
+            Some(start) => start < dropped_at,
         }
     }
 
@@ -10796,6 +10815,10 @@ pub struct Versioned {
     /// Cold DDL serializer guarding `make_tree`, `remake_tree`, and `drop_tree` (never taken by
     /// hot reads or DML).
     tree_ddl: Mutex<()>,
+    /// Each dropped tree a snapshot older than its drop may still read, as `(slot id, dropped
+    /// at)`: retired once the low watermark reaches its drop. At most one entry per tree id,
+    /// taken under `tree_ddl`.
+    pending_drops: Mutex<Vec<(u64, Ts)>>,
     /// Monotonic count of mutations to `trees`, bumped under `tree_ddl`.
     catalog_epoch: AtomicU64,
     validation: Validation,
@@ -10894,6 +10917,7 @@ impl Versioned {
             trees: Arc::new(table),
             tree_slots: AtomicUsize::new(trees),
             tree_ddl: Mutex::new(()),
+            pending_drops: Mutex::new(Vec::new()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -10981,6 +11005,7 @@ impl Versioned {
             trees: Arc::new(table),
             tree_slots: AtomicUsize::new(roots.len()),
             tree_ddl: Mutex::new(()),
+            pending_drops: Mutex::new(Vec::new()),
             catalog_epoch: AtomicU64::new(0),
             validation: Validation::default(),
             recent: RwLock::new(RecentLog::default()),
@@ -10990,16 +11015,41 @@ impl Versioned {
         })
     }
 
-    /// Reclaims any dropped tree slots whose `drop_epoch` has been passed by all active operation
-    /// guards, dropping `TreeTable`'s `Arc<VTree>` outside all DDL locks.
-    fn reclaim_dropped_trees(&self) {
+    /// Retires each dropped tree no open snapshot reads any longer (its drop at or before the low
+    /// watermark), then reclaims any retired slots whose `drop_epoch` has been passed by all
+    /// active operation guards, dropping `TreeTable`'s `Arc<VTree>` outside all DDL locks.
+    fn reclaim_dropped_trees(&self) -> Result<()> {
+        {
+            let _ddl = self.tree_ddl.lock();
+            let mut pending = self.pending_drops.lock();
+            let low = if pending.is_empty() {
+                0
+            } else {
+                self.clock.low_watermark()
+            };
+            let mut i = 0usize;
+            while let Some(&(slot_id, at)) = pending.get(i) {
+                if at > low {
+                    i = i.saturating_add(1);
+                    continue;
+                }
+                let retired = self
+                    .trees
+                    .drop_tree_advancing(slot_id, &self.clock.op_workers)?;
+                pending.swap_remove(i);
+                if retired.is_none() {
+                    return Err(no_tree(slot_id.saturating_sub(1)));
+                }
+            }
+        }
         if self.trees.pending_retired_count() == 0 {
-            return;
+            return Ok(());
         }
         let wm = self.clock.op_workers.gc_snapshot(&self.clock.visible);
         let _ = self
             .trees
             .reclaim_retired_with(wm.min_active_epoch, |_, entry| entry.clear());
+        Ok(())
     }
 
     /// Root-directory slots, including dropped trees whose IDs cannot be reused.
@@ -11025,6 +11075,7 @@ impl Versioned {
                 let root = self
                     .trees
                     .get(slot_id, &guard)
+                    .filter(|entry| entry.seen_at(None))
                     .and_then(TreeSlotEntry::root_page)
                     .unwrap_or(0);
                 roots.push(root);
@@ -11058,23 +11109,39 @@ impl Versioned {
         out
     }
 
-    /// Lock-free, zero-`RwLock`, zero-`Arc::clone` access to tree `id` inside an operation epoch.
+    /// Lock-free, zero-`RwLock`, zero-`Arc::clone` access to tree `id` inside an operation epoch,
+    /// as it is now: refused once it is dropped (`AC-NS.2.5`).
     #[inline]
     pub fn with_tree<R>(&self, id: u64, f: impl FnOnce(&VTree) -> Result<R>) -> Result<R> {
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
-        self.with_tree_pinned(id, &guard, f)
+        self.with_tree_pinned(id, None, &guard, f)
     }
 
-    /// Lock-free access to tree `id` reusing an already-held operation epoch guard.
+    /// Tree `id` for a reader on `snap`: there while `snap` began before the tree's drop
+    /// (`AC-NS.2.5`), as every row `snap` reads is.
+    #[inline]
+    pub fn with_tree_at<R>(
+        &self,
+        id: u64,
+        snap: &Snapshot,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Result<R> {
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        self.with_tree_pinned(id, Some(snap.start), &guard, f)
+    }
+
+    /// Lock-free access to tree `id` reusing an already-held operation epoch guard, as a snapshot
+    /// started at `at` sees it, or as it is now with `None` ([`TreeSlotEntry::seen_at`]).
     #[inline]
     fn with_tree_pinned<R>(
         &self,
         id: u64,
+        at: Option<Ts>,
         guard: &EpochGuard<'_>,
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
-        let Some(entry) = self.trees.get(slot_id, guard) else {
+        let Some(entry) = self.trees.get(slot_id, guard).filter(|e| e.seen_at(at)) else {
             return Err(no_tree(id));
         };
         entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
@@ -11294,11 +11361,12 @@ impl Versioned {
 
     /// Clones a long-lived `Arc<VTree>` handle once at cursor creation so hot operations skip
     /// repeated `enter_reclaim_epoch` + `ArcSwap::load` per row while `catalog_epoch` is unchanged.
-    pub(crate) fn tree_arc(&self, id: u64) -> Result<Arc<VTree>> {
+    pub(crate) fn tree_arc(&self, id: u64, snap: &Snapshot) -> Result<Arc<VTree>> {
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         self.trees
             .get(slot_id, &guard)
+            .filter(|entry| entry.seen_at(Some(snap.start)))
             .and_then(TreeSlotEntry::clone_arc)
             .ok_or_else(|| no_tree(id))
     }
@@ -11354,33 +11422,60 @@ impl Versioned {
         Ok(())
     }
 
-    /// Drops tree `id` (`AC-NS.2.5`): later operations naming it are refused; its pages stay where
-    /// they are, unreferenced.
+    /// Drops tree `id` for every snapshot, open or not (`AC-NS.2.5`): a tree no reader may have
+    /// seen (recovery's replay, a making whose record failed).
     pub fn drop_tree(&self, id: u64) -> Result<()> {
+        self.drop_tree_at(id, 0)
+    }
+
+    /// Drops tree `id` at commit timestamp `at` (`AC-NS.2.5`): the current state and every
+    /// snapshot started at or after `at` are refused it; a snapshot started before still reads
+    /// it, and its slot is retired once the low watermark reaches `at`. Its pages stay where
+    /// they are, unreferenced.
+    pub fn drop_tree_at(&self, id: u64, at: Ts) -> Result<()> {
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
         {
+            // Unpinned: a slot leaves `Live` only under `tree_ddl` (`reclaim_dropped_trees`), so
+            // the drop never waits on, or is refused, an operation-epoch slot after its record is
+            // durable.
             let _ddl = self.tree_ddl.lock();
-            if self
+            let entry = self
                 .trees
-                .drop_tree_advancing(slot_id, &self.clock.op_workers)?
-                .is_none()
-            {
-                return Err(no_tree(id));
-            }
+                .get_live_unpinned(slot_id)
+                .filter(|e| e.seen_at(None))
+                .ok_or_else(|| no_tree(id))?;
+            let mut pending = self.pending_drops.lock();
+            pending
+                .try_reserve(1)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            entry.dropped_at.store(at, Ordering::Release);
+            pending.push((slot_id, at));
             self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         }
-        // Reclaim strictly outside `tree_ddl` so `VTree::drop` never nests head-shard or budget
-        // work inside the DDL lock.
-        self.reclaim_dropped_trees();
         self.clock.forget_tree_writing(id);
-        Ok(())
+        self.reclaim_dropped_trees()
+    }
+
+    /// Whether tree `id`'s slot is retired: a drop no snapshot reads any longer (`AC-NS.2.5`).
+    #[cfg(test)]
+    pub(super) fn tree_retired(&self, id: u64) -> bool {
+        id.checked_add(1)
+            .and_then(|slot_id| self.trees.state(slot_id))
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    TreeSlotState::Dropping
+                        | TreeSlotState::Dropped { .. }
+                        | TreeSlotState::Reclaimed
+                )
+            })
     }
 
     /// Whether a transaction still open has changed a row of tree `id`: a drop then waits for it
     /// (`AC-NS.2.5`).
     pub fn open_changes(&self, id: u64) -> Result<bool> {
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
-        self.with_tree_pinned(id, &guard, |t| {
+        self.with_tree_pinned(id, None, &guard, |t| {
             for shard in &t.heads {
                 for head in shard.read().values() {
                     if matches!(
@@ -11432,6 +11527,7 @@ impl Versioned {
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         self.trees
             .get(slot_id, &guard)
+            .filter(|entry| entry.seen_at(None))
             .and_then(TreeSlotEntry::clone_arc)
             .ok_or_else(|| no_tree(id))
     }
@@ -13533,7 +13629,7 @@ impl Versioned {
         let abort_on_any = matches!(vmeta.eff_validation, Validation::Precision);
         let mut min_out: Option<Ts> = None;
         for (tree, key) in &reads.points {
-            let hit = self.with_tree_pinned(*tree, guard, |t| {
+            let hit = self.with_tree_pinned(*tree, Some(vmeta.start), guard, |t| {
                 let mut found: Option<Ts> = None;
                 let mut had_head = false;
                 let shard = t.heads(key)?;
@@ -13594,7 +13690,7 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
-            let hit = self.with_tree_pinned(s.tree, guard, |t| {
+            let hit = self.with_tree_pinned(s.tree, Some(vmeta.start), guard, |t| {
                 let cmp = t.tree.compare();
                 let mut found: Option<Ts> = None;
                 let has_any_heads = t.has_any_heads();
@@ -13751,7 +13847,7 @@ impl Versioned {
             Ok(newest > txn.start)
         };
         for (tree, key) in &reads.points {
-            let refused = self.with_tree_pinned(*tree, guard, |t| {
+            let refused = self.with_tree_pinned(*tree, Some(txn.start), guard, |t| {
                 let mut had_head = false;
                 let shard = t.heads(key)?;
                 if shard.len.load(Ordering::Acquire) > 0 {
@@ -13794,7 +13890,7 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
-            let refused = self.with_tree_pinned(s.tree, guard, |t| {
+            let refused = self.with_tree_pinned(s.tree, Some(txn.start), guard, |t| {
                 let cmp = t.tree.compare();
                 let mut hit = false;
                 if t.has_any_heads() || t.has_inline_writes() {
@@ -14751,7 +14847,7 @@ impl Versioned {
         }
         // 7. Epoch-reclaim completed status slabs and dropped tree slots.
         self.clock.try_reclaim_status_slabs();
-        self.reclaim_dropped_trees();
+        self.reclaim_dropped_trees()?;
         Ok(collected)
     }
 

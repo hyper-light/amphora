@@ -5363,6 +5363,51 @@ mod tests {
         );
     }
 
+    /// AC-PG.1.4, AC-NS.2.5 (REV-PG-W1B-R7): a transaction reads a table another session drops
+    /// after its snapshot began as that snapshot saw it, never `XX000`. Do: A begins REPEATABLE
+    /// READ and reads `u`; B drops `u`; A reads `u` again. Expect: `u`'s row. Do: A commits; C and
+    /// then A read `u`. Expect: `42P01` for both.
+    #[test]
+    fn a_snapshot_older_than_a_drop_reads_the_dropped_table() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dropped.db");
+        let database = Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap();
+        let role = SessionRole {
+            name: "ada",
+            superuser: true,
+        };
+        let run = |executor: &mut Executor, sql: &str| {
+            let mut out = Vec::new();
+            executor.simple_query(sql, &mut out).unwrap();
+            (first_columns(&out), sqlstates(&out))
+        };
+        let none = Vec::<String>::new();
+        let one = (vec![Some("1".to_owned())], none.clone());
+        let mut a = database.session(role, "UTC", 1).unwrap();
+        let mut b = database.session(role, "UTC", 2).unwrap();
+        for sql in ["CREATE TABLE u (a int4)", "INSERT INTO u (a) VALUES (1)"] {
+            assert_eq!(run(&mut b, sql).1, none, "{sql}");
+        }
+        assert_eq!(run(&mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").1, none);
+        assert_eq!(run(&mut a, "SELECT a FROM u"), one);
+        assert_eq!(run(&mut b, "DROP TABLE IF EXISTS u").1, none);
+        assert_eq!(
+            run(&mut a, "SELECT a FROM u"),
+            one,
+            "u as A's snapshot saw it, after B dropped it"
+        );
+        assert_eq!(run(&mut a, "COMMIT").1, none);
+        let mut c = database.session(role, "UTC", 3).unwrap();
+        let undefined = (Vec::<Option<String>>::new(), vec!["42P01".to_owned()]);
+        assert_eq!(run(&mut c, "SELECT a FROM u"), undefined);
+        assert_eq!(run(&mut a, "SELECT a FROM u"), undefined);
+    }
+
     /// AC-PG.9.3 (PG-W3A integration): a session's foreign keys are enforced from its start, as 19's
     /// always are (`RI_FKey_check`, src/backend/utils/adt/ri_triggers.c), each refusal
     /// `foreign_key_violation` (`23503`, src/backend/utils/errcodes.txt). The keys are made on the

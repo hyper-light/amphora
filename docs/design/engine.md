@@ -487,7 +487,15 @@ less the two `u16` lengths); the longest value is SQLite's `SQLITE_MAX_LENGTH`
 cell counted, at the first cell past half the bytes: each half then holds at most half plus one cell
 and one bound, which a quarter-page cell keeps within a page. Making or dropping a tree is a redo
 record of its own, durable before it returns, taken with row changes and checkpoints held off; a
-checkpoint lists a dropped tree's root as 0.
+checkpoint lists a dropped tree's root as 0. A drop takes effect at its record's timestamp: the
+current state (writes, `open_changes`, checkpoints' roots) and every snapshot that began at or after
+it are refused the tree, while a snapshot that began before still reads it, as it reads every row
+(`Versioned::drop_tree_at`; `TreeSlotEntry::dropped_at`, one atomic load beside the slot's tree
+handle). The slot is retired (`TreeTable::drop_tree_advancing`, then epoch reclamation) once the low
+watermark (`Clock::low_watermark`) reaches the drop, at the next collection or drop; until then it
+waits in `Versioned::pending_drops`, at most one entry per tree id. `Versioned::drop_tree`, for a
+tree no reader can have seen (recovery's replay, a making whose record failed), drops it for every
+snapshot at once.
 
 **Why.** Chunks as ordinary versioned rows get snapshots, first-writer-wins, rollback, savepoints,
 the redo log, checkpoints' lists and recovery from the code that already does them for rows

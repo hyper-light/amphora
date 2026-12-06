@@ -1997,7 +1997,7 @@ impl Switch {
 
         let epoch = self.db.v.catalog_epoch();
         if cache.vtree.is_none() || cache.epoch != epoch || cache.tree_id != tree {
-            let Ok(vt) = self.db.v.tree(tree) else {
+            let Ok(vt) = self.db.v.tree_arc(tree, &snap) else {
                 return Ok(FastRowidOutcome::Fallback);
             };
             cache.epoch = epoch;

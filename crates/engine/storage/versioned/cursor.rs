@@ -639,7 +639,6 @@ impl VersionedCursor {
         pager: Arc<Pager>,
     ) -> Result<Self> {
         let catalog_epoch = db.v.catalog_epoch();
-        let vtree = db.v.tree_arc(tree)?;
         let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
         let (snap, txn) = match access {
             Access::Read(snap) => (snap, None),
@@ -648,6 +647,7 @@ impl VersionedCursor {
                 (snap, Some(txn))
             }
         };
+        let vtree = db.v.tree_arc(tree, &snap)?;
         Ok(Self {
             db,
             tree,
@@ -857,7 +857,7 @@ impl VersionedCursor {
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
         let mut first_edge: Option<Vec<u8>> = None;
-        let found = db.v.with_tree(*tree, |vt| {
+        let found = db.v.with_tree_at(*tree, snap, |vt| {
             let mut before = |key: &[u8]| order.before(point, key);
             let (mut leaf, mut low) = match from {
                 Some(from) => from,
@@ -919,7 +919,7 @@ impl VersionedCursor {
         let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
         let pool = &db.v.pool;
         let mut first_edge: Option<Vec<u8>> = None;
-        let found = db.v.with_tree(*tree, |vt| {
+        let found = db.v.with_tree_at(*tree, snap, |vt| {
             // The point, then just short of the lower bound of each leaf found with no row before
             // it: each lower than the last, so the walk ends within the leaves.
             let mut bound: Option<Vec<u8>> = None;
@@ -1236,7 +1236,7 @@ impl VersionedCursor {
                 self.vtree
                     .get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)?
             } else {
-                self.db.v.with_tree(self.tree, |vt| {
+                self.db.v.with_tree_at(self.tree, &self.snap, |vt| {
                     vt.get_into_checked(ctx, &mut self.d, &key, &mut self.rows.bytes)
                 })?
             };
@@ -1358,7 +1358,7 @@ impl VersionedCursor {
             } = self;
             let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
             let pool = &db.v.pool;
-            db.v.with_tree(*tree, |vt| {
+            db.v.with_tree_at(*tree, snap, |vt| {
                 let mut before = |key: &[u8]| order.before(&point, key);
                 let (mut leaf, mut low) = vt.tree().leaf_for(pool, d, &mut before)?;
                 let mut leaves = 0u64;
@@ -1539,7 +1539,7 @@ impl VersionedCursor {
         let key_rec = ImmutableRecord::build(values.iter().copied(), key_buf)?;
         let key_len = key_rec.get_payload().len();
         self.rows.bytes.extend_from_slice(key_rec.get_payload());
-        let found = self.db.v.with_tree(self.tree, |vt| {
+        let found = self.db.v.with_tree_at(self.tree, &self.snap, |vt| {
             vt.get_into(
                 &self.db.v.pool,
                 &mut self.d,
@@ -1679,7 +1679,7 @@ impl VersionedCursor {
             } = self;
             let (db, order, snap): (&Database, &KeyOrder, &Snapshot) = (db, order, snap);
             let pool = &db.v.pool;
-            db.v.with_tree(*tree, |vt| {
+            db.v.with_tree_at(*tree, snap, |vt| {
                 let mut before = |key: &[u8]| order.before(&point, key);
                 let (mut leaf, mut low) = vt.tree().leaf_for(pool, d, &mut before)?;
                 let mut leaves = 0u64;
