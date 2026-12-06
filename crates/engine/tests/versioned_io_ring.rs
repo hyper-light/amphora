@@ -2398,10 +2398,9 @@ fn a_failed_write_sync_past_the_materialized_length_forces_full_metadata() {
 }
 
 /// REV-W2-3B1 P2 #2, T-T1.3.1: one thread begins writes all ending at the same offset while
-/// another plans and completes whole-file syncs; expect that whenever a write begun after a
-/// sync was planned has finished beginning by the time that sync's success is recorded, the
-/// file still has unflushed writes (the sync's success never clears a newer write of the same
-/// end).
+/// another plans and completes whole-file syncs until 10,000 of them have had such a write
+/// finish beginning before their success was recorded; expect the file to keep unflushed writes
+/// after each of those (a sync's success never clears a newer write of the same end).
 #[test]
 fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2421,7 +2420,7 @@ fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
                 done.fetch_add(1, Ordering::SeqCst);
             }
         });
-        for _ in 0..200_000 {
+        while checked < 10_000 {
             let (kind, token) = state.plan_sync_for_platform(false);
             let began_before = started.load(Ordering::SeqCst);
             state.on_barrier_succeeded(kind, token);
@@ -2435,5 +2434,4 @@ fn a_finished_sync_never_clears_a_same_end_write_begun_after_it_was_planned() {
         }
         stop.store(true, Ordering::SeqCst);
     });
-    assert!(checked > 0);
 }
