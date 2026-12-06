@@ -619,10 +619,7 @@ impl Lease {
                 spare.checked_sub(bytes).filter(|_| spare > 0 || out > 0)
             });
         if from_spare.is_err() {
-            let spare = self.spare.swap(0, Ordering::SeqCst);
-            if spare > 0 {
-                self.budget.give(self.used, spare);
-            }
+            let spare = self.give_spare();
             let most = if self.budget.waited_on() {
                 bytes
             } else {
@@ -654,10 +651,30 @@ impl Lease {
     /// What the lease holds past its live charges given back to the budget, and the holders
     /// waiting for room woken to look again ([`Budget::give`]).
     pub fn release(&self) {
+        self.give_spare();
+    }
+
+    /// [`Lease::release`], answering the bytes given back. They leave the lease and its use's count
+    /// together under the budget's leases' lock ([`Budget::reclaim`]); the waiters are woken past
+    /// it. Only the owner adds to the spare, so a spare read empty has nothing to give back.
+    fn give_spare(&self) -> u64 {
+        if self.spare.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
+        let leases = self
+            .budget
+            .leases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let spare = self.spare.swap(0, Ordering::SeqCst);
         if spare > 0 {
-            self.budget.give(self.used, spare);
+            self.budget.sub_held(self.used, spare);
         }
+        drop(leases);
+        if spare > 0 {
+            self.budget.waiters.given();
+        }
+        spare
     }
 
     /// The bytes held against the budget for this lease: its live charges' and its spare.
@@ -697,17 +714,27 @@ impl Drop for Lease {
     /// No charge outlives its lease, and what a holder counts itself ([`Lease::hold`]) goes back
     /// with the rest: all the lease holds goes back, and its spare leaves the budget's registry.
     fn drop(&mut self) {
-        self.budget
+        let mut leases = self
+            .budget
             .leases
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(_, spare)| !Arc::ptr_eq(spare, &self.spare));
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = leases
+            .iter()
+            .position(|(_, spare)| Arc::ptr_eq(spare, &self.spare))
+        {
+            leases.swap_remove(at);
+        }
         let held = self
             .out
             .replace(0)
             .saturating_add(self.spare.swap(0, Ordering::SeqCst));
         if held > 0 {
-            self.budget.give(self.used, held);
+            self.budget.sub_held(self.used, held);
+        }
+        drop(leases);
+        if held > 0 {
+            self.budget.waiters.given();
         }
     }
 }
@@ -797,19 +824,34 @@ impl Budget {
     }
 
     /// The idle credit of every holder given back: the engine's version budgets'
-    /// (`reclaim_idle_credits`) and the spare bytes of this budget's leases ([`Lease`]).
+    /// (`reclaim_idle_credits`) and the spare bytes of this budget's leases ([`Lease`]). A lease's
+    /// spare leaves it and its use's count together under the leases' lock, here as in
+    /// [`Lease::release`] and its drop, so a reclaim that finds a spare gone finds its bytes gone
+    /// from what the use holds too, and its next look sees their room.
     fn reclaim(&self) {
         amphora_engine::storage::versioned::memory::reclaim_idle_credits();
-        let spares: Vec<(Use, u64)> = self
-            .leases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(used, spare)| (*used, spare.swap(0, Ordering::SeqCst)))
-            .filter(|(_, bytes)| *bytes > 0)
-            .collect();
-        for (used, bytes) in spares {
-            self.give(used, bytes);
+        let mut spares = [0u64; Use::ALL.len()];
+        let leases = self.leases.lock().unwrap_or_else(PoisonError::into_inner);
+        for (used, spare) in leases.iter() {
+            let bytes = spare.swap(0, Ordering::SeqCst);
+            if let Some((total, _)) = spares
+                .iter_mut()
+                .zip(Use::ALL)
+                .find(|(_, each)| each == used)
+            {
+                *total = total.saturating_add(bytes);
+            }
+        }
+        let mut gave = false;
+        for (used, bytes) in Use::ALL.into_iter().zip(spares) {
+            if bytes > 0 {
+                self.sub_held(used, bytes);
+                gave = true;
+            }
+        }
+        drop(leases);
+        if gave {
+            self.waiters.given();
         }
     }
 
@@ -1061,7 +1103,9 @@ impl Budget {
 
     /// `bytes` more held by `used`, as [`Budget::take`], for a holder that counts its own and
     /// gives them back with [`Budget::give`] (the engine's versioned storage, which takes a run of
-    /// frames or a step of its versions' reservation at a time).
+    /// frames or a step of its versions' reservation at a time). Like [`Budget::try_take`] it never
+    /// sweeps other holders' idle credit, whose leases' lock it would take, so an async task's
+    /// thread may call it: past the room, its refusal, leases' spare bytes not taken back.
     pub fn hold(&self, used: Use, bytes: u64) -> Result<(), Refusal> {
         self.hold_between(used, bytes, bytes).0.map(|_| ())
     }
@@ -1083,22 +1127,25 @@ impl Budget {
     ) -> Result<Charge, Refusal> {
         // Room found takes no lock, as Linux's `wait_event` looks before it joins the queue
         // (include/linux/wait.h); the look under the lock below is the one a give can't slip past.
-        let (held, limit) = self.hold_between(used, bytes, bytes);
-        if held.is_ok() {
-            return Ok(Charge {
-                budget: Arc::clone(self),
-                used,
-                bytes,
-            });
+        match self.hold_between(used, bytes, bytes) {
+            (Ok(_), _) => {
+                return Ok(Charge {
+                    budget: Arc::clone(self),
+                    used,
+                    bytes,
+                });
+            }
+            (Err(refusal), None) => return Err(refusal),
+            (Err(_), Some(limit)) if bytes > limit => return Err(past_limit(used, bytes, limit)),
+            (Err(_), Some(_)) => {}
         }
         // Enter the process-wide waiter guard and this budget's pressure count BEFORE running one
         // off-lock idle-credit reclaim so concurrent version-budget releases and leases' gives
         // ([`Lease::give`]) either finish before the reclaim sweep or observe the waiter and
         // return freed bytes directly to `Source::give` / [`Budget::give`], waking `Waiters`
         // immediately with zero locks held during reclaim.
-        let can_fit = limit.is_some_and(|limit| bytes <= limit);
-        let _pressure = can_fit.then(|| PressureWaitGuard::enter(self));
-        let _waiter = (can_fit && owner.reason().is_none()).then(|| {
+        let _pressure = PressureWaitGuard::enter(self);
+        let _waiter = owner.reason().is_none().then(|| {
             let guard = amphora_engine::storage::versioned::memory::enter_waiter();
             self.reclaim();
             guard
@@ -1110,9 +1157,7 @@ impl Budget {
                 bytes,
             });
         }
-        if can_fit {
-            self.notify_queue_pressure();
-        }
+        self.notify_queue_pressure();
         Waiters::until(
             &self.waiters,
             until,
@@ -1125,11 +1170,7 @@ impl Budget {
                     Err(refusal) => return Err(NoRoom::Refused(refusal)),
                 };
                 Err(match limit {
-                    Some(limit) if bytes > limit => NoRoom::Refused(Refusal::TooLarge {
-                        what: format!("memory for {}", used.name()),
-                        size: usize::try_from(bytes).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    }),
+                    Some(limit) if bytes > limit => NoRoom::Refused(past_limit(used, bytes, limit)),
                     _ => NoRoom::Now(room),
                 })
             },
@@ -1151,12 +1192,19 @@ impl Budget {
     /// `bytes` held by `used` ([`Budget::hold`]) given back, and the holders waiting for room
     /// ([`Budget::take_until`]) woken to look again.
     pub fn give(&self, used: Use, bytes: u64) {
+        self.sub_held(used, bytes);
+        self.waiters.given();
+    }
+
+    /// `bytes` held by `used` given back, the waiters not woken: for a giver under the leases'
+    /// lock, who wakes them once past it, so a reclaim that takes the lock next finds the bytes
+    /// gone from what `used` holds ([`Budget::reclaim`]).
+    fn sub_held(&self, used: Use, bytes: u64) {
         let _ = self
             .slot(used)
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
                 Some(held.saturating_sub(bytes))
             });
-        self.waiters.given();
     }
 
     /// The room for one image: [`Use::Images`]' room, in the `usize` an image's bytes are
@@ -1165,6 +1213,16 @@ impl Budget {
     pub fn image_room(&self) -> Result<usize, Refusal> {
         self.room(Use::Images)
             .map(|room| usize::try_from(room).unwrap_or(usize::MAX))
+    }
+}
+
+/// The refusal of `bytes` for `used` past the whole `limit`: no charge given back makes room for
+/// them.
+fn past_limit(used: Use, bytes: u64, limit: u64) -> Refusal {
+    Refusal::TooLarge {
+        what: format!("memory for {}", used.name()),
+        size: usize::try_from(bytes).unwrap_or(usize::MAX),
+        limit: usize::try_from(limit).unwrap_or(usize::MAX),
     }
 }
 
@@ -2060,6 +2118,146 @@ pub(crate) mod tests {
         fed.set(Some(1000), None);
         assert_eq!(rooms(), [500, 600, 700, 400]);
         drop(charges);
+        assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+    }
+
+    /// MB.1, AC-MB.1.2: a lease's spare taken back, by a reclaim, a release or its drop, is gone
+    /// from its use's count by the time another holder can find it gone from the lease, so no
+    /// holder is refused room only idle spares hold. Do: 256 rounds of a 100,000 B limit and 64
+    /// leases of sessions each keeping 1,500 B spare, nothing live; at one barrier two holders
+    /// each take 10,000 B of images straight, two through the engine's storage memory, two under
+    /// leases of their own, one drops 32 of the 64 leases and one releases the other 32. Expect:
+    /// all 60,000 B asked, which the limit covers once the spares are taken back, granted in
+    /// every round, none refused; nothing held and no lease open after each round.
+    #[test]
+    fn mb1_a_spare_taken_back_leaves_its_uses_count_before_another_holder_looks() {
+        use amphora_engine::storage::versioned::memory::Source;
+        use std::sync::Barrier;
+        const LIMIT: u64 = 100_000;
+        const LEASES: usize = 64;
+        const SPARE: u64 = 1_500;
+        const ASK: u64 = 10_000;
+        const ROUNDS: usize = 256;
+        const HOLDERS: usize = 8;
+        let budget = Budget::new(Box::new(Fed::new(Some(LIMIT), Some(0))));
+        let refused = AtomicU64::new(0);
+        for _ in 0..ROUNDS {
+            let mut dropped: Vec<Lease> =
+                (0..LEASES).map(|_| budget.lease(Use::Sessions)).collect();
+            for lease in &dropped {
+                lease.hold(SPARE).unwrap();
+                lease.give(SPARE);
+            }
+            assert_eq!(budget.held(Use::Sessions), LEASES as u64 * SPARE);
+            let released = dropped.split_off(LEASES / 2);
+            let barrier = Barrier::new(HOLDERS);
+            std::thread::scope(|scope| {
+                let (budget, barrier, refused) = (&budget, &barrier, &refused);
+                let count = move |taken: bool| {
+                    if !taken {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                };
+                for _ in 0..2 {
+                    scope.spawn(move || {
+                        barrier.wait();
+                        count(budget.take(Use::Images, ASK).is_ok());
+                    });
+                    scope.spawn(move || {
+                        let storage = StorageMemory(Arc::clone(budget));
+                        barrier.wait();
+                        let taken = storage.take("frames", ASK).is_ok();
+                        if taken {
+                            storage.give(ASK);
+                        }
+                        count(taken);
+                    });
+                    scope.spawn(move || {
+                        let lease = budget.lease(Use::Chunks);
+                        barrier.wait();
+                        count(lease.hold(ASK).is_ok());
+                    });
+                }
+                scope.spawn(move || {
+                    barrier.wait();
+                    drop(dropped);
+                });
+                scope.spawn(move || {
+                    barrier.wait();
+                    for lease in &released {
+                        lease.release();
+                    }
+                });
+            });
+            assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
+            assert_eq!(budget.leases_open(), 0);
+        }
+        assert_eq!(refused.load(Ordering::SeqCst), 0);
+    }
+
+    /// Readings whose limit rises once: `low` at the first `rises_after` readings, `high` after.
+    struct Rising {
+        reads: Arc<AtomicU64>,
+        rises_after: u64,
+        low: u64,
+        high: u64,
+    }
+
+    impl Readings for Rising {
+        fn read(&self) -> Reading {
+            let before = self.reads.fetch_add(1, Ordering::SeqCst);
+            Reading {
+                limit: Some(if before < self.rises_after {
+                    self.low
+                } else {
+                    self.high
+                }),
+                resident: Some(0),
+            }
+        }
+    }
+
+    /// MB.1, AC-MB.1.2 (lane perf-A19): a wait for room past the whole limit is refused from the
+    /// one reading that saw it, never waited on even where the limit rises after, and the ask
+    /// again takes back a lease's spare rather than starve on it. Do: a lease of sessions keeps
+    /// 1,000 B spare under a 1,000 B limit; take 2,000 B of images by a deadline already passed,
+    /// the limit 1,000 B at that one reading and 2,000 B at every reading after; then take the
+    /// 2,000 B again, the same way. Expect: the first refused `TooLarge` naming 2,000 B and the
+    /// 1,000 B limit after one reading, no wait told; the second granted, the lease's spare taken
+    /// back for it; nothing held once both drop.
+    #[test]
+    fn mb1_a_wait_past_the_limit_is_refused_from_one_reading_and_the_ask_again_takes_back_spare() {
+        let reads = Arc::new(AtomicU64::new(0));
+        let budget = Budget::new(Box::new(Rising {
+            reads: Arc::clone(&reads),
+            rises_after: 2,
+            low: 1_000,
+            high: 2_000,
+        }));
+        let lease = budget.lease(Use::Sessions);
+        lease.hold(1_000).unwrap();
+        lease.give(1_000);
+        assert_eq!((lease.held(), reads.load(Ordering::SeqCst)), (1_000, 1));
+        let mut waits = 0u32;
+        let refused = budget.take_until(Use::Images, 2_000, Instant::now(), &Ending::new(), || {
+            waits += 1
+        });
+        assert!(
+            matches!(&refused, Err(Refusal::TooLarge { what, size, limit })
+                if what.contains("an image") && *size == 2_000 && *limit == 1_000),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!((reads.load(Ordering::SeqCst), waits), (2, 0));
+        let taken = budget
+            .take_until(Use::Images, 2_000, Instant::now(), &Ending::new(), || {
+                waits += 1
+            })
+            .unwrap();
+        assert_eq!((taken.bytes(), waits, lease.held()), (2_000, 0, 0));
+        assert_eq!(budget.held(Use::Sessions), 0);
+        drop(taken);
+        drop(lease);
         assert_eq!(Use::ALL.map(|used| budget.held(used)), [0; 5]);
     }
 }

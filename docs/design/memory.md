@@ -5,8 +5,9 @@ reading it at each one. Requirements: MB.1, `AC-MB.1.1`, `AC-MB.1.2`.
 
 The budget learns its limit and the process's resident bytes from the system (`memory::System`).
 Each reading on macOS is three kinds of system call (`sysctlbyname("hw.memsize")`, `getrlimit` for
-three limits, `task_info`), and `Executor::charge` took one reading per charge, so a 1M-row
-PostgreSQL `COPY` took a million of them.
+three limits, `task_info`), and `Executor::charge` takes one reading per charge: it charges through
+`Budget::take` (`postgres/execute.rs`) until it moves to a `Lease`, so a 1M-row PostgreSQL `COPY`
+takes a million of them.
 
 ## Decision 1: macOS's `hw.memsize` is read once
 
@@ -53,7 +54,13 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   a charge given back goes straight to the budget, and a lease short of bytes takes only the
   charge's. The lease adds to its spare before it looks for a waiter, and the waiter is counted
   before it reclaims, all four sequentially consistent, so either the lease sees the waiter or
-  the reclaim takes the bytes.
+  the reclaim takes the bytes. A spare taken back, by a reclaim, `Lease::release`, a lease's
+  charge past its spare or its drop, leaves the lease and its use's count together under the
+  budget's lock on its leases, and the waiters are woken past the lock: a holder whose reclaim
+  finds a spare gone finds its bytes gone from the count too, so its next look sees their room.
+  `Budget::hold` and `Budget::try_take` never reclaim, since the sweep takes that lock: an async
+  task's thread may call them, and past the room they are refused with leases' spares not taken
+  back.
 - **Nothing held.** A lease that holds nothing reads the system even for a charge of no bytes, so
   it is refused as `Budget::take` of none is (`Unavailable` with no limit read, `TooLarge` past the
   room).
@@ -63,15 +70,15 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   holds) and from the room as read, so nothing is tuned per machine or workload. Doubling is the
   dynamic table's rule (Cormen, Leiserson, Rivest and Stein, *Introduction to Algorithms*, 3rd ed.,
   §17.4): `n` equal charges held at once read the system at most `1 + ceil(log2 n)` times while the
-  room covers them, and the lease holds at most twice the most its live charges held since it last
-  gave bytes back. `COPY`'s input reservation already grows the same way
+  room covers them, and the lease holds at most twice the most its live charges held since its
+  spare last went back (`Lease::release`, or a reclaim by `Budget::reclaim`). `COPY`'s input reservation already grows the same way
   (`postgres/copy.rs`, `reserve_input`: `grant = deficit.max(input_charged)`).
 - **Refusals stay exact (`AC-MB.1.2`).** A refused charge gets the refusal `Budget::take` gives the
   same bytes with the lease's spare given back (`TooLarge` naming the use, the size the use would
   hold, and the room), after the same reclaim of idle credit and the same notice to the queues.
 - **Freshness.** What a lease holds is charged to its use like any charge. A limit lowered under a
-  lease is read when it next takes more: its room is late by at most its spare bytes, which are at
-  most its live charges, and none while a holder waits.
+  lease is read when it next takes more: its room is late by at most its spare bytes (bounded by
+  its peak held since its last `release` or `reclaim`), and none while a holder waits.
 - **Evidence.** The unit tests count readings through a counting `Readings`:
   `mb1_a_lease_reads_the_system_as_its_bytes_run_out_not_at_each_charge` and
   `mb1_a_lease_lives_in_a_static_holder_that_counts_its_own_charges` (1,000,000 charges of 100 B:
@@ -81,8 +88,11 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
   `mb1_a_leases_spare_bytes_are_taken_back_by_a_holder_short_of_room`,
   `mb1_a_lease_gives_its_bytes_straight_back_while_a_holder_waits`,
   `mb1_a_lease_short_of_bytes_gives_its_spare_back_before_it_takes_more`,
-  `mb1_a_lease_holding_nothing_reads_the_system_even_for_no_bytes` and
-  `mb1_leases_and_takes_on_many_threads_never_pass_the_limit_and_give_all_back`.
+  `mb1_a_lease_holding_nothing_reads_the_system_even_for_no_bytes`,
+  `mb1_leases_and_takes_on_many_threads_never_pass_the_limit_and_give_all_back` and
+  `mb1_a_spare_taken_back_leaves_its_uses_count_before_another_holder_looks` (256 rounds of 64
+  leases' idle spares reclaimed, released and dropped at one barrier with 60,000 B asked of a
+  100,000 B limit: none refused).
 - **What would falsify it.** Charges under a lease that read the system more than
   `1 + ceil(log2 n)` times while the room covers them; a lease refused where a straight take of the
   same bytes, its spare given back, succeeds; a holder refused or left waiting while a lease holds
@@ -93,6 +103,9 @@ holds (`Budget::leases`, one entry per live lease, removed when it drops).
 `Budget::hold`, `take`, `take_until` and `StorageMemory::take` take one reading per attempt and
 judge a refusal by the limit that same reading gave. Before, a refused `take` read the system four
 times (the attempt, the limit to judge it, the retry, the limit again) and now reads it twice; each
-wake of `take_until` read it twice and now reads it once. A take that succeeds reads it once, as
-before. A use's room reads each use's charged bytes once (`Budget::room_in`): its own, and the sum
+wake of `take_until` read it twice and now reads it once. A `take_until` whose first reading puts
+its bytes past the whole limit is refused `TooLarge` from that reading, never waited on, and one
+whose limit can't be read is refused `Unavailable` from it
+(`mb1_a_wait_past_the_limit_is_refused_from_one_reading_and_the_ask_again_takes_back_spare`). A
+take that succeeds reads it once, as before. A use's room reads each use's charged bytes once (`Budget::room_in`): its own, and the sum
 of the others'.
