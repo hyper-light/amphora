@@ -70,7 +70,7 @@ use constraints::{
 use cost::{estimate_scan_cost, estimate_sort_cpu_cost, Cost};
 use join::{
     compute_best_join_order_with_context, count_subquery_calls_for_plan, BestJoinOrderResult,
-    CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
+    ColumnarCatalog, CorrelatedSubqueryEstimate, JoinN, JoinPlanningContext,
 };
 use lift_common_subexpressions::{anti_joined_tables, column_read_can_raise, rewrite_or_terms};
 use order::{
@@ -3482,6 +3482,7 @@ fn find_table_access_plan(
         carried_order: carried_order.as_deref(),
         carried_margin: resolver.join_margin(),
         left_join_probes: resolver.bushy_left_join_probes(),
+        columnar_catalog: ColumnarCatalog(resolver.versioned_storage()),
     };
 
     let Some(best_join_order_result) = compute_best_join_order_with_context(
@@ -3734,6 +3735,7 @@ fn plan_unmatched_right_rows(
                 carried_margin: 0.0,
                 // A RIGHT or FULL JOIN plans no bushy plan (`join::bushy_core`).
                 left_join_probes: false,
+                columnar_catalog: ColumnarCatalog(resolver.versioned_storage()),
             },
             &where_clause_for_unmatched_rows,
             // The result subroutine evaluates all WHERE terms after matching.
@@ -3827,6 +3829,34 @@ fn operation_for_unmatched_right_rows(
                 &constraint_refs,
                 iter_dir,
                 index,
+                original_where_clause,
+                table_references,
+                resolver,
+            )
+        }
+        AccessMethodParams::ColumnarScan {
+            iter_dir,
+            constraint_refs,
+            ..
+        } => {
+            if constraint_refs.is_empty() {
+                return Ok(Operation::Scan(Scan::BTreeTable {
+                    iter_dir,
+                    index: None,
+                }));
+            }
+            mark_seek_constraints_consumed(
+                &table_constraints.constraints,
+                &constraint_refs,
+                where_clause_for_unmatched_rows,
+                false,
+                false,
+            );
+            btree_search_operation(
+                &table_constraints.constraints,
+                &constraint_refs,
+                iter_dir,
+                None,
                 original_where_clause,
                 table_references,
                 resolver,
@@ -6119,6 +6149,48 @@ fn apply_table_access_plan(
                         resolver,
                     )?;
                 }
+            }
+            AccessMethodParams::ColumnarScan {
+                iter_dir,
+                constraint_refs,
+                skipped_granules,
+                total_granules,
+            } => {
+                tracing::debug!(
+                    target: "amphora::column_path",
+                    skipped_granules = *skipped_granules,
+                    total_granules = *total_granules,
+                    "lowered ColumnarScan access method"
+                );
+                if constraint_refs.is_empty() {
+                    table_references.joined_tables_mut()[table_idx].op =
+                        Operation::Scan(Scan::BTreeTable {
+                            iter_dir: *iter_dir,
+                            index: None,
+                        });
+                    continue;
+                }
+                let is_outer_join = table_references.joined_tables()[table_idx]
+                    .join_info
+                    .as_ref()
+                    .is_some_and(|join_info| join_info.is_outer());
+                let defer_cross_table_constraints = hash_join_build_only_tables.get(table_idx);
+                mark_seek_constraints_consumed(
+                    &constraints_per_table[table_idx].constraints,
+                    constraint_refs,
+                    where_clause,
+                    is_outer_join,
+                    defer_cross_table_constraints,
+                );
+                table_references.joined_tables_mut()[table_idx].op = btree_search_operation(
+                    &constraints_per_table[table_idx].constraints,
+                    constraint_refs,
+                    *iter_dir,
+                    None,
+                    where_clause,
+                    table_references,
+                    resolver,
+                )?;
             }
             AccessMethodParams::VirtualTable {
                 idx_num,

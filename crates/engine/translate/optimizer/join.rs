@@ -95,6 +95,29 @@ use crate::{
     LimboError, Result,
 };
 
+/// Borrowed view of versioned storage handed into join planning so columnar scans can query
+/// live granule counts and measured per-row scan rates without leaking storage internals.
+#[derive(Clone, Copy)]
+pub(crate) struct ColumnarCatalog<'a>(pub Option<&'a crate::storage::versioned::switch::Storage>);
+
+impl std::fmt::Debug for ColumnarCatalog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ColumnarCatalog")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl ColumnarCatalog<'_> {
+    pub(crate) fn plan_hint(
+        self,
+        root_page: i64,
+    ) -> Option<crate::storage::versioned::columns_sql::ColumnarPlanHint> {
+        let storage = self.0?;
+        storage.copies.plan_hint(root_page, storage.db())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 /// Small bag of planner context that needs to flow through join enumeration.
 ///
@@ -131,6 +154,8 @@ pub(crate) struct JoinPlanningContext<'a> {
     /// Amphora (PL.8, T-PL.8.14, lane pl8-20): whether a bushy pair's probe may be a LEFT JOIN's
     /// right table (`Connection::set_bushy_left_join_probes`, off by default).
     pub left_join_probes: bool,
+    /// Live versioned storage handle for `AccessMethodParams::ColumnarScan` cost estimation.
+    pub columnar_catalog: ColumnarCatalog<'a>,
 }
 
 impl<'a> JoinPlanningContext<'a> {
@@ -149,6 +174,7 @@ impl<'a> JoinPlanningContext<'a> {
             carried_order: None,
             carried_margin: 0.0,
             left_join_probes: false,
+            columnar_catalog: ColumnarCatalog(None),
         }
     }
 }
@@ -931,6 +957,12 @@ fn join_lhs_and_rhs<'a>(
                         constraint_refs,
                         ..
                     } if *build_index || !constraint_refs.is_empty()
+                ) || matches!(
+                    &method.params,
+                    AccessMethodParams::ColumnarScan {
+                        constraint_refs,
+                        ..
+                    } if !constraint_refs.is_empty()
                 )
             });
 
@@ -1064,6 +1096,12 @@ fn join_lhs_and_rhs<'a>(
                         constraint_refs,
                         ..
                     } if !build_index && constraint_refs.is_empty()
+                ) || matches!(
+                    &method.params,
+                    AccessMethodParams::ColumnarScan {
+                        constraint_refs,
+                        ..
+                    } if constraint_refs.is_empty()
                 )
             });
             let build_read_is_in_seek = matches!(

@@ -223,12 +223,22 @@ pub fn translate(
     resolver.set_morsel_hook(if connection.mvcc_enabled() {
         MorselHookFor::Off
     } else if connection.versioned.is_some() {
-        MorselHookFor::Copies
+        if connection.parallel_mode() == crate::vdbe::morsel::ParallelMode::On {
+            MorselHookFor::Versioned
+        } else {
+            MorselHookFor::Copies
+        }
     } else if connection.parallel_mode() == crate::vdbe::morsel::ParallelMode::On {
         MorselHookFor::Morsels
     } else {
         MorselHookFor::Off
     });
+    resolver.set_versioned_storage(
+        connection
+            .versioned
+            .as_ref()
+            .map(|switch| switch.storage().clone()),
+    );
     // Amphora: what a seek, a hash table and a sort cost, as this database has timed them (QT.5).
     // A page is priced by how often the connection's recent fetches read a file (QT.5).
     // On the versioned storage (G7 step 2) every page is resident in its pool (`pool.rs`: a page

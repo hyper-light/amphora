@@ -33,16 +33,18 @@ use crate::{
 };
 
 use super::{
+    column_path,
     constraints::{
         usable_constraints_for_join_order, usable_constraints_for_lhs_mask, TableConstraints,
     },
     cost::{
-        constraints_selectivity, estimate_btree_depth, estimate_cost_for_scan_or_seek,
-        estimate_ephemeral_index_build_cost, estimate_ephemeral_index_probe_cost,
-        estimate_index_cost, estimate_ordered_cost_to_goal, estimate_rows_per_seek,
-        estimate_scan_cost, estimate_skip_scan_cost, AnalyzeCtx, Cost, IndexInfo, RowGoal,
+        constraints_selectivity, estimate_btree_depth, estimate_columnar_scan_cost,
+        estimate_cost_for_scan_or_seek, estimate_ephemeral_index_build_cost,
+        estimate_ephemeral_index_probe_cost, estimate_index_cost, estimate_ordered_cost_to_goal,
+        estimate_rows_per_seek, estimate_scan_cost, estimate_skip_scan_cost, AnalyzeCtx,
+        ColumnarCostInfo, Cost, IndexInfo, RowGoal,
     },
-    join::JoinPlanningContext,
+    join::{ColumnarCatalog, JoinPlanningContext},
     multi_index::{
         consider_multi_index_intersection, consider_multi_index_union, consider_sorted_fetch,
         MultiIndexBranchParams,
@@ -164,6 +166,15 @@ pub enum AccessMethodParams {
         affinity: Affinity,
         where_term_idx: usize,
     },
+    /// Columnar granule scan over a table declared `COLUMNAR`, priced with zone-map skipping
+    /// (`skipped_granules / total_granules`) and column projection; lowers to a table scan or
+    /// rowid range seek without adding a new `Operation`/`Scan` variant.
+    ColumnarScan {
+        iter_dir: IterationDirection,
+        constraint_refs: Vec<RangeConstraintRef>,
+        skipped_granules: u64,
+        total_granules: u64,
+    },
 }
 
 /// Result of generic btree candidate selection before it is wrapped into a full
@@ -196,6 +207,12 @@ pub(super) fn reads_whole_table(method: &AccessMethod) -> bool {
         &method.params,
         AccessMethodParams::BTreeTable {
             build_index: false,
+            constraint_refs,
+            ..
+        } if constraint_refs.is_empty()
+    ) || matches!(
+        &method.params,
+        AccessMethodParams::ColumnarScan {
             constraint_refs,
             ..
         } if constraint_refs.is_empty()
@@ -969,6 +986,203 @@ fn consider_in_seek_access_method(
     .transpose()
 }
 
+/// Computes `floor((1 - selectivity) * total)` clamped to `total - 1` without float-to-int casts.
+fn scale_granules_skipped(total_granules: u64, selectivity: f64) -> u64 {
+    if total_granules <= 1 || !selectivity.is_finite() || selectivity >= 1.0 {
+        return 0;
+    }
+    let skip_fraction = (1.0 - selectivity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let target = (total_granules as f64) * skip_fraction;
+    let mut lo = 0u64;
+    let mut hi = total_granules.saturating_sub(1);
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).saturating_add(1) >> 1);
+        if (mid as f64) <= target {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    lo
+}
+
+/// Evaluates an `AccessMethodParams::ColumnarScan` candidate for a table declared `COLUMNAR`
+/// on versioned storage, costing zone-map granule skipping (`skipped_granules / total_granules`),
+/// column projection width, queued deltas, and measured copy-vs-row scan rates via `column_path`.
+#[allow(clippy::too_many_arguments)]
+fn consider_columnar_scan(
+    rhs_table: &JoinedTable,
+    rhs_constraints: &TableConstraints,
+    best_access_method: &AccessMethod,
+    where_clause: &[WhereTerm],
+    input_cardinality: f64,
+    base_row_count: RowCountEstimate,
+    params: &CostModelParams,
+    whole_reads: WholeReads,
+    columnar_catalog: ColumnarCatalog<'_>,
+) -> Result<Option<AccessMethod>> {
+    if columnar_catalog.0.is_none() || whole_reads != WholeReads::Allowed || input_cardinality > 1.0
+    {
+        return Ok(None);
+    }
+    let Some(btree) = rhs_table.btree() else {
+        return Ok(None);
+    };
+    if !btree.columnar || !btree.has_rowid || btree.root_page <= 0 {
+        return Ok(None);
+    }
+
+    let (iter_dir, constraint_refs) = match &best_access_method.params {
+        AccessMethodParams::BTreeTable {
+            iter_dir,
+            index: None,
+            build_index: false,
+            constraint_refs,
+        } if !constraint_refs.is_empty() && !constraint_refs.iter().any(|r| r.eq.is_some()) => {
+            (*iter_dir, constraint_refs.clone())
+        }
+        _ => (IterationDirection::Forwards, Vec::new()),
+    };
+
+    let mut pushed_where_terms =
+        consumed_where_terms_from_constraint_refs(&rhs_constraints.constraints, &constraint_refs)?;
+    let mut local_filters: Vec<&Constraint> = Vec::new();
+    for constraint in &rhs_constraints.constraints {
+        if !constraint.lhs_mask.is_empty() || !constraint.outer_join_compatible {
+            continue;
+        }
+        if where_clause
+            .get(constraint.where_clause_pos.0)
+            .is_none_or(|term| term.consumed)
+        {
+            continue;
+        }
+        if matches!(
+            constraint.operator,
+            ConstraintOperator::AstNativeOperator(
+                ast::Operator::Equals
+                    | ast::Operator::Less
+                    | ast::Operator::LessEquals
+                    | ast::Operator::Greater
+                    | ast::Operator::GreaterEquals
+            )
+        ) && (constraint.table_col_pos.is_some() || constraint.is_rowid)
+        {
+            pushed_where_terms.set(constraint.where_clause_pos.0)?;
+            local_filters.push(constraint);
+        }
+    }
+
+    let local_selectivity = if local_filters.is_empty() {
+        1.0
+    } else {
+        constraints_selectivity(local_filters.iter().copied(), &[], params).clamp(0.0, 1.0)
+    };
+
+    let hint = columnar_catalog.plan_hint(btree.root_page);
+    if let Some(h) = hint {
+        if !h.exact {
+            return Ok(None);
+        }
+    }
+
+    let total_granules = hint.map_or(0, |h| h.total_granules);
+    let skipped_granules = scale_granules_skipped(total_granules, local_selectivity);
+    let granule_keep_ratio = if total_granules > 0 {
+        let kept = total_granules.saturating_sub(skipped_granules);
+        (kept as f64 / total_granules as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let copy_to_row_ratio = if let Some(h) = hint {
+        match (h.copy_nanos_per_row, h.rows_nanos_per_row) {
+            (Some(copy_ns), Some(row_ns)) if row_ns > 0.0 && copy_ns.is_finite() => {
+                let seek_ns = if params.cpu_cost_per_row > 0.0 {
+                    row_ns * (params.cpu_cost_per_rowid_seek / params.cpu_cost_per_row)
+                } else {
+                    row_ns
+                };
+                let table_rows = h.rows.saturating_add(h.queued) as f64;
+                let is_point = local_filters.iter().any(|c| {
+                    c.is_rowid
+                        && matches!(
+                            c.operator,
+                            ConstraintOperator::AstNativeOperator(ast::Operator::Equals)
+                        )
+                });
+                let shape = if is_point {
+                    column_path::Shape::Point
+                } else if local_selectivity < 1.0 {
+                    column_path::Shape::Range {
+                        rows: (table_rows * local_selectivity).max(1.0),
+                    }
+                } else {
+                    column_path::Shape::Whole
+                };
+                let choice = column_path::choose(
+                    true,
+                    shape,
+                    table_rows,
+                    column_path::RowRates {
+                        row: row_ns,
+                        seek: seek_ns,
+                    },
+                    column_path::CopyView {
+                        exact: h.exact,
+                        reads: (h.rows as f64) * granule_keep_ratio,
+                        queued: h.queued as f64,
+                        nanos_per_row: Some(copy_ns),
+                    },
+                );
+                if choice.path != column_path::Path::Copy {
+                    return Ok(None);
+                }
+                Some(copy_ns / row_ns)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let total_columns = btree.columns().len().max(1);
+    let used_columns = rhs_table
+        .col_used_mask
+        .iter()
+        .count()
+        .clamp(1, total_columns);
+    let queued_rows = hint.map_or(0, |h| h.queued);
+
+    let cost = estimate_columnar_scan_cost(
+        *base_row_count,
+        input_cardinality,
+        ColumnarCostInfo {
+            skipped_granules,
+            total_granules,
+            used_columns,
+            total_columns,
+            queued_rows,
+            copy_to_row_ratio,
+        },
+        params,
+    );
+    let estimated_rows_per_outer_row = ((*base_row_count) * local_selectivity).max(1.0);
+
+    Ok(Some(AccessMethod {
+        star_filter: None,
+        cost,
+        estimated_rows_per_outer_row,
+        consumed_where_terms: pushed_where_terms,
+        params: AccessMethodParams::ColumnarScan {
+            iter_dir,
+            constraint_refs,
+            skipped_granules,
+            total_granules,
+        },
+    }))
+}
+
 /// Cost of evaluating ready `WHERE` conditions for a candidate returning `estimated_rows_per_outer_row`.
 fn where_work_cost(
     estimated_rows_per_outer_row: f64,
@@ -1000,9 +1214,22 @@ fn cost_with_where_work(
     input_cardinality: f64,
     params: &CostModelParams,
 ) -> Cost {
+    let effective_rows = match &method.params {
+        AccessMethodParams::ColumnarScan {
+            skipped_granules,
+            total_granules,
+            ..
+        } if *total_granules > 0 => {
+            let keep = (total_granules.saturating_sub(*skipped_granules) as f64
+                / *total_granules as f64)
+                .clamp(0.0, 1.0);
+            method.estimated_rows_per_outer_row * keep
+        }
+        _ => method.estimated_rows_per_outer_row,
+    };
     method.cost
         + where_work_cost(
-            method.estimated_rows_per_outer_row,
+            effective_rows,
             &method.consumed_where_terms,
             ready_where,
             input_cardinality,
@@ -1070,6 +1297,7 @@ pub fn find_best_access_method_for_join_order(
             planning_context.allow_automatic_index,
             planning_context.row_goal,
             planning_context.sorted_fetches,
+            planning_context.columnar_catalog,
             where_clause,
             ready_where,
             available_indexes,
@@ -1133,6 +1361,7 @@ fn find_best_access_method_for_btree(
     allow_automatic_index: bool,
     row_goal: Option<RowGoal>,
     sorted_fetches: bool,
+    columnar_catalog: ColumnarCatalog<'_>,
     where_clause: &[WhereTerm],
     ready_where: &[(usize, usize)],
     available_indexes: &AvailableIndexes,
@@ -1356,9 +1585,31 @@ fn find_best_access_method_for_btree(
             cost
         }
     };
-    // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
-    // is specified — the user explicitly requested a specific index or no index.
+    // Skip alternative access methods (columnar scan, in-seek, multi-index) when INDEXED BY or
+    // NOT INDEXED is specified — the user explicitly requested a specific index or no index.
     if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
+        if let Some(columnar_method) = consider_columnar_scan(
+            rhs_table,
+            rhs_constraints,
+            &best_access_method,
+            where_clause,
+            input_cardinality,
+            base_row_count,
+            params,
+            whole_reads,
+            columnar_catalog,
+        )? {
+            replace_if_cheaper(
+                &mut best_access_method,
+                &mut best_cost_with_filters,
+                columnar_method,
+                ready_where,
+                input_cardinality,
+                params,
+                whole_reads,
+            );
+        }
+
         if let Some(in_seek_method) = consider_in_seek_access_method(
             rhs_table,
             rhs_constraints,
@@ -1943,6 +2194,11 @@ fn read_in_key_order(table: &JoinedTable, read: Option<&AccessMethod>, key: &ast
             index: None,
             build_index: false,
             constraint_refs,
+        }) if constraint_refs.is_empty() => rowid_order,
+        Some(AccessMethodParams::ColumnarScan {
+            iter_dir: IterationDirection::Forwards,
+            constraint_refs,
+            ..
         }) if constraint_refs.is_empty() => rowid_order,
         Some(AccessMethodParams::BTreeTable {
             iter_dir: IterationDirection::Forwards,

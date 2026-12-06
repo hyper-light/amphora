@@ -18,17 +18,27 @@
 //! For the tables declared `COLUMNAR` (`docs/design/columnar.md`, decision 1, item 1), the only ones
 //! that keep a copy; SQL's aggregates reach it through
 //! [`super::columns_sql`].
-#![cfg_attr(not(test), allow(dead_code))]
-
-use super::columns::scan::{evaluate_rows, Cache, Cell, Counts, Decode, Plan, Query, Sources};
-use super::columns::{Block, Columns, PlanView, Rows, Rowset, ScanCounts};
-use super::version::Ts;
-use crate::translate::optimizer::column_path::{self, Choice, CopyView, Path, RowRates, Shape};
+use super::blink::{Descender, MAX_LEVELS};
+#[cfg(test)]
+use super::columns::scan::{evaluate_rows, Cache, Plan};
+use super::columns::scan::{Cell, Counts, Decode, Query, Sources};
+use super::columns::{Block, Columns, PlanView, Rows};
+#[cfg(test)]
+use super::columns::{Rowset, ScanCounts};
+use super::cursor::{key_rowid, rowid_key};
+use super::durable::Database as VDatabase;
+use super::page;
+use super::version::{LeafSlice, Snapshot, Ts, Txn};
+#[cfg(test)]
+use crate::translate::optimizer::column_path::Path;
+use crate::translate::optimizer::column_path::{self, Choice, CopyView, RowRates, Shape};
+#[cfg(test)]
 use crate::translate::optimizer::learned_costs::LearnedCosts;
-use crate::Result;
+use crate::{LimboError, Result};
 use std::ops::Bound;
 
 /// What a statement asks of the table.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Ask<'a> {
     /// The row with this key.
@@ -38,6 +48,7 @@ pub(crate) enum Ask<'a> {
 }
 
 /// A read's answer and where it came from.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Read {
     pub(crate) rows: Rowset,
@@ -54,6 +65,7 @@ fn count(n: usize) -> u64 {
 }
 
 /// Reads `ask` at snapshot `s` as a statement does: by the database's learned rates. Before both a row's visit and a seek were timed, the rows.
+#[cfg(test)]
 pub(crate) fn read_learned<B: Block>(
     copy: &Columns<B>,
     rows: &dyn Rows,
@@ -83,6 +95,7 @@ pub(crate) fn read_learned<B: Block>(
 /// Reads `ask` at snapshot `s`, `rows` being the row B-tree at `s`, by the path the planner chooses
 /// with the row path's learned `rates`; `on` is the planner's switch, `clock` the caller's
 /// nanoseconds, which time the copy's scan.
+#[cfg(test)]
 pub(crate) fn read<B: Block>(
     copy: &Columns<B>,
     rows: &dyn Rows,
@@ -178,11 +191,13 @@ pub(crate) trait CopyScan<B: Block> {
 
 /// Step 4's scan as main has it: the copy's granules, with their summaries, over the statement's
 /// key range ([`Columns::granules`]), run on the caller's thread by [`Plan`].
+#[cfg(test)]
 pub(crate) struct Vectorized<'a> {
     /// The decoded blocks kept between scans.
     pub(crate) cache: &'a Cache,
 }
 
+#[cfg(test)]
 impl<B: Block> CopyScan<B> for Vectorized<'_> {
     fn scan(
         &self,
@@ -207,6 +222,7 @@ impl<B: Block> CopyScan<B> for Vectorized<'_> {
 }
 
 /// An aggregate's answer and where it came from.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Aggregated {
     /// Its rows: the groups' keys and aggregates.
@@ -256,6 +272,7 @@ pub(crate) struct OnCopy {
     pub(crate) answer: Vec<Vec<Cell>>,
     pub(crate) counts: Counts,
     pub(crate) sources: Sources,
+    pub(crate) measured: bool,
     pub(crate) row_reads: u64,
 }
 
@@ -281,21 +298,16 @@ pub(crate) fn aggregate_on_copy<B: Block>(
         built,
     } = scan.scan(copy, s, rows, dec, q)?;
     // A fallback's granules were built from every row; else the queued keys were looked up.
+    let mut measured = false;
     let row_reads = if sources.fallbacks > 0 {
         count(built)
     } else {
-        // A scan that decoded granules the cache kept paid, beside the scan, their decoding once
-        // for the generation's life: the next scan reads them from the cache. Charged as the
-        // copy's cost per row, that one-time cost would price every later scan, and the copy,
-        // chosen by it no more, would never be measured again (lane colcopy-12, AC-CB.4.7: a
-        // transaction's statements after the copy's first read went to the rows). So only a
-        // scan in the state the next one finds is charged: its granules from the cache, from
-        // changed blocks, or refused by the cache (decoded again by every scan).
         if sources.decoded <= sources.uncached {
             copy.measured_scan(
                 clock().saturating_sub(start),
                 view.rows.saturating_add(view.queued),
             );
+            measured = true;
         }
         count(view.queued)
     };
@@ -303,12 +315,14 @@ pub(crate) fn aggregate_on_copy<B: Block>(
         answer,
         counts,
         sources,
+        measured,
         row_reads,
     })
 }
 
 /// Runs aggregate `q` at snapshot `s` by the path the planner chooses: on the copy by `scan`, or
 /// row by row over `rows` (the row B-tree at `s`), each row's columns decoded by `dec`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn aggregate<B: Block>(
     copy: &Columns<B>,
@@ -346,6 +360,7 @@ pub(crate) fn aggregate<B: Block>(
                 counts,
                 sources,
                 row_reads,
+                ..
             } = aggregate_on_copy(copy, rows, s, q, dec, scan, view, clock)?;
             Ok(Aggregated {
                 answer,
@@ -356,6 +371,259 @@ pub(crate) fn aggregate<B: Block>(
             })
         }
     }
+}
+
+/// Collects strictly ascending inclusive upper rowid dividers for level-1 B-link leaf runs
+/// using optimistic seqlock reads (with shared-latch fallback), ending with `None` for the
+/// rightmost unbounded leaf.
+pub(crate) fn versioned_rowid_dividers(
+    db: &VDatabase,
+    snap: &Snapshot,
+    tree: u64,
+) -> Result<Vec<Option<i64>>> {
+    db.v.with_tree_at(tree, snap, |vt| {
+        let pool = &db.v.pool;
+        let mut page_no = vt.tree().root();
+        let mut page_buf = [0u8; page::PAGE_SIZE];
+        let mut at_level_one = false;
+        for _ in 0..MAX_LEVELS {
+            let (level, first_child) = if pool
+                .try_read_page_optimistic(page_no, &mut page_buf)?
+                .is_some()
+            {
+                let level = page::level(&page_buf)?;
+                let first = if level > 0 {
+                    page::first(&page_buf)?
+                } else {
+                    0
+                };
+                (level, first)
+            } else {
+                let guard = pool.read(page_no)?;
+                let level = page::level(&guard)?;
+                let first = if level > 0 { page::first(&guard)? } else { 0 };
+                (level, first)
+            };
+            if level == 0 {
+                return Ok(vec![None]);
+            }
+            if level == 1 {
+                at_level_one = true;
+                break;
+            }
+            page_no = first_child;
+        }
+        if !at_level_one {
+            return Err(LimboError::Corrupt(
+                "versioned b-link tree exceeds MAX_LEVELS".into(),
+            ));
+        }
+
+        let mut upper: Vec<Option<i64>> = Vec::new();
+        let mut last_divider: Option<i64> = None;
+        let mut steps = 0u64;
+        loop {
+            steps = steps.saturating_add(1);
+            let max_pages = pool.allocated().saturating_add(1);
+            if steps > max_pages {
+                return Err(LimboError::Corrupt(
+                    "versioned b-link level-1 walk exceeded allocated pages".into(),
+                ));
+            }
+            let next_right = if pool
+                .try_read_page_optimistic(page_no, &mut page_buf)?
+                .is_some()
+            {
+                let count = page::count(&page_buf)?;
+                upper.try_reserve(count)?;
+                for i in 0..count {
+                    let sep = key_rowid(page::key(&page_buf, i)?)?;
+                    if let Some(div) = sep.checked_sub(1) {
+                        if last_divider.is_none_or(|prev| div > prev) {
+                            upper.push(Some(div));
+                            last_divider = Some(div);
+                        }
+                    }
+                }
+                page::right(&page_buf)?
+            } else {
+                let guard = pool.read(page_no)?;
+                let count = page::count(&guard)?;
+                upper.try_reserve(count)?;
+                for i in 0..count {
+                    let sep = key_rowid(page::key(&guard, i)?)?;
+                    if let Some(div) = sep.checked_sub(1) {
+                        if last_divider.is_none_or(|prev| div > prev) {
+                            upper.push(Some(div));
+                            last_divider = Some(div);
+                        }
+                    }
+                }
+                page::right(&guard)?
+            };
+            match next_right {
+                Some(right) => page_no = right,
+                None => break,
+            }
+        }
+        upper.try_reserve(1)?;
+        upper.push(None);
+        Ok(upper)
+    })
+}
+
+/// Scans visible rows of `tree` at `snap` with `lower_exclusive < rowid <= upper_inclusive`,
+/// releasing the `trees` read lock before reassembling overflow chunks via [`VDatabase::join`]
+/// to uphold latch ordering.
+pub(crate) fn scan_versioned_rowid_range(
+    db: &VDatabase,
+    snap: &Snapshot,
+    tree: u64,
+    lower_exclusive: Option<i64>,
+    upper_inclusive: Option<i64>,
+    mut each: impl FnMut(i64, &[u8]) -> Result<bool>,
+) -> Result<()> {
+    let start_key = match lower_exclusive {
+        None => None,
+        Some(lo) => match lo.checked_add(1) {
+            Some(first_rowid) => Some(rowid_key(first_rowid)),
+            None => return Ok(()),
+        },
+    };
+    let upper_key = upper_inclusive.map(rowid_key);
+
+    let mut descender = Descender::new();
+    let mut join_descender = Descender::new();
+    let (mut leaf, mut low) = db.v.with_tree_at(tree, snap, |vt| {
+        if let Some(sk) = start_key.as_ref() {
+            let sk_slice = sk.as_slice();
+            vt.tree()
+                .leaf_for(&db.v.pool, &mut descender, &mut |k: &[u8]| Ok(k < sk_slice))
+        } else {
+            vt.tree()
+                .leaf_for(&db.v.pool, &mut descender, &mut |_: &[u8]| Ok(false))
+        }
+    })?;
+
+    let mut leaf_rows: Vec<(i64, [u8; 8], Vec<u8>)> = Vec::new();
+    let mut first_leaf = true;
+    let mut steps = 0u64;
+    loop {
+        steps = steps.saturating_add(1);
+        let max_pages = db.v.pool.allocated().saturating_add(1);
+        if steps > max_pages {
+            return Err(LimboError::Corrupt(
+                "versioned b-link leaf walk exceeded allocated pages".into(),
+            ));
+        }
+        leaf_rows.clear();
+        let (next_leaf, next_low, stop_after_leaf) = db.v.with_tree_at(tree, snap, |vt| {
+            let read_into_buf =
+                |lf: super::blink::Leaf<'_>| -> Result<(Option<u64>, Option<Vec<u8>>, bool)> {
+                    let start_cell = if first_leaf { lf.split } else { 0 };
+                    let count = page::count(lf.page)?;
+                    let high = page::high(lf.page)?;
+                    let right = page::right(lf.page)?;
+                    let next_low = high.map(<[u8]>::to_vec);
+                    let mut past_upper = false;
+                    vt.leaf_rows_bounded(
+                        &db.v.clock,
+                        snap,
+                        LeafSlice {
+                            page: lf.page,
+                            cells: start_cell..count,
+                            low: lf.low,
+                            high,
+                        },
+                        |gk| Ok(start_key.as_ref().is_none_or(|sk| gk >= sk.as_slice())),
+                        |k, v| {
+                            let rowid = key_rowid(k)?;
+                            if lower_exclusive.is_some_and(|lo| rowid <= lo) {
+                                return Ok(true);
+                            }
+                            if upper_inclusive.is_some_and(|hi| rowid > hi) {
+                                past_upper = true;
+                                return Ok(false);
+                            }
+                            leaf_rows.try_reserve(1)?;
+                            leaf_rows.push((rowid, rowid_key(rowid), v.to_vec()));
+                            Ok(true)
+                        },
+                    )?;
+                    let high_past_upper = upper_key
+                        .as_ref()
+                        .is_some_and(|uk| high.is_some_and(|h| h > uk.as_slice()));
+                    Ok((
+                        right,
+                        next_low,
+                        past_upper || high_past_upper || right.is_none(),
+                    ))
+                };
+            if first_leaf {
+                if let Some(sk) = start_key.as_ref() {
+                    let sk_slice = sk.as_slice();
+                    vt.tree().read_leaf(
+                        &db.v.pool,
+                        leaf,
+                        low.take(),
+                        &mut |k: &[u8]| Ok(k < sk_slice),
+                        read_into_buf,
+                    )
+                } else {
+                    vt.tree().read_leaf(
+                        &db.v.pool,
+                        leaf,
+                        low.take(),
+                        &mut |_: &[u8]| Ok(false),
+                        read_into_buf,
+                    )
+                }
+            } else {
+                vt.tree().read_leaf(
+                    &db.v.pool,
+                    leaf,
+                    low.take(),
+                    &mut |_: &[u8]| Ok(false),
+                    read_into_buf,
+                )
+            }
+        })?;
+
+        for (rowid, key_bytes, mut payload) in leaf_rows.drain(..) {
+            db.join(&mut join_descender, snap, tree, &key_bytes, &mut payload)?;
+            if !each(rowid, &payload)? {
+                return Ok(());
+            }
+        }
+        if stop_after_leaf {
+            break;
+        }
+        let Some(right) = next_leaf else {
+            break;
+        };
+        leaf = right;
+        low = next_low;
+        first_leaf = false;
+    }
+    Ok(())
+}
+
+/// Records a versioned B-link range read in `txn` for SSI validation.
+pub(crate) fn keep_versioned_read(
+    db: &VDatabase,
+    txn: &mut Txn,
+    tree: u64,
+    lower: Option<i64>,
+    upper: Option<i64>,
+) -> Result<()> {
+    let lo = lower.map(rowid_key);
+    let hi = upper.map(rowid_key);
+    db.v.keep_read(
+        txn,
+        tree,
+        lo.as_ref().map(|k| k.as_slice()),
+        hi.as_ref().map(|k| k.as_slice()),
+    )
 }
 
 #[cfg(test)]

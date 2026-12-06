@@ -66,8 +66,14 @@ pub(crate) fn emit_morsel_hook(
     // A one-table scan runs a copy of its loop body in the workers (lane qs6-7), and so does a
     // join, over each joined row (lane qs6-12); the simple shape's own filter and aggregates stay
     // for the versioned storage's column copy, which also counts a whole table's rows (lane C3).
-    let copies = resolver.morsel_hook() == crate::translate::emitter::MorselHookFor::Copies;
-    let simple = shape(plan, copies);
+    let hook = resolver.morsel_hook();
+    let copies_only = hook == crate::translate::emitter::MorselHookFor::Copies;
+    let count_for_copy = matches!(
+        hook,
+        crate::translate::emitter::MorselHookFor::Copies
+            | crate::translate::emitter::MorselHookFor::Versioned
+    ) && has_columnar_single_table(plan);
+    let simple = shape(plan, count_for_copy);
     let is_simple = simple.is_some();
     // Whether a table the planner reads by a seek may be a link; how it is read (a hash table,
     // or a seek per joined row) is the executor's (lane qs6-16).
@@ -109,7 +115,7 @@ pub(crate) fn emit_morsel_hook(
     };
     // On the versioned storage the hook is the column copy's, which only a table declared
     // COLUMNAR keeps (docs/design/columnar.md, decision 1, item 1).
-    if copies && !declared(plan, data.root_page) {
+    if copies_only && !declared(plan, data.root_page) {
         return Ok(None);
     }
     let body = looped.as_ref().map(|looped| MorselBody {
@@ -1021,6 +1027,14 @@ fn declared(plan: &SelectPlan, root: i64) -> bool {
         .joined_tables()
         .iter()
         .any(|t| matches!(&t.table, Table::BTree(b) if b.root_page == root && b.columnar))
+}
+
+/// Whether `plan` scans a single B-tree table declared `COLUMNAR`.
+fn has_columnar_single_table(plan: &SelectPlan) -> bool {
+    matches!(
+        plan.table_references.joined_tables(),
+        [joined] if matches!(&joined.table, Table::BTree(b) if b.columnar)
+    )
 }
 
 fn window(plan: &SelectPlan) -> Option<Window> {

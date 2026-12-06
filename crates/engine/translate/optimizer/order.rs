@@ -355,6 +355,20 @@ pub fn plan_satisfies_order_target(
                     )
                 }
             }
+            AccessMethodParams::ColumnarScan {
+                iter_dir,
+                constraint_refs,
+                ..
+            } => btree_access_order_consumed(
+                table_ref,
+                *iter_dir,
+                None,
+                constraint_refs,
+                order_target,
+                target_col_idx,
+                schema,
+                EqualityPrefixScope::ConstantEquality,
+            ),
             AccessMethodParams::MaterializedSubquery {
                 index,
                 constraint_refs,
@@ -480,7 +494,8 @@ pub(super) fn access_method_is_one_row(access_method: &AccessMethod) -> bool {
         | AccessMethodParams::VirtualTable { .. }
         | AccessMethodParams::IndexMethod { .. }
         | AccessMethodParams::MultiIndexScan { .. }
-        | AccessMethodParams::InSeek { .. } => false,
+        | AccessMethodParams::InSeek { .. }
+        | AccessMethodParams::ColumnarScan { .. } => false,
     }
 }
 

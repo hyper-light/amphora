@@ -11219,7 +11219,7 @@ fn kbn_step_finite(sum: NonNan, r_err: NonNan, value: f64) -> Option<(NonNan, No
 }
 
 pub fn op_agg_final(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _pager: &Arc<Pager>,
@@ -11266,7 +11266,10 @@ pub fn op_agg_final(
                         };
                         Value::from_i64(*count)
                     }
-                    _ => finalize_agg_payload(func, payload)?,
+                    _ => finalize_agg_payload(func, payload).map_err(|err| match err {
+                        LimboError::IntegerOverflow => dialect_overflow_error(&program.connection),
+                        other => other,
+                    })?,
                 },
             };
             if acc_reg == dest_reg {
@@ -24263,25 +24266,69 @@ pub fn op_morsel_aggregate(
     } else {
         data
     };
-    // G11 step 5 (CS.5): on the versioned storage the pager holds no table's rows; the table's
-    // column copy answers when the planner chooses it, else the serial loop reads the rows.
+    // Versioned storage: try column copy first for declared COLUMNAR tables; when the copy
+    // declines (or the table is a row table / join), run lock-free B-link morsels if parallel
+    // mode is enabled, otherwise fall back to the serial VDBE loop.
+    let mut versioned_timed: Option<crate::storage::versioned::columns_sql::RowsTimed> = None;
+    let mut versioned_run_start: Option<std::time::Instant> = None;
+    let mut versioned_reading: Option<(
+        &crate::storage::versioned::switch::Switch,
+        crate::storage::versioned::switch::Reading,
+        crate::storage::versioned::version::Snapshot,
+    )> = None;
     if let Some(switch) = connection.versioned.as_ref() {
         use crate::storage::versioned::columns_sql::{Handed, RowsTiming};
-        let handed = crate::storage::versioned::columns_sql::aggregate(
-            switch,
-            data,
-            connection,
-            pager.statement_memory_budget(),
-        )?;
-        let timed = match handed {
-            Handed::Copy(rows) => return morsel_rows(state, data, rows),
-            Handed::Rows(timed) => timed,
+        use crate::storage::versioned::switch::Reading;
+        let is_columnar = program.table_references.joined_tables().iter().any(|t| {
+            matches!(
+                &t.table,
+                crate::schema::Table::BTree(b) if b.root_page == data.root_page && b.columnar
+            )
+        });
+        if is_columnar {
+            let handed = crate::storage::versioned::columns_sql::aggregate(
+                switch,
+                data,
+                connection,
+                pager.statement_memory_budget(),
+            )?;
+            match handed {
+                Handed::Copy(rows) => return morsel_rows(state, data, rows),
+                Handed::Rows(timed) => versioned_timed = timed,
+            }
+        }
+        // Whole-table SimpleAggregate::Count (body is None) keeps fast key-only Insn::Count
+        // when the copy declines; serial mode always falls back to the serial loop.
+        if connection.parallel_mode() != ParallelMode::On || (is_columnar && data.body.is_none()) {
+            state.rows_timed =
+                versioned_timed.map(|t| RowsTiming::start(t, state.metrics.rows_read));
+            state.pc = data.target_pc_serial.as_offset_int();
+            return Ok(InsnFunctionStepResult::Step);
+        }
+        let reading = switch.reading(connection.get_auto_commit())?;
+        let snap = match &reading {
+            Reading::Txn(shared) => {
+                let guard = shared.lock();
+                let Some(txn) = guard.as_ref() else {
+                    return Err(Box::new(LimboError::TxError(
+                        "versioned storage: the transaction has ended".into(),
+                    )));
+                };
+                if txn.buffered_write_count() > 0 {
+                    drop(guard);
+                    state.rows_timed =
+                        versioned_timed.map(|t| RowsTiming::start(t, state.metrics.rows_read));
+                    state.pc = data.target_pc_serial.as_offset_int();
+                    return Ok(InsnFunctionStepResult::Step);
+                }
+                txn.snapshot()
+            }
+            Reading::Own(own) => own.snap,
         };
-        // The serial loop the copies handed the statement to is timed to its end for its table's
-        // row path (lane R6), as the copy's scans are timed for the copy's.
-        state.rows_timed = timed.map(|t| RowsTiming::start(t, state.metrics.rows_read));
-        state.pc = data.target_pc_serial.as_offset_int();
-        return Ok(InsnFunctionStepResult::Step);
+        if versioned_timed.is_some() {
+            versioned_run_start = Some(std::time::Instant::now());
+        }
+        versioned_reading = Some((switch, reading, snap));
     }
     // A scan's rows under a LIMIT with no ORDER BY run on morsels only behind their switch; off,
     // the control, the serial loop answers (lane qs6-8).
@@ -24291,9 +24338,18 @@ pub fn op_morsel_aggregate(
         .is_some_and(|body| body.rows && body.want.is_some())
         && !connection.parallel_limit()
     {
+        if let Some((switch, crate::storage::versioned::switch::Reading::Own(own), _)) =
+            versioned_reading.take()
+        {
+            let _ = switch.close_reading(own);
+        }
+        state.rows_timed = versioned_timed.map(|t| {
+            crate::storage::versioned::columns_sql::RowsTiming::start(t, state.metrics.rows_read)
+        });
         state.pc = data.target_pc_serial.as_offset_int();
         return Ok(InsnFunctionStepResult::Step);
     }
+    let body_rows_before = connection.morsel_body_rows();
     // The costs are taken for the run and put back after, so a statement learns from the last.
     let taken = connection.morsel_costs.lock().take();
     let mut costs = match taken {
@@ -24322,9 +24378,33 @@ pub fn op_morsel_aggregate(
             .map_err(|_| Box::new(LimboError::OutOfMemory))?;
         parameters.extend(state.parameters.iter().cloned());
     }
+    let versioned_source = versioned_reading
+        .as_ref()
+        .map(|(switch, _, snap)| (switch.storage().db().clone(), *snap));
+    let jit_dialect = if connection.dialect().name() == "postgres" {
+        crate::vdbe::copy_patch::Dialect::Postgres
+    } else {
+        crate::vdbe::copy_patch::Dialect::Sqlite
+    };
+    let open_table = |root_page: i64,
+                      columns: usize,
+                      rowid_alias: Option<usize>,
+                      defaults: Vec<Value>|
+     -> Result<TableSource, MorselError> {
+        match &versioned_source {
+            Some((db, snap)) => TableSource::open_versioned(
+                db.clone(),
+                *snap,
+                root_page,
+                columns,
+                rowid_alias,
+                defaults,
+            ),
+            None => TableSource::open(pager.clone(), root_page, columns, rowid_alias, defaults),
+        }
+    };
     let answered = (|| {
-        let mut table = TableSource::open(
-            pager.clone(),
+        let mut table = open_table(
             data.root_page,
             data.columns,
             data.rowid_alias,
@@ -24353,12 +24433,14 @@ pub fn op_morsel_aggregate(
                         shape: &shape,
                         lowered: &lowered,
                         executor: executor.as_ref(),
-                        dialect: crate::vdbe::copy_patch::Dialect::Sqlite,
+                        dialect: jit_dialect,
                         ran: data.body.as_ref().map(|_| &connection.morsel_body_rows),
                     };
-                    return pipeline
-                        .run_mode(connection.parallel_mode(), &mut costs, &budget)
-                        .map(|(rows, _)| (rows, false));
+                    match pipeline.run_mode(connection.parallel_mode(), &mut costs, &budget) {
+                        Ok((rows, _)) => return Ok((rows, false)),
+                        Err(MorselError::Unsupported { .. }) => {}
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             // A copy of the serial loop's body, run per row by each worker (lane qs6-7).
@@ -24432,8 +24514,7 @@ pub fn op_morsel_aggregate(
         let mut stages = Vec::new();
         stages.try_reserve_exact(data.joins.len())?;
         for join in &data.joins {
-            let mut build_table = TableSource::open(
-                pager.clone(),
+            let mut build_table = open_table(
                 join.root_page,
                 join.columns,
                 join.rowid_alias,
@@ -24668,12 +24749,58 @@ pub fn op_morsel_aggregate(
     })();
     *connection.morsel_costs.lock() = Some(costs);
     let rows = match answered {
-        Ok((rows, true)) => {
-            state.morsel_rows = Some(rows.into_iter());
-            state.pc = next_pc(state)?;
-            return Ok(InsnFunctionStepResult::Step);
+        Ok((rows, direct_rows)) => {
+            if let Some((switch, reading, _)) = versioned_reading.take() {
+                use crate::storage::versioned::columns_path::keep_versioned_read;
+                use crate::storage::versioned::switch::{tree_of, Reading};
+                match reading {
+                    Reading::Txn(shared) => {
+                        let mut guard = shared.lock();
+                        let Some(txn) = guard.as_mut() else {
+                            return Err(Box::new(LimboError::TxError(
+                                "versioned storage: the transaction has ended".into(),
+                            )));
+                        };
+                        let db = switch.storage().db();
+                        keep_versioned_read(
+                            db,
+                            txn,
+                            tree_of(data.root_page)?,
+                            data.rowid_range.0,
+                            data.rowid_range.1,
+                        )?;
+                        for join in &data.joins {
+                            keep_versioned_read(
+                                db,
+                                txn,
+                                tree_of(join.root_page)?,
+                                join.rowid_range.0,
+                                join.rowid_range.1,
+                            )?;
+                        }
+                    }
+                    Reading::Own(own) => {
+                        switch.close_reading(own)?;
+                    }
+                }
+                if let (Some(timed), Some(started)) = (versioned_timed, versioned_run_start) {
+                    let scanned = connection
+                        .morsel_body_rows()
+                        .saturating_sub(body_rows_before);
+                    switch.storage().copies.rows_measured_elapsed(
+                        timed,
+                        scanned,
+                        started.elapsed().as_nanos(),
+                    );
+                }
+            }
+            if direct_rows {
+                state.morsel_rows = Some(rows.into_iter());
+                state.pc = next_pc(state)?;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+            rows
         }
-        Ok((rows, false)) => rows,
         // A value the parallel aggregates don't take (a SUM over text), or groups past the
         // statement's memory that the serial loop's spilling GROUP BY can hold: it answers.
         Err(
@@ -24681,13 +24808,49 @@ pub fn op_morsel_aggregate(
             | MorselError::MemoryBudget { .. }
             | MorselError::Body(_),
         ) => {
+            if let Some((switch, crate::storage::versioned::switch::Reading::Own(own), _)) =
+                versioned_reading.take()
+            {
+                let _ = switch.close_reading(own);
+            }
+            state.rows_timed = versioned_timed.map(|t| {
+                crate::storage::versioned::columns_sql::RowsTiming::start(
+                    t,
+                    state.metrics.rows_read,
+                )
+            });
             state.pc = data.target_pc_serial.as_offset_int();
             return Ok(InsnFunctionStepResult::Step);
         }
-        Err(MorselError::IntegerOverflow) => return Err(Box::new(LimboError::IntegerOverflow)),
-        Err(error) => return Err(refused(error)),
+        Err(MorselError::IntegerOverflow) => {
+            if let Some((switch, crate::storage::versioned::switch::Reading::Own(own), _)) =
+                versioned_reading.take()
+            {
+                let _ = switch.close_reading(own);
+            }
+            return Err(Box::new(dialect_overflow_error(connection)));
+        }
+        Err(error) => {
+            if let Some((switch, crate::storage::versioned::switch::Reading::Own(own), _)) =
+                versioned_reading.take()
+            {
+                let _ = switch.close_reading(own);
+            }
+            return Err(refused(error));
+        }
     };
     morsel_rows(state, data, rows)
+}
+
+fn dialect_overflow_error(conn: &crate::Connection) -> LimboError {
+    if conn.dialect().name() == "postgres" {
+        LimboError::Postgres {
+            sqlstate: "22003",
+            message: "bigint out of range".into(),
+        }
+    } else {
+        LimboError::IntegerOverflow
+    }
 }
 
 /// Amphora (QT.6): the hook's answer, `rows`, handed to [Insn::MorselNext] in the order and shape
@@ -24772,6 +24935,19 @@ pub fn op_morsel_next(
     }
     state.pc = next_pc(state)?;
     Ok(InsnFunctionStepResult::Step)
+}
+
+impl crate::Connection {
+    /// Total rows processed by morsel-parallel scan/join workers on this connection.
+    #[must_use]
+    pub fn morsel_body_rows(&self) -> u64 {
+        self.morsel_body_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(
+                self.morsel_join_direct_rows
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+    }
 }
 
 #[cfg(test)]

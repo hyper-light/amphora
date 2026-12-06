@@ -82,6 +82,8 @@ pub struct CopyCounts {
     /// Granules the copy's scans read, and rows in them.
     pub granules: u64,
     pub granule_rows: u64,
+    /// Granules and blocks skipped via zone-map summaries or key-range bounds.
+    pub skipped_granules: u64,
     /// Rebuilds made.
     pub rebuilds: u64,
     /// Copies let go because the memory source refused their blocks.
@@ -310,6 +312,18 @@ pub(crate) struct TableCopy {
     columns: Columns<Packed>,
     cache: Cache,
     rebuilding: Mutex<()>,
+    sizer_stopped: std::sync::atomic::AtomicBool,
+}
+
+/// Live columnar-copy cost inputs handed to the query optimizer (`AccessMethodParams::ColumnarScan`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnarPlanHint {
+    pub exact: bool,
+    pub rows: u64,
+    pub queued: u64,
+    pub total_granules: u64,
+    pub copy_nanos_per_row: Option<f64>,
+    pub rows_nanos_per_row: Option<f64>,
 }
 
 /// A storage's SQL tables' copies.
@@ -469,6 +483,41 @@ impl Copies {
         let e = cost.entry(timed.of.tree).or_insert((0, 0));
         e.0 = e.0.saturating_add(timed.nanos);
         e.1 = e.1.saturating_add(u128::from(rows));
+    }
+
+    /// Records row-path execution time for a statement answered by versioned B-link morsels
+    /// instead of the serial VDBE loop.
+    pub(crate) fn rows_measured_elapsed(&self, timed: RowsTimed, scanned_rows: u64, nanos: u128) {
+        let rows = timed.table_rows.unwrap_or(scanned_rows);
+        if rows == 0 {
+            return;
+        }
+        let mut cost = match timed.kind {
+            RowsKind::Full => self.rows_cost.lock(),
+            RowsKind::Count => self.count_cost.lock(),
+        };
+        let e = cost.entry(timed.tree).or_insert((0, 0));
+        e.0 = e.0.saturating_add(nanos);
+        e.1 = e.1.saturating_add(u128::from(rows));
+    }
+
+    /// Returns the optimizer's live cost inputs for `root_page` when a column copy is kept.
+    pub(crate) fn plan_hint(&self, root_page: i64, db: &VDatabase) -> Option<ColumnarPlanHint> {
+        let tree = tree_of(root_page).ok()?;
+        let copy = self.tables.lock().get(&tree).cloned()?;
+        let snap = db.snapshot().ok()?;
+        let view = copy.columns.plan_view(snap.start);
+        db.close_snapshot(snap);
+        let (_, _, blocks) = copy.columns.shape();
+        let rows_nanos_per_row = self.rows_rate(tree, RowsKind::Full);
+        Some(ColumnarPlanHint {
+            exact: view.exact,
+            rows: as_u64(view.rows),
+            queued: as_u64(view.queued),
+            total_granules: as_u64(blocks),
+            copy_nanos_per_row: view.nanos_per_row,
+            rows_nanos_per_row,
+        })
     }
 
     /// `tree`'s row path's measured nanoseconds per row of the table for `kind`; None before a
@@ -713,6 +762,7 @@ impl Copies {
             columns: Columns::new(feed, self.room.clone()),
             cache: Cache::new(self.room.clone()),
             rebuilding: Mutex::new(()),
+            sizer_stopped: std::sync::atomic::AtomicBool::new(false),
         });
         tables.insert(tree, copy.clone());
         self.rented.lock().remove(&tree);
@@ -1074,6 +1124,7 @@ pub(crate) fn aggregate(
     let q = query(data, statement_memory)?;
     // At the transaction's own snapshot (lane colcopy-10, AC-CB.4.7); in autocommit with none
     // open, at one of the statement's own, taken as its first cursor's would be (T-T1.3.1).
+    let mut refine_sizer = false;
     let answered = match switch.reading(connection.get_auto_commit())? {
         Reading::Txn(shared) => {
             let snap = shared
@@ -1081,31 +1132,36 @@ pub(crate) fn aggregate(
                 .as_ref()
                 .map(Txn::snapshot)
                 .ok_or_else(ended)?;
-            let answered = read(copies, db, &copy, &snap, tree, data, &q, connection);
+            let (answered, refine) = read(copies, db, &copy, &snap, tree, data, &q, connection)?;
+            refine_sizer = refine;
             // What the copy answered is kept as read, the whole table, for the transaction's
             // validation: a superset of the rows the aggregate depends on refuses more, never
             // less, as the rows' cursor walking every row would keep.
-            if matches!(answered, Ok(Handed::Copy(_))) {
+            if matches!(answered, Handed::Copy(_)) {
                 let mut guard = shared.lock();
                 let txn = guard.as_mut().ok_or_else(ended)?;
                 db.v.keep_read(txn, tree, None, None)?;
             }
-            answered
+            Ok(answered)
         }
         Reading::Own(own) => {
             let answered = read(copies, db, &copy, &own.snap, tree, data, &q, connection);
             let closed = switch.close_reading(own);
             // Only an answer the copy gave was read at the snapshot its close may refuse.
             match answered {
-                Ok(Handed::Copy(copied)) => closed.map(|()| Handed::Copy(copied)),
-                other => other,
+                Ok((Handed::Copy(copied), refine)) => {
+                    refine_sizer = refine;
+                    closed.map(|()| Handed::Copy(copied))
+                }
+                Ok((other, _)) => Ok(other),
+                Err(err) => Err(err),
             }
         }
     };
     // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins
     // no generation the copy could let go of. A copy let go while the statement ran is not kept up.
     if answered.is_ok() && copies.keeps(tree, &copy) {
-        upkeep(copies, db, &copy, tree)?;
+        upkeep(copies, db, &copy, tree, refine_sizer)?;
     }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
@@ -1127,7 +1183,7 @@ fn read(
     data: &MorselAggregateData,
     q: &Query,
     connection: &crate::Connection,
-) -> Result<Handed> {
+) -> Result<(Handed, bool)> {
     let base = copies.base;
     let clock = move || nanos(base);
     let rows = At { db, snap, tree };
@@ -1144,7 +1200,7 @@ fn read(
     if let Err(refused) = copy.columns.catch_up(tick(base)) {
         let expected = as_u64(copy.columns.granted()).saturating_add(asked(&refused));
         copies.let_go(db, tree, refused, expected)?;
-        return Ok(timed(None));
+        return Ok((timed(None), false));
     }
     // Both paths priced as measured on this table (lane R6): the copy by its scans' time per row of
     // the table, the rows by the time the engine's serial loop took for the statements the copies
@@ -1204,17 +1260,44 @@ fn read(
                     answer,
                     counts,
                     sources,
-                    ..
+                    measured,
+                    row_reads,
                 }) => {
                     count_copy(copies, &counts, &sources);
+                    let skipped = counts.skipped.saturating_add(sources.skipped);
+                    tracing::trace!(
+                        target: "amphora::columns",
+                        tree,
+                        row_reads,
+                        skipped,
+                        "column copy answered"
+                    );
+                    let filtered_whole_key = !q.filters.is_empty()
+                        && matches!(
+                            (&q.keys.lo, &q.keys.hi),
+                            (std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
+                        );
+                    let refine = measured
+                        && filtered_whole_key
+                        && skipped == 0
+                        && !copy
+                            .sizer_stopped
+                            .load(std::sync::atomic::Ordering::Relaxed);
                     let mut out = Vec::with_capacity(answer.len());
                     for row in answer {
                         out.push(row.into_iter().map(value).collect::<Result<Vec<_>>>()?);
                     }
-                    Handed::Copy(out)
+                    (Handed::Copy(out), refine)
                 }
-                Err(_) if scan.declined.get() => {
-                    timed(Some(as_u64(view.rows.saturating_add(view.queued))))
+                Err(_) if scan.declined.get() => (
+                    timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                    false,
+                ),
+                Err(LimboError::IntegerOverflow) if connection.dialect().name() == "postgres" => {
+                    return Err(LimboError::Postgres {
+                        sqlstate: "22003",
+                        message: "bigint out of range".into(),
+                    });
                 }
                 Err(e) => return Err(e),
             }
@@ -1228,27 +1311,37 @@ fn read(
                 c.unserved = c.unserved.saturating_add(1);
             }
             tracing::debug!(target: "amphora::columns", tree, snapshot = snap.start, "column copy refused: no generation answers the statement's snapshot");
-            timed(None)
+            (timed(None), false)
         }
         Some((_, view)) => {
             let mut c = copies.counts.lock();
             c.rows = c.rows.saturating_add(1);
-            timed(Some(as_u64(view.rows.saturating_add(view.queued))))
+            (
+                timed(Some(as_u64(view.rows.saturating_add(view.queued)))),
+                false,
+            )
         }
         None => {
             tracing::debug!(target: "amphora::column_path", tree, "column copy or rows: the rows, not yet timed on this table, answer and are timed");
             let mut c = copies.counts.lock();
             c.rows = c.rows.saturating_add(1);
-            timed(None)
+            (timed(None), false)
         }
     };
     Ok(answer)
 }
 
 /// The copy's own upkeep after a statement: a copy behind was not read, and is made current for
-/// the next statement; then the generation no open snapshot reads is let go, with its decoded
-/// blocks.
-fn upkeep(copies: &Copies, db: &VDatabase, copy: &TableCopy, tree: u64) -> Result<()> {
+/// the next statement; when a filtered/ranged scan measured a single block without skipping any
+/// granule, `Sizer::choose` halves the block size if room allows; then the generation no open
+/// snapshot reads is let go, with its decoded blocks.
+fn upkeep(
+    copies: &Copies,
+    db: &VDatabase,
+    copy: &TableCopy,
+    tree: u64,
+    refine_sizer: bool,
+) -> Result<()> {
     let base = copies.base;
     let clock = move || nanos(base);
     if copy.columns.wants_rebuild() {
@@ -1261,11 +1354,62 @@ fn upkeep(copies: &Copies, db: &VDatabase, copy: &TableCopy, tree: u64) -> Resul
             let built = rebuild(copies, db, copy, &now, tree, &clock);
             db.close_snapshot(now);
             built?;
+            copy.sizer_stopped
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    } else if refine_sizer {
+        let _one = copy.rebuilding.lock();
+        let (rows, old_size, old_blocks) = copy.columns.shape();
+        if rows > 1
+            && old_size.is_some_and(|s| s > 1)
+            && !copy
+                .sizer_stopped
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let now = db.snapshot()?;
+            let res = rebuild_for_sizer(copies, db, copy, &now, tree, &clock);
+            db.close_snapshot(now);
+            if res? {
+                let (_, new_size, new_blocks) = copy.columns.shape();
+                if new_blocks <= old_blocks || new_size >= old_size {
+                    copy.sizer_stopped
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
+                copy.sizer_stopped
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     copy.columns.release(db.v.clock.low_watermark());
     copy.cache.keep_live(&copy.columns);
     Ok(())
+}
+
+/// Optional sizer-driven rebuild: leaves the healthy generation untouched if memory is tight.
+fn rebuild_for_sizer(
+    copies: &Copies,
+    db: &VDatabase,
+    copy: &TableCopy,
+    snap: &Snapshot,
+    tree: u64,
+    clock: &dyn Fn() -> u128,
+) -> Result<bool> {
+    let base = copies.base;
+    let rows = At { db, snap, tree };
+    let start = clock();
+    let read = match copy
+        .columns
+        .rebuild_with_need(snap.start, &rows, tick(base))
+    {
+        Ok(read) => read,
+        Err((LimboError::MemoryBudget(_), _)) => return Ok(false),
+        Err((other, _)) => return Err(other),
+    };
+    copies.read_for_build(tree, read.rows, read.bytes);
+    copy.columns.rebuilt(clock().saturating_sub(start));
+    copies.built(tree, read.rows);
+    Ok(true)
 }
 
 /// Rebuilds `tree`'s copy from its rows at `snap`, under the copy's rebuild lock; let go if its
@@ -1311,11 +1455,14 @@ fn rebuild(
     Ok(())
 }
 
-fn count_copy(copies: &Copies, counts: &Counts, _sources: &Sources) {
+fn count_copy(copies: &Copies, counts: &Counts, sources: &Sources) {
     let mut c = copies.counts.lock();
     c.copy = c.copy.saturating_add(1);
     c.granules = c.granules.saturating_add(counts.granules);
     c.granule_rows = c.granule_rows.saturating_add(counts.rows);
+    c.skipped_granules = c
+        .skipped_granules
+        .saturating_add(counts.skipped.saturating_add(sources.skipped));
 }
 
 #[cfg(test)]

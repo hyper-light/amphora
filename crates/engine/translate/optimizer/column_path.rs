@@ -25,7 +25,6 @@
 //! SQL's aggregates reach it through the storage's reader (`storage::versioned::columns_path`) for
 //! the SQL tables that keep a copy, those declared `COLUMNAR` (`storage::versioned::columns_sql`;
 //! `docs/design/columnar.md`, decision 1, item 1).
-#![cfg_attr(not(test), allow(dead_code))]
 
 /// What the statement asks of one table.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -219,6 +219,64 @@ pub(super) fn estimate_scan_cost(
     Cost(disk_reads + cached_fetches * params.cached_page_cost + cpu_cost)
 }
 
+/// Inputs for costing a columnar granule scan over a table declared `COLUMNAR`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnarCostInfo {
+    /// Granules excluded by zone-map min/max summaries or key-range bounds.
+    pub skipped_granules: u64,
+    /// Total granules currently held by the table's column copy (0 before first build).
+    pub total_granules: u64,
+    /// Columns referenced by the query on this table.
+    pub used_columns: usize,
+    /// Total columns in the table schema.
+    pub total_columns: usize,
+    /// Unapplied committed rows queued ahead of the column copy (each merged via row seek).
+    pub queued_rows: u64,
+    /// Measured `copy_nanos_per_row / rows_nanos_per_row` when both paths have been timed.
+    pub copy_to_row_ratio: Option<f64>,
+}
+
+/// Estimate IO, CPU, and queued-delta merge cost for a columnar granule scan.
+pub(super) fn estimate_columnar_scan_cost(
+    base_row_count: f64,
+    num_scans: f64,
+    info: ColumnarCostInfo,
+    params: &CostModelParams,
+) -> Cost {
+    let granule_keep_ratio = if info.total_granules > 0 {
+        let kept = info.total_granules.saturating_sub(info.skipped_granules);
+        (kept as f64 / info.total_granules as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let total_cols = info.total_columns.max(1);
+    let used_cols = info.used_columns.clamp(1, total_cols);
+    let projected_ratio = (used_cols as f64 / total_cols as f64).clamp(0.0, 1.0);
+
+    let table_pages = (base_row_count / params.rows_per_table_page).max(1.0);
+    let col_pages = (table_pages * projected_ratio * granule_keep_ratio).max(1.0);
+    let io_cost = rescan_reads(col_pages, num_scans, params.cache_pages);
+    let disk_reads = file_reads(io_cost, col_pages, params.cache_pages, params.page_miss);
+    let total_page_visits = num_scans * col_pages;
+    let cached_fetches = (total_page_visits - disk_reads).max(0.0);
+
+    let rate_ratio = info
+        .copy_to_row_ratio
+        .filter(|r| r.is_finite() && *r >= 0.0)
+        .unwrap_or(projected_ratio);
+    let cpu_cost =
+        num_scans * base_row_count * granule_keep_ratio * params.cpu_cost_per_row * rate_ratio;
+    let queued_cost = if info.queued_rows > 0 {
+        num_scans
+            * (info.queued_rows as f64)
+            * (params.cpu_cost_per_rowid_seek + params.cpu_cost_per_row)
+    } else {
+        0.0
+    };
+
+    Cost(disk_reads + cached_fetches * params.cached_page_cost + cpu_cost + queued_cost)
+}
+
 /// Amphora (QT.5): the pages `scans` whole reads of `pages` pages read from a cold cache of
 /// `cache_pages`: the first reads them all, and each after it the part the cache could not keep,
 /// the limit Mackert and Lohman's count (`table_pages_fetched`) reaches for every pass past the
