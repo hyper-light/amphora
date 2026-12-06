@@ -7,13 +7,14 @@
 
 use amphora_engine::storage::versioned::disk::{Disk, File, Files, Simulated};
 use amphora_engine::storage::versioned::io_ring::BarrierCounts;
+use amphora_engine::storage::versioned::page::PAGE_SIZE;
 use amphora_engine::storage::versioned::redo::{self, LaneId, Op, PreparedFrame, Redo};
 use amphora_engine::storage::versioned::redo_ring::{
     AdaptiveCohortSizer, RecoveredFrame, RedoRing, RingError, RingGeometry, FRAME_HEADER_BYTES,
     FRAME_TRAILER_BYTES,
 };
-use amphora_engine::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
+use amphora_engine::{CompletionError, LimboError, Result};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -1099,23 +1100,75 @@ impl Latch {
     }
     /// Whether it opened within [`HANG_GUARD`].
     fn opened(&self) -> bool {
+        self.opened_within(HANG_GUARD)
+    }
+    fn opened_within(&self, wait: Duration) -> bool {
         let (open, _) = self
             .cv
-            .wait_timeout_while(self.open.lock().unwrap(), HANG_GUARD, |open| !*open)
+            .wait_timeout_while(self.open.lock().unwrap(), wait, |open| !*open)
             .unwrap();
         *open
     }
 }
 
-/// A disk whose truncation of `GATED` to nothing parks until `release` opens, after opening
-/// `entered`: a cut caught in the middle of its file I/O.
-struct ParkedCut {
-    inner: Simulated,
+/// How long a test gives a flush it expects to be held back to write anyway. A sensitivity bound
+/// only, never the verdict: a correct flush cannot write ahead of a truncation however long the
+/// wait, and a broken one writes within microseconds of starting.
+const SETTLE: Duration = Duration::from_millis(100);
+
+/// One cut's truncation, caught in the middle of its file I/O: it opens `entered`, then parks
+/// until `release` opens.
+struct Park {
     entered: Latch,
     release: Latch,
 }
 
+/// A disk whose first two truncations of `GATED` to nothing each park on their own [`Park`], then
+/// fail with `fail` if set. It counts the writes to `GATED`, opens `ahead` on one landing while a
+/// truncation of it is parked or running, and opens `probed` when `GATED`'s length is read then.
+struct ParkedCut {
+    inner: Simulated,
+    parks: [Park; 2],
+    fail: Option<CompletionError>,
+    truncations: AtomicUsize,
+    truncating: AtomicUsize,
+    gated_writes: AtomicU64,
+    ahead: Latch,
+    probed: Latch,
+}
+
 const GATED: File = File::Redo { lane: 0, turn: 0 };
+
+const FULL: CompletionError =
+    CompletionError::IOError(std::io::ErrorKind::StorageFull, "a full disk");
+
+impl ParkedCut {
+    fn new(seed: u64, fail: Option<CompletionError>) -> Self {
+        let park = || Park {
+            entered: Latch::new(),
+            release: Latch::new(),
+        };
+        Self {
+            inner: Simulated::new(seed, 1).unwrap(),
+            parks: [park(), park()],
+            fail,
+            truncations: AtomicUsize::new(0),
+            truncating: AtomicUsize::new(0),
+            gated_writes: AtomicU64::new(0),
+            ahead: Latch::new(),
+            probed: Latch::new(),
+        }
+    }
+
+    fn writing(&self, file: File) {
+        if file == GATED {
+            self.gated_writes.fetch_add(1, Ordering::AcqRel);
+            if self.truncating.load(Ordering::Acquire) > 0 {
+                self.ahead.open();
+            }
+        }
+    }
+}
 
 impl Disk for ParkedCut {
     fn lanes(&self) -> usize {
@@ -1125,25 +1178,41 @@ impl Disk for ParkedCut {
         self.inner.read_at(file, offset, buf)
     }
     fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.writing(file);
         self.inner.write_at(file, offset, data)
     }
     fn sync(&self, file: File) -> Result<()> {
         self.inner.sync(file)
     }
     fn len(&self, file: File) -> Result<u64> {
+        if file == GATED && self.truncating.load(Ordering::Acquire) > 0 {
+            self.probed.open();
+        }
         self.inner.len(file)
     }
     fn truncate(&self, file: File, len: u64) -> Result<()> {
-        if file == GATED && len == 0 {
-            self.entered.open();
-            self.release.wait();
-        }
-        self.inner.truncate(file, len)
+        let park = (file == GATED && len == 0)
+            .then(|| self.truncations.fetch_add(1, Ordering::AcqRel))
+            .and_then(|n| self.parks.get(n));
+        let Some(park) = park else {
+            return self.inner.truncate(file, len);
+        };
+        self.truncating.fetch_add(1, Ordering::AcqRel);
+        park.entered.open();
+        park.release.wait();
+        let done = match self.fail {
+            Some(e) => Err(LimboError::CompletionError(e)),
+            None => self.inner.truncate(file, len),
+        };
+        self.truncating.fetch_sub(1, Ordering::AcqRel);
+        done
     }
     fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+        self.writing(file);
         self.inner.write_sync(file, offset, data)
     }
     fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+        self.writing(file);
         self.inner.write_vectored_sync(file, offset, slices)
     }
 }
@@ -1177,11 +1246,7 @@ fn turn_timestamps(disk: &dyn Disk, turn: usize) -> Vec<u64> {
 /// finishes, and the files hold exactly what recovery needs: turn 0 empty, turn 1 the commit.
 #[test]
 fn a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one() {
-    let disk = ParkedCut {
-        inner: Simulated::new(31, 1).unwrap(),
-        entered: Latch::new(),
-        release: Latch::new(),
-    };
+    let disk = ParkedCut::new(31, None);
     let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
     let lane = redo.lane();
     push_put(&redo, lane, 1);
@@ -1193,14 +1258,17 @@ fn a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one() 
     let flushed = Latch::new();
     let (overlapped, cut, flush) = std::thread::scope(|s| {
         let cut = s.spawn(|| redo.cut(&disk, 0, 1));
-        assert!(disk.entered.opened(), "the cut never truncated turn 0");
+        assert!(
+            disk.parks[0].entered.opened(),
+            "the cut never truncated turn 0"
+        );
         let flush = s.spawn(|| {
             let r = redo.sync(&disk, lane, 2);
             flushed.open();
             r
         });
         let overlapped = flushed.opened();
-        disk.release.open();
+        disk.parks[0].release.open();
         (overlapped, cut.join().unwrap(), flush.join().unwrap())
     });
     cut.unwrap();
@@ -1230,11 +1298,7 @@ fn a_flush_to_the_active_turn_completes_while_a_cut_truncates_the_retired_one() 
 #[test]
 fn a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing() {
     for seed in 0..16u64 {
-        let disk = ParkedCut {
-            inner: Simulated::new(seed, 1).unwrap(),
-            entered: Latch::new(),
-            release: Latch::new(),
-        };
+        let disk = ParkedCut::new(seed, None);
         let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
         let lane = redo.lane();
         push_put(&redo, lane, 1);
@@ -1248,7 +1312,7 @@ fn a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing() {
         let (overlapped, cut, flush) = std::thread::scope(|s| {
             let cut = s.spawn(|| redo.cut(&disk, 0, 1));
             assert!(
-                disk.entered.opened(),
+                disk.parks[0].entered.opened(),
                 "seed {seed}: the cut never truncated turn 0"
             );
             let flush = s.spawn(|| {
@@ -1258,7 +1322,7 @@ fn a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing() {
             });
             let overlapped = flushed.opened();
             disk.inner.crash_after(0);
-            disk.release.open();
+            disk.parks[0].release.open();
             (overlapped, cut.join().unwrap(), flush.join().unwrap())
         });
         assert!(
@@ -1280,6 +1344,127 @@ fn a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing() {
         );
         assert_eq!(replay.newest, 3, "seed {seed}");
     }
+}
+
+/// Every record's timestamp recovery replays after the checkpoint at `checkpoint`.
+fn replayed(disk: &dyn Disk, checkpoint: u64) -> (Vec<u64>, u64) {
+    let replay = redo::merge(redo::read(disk).unwrap(), 1, checkpoint).unwrap();
+    (replay.records.iter().map(|r| r.ts).collect(), replay.newest)
+}
+
+/// AC-T1.3.3, T-T1.3.1. Do: with commit 1 on turn 0's file, park a checkpoint's cut of turn 0
+/// inside its truncation, make turn 0 active and flush commit 2 to it, then let the truncation
+/// succeed, or fail with a full disk. Expect: the flush writes nothing to turn 0 while its
+/// truncation is pending; on success commit 2 lands after it and recovery replays it; on failure
+/// the cut and the flush both return the truncation's error and turn 0 takes no write.
+#[test]
+fn a_flush_to_the_turn_being_cut_waits_for_its_truncation() {
+    for (seed, fail) in [(41, None), (42, Some(FULL))] {
+        let disk = ParkedCut::new(seed, fail);
+        let old = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        push_put(&old, old.lane(), 1);
+        old.sync(&disk, old.lane(), 1).unwrap();
+        let before = disk.gated_writes.load(Ordering::Acquire);
+
+        let redo = Redo::new(vec![[0, 0]], 1, 1, 1).unwrap();
+        let lane = redo.lane();
+        let (cut, flush) = std::thread::scope(|s| {
+            let cut = s.spawn(|| redo.cut(&disk, 0, 1));
+            assert!(
+                disk.parks[0].entered.opened(),
+                "the cut never truncated turn 0"
+            );
+            assert_eq!(redo.switch(1).unwrap(), 1);
+            push_put(&redo, lane, 2);
+            let flush = s.spawn(|| redo.sync(&disk, lane, 2));
+            disk.ahead.opened_within(SETTLE);
+            disk.parks[0].release.open();
+            (cut.join().unwrap(), flush.join().unwrap())
+        });
+        assert!(
+            !disk.ahead.opened_within(Duration::ZERO),
+            "fail {fail:?}: the flush wrote turn 0 ahead of its truncation"
+        );
+        match fail {
+            None => {
+                cut.unwrap();
+                flush.unwrap();
+                assert_eq!(replayed(&disk, 1), (vec![2], 2));
+            }
+            Some(full) => {
+                assert!(matches!(cut, Err(LimboError::CompletionError(e)) if e == full));
+                assert!(matches!(flush, Err(LimboError::CompletionError(e)) if e == full));
+                assert_eq!(disk.gated_writes.load(Ordering::Acquire), before);
+            }
+        }
+    }
+}
+
+/// T-T1.3.1. Do: park a checkpoint's cut of turn 0 inside its truncation; once a second cut of
+/// turn 0 (the turn `switch` hands back while the first is unfinished) has seen turn 0's bytes, let
+/// the first finish; with the second's truncation parked, make turn 0 active and flush commit 3 to
+/// it. Expect: commit 3 is not written until the second truncation is done, and recovery from the
+/// checkpoint at 2 replays it.
+#[test]
+fn a_second_cut_of_the_same_turn_never_truncates_an_acknowledged_commit() {
+    let disk = ParkedCut::new(43, None);
+    let redo = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+    let lane = redo.lane();
+    push_put(&redo, lane, 1);
+    redo.sync(&disk, lane, 1).unwrap();
+    assert_eq!(redo.switch(1).unwrap(), 0);
+    push_put(&redo, lane, 2);
+    redo.sync(&disk, lane, 2).unwrap();
+
+    let (first, second, flush) = std::thread::scope(|s| {
+        let first = s.spawn(|| redo.cut(&disk, 0, 1));
+        assert!(
+            disk.parks[0].entered.opened(),
+            "the first cut never truncated turn 0"
+        );
+        assert_eq!(redo.switch(2).unwrap(), 0);
+        let second = s.spawn(|| redo.cut(&disk, 0, 2));
+        assert!(
+            disk.probed.opened(),
+            "the second cut never read turn 0's length"
+        );
+        disk.parks[0].release.open();
+        let first = first.join().unwrap();
+        assert!(
+            disk.parks[1].entered.opened(),
+            "the second cut never truncated turn 0"
+        );
+        assert_eq!(redo.switch(2).unwrap(), 1);
+        push_put(&redo, lane, 3);
+        let flush = s.spawn(|| redo.sync(&disk, lane, 3));
+        disk.ahead.opened_within(SETTLE);
+        disk.parks[1].release.open();
+        (first, second.join().unwrap(), flush.join().unwrap())
+    });
+    first.unwrap();
+    second.unwrap();
+    flush.unwrap();
+    assert!(
+        !disk.ahead.opened_within(Duration::ZERO),
+        "commit 3 was written ahead of the second cut's truncation"
+    );
+    assert_eq!(replayed(&disk, 2), (vec![3], 3));
+}
+
+/// AC-T1.3.3. Do: preallocate a turn file on real files, cut it to nothing, preallocate it again.
+/// Expect: both preallocations extend the file to at least a page: the cut forgets the length the
+/// file had been extended to.
+#[test]
+fn a_turn_file_cut_to_nothing_is_preallocated_again() {
+    let (_dir, files) = one_lane_files();
+    let file = File::Redo { lane: 0, turn: 0 };
+    let page = u64::try_from(PAGE_SIZE).unwrap();
+    files.preallocate(file, 100).unwrap();
+    assert!(files.len(file).unwrap() >= page);
+    files.truncate(file, 0).unwrap();
+    assert_eq!(files.len(file).unwrap(), 0);
+    files.preallocate(file, 100).unwrap();
+    assert!(files.len(file).unwrap() >= page);
 }
 
 /// A fresh directory's files with one lane.

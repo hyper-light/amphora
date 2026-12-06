@@ -4361,8 +4361,12 @@ impl Redo {
             let owed = lane.owed_cut.get(turn).ok_or_else(|| {
                 LimboError::InternalError(format!("versioned storage: invalid redo turn {turn}"))
             })?;
-            owed.store(true, Ordering::Release);
+            // `owed` is set only under `cutting`: a cut queued behind another's truncation of
+            // the same turn would otherwise have its flag cleared by that cut, letting a flush
+            // write ahead of its own truncation.
             let cutting = lane.cutting.lock();
+            self.usable()?;
+            owed.store(true, Ordering::Release);
             drop(ends);
             if let Err(e) = disk.truncate(file, 0) {
                 self.poison(&e);

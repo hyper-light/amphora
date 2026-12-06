@@ -889,7 +889,7 @@ flowchart LR
     - For each turn `t in 0..2`: if `pending.records[t] == 0 || pending.last_ts[t] <= lane_durable`, turn `t` holds zero un-durable commits (contributes `u64::MAX`, setting `pending.first_ts[t] = 0`); else if `pending.first_ts[t] > lane_durable`, return `pending.first_ts[t]` in O(1); else (`pending.first_ts[t] <= lane_durable < pending.last_ts[t]`, when a concurrent commit landed in the remaining turn during a retry checkpoint) walk the 41-byte `MAGIC_V2` headers already in `pending.bytes[t]` (stepping `41 + body_len` bytes and reading `ts` at bytes `17..25`) to find the exact smallest `ts > lane_durable`, updating `pending.first_ts[t]` to that timestamp. Return the minimum across turns `0..2`.
     - On `Redo::push(ts)` (under `Clock::publish` and `lane.pending.lock()`): if `pending.first_ts[turn] == 0`, set `pending.first_ts[turn] = ts`; set `pending.last_ts[turn] = ts`; execute `lane.dirty_since_ts.fetch_min(ts, Ordering::AcqRel)` before releasing `lane.pending` and storing `self.appended`.
     - On `flush_through` completion (still holding `lane.ends.lock()`, after `disk.write_sync` succeeds): first advance `let d = lane.durable.fetch_max(through, Ordering::AcqRel).max(through);`; then briefly lock `lane.pending`, compute `next_dirty = earliest_undurable(&mut pending, d)`, and execute `lane.dirty_since_ts.store(next_dirty, Ordering::Release)` before releasing `lane.ends`.
-    - On `Redo::cut(disk, turn, covered)` (`redo.rs:505-529`, holding `lane.ends` and `lane.pending`): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate and sync turn `turn`, advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
+    - On `Redo::cut(disk, turn, covered)` (`redo.rs`, holding `lane.ends` for its bookkeeping): clear `pending.bytes[turn]`, set `pending.records[turn] = 0`, `pending.first_ts[turn] = 0`, `pending.last_ts[turn] = 0`, truncate turn `turn` with no barrier after releasing `lane.ends`, under `lane.cutting` (§16.3, *The cut truncates off `lane.ends`*), advance `let d = lane.durable.fetch_max(covered, Ordering::AcqRel).max(covered);`, and store `earliest_undurable(&mut pending, d)` into `lane.dirty_since_ts` (strictly filtering out any pending commits `<= d` still sitting in the uncut remaining turn `other` after a refused-and-retried checkpoint switch at `redo.rs:386`!). After updating all lanes, raise `self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel)`.
   - `durable: AtomicU64` — initialized to **`replay.newest`**; every commit pushed to this lane with timestamp `<= durable` is durable on disk.
 - **Lock-free clean-lane skip rule in `Redo::sync(disk, own_lane, ts)`:**
   - Because `Clock::publish` assigns strictly consecutive timestamps (`version.rs:879-890`) and `Redo::push` writes `last_pushed_ts` and `dirty_since_ts` with `Release` before `Clock::publish` releases, any thread entering `Redo::sync(disk, own_lane, ts)` after its own commit `ts` published is guaranteed by release-acquire transitivity to observe every commit `ts' <= ts` pushed to every lane `j`.
@@ -1081,11 +1081,18 @@ Mechanical gate for `W4-C2c`..`W4-C4`: `git diff <base>..HEAD -- crates/engine |
   1. *One channel per turn file* (`disk.rs`, `Files::redo_rings`, `TurnChannel`): `redo-<lane>-0`
      and `redo-<lane>-1` each have their own `IoRingBackend`, lock and allocated length, where
      both turns of a lane used to share one. A barrier on one turn never queues behind I/O on
-     the other; the cost is one more lazily opened channel (one file descriptor and, on macOS,
-     one `amphora-macos-ioring` worker thread) per lane whose second turn is used.
+     the other. Each channel opens lazily, so a lane whose second turn is used pays one more
+     kernel ring handle (a `kqueue` on macOS, an `io_uring` on Linux, an I/O ring or completion
+     port on Windows), one more registered slab bank and, on macOS, one more
+     `amphora-macos-ioring` worker thread than when both turns shared a channel; a lane whose
+     second turn is never used holds one file descriptor fewer, its second file never opened.
   2. *The cut truncates off `lane.ends`* (`redo.rs`, `Redo::cut`): it does its bookkeeping
-     under `lane.ends`, sets `owed_cut[turn]`, takes `lane.cutting` (lock order `ends` ->
-     `cutting`), releases `ends`, and only then truncates the retired turn on its own channel.
+     under `lane.ends`, takes `lane.cutting` (lock order `ends` -> `cutting`), refuses if the log
+     is already poisoned, sets `owed_cut[turn]`, releases `ends`, and only then truncates the
+     retired turn on its own channel. `owed_cut[turn]` is set and cleared only under `cutting`:
+     a second cut of the same turn (which `switch` hands back while the first is unfinished)
+     queues on `cutting` and raises the flag only after the first has cleared it, so a flush
+     never finds it clear while a truncation is still to run.
      The lane's flushes to its active turn neither wait for the truncation nor share its file
      lock. A flush about to write a turn still owed its cut (an append that read the turn
      before a switch) waits on `cutting` first (`Redo::await_cut`), so nothing is written to a
@@ -1102,7 +1109,7 @@ sequenceDiagram
     participant D0 as redo-L-0 channel
     participant D1 as redo-L-1 channel
     C->>E: lock: clear turn 0's pending, offsets[0] = 0, durable = max(durable, covered)
-    C->>K: owed_cut[0] = true, lock
+    C->>K: lock, owed_cut[0] = true
     C->>E: unlock
     par the cut truncates the retired turn
         C->>D0: ftruncate(0)
@@ -1118,9 +1125,14 @@ sequenceDiagram
   inside its truncation of turn 0 while a flush of turn 1 on the same lane completes),
   `a_power_cut_between_a_cuts_bookkeeping_and_its_truncation_loses_nothing` (the process stops
   before the parked truncation runs, the power is cut over 16 seeds, and recovery from the
-  checkpoint replays exactly the acknowledged commits after it), and, on real files
-  (`F_FULLFSYNC` on macOS), `each_turn_file_owns_its_barrier_channel` and
-  `concurrent_flushes_to_both_turns_keep_each_files_bytes`.
+  checkpoint replays exactly the acknowledged commits after it),
+  `a_flush_to_the_turn_being_cut_waits_for_its_truncation` (a flush to the turn a parked cut
+  is truncating writes nothing until the truncation is done, and returns its error if it fails),
+  `a_second_cut_of_the_same_turn_never_truncates_an_acknowledged_commit` (two cuts of one turn
+  queued on `cutting` keep a commit flushed between them), and, on real files (`F_FULLFSYNC` on
+  macOS), `each_turn_file_owns_its_barrier_channel`,
+  `concurrent_flushes_to_both_turns_keep_each_files_bytes` and
+  `a_turn_file_cut_to_nothing_is_preallocated_again`.
 - *Next.* Run the paired A/B on a quiet host (`loadavg < 2`, alternating reps, real barriers):
   variant A is fresh, pre-allocated turn files with the cut's truncation moved to background
   preparation; variant B is `RedoRing` in place of both turn files with `AdaptiveCohortSizer`

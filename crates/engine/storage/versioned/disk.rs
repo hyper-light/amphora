@@ -1619,10 +1619,15 @@ impl Files {
 
     /// `redo-<lane>-<turn>`'s own channel.
     fn turn_ring(&self, lane: usize, turn: usize) -> Result<&Mutex<TurnChannel>> {
-        if lane >= self.lanes || turn >= 2 {
+        if lane >= self.lanes {
             return Err(LimboError::InternalError(format!(
                 "versioned storage: no redo lane {lane} among {}",
                 self.lanes
+            )));
+        }
+        if turn >= 2 {
+            return Err(LimboError::InternalError(format!(
+                "versioned storage: invalid redo turn {turn}"
             )));
         }
         let at = lane
