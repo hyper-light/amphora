@@ -14,8 +14,8 @@ use crate::gram_tables::{
 };
 use crate::lex::{self, Lexer, ScanError, cursor};
 use crate::tree::{
-    BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, LockStrength, LockWait, Node, NodeId,
-    ReturningOptionKind, SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
+    AExprKind, BoolOp, ColumnDef, Constraint, CreateStmt, FuncCall, LockStrength, LockWait, Node,
+    NodeId, ReturningOptionKind, SelectStmt, TransactionStmtKind, Tree, TreeFault, Val,
 };
 
 /// yacc.c's YYMAXDEPTH, 10000 when the grammar doesn't define it (gram.y doesn't): a parse whose
@@ -190,6 +190,8 @@ impl KeyAction {
 /// raw_parser's answer (`pg_yyget_extra(yyscanner)->parsetree`).
 struct Reduce<'a> {
     sql: &'a [u8],
+    /// The scanner's `yylloc`: where the last token read starts, which parser_yyerror names.
+    yylloc: usize,
     rhs: Vec<Value>,
     at: Vec<i32>,
     tree: &'a mut Tree,
@@ -297,6 +299,11 @@ impl Reduce<'_> {
             cursor,
             message: message.into(),
         }
+    }
+
+    /// gram.y's parser_yyerror(message): scanner_yyerror at the last token read.
+    fn yyerror(&self, message: &str) -> Refusal {
+        named_error(self.sql, self.yylloc, message)
     }
 
     /// `int` from a token (ICONST, PARAM) or an action.
@@ -795,15 +802,110 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         // select_no_parens: simple_select
         1735 => (0xfd2f_9ec2_19c8_d787, top),
         // select_no_parens: select_clause sort_clause
-        1736 => (0x0e0f_e89a_dbe8_dab6, sorted_select),
+        1736 => (0x0e0f_e89a_dbe8_dab6, |r| {
+            insert_select_options(r, None, 1, Some(2), None, None)
+        }),
         // select_no_parens: select_clause opt_sort_clause for_locking_clause opt_select_limit
-        1737 => (0x3583_fbfb_7f5d_6638, |r| select_options(r, 4, 3)),
+        1737 => (0x3583_fbfb_7f5d_6638, |r| {
+            insert_select_options(r, None, 1, Some(2), Some(3), Some(4))
+        }),
         // select_no_parens: select_clause opt_sort_clause select_limit opt_for_locking_clause
-        1738 => (0xeafc_1cea_3dce_5bd8, |r| select_options(r, 3, 4)),
+        1738 => (0xeafc_1cea_3dce_5bd8, |r| {
+            insert_select_options(r, None, 1, Some(2), Some(4), Some(3))
+        }),
+        // select_no_parens: with_clause select_clause
+        1739 => (0x5e8f_65a3_f8ca_67e6, |r| {
+            insert_select_options(r, Some(1), 2, None, None, None)
+        }),
+        // select_no_parens: with_clause select_clause sort_clause
+        1740 => (0xdc06_1704_88e8_b2e4, |r| {
+            insert_select_options(r, Some(1), 2, Some(3), None, None)
+        }),
+        // select_no_parens: with_clause select_clause opt_sort_clause for_locking_clause
+        //     opt_select_limit
+        1741 => (0xaddf_d253_59dd_8d74, |r| {
+            insert_select_options(r, Some(1), 2, Some(3), Some(4), Some(5))
+        }),
+        // select_no_parens: with_clause select_clause opt_sort_clause select_limit
+        //     opt_for_locking_clause
+        1742 => (0x564e_844e_cd1a_f014, |r| {
+            insert_select_options(r, Some(1), 2, Some(3), Some(5), Some(4))
+        }),
+        // select_with_parens: '(' select_with_parens ')'
+        1734 => (0x8730_d293_cbb2_0d9b, |r| Ok(r.take(2))),
+        // select_clause: select_with_parens
+        1744 => (0xfd2f_9ec2_19c8_d787, top),
+        // simple_select: SELECT distinct_clause target_list into_clause from_clause where_clause
+        //     group_clause having_clause window_clause
+        1746 => (0xec15_5725_e703_c75d, |r| simple_select(r, true)),
+        // simple_select: select_clause UNION set_quantifier select_clause
+        1749 => (0xf834_caa1_6018_54a8, |r| set_operation(r, SETOP_UNION)),
+        // simple_select: select_clause INTERSECT set_quantifier select_clause
+        1750 => (0x0433_b1ac_ce66_52d2, |r| set_operation(r, SETOP_INTERSECT)),
+        // simple_select: select_clause EXCEPT set_quantifier select_clause
+        1751 => (0x0161_8205_1451_37b8, |r| set_operation(r, SETOP_EXCEPT)),
+        // with_clause: WITH cte_list | WITH_LA cte_list
+        1752 | 1753 => (0x6bdd_b182_638f_be1a, |r| with_clause(r, false)),
+        // with_clause: WITH RECURSIVE cte_list
+        1754 => (0xc5f7_038a_23c8_0960, |r| with_clause(r, true)),
+        // cte_list: common_table_expr
+        1755 => (0x56e5_8d9d_b26d_d21c, list1),
+        // cte_list: cte_list ',' common_table_expr
+        1756 => (0x70d9_d994_219c_97c1, append),
+        // common_table_expr: name opt_name_list AS opt_materialized '(' PreparableStmt ')'
+        //     opt_search_clause opt_cycle_clause
+        1757 => (0xf7ab_f56e_6620_3f8b, common_table_expr),
+        // opt_materialized: MATERIALIZED
+        1758 => (0x966d_9b20_e216_4abf, |_| Ok(Value::Int(1))),
+        // opt_materialized: NOT MATERIALIZED
+        1759 => (0x7fce_7c86_8710_42ea, |_| Ok(Value::Int(2))),
+        // opt_materialized: /*EMPTY*/
+        1760 => (0xf17f_a06f_075b_3d37, |_| Ok(Value::Int(0))),
+        // opt_search_clause: /*EMPTY*/
+        // opt_cycle_clause: /*EMPTY*/
+        1763 | 1766 => (0x1d75_bb74_a064_9751, null),
+        // opt_with_clause: with_clause
+        1767 => (0x2650_84f4_0a49_db63, top),
+        // set_quantifier: ALL
+        1782 => (0x0064_41e7_fca9_b16e, |_| {
+            Ok(Value::Int(SET_QUANTIFIER_ALL))
+        }),
+        // set_quantifier: DISTINCT
+        1783 => (0x7785_ded1_eebf_e0d1, |_| Ok(Value::Int(2))),
+        // distinct_clause: DISTINCT
+        1785 => (0xed11_c5b9_2517_ecd5, |r| {
+            Ok(Value::List(vec![r.push(Node::List(Vec::new()))?]))
+        }),
+        // distinct_clause: DISTINCT ON '(' expr_list ')'
+        1786 => (0xa34a_19b2_d9e6_9e97, |r| Ok(r.take(4))),
+        // select_limit: limit_clause offset_clause
+        1798 => (0x0b85_e649_9555_a203, |r| limit_and_offset(r, 1, 2)),
+        // select_limit: offset_clause limit_clause
+        1799 => (0x7c66_f22a_aacb_54a5, |r| limit_and_offset(r, 2, 1)),
+        // select_limit: offset_clause
+        1801 => (0x29b5_797f_fd73_0e35, |r| {
+            Ok(Value::Limit {
+                offset: r.node(1)?,
+                count: None,
+                option: 0,
+            })
+        }),
+        // offset_clause: OFFSET select_offset_value
+        1810 => (0xcc48_388e_3a70_ab47, top),
+        // select_offset_value: a_expr
+        1814 => (0xe963_95cd_c2fd_e247, top),
+        // having_clause: HAVING a_expr
+        1837 => (0x9113_5026_c13a_e4a7, top),
+        // values_clause: values_clause ',' '(' expr_list ')'
+        1855 => (0x91d2_d7e1_d4e0_2332, values_row),
+        // opt_name_list: '(' name_list ')'
+        1604 => (0xd2b3_15b0_9702_83d7, |r| Ok(Value::List(r.list(2)?))),
+        // name_list: name_list ',' name
+        2467 => (0x4e4b_623b_606d_cb78, attrs_append),
         // select_clause: simple_select
         1743 => (0x9113_5026_c13a_e4a7, top),
         // simple_select: SELECT opt_all_clause opt_target_list
-        1745 => (0x5a6d_b6e1_b8fa_52e2, simple_select),
+        1745 => (0x5a6d_b6e1_b8fa_52e2, |r| simple_select(r, false)),
         // simple_select: values_clause
         1747 => (0x9113_5026_c13a_e4a7, top),
         // opt_with_clause: /* EMPTY */
@@ -1144,6 +1246,211 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2517 => (0x1d4d_f16c_54a7_2564, top),
         // ColLabel: reserved_keyword
         2518 => (0x0f87_a177_22a9_8584, top),
+        // indirection_el: '.' '*'
+        2375 => (0xa864_d7c4_008e_5bd6, |r| r.make(Node::AStar)),
+        // target_el: '*'
+        2461 => (0xc2da_74f3_2f6a_49d1, star_target),
+        // a_expr: NOT a_expr | NOT_LA a_expr
+        2071 | 2072 => (0xe57c_f45e_5110_04fc, not_expr),
+        // a_expr: a_expr LIKE a_expr
+        2073 => (0xedc0_00a0_773f_0e0e, |r| {
+            pattern(r, AExprKind::Like, "~~", 1, 3, None)
+        }),
+        // a_expr: a_expr LIKE a_expr ESCAPE a_expr
+        2074 => (0xdc32_dfa0_5e14_d7fd, |r| {
+            pattern(r, AExprKind::Like, "~~", 1, 3, Some(5))
+        }),
+        // a_expr: a_expr NOT_LA LIKE a_expr
+        2075 => (0x4827_17e9_39ad_bbd9, |r| {
+            pattern(r, AExprKind::Like, "!~~", 1, 4, None)
+        }),
+        // a_expr: a_expr NOT_LA LIKE a_expr ESCAPE a_expr
+        2076 => (0x698b_9093_bfb0_d17b, |r| {
+            pattern(r, AExprKind::Like, "!~~", 1, 4, Some(6))
+        }),
+        // a_expr: a_expr ILIKE a_expr
+        2077 => (0x02e0_9ca0_8d82_3fd1, |r| {
+            pattern(r, AExprKind::ILike, "~~*", 1, 3, None)
+        }),
+        // a_expr: a_expr ILIKE a_expr ESCAPE a_expr
+        2078 => (0x3704_f3b2_f198_9dc4, |r| {
+            pattern(r, AExprKind::ILike, "~~*", 1, 3, Some(5))
+        }),
+        // a_expr: a_expr NOT_LA ILIKE a_expr
+        2079 => (0x8db8_a28c_1383_d646, |r| {
+            pattern(r, AExprKind::ILike, "!~~*", 1, 4, None)
+        }),
+        // a_expr: a_expr NOT_LA ILIKE a_expr ESCAPE a_expr
+        2080 => (0xbbae_c21d_dd27_4c7e, |r| {
+            pattern(r, AExprKind::ILike, "!~~*", 1, 4, Some(6))
+        }),
+        // a_expr: a_expr IS TRUE_P
+        2090 => (0xb19d_da7b_c496_e4d8, |r| boolean_test(r, 0)),
+        // a_expr: a_expr IS NOT TRUE_P
+        2091 => (0xf441_3155_4bfb_fc1e, |r| boolean_test(r, 1)),
+        // a_expr: a_expr IS FALSE_P
+        2092 => (0xfa2f_4638_9413_7a53, |r| boolean_test(r, 2)),
+        // a_expr: a_expr IS NOT FALSE_P
+        2093 => (0xec31_2bd8_51a6_962f, |r| boolean_test(r, 3)),
+        // a_expr: a_expr IS UNKNOWN
+        2094 => (0x3e2c_f9fe_3d64_6bf4, |r| boolean_test(r, 4)),
+        // a_expr: a_expr IS NOT UNKNOWN
+        2095 => (0x2319_48aa_1f2f_f5e0, |r| boolean_test(r, 5)),
+        // a_expr: a_expr IS DISTINCT FROM a_expr
+        // b_expr: b_expr IS DISTINCT FROM b_expr
+        2096 | 2136 => (0x7a51_6ad9_bf67_87c4, |r| {
+            distinct(r, AExprKind::Distinct, 5)
+        }),
+        // a_expr: a_expr IS NOT DISTINCT FROM a_expr
+        // b_expr: b_expr IS NOT DISTINCT FROM b_expr
+        2097 | 2137 => (0x7b5e_aca6_ec6b_b09e, |r| {
+            distinct(r, AExprKind::NotDistinct, 6)
+        }),
+        // a_expr: a_expr BETWEEN opt_asymmetric b_expr AND a_expr
+        2098 => (0x5e03_bd17_fc12_1631, |r| {
+            between(r, AExprKind::Between, "BETWEEN", 4)
+        }),
+        // a_expr: a_expr NOT_LA BETWEEN opt_asymmetric b_expr AND a_expr
+        2099 => (0xaeca_d748_6ca9_47fe, |r| {
+            between(r, AExprKind::NotBetween, "NOT BETWEEN", 5)
+        }),
+        // a_expr: a_expr BETWEEN SYMMETRIC b_expr AND a_expr
+        2100 => (0xdeeb_22dd_507f_1734, |r| {
+            between(r, AExprKind::BetweenSym, "BETWEEN SYMMETRIC", 4)
+        }),
+        // a_expr: a_expr NOT_LA BETWEEN SYMMETRIC b_expr AND a_expr
+        2101 => (0x6906_acdd_f8ac_f37b, |r| {
+            between(r, AExprKind::NotBetweenSym, "NOT BETWEEN SYMMETRIC", 5)
+        }),
+        // a_expr: a_expr IN_P select_with_parens
+        2102 => (0x9cc9_24bc_857e_36ac, |r| in_subquery(r, 3)),
+        // a_expr: a_expr IN_P '(' expr_list ')'
+        2103 => (0x4af9_79be_2995_f8b5, |r| in_list(r, "=", 3)),
+        // a_expr: a_expr NOT_LA IN_P select_with_parens
+        2104 => (0xd001_4c0a_4ada_340f, not_in_subquery),
+        // a_expr: a_expr NOT_LA IN_P '(' expr_list ')'
+        2105 => (0x8aab_8242_89ae_8e75, |r| in_list(r, "<>", 4)),
+        // a_expr: a_expr subquery_Op sub_type select_with_parens
+        2106 => (0x33a0_8cdf_80cd_ea1e, quantified_subquery),
+        // a_expr: a_expr subquery_Op sub_type '(' a_expr ')'
+        2107 => (0x378b_9f1d_73e1_ea7e, quantified_array),
+        // b_expr: c_expr
+        2118 => (0xcc48_388e_3a70_ab47, top),
+        // b_expr: b_expr TYPECAST Typename
+        2119 => (0xb48b_5c2f_bd24_b71d, type_cast),
+        // b_expr: '-' b_expr
+        2121 => (0x50eb_9947_0f67_cd77, negate),
+        // b_expr: b_expr '+' b_expr
+        2122 => (0x34ef_b0cc_0323_8888, |r| a_expr_op(r, "+")),
+        // b_expr: b_expr '-' b_expr
+        2123 => (0x94b8_110d_a054_53de, |r| a_expr_op(r, "-")),
+        // b_expr: b_expr '/' b_expr
+        2125 => (0x25dc_16de_5219_d95c, |r| a_expr_op(r, "/")),
+        // b_expr: b_expr '<' b_expr
+        2128 => (0x40e8_d732_92b6_8e93, |r| a_expr_op(r, "<")),
+        // b_expr: b_expr '>' b_expr
+        2129 => (0x03a0_38c5_bbe4_2bc1, |r| a_expr_op(r, ">")),
+        // b_expr: b_expr '=' b_expr
+        2130 => (0x8a20_32d0_a75b_2e2e, |r| a_expr_op(r, "=")),
+        // b_expr: b_expr LESS_EQUALS b_expr
+        2131 => (0x49ff_5b50_583e_4358, |r| a_expr_op(r, "<=")),
+        // b_expr: b_expr GREATER_EQUALS b_expr
+        2132 => (0x0dfb_6c26_8c24_8fa2, |r| a_expr_op(r, ">=")),
+        // b_expr: b_expr NOT_EQUALS b_expr
+        2133 => (0x9ded_22b4_57b1_9aff, |r| a_expr_op(r, "<>")),
+        // c_expr: case_expr
+        2144 => (0xcc48_388e_3a70_ab47, top),
+        // c_expr: select_with_parens
+        2146 => (0x8ed7_e569_d7f6_39a6, |r| {
+            sublink(r, 4, None, Vec::new(), 1)
+        }),
+        // c_expr: EXISTS select_with_parens
+        2148 => (0x20c6_87c8_2aa5_1393, |r| {
+            sublink(r, 0, None, Vec::new(), 2)
+        }),
+        // c_expr: ARRAY array_expr
+        2150 => (0x44cf_f9b2_edb4_5aae, array_keyword),
+        // c_expr: explicit_row
+        2151 => (0x40bd_e38d_a078_a372, |r| row(r, 0)),
+        // c_expr: implicit_row
+        2152 => (0xf590_84f9_3e56_ad60, |r| row(r, 2)),
+        // func_expr_common_subexpr: NULLIF '(' a_expr ',' a_expr ')'
+        2198 => (0x6556_b1ce_482c_5a9d, null_if),
+        // func_expr_common_subexpr: COALESCE '(' expr_list ')'
+        2199 => (0x9c13_af2d_81c3_764f, coalesce),
+        // func_expr_common_subexpr: GREATEST '(' expr_list ')'
+        2200 => (0x207b_c88a_862a_42d4, |r| min_max(r, 0)),
+        // func_expr_common_subexpr: LEAST '(' expr_list ')'
+        2201 => (0x3544_18ec_271a_63de, |r| min_max(r, 1)),
+        // explicit_row: ROW '(' expr_list ')'
+        2294 => (0xe3de_9162_4ac5_0277, |r| Ok(r.take(3))),
+        // explicit_row: ROW '(' ')'
+        2295 => (0x5195_4352_6e6c_0588, nil),
+        // implicit_row: '(' expr_list ',' a_expr ')'
+        2296 => (0xb9b5_c8dc_5272_f482, implicit_row),
+        // sub_type: ANY | SOME
+        2297 | 2298 => (0x9c6d_4f8c_3ccc_f38a, |_| Ok(Value::Int(ANY_SUBLINK))),
+        // sub_type: ALL
+        2299 => (0xf8af_1203_96f6_0bed, |_| Ok(Value::Int(ALL_SUBLINK))),
+        // all_Op: Op | MathOp
+        2300 | 2301 => (0x6314_522d_4765_c4bb, top),
+        // MathOp: '+'
+        2302 => (0x4a3c_90e3_ece4_c231, |_| Ok(word("+"))),
+        // MathOp: '-'
+        2303 => (0x22c2_c803_3938_cb07, |_| Ok(word("-"))),
+        // MathOp: '*'
+        2304 => (0xd4da_e7d9_9f7c_db02, |_| Ok(word("*"))),
+        // MathOp: '/'
+        2305 => (0x090f_8a7a_da4d_945d, |_| Ok(word("/"))),
+        // MathOp: '%'
+        2306 => (0x47e3_4eaf_9d3d_476f, |_| Ok(word("%"))),
+        // MathOp: '^'
+        2307 => (0x8b09_5d4c_304a_db4e, |_| Ok(word("^"))),
+        // MathOp: '<'
+        2308 => (0x1a9c_8069_ae08_58a0, |_| Ok(word("<"))),
+        // MathOp: '>'
+        2309 => (0x4d72_4087_8780_322e, |_| Ok(word(">"))),
+        // MathOp: '='
+        2310 => (0x6ad5_5771_8df8_1dd7, |_| Ok(word("="))),
+        // MathOp: LESS_EQUALS
+        2311 => (0xd9e3_0f36_7978_a473, |_| Ok(word("<="))),
+        // MathOp: GREATER_EQUALS
+        2312 => (0xd183_4d07_f132_8ff5, |_| Ok(word(">="))),
+        // MathOp: NOT_EQUALS
+        2313 => (0xdafc_6a5f_3d38_08fa, |_| Ok(word("<>"))),
+        // subquery_Op: all_Op
+        2318 => (0x2eeb_eadd_6516_86e3, func_name),
+        // subquery_Op: LIKE
+        2320 => (0x3fa9_6167_5bdc_65a4, |r| operator_name(r, "~~")),
+        // subquery_Op: NOT_LA LIKE
+        2321 => (0xe3ab_a971_8608_e08f, |r| operator_name(r, "!~~")),
+        // subquery_Op: ILIKE
+        2322 => (0x11eb_dad1_4822_5b42, |r| operator_name(r, "~~*")),
+        // subquery_Op: NOT_LA ILIKE
+        2323 => (0x7b0a_c6b0_1689_ac7f, |r| operator_name(r, "!~~*")),
+        // array_expr: '[' expr_list ']' | '[' array_expr_list ']'
+        2335 | 2336 => (0xb79f_b37d_193d_027b, |r| array_expr(r, 2, 3)),
+        // array_expr: '[' ']'
+        2337 => (0xd4a3_720b_2bd0_4f1d, |r| array_expr(r, 0, 2)),
+        // array_expr_list: array_expr
+        2338 => (0x56e5_8d9d_b26d_d21c, list1),
+        // array_expr_list: array_expr_list ',' array_expr
+        2339 => (0xa7c8_56c2_e93e_24e1, append),
+        // case_expr: CASE case_arg when_clause_list case_default END_P
+        2364 => (0xd743_6ad9_12ac_4756, case_expr),
+        // when_clause_list: when_clause
+        2365 => (0x41fd_9d1b_bdab_ed5c, list1),
+        // when_clause_list: when_clause_list when_clause
+        2366 => (0x23a9_e08f_dcd7_6a60, append_second),
+        // when_clause: WHEN a_expr THEN a_expr
+        2367 => (0xf45a_2111_329a_fa60, when_clause),
+        // case_default: ELSE a_expr
+        2368 => (0xe963_95cd_c2fd_e247, top),
+        // case_default: /*EMPTY*/
+        // case_arg: /*EMPTY*/
+        2369 | 2371 => (0x2ef6_8e2d_5a42_4abc, null),
+        // case_arg: a_expr
+        2370 => (0x9113_5026_c13a_e4a7, top),
         _ => return None,
     })
 }
@@ -1411,11 +1718,12 @@ fn set_clause(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     Ok(Value::List(vec![target]))
 }
 
-/// set_target and insert_column_item: a ResTarget naming a column. check_indirection's refusal
-/// needs an `A_Star`, which only indirection_el's unported rules make.
+/// set_target and insert_column_item: a ResTarget naming a column, its indirection through
+/// check_indirection.
 fn column_target(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let name = r.string(1)?;
     let indirection = r.list(2)?;
+    check_indirection(r, &indirection)?;
     let location = r.at(1)?;
     r.make(Node::ResTarget {
         name: Some(name),
@@ -1528,7 +1836,10 @@ fn columnref(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-fn simple_select(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+/// `SELECT opt_all_clause opt_target_list ...` and `SELECT distinct_clause target_list ...`: the
+/// distinct_clause's list when `distinct`.
+fn simple_select(r: &mut Reduce<'_>, distinct: bool) -> Result<Value, Refusal> {
+    let distinct_clause = if distinct { r.list(2)? } else { Vec::new() };
     let target_list = r.list(3)?;
     let into_clause = r.node(4)?;
     let from_clause = r.list(5)?;
@@ -1537,6 +1848,7 @@ fn simple_select(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let having_clause = r.node(8)?;
     let window_clause = r.list(9)?;
     r.make(Node::SelectStmt(Box::new(SelectStmt {
+        distinct_clause,
         target_list,
         into_clause,
         from_clause,
@@ -1785,48 +2097,46 @@ fn float_const(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `select_no_parens: select_clause sort_clause`: insertSelectOptions with the sort alone; a
-/// statement that already has one declines as unported, as in [`select_options`].
-fn sorted_select(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
-    let stmt = r.node(1)?.ok_or_else(fault)?;
-    let sort = r.list(2)?;
-    let Node::SelectStmt(n) = r.tree.get_mut(stmt)? else {
-        return Err(fault());
-    };
-    if !n.sort_clause.is_empty() {
-        return Ok(Value::Unported);
-    }
-    n.sort_clause = sort;
-    Ok(Value::Node(Some(stmt)))
-}
-
-/// `select_no_parens: select_clause opt_sort_clause` with a select_limit or opt_select_limit at
-/// `limit_at` and a for_locking_clause or opt_for_locking_clause at `locking_at`:
-/// insertSelectOptions. Its refusals need a clause the statement already has, which only unported
-/// rules make, so such a statement declines as unported.
-fn select_options(
+/// select_no_parens' insertSelectOptions on the select_clause at `stmt`, with the with_clause,
+/// sort, locking and limit clauses at the places the rule has them. Its refusals (a second ORDER
+/// BY, OFFSET, LIMIT or WITH, and WITH TIES) aren't ported: such a statement declines as unported.
+fn insert_select_options(
     r: &mut Reduce<'_>,
-    limit_at: usize,
-    locking_at: usize,
+    with: Option<usize>,
+    stmt: usize,
+    sort: Option<usize>,
+    locking: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<Value, Refusal> {
-    let stmt = r.node(1)?.ok_or_else(fault)?;
-    let sort = r.list(2)?;
-    let (offset, count, option) = match r.take(limit_at) {
-        Value::Limit {
+    let with = match with {
+        Some(n) => r.node(n)?,
+        None => None,
+    };
+    let stmt = r.node(stmt)?.ok_or_else(fault)?;
+    let sort = match sort {
+        Some(n) => r.list(n)?,
+        None => Vec::new(),
+    };
+    let locking = match locking {
+        Some(n) => r.list(n)?,
+        None => Vec::new(),
+    };
+    let (offset, count, option) = match limit.map(|n| r.take(n)) {
+        Some(Value::Limit {
             offset,
             count,
             option,
-        } => (offset, count, option),
-        Value::Node(None) => (None, None, 0),
-        _ => return Err(fault()),
+        }) => (offset, count, option),
+        Some(Value::Node(None)) | None => (None, None, 0),
+        Some(_) => return Err(fault()),
     };
-    let locking = r.list(locking_at)?;
     let Node::SelectStmt(n) = r.tree.get_mut(stmt)? else {
         return Err(fault());
     };
     let conflict = (!sort.is_empty() && !n.sort_clause.is_empty())
         || (offset.is_some() && n.limit_offset.is_some())
         || (count.is_some() && n.limit_count.is_some())
+        || (with.is_some() && n.with_clause.is_some())
         || option != 0;
     if conflict {
         return Ok(Value::Unported);
@@ -1842,7 +2152,86 @@ fn select_options(
         n.limit_count = count;
     }
     n.limit_option = option;
+    if with.is_some() {
+        n.with_clause = with;
+    }
     Ok(Value::Node(Some(stmt)))
+}
+
+/// parsenodes.h's SetOperation past SETOP_NONE, and SetQuantifier's SET_QUANTIFIER_ALL.
+const SETOP_UNION: i32 = 1;
+const SETOP_INTERSECT: i32 = 2;
+const SETOP_EXCEPT: i32 = 3;
+const SET_QUANTIFIER_ALL: i32 = 1;
+
+/// `select_clause UNION|INTERSECT|EXCEPT set_quantifier select_clause`: makeSetOp(op, $3 ==
+/// SET_QUANTIFIER_ALL, $1, $4).
+fn set_operation(r: &mut Reduce<'_>, op: i32) -> Result<Value, Refusal> {
+    let larg = r.node(1)?;
+    let all = r.int(3)? == SET_QUANTIFIER_ALL;
+    let rarg = r.node(4)?;
+    r.make(Node::SelectStmt(Box::new(SelectStmt {
+        op,
+        all,
+        larg,
+        rarg,
+        ..SelectStmt::default()
+    })))
+}
+
+/// `select_limit: limit_clause offset_clause` and its reverse: the limit_clause's SelectLimit with
+/// the OFFSET's value.
+fn limit_and_offset(r: &mut Reduce<'_>, limit: usize, offset: usize) -> Result<Value, Refusal> {
+    let Value::Limit { count, option, .. } = r.take(limit) else {
+        return Err(fault());
+    };
+    Ok(Value::Limit {
+        offset: r.node(offset)?,
+        count,
+        option,
+    })
+}
+
+/// `values_clause: values_clause ',' '(' expr_list ')'`: the row appended to valuesLists.
+fn values_row(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let stmt = r.node(1)?.ok_or_else(fault)?;
+    let row = list_node(r, 4)?;
+    let Node::SelectStmt(n) = r.tree.get_mut(stmt)? else {
+        return Err(fault());
+    };
+    n.values_lists.push(row);
+    Ok(Value::Node(Some(stmt)))
+}
+
+/// `WITH [RECURSIVE] cte_list`, at WITH.
+fn with_clause(r: &mut Reduce<'_>, recursive: bool) -> Result<Value, Refusal> {
+    let ctes = r.list(if recursive { 3 } else { 2 })?;
+    let location = r.at(1)?;
+    r.make(Node::WithClause {
+        ctes,
+        recursive,
+        location,
+    })
+}
+
+/// `name opt_name_list AS opt_materialized '(' PreparableStmt ')' opt_search_clause
+/// opt_cycle_clause`; SEARCH and CYCLE aren't ported, so both are NULL here.
+fn common_table_expr(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let ctename = r.string(1)?;
+    let aliascolnames = r.list(2)?;
+    let ctematerialized = r.int(4)?;
+    let ctequery = r.node(6)?;
+    if r.node(8)?.is_some() || r.node(9)?.is_some() {
+        return Err(fault());
+    }
+    let location = r.at(1)?;
+    r.make(Node::CommonTableExpr {
+        ctename,
+        aliascolnames,
+        ctematerialized,
+        ctequery,
+        location,
+    })
 }
 
 /// `sortby: a_expr opt_asc_desc opt_nulls_order`.
@@ -1977,8 +2366,8 @@ fn is_not_null(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `ColId indirection` as a name list: the name, then the indirection's names (only
-/// `'.' attr_name` is ported, so each is a String, as check_func_name and makeColumnRef require).
+/// `ColId indirection` as a name list: the name, then the indirection's elements (field names
+/// and `*`; subscripts aren't ported).
 fn dotted(r: &mut Reduce<'_>) -> Result<Vec<NodeId>, Refusal> {
     let name = r.string(1)?;
     let rest = r.list(2)?;
@@ -1987,16 +2376,19 @@ fn dotted(r: &mut Reduce<'_>) -> Result<Vec<NodeId>, Refusal> {
     Ok(names)
 }
 
-/// `columnref: ColId indirection`: makeColumnRef with field selection only.
+/// `columnref: ColId indirection`: makeColumnRef with field selection, a `*` only last.
 fn qualified_columnref(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let location = r.at(1)?;
     let fields = dotted(r)?;
+    check_indirection(r, &fields)?;
     r.make(Node::ColumnRef { fields, location })
 }
 
 /// `func_name: ColId indirection`: check_func_name(lcons(makeString($1), $2)).
 fn qualified_func_name(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
-    Ok(Value::List(dotted(r)?))
+    let names = dotted(r)?;
+    check_names(r, &names)?;
+    Ok(Value::List(names))
 }
 
 /// `indirection_el: '.' attr_name`: makeString($2).
@@ -2005,11 +2397,13 @@ fn field(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     r.make(Node::String(name))
 }
 
-/// `qualified_name: ColId indirection`: makeRangeVarFromQualifiedName. Its refusal of more than
-/// three names isn't ported: such a name declines as unported.
+/// `qualified_name: ColId indirection`: makeRangeVarFromQualifiedName, after
+/// check_qualified_name. Its refusal of more than three names isn't ported: such a name declines
+/// as unported.
 fn dotted_relation(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let name = r.string(1)?;
     let rest = r.list(2)?;
+    check_names(r, &rest)?;
     let location = r.at(1)?;
     let mut names = Vec::with_capacity(rest.len());
     for id in rest {
@@ -2779,6 +3173,356 @@ fn show_all(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
+/// primnodes.h's SubLinkType: sub_type's values.
+const ALL_SUBLINK: i32 = 1;
+const ANY_SUBLINK: i32 = 2;
+
+/// `target_el: '*'`: a ResTarget of the ColumnRef `*`, both at the star.
+fn star_target(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let location = r.at(1)?;
+    let star = r.push(Node::AStar)?;
+    let val = r.push(Node::ColumnRef {
+        fields: vec![star],
+        location,
+    })?;
+    r.make(Node::ResTarget {
+        name: None,
+        indirection: Vec::new(),
+        val: Some(val),
+        location,
+    })
+}
+
+/// check_indirection: a `*` may only end an indirection, refused by parser_yyerror.
+fn check_indirection(r: &Reduce<'_>, indirection: &[NodeId]) -> Result<(), Refusal> {
+    let before_last = indirection.len().saturating_sub(1);
+    for &id in indirection.get(..before_last).unwrap_or_default() {
+        if matches!(r.tree.get(id)?, Node::AStar) {
+            return Err(r.yyerror("improper use of \"*\""));
+        }
+    }
+    Ok(())
+}
+
+/// check_func_name and check_qualified_name: every name a String, else parser_yyerror.
+fn check_names(r: &Reduce<'_>, names: &[NodeId]) -> Result<(), Refusal> {
+    for &id in names {
+        if !matches!(r.tree.get(id)?, Node::String(_)) {
+            return Err(r.yyerror("syntax error"));
+        }
+    }
+    Ok(())
+}
+
+/// makeNotExpr($2, @1).
+fn not_expr(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let arg = r.node(2)?.ok_or_else(fault)?;
+    let location = r.at(1)?;
+    r.make(Node::BoolExpr {
+        boolop: BoolOp::Not,
+        args: vec![arg],
+        location,
+    })
+}
+
+/// makeSimpleA_Expr of a kind past AEXPR_OP, its IN list's parentheses at `list` (0 for none).
+fn a_expr_kind(
+    r: &mut Reduce<'_>,
+    kind: AExprKind,
+    name: &str,
+    lexpr: Option<NodeId>,
+    rexpr: Option<NodeId>,
+    list: (i32, i32),
+    location: i32,
+) -> Result<NodeId, Refusal> {
+    let name = r.push(Node::String(name.to_owned()))?;
+    r.push(Node::AExpr {
+        kind,
+        name: vec![name],
+        lexpr,
+        rexpr,
+        rexpr_list_start: list.0,
+        rexpr_list_end: list.1,
+        location,
+    })
+}
+
+/// `a_expr [NOT_LA] LIKE|ILIKE a_expr [ESCAPE a_expr]`: the pattern at `pattern`; with ESCAPE,
+/// the pattern goes through makeFuncCall(SystemFuncName("like_escape"), ..., @2).
+fn pattern(
+    r: &mut Reduce<'_>,
+    kind: AExprKind,
+    name: &str,
+    left: usize,
+    pattern: usize,
+    escape: Option<usize>,
+) -> Result<Value, Refusal> {
+    let lexpr = r.node(left)?;
+    let location = r.at(2)?;
+    let mut rexpr = r.node(pattern)?;
+    if let Some(escape) = escape {
+        let escape = r.node(escape)?.ok_or_else(fault)?;
+        let funcname = system_func_name(r, "like_escape")?;
+        rexpr = Some(r.push(Node::FuncCall(Box::new(FuncCall {
+            funcname,
+            args: rexpr.into_iter().chain([escape]).collect(),
+            location,
+            ..FuncCall::default()
+        })))?);
+    }
+    let id = a_expr_kind(r, kind, name, lexpr, rexpr, (0, 0), location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// SystemFuncName: `pg_catalog.name`.
+fn system_func_name(r: &mut Reduce<'_>, name: &str) -> Result<Vec<NodeId>, Refusal> {
+    Ok(vec![
+        r.push(Node::String("pg_catalog".to_owned()))?,
+        r.push(Node::String(name.to_owned()))?,
+    ])
+}
+
+/// `a_expr IS [NOT] TRUE_P|FALSE_P|UNKNOWN`: a BooleanTest at IS.
+fn boolean_test(r: &mut Reduce<'_>, booltesttype: i32) -> Result<Value, Refusal> {
+    let arg = r.node(1)?;
+    let location = r.at(2)?;
+    r.make(Node::BooleanTest {
+        arg,
+        booltesttype,
+        location,
+    })
+}
+
+/// `x IS [NOT] DISTINCT FROM y`, y at `right`: makeSimpleA_Expr(kind, "=", ..., @2).
+fn distinct(r: &mut Reduce<'_>, kind: AExprKind, right: usize) -> Result<Value, Refusal> {
+    let lexpr = r.node(1)?;
+    let rexpr = r.node(right)?;
+    let location = r.at(2)?;
+    let id = a_expr_kind(r, kind, "=", lexpr, rexpr, (0, 0), location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `a_expr [NOT_LA] BETWEEN [SYMMETRIC] b_expr AND a_expr`, the low bound at `low` and the high
+/// two past it: the bounds as one List, `list_make2(low, high)`.
+fn between(r: &mut Reduce<'_>, kind: AExprKind, name: &str, low: usize) -> Result<Value, Refusal> {
+    let lexpr = r.node(1)?;
+    let bounds = [r.node(low)?, r.node(low.checked_add(2).ok_or_else(fault)?)?];
+    let location = r.at(2)?;
+    let bounds = r.push(Node::List(bounds.to_vec()))?;
+    let id = a_expr_kind(r, kind, name, lexpr, Some(bounds), (0, 0), location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `a_expr [NOT_LA] IN_P '(' expr_list ')'`, '(' at `open`: AEXPR_IN of `name` over the List, the
+/// parentheses its rexpr_list_start and rexpr_list_end.
+fn in_list(r: &mut Reduce<'_>, name: &str, open: usize) -> Result<Value, Refusal> {
+    let lexpr = r.node(1)?;
+    let list = list_node(r, open.checked_add(1).ok_or_else(fault)?)?;
+    let start = r.at(open)?;
+    let end = r.at(open.checked_add(2).ok_or_else(fault)?)?;
+    let location = r.at(2)?;
+    let id = a_expr_kind(
+        r,
+        AExprKind::In,
+        name,
+        lexpr,
+        Some(list),
+        (start, end),
+        location,
+    )?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// A SubLink as gram.y makes one.
+fn make_sublink(
+    r: &mut Reduce<'_>,
+    sub_link_type: i32,
+    testexpr: Option<NodeId>,
+    oper_name: Vec<NodeId>,
+    subselect: Option<NodeId>,
+    location: i32,
+) -> Result<NodeId, Refusal> {
+    r.push(Node::SubLink {
+        sub_link_type,
+        testexpr,
+        oper_name,
+        subselect,
+        location,
+    })
+}
+
+/// c_expr's `select_with_parens` (EXPR_SUBLINK) and `EXISTS select_with_parens`
+/// (EXISTS_SUBLINK): the subquery at `select`, the SubLink at @1.
+fn sublink(
+    r: &mut Reduce<'_>,
+    sub_link_type: i32,
+    testexpr: Option<NodeId>,
+    oper_name: Vec<NodeId>,
+    select: usize,
+) -> Result<Value, Refusal> {
+    let subselect = r.node(select)?;
+    let location = r.at(1)?;
+    let id = make_sublink(r, sub_link_type, testexpr, oper_name, subselect, location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `a_expr IN_P select_with_parens`: ANY_SUBLINK with no operator name (IN, not `= ANY`), at IN.
+fn in_subquery(r: &mut Reduce<'_>, select: usize) -> Result<Value, Refusal> {
+    let testexpr = r.node(1)?;
+    let subselect = r.node(select)?;
+    let location = r.at(2)?;
+    let id = make_sublink(r, ANY_SUBLINK, testexpr, Vec::new(), subselect, location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `a_expr NOT_LA IN_P select_with_parens`: the IN SubLink under a NOT, both at NOT.
+fn not_in_subquery(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let testexpr = r.node(1)?;
+    let subselect = r.node(4)?;
+    let location = r.at(2)?;
+    let link = make_sublink(r, ANY_SUBLINK, testexpr, Vec::new(), subselect, location)?;
+    r.make(Node::BoolExpr {
+        boolop: BoolOp::Not,
+        args: vec![link],
+        location,
+    })
+}
+
+/// `a_expr subquery_Op sub_type select_with_parens`: a SubLink of sub_type's kind at the operator.
+fn quantified_subquery(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let testexpr = r.node(1)?;
+    let oper_name = r.list(2)?;
+    let sub_link_type = r.int(3)?;
+    let subselect = r.node(4)?;
+    let location = r.at(2)?;
+    let id = make_sublink(r, sub_link_type, testexpr, oper_name, subselect, location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `a_expr subquery_Op sub_type '(' a_expr ')'`: makeA_Expr(AEXPR_OP_ANY or AEXPR_OP_ALL, $2, $1,
+/// $5, @2).
+fn quantified_array(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let lexpr = r.node(1)?;
+    let name = r.list(2)?;
+    let kind = if r.int(3)? == ANY_SUBLINK {
+        AExprKind::OpAny
+    } else {
+        AExprKind::OpAll
+    };
+    let rexpr = r.node(5)?;
+    let location = r.at(2)?;
+    r.make(Node::AExpr {
+        kind,
+        name,
+        lexpr,
+        rexpr,
+        rexpr_list_start: 0,
+        rexpr_list_end: 0,
+        location,
+    })
+}
+
+/// subquery_Op's `LIKE`-family alternatives: list_make1(makeString(name)).
+fn operator_name(r: &mut Reduce<'_>, name: &str) -> Result<Value, Refusal> {
+    Ok(Value::List(vec![r.push(Node::String(name.to_owned()))?]))
+}
+
+/// makeAArrayExpr($elements, @1, @close): no elements when `elements` is 0.
+fn array_expr(r: &mut Reduce<'_>, elements: usize, close: usize) -> Result<Value, Refusal> {
+    let elements = if elements == 0 {
+        Vec::new()
+    } else {
+        r.list(elements)?
+    };
+    let location = r.at(1)?;
+    let list_end = r.at(close)?;
+    r.make(Node::AArrayExpr {
+        elements,
+        list_start: location,
+        list_end,
+        location,
+    })
+}
+
+/// `c_expr: ARRAY array_expr`: the outermost A_ArrayExpr's location moves to ARRAY.
+fn array_keyword(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let id = r.node(2)?.ok_or_else(fault)?;
+    let at = r.at(1)?;
+    let Node::AArrayExpr { location, .. } = r.tree.get_mut(id)? else {
+        return Err(fault());
+    };
+    *location = at;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `c_expr: explicit_row | implicit_row`: a RowExpr of the row's list, `row_format` as the
+/// syntax gives it.
+fn row(r: &mut Reduce<'_>, row_format: i32) -> Result<Value, Refusal> {
+    let args = r.list(1)?;
+    let location = r.at(1)?;
+    r.make(Node::RowExpr {
+        args,
+        row_format,
+        location,
+    })
+}
+
+/// `implicit_row: '(' expr_list ',' a_expr ')'`: lappend($2, $4).
+fn implicit_row(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let mut list = r.list(2)?;
+    list.push(r.node(4)?.ok_or_else(fault)?);
+    Ok(Value::List(list))
+}
+
+/// `NULLIF '(' a_expr ',' a_expr ')'`: makeSimpleA_Expr(AEXPR_NULLIF, "=", $3, $5, @1).
+fn null_if(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let lexpr = r.node(3)?;
+    let rexpr = r.node(5)?;
+    let location = r.at(1)?;
+    let id = a_expr_kind(r, AExprKind::NullIf, "=", lexpr, rexpr, (0, 0), location)?;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `COALESCE '(' expr_list ')'`.
+fn coalesce(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let args = r.list(3)?;
+    let location = r.at(1)?;
+    r.make(Node::CoalesceExpr { args, location })
+}
+
+/// `GREATEST|LEAST '(' expr_list ')'`: MinMaxExpr of `op`.
+fn min_max(r: &mut Reduce<'_>, op: i32) -> Result<Value, Refusal> {
+    let args = r.list(3)?;
+    let location = r.at(1)?;
+    r.make(Node::MinMaxExpr { op, args, location })
+}
+
+/// `CASE case_arg when_clause_list case_default END_P`.
+fn case_expr(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let arg = r.node(2)?;
+    let args = r.list(3)?;
+    let defresult = r.node(4)?;
+    let location = r.at(1)?;
+    r.make(Node::CaseExpr {
+        arg,
+        args,
+        defresult,
+        location,
+    })
+}
+
+/// `WHEN a_expr THEN a_expr`.
+fn when_clause(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let expr = r.node(2)?;
+    let result = r.node(4)?;
+    let location = r.at(1)?;
+    r.make(Node::CaseWhen {
+        expr,
+        result,
+        location,
+    })
+}
+
 /// The rule's `$$`: bison's default (`$$ = $1`, before any action) for a rule with no action, the
 /// ported action's otherwise, and [`Value::Unported`] when the action isn't ported (or was ported
 /// from a text that has since changed) or a value it reads came from such a rule.
@@ -2891,6 +3635,7 @@ pub fn parse_tree(sql: &[u8]) -> Result<Parsed, Refusal> {
             rule,
             Reduce {
                 sql,
+                yylloc: at,
                 rhs,
                 at: rhs_at,
                 tree: &mut tree,
@@ -2921,12 +3666,20 @@ fn error_at(sql: &[u8], at: usize, lookahead: Option<i32>) -> Refusal {
     if lookahead == Some(END) {
         return syntax_error(sql, at, "syntax error at end of input");
     }
-    let token = sql
-        .get(at..)
-        .and_then(|rest| rest.get(..lex::token_len(rest)))
+    named_error(sql, at, "syntax error")
+}
+
+/// scanner_yyerror(message) at `at`: "at end of input" past the last byte, else "at or near" the
+/// token there.
+fn named_error(sql: &[u8], at: usize, message: &str) -> Refusal {
+    let Some(rest) = sql.get(at..).filter(|rest| !rest.is_empty()) else {
+        return syntax_error(sql, at, format!("{message} at end of input"));
+    };
+    let token = rest
+        .get(..lex::token_len(rest))
         .map(String::from_utf8_lossy)
         .unwrap_or_default();
-    syntax_error(sql, at, format!("syntax error at or near \"{token}\""))
+    syntax_error(sql, at, format!("{message} at or near \"{token}\""))
 }
 
 /// A query string's answer: 19's tree, 19's refusal where 19 refuses, and 0A000 for a string 19's
@@ -2957,10 +3710,10 @@ mod tests {
     #[test]
     fn t_pg_5_1_the_grammar_accepts_what_19_accepts() {
         for sql in [
-            "SELECT 1 UNION SELECT 2",
+            "SELECT a OR b FROM t UNION SELECT 2",
             "select a, b from t where a not in (1, 2) order by 1 nulls first",
             "BEGIN; MERGE INTO pgbench_accounts a USING t ON a.aid = t.aid WHEN MATCHED THEN DELETE; END;",
-            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "WITH x AS (SELECT 1) SELECT a[1] FROM x",
         ] {
             assert_eq!(accepts(sql.as_bytes()), Ok(()), "{sql}");
             assert_eq!(
@@ -3014,7 +3767,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 376);
+        assert_eq!(n, 503);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -3180,5 +3933,428 @@ mod tests {
             "({LOCKINGCLAUSE :lockedRels ({RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 33}) :strength 1 :waitPolicy 0} {LOCKINGCLAUSE :lockedRels ({RANGEVAR :catalogname <> :schemaname <> :relname t :inh true :relpersistence p :alias <> :location 49}) :strength 4 :waitPolicy 2})"
         );
         assert_eq!(locking("SELECT a FROM t FOR READ ONLY"), "<>");
+    }
+
+    /// The text of the statement's tree between `from` and the first `to` after it outside any
+    /// node or list it opens (outToken backslashes a brace or parenthesis in a name).
+    fn clause(sql: &str, from: &str, to: &str) -> String {
+        let text = text(sql);
+        let (_, after) = text.split_once(from).unwrap();
+        let mut depth = 0i32;
+        let mut escaped = false;
+        for (i, c) in after.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' => escaped = true,
+                '{' | '(' => depth += 1,
+                '}' | ')' => depth -= 1,
+                _ if depth == 0 && after.get(i..).unwrap().starts_with(to) => {
+                    return after.get(..i).unwrap().to_owned();
+                }
+                _ => {}
+            }
+        }
+        panic!("{to} not found after {from}: {text}")
+    }
+
+    fn where_clause(sql: &str) -> String {
+        clause(sql, ":whereClause ", " :groupClause ")
+    }
+
+    fn targets(sql: &str) -> String {
+        clause(sql, ":targetList ", " :fromClause ")
+    }
+
+    /// outfuncs' text of gram.y's SelectStmt for `SELECT <n>`, `n` at `at`.
+    fn select_const(n: i32, at: usize) -> String {
+        format!(
+            "{{SELECTSTMT :distinctClause <> :intoClause <> :targetList ({{RESTARGET :name <> :indirection <> :val {{A_CONST :val {n} :location {at}}} :location {at}}}) :fromClause <> :whereClause <> :groupClause <> :groupDistinct false :havingClause <> :windowClause <> :valuesLists <> :sortClause <> :limitOffset <> :limitCount <> :limitOption 0 :lockingClause <> :withClause <> :op 0 :all false :larg <> :rarg <>}}"
+        )
+    }
+
+    /// outfuncs' text of makeSetOp's SelectStmt.
+    fn set_op(op: i32, all: bool, larg: &str, rarg: &str) -> String {
+        format!(
+            "{{SELECTSTMT :distinctClause <> :intoClause <> :targetList <> :fromClause <> :whereClause <> :groupClause <> :groupDistinct false :havingClause <> :windowClause <> :valuesLists <> :sortClause <> :limitOffset <> :limitCount <> :limitOption 0 :lockingClause <> :withClause <> :op {op} :all {all} :larg {larg} :rarg {rarg}}}"
+        )
+    }
+
+    /// T-PG.6.3: `*` is gram.y's A_Star: target_el's ColumnRef of one star, a qualified star
+    /// after its name, and count(*)'s agg_star, each at its first token.
+    #[test]
+    fn t_pg_6_3_stars_parse_to_19s_a_star() {
+        assert_eq!(
+            targets("SELECT * FROM t"),
+            "({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields ({A_STAR}) :location 7} :location 7})"
+        );
+        assert_eq!(
+            targets("SELECT t.*, count(*) FROM t"),
+            "({RESTARGET :name <> :indirection <> :val {COLUMNREF :fields (\"t\" {A_STAR}) :location 7} :location 7} {RESTARGET :name <> :indirection <> :val {FUNCCALL :funcname (\"count\") :args <> :agg_order <> :agg_filter <> :over <> :ignore_nulls 0 :agg_within_group false :agg_star true :agg_distinct false :func_variadic false :funcformat 0 :location 12} :location 12})"
+        );
+    }
+
+    /// T-PG.5.1: a `*` before another field is makeColumnRef's parser_yyerror, and a starred
+    /// function name check_func_name's, both at the token read after them.
+    #[test]
+    fn t_pg_5_1_a_misplaced_star_is_refused_where_19_refuses_it() {
+        let e = accepts(b"SELECT t.*.a FROM t").unwrap_err();
+        assert_eq!(
+            (e.sqlstate, e.cursor, e.message.as_ref()),
+            ("42601", 14, "improper use of \"*\" at or near \"FROM\"")
+        );
+        let e = accepts(b"SELECT t.*() FROM t").unwrap_err();
+        assert_eq!(
+            (e.sqlstate, e.cursor, e.message.as_ref()),
+            ("42601", 11, "syntax error at or near \"(\"")
+        );
+    }
+
+    /// T-PG.6.3: `= ANY (array)` and `> ALL (array)` are AEXPR_OP_ANY and AEXPR_OP_ALL at the
+    /// operator, the array its rexpr (here `$1::int[]`, a TypeCast at `::`).
+    #[test]
+    fn t_pg_6_3_any_and_all_of_an_array_parse_to_19s_a_expr() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE aid = ANY($1::int[])"),
+            "{A_EXPR ANY :name (\"=\") :lexpr {COLUMNREF :fields (\"aid\") :location 22} :rexpr {TYPECAST :arg {PARAMREF :number 1 :location 32} :typeName {TYPENAME :names (\"pg_catalog\" \"int4\") :typeOid 0 :setof false :pct_type false :typmods <> :typemod -1 :arrayBounds (-1) :location 36} :location 34} :rexpr_list_start 0 :rexpr_list_end 0 :location 26}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x > ALL(b)"),
+            "{A_EXPR ALL :name (\">\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {COLUMNREF :fields (\"b\") :location 30} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+    }
+
+    /// T-PG.6.3: `IN (list)` is AEXPR_IN of "=", `NOT IN (list)` of "<>", the list a List whose
+    /// parentheses are rexpr_list_start and rexpr_list_end, at IN or NOT.
+    #[test]
+    fn t_pg_6_3_in_lists_parse_to_19s_a_expr() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x IN (1, 2, 3)"),
+            "{A_EXPR IN :name (\"=\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr ({A_CONST :val 1 :location 28} {A_CONST :val 2 :location 31} {A_CONST :val 3 :location 34}) :rexpr_list_start 27 :rexpr_list_end 35 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT IN (1)"),
+            r#"{A_EXPR IN :name ("\<>") :lexpr {COLUMNREF :fields ("x") :location 22} :rexpr ({A_CONST :val 1 :location 32}) :rexpr_list_start 31 :rexpr_list_end 33 :location 24}"#
+        );
+    }
+
+    /// T-PG.6.3: BETWEEN's four forms name themselves and hold both bounds in one List.
+    #[test]
+    fn t_pg_6_3_between_parses_to_19s_a_expr() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x BETWEEN 1 AND 10"),
+            "{A_EXPR BETWEEN :name (\"BETWEEN\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr ({A_CONST :val 1 :location 32} {A_CONST :val 10 :location 38}) :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT BETWEEN SYMMETRIC 1 AND 2"),
+            r#"{A_EXPR NOT_BETWEEN_SYM :name ("NOT\ BETWEEN\ SYMMETRIC") :lexpr {COLUMNREF :fields ("x") :location 22} :rexpr ({A_CONST :val 1 :location 46} {A_CONST :val 2 :location 52}) :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"#
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT BETWEEN -1 AND $1"),
+            r#"{A_EXPR NOT_BETWEEN :name ("NOT\ BETWEEN") :lexpr {COLUMNREF :fields ("x") :location 22} :rexpr ({A_CONST :val -1 :location 36} {PARAMREF :number 1 :location 43}) :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"#
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x BETWEEN SYMMETRIC 1 AND 2"),
+            r#"{A_EXPR BETWEEN_SYM :name ("BETWEEN\ SYMMETRIC") :lexpr {COLUMNREF :fields ("x") :location 22} :rexpr ({A_CONST :val 1 :location 42} {A_CONST :val 2 :location 48}) :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"#
+        );
+    }
+
+    /// T-PG.6.3: LIKE and ILIKE are their operators' A_Expr kinds; ESCAPE wraps the pattern in
+    /// pg_catalog.like_escape at the operator.
+    #[test]
+    fn t_pg_6_3_like_and_ilike_parse_to_19s_a_expr() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x LIKE 'a%'"),
+            "{A_EXPR LIKE :name (\"~~\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {A_CONST :val \"a%\" :location 29} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT ILIKE 'a' ESCAPE '!'"),
+            "{A_EXPR ILIKE :name (\"!~~*\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {FUNCCALL :funcname (\"pg_catalog\" \"like_escape\") :args ({A_CONST :val \"a\" :location 34} {A_CONST :val \"!\" :location 45}) :agg_order <> :agg_filter <> :over <> :ignore_nulls 0 :agg_within_group false :agg_star false :agg_distinct false :func_variadic false :funcformat 0 :location 24} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT LIKE y"),
+            "{A_EXPR LIKE :name (\"!~~\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {COLUMNREF :fields (\"y\") :location 33} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x ILIKE y"),
+            "{A_EXPR ILIKE :name (\"~~*\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {COLUMNREF :fields (\"y\") :location 30} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+    }
+
+    /// T-PG.6.3: IS [NOT] DISTINCT FROM is its A_Expr kind of "="; IS [NOT] TRUE, FALSE and
+    /// UNKNOWN are BooleanTests (IS_TRUE 0 to IS_NOT_UNKNOWN 5); NOT is a BoolExpr; all at IS or
+    /// NOT.
+    #[test]
+    fn t_pg_6_3_distinct_boolean_tests_and_not_parse_to_19s_trees() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x IS DISTINCT FROM y"),
+            "{A_EXPR DISTINCT :name (\"=\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {COLUMNREF :fields (\"y\") :location 41} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x IS NOT DISTINCT FROM y"),
+            "{A_EXPR NOT_DISTINCT :name (\"=\") :lexpr {COLUMNREF :fields (\"x\") :location 22} :rexpr {COLUMNREF :fields (\"y\") :location 45} :rexpr_list_start 0 :rexpr_list_end 0 :location 24}"
+        );
+        for (test, kind) in [
+            ("TRUE", 0),
+            ("NOT TRUE", 1),
+            ("FALSE", 2),
+            ("NOT FALSE", 3),
+            ("UNKNOWN", 4),
+            ("NOT UNKNOWN", 5),
+        ] {
+            assert_eq!(
+                where_clause(&format!("SELECT a FROM t WHERE x IS {test}")),
+                format!(
+                    "{{BOOLEANTEST :arg {{COLUMNREF :fields (\"x\") :location 22}} :booltesttype {kind} :location 24}}"
+                )
+            );
+        }
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE NOT x"),
+            "{BOOLEXPR :boolop not :args ({COLUMNREF :fields (\"x\") :location 26}) :location 22}"
+        );
+    }
+
+    /// T-PG.6.3: CASE (searched and simple), COALESCE, NULLIF, GREATEST and LEAST parse to 19's
+    /// nodes, each at its keyword, its WHENs at WHEN.
+    #[test]
+    fn t_pg_6_3_conditional_expressions_parse_to_19s_trees() {
+        assert_eq!(
+            targets("SELECT CASE WHEN a THEN 1 ELSE 2 END"),
+            "({RESTARGET :name <> :indirection <> :val {CASEEXPR :casetype 0 :casecollid 0 :arg <> :args ({CASEWHEN :expr {COLUMNREF :fields (\"a\") :location 17} :result {A_CONST :val 1 :location 24} :location 12}) :defresult {A_CONST :val 2 :location 31} :location 7} :location 7})"
+        );
+        assert_eq!(
+            targets("SELECT CASE x WHEN 1 THEN 'a' WHEN 2 THEN 'b' END"),
+            "({RESTARGET :name <> :indirection <> :val {CASEEXPR :casetype 0 :casecollid 0 :arg {COLUMNREF :fields (\"x\") :location 12} :args ({CASEWHEN :expr {A_CONST :val 1 :location 19} :result {A_CONST :val \"a\" :location 26} :location 14} {CASEWHEN :expr {A_CONST :val 2 :location 35} :result {A_CONST :val \"b\" :location 42} :location 30}) :defresult <> :location 7} :location 7})"
+        );
+        assert_eq!(
+            targets("SELECT COALESCE(a, 1), NULLIF(a, b), GREATEST(1, 2), LEAST(3)"),
+            "({RESTARGET :name <> :indirection <> :val {COALESCEEXPR :coalescetype 0 :coalescecollid 0 :args ({COLUMNREF :fields (\"a\") :location 16} {A_CONST :val 1 :location 19}) :location 7} :location 7} {RESTARGET :name <> :indirection <> :val {A_EXPR NULLIF :name (\"=\") :lexpr {COLUMNREF :fields (\"a\") :location 30} :rexpr {COLUMNREF :fields (\"b\") :location 33} :rexpr_list_start 0 :rexpr_list_end 0 :location 23} :location 23} {RESTARGET :name <> :indirection <> :val {MINMAXEXPR :minmaxtype 0 :minmaxcollid 0 :inputcollid 0 :op 0 :args ({A_CONST :val 1 :location 46} {A_CONST :val 2 :location 49}) :location 37} :location 37} {RESTARGET :name <> :indirection <> :val {MINMAXEXPR :minmaxtype 0 :minmaxcollid 0 :inputcollid 0 :op 1 :args ({A_CONST :val 3 :location 59}) :location 53} :location 53})"
+        );
+    }
+
+    /// T-PG.6.3: ARRAY[...] is an A_ArrayExpr between its brackets, the outermost at ARRAY; ROW(...)
+    /// and (a, b) are RowExprs (COERCE_EXPLICIT_CALL 0, COERCE_IMPLICIT_CAST 2).
+    #[test]
+    fn t_pg_6_3_arrays_and_rows_parse_to_19s_trees() {
+        assert_eq!(
+            targets("SELECT ARRAY[1, 2], ARRAY[[1], []]"),
+            "({RESTARGET :name <> :indirection <> :val {A_ARRAYEXPR :elements ({A_CONST :val 1 :location 13} {A_CONST :val 2 :location 16}) :list_start 12 :list_end 17 :location 7} :location 7} {RESTARGET :name <> :indirection <> :val {A_ARRAYEXPR :elements ({A_ARRAYEXPR :elements ({A_CONST :val 1 :location 27}) :list_start 26 :list_end 28 :location 26} {A_ARRAYEXPR :elements <> :list_start 31 :list_end 32 :location 31}) :list_start 25 :list_end 33 :location 20} :location 20})"
+        );
+        assert_eq!(
+            targets("SELECT ROW(1, 2), (a, b), ROW()"),
+            "({RESTARGET :name <> :indirection <> :val {ROWEXPR :args ({A_CONST :val 1 :location 11} {A_CONST :val 2 :location 14}) :row_typeid 0 :row_format 0 :colnames <> :location 7} :location 7} {RESTARGET :name <> :indirection <> :val {ROWEXPR :args ({COLUMNREF :fields (\"a\") :location 19} {COLUMNREF :fields (\"b\") :location 22}) :row_typeid 0 :row_format 2 :colnames <> :location 18} :location 18} {RESTARGET :name <> :indirection <> :val {ROWEXPR :args <> :row_typeid 0 :row_format 0 :colnames <> :location 26} :location 26})"
+        );
+    }
+
+    /// T-PG.6.3: subqueries in expressions are SubLinks (EXISTS_SUBLINK 0, ALL_SUBLINK 1,
+    /// ANY_SUBLINK 2, EXPR_SUBLINK 4): IN has no operator name, `= ANY` and `NOT LIKE ALL` do, and
+    /// NOT IN is a NOT over IN's SubLink, both at NOT.
+    #[test]
+    fn t_pg_6_3_subqueries_parse_to_19s_sublinks() {
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE EXISTS (SELECT 1)"),
+            format!(
+                "{{SUBLINK :subLinkType 0 :subLinkId 0 :testexpr <> :operName <> :subselect {} :location 22}}",
+                select_const(1, 37)
+            )
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x IN (SELECT 1)"),
+            format!(
+                "{{SUBLINK :subLinkType 2 :subLinkId 0 :testexpr {{COLUMNREF :fields (\"x\") :location 22}} :operName <> :subselect {} :location 24}}",
+                select_const(1, 35)
+            )
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT IN (SELECT 1)"),
+            format!(
+                "{{BOOLEXPR :boolop not :args ({{SUBLINK :subLinkType 2 :subLinkId 0 :testexpr {{COLUMNREF :fields (\"x\") :location 22}} :operName <> :subselect {} :location 24}}) :location 24}}",
+                select_const(1, 39)
+            )
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x = ANY (SELECT 1)"),
+            format!(
+                "{{SUBLINK :subLinkType 2 :subLinkId 0 :testexpr {{COLUMNREF :fields (\"x\") :location 22}} :operName (\"=\") :subselect {} :location 24}}",
+                select_const(1, 38)
+            )
+        );
+        assert_eq!(
+            where_clause("SELECT a FROM t WHERE x NOT LIKE ALL (SELECT 1)"),
+            format!(
+                "{{SUBLINK :subLinkType 1 :subLinkId 0 :testexpr {{COLUMNREF :fields (\"x\") :location 22}} :operName (\"!~~\") :subselect {} :location 24}}",
+                select_const(1, 45)
+            )
+        );
+        assert_eq!(
+            targets("SELECT (SELECT 1)"),
+            format!(
+                "({{RESTARGET :name <> :indirection <> :val {{SUBLINK :subLinkType 4 :subLinkId 0 :testexpr <> :operName <> :subselect {} :location 7}} :location 7}})",
+                select_const(1, 15)
+            )
+        );
+    }
+
+    /// T-PG.6.3: DISTINCT is `list_make1(NIL)`, DISTINCT ON its expressions; HAVING, OFFSET (alone,
+    /// after LIMIT and before it) and multi-row VALUES land in their SelectStmt fields.
+    #[test]
+    fn t_pg_6_3_select_clauses_parse_to_19s_select_stmt() {
+        assert_eq!(
+            clause(
+                "SELECT DISTINCT a FROM t",
+                ":distinctClause ",
+                " :intoClause"
+            ),
+            "(<>)"
+        );
+        assert_eq!(
+            clause(
+                "SELECT DISTINCT ON (a) a FROM t",
+                ":distinctClause ",
+                " :intoClause"
+            ),
+            "({COLUMNREF :fields (\"a\") :location 20})"
+        );
+        assert_eq!(
+            clause(
+                "SELECT a FROM t GROUP BY a HAVING count(*) > 1",
+                ":havingClause ",
+                " :windowClause"
+            ),
+            "{A_EXPR :name (\">\") :lexpr {FUNCCALL :funcname (\"count\") :args <> :agg_order <> :agg_filter <> :over <> :ignore_nulls 0 :agg_within_group false :agg_star true :agg_distinct false :func_variadic false :funcformat 0 :location 34} :rexpr {A_CONST :val 1 :location 45} :rexpr_list_start 0 :rexpr_list_end 0 :location 43}"
+        );
+        let limits = |sql: &str| clause(sql, ":limitOffset ", " :lockingClause");
+        assert_eq!(
+            limits("SELECT a FROM t LIMIT 1 OFFSET 2"),
+            "{A_CONST :val 2 :location 31} :limitCount {A_CONST :val 1 :location 22} :limitOption 0"
+        );
+        assert_eq!(
+            limits("SELECT a FROM t OFFSET 2 LIMIT 1"),
+            "{A_CONST :val 2 :location 23} :limitCount {A_CONST :val 1 :location 31} :limitOption 0"
+        );
+        assert_eq!(
+            limits("SELECT a FROM t OFFSET 5"),
+            "{A_CONST :val 5 :location 23} :limitCount <> :limitOption 0"
+        );
+        assert_eq!(
+            clause("VALUES (1, 2), (3, 4)", ":valuesLists ", " :sortClause"),
+            "(({A_CONST :val 1 :location 8} {A_CONST :val 2 :location 11}) ({A_CONST :val 3 :location 16} {A_CONST :val 4 :location 19}))"
+        );
+    }
+
+    /// T-PG.6.3: UNION, INTERSECT and EXCEPT are makeSetOp's SelectStmts (SETOP_UNION 1 to
+    /// SETOP_EXCEPT 3), left-associative, INTERSECT binding tighter, ALL as written.
+    #[test]
+    fn t_pg_6_3_set_operations_parse_to_19s_select_stmt() {
+        assert_eq!(
+            text("SELECT 1 UNION ALL SELECT 2 EXCEPT SELECT 3"),
+            format!(
+                "({{RAWSTMT :stmt {} :stmt_location 0 :stmt_len 0}})",
+                set_op(
+                    3,
+                    false,
+                    &set_op(1, true, &select_const(1, 7), &select_const(2, 26)),
+                    &select_const(3, 42)
+                )
+            )
+        );
+        assert_eq!(
+            text("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3"),
+            format!(
+                "({{RAWSTMT :stmt {} :stmt_location 0 :stmt_len 0}})",
+                set_op(
+                    1,
+                    false,
+                    &select_const(1, 7),
+                    &set_op(2, false, &select_const(2, 22), &select_const(3, 41))
+                )
+            )
+        );
+        assert_eq!(
+            text("(SELECT 1) UNION DISTINCT ((SELECT 2))"),
+            format!(
+                "({{RAWSTMT :stmt {} :stmt_location 0 :stmt_len 0}})",
+                set_op(1, false, &select_const(1, 8), &select_const(2, 35))
+            )
+        );
+    }
+
+    /// T-PG.6.3: WITH is a WithClause at WITH of CommonTableExprs at their names (CTEMaterialize
+    /// Default 0, Never 2), RECURSIVE and the column names as written.
+    #[test]
+    fn t_pg_6_3_with_clauses_parse_to_19s_with_clause() {
+        let with = |sql: &str| clause(sql, ":withClause ", " :op ");
+        assert_eq!(
+            with("WITH x AS (SELECT 1) SELECT * FROM x"),
+            format!(
+                "{{WITHCLAUSE :ctes ({{COMMONTABLEEXPR :ctename x :aliascolnames <> :ctematerialized 0 :ctequery {} :search_clause <> :cycle_clause <> :location 5 :cterecursive false :cterefcount 0 :ctecolnames <> :ctecoltypes <> :ctecoltypmods <> :ctecolcollations <>}}) :recursive false :location 0}}",
+                select_const(1, 18)
+            )
+        );
+        assert_eq!(
+            with("WITH RECURSIVE r(n) AS NOT MATERIALIZED (VALUES (1)) SELECT n FROM r"),
+            "{WITHCLAUSE :ctes ({COMMONTABLEEXPR :ctename r :aliascolnames (\"n\") :ctematerialized 2 :ctequery {SELECTSTMT :distinctClause <> :intoClause <> :targetList <> :fromClause <> :whereClause <> :groupClause <> :groupDistinct false :havingClause <> :windowClause <> :valuesLists (({A_CONST :val 1 :location 49})) :sortClause <> :limitOffset <> :limitCount <> :limitOption 0 :lockingClause <> :withClause <> :op 0 :all false :larg <> :rarg <>} :search_clause <> :cycle_clause <> :location 15 :cterecursive false :cterefcount 0 :ctecolnames <> :ctecoltypes <> :ctecoltypmods <> :ctecolcollations <>}) :recursive true :location 0}"
+        );
+    }
+
+    /// T-PG.5.1: the new constructs' syntax errors point where 19 points them.
+    #[test]
+    fn t_pg_5_1_malformed_expressions_and_clauses_are_refused_where_19_refuses_them() {
+        assert_eq!(refused("SELECT a FROM t WHERE x BETWEEN 1"), ("42601", 34));
+        assert_eq!(refused("SELECT CASE END"), ("42601", 13));
+        assert_eq!(refused("SELECT a FROM t WHERE x IN ()"), ("42601", 29));
+        assert_eq!(refused("SELECT 1 UNION"), ("42601", 15));
+        assert_eq!(refused("WITH x AS (SELECT 1)"), ("42601", 21));
+        assert_eq!(refused("SELECT COALESCE()"), ("42601", 17));
+        assert_eq!(refused("SELECT DISTINCT ON a FROM t"), ("42601", 20));
+    }
+
+    /// T-PG.6.3, CLAUDE.md section 11: a 2,000-deep NOT chain and a 2,000-deep ARRAY nest parse
+    /// and print to 19's text on a 256 KiB stack: building, printing and dropping take no stack
+    /// per level.
+    #[test]
+    fn t_pg_6_3_a_2000_deep_expression_takes_no_stack() {
+        const DEPTH: usize = 2_000;
+        let worker = std::thread::Builder::new().stack_size(256 * 1024);
+        let handle = worker
+            .spawn(|| {
+                let sql = format!("SELECT {}x", "NOT ".repeat(DEPTH));
+                let mut want = "({RAWSTMT :stmt {SELECTSTMT :distinctClause <> :intoClause <> :targetList ({RESTARGET :name <> :indirection <> :val ".to_owned();
+                for level in 0..DEPTH {
+                    want.push_str("{BOOLEXPR :boolop not :args (");
+                    let _ = level;
+                }
+                let x_at = 7 + 4 * DEPTH;
+                want.push_str(&format!("{{COLUMNREF :fields (\"x\") :location {x_at}}}"));
+                for level in (0..DEPTH).rev() {
+                    want.push_str(&format!(") :location {}}}", 7 + 4 * level));
+                }
+                want.push_str(" :location 7}) :fromClause <> :whereClause <> :groupClause <> :groupDistinct false :havingClause <> :windowClause <> :valuesLists <> :sortClause <> :limitOffset <> :limitCount <> :limitOption 0 :lockingClause <> :withClause <> :op 0 :all false :larg <> :rarg <>} :stmt_location 0 :stmt_len 0})");
+                assert_eq!(text(&sql), want);
+
+                let sql = format!("SELECT ARRAY{}1{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+                let open = |level: usize| 12 + level;
+                let close = |level: usize| 12 + 2 * DEPTH - level;
+                let mut want = String::new();
+                for level in 0..DEPTH {
+                    want.push_str("{A_ARRAYEXPR :elements (");
+                    let _ = level;
+                }
+                want.push_str(&format!("{{A_CONST :val 1 :location {}}}", 12 + DEPTH));
+                for level in (0..DEPTH).rev() {
+                    let at = if level == 0 { 7 } else { open(level) };
+                    want.push_str(&format!(
+                        ") :list_start {} :list_end {} :location {at}}}",
+                        open(level),
+                        close(level)
+                    ));
+                }
+                assert_eq!(targets(&sql), format!("({{RESTARGET :name <> :indirection <> :val {want} :location 7}})"));
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

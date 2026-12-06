@@ -153,6 +153,86 @@ pub enum Node {
         rexpr: Option<NodeId>,
         location: i32,
     },
+    /// An A_Expr of any other kind; `rexpr_list_start` and `rexpr_list_end` are the parentheses
+    /// of an IN list, 0 (makeNode's) for every other kind.
+    AExpr {
+        kind: AExprKind,
+        name: Vec<NodeId>,
+        lexpr: Option<NodeId>,
+        rexpr: Option<NodeId>,
+        rexpr_list_start: i32,
+        rexpr_list_end: i32,
+        location: i32,
+    },
+    /// parsenodes.h's A_Star: `*` in a target list, a column reference or an indirection.
+    AStar,
+    WithClause {
+        ctes: Vec<NodeId>,
+        recursive: bool,
+        location: i32,
+    },
+    /// parsenodes.h's CommonTableExpr as gram.y makes it without SEARCH or CYCLE: CTEMaterialize
+    /// numbers Default 0, Always 1 and Never 2; the fields past `location` are analysis's.
+    CommonTableExpr {
+        ctename: String,
+        aliascolnames: Vec<NodeId>,
+        ctematerialized: i32,
+        ctequery: Option<NodeId>,
+        location: i32,
+    },
+    /// primnodes.h's BooleanTest; BoolTestType numbers IS_TRUE 0 to IS_NOT_UNKNOWN 5.
+    BooleanTest {
+        arg: Option<NodeId>,
+        booltesttype: i32,
+        location: i32,
+    },
+    /// primnodes.h's CaseExpr as gram.y makes it: `casetype` and `casecollid` are 0 until analysis.
+    CaseExpr {
+        arg: Option<NodeId>,
+        args: Vec<NodeId>,
+        defresult: Option<NodeId>,
+        location: i32,
+    },
+    CaseWhen {
+        expr: Option<NodeId>,
+        result: Option<NodeId>,
+        location: i32,
+    },
+    /// primnodes.h's CoalesceExpr: its type and collation are 0 until analysis.
+    CoalesceExpr {
+        args: Vec<NodeId>,
+        location: i32,
+    },
+    /// primnodes.h's MinMaxExpr: MinMaxOp numbers IS_GREATEST 0 and IS_LEAST 1; its type and
+    /// collations are 0 until analysis.
+    MinMaxExpr {
+        op: i32,
+        args: Vec<NodeId>,
+        location: i32,
+    },
+    /// primnodes.h's RowExpr as gram.y makes it: `row_typeid` 0 and `colnames` NIL until analysis;
+    /// CoercionForm numbers ROW(...)'s COERCE_EXPLICIT_CALL 0 and (a, b)'s COERCE_IMPLICIT_CAST 2.
+    RowExpr {
+        args: Vec<NodeId>,
+        row_format: i32,
+        location: i32,
+    },
+    /// parsenodes.h's A_ArrayExpr: `list_start` and `list_end` are its brackets.
+    AArrayExpr {
+        elements: Vec<NodeId>,
+        list_start: i32,
+        list_end: i32,
+        location: i32,
+    },
+    /// primnodes.h's SubLink as gram.y makes it: SubLinkType numbers EXISTS_SUBLINK 0, ALL_SUBLINK
+    /// 1, ANY_SUBLINK 2, EXPR_SUBLINK 4 and ARRAY_SUBLINK 6; `subLinkId` is 0 until analysis.
+    SubLink {
+        sub_link_type: i32,
+        testexpr: Option<NodeId>,
+        oper_name: Vec<NodeId>,
+        subselect: Option<NodeId>,
+        location: i32,
+    },
     ColumnRef {
         fields: Vec<NodeId>,
         location: i32,
@@ -325,6 +405,43 @@ pub enum Node {
         type_name: Option<NodeId>,
         location: i32,
     },
+}
+
+/// parsenodes.h's A_Expr_Kind past AEXPR_OP, each as _outA_Expr names it before the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AExprKind {
+    OpAny,
+    OpAll,
+    Distinct,
+    NotDistinct,
+    NullIf,
+    In,
+    Like,
+    ILike,
+    Between,
+    NotBetween,
+    BetweenSym,
+    NotBetweenSym,
+}
+
+impl AExprKind {
+    /// What _outA_Expr writes between `A_EXPR` and ` :name`.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::OpAny => "{A_EXPR ANY :name ",
+            Self::OpAll => "{A_EXPR ALL :name ",
+            Self::Distinct => "{A_EXPR DISTINCT :name ",
+            Self::NotDistinct => "{A_EXPR NOT_DISTINCT :name ",
+            Self::NullIf => "{A_EXPR NULLIF :name ",
+            Self::In => "{A_EXPR IN :name ",
+            Self::Like => "{A_EXPR LIKE :name ",
+            Self::ILike => "{A_EXPR ILIKE :name ",
+            Self::Between => "{A_EXPR BETWEEN :name ",
+            Self::NotBetween => "{A_EXPR NOT_BETWEEN :name ",
+            Self::BetweenSym => "{A_EXPR BETWEEN_SYM :name ",
+            Self::NotBetweenSym => "{A_EXPR NOT_BETWEEN_SYM :name ",
+        }
+    }
 }
 
 /// primnodes.h's BoolExprType, printed by name as _outBoolExpr prints it.
@@ -807,6 +924,181 @@ impl Tree {
                     Text(" :rexpr "),
                     N(*rexpr),
                     Text(" :rexpr_list_start 0 :rexpr_list_end 0"),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::AExpr {
+                kind,
+                name,
+                lexpr,
+                rexpr,
+                rexpr_list_start,
+                rexpr_list_end,
+                location: at,
+            } => {
+                p.extend([
+                    Text(kind.label()),
+                    List(name),
+                    Text(" :lexpr "),
+                    N(*lexpr),
+                    Text(" :rexpr "),
+                    N(*rexpr),
+                ]);
+                location(p, " :rexpr_list_start ", *rexpr_list_start);
+                location(p, " :rexpr_list_end ", *rexpr_list_end);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::AStar => p.push(Text("{A_STAR}")),
+            Node::WithClause {
+                ctes,
+                recursive,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{WITHCLAUSE :ctes "),
+                    List(ctes),
+                    Text(" :recursive "),
+                    Text(truth(*recursive)),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::CommonTableExpr {
+                ctename,
+                aliascolnames,
+                ctematerialized,
+                ctequery,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{COMMONTABLEEXPR :ctename "),
+                    Token(Some(ctename)),
+                    Text(" :aliascolnames "),
+                    List(aliascolnames),
+                    Text(" :ctematerialized "),
+                    Int(i64::from(*ctematerialized)),
+                    Text(" :ctequery "),
+                    N(*ctequery),
+                    Text(" :search_clause <> :cycle_clause <>"),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text(
+                    " :cterecursive false :cterefcount 0 :ctecolnames <> :ctecoltypes <> \
+                     :ctecoltypmods <> :ctecolcollations <>}",
+                ));
+            }
+            Node::BooleanTest {
+                arg,
+                booltesttype,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{BOOLEANTEST :arg "),
+                    N(*arg),
+                    Text(" :booltesttype "),
+                    Int(i64::from(*booltesttype)),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::CaseExpr {
+                arg,
+                args,
+                defresult,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{CASEEXPR :casetype 0 :casecollid 0 :arg "),
+                    N(*arg),
+                    Text(" :args "),
+                    List(args),
+                    Text(" :defresult "),
+                    N(*defresult),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::CaseWhen {
+                expr,
+                result,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{CASEWHEN :expr "),
+                    N(*expr),
+                    Text(" :result "),
+                    N(*result),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::CoalesceExpr { args, location: at } => {
+                p.extend([
+                    Text("{COALESCEEXPR :coalescetype 0 :coalescecollid 0 :args "),
+                    List(args),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::MinMaxExpr {
+                op,
+                args,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{MINMAXEXPR :minmaxtype 0 :minmaxcollid 0 :inputcollid 0 :op "),
+                    Int(i64::from(*op)),
+                    Text(" :args "),
+                    List(args),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::RowExpr {
+                args,
+                row_format,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{ROWEXPR :args "),
+                    List(args),
+                    Text(" :row_typeid 0 :row_format "),
+                    Int(i64::from(*row_format)),
+                    Text(" :colnames <>"),
+                ]);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::AArrayExpr {
+                elements,
+                list_start,
+                list_end,
+                location: at,
+            } => {
+                p.extend([Text("{A_ARRAYEXPR :elements "), List(elements)]);
+                location(p, " :list_start ", *list_start);
+                location(p, " :list_end ", *list_end);
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::SubLink {
+                sub_link_type,
+                testexpr,
+                oper_name,
+                subselect,
+                location: at,
+            } => {
+                p.extend([
+                    Text("{SUBLINK :subLinkType "),
+                    Int(i64::from(*sub_link_type)),
+                    Text(" :subLinkId 0 :testexpr "),
+                    N(*testexpr),
+                    Text(" :operName "),
+                    List(oper_name),
+                    Text(" :subselect "),
+                    N(*subselect),
                 ]);
                 location(p, " :location ", *at);
                 p.push(Text("}"));
