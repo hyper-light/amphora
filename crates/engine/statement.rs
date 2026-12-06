@@ -993,10 +993,11 @@ impl Statement {
             return None;
         }
         // The VDBE checks its deadline at its run's first instruction, right as it arms it, then
-        // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here). A lookup runs
+        // once per `MAX_CHECK_INTERVAL` instructions (no progress handler here); a lookup runs
         // each of its instructions at most once, so one no longer than that is checked only as
-        // it starts, where only a zero timeout is already reached: that run is the VDBE's to
-        // interrupt, and a positive timeout's run answers here as there, with no clock read.
+        // it starts. Here a positive timeout is taken as not yet reached at that start, without
+        // the clock reads the VDBE makes to arm and check it; a zero timeout, already reached,
+        // leaves the run to the VDBE to interrupt.
         if let Some(timeout) = self.query_timeout() {
             let checked_only_at_start = u64::try_from(self.program.insns.len())
                 .is_ok_and(|insns| insns <= crate::vdbe::MAX_CHECK_INTERVAL);
@@ -1146,13 +1147,16 @@ impl Statement {
         // register is written before a row is), so a hit after it reuses their buffers.
         self.fast_rowid_registers_dirty = true;
         let registers = self.state.registers_mut();
-        let outcome = match switch.read_rowid_point_fast(
-            root_page,
-            schema_cookie,
-            rowid,
-            cache,
-            |record_bytes| plan.decode_row(rowid, record_bytes, registers),
-        ) {
+        let read =
+            switch.read_rowid_point_fast(root_page, schema_cookie, rowid, cache, |record_bytes| {
+                plan.decode_row(rowid, record_bytes, registers)
+            });
+        // An interrupt taken during the read ends the run, as it ends the VDBE's: answering the
+        // row, or going idle on a miss (which clears it), would drop it.
+        if self.program.connection.is_interrupted() {
+            return Ok(Some(self.interrupt_fast_rowid_run()));
+        }
+        let outcome = match read {
             Ok(outcome) => outcome,
             Err(err) => {
                 self.fast_rowid_state = FastRowidState::Inactive;
@@ -1195,12 +1199,30 @@ impl Statement {
         }
     }
 
+    /// Ends a fast point lookup's run on an interrupt as the VDBE ends its run on one: no row
+    /// shown, the statement interrupted until its reset, and the interrupt ended with the run.
+    #[cold]
+    fn interrupt_fast_rowid_run(&mut self) -> StepResult {
+        self.fast_rowid_state = FastRowidState::Inactive;
+        self.state.result_row = None;
+        self.clear_fast_rowid_registers();
+        self.state.execution_state = ProgramExecutionState::Interrupted;
+        self.busy = false;
+        self.release_active_root_if_counted();
+        StepResult::Interrupt
+    }
+
     fn step_inner(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         self.release_wait = None;
         if !matches!(self.durable_wait, DurableWaitState::None) {
             return self.poll_durable_wait(waker);
         }
         match self.fast_rowid_state {
+            FastRowidState::YieldedRow
+                if self.state.is_interrupted() || self.program.connection.is_interrupted() =>
+            {
+                return Ok(self.interrupt_fast_rowid_run());
+            }
             FastRowidState::YieldedRow => {
                 self.fast_rowid_state = FastRowidState::Done;
                 self.state.result_row = None;
@@ -3751,6 +3773,105 @@ mod tests {
             let rows = stepped_rows(&mut stmt);
             assert_eq!(rows.len(), 1, "id {id}: after a reset the row is read");
             assert_eq!(rows[0][0], format!("{:?}", Value::from_i64(id)));
+        }
+    }
+
+    /// Steps `stmt`'s bound lookup once while its fast read is paused before it pins its
+    /// snapshot, running `meanwhile` there.
+    fn step_paused(
+        conn: &Arc<crate::Connection>,
+        stmt: &mut Statement,
+        meanwhile: impl FnOnce() + Send,
+    ) -> Result<StepResult> {
+        let (entered, release) = conn.main_versioned().unwrap().pause_next_fast_read();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                entered.recv().unwrap();
+                meanwhile();
+                release.send(()).unwrap();
+            });
+            stmt.step()
+        })
+    }
+
+    /// Do: interrupt the connection while a stepped lookup's fast read is under way (the
+    /// statement is its running root, so the interrupt is taken), for a row the read finds, a
+    /// rowid it does not hold, and a row it leaves to the VDBE (an overflowing record). Expect:
+    /// the step answers `Interrupt`, never the row or `Done`, and the interrupt ends with the
+    /// run; after a reset the lookup answers as before (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_taken_during_its_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        for (id, rows_after_reset) in [(1i64, 1usize), (2, 0), (4, 1)] {
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let interrupter = Arc::clone(&conn);
+            let stepped = step_paused(&conn, &mut stmt, move || {
+                interrupter.interrupt();
+                assert!(
+                    interrupter.is_interrupted(),
+                    "the running lookup takes the interrupt"
+                );
+            });
+            assert!(
+                matches!(stepped, Ok(StepResult::Interrupt)),
+                "id {id}: the interrupt ends the run: {stepped:?}"
+            );
+            assert!(
+                !conn.is_interrupted(),
+                "id {id}: the interrupt ended with the run"
+            );
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, id);
+            let rows = stepped_rows(&mut stmt);
+            assert_eq!(rows.len(), rows_after_reset, "id {id}: after a reset");
+            if let Some(row) = rows.first() {
+                assert_eq!(row[0], format!("{:?}", Value::from_i64(id)));
+            }
+        }
+    }
+
+    /// Do: step a lookup to the row the fast path found, then interrupt the statement, or the
+    /// connection it is the running root of, before stepping again. Expect: that step answers
+    /// `Interrupt`, never `Done`, and the interrupt ends with the run; after a reset the lookup
+    /// answers its row (`AC-NS.2.1`).
+    #[test]
+    fn rowid_point_lookup_step_ends_its_run_on_an_interrupt_after_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn, mut stmt) = fast_point_fixture(&dir, "SELECT id, s FROM t WHERE id = ?");
+        for interrupt_connection in [false, true] {
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, 1);
+            assert!(matches!(stmt.step(), Ok(StepResult::Row)));
+            assert_eq!(
+                stmt.fast_rowid_state,
+                FastRowidState::YieldedRow,
+                "the row came from the fast path"
+            );
+            if interrupt_connection {
+                conn.interrupt();
+                assert!(
+                    conn.is_interrupted(),
+                    "the running lookup takes the interrupt"
+                );
+            } else {
+                stmt.interrupt();
+            }
+            let stepped = stmt.step();
+            assert!(
+                matches!(stepped, Ok(StepResult::Interrupt)),
+                "connection {interrupt_connection}: the interrupt ends the run: {stepped:?}"
+            );
+            assert!(
+                !conn.is_interrupted(),
+                "connection {interrupt_connection}: the interrupt ended with the run"
+            );
+            stmt.reset().unwrap();
+            bind_point(&mut stmt, 1);
+            let rows = stepped_rows(&mut stmt);
+            assert_eq!(rows.len(), 1, "after a reset the row is read");
+            assert_eq!(rows[0][0], format!("{:?}", Value::from_i64(1)));
         }
     }
 

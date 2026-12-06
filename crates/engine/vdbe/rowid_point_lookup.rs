@@ -710,16 +710,25 @@ mod tests {
             "expected fast path after ROLLBACK"
         );
 
-        // PRAGMA synchronous = OFF must fall back cleanly and observe latest writes.
+        // Under PRAGMA synchronous = OFF the lookup sees the latest write: the run right after
+        // the pragma prepares again in the VDBE, and the next skips it.
         conn.execute("PRAGMA synchronous = OFF").unwrap();
         conn.execute("UPDATE kv SET val = 'off-sync' WHERE id = 1")
             .unwrap();
-        stmt.reset().unwrap();
-        stmt.bind_at(p1, Value::from_i64(1)).unwrap();
-        assert_eq!(
-            stmt.run_collect_rows().unwrap(),
-            vec![vec![Value::from_i64(1), Value::from_text("off-sync")]]
-        );
+        for expect_fast in [false, true] {
+            stmt.reset().unwrap();
+            stmt.bind_at(p1, Value::from_i64(1)).unwrap();
+            let before = stmt.metrics().insn_executed;
+            assert_eq!(
+                stmt.run_collect_rows().unwrap(),
+                vec![vec![Value::from_i64(1), Value::from_text("off-sync")]]
+            );
+            let delta = stmt.metrics().insn_executed - before;
+            assert!(
+                !expect_fast || delta == 0,
+                "expected fast path under synchronous = OFF, got {delta}"
+            );
+        }
         conn.execute("PRAGMA synchronous = FULL").unwrap();
 
         // Constant key plan (warm on run 0, then prove fast path on run 1 via insn delta == 0).
