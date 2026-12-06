@@ -1589,3 +1589,528 @@ fn a_control_exec_whose_second_statement_fails_leaves_nothing_of_the_first() {
     ask("exec INSERT INTO r5 (id) VALUES (1); INSERT INTO r5 (id) VALUES (2)").unwrap();
     assert_eq!(ask("count SELECT count(*) FROM r5").unwrap(), "2");
 }
+
+/// W2-5 (T-T1.3.1, AC-NS.2.1): pure read-only point queries while a concurrent writer holds an
+/// unflushed parallel-epoch commit answer immediately at the durable snapshot with 0 flushes; a
+/// read that observes the newer parallel-epoch commit waits until it is durable; and an external
+/// `PRAGMA synchronous = OFF` write imposes an undurable read floor so even point lookups observe
+/// it and wait until it is durable.
+#[test]
+fn pure_read_answers_immediately_with_zero_flushes_while_writer_commit_is_undurable() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![
+            st(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                vec![],
+            ),
+            st("INSERT INTO t (id, v) VALUES (1, 100)", vec![]),
+        ])
+        .unwrap();
+
+    let mut tcp_reader = tcp(&daemon);
+    let mut uds_reader = amphora::daemon::LocalOwnerClient::connect(
+        daemon.local_path().unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let (tcp_sel, _) =
+        amphora::serve::SqlPipe::prepare(&mut tcp_reader, "SELECT v FROM t WHERE id = ?1").unwrap();
+    let (uds_sel, _) =
+        amphora::serve::SqlPipe::prepare(&mut uds_reader, "SELECT v FROM t WHERE id = ?1").unwrap();
+    assert_eq!(
+        amphora::serve::SqlPipe::exec_read(&mut tcp_reader, tcp_sel, vec![Value::Integer(1)])
+            .unwrap()
+            .rows,
+        [[Value::Integer(100)]]
+    );
+    assert_eq!(
+        amphora::serve::SqlPipe::exec_read(&mut uds_reader, uds_sel, vec![Value::Integer(1)])
+            .unwrap()
+            .rows,
+        [[Value::Integer(100)]]
+    );
+
+    let raw = daemon.sqlite().connect().unwrap();
+    let storage = raw.versioned_storage().unwrap();
+    let durable_before = storage.durable_published();
+    let flushes_before = storage.durable_flusher_stats().flushes;
+
+    raw.set_versioned_deferred_sync(true);
+    raw.execute("UPDATE t SET v = 200 WHERE id = 1").unwrap();
+    let deferred_ts = raw.last_versioned_commit_ts();
+    assert!(
+        deferred_ts > durable_before,
+        "non-vacuity: deferred commit {deferred_ts} is past durable {durable_before}"
+    );
+    assert_eq!(
+        storage.durable_published(),
+        durable_before,
+        "non-vacuity: deferred commit is unflushed"
+    );
+
+    let tcp_batch: Vec<SqlRequest> = (0..16)
+        .map(|_| SqlRequest::ExecRead {
+            id: tcp_sel,
+            params: vec![Value::Integer(1)],
+        })
+        .collect();
+    let uds_batch: Vec<SqlRequest> = (0..16)
+        .map(|_| SqlRequest::ExecRead {
+            id: uds_sel,
+            params: vec![Value::Integer(1)],
+        })
+        .collect();
+    let tcp_answers = amphora::serve::SqlPipe::pipeline(&mut tcp_reader, &tcp_batch).unwrap();
+    let uds_answers = amphora::serve::SqlPipe::pipeline(&mut uds_reader, &uds_batch).unwrap();
+    for answer in tcp_answers.into_iter().chain(uds_answers) {
+        assert_eq!(
+            table_of(answer).rows,
+            [[Value::Integer(100)]],
+            "pure read observes durable state without blocking on unacknowledged writer"
+        );
+    }
+    assert_eq!(
+        storage.durable_published(),
+        durable_before,
+        "pure reads must not force a flush of an unacknowledged concurrent commit"
+    );
+    assert_eq!(
+        storage.durable_flusher_stats().flushes,
+        flushes_before,
+        "pure reads must trigger 0 flusher wakes while a concurrent commit is unflushed"
+    );
+
+    let mut vdbe_reader = tcp(&daemon);
+    let saw_deferred = vdbe_reader
+        .read(st("SELECT count(*) FROM t WHERE v = 200", vec![]))
+        .unwrap();
+    assert_eq!(saw_deferred.rows, [[Value::Integer(1)]]);
+    assert!(
+        storage.durable_published() >= deferred_ts,
+        "a read that observed parallel-epoch commit {deferred_ts} must wait until it is durable (got {})",
+        storage.durable_published()
+    );
+
+    let raw_off = daemon.sqlite().connect().unwrap();
+    raw_off.set_sync_mode(amphora_engine::SyncMode::Off);
+    raw_off
+        .execute("UPDATE t SET v = 300 WHERE id = 1")
+        .unwrap();
+    let off_ts = raw_off.last_versioned_commit_ts();
+    assert!(
+        off_ts > storage.durable_published(),
+        "non-vacuity: synchronous=OFF commit {off_ts} is unflushed"
+    );
+    let after_off =
+        amphora::serve::SqlPipe::exec_read(&mut tcp_reader, tcp_sel, vec![Value::Integer(1)])
+            .unwrap();
+    assert_eq!(
+        after_off.rows,
+        [[Value::Integer(300)]],
+        "point read must observe acknowledged synchronous=OFF write via engine floor"
+    );
+    assert!(
+        storage.durable_published() >= off_ts,
+        "point read observing synchronous=OFF commit {off_ts} must fence until durable (got {})",
+        storage.durable_published()
+    );
+}
+
+/// Replaces the unopened redo lane 0 files with directories so the next redo flush deterministically
+/// fails with an OS I/O error (`EISDIR` / permission error) across macOS, Linux, and Windows.
+fn poison_unopened_redo_lane_zero(data_dir: &Path) -> Vec<PathBuf> {
+    let versioned = data_dir.join("state.db-versioned");
+    let mut created = Vec::new();
+    for turn in 0..2 {
+        let p = versioned.join(format!("redo-0-{turn}"));
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+        std::fs::create_dir(&p).unwrap();
+        created.push(p);
+    }
+    created
+}
+
+/// W2-5 (T-T1.3.1): reading an unflushed parallel-epoch commit (and an external `synchronous=OFF`
+/// write) when the redo flush fails must never leak uncommitted-to-disk data; the wire returns
+/// `Refusal::UnknownOutcome`.
+#[test]
+fn reading_a_held_commit_refuses_unknown_outcome_on_flush_poison() {
+    for off_mode in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+            let mut setup = tcp(&daemon);
+            setup
+                .write(vec![
+                    st(
+                        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                        vec![],
+                    ),
+                    st("INSERT INTO t (id, v) VALUES (1, 100)", vec![]),
+                ])
+                .unwrap();
+            let ckpt_conn = daemon.sqlite().connect().unwrap();
+            ckpt_conn
+                .versioned_storage()
+                .unwrap()
+                .checkpoint(amphora_engine::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+            drop(ckpt_conn);
+            daemon.shutdown().unwrap();
+        }
+        let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+        let mut reader = tcp(&daemon);
+        let (sel, _) =
+            amphora::serve::SqlPipe::prepare(&mut reader, "SELECT v FROM t WHERE id = ?1").unwrap();
+        assert_eq!(
+            amphora::serve::SqlPipe::exec_read(&mut reader, sel, vec![Value::Integer(1)])
+                .unwrap()
+                .rows,
+            [[Value::Integer(100)]]
+        );
+
+        let poison_dirs = poison_unopened_redo_lane_zero(dir.path());
+        let raw = daemon.sqlite().connect().unwrap();
+        if off_mode {
+            raw.set_sync_mode(amphora_engine::SyncMode::Off);
+        } else {
+            raw.set_versioned_deferred_sync(true);
+        }
+        raw.execute("UPDATE t SET v = 999 WHERE id = 1").unwrap();
+
+        let outcome = if off_mode {
+            amphora::serve::SqlPipe::exec_read(&mut reader, sel, vec![Value::Integer(1)])
+        } else {
+            reader.read(st("SELECT count(*) FROM t WHERE v = 999", vec![]))
+        };
+        let err = refused(outcome);
+        assert!(
+            matches!(err, Refusal::UnknownOutcome),
+            "off_mode={off_mode}: flush poison must return UnknownOutcome, got {err:?}"
+        );
+
+        drop(reader);
+        drop(raw);
+        let _ = daemon.shutdown();
+        for p in poison_dirs {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
+/// W2-5 (T-T1.3.1): burst-snapshot linearizability: a pinned read burst only covers frames
+/// already buffered from one socket read, so an external acknowledged write between two socket
+/// reads is always observed on the second read over both TCP and UDS.
+#[test]
+fn burst_snapshot_linearizability_observes_external_write_between_socket_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut writer = tcp(&daemon);
+    writer
+        .write(vec![
+            st(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+                vec![],
+            ),
+            st("INSERT INTO t (id, v) VALUES (1, 10), (2, 20)", vec![]),
+        ])
+        .unwrap();
+
+    for use_uds in [false, true] {
+        let mut reader_tcp;
+        let mut reader_uds;
+        let pipe: &mut dyn amphora::serve::SqlPipe = if use_uds {
+            reader_uds = amphora::daemon::LocalOwnerClient::connect(
+                daemon.local_path().unwrap(),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            &mut reader_uds
+        } else {
+            reader_tcp = tcp(&daemon);
+            &mut reader_tcp
+        };
+        let (sel, _) = pipe.prepare("SELECT v FROM t WHERE id = ?1").unwrap();
+        let mut expected = if use_uds { 110 } else { 10 };
+        if use_uds {
+            writer
+                .write(vec![st(
+                    "UPDATE t SET v = ?1 WHERE id = 1",
+                    vec![Value::Integer(expected)],
+                )])
+                .unwrap();
+        }
+        for round in 1..=10i64 {
+            let batch: Vec<SqlRequest> = (0..16)
+                .map(|i| SqlRequest::ExecRead {
+                    id: sel,
+                    params: vec![Value::Integer(if i % 2 == 0 { 1 } else { 2 })],
+                })
+                .collect();
+            let first = pipe.pipeline(&batch).unwrap();
+            for (i, ans) in first.into_iter().enumerate() {
+                let want = if i % 2 == 0 { expected } else { 20 };
+                assert_eq!(table_of(ans).rows, [[Value::Integer(want)]]);
+            }
+            let next_val = expected + round;
+            writer
+                .write(vec![st(
+                    "UPDATE t SET v = ?1 WHERE id = 1",
+                    vec![Value::Integer(next_val)],
+                )])
+                .unwrap();
+            expected = next_val;
+            let second = pipe.pipeline(&batch).unwrap();
+            for (i, ans) in second.into_iter().enumerate() {
+                let want = if i % 2 == 0 { expected } else { 20 };
+                assert_eq!(
+                    table_of(ans).rows,
+                    [[Value::Integer(want)]],
+                    "uds={use_uds} round={round} idx={i}: must see external acknowledged write"
+                );
+            }
+        }
+    }
+}
+
+/// W2-5 (T-T1.3.1): multi-shard UDS distributes local connections across all `hyper-rt` shards
+/// (matching TCP) and completes `P=256` pipelined reads and writes (including TEXT and BLOB
+/// bindings) with 0 mismatches.
+#[test]
+fn multi_shard_uds_distributes_connections_and_completes_p256_pipelines() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    assert_eq!(daemon.shard_count(), 4);
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE kv (id INTEGER PRIMARY KEY, txt TEXT NOT NULL, raw BLOB NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    drop(setup);
+
+    const CONNS: usize = 16;
+    const DEPTH: i64 = 256;
+    let local_path = daemon.local_path().unwrap().to_path_buf();
+    let connected = std::sync::Barrier::new(CONNS + 1);
+    let checked = std::sync::Barrier::new(CONNS + 1);
+    let mut per_shard = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(CONNS);
+        for cid in 0..CONNS {
+            let cid_i64 = i64::try_from(cid).unwrap();
+            let path = &local_path;
+            let connected = &connected;
+            let checked = &checked;
+            handles.push(scope.spawn(move || {
+                let mut conn =
+                    amphora::daemon::LocalOwnerClient::connect(path, Duration::from_secs(30))
+                        .unwrap();
+                connected.wait();
+                checked.wait();
+                let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+                let (ins, _) = pipe
+                    .prepare("INSERT INTO kv (id, txt, raw) VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                let (sel, _) = pipe
+                    .prepare("SELECT txt, raw FROM kv WHERE id = ?1")
+                    .unwrap();
+                let writes: Vec<SqlRequest> = (0..DEPTH)
+                    .map(|k| {
+                        let id = cid_i64 * DEPTH + k + 1;
+                        let txt = format!("c{cid}-k{k}-λ");
+                        let raw = vec![
+                            u8::try_from(cid).unwrap(),
+                            u8::try_from(k & 0xff).unwrap(),
+                            0,
+                            255,
+                        ];
+                        SqlRequest::ExecWrite {
+                            id: ins,
+                            params: vec![Value::Integer(id), Value::Text(txt), Value::Blob(raw)],
+                        }
+                    })
+                    .collect();
+                let w_ans = pipe.pipeline(&writes).unwrap();
+                assert_eq!(w_ans.len(), usize::try_from(DEPTH).unwrap());
+                for ans in w_ans {
+                    assert_eq!(table_of(ans).affected, 1);
+                }
+                let reads: Vec<SqlRequest> = (0..DEPTH)
+                    .map(|k| {
+                        let id = cid_i64 * DEPTH + k + 1;
+                        SqlRequest::ExecRead {
+                            id: sel,
+                            params: vec![Value::Integer(id)],
+                        }
+                    })
+                    .collect();
+                let r_ans = pipe.pipeline(&reads).unwrap();
+                assert_eq!(r_ans.len(), usize::try_from(DEPTH).unwrap());
+                for (k, ans) in (0..DEPTH).zip(r_ans) {
+                    let want_txt = format!("c{cid}-k{k}-λ");
+                    let want_raw = vec![
+                        u8::try_from(cid).unwrap(),
+                        u8::try_from(k & 0xff).unwrap(),
+                        0,
+                        255,
+                    ];
+                    assert_eq!(
+                        table_of(ans).rows,
+                        [[Value::Text(want_txt), Value::Blob(want_raw)]],
+                        "cid={cid} k={k}"
+                    );
+                }
+            }));
+        }
+        connected.wait();
+        per_shard = daemon
+            .ingress()
+            .iter()
+            .map(|core| core.active_sessions())
+            .collect();
+        checked.wait();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let active_shards = per_shard.iter().filter(|&&n| n > 0).count();
+    let per_shard_share = u32::try_from(CONNS / 4).unwrap();
+    // Under parallel test execution in one process, `hyper_rt::registry` allocates non-contiguous
+    // global `ShardId`s and `daemon.rs` indexes `ingress()` by `shard_id % cores.len()`, so two
+    // distinct shards can alias one ingress bucket (e.g. `[4, 4, 0, 8]`). Exact `[4, 4, 4, 4]`
+    // per-`ShardId` equality is also proven directly in
+    // `sqlite_wire::server::tests::local_listener_distributes_connections_evenly_across_all_shards`.
+    assert!(
+        active_shards >= 2,
+        "UDS connections must not pin to one shard (baseline was 1 shard), got {per_shard:?}"
+    );
+    assert!(
+        per_shard.iter().all(|&n| n % per_shard_share == 0),
+        "each shard must receive an even {per_shard_share}-connection share, got {per_shard:?}"
+    );
+    assert_eq!(per_shard.iter().sum::<u32>(), u32::try_from(CONNS).unwrap());
+}
+
+/// W2-5 (T-T1.3.1): `SIGKILL` crash test over TCP and UDS with `P=64` and `P=256` pipelines
+/// (including TEXT and BLOB values) verifies 0 live and 0 post-`SIGKILL` mismatches.
+#[test]
+fn pipelined_tcp_and_uds_p64_and_p256_survive_sigkill_with_zero_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let server = versioned_server(&data);
+    let mut setup = server.connect(Transport::Tcp).unwrap();
+    setup
+        .write(vec![st(
+            "CREATE TABLE payload (id INTEGER PRIMARY KEY, s TEXT NOT NULL, b BLOB NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    drop(setup);
+
+    let configs = [
+        (0i64, Transport::Tcp, 64i64),
+        (1, Transport::Uds, 64),
+        (2, Transport::Tcp, 256),
+        (3, Transport::Uds, 256),
+    ];
+    let acknowledged: BTreeMap<i64, (String, Vec<u8>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = configs
+            .into_iter()
+            .map(|(cid, transport, depth)| {
+                let server = &server;
+                scope.spawn(move || {
+                    let mut conn = server.connect(transport).unwrap();
+                    let (ins, _) = conn
+                        .pipe()
+                        .prepare("INSERT INTO payload (id, s, b) VALUES (?1, ?2, ?3)")
+                        .unwrap();
+                    let (sel, _) = conn
+                        .pipe()
+                        .prepare("SELECT s, b FROM payload WHERE id = ?1")
+                        .unwrap();
+                    let mut mine = BTreeMap::new();
+                    let base = cid * 10_000;
+                    let writes: Vec<SqlRequest> = (1..=depth)
+                        .map(|k| {
+                            let id = base + k;
+                            let s = format!("t{cid}-{k}-é");
+                            let b = vec![0u8, u8::try_from(k & 0xff).unwrap(), 0xff];
+                            SqlRequest::ExecWrite {
+                                id: ins,
+                                params: vec![Value::Integer(id), Value::Text(s), Value::Blob(b)],
+                            }
+                        })
+                        .collect();
+                    let answers = conn.pipe().pipeline(&writes).unwrap();
+                    assert_eq!(answers.len(), usize::try_from(depth).unwrap());
+                    for (k, ans) in (1..=depth).zip(answers) {
+                        assert_eq!(table_of(ans).affected, 1);
+                        let id = base + k;
+                        mine.insert(
+                            id,
+                            (
+                                format!("t{cid}-{k}-é"),
+                                vec![0u8, u8::try_from(k & 0xff).unwrap(), 0xff],
+                            ),
+                        );
+                    }
+                    let reads: Vec<SqlRequest> = (1..=depth)
+                        .map(|k| SqlRequest::ExecRead {
+                            id: sel,
+                            params: vec![Value::Integer(base + k)],
+                        })
+                        .collect();
+                    let r_ans = conn.pipe().pipeline(&reads).unwrap();
+                    for (k, ans) in (1..=depth).zip(r_ans) {
+                        let id = base + k;
+                        let (s, b) = &mine[&id];
+                        assert_eq!(
+                            table_of(ans).rows,
+                            [[Value::Text(s.clone()), Value::Blob(b.clone())]],
+                            "live read mismatch for id={id}"
+                        );
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(acknowledged.len(), 64 + 64 + 256 + 256);
+
+    let check = |client: &mut Client, phase: &str| {
+        let all = client
+            .read(st("SELECT id, s, b FROM payload ORDER BY id", vec![]))
+            .unwrap();
+        let found: BTreeMap<i64, (String, Vec<u8>)> = all
+            .rows
+            .into_iter()
+            .map(|row| match row.as_slice() {
+                [Value::Integer(id), Value::Text(s), Value::Blob(b)] => {
+                    (*id, (s.clone(), b.clone()))
+                }
+                other => panic!("{phase}: unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(found, acknowledged, "{phase}: 0 mismatches");
+    };
+    let mut live_client = server.connect(Transport::Tcp).unwrap();
+    check(&mut live_client, "live");
+    drop(live_client);
+
+    let server = server.kill_and_restart().unwrap();
+    let mut post_client = server.connect(Transport::Uds).unwrap();
+    check(&mut post_client, "post-SIGKILL");
+}
