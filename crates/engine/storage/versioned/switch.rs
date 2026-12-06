@@ -1264,11 +1264,21 @@ impl Switch {
     /// the catalog after it may be missing from the header its statements were checked against,
     /// though the transaction's snapshot, begun later, holds it, so its writes are refused. Read
     /// after the pager's read began, a schema change could be published between, its pager part
-    /// unseen and its timestamp inside the limit. Kept until the next read begins: an older limit
-    /// only refuses more.
+    /// unseen and its timestamp inside the limit. Kept until the next read begins, as the age of
+    /// the schema the connection holds ([`Switch::catalog_moved`]). An open transaction that has
+    /// written nothing makes every write from here on in this read, so its limit is this read's
+    /// ([`super::version::Txn::schema_renewed`]) rather than one an earlier transaction's read left
+    /// (REV-PG-W1B-R3 P1).
     pub fn pager_read_begins(&self) {
-        self.header_at
-            .store(self.db.v.clock.published(), Ordering::Release);
+        let header_at = self.db.v.clock.published();
+        self.header_at.store(header_at, Ordering::Release);
+        let Some(shared) = self.state.lock().shared_txn().cloned() else {
+            return;
+        };
+        let mut guard = shared.lock();
+        if let Some(txn) = guard.as_mut() {
+            txn.schema_renewed(header_at);
+        }
     }
 
     /// Returns once every commit whose pager part a read of the header may have seen is

@@ -4685,6 +4685,13 @@ pub(super) fn engine(error: LimboError) -> PgError {
             SqlState::new("40001"),
             "could not serialize access due to concurrent update",
         ),
+        // A commit whose writes were checked against a schema another session's DDL changed
+        // before it committed: a serialization failure to retry, as 19 answers a transaction a
+        // concurrent change cannot be serialized with (REV-PG-W1B-R3 P1).
+        LimboError::SchemaConflict => PgError::error(
+            SqlState::new("40001"),
+            "could not serialize access due to a concurrent schema change",
+        ),
         LimboError::CompletionError(ref failed) if device_failed(failed) => {
             PgError::error(SqlState::IO_ERROR, failed.to_string())
         }
