@@ -326,10 +326,20 @@ const INITIAL_RTT: Duration = Duration::from_millis(333);
 /// §5.3), so 4 × rttvar is twice kInitialRtt and dwarfs kGranularity's 1 ms; max_ack_delay is
 /// RFC 9000 §18.2's default (hyper-transport's [`REPLY_ACK_DELAY`]). A dial nothing answers ends
 /// here, and its peer moves to TCP ([`path_of`]).
-pub const IDLE_TIMEOUT: Duration = INITIAL_RTT
+pub const IDLE_TIMEOUT: Duration = INITIAL_PTO.saturating_mul(3);
+
+/// RFC 9002 §6.2.1's probe timeout of a path with no round trip measured yet (see
+/// [`IDLE_TIMEOUT`]).
+const INITIAL_PTO: Duration = INITIAL_RTT
     .saturating_add(INITIAL_RTT.saturating_mul(2))
-    .saturating_add(REPLY_ACK_DELAY)
-    .saturating_mul(3);
+    .saturating_add(REPLY_ACK_DELAY);
+
+/// How long a quiet connection waits to ping: one of the idle timeout's three initial probe
+/// timeouts, so a live path's peer hears this side twice before its idle timeout passes, and on a
+/// dead path this side's own unacknowledged ping arms the probe timeouts the path-degrading
+/// detection counts, an idle acceptor's as a dialer's (RFC 9000 §10.1.2: an endpoint keeping a
+/// quiet connection open sends ack-eliciting packets before its idle timeout).
+pub const KEEP_ALIVE: Duration = INITIAL_PTO;
 
 /// The congestion controller between nodes: BBR, which keeps a bulk flood's standing queue off a
 /// vote's path where CUBIC fills the bottleneck's buffer (S14.5.1, measured in hyper-sim on a
@@ -343,15 +353,16 @@ pub fn congestion() -> Congestion {
 
 /// The configuration of a node's endpoint: `tls` (hyper-transport's endpoint holds early data off
 /// on both sides of it, `max_early_data_size` 0, so a resumed session never replays a request),
-/// the node's `role`, `limits` with the idle timeout [`IDLE_TIMEOUT`] and the head bound
-/// [`HEAD_MAX`] (a longer head is refused, `Refusal::FrameBound`; what is longer travels as a
-/// body), and [`congestion`].
+/// the node's `role`, `limits` with the idle timeout [`IDLE_TIMEOUT`], the keep-alive
+/// [`KEEP_ALIVE`] and the head bound [`HEAD_MAX`] (a longer head is refused,
+/// `Refusal::FrameBound`; what is longer travels as a body), and [`congestion`].
 pub fn config(tls: Tls, role: Role, limits: Limits) -> Config<Role> {
     Config {
         tls,
         role,
         limits: Limits {
             idle_timeout: IDLE_TIMEOUT,
+            keep_alive: Some(KEEP_ALIVE),
             max_head: u32::try_from(HEAD_MAX).unwrap_or(u32::MAX),
             ..limits
         },
@@ -370,8 +381,9 @@ pub enum Path {
 
 /// The path an endpoint event moves its peer to, or `None` for an event that says nothing of the
 /// path. A dial nothing answered ([`Event::Unreachable`] with no refusal: the path, a timeout or a
-/// reset; RFC 9000 §10.1) or a connection none of whose sends were acknowledged for four probe
-/// timeouts ([`Event::Degrading`], RFC 9002 §6.2) moves to TCP; a connection up or acknowledging
+/// reset; RFC 9000 §10.1), or a connection none of whose sends were acknowledged for four probe
+/// timeouts or that timed out or was reset with neither side closing it ([`Event::Degrading`],
+/// RFC 9002 §6.2, hyper-transport's `path_lost`), moves to TCP; a connection up or acknowledging
 /// again moves back. A refusal either side said, of an identity or a bound, moves nothing: TCP
 /// would be refused the same.
 pub fn path_of<C: Classes>(event: &Event<C>) -> Option<(PeerId, Path)> {

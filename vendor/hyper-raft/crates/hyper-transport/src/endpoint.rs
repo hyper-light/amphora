@@ -888,6 +888,13 @@ fn refusal_of(reason: &ConnectionError) -> Option<Refusal> {
     }
 }
 
+/// Whether a connection's loss says its path was lost, neither side having closed it: nothing was
+/// heard from the peer for the idle timeout (RFC 9000 §10.1), which can end a blackholed
+/// connection before its path-degrading delay does, or the peer reset it statelessly (§10.3).
+fn path_lost(reason: &ConnectionError) -> bool {
+    matches!(reason, ConnectionError::TimedOut | ConnectionError::Reset)
+}
+
 /// The configuration slots an endpoint under `admission` needs, so that replacing its TLS
 /// ([`Endpoint::set_tls`]) is never refused for the configurations it still holds: one current
 /// server and one current client configuration, and while they are replaced their replacements,
@@ -3002,7 +3009,7 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
             QuicEvent::Connected => return self.connected(now, key, conn),
             QuicEvent::ConnectionLost { reason } => {
                 let refusal = refusal_of(&reason);
-                self.lost_for(key, conn, refusal);
+                self.lost_for(key, conn, refusal, path_lost(&reason));
             }
             QuicEvent::Stream(event) => self.on_stream(now, key, conn, event),
             QuicEvent::PathDegrading => self.path_changed(key, conn, true),
@@ -3199,12 +3206,19 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
 
     /// The connection was lost: every exchange on it is refused and its owner told, once.
     fn lost(&mut self, key: usize, conn: &mut Conn<C::Role>) {
-        self.lost_for(key, conn, None);
+        self.lost_for(key, conn, None, false);
     }
 
-    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`): a
-    /// dial that ends before its peer is identified reports it.
-    fn lost_for(&mut self, key: usize, conn: &mut Conn<C::Role>, refusal: Option<Refusal>) {
+    /// [`Core::lost`], with what the peer or the handshake said when it ended (`refusal_of`) and
+    /// whether its path was lost (`path_lost`): a dial that ends before its peer is identified
+    /// reports it.
+    fn lost_for(
+        &mut self,
+        key: usize,
+        conn: &mut Conn<C::Role>,
+        refusal: Option<Refusal>,
+        path_lost: bool,
+    ) {
         if conn.lost {
             return;
         }
@@ -3228,9 +3242,16 @@ impl<C: Classes, B: Budget<C::Class>, D: Directory<Role = C::Role>> Core<C, B, D
                     if entry.connection == Some(key) {
                         entry.connection = None;
                         entry.closed = refusal;
-                        // Its close says more than its path did: no path event of it waits.
-                        entry.degrading = false;
-                        entry.path_reported = false;
+                        if path_lost {
+                            // Its path is lost, which the owner is told (`Event::Degrading`) if it
+                            // was not already, a degrading event of it still waiting kept: an
+                            // owner with another path to the peer goes there.
+                            entry.degrading = true;
+                        } else {
+                            // Its close says more than its path did: no path event of it waits.
+                            entry.degrading = false;
+                            entry.path_reported = false;
+                        }
                     }
                 }
                 self.report_path(peer);

@@ -1615,6 +1615,107 @@ fn s14_5_3_a_udp_blackhole_fails_over_to_tcp_and_loses_no_acknowledged_rpc() {
     assert!(net.now.duration_since(now) <= quic::IDLE_TIMEOUT);
 }
 
+/// A WAN path's delay each way: half of a 150 ms round trip (S14.5.3).
+const WAN_ONE_WAY: Duration = Duration::from_millis(75);
+
+/// Two members joined by a 1 Gbps link of [`WAN_ONE_WAY`] each way, each configured with no
+/// keep-alive of its own (`quic::config` gives it one), connected, after node 1 has asked node 2
+/// `votes` votes, each answered.
+fn wan_pair_after_votes(votes: usize) -> (Net, Asker, Server) {
+    let two = Two::new();
+    let now = start();
+    let member = (Role::Member, Role::Member);
+    let quiet = hyper_transport::Limits {
+        keep_alive: None,
+        ..limits()
+    };
+    let mut net = Net::shaped(
+        now,
+        two.node_limited(1, member, now, 0, quiet),
+        two.node_limited(2, member, now, 0, quiet),
+        FLOODED_LINK_BITS_PER_SECOND,
+        1 << 20,
+        WAN_ONE_WAY,
+    );
+    let (mut asker, mut server) = (Asker::default(), Server::default());
+    connect(&mut net, &mut asker, &mut server);
+    for _ in 0..votes {
+        let at = asker
+            .ask(
+                &mut net.a,
+                net.now,
+                Kind::Vote,
+                None,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        net.until(TURNS, |net| {
+            asker.drive(&mut net.a);
+            server.serve(&mut net.b);
+            asker.asked[at].done
+        });
+        assert_eq!(asker.asked[at].refused, None);
+    }
+    assert_eq!(server.answered, votes as u64);
+    asker.paths.clear();
+    server.paths.clear();
+    (net, asker, server)
+}
+
+/// S14.5.3 over a WAN path, do: on a 150 ms round trip, node 1 asks node 2 three votes, each
+/// answered; then UDP is blackholed both ways and node 1 asks a fourth. Expect: both nodes move
+/// the other to TCP within QUIC's idle timeout, though at this round trip the idle timeout passes
+/// before four probe timeouts do; the fourth vote has no QUIC answer, and each acknowledged vote
+/// was served once.
+#[test]
+fn s14_5_3_a_wan_blackhole_moves_both_sides_to_tcp_within_the_idle_timeout() {
+    let (mut net, mut asker, mut server) = wan_pair_after_votes(3);
+    net.udp_lost = true;
+    let blackholed = net.now;
+    let fourth = asker
+        .ask(
+            &mut net.a,
+            net.now,
+            Kind::Vote,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    net.until(TURNS, |net| {
+        asker.drive(&mut net.a);
+        server.serve(&mut net.b);
+        asker.paths.contains(&(2, Path::Tcp)) && server.paths.contains(&(1, Path::Tcp))
+    });
+    assert!(
+        net.now.duration_since(blackholed) <= quic::IDLE_TIMEOUT,
+        "{:?} after the blackhole",
+        net.now.duration_since(blackholed)
+    );
+    assert!(
+        !asker.asked[fourth].done,
+        "the fourth vote has no QUIC answer"
+    );
+    assert_eq!(server.answered, 3, "each acknowledged vote served once");
+}
+
+/// S14.5.3 with its owners busy, do: on a 150 ms round trip, node 1 asks node 2 a vote, answered;
+/// then UDP is blackholed both ways, and neither node's owner polls its endpoint until each
+/// connection has timed out and nothing is left to happen. Expect: each node's events, polled then,
+/// move the other to TCP: a path that degraded, or a connection that timed out, before its owner
+/// looked still says so once the connection is gone.
+#[test]
+fn s14_5_3_a_blackhole_polled_only_after_its_connection_timed_out_moves_both_sides_to_tcp() {
+    let (mut net, mut asker, mut server) = wan_pair_after_votes(1);
+    net.udp_lost = true;
+    net.until(TURNS, |net| {
+        net.a.poll_timeout().is_none() && net.b.poll_timeout().is_none()
+    });
+    asker.drive(&mut net.a);
+    server.serve(&mut net.b);
+    assert!(asker.paths.contains(&(2, Path::Tcp)), "{:?}", asker.paths);
+    assert!(server.paths.contains(&(1, Path::Tcp)), "{:?}", server.paths);
+}
+
 fn p99(mut rtts: Vec<Duration>) -> Duration {
     rtts.sort();
     // The nearest-rank percentile: the value at rank ⌈0.99 n⌉.
