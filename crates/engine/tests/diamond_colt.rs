@@ -15,7 +15,7 @@ use amphora_engine::{
     ConnectOpts, Connection, Database, DatabaseOpts, Dialect, JoinMethods, MemoryIO, OpenOptions,
     PostgresDialect, SqliteDialect, Value,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -164,7 +164,10 @@ fn diamond_colt_skewed_triangle_parity_and_work_reduction() {
     }
 
     let (want_cnt, want_sum, want_triples) = oracle_triangles(&edges);
-    assert_eq!(want_cnt, 125, "expected 120 clique + 5 dual-hub triangles");
+    assert_eq!(
+        want_cnt, 135,
+        "expected 120 clique + 15 (5 x 3 rotations) dual-hub triangles"
+    );
 
     let count_sql = "SELECT count(*), sum(a.w + b.w + c.w) \
          FROM e a \
@@ -247,8 +250,10 @@ fn diamond_colt_skewed_triangle_parity_and_work_reduction() {
 }
 
 /// 2A. Skewed 4-cycle / cyclic n:m diamond (`A ⋈ B ⋈ C ⋈ D`):
-///     `a.k1 = b.k1 AND b.k2 = c.k2 AND c.k3 = d.k3 AND d.k4 = a.k4` where `a ⋈ b` creates
-///     122,500 hub wedges eliminated before expansion by hoisted `HashLookup(d)` and `HashColtIntersect(c, d)`.
+///     `a.k1 = b.k1 AND b.k2 = c.k2 AND c.k3 = d.k3 AND d.k4 = a.k4` with a semijoin-consistent
+///     symmetric dual-hub construction so RPT+ prunes 0 rows and every binary join order hits a
+///     160,000-row hub wedge (`k2 = 0` or `k4 = 0`), while `HashColtIntersect(c, d)` picks the
+///     1-row bucket as driver and probes the 400-row bucket's Lazy COLT sub-index in O(1).
 #[test]
 fn diamond_colt_four_cycle_diamond_parity_and_work_reduction() {
     let mut a_rows: Vec<(i64, i64, i64)> = Vec::new();
@@ -256,39 +261,58 @@ fn diamond_colt_four_cycle_diamond_parity_and_work_reduction() {
     let mut c_rows: Vec<(i64, i64, i64)> = Vec::new();
     let mut d_rows: Vec<(i64, i64, i64)> = Vec::new();
 
-    // Skewed hub on k1 = 0: 350 rows in a x 350 rows in b = 122,500 wedges; d has NO k4 in 5000..5350!
-    for i in 0..350_i64 {
-        a_rows.push((0, 5_000 + i, i % 7));
-        b_rows.push((0, 6_000 + i, i % 5));
-        c_rows.push((6_000 + i, 7_000 + i, i % 3));
-        d_rows.push((7_000 + i, 9_000 + i, i % 11));
+    // Semijoin-consistent dual-hub 4-cycle (400 x 400 = 160,000 dead wedges on BOTH k2=0 & k4=0):
+    // - Half 1: a=(i, 0), b=(i, 10000+i), c=(10000+i, 50000+i), d=(60000+i, 0)
+    // - Half 2: a=(20000+i, 30000+i), b=(20000+i, 0), c=(0, 60000+i), d=(50000+i, 30000+i)
+    // Every single join key set matches 100% across neighbors (0 rows pruned by RPT+) and forms
+    // 0 false 4-cycles, yet every left-deep binary order explodes on k2=0 or k4=0.
+    for i in 1..=400_i64 {
+        a_rows.push((i, 0, i % 7));
+        b_rows.push((i, 10_000 + i, i % 5));
+        c_rows.push((10_000 + i, 50_000 + i, i % 3));
+        d_rows.push((60_000 + i, 0, i % 11));
+
+        a_rows.push((20_000 + i, 30_000 + i, i % 7));
+        b_rows.push((20_000 + i, 0, i % 5));
+        c_rows.push((0, 60_000 + i, i % 3));
+        d_rows.push((50_000 + i, 30_000 + i, i % 11));
     }
     // Small 4-cycle core: 10 matching cycles with n:m fanout (2 rows per key in b & c).
-    for k in 1..=10_i64 {
-        a_rows.push((k, k, k));
-        b_rows.push((k, k * 10, 2));
-        b_rows.push((k, k * 10, 3));
-        c_rows.push((k * 10, k * 100, 4));
-        c_rows.push((k * 10, k * 100, 5));
-        d_rows.push((k * 100, k, 6));
+    for k in 100_001..=100_010_i64 {
+        a_rows.push((k, k, k % 13));
+        b_rows.push((k, k + 100, 2));
+        b_rows.push((k, k + 100, 3));
+        c_rows.push((k + 100, k + 200, 4));
+        c_rows.push((k + 100, k + 200, 5));
+        d_rows.push((k + 200, k, 6));
     }
 
-    // Independent Rust oracle.
+    // Independent Rust hash-indexed oracle.
+    let mut b_by_k1: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    for &(k1, k2, v) in &b_rows {
+        b_by_k1.entry(k1).or_default().push((k2, v));
+    }
+    let mut c_by_k2: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    for &(k2, k3, v) in &c_rows {
+        c_by_k2.entry(k2).or_default().push((k3, v));
+    }
+    let mut d_by_k3_k4: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+    for &(k3, k4, v) in &d_rows {
+        d_by_k3_k4.entry((k3, k4)).or_default().push(v);
+    }
     let mut want_cnt = 0_i64;
     let mut want_sum = 0_i64;
     for &(ak1, ak4, av) in &a_rows {
-        for &(bk1, bk2, bv) in &b_rows {
-            if ak1 != bk1 {
-                continue;
-            }
-            for &(ck2, ck3, cv) in &c_rows {
-                if bk2 != ck2 {
-                    continue;
-                }
-                for &(dk3, dk4, dv) in &d_rows {
-                    if ck3 == dk3 && dk4 == ak4 {
-                        want_cnt += 1;
-                        want_sum += av + bv + cv + dv;
+        if let Some(bs) = b_by_k1.get(&ak1) {
+            for &(bk2, bv) in bs {
+                if let Some(cs) = c_by_k2.get(&bk2) {
+                    for &(ck3, cv) in cs {
+                        if let Some(dvs) = d_by_k3_k4.get(&(ck3, ak4)) {
+                            for &dv in dvs {
+                                want_cnt += 1;
+                                want_sum += av + bv + cv + dv;
+                            }
+                        }
                     }
                 }
             }
@@ -418,8 +442,10 @@ fn diamond_colt_four_clique_multiway_colt_and_parity() {
 }
 
 /// 3. Acyclic n:m diamond / multi-branch join (`a ⋈ b ⋈ c`):
-///    `a.k1 = b.k1` explodes 400 x 500 = 200,000 wedges while `a.k2 = c.k2` matches only 4 rows.
-///    Hoisted `HashLookup` rejects non-matching `c` keys in O(1) BEFORE `HashExpand(b)` runs.
+///    Symmetric dual-hub over disjoint halves of `a`: Half 1 hits 400 x 400 = 160,000 `a ⋈ b`
+///    wedges while missing `c`; Half 2 hits 400 x 400 = 160,000 `a ⋈ c` wedges while missing `b`.
+///    Every binary join order hits 160,000 wedges, whereas hoisted `HashLookup(b)` + `HashLookup(c)`
+///    reject both dead halves in O(1) BEFORE any `HashExpand` runs!
 #[test]
 fn diamond_colt_acyclic_nm_diamond_defers_expand_until_lookups_pass() {
     let sql = "SELECT count(*), sum(a.v + b.v + c.v) \
@@ -433,26 +459,37 @@ fn diamond_colt_acyclic_nm_diamond_defers_expand_until_lookups_pass() {
         exec(&conn, "CREATE TABLE b (k1 INTEGER, v INTEGER)");
         exec(&conn, "CREATE TABLE c (k2 INTEGER, v INTEGER)");
         exec(&conn, "BEGIN");
+        // Half 1: k1=0 explodes against b (400 x 400) but k2 misses c.
+        // Half 2: k2=0 explodes against c (400 x 400) but k1 misses b.
+        // Pad b & c with equal distinct-key counts so all 3 tables have symmetric sizes & NDVs.
         for i in 1..=400_i64 {
-            // Only i in 1..=4 matches c!
-            exec(&conn, &format!("INSERT INTO a VALUES (0, {i}, {i})"));
-        }
-        for _ in 1..=500_i64 {
+            exec(
+                &conn,
+                &format!("INSERT INTO a VALUES (0, {}, 1)", 10_000 + i),
+            );
+            exec(
+                &conn,
+                &format!("INSERT INTO a VALUES ({}, 0, 1)", 20_000 + i),
+            );
             exec(&conn, "INSERT INTO b VALUES (0, 1)");
+            exec(&conn, &format!("INSERT INTO b VALUES ({}, 1)", 30_000 + i));
+            exec(&conn, "INSERT INTO c VALUES (0, 1)");
+            exec(&conn, &format!("INSERT INTO c VALUES ({}, 1)", 40_000 + i));
         }
-        for i in 1..=4_i64 {
-            exec(&conn, &format!("INSERT INTO c VALUES ({i}, 10)"));
-        }
-        // Pad c with non-matching keys so planner sees non-trivial tables.
-        for i in 10_001..=10_400_i64 {
-            exec(&conn, &format!("INSERT INTO c VALUES ({i}, 10)"));
+        // Matching core: 4 keys, each x 2 in b x 2 in c = 16 matches.
+        for k in 1..=4_i64 {
+            exec(&conn, &format!("INSERT INTO a VALUES ({k}, {k}, {k})"));
+            exec(&conn, &format!("INSERT INTO b VALUES ({k}, 1)"));
+            exec(&conn, &format!("INSERT INTO b VALUES ({k}, 1)"));
+            exec(&conn, &format!("INSERT INTO c VALUES ({k}, 10)"));
+            exec(&conn, &format!("INSERT INTO c VALUES ({k}, 10)"));
         }
         exec(&conn, "COMMIT");
         exec(&conn, "ANALYZE");
 
-        // Independent oracle: 4 matching a rows (v = 1+2+3+4 = 10), each x 500 b rows (v=1), x 1 c row (v=10).
-        // Total rows = 2,000; sum = 500*(1+2+3+4) + 2000*(1+10) = 5000 + 22000 = 27000.
-        let expected = vec![vec![Value::from_i64(2_000), Value::from_i64(27_000)]];
+        // Independent oracle: 4 matching a rows (v = 1+2+3+4 = 10), each x 2 b rows (v=1) x 2 c rows (v=10).
+        // Total rows = 16; sum = 4*(1+2+3+4) + 16*(1+10) = 40 + 176 = 216.
+        let expected = vec![vec![Value::from_i64(16), Value::from_i64(216)]];
 
         let (bin_rows, bin_work) = run_query(&conn, JoinMethods::MergeJoinsOnly, sql);
         assert_eq!(
@@ -693,7 +730,9 @@ fn diamond_colt_adversarial_sql_semantics_both_dialects() {
 ///    zero errors/leaks, and 100% exact parity with unrestricted in-memory execution.
 #[test]
 fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
-    let sql = "SELECT count(*), sum(a.w + b.w + c.w) \
+    // Project `pad` from all 3 tables so the 2 KiB payload enters both build hash tables and
+    // exceeds `table_share(MINIMUM_PAGE_CACHE_SIZE_IN_PAGES * 4096, 2) = 409,600 B`, proving real spill.
+    let sql = "SELECT count(*), sum(a.w + b.w + c.w), sum(length(a.pad) + length(b.pad) + length(c.pad)) \
          FROM e a \
          JOIN e b ON a.dst = b.src \
          JOIN e c ON b.dst = c.src AND c.dst = a.src";
@@ -704,7 +743,8 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
             &conn,
             "CREATE TABLE e (src INTEGER, dst INTEGER, w INTEGER, pad TEXT)",
         );
-        let pad = "x".repeat(256);
+        let pad_len: i64 = 2048;
+        let pad = "x".repeat(pad_len as usize);
         let mut edges = Vec::new();
         exec(&conn, "BEGIN");
         for i in 1..=200_i64 {
@@ -739,12 +779,15 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
         exec(&conn, "ANALYZE");
 
         let (want_cnt, want_sum, _) = oracle_triangles(&edges);
-        let expected = vec![vec![Value::from_i64(want_cnt), Value::from_i64(want_sum)]];
+        let expected = vec![vec![
+            Value::from_i64(want_cnt),
+            Value::from_i64(want_sum),
+            Value::from_i64(want_cnt * 3 * pad_len),
+        ]];
 
-        // Force tiny statement memory budget with file spilling (`PRAGMA temp_store = FILE` +
-        // `PRAGMA cache_size = -16` -> 16 KiB cache -> tight table_share!).
+        // Minimum page cache (200 pages = 800 KiB -> 400 KiB per build table) with file spilling.
         exec(&conn, "PRAGMA temp_store = FILE");
-        exec(&conn, "PRAGMA cache_size = -16");
+        exec(&conn, "PRAGMA cache_size = 200");
 
         let ops = explain_opcodes(&conn, JoinMethods::ByCost, sql);
         assert!(
@@ -757,7 +800,7 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
         assert_eq!(rows, expected, "{kind:?}: spilled COLT parity mismatch");
         assert!(
             work.spill_bytes > 0,
-            "{kind:?}: expected non-zero spill bytes under tiny cache_size, got {work:?}"
+            "{kind:?}: expected non-zero spill bytes under minimum cache_size, got {work:?}"
         );
         // Repeat run on the same connection to confirm zero leaked temp/memory state.
         let (rows_again, _) = run_query(&conn, JoinMethods::ByCost, sql);
@@ -765,7 +808,5 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
             rows_again, expected,
             "{kind:?}: repeat spilled run mismatch"
         );
-
-        let _ = BTreeMap::<i64, i64>::new();
     }
 }

@@ -1043,7 +1043,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
 
         // Phase 1: Build every build table once via `Insn::Once`, probing RPT+ cascade filters and
         // local single-table predicates before `HashBuild` so pruned rows never enter memory.
-        for (build_idx, bt) in diamond.build_tables.iter().enumerate() {
+        for bt in &diamond.build_tables {
             let build_table = self
                 .table_references
                 .joined_tables()

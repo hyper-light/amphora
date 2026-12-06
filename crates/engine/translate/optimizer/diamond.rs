@@ -241,11 +241,14 @@ pub(crate) fn apply_diamond_colt_plan(
     }
 
     // Under cost-based join selection, respect CostModelParams: do not force hash builds when
-    // host-calibrated or pinned hash-build weights exceed the DP plan's cost.
+    // host-calibrated or pinned scan + build + spill + lookup costs exceed the DP plan's cost.
     if resolver.join_methods() != JoinMethods::HashJoinsOnly
         && dp_plan_cost.is_finite()
         && dp_plan_cost > 0.0
     {
+        let analyze_stats = &resolver.schema().analyze_stats;
+        let joined = plan.table_references.joined_tables();
+        let mem_budget = table_share(params.statement_memory, diamond_plan.build_tables.len());
         let driving_filt = table_eff_rows(
             diamond_plan.driving_table_idx,
             base_rows,
@@ -258,9 +261,16 @@ pub(crate) fn apply_diamond_colt_plan(
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(params.rows_per_table_fallback)
             .max(1.0);
+        let driving_params = joined
+            .get(diamond_plan.driving_table_idx)
+            .map(|t| params.for_table(t, analyze_stats))
+            .unwrap_or_else(|| params.clone());
         let num_builds = diamond_plan.build_tables.len() as f64;
-        let mut diamond_cost = driving_base * params.cpu_cost_per_row.max(0.0)
-            + driving_filt * num_builds * params.hash_lookup_cost.max(0.0);
+        let mut diamond_cost = super::cost::estimate_scan_cost(driving_base, 1.0, &driving_params)
+            .0
+            + driving_filt
+                * num_builds
+                * (params.hash_cpu_cost.max(0.0) + params.hash_lookup_cost.max(0.0));
         for bt in &diamond_plan.build_tables {
             let base = base_rows
                 .get(bt.table_idx)
@@ -269,8 +279,22 @@ pub(crate) fn apply_diamond_colt_plan(
                 .unwrap_or(params.rows_per_table_fallback)
                 .max(1.0);
             let filt = table_eff_rows(bt.table_idx, base_rows, filtered_rows, params);
-            diamond_cost +=
-                base * params.cpu_cost_per_row.max(0.0) + filt * params.hash_insert_cost.max(0.0);
+            let bt_params = joined
+                .get(bt.table_idx)
+                .map(|t| params.for_table(t, analyze_stats))
+                .unwrap_or_else(|| params.clone());
+            let hash_params = bt_params.clone().with_hash_build(&bt_params);
+            let scan_cost = super::cost::estimate_scan_cost(base, 1.0, &bt_params).0;
+            let build_cost =
+                filt * (params.hash_cpu_cost.max(0.0) + params.hash_insert_cost.max(0.0));
+            let spill_cost = if params.statement_memory > 0
+                && filt * hash_params.hash_bytes_per_row > mem_budget as f64
+            {
+                2.0 * (filt / bt_params.rows_per_table_page.max(1.0)).ceil()
+            } else {
+                0.0
+            };
+            diamond_cost += scan_cost + build_cost + spill_cost;
         }
         if diamond_cost > dp_plan_cost {
             return Ok(false);

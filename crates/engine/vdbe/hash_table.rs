@@ -6937,7 +6937,10 @@ mod hashtests {
         assert_eq!(expanded.len(), 64);
         assert_eq!(expanded[0], (100, 0));
         assert_eq!(expanded[63], (163, 630));
-        assert!(ht.expand_next().unwrap().is_none());
+        // Exhaustion resets the expand cursor so nested outer loops re-enter cleanly.
+        let reentered = ht.expand_next().unwrap().unwrap();
+        assert_eq!(reentered.rowid, 100);
+        assert_eq!(reentered.payload_values[0].as_int().unwrap(), 0);
     }
 
     #[test]
