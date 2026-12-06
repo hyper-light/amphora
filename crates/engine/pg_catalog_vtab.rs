@@ -11,7 +11,9 @@ use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
 use crate::{Connection, LimboError, Result, Value};
-use amphora_engine_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
+use amphora_engine_ext::{
+    ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
+};
 use amphora_pg_catalog::data::{
     PG_ATTRIBUTE, PG_CLASS, PG_INHERITS, PG_NAMESPACE, PG_PARTITIONED_TABLE, PG_TYPE,
 };
@@ -47,6 +49,107 @@ impl PgCatalog {
             Self::Attribute => &PG_ATTRIBUTE,
             Self::PartitionedTable => &PG_PARTITIONED_TABLE,
             Self::Inherits => &PG_INHERITS,
+        }
+    }
+
+    /// The columns an equality is looked up by, each with the rows one value can match: the keys
+    /// of PostgreSQL's unique catalog indexes (src/include/catalog/pg_namespace.h, pg_type.h,
+    /// pg_class.h). `oid` is unique; `relname` is unique within a namespace, so it matches at most
+    /// one row per namespace.
+    fn lookup_columns(self) -> impl Iterator<Item = (usize, usize)> {
+        let catalog = self.catalog();
+        let unique = |name: &str| catalog.column(name).map(|at| (at, 1));
+        let oid = match self {
+            Self::Namespace | Self::Type | Self::Class => unique("oid"),
+            Self::Attribute | Self::PartitionedTable | Self::Inherits => None,
+        };
+        let name = match self {
+            Self::Namespace => unique("nspname"),
+            Self::Class => catalog
+                .column("relname")
+                .map(|at| (at, PG_NAMESPACE.rows.len())),
+            Self::Type | Self::Attribute | Self::PartitionedTable | Self::Inherits => None,
+        };
+        oid.into_iter().chain(name)
+    }
+}
+
+/// How a scan finds its rows, as `best_index` chose and `filter` is told (`idx_num`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    /// Every row.
+    Scan,
+    /// The rows whose column `column` may equal the scan's one argument.
+    Equal { column: usize },
+}
+
+impl Probe {
+    fn idx_num(self) -> std::result::Result<i32, ResultCode> {
+        match self {
+            Self::Scan => Ok(0),
+            Self::Equal { column } => column
+                .checked_add(1)
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or(ResultCode::Error),
+        }
+    }
+
+    fn from_idx_num(idx_num: i32) -> Result<Self> {
+        match usize::try_from(idx_num) {
+            Ok(0) => Ok(Self::Scan),
+            Ok(n) => Ok(Self::Equal {
+                column: n.checked_sub(1).ok_or(LimboError::IntegerOverflow)?,
+            }),
+            Err(_) => Err(LimboError::InternalError(format!(
+                "pg_catalog: no scan numbered {idx_num}"
+            ))),
+        }
+    }
+}
+
+/// The value an equality looks up, as far as a row can be passed over without comparing it the
+/// way the statement does. The statement still tests every row the scan returns, under its own
+/// affinity and collation, so a row is passed over only where no comparison could keep it: an
+/// integer column against an integer, and a text column against text where the strings differ
+/// past the trailing spaces and ASCII case that `RTRIM` and `NOCASE` ignore.
+#[derive(Debug)]
+enum Key<'a> {
+    Integer(i64),
+    Text(&'a str),
+}
+
+impl<'a> Key<'a> {
+    fn of(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Numeric(crate::Numeric::Integer(i)) => Some(Self::Integer(*i)),
+            Value::Text(t) => Some(Self::Text(t.as_str())),
+            _ => None,
+        }
+    }
+
+    fn texts_may_match(a: &str, b: &str) -> bool {
+        a.trim_end_matches(' ')
+            .eq_ignore_ascii_case(b.trim_end_matches(' '))
+    }
+
+    /// Whether a built-in row's `datum` may equal the key: what is not compared is kept.
+    fn may_match_datum(&self, datum: &Datum) -> bool {
+        match (self, *datum) {
+            (Self::Integer(k), Datum::Oid(v) | Datum::Xid(v)) => *k == i64::from(v),
+            (Self::Integer(k), Datum::Int2(v)) => *k == i64::from(v),
+            (Self::Integer(k), Datum::Int4(v)) => *k == i64::from(v),
+            (Self::Integer(k), Datum::Bool(v)) => *k == i64::from(v),
+            (Self::Text(k), Datum::Name(v) | Datum::Text(v)) => Self::texts_may_match(k, v),
+            _ => true,
+        }
+    }
+
+    /// Whether a derived row's `value` may equal the key: what is not compared is kept.
+    fn may_match_value(&self, value: Option<&Value>) -> bool {
+        match (self, value) {
+            (Self::Integer(k), Some(Value::Numeric(crate::Numeric::Integer(v)))) => k == v,
+            (Self::Text(k), Some(Value::Text(v))) => Self::texts_may_match(k, v.as_str()),
+            _ => true,
         }
     }
 }
@@ -98,22 +201,40 @@ impl InternalVirtualTable for PgCatalogTable {
         })))
     }
 
+    /// An equality on a column of a unique catalog index ([`PgCatalog::lookup_columns`]) is handed
+    /// to the scan, which returns only the rows that may hold its value; the statement still tests
+    /// each (`omit: false`). Anything else scans every row.
     fn best_index(
         &self,
         constraints: &[ConstraintInfo],
         _order_by: &[OrderByInfo],
     ) -> std::result::Result<IndexInfo, ResultCode> {
-        let built_in = self.0.catalog().rows.len();
+        let lookup = constraints
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.usable && c.op == ConstraintOp::Eq)
+            .find_map(|(i, c)| {
+                let column = usize::try_from(c.column_index).ok()?;
+                self.0
+                    .lookup_columns()
+                    .find(|&(at, _)| at == column)
+                    .map(|(_, rows)| (i, column, rows))
+            });
+        let (probe, rows) = match lookup {
+            Some((_, column, rows)) => (Probe::Equal { column }, rows),
+            None => (Probe::Scan, self.0.catalog().rows.len()),
+        };
         Ok(IndexInfo {
-            idx_num: 0,
+            idx_num: probe.idx_num()?,
             idx_str: None,
             order_by_consumed: false,
-            estimated_cost: built_in as f64,
-            estimated_rows: u32::try_from(built_in).unwrap_or(u32::MAX),
+            estimated_cost: rows as f64,
+            estimated_rows: u32::try_from(rows).unwrap_or(u32::MAX),
             constraint_usages: constraints
                 .iter()
-                .map(|_| ConstraintUsage {
-                    argv_index: None,
+                .enumerate()
+                .map(|(i, _)| ConstraintUsage {
+                    argv_index: lookup.filter(|&(at, _, _)| at == i).map(|_| 1),
                     omit: false,
                 })
                 .collect(),
@@ -130,8 +251,17 @@ pub struct PgCatalogCursor {
 }
 
 impl InternalVirtualTableCursor for PgCatalogCursor {
-    fn filter(&mut self, _args: &[Value], _idx_str: Option<String>, _idx_num: i32) -> Result<bool> {
-        self.rows = rows(self.catalog, &self.conn)?;
+    fn filter(&mut self, args: &[Value], _idx_str: Option<String>, idx_num: i32) -> Result<bool> {
+        let lookup = match Probe::from_idx_num(idx_num)? {
+            Probe::Scan => None,
+            Probe::Equal { column } => {
+                let arg = args.first().ok_or_else(|| {
+                    LimboError::InternalError("pg_catalog: a lookup without its value".into())
+                })?;
+                Key::of(arg).map(|key| (column, key))
+            }
+        };
+        self.rows = rows(self.catalog, &self.conn, lookup.as_ref())?;
         self.index = 0;
         Ok(!self.rows.is_empty())
     }
@@ -180,11 +310,24 @@ fn char_text(byte: u8) -> String {
     }
 }
 
-fn rows(catalog: PgCatalog, conn: &Arc<Connection>) -> Result<Vec<Vec<Value>>> {
+/// The rows of `catalog`, or with `lookup` (a column and the value it is looked up by) only those
+/// whose column may hold the value: a built-in row is compared before it is converted.
+fn rows(
+    catalog: PgCatalog,
+    conn: &Arc<Connection>,
+    lookup: Option<&(usize, Key<'_>)>,
+) -> Result<Vec<Vec<Value>>> {
+    let built_in_kept = |row: &&[Datum<'static>]| {
+        lookup.is_none_or(|(column, key)| row.get(*column).is_none_or(|d| key.may_match_datum(d)))
+    };
+    let derived_kept =
+        |row: &Vec<Value>| lookup.is_none_or(|(column, key)| key.may_match_value(row.get(*column)));
     let mut rows: Vec<Vec<Value>> = catalog
         .catalog()
         .rows
         .iter()
+        .copied()
+        .filter(built_in_kept)
         .map(|row| row.iter().map(value).collect())
         .collect();
     match catalog {
@@ -194,12 +337,15 @@ fn rows(catalog: PgCatalog, conn: &Arc<Connection>) -> Result<Vec<Vec<Value>>> {
         | PgCatalog::Inherits => {}
         PgCatalog::Class => {
             for table in user_tables(conn)? {
-                rows.push(class_row(&table)?);
+                let row = class_row(&table)?;
+                if derived_kept(&row) {
+                    rows.push(row);
+                }
             }
         }
         PgCatalog::Attribute => {
             for table in user_tables(conn)? {
-                rows.extend(attribute_rows(&table)?);
+                rows.extend(attribute_rows(&table)?.into_iter().filter(derived_kept));
             }
         }
     }
@@ -399,4 +545,229 @@ fn attribute_rows(t: &UserTable) -> Result<Vec<Vec<Value>>> {
         }));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PgCatalog, PgCatalogCursor, PgCatalogTable, Probe};
+    use crate::dialect::postgres::PostgresDialect;
+    use crate::sync::Arc;
+    use crate::vdbe::insn::Insn;
+    use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
+    use crate::{ConnectOpts, Connection, Database, PlatformIO, Value, IO};
+    use amphora_engine_ext::{ConstraintInfo, ConstraintOp};
+    use amphora_pg_catalog::data::{PG_ATTRIBUTE, PG_CLASS, PG_NAMESPACE};
+
+    fn open(dir: &tempfile::TempDir) -> Arc<Connection> {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let path = dir.path().join("catalog.db");
+        let db = Database::open_file(io, path.to_str().unwrap(), Arc::new(PostgresDialect::new()))
+            .unwrap();
+        db.connect(ConnectOpts::new()).unwrap()
+    }
+
+    fn eq(column: &str, catalog: &amphora_pg_catalog::Catalog, usable: bool) -> ConstraintInfo {
+        ConstraintInfo {
+            column_index: u32::try_from(catalog.column(column).unwrap()).unwrap(),
+            op: ConstraintOp::Eq,
+            usable,
+            index: 0,
+        }
+    }
+
+    fn query(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+        conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+    }
+
+    /// The `idx_num` the statement for `sql` hands its one `pg_catalog` scan.
+    fn scan_of(conn: &Arc<Connection>, sql: &str) -> Probe {
+        let stmt = conn.prepare(sql).unwrap();
+        let nums: Vec<usize> = stmt
+            .program
+            .prepared
+            .insns
+            .iter()
+            .filter_map(|(insn, _)| match insn {
+                Insn::VFilter { idx_num, .. } => Some(*idx_num),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nums.len(), 1, "{sql}: one catalog scan, got {nums:?}");
+        Probe::from_idx_num(i32::try_from(nums[0]).unwrap()).unwrap()
+    }
+
+    /// Do: plan equalities and other constraints on `pg_class`, `pg_namespace` and
+    /// `pg_attribute`. Expect: only a usable `=` on `oid`, `relname` or `nspname` is handed to
+    /// the scan (argument 1, still tested by the statement), estimated at the rows the unique
+    /// catalog index allows; anything else scans every row (goal PG, docs/design/postgres.md section 9).
+    #[test]
+    fn pg_catalog_best_index_hands_unique_key_equalities_to_the_scan() {
+        let class = PgCatalogTable::new(PgCatalog::Class);
+        let relname = PG_CLASS.column("relname").unwrap();
+        let constraints = [
+            ConstraintInfo {
+                op: ConstraintOp::Gt,
+                ..eq("oid", &PG_CLASS, true)
+            },
+            eq("relkind", &PG_CLASS, true),
+            eq("relname", &PG_CLASS, false),
+            eq("relname", &PG_CLASS, true),
+        ];
+        let info = class.best_index(&constraints, &[]).unwrap();
+        let handed: Vec<_> = info
+            .constraint_usages
+            .iter()
+            .map(|u| (u.argv_index, u.omit))
+            .collect();
+        assert_eq!(
+            handed,
+            vec![
+                (None, false),
+                (None, false),
+                (None, false),
+                (Some(1), false)
+            ]
+        );
+        assert_eq!(
+            Probe::from_idx_num(info.idx_num).unwrap(),
+            Probe::Equal { column: relname }
+        );
+        assert_eq!(
+            usize::try_from(info.estimated_rows).unwrap(),
+            PG_NAMESPACE.rows.len()
+        );
+        assert!(PG_NAMESPACE.rows.len() < PG_CLASS.rows.len());
+
+        let namespace = PgCatalogTable::new(PgCatalog::Namespace);
+        for column in ["oid", "nspname"] {
+            let info = namespace
+                .best_index(&[eq(column, &PG_NAMESPACE, true)], &[])
+                .unwrap();
+            assert_eq!(
+                Probe::from_idx_num(info.idx_num).unwrap(),
+                Probe::Equal {
+                    column: PG_NAMESPACE.column(column).unwrap()
+                },
+                "{column}"
+            );
+            assert_eq!(info.estimated_rows, 1, "{column}");
+            assert_eq!(info.constraint_usages[0].argv_index, Some(1), "{column}");
+        }
+
+        let attribute = PgCatalogTable::new(PgCatalog::Attribute);
+        let info = attribute
+            .best_index(&[eq("attrelid", &PG_ATTRIBUTE, true)], &[])
+            .unwrap();
+        assert_eq!(Probe::from_idx_num(info.idx_num).unwrap(), Probe::Scan);
+        assert_eq!(info.constraint_usages[0].argv_index, None);
+        assert_eq!(
+            usize::try_from(info.estimated_rows).unwrap(),
+            PG_ATTRIBUTE.rows.len()
+        );
+    }
+
+    /// Do: look `pg_class` up by `relname` and `oid` through the scan, and through SQL. Expect:
+    /// the scan reads only the rows that may match (one, not every built-in row and the user's),
+    /// keeps every row where its comparison could differ from the statement's (an integer
+    /// against a name, text against an `oid`, case and trailing spaces), and SQL returns
+    /// PostgreSQL's own rows: `pg_class` 1259 in `pg_catalog` (11), `public` 2200, `int4` 23
+    /// (src/include/catalog/pg_class.h, pg_namespace.dat, pg_type.dat) (goal PG, docs/design/postgres.md section 9).
+    #[test]
+    fn pg_catalog_equality_lookups_read_only_matching_rows_and_return_postgres_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir);
+        conn.execute("CREATE TABLE accounts (aid int4 PRIMARY KEY, abalance int4)")
+            .unwrap();
+        let relname = PG_CLASS.column("relname").unwrap();
+        let oid = PG_CLASS.column("oid").unwrap();
+        let scan = |column: Option<usize>, arg: Option<Value>| {
+            let mut cursor = PgCatalogCursor {
+                conn: conn.clone(),
+                catalog: PgCatalog::Class,
+                rows: Vec::new(),
+                index: 0,
+            };
+            let probe = column.map_or(Probe::Scan, |column| Probe::Equal { column });
+            let args: Vec<Value> = arg.into_iter().collect();
+            cursor
+                .filter(&args, None, probe.idx_num().unwrap())
+                .unwrap();
+            cursor.rows
+        };
+        let every = PG_CLASS.rows.len() + 1;
+        assert_eq!(scan(None, None).len(), every);
+        let found = scan(Some(relname), Some(Value::build_text("pg_class")));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0][oid], Value::from_i64(1259));
+        let user = scan(Some(relname), Some(Value::build_text("accounts")));
+        assert_eq!(user.len(), 1);
+        assert_eq!(user[0][relname], Value::build_text("accounts"));
+        assert_eq!(scan(Some(oid), Some(Value::from_i64(1259))).len(), 1);
+        assert_eq!(
+            scan(Some(relname), Some(Value::build_text("PG_CLASS  "))).len(),
+            1
+        );
+        assert_eq!(
+            scan(Some(relname), Some(Value::from_i64(1259))).len(),
+            every
+        );
+        assert_eq!(
+            scan(Some(oid), Some(Value::build_text("1259"))).len(),
+            every
+        );
+        assert!(scan(Some(relname), Some(Value::build_text("no_such_table"))).is_empty());
+
+        let pushed =
+            "SELECT oid, relname, relnamespace, relkind FROM pg_class WHERE relname = 'pg_class'";
+        assert_eq!(scan_of(&conn, pushed), Probe::Equal { column: relname });
+        assert_eq!(
+            query(&conn, pushed),
+            vec![vec![
+                Value::from_i64(1259),
+                Value::build_text("pg_class"),
+                Value::from_i64(11),
+                Value::build_text("r"),
+            ]]
+        );
+        assert_eq!(
+            query(
+                &conn,
+                "SELECT oid, nspname FROM pg_namespace WHERE nspname = 'public'"
+            ),
+            vec![vec![Value::from_i64(2200), Value::build_text("public")]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT nspname FROM pg_namespace WHERE oid = 11"),
+            vec![vec![Value::build_text("pg_catalog")]]
+        );
+        assert_eq!(
+            query(&conn, "SELECT typname FROM pg_type WHERE oid = 23"),
+            vec![vec![Value::build_text("int4")]]
+        );
+        assert!(query(
+            &conn,
+            "SELECT relname FROM pg_class WHERE relname = 'PG_CLASS'"
+        )
+        .is_empty());
+        let by_name = query(
+            &conn,
+            "SELECT oid, relnatts FROM pg_class WHERE relname = 'accounts'",
+        );
+        let unpushed = "SELECT oid, relnatts FROM pg_class WHERE relname || '' = 'accounts'";
+        assert_eq!(scan_of(&conn, unpushed), Probe::Scan);
+        assert_eq!(by_name, query(&conn, unpushed));
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0][1], Value::from_i64(2));
+        let by_oid = format!("SELECT relname FROM pg_class WHERE oid = {}", {
+            match &by_name[0][0] {
+                Value::Numeric(crate::Numeric::Integer(i)) => *i,
+                other => panic!("an oid {other:?}"),
+            }
+        });
+        assert_eq!(scan_of(&conn, &by_oid), Probe::Equal { column: oid });
+        assert_eq!(
+            query(&conn, &by_oid),
+            vec![vec![Value::build_text("accounts")]]
+        );
+    }
 }
