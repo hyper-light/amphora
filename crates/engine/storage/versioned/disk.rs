@@ -210,7 +210,7 @@ pub trait Disk: Send + Sync {
 }
 
 /// Host OS virtual-memory page alignment (at least [`PAGE_SIZE`]), zero picked constants.
-fn os_page_align() -> usize {
+pub(crate) fn os_page_align() -> usize {
     memory::os_page_size().unwrap_or(PAGE_SIZE).max(PAGE_SIZE)
 }
 
@@ -765,7 +765,7 @@ impl RingChannel {
                 .map_err(LimboError::from)?,
         };
         if let Err(err) = self.exec_write_with_barrier(local_idx, offset, data, hint, barrier) {
-            self.file_state(local_idx)?.record_write_sync_failed();
+            self.file_state(local_idx)?.record_write_sync_failed(end);
             return Err(err);
         }
         let state = self.file_state(local_idx)?;
@@ -823,7 +823,7 @@ impl RingChannel {
             self.sync_only(local_idx, hint, barrier)
         })();
         if let Err(err) = res {
-            self.file_state(local_idx)?.record_write_sync_failed();
+            self.file_state(local_idx)?.record_write_sync_failed(end);
             return Err(err);
         }
         let state = self.file_state(local_idx)?;
@@ -927,7 +927,8 @@ impl RingChannel {
             .file_state(local_idx)?
             .plan_full_metadata_barrier(final_len);
         if let Err(err) = self.sync_only(local_idx, hint, BarrierKind::FullMetadata) {
-            self.file_state(local_idx)?.record_write_sync_failed();
+            self.file_state(local_idx)?
+                .record_write_sync_failed(final_len);
             return Err(err);
         }
         self.file_state(local_idx)?
@@ -2529,7 +2530,7 @@ impl Simulated {
         ) {
             Ok(out) => out,
             Err(err) => {
-                state.file_state(idx)?.record_write_sync_failed();
+                state.file_state(idx)?.record_write_sync_failed(end);
                 return Err(err);
             }
         };
@@ -2716,7 +2717,7 @@ impl Disk for Simulated {
                 hint,
                 step_barrier,
             ) {
-                state.file_state(idx)?.record_write_sync_failed();
+                state.file_state(idx)?.record_write_sync_failed(end);
                 return Err(err);
             }
             let len = u64::try_from(slice.len()).map_err(|_| LimboError::IntegerOverflow)?;
@@ -2807,7 +2808,7 @@ impl Disk for Simulated {
             file.stream_hint(),
             Some(BarrierKind::FullMetadata),
         ) {
-            state.file_state(idx)?.record_write_sync_failed();
+            state.file_state(idx)?.record_write_sync_failed(final_len);
             return Err(err);
         }
         state
