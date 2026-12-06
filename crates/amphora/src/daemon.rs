@@ -7,8 +7,13 @@
 //! `/readyz` on one shared `hyper-rt` multi-shard runtime and shared process memory budget.
 //!
 //! Storage & dialect separation (`s0_3_2_a_second_dialect_on_an_open_database_is_refused`):
-//! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C`, `AF_UNIX` local owner handoff,
-//!   Records, embedded `Database::open`, and Raft replication (`ClusterMode::Replicated`).
+//! - `<data_dir>/state.db` (`SqliteDialect`) backs native `Q`/`C` and `AF_UNIX` local owner
+//!   handoff, on one of two engines ([`DaemonStorage`]). [`Daemon::start`] opens it on the store's
+//!   [`Database`] (Records, embedded `Database::open`, Raft replication). [`Daemon::start_versioned`]
+//!   opens a standalone node's on the versioned engine ([`SqliteVersionedDb`], `state.db` +
+//!   `state.db-versioned/`), one [`Session`] per `Q` connection on the shard that accepted it.
+//!   `amphora start` serves the store unless asked `--sqlite-engine versioned` (for a new folder)
+//!   or the folder's `state.db` is already on the versioned storage.
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
 //!   [`Committer`] + [`Coalescer`] stack (the exact same code path as `amphora postgres`), and is
@@ -79,9 +84,12 @@ use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
-    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PeerQueue, RECORDS,
-    SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
-    SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
+    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PeerQueue, PreparedSql,
+    RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
+    SqlPipe, SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
+};
+use crate::sqlite_wire::{
+    FrameReader, FrameWriter, Next, Op, ROWS_MAX, Session, SqliteVersionedDb,
 };
 
 const TARGET: &str = "amphora.daemon";
@@ -113,6 +121,12 @@ pub enum DaemonStartError {
         "refusing to bind PostgreSQL listener on non-loopback address {addr} without --roles credentials"
     )]
     NonLoopbackPostgresWithoutRoles { addr: SocketAddr },
+    /// [`Daemon::start_versioned`] asked for a node that is not [`ClusterMode::SingleVoterLocal`]:
+    /// a replicated group's state is the store's, and its SQL runs on the group's writer.
+    #[error(
+        "the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"
+    )]
+    VersionedRequiresStandalone,
 }
 
 /// Default PG role name for zero-config loopback `amphora start`.
@@ -241,6 +255,9 @@ pub struct ServerSpec {
     /// Whether to install OS signal handlers (`SIGTERM`/`SIGINT`/`SIGHUP` on Unix; Ctrl-C/Close/
     /// Shutdown on Windows) inside the event loop.
     pub install_signals: bool,
+    /// The memory budget this daemon's connections (their frames, sessions and decoded requests)
+    /// and its versioned `state.db` charge; `None`: the process's ([`crate::memory::process`]).
+    pub budget: Option<Arc<Budget>>,
 }
 
 impl ServerSpec {
@@ -264,7 +281,12 @@ impl ServerSpec {
             deadline: Duration::from_secs(10),
             cores: None,
             install_signals: true,
+            budget: None,
         }
+    }
+
+    fn memory(&self) -> Arc<Budget> {
+        self.budget.clone().unwrap_or_else(crate::memory::process)
     }
 }
 
@@ -485,7 +507,7 @@ impl SessionGate {
             self.metrics.connection_refused(RefusalReason::Full);
             return Err(refused);
         }
-        let mem_charge = match self.budget.take(Use::Sessions, session_bytes()) {
+        let mem_charge = match self.budget.try_take(Use::Sessions, session_bytes()) {
             Ok(charge) => charge,
             Err(_) => {
                 if let Some(core) = self.cores.get(idx) {
@@ -853,15 +875,7 @@ impl AsyncStream {
     }
 
     async fn read_exact(&mut self, dst: &mut [u8]) -> anyhow::Result<bool> {
-        let mut filled = 0usize;
-        while filled < dst.len() {
-            let n = self.read(dst.get_mut(filled..).unwrap_or_default()).await?;
-            if n == 0 {
-                return Ok(false);
-            }
-            filled = filled.saturating_add(n);
-        }
-        Ok(true)
+        fill(self, dst).await
     }
 
     async fn write_all(&mut self, data: &[u8]) -> anyhow::Result<()> {
@@ -1122,8 +1136,26 @@ impl DaemonLock {
 // Unified native `Q`/`C`/`R`/`H` + local owner async handlers
 // -----------------------------------------------------------------------------
 
+/// What a daemon's native `Q`/`C` and local owner socket serve `<data_dir>/state.db` on.
+enum DaemonStorage {
+    /// The store's [`Database`]: records, its SQL on the group's writer, and Raft replication.
+    Records(Arc<Database>),
+    /// A standalone node's [`SqliteVersionedDb`]: each `Q` connection a [`Session`] on the shard
+    /// that accepted it, with no writer thread, reader pool or worker hop between them.
+    Sqlite(Arc<SqliteVersionedDb>),
+}
+
+impl DaemonStorage {
+    fn replica(&self) -> Option<ReplicaHandle> {
+        match self {
+            Self::Records(db) => db.replica(),
+            Self::Sqlite(_) => None,
+        }
+    }
+}
+
 struct DaemonContext {
-    db: Arc<Database>,
+    storage: DaemonStorage,
     pg_runtime: Option<PgRuntime>,
     pool: Arc<DbExecutorPool>,
     gate: Arc<SessionGate>,
@@ -1274,15 +1306,51 @@ fn keyed_hmac(secret: &[u8]) -> anyhow::Result<Hmac<Sha256>> {
     <Hmac<Sha256> as Mac>::new_from_slice(secret).map_err(|e| anyhow!("HMAC key: {e}"))
 }
 
-async fn read_u32_frame(stream: &mut AsyncStream, max: usize) -> anyhow::Result<Option<Vec<u8>>> {
+/// What frames are read from: a whole stream, or a local socket's read side while its write side
+/// sends (`LocalOwnerClient`'s pipeline).
+trait ReadBytes {
+    async fn read_bytes(&mut self, dst: &mut [u8]) -> anyhow::Result<usize>;
+}
+
+impl ReadBytes for AsyncStream {
+    async fn read_bytes(&mut self, dst: &mut [u8]) -> anyhow::Result<usize> {
+        self.read(dst).await
+    }
+}
+
+impl ReadBytes for &LocalStream {
+    async fn read_bytes(&mut self, dst: &mut [u8]) -> anyhow::Result<usize> {
+        self.read(dst).await.map_err(|e| anyhow!("local read: {e}"))
+    }
+}
+
+/// `dst` filled from `source`: `false` when it ended first.
+async fn fill(source: &mut impl ReadBytes, dst: &mut [u8]) -> anyhow::Result<bool> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let n = source
+            .read_bytes(dst.get_mut(filled..).unwrap_or_default())
+            .await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        filled = filled.saturating_add(n);
+    }
+    Ok(true)
+}
+
+async fn read_u32_frame(
+    stream: &mut impl ReadBytes,
+    max: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    if !stream.read_exact(&mut len_buf).await? {
+    if !fill(stream, &mut len_buf).await? {
         return Ok(None);
     }
     let len = usize::try_from(u32::from_le_bytes(len_buf))?;
     amphora_api::bound("native frame", len, max)?;
     let mut payload = vec![0u8; len];
-    if !stream.read_exact(&mut payload).await? {
+    if !fill(stream, &mut payload).await? {
         bail!("connection ended inside frame");
     }
     Ok(Some(payload))
@@ -1330,11 +1398,14 @@ async fn read_crlf_line(
     }
 }
 
+/// `statements`' tables, their rows together held to the API's result bound (`RESULT_MAX`, as
+/// `crate::sql::row_bytes` counts them): past it, refused `TooLarge`.
 fn run_native_sql_tables(
     conn: &crate::sql::Connection<'_>,
     statements: Vec<Statement>,
 ) -> anyhow::Result<Vec<Table>> {
     let mut out = Vec::with_capacity(statements.len());
+    let mut answered = 0usize;
     for (idx, stmt) in statements.into_iter().enumerate() {
         let map_err = |e: crate::sql::Error| -> anyhow::Error {
             match e {
@@ -1349,6 +1420,10 @@ fn run_native_sql_tables(
         let mut prepared = conn.prepare(&stmt.sql).map_err(map_err)?;
         prepared
             .each(stmt.params, |vals| {
+                answered =
+                    answered.saturating_add(crate::sql::row_bytes(&vals).unwrap_or(usize::MAX));
+                amphora_api::bound("a SQL answer", answered, amphora_api::RESULT_MAX)
+                    .map_err(crate::sql::Error::Refusal)?;
                 rows.push(vals);
                 Ok(true)
             })
@@ -1364,66 +1439,532 @@ fn run_native_sql_tables(
     Ok(out)
 }
 
+/// The engine a `Q` connection's requests run on.
+enum SqlEngine {
+    /// The store's: each request compiled from its SQL, the connection's prepared statements kept
+    /// as their SQL.
+    Records(PreparedSql),
+    /// The connection's own session, or why it could not be opened (sent for every request).
+    Sqlite(Result<Session, Refusal>),
+}
+
+impl SqlEngine {
+    fn for_connection(ctx: &DaemonContext) -> Self {
+        match &ctx.storage {
+            DaemonStorage::Records(_) => Self::Records(PreparedSql::default()),
+            DaemonStorage::Sqlite(db) => Self::Sqlite(Session::new(db, Arc::clone(&ctx.budget))),
+        }
+    }
+
+    /// Taken before a request: what [`Self::fence`] compares against.
+    fn mark(&self) -> u64 {
+        match self {
+            Self::Sqlite(Ok(session)) => session.mark(),
+            Self::Records(_) | Self::Sqlite(Err(_)) => 0,
+        }
+    }
+
+    /// The commit a request's answer waits on before it may be sent. The store answers a write
+    /// once it is durable, so none of its answers waits.
+    fn fence(&self, mark: u64) -> Option<u64> {
+        match self {
+            Self::Sqlite(Ok(session)) => session.fence(mark),
+            Self::Records(_) | Self::Sqlite(Err(_)) => None,
+        }
+    }
+
+    /// The first answer held on a commit's durability: the flush starts now, while the requests
+    /// behind it run, rather than once the connection waits on it.
+    fn first_held(&self) {
+        if let Self::Sqlite(Ok(session)) = self {
+            session.kick_flusher();
+        }
+    }
+
+    /// The newest commit durable: every answer fenced on one at or below it may be sent.
+    fn durable(&self) -> u64 {
+        match self {
+            Self::Sqlite(Ok(session)) => session.durable(),
+            Self::Records(_) | Self::Sqlite(Err(_)) => u64::MAX,
+        }
+    }
+
+    /// Ready once commit `ts` is durable, or with the refusal its answers get instead.
+    async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
+        match self {
+            Self::Sqlite(Ok(session)) => session.durable_through(ts).await,
+            Self::Records(_) | Self::Sqlite(Err(_)) => Ok(()),
+        }
+    }
+
+    /// `sql` prepared for this connection: its id and columns.
+    async fn prepare(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        sql: String,
+    ) -> Result<(u32, Vec<String>), Refusal> {
+        match self {
+            Self::Records(prepared) => {
+                crate::sql::validate(&sql, false).map_err(crate::serve::sql_refusal)?;
+                let columns = if crate::sql::selects(&sql).map_err(crate::serve::sql_refusal)? {
+                    native_columns(ctx, sql.clone()).await?
+                } else {
+                    Vec::new()
+                };
+                crate::serve::columns_fit(&columns)?;
+                let id = prepared.hold(&ctx.budget, sql)?;
+                Ok((id, columns))
+            }
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => session.prepare(&sql),
+        }
+    }
+
+    fn close(&mut self, id: u32) -> Result<(), Refusal> {
+        match self {
+            Self::Records(prepared) => prepared.close(id),
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => session.close(id),
+        }
+    }
+
+    /// Prepared read `id`'s answer encoded into `writer` as its rows are stepped: `false`,
+    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]). The
+    /// session stops it at the request deadline itself: its future is never dropped part way.
+    async fn read_into(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        id: u32,
+        params: &[Value],
+        writer: &mut FrameWriter,
+    ) -> Result<bool, Refusal> {
+        let Self::Sqlite(Ok(session)) = self else {
+            return Ok(false);
+        };
+        let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+        let until = Instant::now()
+            .checked_add(ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        session.read_into(id, params, writer, until).await
+    }
+
+    /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`. A session
+    /// stops each at the request deadline itself ([`Session::write`]): its future is never
+    /// dropped part way.
+    async fn answer(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        request: SqlRequest,
+    ) -> Result<Vec<Table>, Refusal> {
+        match self {
+            Self::Records(prepared) => match prepared.resolve(request)? {
+                SqlRequest::Write(statements) => execute_native_async(ctx, true, statements).await,
+                SqlRequest::Read(statement) => {
+                    execute_native_async(ctx, false, vec![statement]).await
+                }
+                _ => Err(amphora_api::invalid(
+                    "SQL request",
+                    "not a request of statements",
+                )),
+            },
+            Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
+            Self::Sqlite(Ok(session)) => {
+                let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+                let until = Instant::now()
+                    .checked_add(ctx.deadline)
+                    .unwrap_or_else(Instant::now);
+                match request {
+                    SqlRequest::Write(statements) => session.write(&statements, until).await,
+                    SqlRequest::ExecWrite { id, params } => {
+                        session.write(&[(id, params)], until).await
+                    }
+                    SqlRequest::ExecWriteTx { ops } => session.write(&ops, until).await,
+                    SqlRequest::Read(statement) => session
+                        .read(Op::Sql(&statement), until)
+                        .await
+                        .map(|t| vec![t]),
+                    SqlRequest::ExecRead { id, params } => session
+                        .read(Op::Prepared(id, &params), until)
+                        .await
+                        .map(|t| vec![t]),
+                    _ => Err(amphora_api::invalid(
+                        "SQL request",
+                        "not a request of statements",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// `sql`'s columns' names on the store, read on its reader pool.
+async fn native_columns(ctx: &Arc<DaemonContext>, sql: String) -> Result<Vec<String>, Refusal> {
+    let DaemonStorage::Records(db) = &ctx.storage else {
+        return Err(Refusal::Unavailable(
+            "this daemon's SQL runs on its connections' sessions".to_owned(),
+        ));
+    };
+    let guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
+    let db = Arc::clone(db);
+    let deadline = ctx.deadline;
+    let rx = ctx
+        .pool
+        .run_async(move || {
+            let _guard = guard;
+            let until = Instant::now()
+                .checked_add(deadline)
+                .unwrap_or_else(Instant::now);
+            db.query(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
+                c.column_names(&sql)
+                    .map_err(|e| anyhow::Error::from(crate::serve::sql_refusal(e)))
+            })
+        })
+        .map_err(Refusal::from)?;
+    match rx.await {
+        Ok(res) => res,
+        Err(_) => Err(Refusal::Unavailable("database worker closed".to_owned())),
+    }
+}
+
+/// Serves one `Q` connection, its requests pipelined: every whole request buffered is run and
+/// answered into one buffer before the connection writes, and those answers leave in one write.
+/// A request runs behind a write whose commit is not yet durable, but its answer waits behind the
+/// write's ([`FrameWriter`]'s fences), so no answer is sent before a commit it may show is durable
+/// nor before an answer asked earlier. While answers wait and no request is buffered, the
+/// connection waits on the commit's durability, then sends what it made sendable in one write;
+/// past the request deadline, or once a flush fails, every held answer is refused (`Timeout`,
+/// `UnknownOutcome`: its write may have committed) and the connection ends.
 async fn run_native_q_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
     protocol: Protocol,
     refused_admission: Option<Refused>,
 ) -> anyhow::Result<()> {
+    if let Some(refused) = refused_admission {
+        return refuse_admission(stream, ctx, refused).await;
+    }
     let mut agreed: Option<u32> = None;
-    while let Some(bytes) = read_u32_frame(stream, amphora_api::REQUEST_MAX).await? {
-        if let Some(refused) = &refused_admission {
-            let answer =
-                postcard::to_allocvec(&SqlAnswer::Refused(Refusal::from(refused.clone())))?;
-            write_u32_frame(stream, &answer).await?;
+    let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&ctx.budget));
+    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
+    let mut engine = SqlEngine::for_connection(ctx);
+    let mut ended = false;
+    // Held from a batch's first request until its last answer has left, so a graceful shutdown
+    // waits for answers held on their commit's durability. Taken where it can be: once the
+    // daemon stops admitting work, each request's own guard refuses it.
+    let mut batch: Option<InFlightGuard> = None;
+    // When the frame being read must be whole: the request deadline from the read that left it
+    // part read, so a client can't hold a frame's buffer by sending it slowly.
+    let mut frame_deadline: Option<Instant> = None;
+    loop {
+        let mut drained = false;
+        while !writer.full() {
+            if ended {
+                drained = true;
+                break;
+            }
+            let range = match reader.next() {
+                Ok(Next::Frame(range)) => {
+                    frame_deadline = None;
+                    range
+                }
+                Ok(Next::More) => {
+                    drained = true;
+                    break;
+                }
+                Err(refusal) => {
+                    // Nothing past a frame refused can be read: it is answered behind every
+                    // answer before it, and the connection ends once they have all left.
+                    let at = writer.len();
+                    writer.push_refusal(refusal)?;
+                    writer.answered(at, None);
+                    ended = true;
+                    drained = true;
+                    break;
+                }
+            };
+            if batch.is_none() {
+                batch = ctx.lifecycle.enter_in_flight().ok();
+            }
+            let at = writer.len();
+            let mark = engine.mark();
+            answer_frame(
+                &mut engine,
+                ctx,
+                protocol,
+                &mut agreed,
+                &mut writer,
+                reader.payload(range),
+            )
+            .await?;
+            let fence = engine.fence(mark);
+            if fence.is_some() && writer.waiting_on().is_none() {
+                engine.first_held();
+            }
+            writer.answered(at, fence);
+        }
+        let ready = writer.ready(engine.durable());
+        if ready > 0 {
+            send(stream, ctx, writer.bytes().get(..ready).unwrap_or_default()).await?;
+            writer.sent(ready);
+        }
+        if let Some(ts) = writer.waiting_on() {
+            let durable = with_deadline(ctx.deadline, engine.durable_through(ts))
+                .await
+                .unwrap_or(Err(Refusal::Timeout));
+            if let Err(refusal) = durable {
+                writer.refuse_held(&refusal)?;
+                send(stream, ctx, writer.bytes()).await?;
+                return Ok(());
+            }
+            continue;
+        }
+        if !drained {
+            // The writer filled before every buffered request ran: run the rest before reading.
+            continue;
+        }
+        batch = None;
+        if ended {
             return Ok(());
         }
-        let request = match postcard::from_bytes::<SqlRequest>(&bytes) {
-            Ok(req) => req,
-            Err(err) => {
-                let refusal = amphora_api::invalid("SQL request", &err.to_string());
-                let frame = postcard::to_allocvec(&SqlAnswer::Refused(refusal))?;
-                write_u32_frame(stream, &frame).await?;
-                continue;
+        // Between frames a connection may idle.
+        if reader.holds_partial() {
+            frame_deadline.get_or_insert_with(|| {
+                Instant::now()
+                    .checked_add(ctx.deadline)
+                    .unwrap_or_else(Instant::now)
+            });
+        } else {
+            frame_deadline = None;
+        }
+        let room = match reader.room() {
+            Ok(room) => room,
+            Err(refusal) => {
+                writer.push_refusal(refusal)?;
+                return send(stream, ctx, writer.bytes()).await;
             }
         };
-        let answer_frames: Vec<Vec<u8>> = match request {
-            SqlRequest::Hello { oldest, newest } => {
-                let both = newest.min(SQL_VERSION);
-                if both < oldest.max(SQL_VERSION_MIN) {
-                    let refusal = amphora_api::invalid(
-                        "SQL versions",
-                        &format!(
-                            "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
-                        ),
-                    );
-                    vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]
-                } else {
-                    agreed = Some(both);
-                    vec![postcard::to_allocvec(&SqlAnswer::Agreed(both))?]
+        let room_len = room.len();
+        let read = match frame_deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ensure!(
+                    !left.is_zero(),
+                    "reading a request: past the request deadline"
+                );
+                with_deadline(left, stream.read(room))
+                    .await
+                    .ok_or_else(|| anyhow!("reading a request: past the request deadline"))??
+            }
+            None => stream.read(room).await?,
+        };
+        reader.filled(room_len, read);
+        if read == 0 {
+            ensure!(!reader.holds_partial(), "connection ended inside frame");
+            ended = true;
+        }
+    }
+}
+
+/// A connection refused admission: answered with its refusal once the client's `Hello` (no more
+/// than one takes) is read, or the request deadline passes, so the client reads the refusal rather
+/// than a reset (a TCP socket closed with bytes unread is reset, RFC 1122 §4.2.2.13); then ended.
+/// It opens no session, and reading the `Hello` takes nothing from the memory budget, whatever
+/// room it has left.
+async fn refuse_admission(
+    stream: &mut AsyncStream,
+    ctx: &Arc<DaemonContext>,
+    refused: Refused,
+) -> anyhow::Result<()> {
+    match with_deadline(ctx.deadline, drain_hello(stream)).await {
+        Some(Ok(false)) => return Ok(()),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(true)) | None => {}
+    }
+    let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
+    writer.push_refusal(Refusal::from(refused))?;
+    send(stream, ctx, writer.bytes()).await
+}
+
+/// Reads one frame no longer than a `Hello` and drops it, through a buffer on the stack: `false`
+/// if the client ended the connection first. Of a longer frame only its length is read.
+async fn drain_hello(stream: &mut AsyncStream) -> anyhow::Result<bool> {
+    let mut chunk = [0u8; 4];
+    if !stream.read_exact(&mut chunk).await? {
+        return Ok(false);
+    }
+    let mut left = usize::try_from(u32::from_le_bytes(chunk)).unwrap_or(usize::MAX);
+    if left > hello_bound()? {
+        return Ok(true);
+    }
+    let size = chunk.len();
+    while let Some(room) = chunk
+        .get_mut(..left.min(size))
+        .filter(|room| !room.is_empty())
+    {
+        let read = stream.read(room).await?;
+        if read == 0 {
+            return Ok(false);
+        }
+        left = left.saturating_sub(read);
+    }
+    Ok(true)
+}
+
+/// The most bytes a `Hello` takes as a frame's payload: postcard's varints at their widest.
+fn hello_bound() -> anyhow::Result<usize> {
+    Ok(postcard::serialize_with_flavor::<
+        _,
+        postcard::ser_flavors::Size,
+        usize,
+    >(
+        &SqlRequest::Hello {
+            oldest: u32::MAX,
+            newest: u32::MAX,
+        },
+        postcard::ser_flavors::Size::default(),
+    )?)
+}
+
+/// `bytes` written whole on `stream` within the request deadline: a client that stops reading its
+/// answers ends its connection then, rather than hold its shard's task.
+async fn send(stream: &mut AsyncStream, ctx: &DaemonContext, bytes: &[u8]) -> anyhow::Result<()> {
+    with_deadline(ctx.deadline, stream.write_all(bytes))
+        .await
+        .unwrap_or_else(|| Err(anyhow!("writing answers: past the request deadline")))
+}
+
+/// One request's answer, encoded into `writer`.
+async fn answer_frame(
+    engine: &mut SqlEngine,
+    ctx: &Arc<DaemonContext>,
+    protocol: Protocol,
+    agreed: &mut Option<u32>,
+    writer: &mut FrameWriter,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let request = match postcard::from_bytes::<SqlRequest>(payload) {
+        Ok(request) => request,
+        Err(err) => {
+            let refusal = amphora_api::invalid("SQL request", &err.to_string());
+            writer.push_refusal(refusal)?;
+            return Ok(());
+        }
+    };
+    let (request, version) = match (request, *agreed) {
+        (SqlRequest::Hello { .. }, Some(_)) => {
+            let refusal = amphora_api::invalid("SQL request", "Hello asked twice: versions agreed");
+            writer.push_refusal(refusal)?;
+            return Ok(());
+        }
+        (SqlRequest::Hello { oldest, newest }, None) => {
+            let both = newest.min(SQL_VERSION);
+            if both < oldest.max(SQL_VERSION_MIN) {
+                let refusal = amphora_api::invalid(
+                    "SQL versions",
+                    &format!(
+                        "client speaks {oldest}..={newest}, server speaks {SQL_VERSION_MIN}..={SQL_VERSION}"
+                    ),
+                );
+                writer.push_refusal(refusal)?;
+            } else {
+                match writer.push(&SqlAnswer::Agreed(both)) {
+                    Ok(_) => *agreed = Some(both),
+                    Err(refusal) => writer.push_refusal(refusal)?,
                 }
             }
-            _ if agreed.is_none() => {
-                let refusal = amphora_api::invalid("SQL request", "asked before Hello");
-                vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]
+            return Ok(());
+        }
+        (_, None) => {
+            let refusal = amphora_api::invalid("SQL request", "asked before Hello");
+            writer.push_refusal(refusal)?;
+            return Ok(());
+        }
+        (request, Some(version)) if version < request.version() => {
+            writer.push_refusal(crate::serve::unagreed(&request))?;
+            return Ok(());
+        }
+        (request, Some(version)) => (request, version),
+    };
+    // The decoded request's memory, held until it is answered: taken without waiting, since a
+    // shard's thread must not block.
+    let _decoded = match crate::serve::request_bytes(&request) {
+        Ok(0) => None,
+        Ok(bytes) => match ctx.budget.try_take(Use::Queues, bytes) {
+            Ok(charge) => Some(charge),
+            Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
+        },
+        Err(refusal) => return answer_or_refuse(writer, Err(refusal), version, false),
+    };
+    match request {
+        SqlRequest::Prepare { sql } => {
+            let prepared = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => Err(Refusal::from(refused)),
+                Ok(_guard) => engine.prepare(ctx, sql).await,
+            };
+            match prepared {
+                Ok((id, columns)) => {
+                    // An id the client never learns of is closed, its memory given back.
+                    if let Err(refusal) = writer.push(&SqlAnswer::Prepared { id, columns }) {
+                        writer.push_refusal(engine.close(id).err().unwrap_or(refusal))?;
+                    }
+                }
+                Err(refusal) => writer.push_refusal(refusal)?,
             }
-            SqlRequest::Write(statements) => {
-                let started = Instant::now();
-                let res = execute_native_async(ctx, true, statements).await;
-                ctx.metrics
-                    .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(res, agreed.unwrap_or(SQL_VERSION))?
+        }
+        SqlRequest::ClosePrepared { id } => {
+            let closed = match ctx.lifecycle.enter_in_flight() {
+                Err(refused) => Err(Refusal::from(refused)),
+                Ok(_guard) => engine.close(id),
+            };
+            match closed {
+                Ok(()) => {
+                    // Closed, though the answer saying so can't be held.
+                    if writer.push(&SqlAnswer::Closed).is_err() {
+                        writer.push_refusal(Refusal::UnknownOutcome)?;
+                    }
+                }
+                Err(refusal) => writer.push_refusal(refusal)?,
             }
-            SqlRequest::Read(statement) => {
-                let started = Instant::now();
-                let res = execute_native_async(ctx, false, vec![statement]).await;
-                ctx.metrics
-                    .query_finished(protocol, res.is_ok(), started.elapsed());
-                encode_sql_answer(res, agreed.unwrap_or(SQL_VERSION))?
+        }
+        SqlRequest::ExecRead { id, params } => {
+            let started = Instant::now();
+            match engine.read_into(ctx, id, &params, writer).await {
+                Ok(true) => ctx
+                    .metrics
+                    .query_finished(protocol, true, started.elapsed()),
+                Ok(false) => {
+                    let res = engine
+                        .answer(ctx, SqlRequest::ExecRead { id, params })
+                        .await;
+                    ctx.metrics
+                        .query_finished(protocol, res.is_ok(), started.elapsed());
+                    answer_or_refuse(writer, res, version, false)?;
+                }
+                Err(refusal) => {
+                    ctx.metrics
+                        .query_finished(protocol, false, started.elapsed());
+                    answer_or_refuse(writer, Err(refusal), version, false)?;
+                }
             }
-        };
-        for frame in answer_frames {
-            write_u32_frame(stream, &frame).await?;
+        }
+        request => {
+            let is_write = matches!(
+                request,
+                SqlRequest::Write(_)
+                    | SqlRequest::ExecWrite { .. }
+                    | SqlRequest::ExecWriteTx { .. }
+            );
+            let started = Instant::now();
+            let mark = engine.mark();
+            let res = engine.answer(ctx, request).await;
+            ctx.metrics
+                .query_finished(protocol, res.is_ok(), started.elapsed());
+            // The store answers a write once it is durable, so a write it answered committed.
+            let committed = match &*engine {
+                SqlEngine::Records(_) => is_write && res.is_ok(),
+                SqlEngine::Sqlite(_) => engine.mark() > mark,
+            };
+            answer_or_refuse(writer, res, version, committed)?;
         }
     }
     Ok(())
@@ -1434,8 +1975,13 @@ async fn execute_native_async(
     is_write: bool,
     statements: Vec<Statement>,
 ) -> Result<Vec<Table>, Refusal> {
+    let DaemonStorage::Records(db) = &ctx.storage else {
+        return Err(Refusal::Unavailable(
+            "this daemon's SQL runs on its connections' sessions".to_owned(),
+        ));
+    };
     let guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
-    let db = Arc::clone(&ctx.db);
+    let db = Arc::clone(db);
     let deadline = ctx.deadline;
     let rx = ctx
         .pool
@@ -1461,59 +2007,99 @@ async fn execute_native_async(
     }
 }
 
-fn encode_sql_answer(
+/// One request's answer encoded into `writer`; an answer refused (past its budget's room, or past
+/// the API's result bound for protocol 1) is answered refused instead, nothing of it kept:
+/// [`Refusal::UnknownOutcome`] when the request committed, since its commit stands though its
+/// answer can't be held.
+fn answer_or_refuse(
+    writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
     version: u32,
-) -> anyhow::Result<Vec<Vec<u8>>> {
-    match res {
-        Ok(mut tables) => {
-            let whole = postcard::to_allocvec(&SqlAnswer::Tables(tables.clone()))?;
-            if whole.len() <= amphora_api::RESULT_MAX || version < 2 {
-                if whole.len() > amphora_api::RESULT_MAX {
-                    let refusal = Refusal::TooLarge {
-                        what: "a SQL answer".to_owned(),
-                        size: whole.len(),
-                        limit: amphora_api::RESULT_MAX,
-                    };
-                    return Ok(vec![postcard::to_allocvec(&SqlAnswer::Refused(refusal))?]);
-                }
-                return Ok(vec![whole]);
-            }
-            // Stream oversized answers in bounded `SqlAnswer::Rows` chunks for protocol >= 2.
-            let mut frames = Vec::new();
-            for (stmt_idx, table) in tables.iter_mut().enumerate() {
-                let all_rows = std::mem::take(&mut table.rows);
-                let mut batch = Vec::new();
-                for row in all_rows {
-                    batch.push(row);
-                    let probe = postcard::to_allocvec(&SqlAnswer::Rows {
-                        statement: u32::try_from(stmt_idx).unwrap_or(u32::MAX),
-                        rows: batch.clone(),
-                    })?;
-                    if probe.len() >= amphora_api::RESULT_MAX.checked_div(2).unwrap_or(1) {
-                        frames.push(probe);
-                        batch.clear();
-                    }
-                }
-                if !batch.is_empty() {
-                    frames.push(postcard::to_allocvec(&SqlAnswer::Rows {
-                        statement: u32::try_from(stmt_idx).unwrap_or(u32::MAX),
-                        rows: batch,
-                    })?);
-                }
-            }
-            frames.push(postcard::to_allocvec(&SqlAnswer::Tables(tables))?);
-            Ok(frames)
-        }
+    committed: bool,
+) -> anyhow::Result<()> {
+    let at = writer.len();
+    if let Err(refusal) = encode_sql_answer(writer, res, version) {
+        writer.truncate(at);
+        let refusal = if committed {
+            Refusal::UnknownOutcome
+        } else {
+            refusal
+        };
+        writer.push_refusal(refusal)?;
+    }
+    Ok(())
+}
+
+/// Encodes one answer's frames into `writer`, moving the tables in (never copying them). An
+/// answer past the API's result bound goes, for protocol 2 and later, as `Rows` frames of at most
+/// half that bound each, then its tables without their rows; for protocol 1 it is refused
+/// `TooLarge`, nothing of it kept.
+fn encode_sql_answer(
+    writer: &mut FrameWriter,
+    res: Result<Vec<Table>, Refusal>,
+    version: u32,
+) -> Result<(), Refusal> {
+    let tables = match res {
+        Ok(tables) => tables,
         Err(refusal) => {
             let adapted = if version >= SQL_VERSION_SERIALIZATION {
                 refusal
             } else {
                 refusal.without_serialization()
             };
-            Ok(vec![postcard::to_allocvec(&SqlAnswer::Refused(adapted))?])
+            writer.push_refusal(adapted)?;
+            return Ok(());
+        }
+    };
+    let at = writer.len();
+    let answer = SqlAnswer::Tables(tables);
+    let size = writer.push(&answer)?;
+    if size <= amphora_api::RESULT_MAX {
+        return Ok(());
+    }
+    writer.truncate(at);
+    if version < 2 {
+        return Err(Refusal::TooLarge {
+            what: "a SQL answer".to_owned(),
+            size,
+            limit: amphora_api::RESULT_MAX,
+        });
+    }
+    let SqlAnswer::Tables(mut tables) = answer else {
+        return Err(Refusal::Unavailable(
+            "an answer of tables encoded as another answer".to_owned(),
+        ));
+    };
+    let chunk = amphora_api::RESULT_MAX.checked_div(2).unwrap_or(1);
+    for (stmt_idx, table) in tables.iter_mut().enumerate() {
+        let statement = u32::try_from(stmt_idx)
+            .map_err(|_| amphora_api::invalid("SQL answer", "more than u32 statements"))?;
+        let mut batch = Vec::new();
+        let mut bytes = 0usize;
+        for row in std::mem::take(&mut table.rows) {
+            let size = crate::sql::row_bytes(&row).unwrap_or(usize::MAX);
+            // A frame is sent before the row that would pass its chunk or the rows a client's
+            // decoder takes (`ROWS_MAX`), so no frame passes either bound.
+            if !batch.is_empty() && (bytes.saturating_add(size) > chunk || batch.len() >= ROWS_MAX)
+            {
+                writer.push(&SqlAnswer::Rows {
+                    statement,
+                    rows: std::mem::take(&mut batch),
+                })?;
+                bytes = 0;
+            }
+            bytes = bytes.saturating_add(size);
+            batch.push(row);
+        }
+        if !batch.is_empty() {
+            writer.push(&SqlAnswer::Rows {
+                statement,
+                rows: batch,
+            })?;
         }
     }
+    writer.push(&SqlAnswer::Tables(tables))?;
+    Ok(())
 }
 
 fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<String> {
@@ -1525,7 +2111,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "status" => {
             let ready = ctx.lifecycle.is_ready();
             let state = ctx.lifecycle.state().as_str();
-            if let Some(replica) = ctx.db.replica() {
+            if let Some(replica) = ctx.storage.replica() {
                 let s = replica.status().map_err(|e| anyhow!("{e:?}"))?;
                 let voters = s
                     .voters
@@ -1560,23 +2146,28 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         "exec" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            ctx.db
-                .call(until, AnswerMax::fixed(), move |c| {
-                    c.execute_batch(&sql)?;
-                    Ok(())
-                })
-                .map_err(|e| anyhow!("refused write: {e:?}"))?;
+            match &ctx.storage {
+                DaemonStorage::Records(db) => db
+                    .call(until, AnswerMax::fixed(), move |c| {
+                        c.execute_batch(&sql)?;
+                        Ok(())
+                    })
+                    .map_err(|e| anyhow!("refused write: {e:?}"))?,
+                DaemonStorage::Sqlite(db) => exec_on(db, &sql, until)?,
+            }
             Ok(String::new())
         }
         "count" => {
             let _guard = ctx.lifecycle.enter_in_flight()?;
             let sql = rest.to_owned();
-            let n = ctx
-                .db
-                .query(until, AnswerMax::fixed(), move |c| {
-                    Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
-                })
-                .map_err(|e| anyhow!("refused read: {e:?}"))?;
+            let n = match &ctx.storage {
+                DaemonStorage::Records(db) => db
+                    .query(until, AnswerMax::fixed(), move |c| {
+                        Ok(c.query_row(&sql, [], |r| r.get::<_, i64>(0usize))?)
+                    })
+                    .map_err(|e| anyhow!("refused read: {e:?}"))?,
+                DaemonStorage::Sqlite(db) => count_on(db, &sql, until)?,
+            };
             Ok(n.to_string())
         }
         "reload" => match ctx.reload_tls() {
@@ -1591,7 +2182,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         },
         "leader" => {
             let wait_ms: u64 = rest.trim().parse().context("leader WAIT_MS")?;
-            if let Some(replica) = ctx.db.replica() {
+            if let Some(replica) = ctx.storage.replica() {
                 let wait_until = Instant::now()
                     .checked_add(Duration::from_millis(wait_ms))
                     .unwrap_or_else(Instant::now);
@@ -1606,7 +2197,7 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
         }
         "member" => {
             let replica = ctx
-                .db
+                .storage
                 .replica()
                 .ok_or_else(|| anyhow!("member changes require replicated mode"))?;
             let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -1632,6 +2223,105 @@ fn run_control_command(ctx: &Arc<DaemonContext>, line: &str) -> anyhow::Result<S
             ))
         }
         other => bail!("unknown request {other:?} (status, exec, count, reload, leader, member)"),
+    }
+}
+
+/// The first column of `sql`'s first row, as an integer: the `count` request on a
+/// [`SqliteVersionedDb`], run on a connection of its own and stopped at `until`.
+fn count_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result<i64> {
+    crate::sql::validate_autocommit(sql).map_err(|e| anyhow!("refused read: {e}"))?;
+    ensure!(
+        crate::sql::selects(sql).map_err(|e| anyhow!("refused read: {e}"))?,
+        "refused read: a count runs a SELECT"
+    );
+    let conn = db.connect()?;
+    let mut statement = conn
+        .prepare(sql)
+        .map_err(|e| anyhow!("refused read: {e}"))?;
+    let mut first = None;
+    step_until(&mut statement, "read", until, |statement| {
+        if first.is_none() {
+            first = statement.row().and_then(|row| {
+                row.get_values()
+                    .next()
+                    .and_then(amphora_engine::Value::as_int)
+            });
+        }
+    })?;
+    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
+}
+
+/// `sql`'s statements run as one transaction on a connection of their own, each stopped at
+/// `until`: the `exec` request on a [`SqliteVersionedDb`]. One failing, or `until` passing before
+/// the commit, and none of them stands, as on the store.
+fn exec_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result<()> {
+    crate::sql::validate(sql, true).map_err(|e| anyhow!("refused write: {e}"))?;
+    let conn = db.connect()?;
+    conn.execute("BEGIN")
+        .map_err(|e| anyhow!("refused write: {e}"))?;
+    let ran = run_each(&conn, sql, until).and_then(|()| {
+        conn.execute("COMMIT")
+            .map_err(|e| anyhow!("refused write: {e}"))
+    });
+    if ran.is_err() && !conn.get_auto_commit() {
+        conn.execute("ROLLBACK")
+            .map_err(|e| anyhow!("refused write: rolling back: {e}"))?;
+    }
+    ran
+}
+
+/// Each of `sql`'s statements on `conn`, stepped to its end and stopped at `until`.
+fn run_each(
+    conn: &Arc<amphora_engine::Connection>,
+    sql: &str,
+    until: Instant,
+) -> anyhow::Result<()> {
+    for statement in conn.query_runner(sql.as_bytes()) {
+        let Some(mut statement) = statement.map_err(|e| anyhow!("refused write: {e}"))? else {
+            continue;
+        };
+        step_until(&mut statement, "write", until, |_| {})?;
+    }
+    ensure!(
+        Instant::now() < until,
+        "refused write: past the request deadline"
+    );
+    Ok(())
+}
+
+/// Steps `statement` to its end, stopped at `until` to the nanosecond, `row` given each row it
+/// yields: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes `until`.
+fn step_until(
+    statement: &mut amphora_engine::Statement,
+    verb: &str,
+    until: Instant,
+    mut row: impl FnMut(&amphora_engine::Statement),
+) -> anyhow::Result<()> {
+    let left = until
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| anyhow!("refused {verb}: past the request deadline"))?;
+    statement.set_query_timeout_override(Some(Some(left)));
+    loop {
+        match statement
+            .step()
+            .map_err(|e| anyhow!("refused {verb}: {e}"))?
+        {
+            amphora_engine::StepResult::Row => row(statement),
+            amphora_engine::StepResult::Done => return Ok(()),
+            amphora_engine::StepResult::IO
+            | amphora_engine::StepResult::Yield
+            | amphora_engine::StepResult::Sleep { .. } => statement
+                .get_pager()
+                .io
+                .step()
+                .map_err(|e| anyhow!("refused {verb}: {e}"))?,
+            amphora_engine::StepResult::Busy => bail!("refused {verb}: database is busy"),
+            amphora_engine::StepResult::Interrupt if Instant::now() >= until => {
+                bail!("refused {verb}: past the request deadline")
+            }
+            amphora_engine::StepResult::Interrupt => bail!("refused {verb}: interrupted"),
+        }
     }
 }
 
@@ -1692,7 +2382,7 @@ async fn run_peer_records_loop(
         "records from {from}, not a configured peer"
     );
     let replica = ctx
-        .db
+        .storage
         .replica()
         .ok_or_else(|| anyhow!("no replica configured"))?;
     loop {
@@ -1906,7 +2596,11 @@ impl Future for ReplicaDrainReady<'_> {
 /// Running unified thread-per-core Amphora daemon hosting PG wire (over `<data_dir>/postgres.db`
 /// via the real PostgreSQL 19 [`Executor`]), native `Q`/`C`/`R`/`H`, local `AF_UNIX` owner socket
 /// (over `<data_dir>/state.db`), and `/metrics` on one shared `hyper-rt` multi-shard runtime.
-pub struct Daemon {
+///
+/// `S` is the handle to what `state.db` is open on: the store's [`Database`] ([`Daemon::start`]), or
+/// a standalone node's [`SqliteVersionedDb`] ([`Daemon::start_versioned`]).
+pub struct Daemon<S = Arc<Database>> {
+    storage: S,
     ctx: Arc<DaemonContext>,
     pg_serving: Option<Serving>,
     native_serving: Option<Serving>,
@@ -1921,9 +2615,154 @@ pub struct Daemon {
     _daemon_lock: DaemonLock,
 }
 
+/// What a daemon opened `state.db` on, and the node it is.
+struct Opened<S> {
+    handle: S,
+    storage: DaemonStorage,
+    node_id: u64,
+    peer_ids: Vec<u64>,
+    peer_addrs: BTreeMap<u64, String>,
+    peer_members: Vec<Member>,
+}
+
+/// Opens `state.db` on the store's [`Database`]: replicated, or a single local voter.
+fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<Database>>> {
+    let state_db = spec.data_dir.join("state.db");
+    let raft_log = spec.data_dir.join("raft.log");
+    let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
+        ClusterMode::SingleVoterLocal => {
+            let db = if raft_log.exists() {
+                let replica_cfg = ReplicaConfig {
+                    node_id: 1,
+                    voters: vec![1],
+                    learners: Vec::new(),
+                    bootstrap: None,
+                };
+                let opened = Database::open_replicated_with_policy(
+                    &state_db,
+                    &raft_log,
+                    replica_cfg,
+                    Durability::Persisted,
+                    QuorumPolicy::default(),
+                    until,
+                )
+                .map_err(|e| anyhow!("opening local replica: {e:?}"))?;
+                if let Some(handle) = opened.replica() {
+                    let _ = handle.wait_leader(0, until);
+                }
+                opened
+            } else {
+                Database::open(&state_db, until)
+                    .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
+            };
+            (db, 1u64, vec![1u64], BTreeMap::new(), Vec::new())
+        }
+        ClusterMode::Replicated {
+            node_id,
+            voters,
+            peers,
+            durability,
+            quorum_guard,
+            ..
+        } => {
+            let learners = if voters.contains(node_id) {
+                Vec::new()
+            } else {
+                vec![*node_id]
+            };
+            let replica_cfg = ReplicaConfig {
+                node_id: *node_id,
+                voters: voters.clone(),
+                learners,
+                bootstrap: None,
+            };
+            let policy = if *quorum_guard {
+                QuorumPolicy::strict()
+            } else {
+                QuorumPolicy::default()
+            };
+            let db = Database::open_replicated_with_policy(
+                &state_db,
+                &raft_log,
+                replica_cfg,
+                durability.clone(),
+                policy,
+                until,
+            )
+            .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?;
+            let peer_ids: Vec<u64> = peers.iter().map(|m| m.node).collect();
+            let peer_addrs: BTreeMap<u64, String> =
+                peers.iter().map(|m| (m.node, m.addr.clone())).collect();
+            (db, *node_id, peer_ids, peer_addrs, peers.clone())
+        }
+    };
+    let db = Arc::new(db);
+    Ok(Opened {
+        storage: DaemonStorage::Records(Arc::clone(&db)),
+        handle: db,
+        node_id,
+        peer_ids,
+        peer_addrs,
+        peer_members,
+    })
+}
+
+/// Opens a standalone node's `state.db` on the versioned engine in the SQLite dialect.
+fn open_sqlite(
+    spec: &ServerSpec,
+    _until: Instant,
+) -> anyhow::Result<Opened<Arc<SqliteVersionedDb>>> {
+    ensure!(
+        matches!(spec.cluster, ClusterMode::SingleVoterLocal),
+        DaemonStartError::VersionedRequiresStandalone
+    );
+    let state_db = spec.data_dir.join("state.db");
+    let db = Arc::new(
+        SqliteVersionedDb::open(&state_db, spec.memory())
+            .with_context(|| format!("opening database {}", state_db.display()))?,
+    );
+    Ok(Opened {
+        storage: DaemonStorage::Sqlite(Arc::clone(&db)),
+        handle: db,
+        node_id: 1,
+        peer_ids: vec![1],
+        peer_addrs: BTreeMap::new(),
+        peer_members: Vec::new(),
+    })
+}
+
 impl Daemon {
-    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime.
+    /// Starts all enabled protocol listeners over one shared `hyper-rt` multi-shard runtime, with
+    /// `state.db` on the store's [`Database`].
     pub fn start(spec: ServerSpec) -> anyhow::Result<Self> {
+        Self::launch(spec, open_records)
+    }
+
+    #[must_use]
+    pub fn database(&self) -> &Arc<Database> {
+        &self.storage
+    }
+}
+
+impl Daemon<Arc<SqliteVersionedDb>> {
+    /// Starts a standalone node ([`ClusterMode::SingleVoterLocal`] with no Raft log) whose
+    /// `state.db` is on the versioned engine: no store writer, reader pool or worker hop, each `Q`
+    /// connection a session on the shard that accepted it.
+    pub fn start_versioned(spec: ServerSpec) -> anyhow::Result<Self> {
+        Self::launch(spec, open_sqlite)
+    }
+
+    #[must_use]
+    pub fn sqlite(&self) -> &Arc<SqliteVersionedDb> {
+        &self.storage
+    }
+}
+
+impl<S> Daemon<S> {
+    fn launch(
+        spec: ServerSpec,
+        open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
+    ) -> anyhow::Result<Self> {
         if matches!(spec.cluster, ClusterMode::Replicated { .. }) && spec.pg_listen.is_some() {
             return Err(DaemonStartError::ReplicatedPostgresUnsupported.into());
         }
@@ -1941,76 +2780,15 @@ impl Daemon {
         let until = Instant::now()
             .checked_add(spec.deadline.max(STARTUP_OPEN_BUDGET))
             .unwrap_or_else(Instant::now);
-        let state_db = spec.data_dir.join("state.db");
-        let raft_log = spec.data_dir.join("raft.log");
-
-        let (db, node_id, peer_ids, peer_addrs, peer_members) = match &spec.cluster {
-            ClusterMode::SingleVoterLocal => {
-                let db = if raft_log.exists() {
-                    let replica_cfg = ReplicaConfig {
-                        node_id: 1,
-                        voters: vec![1],
-                        learners: Vec::new(),
-                        bootstrap: None,
-                    };
-                    let opened = Database::open_replicated_with_policy(
-                        &state_db,
-                        &raft_log,
-                        replica_cfg,
-                        Durability::Persisted,
-                        QuorumPolicy::default(),
-                        until,
-                    )
-                    .map_err(|e| anyhow!("opening local replica: {e:?}"))?;
-                    if let Some(handle) = opened.replica() {
-                        let _ = handle.wait_leader(0, until);
-                    }
-                    opened
-                } else {
-                    Database::open(&state_db, until)
-                        .map_err(|e| anyhow!("opening database {}: {e:?}", state_db.display()))?
-                };
-                (db, 1u64, vec![1u64], BTreeMap::new(), Vec::new())
-            }
-            ClusterMode::Replicated {
-                node_id,
-                voters,
-                peers,
-                durability,
-                quorum_guard,
-                ..
-            } => {
-                let learners = if voters.contains(node_id) {
-                    Vec::new()
-                } else {
-                    vec![*node_id]
-                };
-                let replica_cfg = ReplicaConfig {
-                    node_id: *node_id,
-                    voters: voters.clone(),
-                    learners,
-                    bootstrap: None,
-                };
-                let policy = if *quorum_guard {
-                    QuorumPolicy::strict()
-                } else {
-                    QuorumPolicy::default()
-                };
-                let db = Database::open_replicated_with_policy(
-                    &state_db,
-                    &raft_log,
-                    replica_cfg,
-                    durability.clone(),
-                    policy,
-                    until,
-                )
-                .map_err(|e| anyhow!("opening replicated node {node_id}: {e:?}"))?;
-                let peer_ids: Vec<u64> = peers.iter().map(|m| m.node).collect();
-                let peer_addrs: BTreeMap<u64, String> =
-                    peers.iter().map(|m| (m.node, m.addr.clone())).collect();
-                (db, *node_id, peer_ids, peer_addrs, peers.clone())
-            }
-        };
+        let Opened {
+            handle,
+            storage,
+            node_id,
+            peer_ids,
+            peer_addrs,
+            peer_members,
+        } = open(&spec, until)?;
+        let budget = spec.memory();
 
         let secret = match spec.cluster_secret {
             Some(s) => {
@@ -2060,7 +2838,6 @@ impl Daemon {
         });
         let shard_count = shard_count.clamp(1, hyper_rt::registry::MAX_SHARDS.max(1));
 
-        let budget = crate::memory::process();
         let lifecycle = Arc::new(Lifecycle::new());
         let metrics = Arc::new(DaemonMetrics::new());
         let gate = SessionGate::new(
@@ -2118,7 +2895,7 @@ impl Daemon {
         let mut mock_nonce = [0u8; 32];
         getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
-            db: Arc::new(db),
+            storage,
             pg_runtime,
             pool,
             gate,
@@ -2200,7 +2977,7 @@ impl Daemon {
                     lifecycle: Arc::clone(&ctx.lifecycle),
                     metrics: Arc::clone(&ctx.metrics),
                     budget: Arc::clone(&ctx.budget),
-                    replica: ctx.db.replica(),
+                    replica: ctx.storage.replica(),
                 });
                 let metrics_deadline = ctx.deadline;
                 let serving = hyper_rt::tcp::serve(
@@ -2274,7 +3051,7 @@ impl Daemon {
         // `OutgoingBound` (zero picked `OUTGOING_MESSAGES = 4096`) and `ReplicaHandle::listen`.
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
-        let relay_stop = if let Some(replica) = ctx.db.replica()
+        let relay_stop = if let Some(replica) = ctx.storage.replica()
             && peer_members.iter().any(|m| m.node != node_id)
         {
             let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
@@ -2364,6 +3141,7 @@ impl Daemon {
         ctx.lifecycle.mark_ready();
 
         Ok(Self {
+            storage: handle,
             ctx,
             pg_serving,
             native_serving,
@@ -2414,11 +3192,6 @@ impl Daemon {
     }
 
     #[must_use]
-    pub fn database(&self) -> &Arc<Database> {
-        &self.ctx.db
-    }
-
-    #[must_use]
     pub fn lifecycle(&self) -> &Arc<Lifecycle> {
         &self.ctx.lifecycle
     }
@@ -2456,7 +3229,7 @@ impl Daemon {
         let drain_until = Instant::now()
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
-        let replica = self.ctx.db.replica();
+        let replica = self.ctx.storage.replica();
         let report = graceful_shutdown(&self.ctx.lifecycle, replica.as_ref(), drain_until);
         self.teardown();
         Ok(report)
@@ -2487,7 +3260,7 @@ impl Daemon {
     }
 }
 
-impl Drop for Daemon {
+impl<S> Drop for Daemon<S> {
     fn drop(&mut self) {
         self.teardown();
     }
@@ -2504,51 +3277,67 @@ pub struct LocalOwnerClient {
     stream: Option<LocalStream>,
     runtime: LocalRuntime,
     path: PathBuf,
+    /// How long connecting, or one exchange of requests and answers, may take.
     deadline: Duration,
+    /// The owner answered a `Prepare` on this client's connection: its ids name statements on that
+    /// connection only, so once it ends the client opens no other (an id would run another's).
+    prepared: bool,
+}
+
+/// A `Q` connection to the local owner socket at `path`, its protocol version agreed, within
+/// `deadline`.
+fn open_local(
+    runtime: &mut LocalRuntime,
+    path: &Path,
+    deadline: Duration,
+) -> anyhow::Result<LocalStream> {
+    let target = path.to_path_buf();
+    runtime
+        .block_on(with_deadline(deadline, async move {
+            let stream = LocalStream::connect(&target)
+                .await
+                .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
+            stream
+                .write_all(&[SQL])
+                .await
+                .map_err(|e| anyhow!("writing local protocol tag: {e}"))?;
+            let mut wrapped = AsyncStream::Local(stream);
+            let hello = postcard::to_allocvec(&SqlRequest::Hello {
+                oldest: SQL_VERSION_MIN,
+                newest: SQL_VERSION,
+            })?;
+            write_u32_frame(&mut wrapped, &hello).await?;
+            let Some(reply) = read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await? else {
+                bail!("local owner closed during handshake");
+            };
+            match postcard::from_bytes::<SqlAnswer>(&reply)? {
+                SqlAnswer::Agreed(_) => {}
+                SqlAnswer::Refused(refusal) => return Err(refusal.into()),
+                _ => bail!("unexpected local handshake reply"),
+            }
+            let AsyncStream::Local(stream) = wrapped else {
+                bail!("unexpected stream variant");
+            };
+            Ok::<LocalStream, anyhow::Error>(stream)
+        }))
+        .map_err(|e| anyhow!("local runtime error: {e}"))?
+        .unwrap_or_else(|| Err(anyhow!("connecting to the local owner: past the deadline")))
 }
 
 impl LocalOwnerClient {
-    /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version.
+    /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version,
+    /// within `deadline`, which also bounds each exchange after.
     pub fn connect(path: &Path, deadline: Duration) -> anyhow::Result<Self> {
         let cfg = build_runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local client runtime: {e}"))?;
-        let target = path.to_path_buf();
-        let stream = runtime
-            .block_on(async move {
-                let stream = LocalStream::connect(&target)
-                    .await
-                    .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
-                stream
-                    .write_all(&[SQL])
-                    .await
-                    .map_err(|e| anyhow!("writing local protocol tag: {e}"))?;
-                let mut wrapped = AsyncStream::Local(stream);
-                let hello = postcard::to_allocvec(&SqlRequest::Hello {
-                    oldest: SQL_VERSION_MIN,
-                    newest: SQL_VERSION,
-                })?;
-                write_u32_frame(&mut wrapped, &hello).await?;
-                let Some(reply) = read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await?
-                else {
-                    bail!("local owner closed during handshake");
-                };
-                match postcard::from_bytes::<SqlAnswer>(&reply)? {
-                    SqlAnswer::Agreed(_) => {}
-                    SqlAnswer::Refused(refusal) => return Err(refusal.into()),
-                    _ => bail!("unexpected local handshake reply"),
-                }
-                let AsyncStream::Local(stream) = wrapped else {
-                    bail!("unexpected stream variant");
-                };
-                Ok::<LocalStream, anyhow::Error>(stream)
-            })
-            .map_err(|e| anyhow!("local runtime error: {e}"))??;
+        let stream = open_local(&mut runtime, path, deadline)?;
         Ok(Self {
             stream: Some(stream),
             runtime,
             path: path.to_path_buf(),
             deadline,
+            prepared: false,
         })
     }
 
@@ -2565,8 +3354,12 @@ impl LocalOwnerClient {
     }
 
     /// Sends a one-line control command (`status`, `reload`, `exec ...`, `count ...`) over a
-    /// dedicated `C` local connection.
-    pub fn ask_control(path: &Path, command_line: &str) -> anyhow::Result<String> {
+    /// dedicated `C` local connection, answered within `deadline`.
+    pub fn ask_control(
+        path: &Path,
+        command_line: &str,
+        deadline: Duration,
+    ) -> anyhow::Result<String> {
         ensure!(
             !command_line.contains(['\n', '\r']),
             "control request is one line"
@@ -2578,7 +3371,7 @@ impl LocalOwnerClient {
         let mut line = command_line.to_owned();
         line.push('\n');
         runtime
-            .block_on(async move {
+            .block_on(with_deadline(deadline, async move {
                 let stream = LocalStream::connect(&target)
                     .await
                     .map_err(|e| anyhow!("connecting to local owner {}: {e}", target.display()))?;
@@ -2601,73 +3394,144 @@ impl LocalOwnerClient {
                         .trim_start()
                         .to_owned(),
                 )
-            })
+            }))
             .map_err(|e| anyhow!("local control runtime error: {e}"))?
+            .unwrap_or_else(|| Err(anyhow!("the local owner answered past the deadline")))
     }
 
     fn request(&mut self, req: &SqlRequest) -> anyhow::Result<Vec<Table>> {
-        let Some(stream) = self.stream.take() else {
-            bail!("local owner connection {} is closed", self.path.display());
+        self.ask(req)?.into_tables()
+    }
+}
+
+impl SqlPipe for LocalOwnerClient {
+    /// The requests' answers on the connection held, or a new one when the last exchange left
+    /// none to reuse and none of this client's prepared ids names a statement on the one it left.
+    fn pipeline(&mut self, requests: &[SqlRequest]) -> anyhow::Result<Vec<SqlAnswer>> {
+        // Encoded before the connection is taken: a request refused here leaves it held.
+        let bytes = crate::serve::pipelined(requests)?;
+        let stream = match self.stream.take() {
+            Some(stream) => stream,
+            None => {
+                ensure!(
+                    !self.prepared,
+                    "the connection this client prepared statements on ended, and its ids name \
+                     nothing on another: open another client"
+                );
+                open_local(&mut self.runtime, &self.path, self.deadline)?
+            }
         };
-        let encoded = postcard::to_allocvec(req)?;
-        amphora_api::bound("SQL request", encoded.len(), amphora_api::REQUEST_MAX)?;
-        let expected_stmts = match req {
-            SqlRequest::Hello { .. } => 0,
-            SqlRequest::Write(s) => s.len(),
-            SqlRequest::Read(_) => 1,
-        };
-        let _ = self.deadline;
+        let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();
+        let deadline = self.deadline;
         let (returned_stream, outcome) = self
             .runtime
             .block_on(async move {
-                let mut wrapped = AsyncStream::Local(stream);
-                let result = async {
-                    write_u32_frame(&mut wrapped, &encoded).await?;
-                    let mut early: Vec<Vec<Vec<Value>>> = Vec::new();
-                    loop {
-                        let Some(bytes) =
-                            read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await?
-                        else {
-                            bail!("local owner closed connection");
-                        };
-                        match postcard::from_bytes::<SqlAnswer>(&bytes)? {
-                            SqlAnswer::Rows {
-                                statement,
-                                mut rows,
-                            } => {
-                                let idx = usize::try_from(statement)?;
-                                ensure!(
-                                    idx < expected_stmts,
-                                    "rows for statement {idx} out of range {expected_stmts}"
-                                );
-                                if early.len() <= idx {
-                                    early.resize_with(idx.saturating_add(1), Vec::new);
-                                }
-                                if let Some(slot) = early.get_mut(idx) {
-                                    slot.append(&mut rows);
-                                }
-                            }
-                            SqlAnswer::Tables(mut tables) => {
-                                for (table, mut ahead) in tables.iter_mut().zip(early) {
-                                    ahead.append(&mut table.rows);
-                                    table.rows = ahead;
-                                }
-                                return Ok::<Vec<Table>, anyhow::Error>(tables);
-                            }
-                            SqlAnswer::Refused(refusal) => return Err(refusal.into()),
-                            SqlAnswer::Agreed(_) => bail!("unexpected Agreed mid-session"),
-                        }
+                // The requests go out while their answers come in: a pipeline larger than the
+                // socket's buffers would otherwise leave each side waiting on the other.
+                let sending = stream.write_all(&bytes);
+                let answering = async {
+                    let mut source = &stream;
+                    let mut answers = Vec::with_capacity(tables.len());
+                    for expected in tables {
+                        answers.push(read_local_answer(&mut source, expected).await?);
                     }
-                }
-                .await;
-                let AsyncStream::Local(stream) = wrapped else {
-                    return (None, Err(anyhow!("unexpected stream state")));
+                    Ok::<Vec<SqlAnswer>, anyhow::Error>(answers)
                 };
-                (Some(stream), result)
+                let result = with_deadline(deadline, duplex(sending, answering))
+                    .await
+                    .unwrap_or_else(|| Err(anyhow!("local owner answered past the deadline")));
+                // An exchange cut partway leaves answers no later request may read as its own,
+                // and one answered before its requests were all sent (the owner refused one
+                // early) leaves requests part written: neither connection is used again.
+                match result {
+                    Ok((answers, true)) => (Some(stream), Ok(answers)),
+                    Ok((answers, false)) => (None, Ok(answers)),
+                    Err(error) => (None, Err(error)),
+                }
             })
             .map_err(|e| anyhow!("local client runtime error: {e}"))?;
         self.stream = returned_stream;
+        if let Ok(answers) = &outcome {
+            self.prepared |= answers
+                .iter()
+                .any(|answer| matches!(answer, SqlAnswer::Prepared { .. }));
+        }
         outcome
+    }
+}
+
+/// `send` and `answer` run on this task together until `answer` ends: the answer, and whether
+/// every byte was sent. A send that fails (the owner refused a request early and ended the
+/// connection) leaves `answer` reading what the owner sent before it ended; the send's failure is
+/// the error only when no answer comes.
+async fn duplex<S, A, T>(send: S, answer: A) -> anyhow::Result<(T, bool)>
+where
+    S: Future<Output = Result<(), hyper_rt::RtError>>,
+    A: Future<Output = anyhow::Result<T>>,
+{
+    let mut send = std::pin::pin!(send);
+    let mut answer = std::pin::pin!(answer);
+    let mut sending: Option<Result<(), hyper_rt::RtError>> = None;
+    std::future::poll_fn(|cx| {
+        if sending.is_none()
+            && let Poll::Ready(sent) = send.as_mut().poll(cx)
+        {
+            sending = Some(sent);
+        }
+        answer.as_mut().poll(cx).map(|answered| match answered {
+            Ok(answers) => Ok((answers, matches!(sending, Some(Ok(()))))),
+            Err(error) => match sending.take() {
+                Some(Err(e)) => Err(anyhow!("local write: {e}")),
+                Some(Ok(())) | None => Err(error),
+            },
+        })
+    })
+    .await
+}
+
+/// One answer of `tables` tables read from `stream`: its last frame, the rows of the frames
+/// before it put ahead of each table's own.
+async fn read_local_answer(
+    stream: &mut impl ReadBytes,
+    tables: usize,
+) -> anyhow::Result<SqlAnswer> {
+    let mut early: Vec<Vec<Vec<Value>>> = Vec::new();
+    loop {
+        let Some(bytes) = read_u32_frame(stream, amphora_api::RESULT_MAX).await? else {
+            bail!("local owner closed connection");
+        };
+        match postcard::from_bytes::<SqlAnswer>(&bytes)? {
+            SqlAnswer::Rows {
+                statement,
+                mut rows,
+            } => {
+                let idx = usize::try_from(statement)?;
+                ensure!(
+                    idx < tables,
+                    "rows for statement {idx} out of range {tables}"
+                );
+                if early.len() <= idx {
+                    early.resize_with(idx.saturating_add(1), Vec::new);
+                }
+                if let Some(slot) = early.get_mut(idx) {
+                    slot.append(&mut rows);
+                }
+            }
+            SqlAnswer::Tables(mut answered) => {
+                ensure!(
+                    early.len() <= answered.len(),
+                    "rows for {} statements, answered {}",
+                    early.len(),
+                    answered.len()
+                );
+                for (table, mut ahead) in answered.iter_mut().zip(early) {
+                    ahead.append(&mut table.rows);
+                    table.rows = ahead;
+                }
+                return Ok(SqlAnswer::Tables(answered));
+            }
+            other => return Ok(other),
+        }
     }
 }
 
@@ -2830,7 +3694,49 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         };
     }
 
-    let daemon = Daemon::start(spec)?;
+    match SqliteEngine::for_folder(flag_value(rest, "--sqlite-engine")?, &data_dir)? {
+        SqliteEngine::Store => serve_until_stopping(Daemon::start(spec)?, ready),
+        SqliteEngine::Versioned => serve_until_stopping(Daemon::start_versioned(spec)?, ready),
+    }
+}
+
+/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine store|versioned`,
+/// default `store`). A folder whose `state.db` is already on the versioned storage
+/// (`state.db-versioned/`) is served on it whatever is asked, and one holding the store's state (a
+/// Raft log, or a `state.db` with no versioned storage beside it) is never opened versioned: a file
+/// is read by the engine that wrote it.
+///
+/// The store stays the default because the versioned engine, measured over the wire (SQLITE-W2),
+/// answers a contended row's writers one flush apart: `tpcb` at scale 1 fell from 1,300-2,900 to
+/// about 195 transactions/s at 8-64 clients, every writer updating the one branch row.
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqliteEngine {
+    Store,
+    Versioned,
+}
+
+#[cfg(feature = "cli")]
+impl SqliteEngine {
+    fn for_folder(asked: Option<&str>, data_dir: &Path) -> anyhow::Result<Self> {
+        let state_db = data_dir.join("state.db");
+        let versioned = PathBuf::from(format!("{}-versioned", state_db.display())).is_dir();
+        let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
+        match asked {
+            None | Some("store") if versioned => Ok(Self::Versioned),
+            None | Some("store") => Ok(Self::Store),
+            Some("versioned") if store => bail!(
+                "{} holds the store's state; --sqlite-engine versioned serves only a new folder or one already on the versioned storage",
+                data_dir.display()
+            ),
+            Some("versioned") => Ok(Self::Versioned),
+            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected store or versioned"),
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+fn serve_until_stopping<S>(daemon: Daemon<S>, ready: impl FnOnce(&str)) -> anyhow::Result<String> {
     let mut parts = Vec::new();
     if let Some(pg) = daemon.pg_addr() {
         parts.push(format!("pg={pg}"));
@@ -3231,7 +4137,8 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         return Ok(String::new());
     }
 
-    let run_one = |sql: &str| -> anyhow::Result<String> {
+    let mut embedded: Option<Embedded> = None;
+    let mut run_one = |sql: &str| -> anyhow::Result<String> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Ok(String::new());
@@ -3297,27 +4204,14 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
             return Ok(text);
         }
 
-        // 3. Embedded SQLite library mode (0 daemon threads!).
-        let db_path = if target_path.is_dir() {
-            target_path.join("state.db")
-        } else {
-            target_path.to_path_buf()
+        // 3. Embedded library mode (0 daemon threads), opened once for every statement read.
+        let mut engine = match embedded.take() {
+            Some(engine) => engine,
+            None => Embedded::open(target, until)?,
         };
-        let db = if target == ":memory:" {
-            Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?
-        } else {
-            Database::open(&db_path, until)
-                .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?
-        };
-        let tables = if all_read {
-            db.query_local(until, move |c| run_native_sql_tables(c, stmts))
-                .map_err(|e| anyhow!("{e:?}"))?
-        } else {
-            db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
-                run_native_sql_tables(c, stmts)
-            })
-            .map_err(|e| anyhow!("{e:?}"))?
-        };
+        let tables = engine.run(stmts, all_read, until);
+        embedded = Some(engine);
+        let tables = tables?;
         let mut text = String::new();
         for t in &tables {
             text.push_str(&format_table_text(t));
@@ -3357,6 +4251,96 @@ fn cli_sql(rest: &[String]) -> anyhow::Result<String> {
         stdout.flush()?;
     }
     Ok(String::new())
+}
+
+/// `amphora sql`'s embedded database, open for the whole command: the versioned engine for a file
+/// already on the versioned storage (`<file>-versioned/`), else the store's [`Database`].
+#[cfg(feature = "cli")]
+enum Embedded {
+    Records(Database),
+    /// The session, then its database: dropped in that order.
+    Sqlite(Box<(Session, SqliteVersionedDb)>),
+}
+
+#[cfg(feature = "cli")]
+impl Embedded {
+    fn open(target: &str, until: Instant) -> anyhow::Result<Self> {
+        if target == ":memory:" {
+            return Ok(Self::Records(
+                Database::in_memory(until).map_err(|e| anyhow!("{e:?}"))?,
+            ));
+        }
+        let target_path = Path::new(target);
+        let db_path = if target_path.is_dir() {
+            target_path.join("state.db")
+        } else {
+            target_path.to_path_buf()
+        };
+        let versioned = PathBuf::from(format!("{}-versioned", db_path.display()));
+        if !versioned.is_dir() {
+            return Ok(Self::Records(
+                Database::open(&db_path, until)
+                    .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?,
+            ));
+        }
+        let db = SqliteVersionedDb::open(&db_path, crate::memory::process())
+            .with_context(|| format!("opening {}", db_path.display()))?;
+        let session = Session::new(&db, crate::memory::process())?;
+        Ok(Self::Sqlite(Box::new((session, db))))
+    }
+
+    fn run(
+        &mut self,
+        stmts: Vec<Statement>,
+        all_read: bool,
+        until: Instant,
+    ) -> anyhow::Result<Vec<Table>> {
+        match self {
+            Self::Records(db) if all_read => db
+                .query_local(until, move |c| run_native_sql_tables(c, stmts))
+                .map_err(|e| anyhow!("{e:?}")),
+            Self::Records(db) => db
+                .call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
+                    run_native_sql_tables(c, stmts)
+                })
+                .map_err(|e| anyhow!("{e:?}")),
+            Self::Sqlite(held) => {
+                let session = &mut held.0;
+                let mark = session.mark();
+                let answered = match (all_read, stmts.as_slice()) {
+                    (true, [statement]) => {
+                        block_on(session.read(Op::Sql(statement), until)).map(|table| vec![table])
+                    }
+                    _ => block_on(session.write(&stmts, until)),
+                };
+                let tables = answered.map_err(|e| anyhow!("{e:?}"))?;
+                if let Some(ts) = session.fence(mark) {
+                    block_on(session.durable_through(ts)).map_err(|e| anyhow!("{e:?}"))?;
+                }
+                Ok(tables)
+            }
+        }
+    }
+}
+
+/// Runs `future` on this thread, parked between polls until its waker is called.
+#[cfg(feature = "cli")]
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        std::thread::park();
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -4617,7 +5601,8 @@ fn cli_status(rest: &[String]) -> anyhow::Result<String> {
         None
     };
     if let Some(sock_path) = sock {
-        let answer = LocalOwnerClient::ask_control(&sock_path, "status")?;
+        let deadline = ServerSpec::local(target_path.to_path_buf()).deadline;
+        let answer = LocalOwnerClient::ask_control(&sock_path, "status", deadline)?;
         return Ok(format!("{answer}\n"));
     }
     if target_path.is_file() {
@@ -4626,4 +5611,35 @@ fn cli_status(rest: &[String]) -> anyhow::Result<String> {
         return Ok(text);
     }
     bail!("status target {target:?} is neither a live local socket nor a config file");
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    /// REV-SQLITE-W3B-R3 P2 #5 (T-T1.3.1, CLAUDE.md §2): an `exec` on the versioned engine with
+    /// 500 µs of its deadline left, its statement an insert of a million generated rows. Expect
+    /// it refused past the request deadline and none of its rows there: a deadline under a
+    /// millisecond still stops the statement, never read as no deadline at all.
+    #[test]
+    fn an_exec_with_under_a_millisecond_left_stops_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            SqliteVersionedDb::open(&dir.path().join("t.db"), crate::memory::process()).unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+        exec_on(&db, "CREATE TABLE big (x INTEGER)", far).unwrap();
+        let until = Instant::now() + Duration::from_micros(500);
+        let refused = exec_on(
+            &db,
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 1000000) \
+             INSERT INTO big SELECT x FROM c",
+            until,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("past the request deadline"),
+            "{refused:#}"
+        );
+        assert_eq!(count_on(&db, "SELECT count(*) FROM big", far).unwrap(), 0);
+    }
 }

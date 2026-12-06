@@ -76,6 +76,28 @@ pub(crate) fn statement<'de, D: Deserializer<'de>>(d: D) -> Result<api::Statemen
         params: s.params,
     })
 }
+/// SQL text, refused past [`api::SQL_MAX`] bytes before it is copied out of the frame.
+#[cfg(feature = "server")]
+pub(crate) fn sql<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    struct Sql;
+    impl<'v> Visitor<'v> for Sql {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "SQL of at most {} bytes", api::SQL_MAX)
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+            if v.len() > api::SQL_MAX {
+                return Err(E::custom(format!(
+                    "SQL of {} bytes, past {}",
+                    v.len(),
+                    api::SQL_MAX
+                )));
+            }
+            Ok(v.to_owned())
+        }
+    }
+    d.deserialize_str(Sql)
+}
 #[derive(Deserialize)]
 struct Tx {
     #[serde(deserialize_with = "tx_vector")]
