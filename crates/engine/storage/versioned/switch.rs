@@ -177,13 +177,20 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         |tree, bytes| {
             // The tree's comparison and its cursors share the order (its mark of a record it
             // can't read).
-            let order = KeyOrder::index(Arc::new(decode_order(bytes)?));
+            let order = decode_order(bytes)?;
             let slot = Arc::new(OnceLock::new());
             let _ = slot.set(order.clone());
             recovered.lock().insert(tree, slot);
             Ok(order.comparator())
         },
     )?);
+    let recovered = recovered.into_inner();
+    // A tree whose keys order as their bytes reads by them from its first read on.
+    for (tree, slot) in &recovered {
+        if slot.get().is_some_and(KeyOrder::is_byte_order) {
+            db.v.mark_tree_byte_order(*tree);
+        }
+    }
     // Tree 1 is `sqlite_schema`: a writer begun before its newest change is refused at commit
     // (lane g7s2-17, `AC-NS.2.1`).
     db.v.keep_catalog(1);
@@ -194,7 +201,7 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
     db.enable_background_checkpoint();
     Ok(Arc::new(Storage {
         db,
-        orders: RwLock::new(recovered.into_inner()),
+        orders: RwLock::new(recovered),
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
@@ -469,15 +476,31 @@ pub struct Meter {
     pub copies: u64,
 }
 
+/// The version of a recorded order whose keys are records ([`KeyOrder::Record`]).
+const ORDER_V1_RECORD: u8 = 1;
+/// The version of a recorded order whose keys are a unique integer column's
+/// ([`KeyOrder::UniqueIntBe8`]).
+const ORDER_V2_UNIQUE_INT_BE8: u8 = 2;
+
 /// The encoding of an index's order the storage records (G7 step 2, `AC-NS.2.1`; a format of
-/// this storage's own): a version (`u8`, 1), whether the key ends in a rowid (`u8`), whether it is
-/// unique (`u8`), the column count (`u64`), the key column count (`u32`), and each key column's
-/// sort order (`u8`: 0 ascending, 1 descending), nulls order (`u8`: 0 none, 1 first, 2 last) and
-/// collation (`u8`: 0 unset, 1 binary, 2 nocase, 3 rtrim, 4 a locale's, 5 a connection's own,
-/// those two then their name's length (`u32`) and name). A collation goes by name, not by the
-/// process's id for it.
-pub fn encode_order(info: &IndexInfo) -> Result<Vec<u8>> {
-    let mut out = vec![1u8, u8::from(info.has_rowid), u8::from(info.is_unique)];
+/// this storage's own): a version (`u8`: [`ORDER_V1_RECORD`] or [`ORDER_V2_UNIQUE_INT_BE8`]),
+/// whether the key ends in a rowid (`u8`), whether it is unique (`u8`), the column count (`u64`),
+/// the key column count (`u32`), and each key column's sort order (`u8`: 0 ascending, 1
+/// descending), nulls order (`u8`: 0 none, 1 first, 2 last) and collation (`u8`: 0 unset, 1
+/// binary, 2 nocase, 3 rtrim, 4 a locale's, 5 a connection's own, those two then their name's
+/// length (`u32`) and name). A collation goes by name, not by the process's id for it. A table's
+/// tree records none (`InternalError`).
+pub fn encode_order(order: &KeyOrder) -> Result<Vec<u8>> {
+    let (version, info) = match order {
+        KeyOrder::Record { info, .. } => (ORDER_V1_RECORD, info),
+        KeyOrder::UniqueIntBe8(info) => (ORDER_V2_UNIQUE_INT_BE8, info),
+        KeyOrder::Rowid => {
+            return Err(LimboError::InternalError(
+                "versioned storage: a table's tree records no order".into(),
+            ))
+        }
+    };
+    let mut out = vec![version, u8::from(info.has_rowid), u8::from(info.is_unique)];
     out.extend_from_slice(
         &u64::try_from(info.num_cols)
             .map_err(|_| LimboError::IntegerOverflow)?
@@ -538,15 +561,17 @@ fn take_u32(bytes: &[u8], at: &mut usize) -> Result<usize> {
     usize::try_from(u32::from_le_bytes(b)).map_err(|_| LimboError::IntegerOverflow)
 }
 
-/// The index order [`encode_order`] encoded; damage refused (`Corrupt`).
-pub fn decode_order(bytes: &[u8]) -> Result<IndexInfo> {
+/// The index order [`encode_order`] encoded; damage refused (`Corrupt`), as is a unique integer
+/// order on any index but a unique one of one ascending column and the rowid.
+pub fn decode_order(bytes: &[u8]) -> Result<KeyOrder> {
     let bad = |what: &str| {
         LimboError::Corrupt(format!(
             "versioned storage: a tree's recorded order: {what}"
         ))
     };
     let mut at = 0;
-    if take_u8(bytes, &mut at)? != 1 {
+    let version = take_u8(bytes, &mut at)?;
+    if version != ORDER_V1_RECORD && version != ORDER_V2_UNIQUE_INT_BE8 {
         return Err(bad("an encoding this build doesn't read"));
     }
     let has_rowid = take_u8(bytes, &mut at)? != 0;
@@ -601,8 +626,24 @@ pub fn decode_order(bytes: &[u8]) -> Result<IndexInfo> {
     if at != bytes.len() {
         return Err(bad("bytes past its end"));
     }
-    IndexInfo::new(keys, has_rowid, num_cols, is_unique).map_err(|_| {
-        LimboError::InternalError("versioned storage: no memory for an index's order".into())
+    let one_ascending_column = matches!(
+        keys.as_slice(),
+        [column, rowid] if column.sort_order == SortOrder::Asc && rowid.sort_order == SortOrder::Asc
+    );
+    if version == ORDER_V2_UNIQUE_INT_BE8
+        && !(has_rowid && is_unique && num_cols == 2 && one_ascending_column)
+    {
+        return Err(bad("a unique integer order on an index of another shape"));
+    }
+    let info = Arc::new(
+        IndexInfo::new(keys, has_rowid, num_cols, is_unique).map_err(|_| {
+            LimboError::InternalError("versioned storage: no memory for an index's order".into())
+        })?,
+    );
+    Ok(if version == ORDER_V2_UNIQUE_INT_BE8 {
+        KeyOrder::unique_int_be8(info)
+    } else {
+        KeyOrder::index(info)
     })
 }
 
@@ -2574,16 +2615,20 @@ impl Switch {
                                 None => {
                                     // The tree's first cursor: its order recorded, durable, before
                                     // a row of it is written, then kept.
+                                    let order = KeyOrder::index(info);
                                     self.db.order_tree(
                                         &mut self.d.lock(),
                                         tree,
-                                        encode_order(&info)?,
+                                        encode_order(&order)?,
                                     )?;
-                                    slot.get_or_init(|| KeyOrder::index(info)).clone()
+                                    slot.get_or_init(|| order).clone()
                                 }
                             },
                             None => KeyOrder::index(info),
                         };
+                        if resolved.is_byte_order() {
+                            self.db.v.mark_tree_byte_order(tree);
+                        }
                         state.local_orders.insert(tree, resolved.clone());
                         resolved
                     }
@@ -3226,6 +3271,141 @@ mod tests {
     use crate::io::{MemoryIO, IO};
     use crate::sync::Arc;
     use crate::{ConnectOpts, Database, LimboError, SqliteDialect};
+
+    /// W2-1 (AC-NS.2.1): do: record a unique integer order for an index tree, put entries for
+    /// `i64::MAX`, 0, `i64::MIN`, 1 and -1 through a cursor, commit durably, drop the storage and
+    /// open it again; then decode a recorded order of an unknown version, unique integer orders
+    /// on a descending column and on two columns, and encode a table's. Expect: the reopened
+    /// storage holds the tree's order as a unique integer one, a cursor on it walks the entries
+    /// in integer order with their rowids, a record order still decodes as one, each damaged or
+    /// misshapen order is refused `Corrupt`, and a table's tree records no order.
+    #[test]
+    fn a_unique_int_order_survives_reopen_and_a_misshapen_one_is_refused() {
+        use super::{decode_order, encode_order, Access, KeyOrder, VersionedCursor};
+        use crate::storage::btree::{BTreeKey, CursorTrait};
+        use crate::translate::collate::CollationSeq;
+        use crate::types::{IOResult, ImmutableRecord, ImmutableRecordRef, IndexInfo, KeyInfo};
+        use crate::vdbe::Register;
+        use amphora_engine_parser::ast::SortOrder;
+
+        let key = |sort_order| KeyInfo {
+            sort_order,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        };
+        let info = |sort_order, num_cols| {
+            Arc::new(
+                IndexInfo::new([key(sort_order), key(SortOrder::Asc)], true, num_cols, true)
+                    .unwrap(),
+            )
+        };
+        let order = KeyOrder::unique_int_be8(info(SortOrder::Asc, 2));
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let engine = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let conn = engine.connect(ConnectOpts::new()).unwrap();
+        let pager = conn.pager.load().clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unique-int-order.db");
+        let path = path.to_str().unwrap();
+        let tree = {
+            let storage = super::open(path, false, None).unwrap();
+            let db = storage.db.clone();
+            let mut d = crate::storage::versioned::blink::Descender::new();
+            let tree = db.make_tree(&mut d, order.comparator()).unwrap();
+            db.order_tree(&mut d, tree, encode_order(&order).unwrap())
+                .unwrap();
+            let txn = Arc::new(crate::sync::Mutex::new(Some(db.begin().unwrap())));
+            {
+                let mut w = VersionedCursor::new(
+                    db.clone(),
+                    tree,
+                    order.clone(),
+                    Access::Write(txn.clone()),
+                    pager.clone(),
+                )
+                .unwrap();
+                for (int, rowid) in [(i64::MAX, 5), (0, 3), (i64::MIN, 1), (1, 4), (-1, 2)] {
+                    let regs = [
+                        Register::Value(crate::Value::from_i64(int)),
+                        Register::Value(crate::Value::from_i64(rowid)),
+                    ];
+                    let entry = ImmutableRecord::from_registers(&regs, regs.len()).unwrap();
+                    let put = w
+                        .insert(&BTreeKey::new_index_key(
+                            ImmutableRecordRef::from_bin_record(entry.get_payload()),
+                        ))
+                        .unwrap();
+                    assert!(matches!(put, IOResult::Done(())));
+                }
+            }
+            let txn = txn.lock().take().unwrap();
+            db.commit(txn, &mut d, db.lane(), true).unwrap();
+            tree
+        };
+        let storage = super::open(path, false, None).unwrap();
+        let recovered = storage
+            .orders
+            .read()
+            .get(&tree)
+            .and_then(|slot| slot.get().cloned())
+            .expect("the tree's order recovered");
+        assert!(matches!(recovered, KeyOrder::UniqueIntBe8(_)));
+        let mut r = VersionedCursor::new(
+            storage.db.clone(),
+            tree,
+            recovered,
+            Access::Read(storage.db.snapshot().unwrap()),
+            pager,
+        )
+        .unwrap();
+        assert!(matches!(r.rewind().unwrap(), IOResult::Done(())));
+        let mut walked = Vec::new();
+        while r.has_record() {
+            let IOResult::Done(Some(record)) = r.record().unwrap() else {
+                panic!("a row with no record");
+            };
+            walked.push(format!("{:?}", record.get_values().unwrap()));
+            assert!(matches!(r.next().unwrap(), IOResult::Done(())));
+        }
+        let want: Vec<String> = [(i64::MIN, 1), (-1, 2), (0, 3), (1, 4), (i64::MAX, 5)]
+            .into_iter()
+            .map(|(int, rowid)| {
+                format!(
+                    "{:?}",
+                    [
+                        crate::ValueRef::Numeric(crate::Numeric::Integer(int)),
+                        crate::ValueRef::Numeric(crate::Numeric::Integer(rowid)),
+                    ]
+                )
+            })
+            .collect();
+        assert_eq!(walked, want);
+
+        let record_order = KeyOrder::index(info(SortOrder::Asc, 2));
+        assert!(matches!(
+            decode_order(&encode_order(&record_order).unwrap()).unwrap(),
+            KeyOrder::Record { .. }
+        ));
+        let mut unknown = encode_order(&order).unwrap();
+        if let Some(version) = unknown.first_mut() {
+            *version = 3;
+        }
+        for misshapen in [
+            unknown,
+            encode_order(&KeyOrder::unique_int_be8(info(SortOrder::Desc, 2))).unwrap(),
+            encode_order(&KeyOrder::unique_int_be8(info(SortOrder::Asc, 3))).unwrap(),
+        ] {
+            let refused = decode_order(&misshapen).map(|_| ());
+            assert!(
+                matches!(refused, Err(LimboError::Corrupt(_))),
+                "{refused:?}"
+            );
+        }
+        assert!(matches!(
+            encode_order(&KeyOrder::rowid()),
+            Err(LimboError::InternalError(_))
+        ));
+    }
 
     /// AC-G8.2.1, decision 10: do a SQL load of 1,000 rows and an index over them, no reader
     /// open, then count them through the index. Expect: no row keeps versions once the index's
