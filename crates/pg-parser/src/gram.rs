@@ -750,6 +750,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1642 => (0x2105_41e7_4a78_96e0, insert_stmt),
         // insert_target: qualified_name
         1643 => (0x85ed_2683_fbb2_8bba, top),
+        // insert_target: qualified_name AS ColId
+        1644 => (0x5f27_7801_1a8c_c0c4, |r| relation_alias(r, 3)),
+        // insert_rest: SelectStmt
+        1645 => (0xfe26_d122_f4d6_740f, insert_rest_all),
         // insert_rest: '(' insert_column_list ')' SelectStmt
         1647 => (0xdb9b_ea3e_cc7b_6905, insert_rest),
         // insert_column_list: insert_column_item
@@ -1077,18 +1081,44 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         1986 => (0xa0fc_f20c_7374_334f, |r| generic_type(r, false)),
         // GenericType: type_function_name attrs opt_type_modifiers
         1987 => (0x9241_9142_11fe_2eae, |r| generic_type(r, true)),
+        // opt_type_modifiers: '(' expr_list ')'
+        1988 => (0xe3de_9162_4ac5_0277, |r| Ok(r.take(2))),
         // opt_type_modifiers: /* EMPTY */
         1989 => (0x5195_4352_6e6c_0588, nil),
-        // Numeric: INT_P
-        1990 => (0x7ebf_d128_317b_820d, |r| system_type_at(r, "int4")),
+        // Numeric: INT_P | INTEGER
+        1990 | 1991 => (0x7ebf_d128_317b_820d, |r| system_type_at(r, "int4")),
+        // Numeric: SMALLINT
+        1992 => (0x5368_37ee_4981_2b57, |r| system_type_at(r, "int2")),
         // Numeric: BIGINT
         1993 => (0xc92a_6be6_f04b_95f1, |r| system_type_at(r, "int8")),
-        // Character: CharacterWithLength
-        2009 => (0x23a8_122b_16a8_44c6, top),
+        // Numeric: REAL
+        1994 => (0x8302_0db1_dbab_865a, |r| system_type_at(r, "float4")),
+        // Numeric: FLOAT_P opt_float
+        1995 => (0x4200_0292_403b_63d2, float_type),
+        // Numeric: DOUBLE_P PRECISION
+        1996 => (0x7ba9_7e0c_e6bc_f85c, |r| system_type_at(r, "float8")),
+        // Numeric: DECIMAL_P | DEC | NUMERIC opt_type_modifiers
+        1997..=1999 => (0x55bf_4d3a_f3d4_4c98, numeric_type),
+        // Numeric: BOOLEAN_P
+        2000 => (0xc94f_e884_77c5_e130, |r| system_type_at(r, "bool")),
+        // opt_float: '(' Iconst ')'
+        2001 => (0xe880_1e21_c8b6_510a, opt_float),
+        // opt_float: /* EMPTY */
+        2002 => (0x8c26_c4e7_1da5_2d7c, |r| {
+            system_type(r, "float8".to_owned(), Vec::new(), -1)
+        }),
+        // Character: CharacterWithLength | CharacterWithoutLength
+        2009 | 2010 => (0x23a8_122b_16a8_44c6, top),
         // CharacterWithLength: character '(' Iconst ')'
         2013 => (0x6cd1_8050_a87f_85ea, character_with_length),
-        // character: CHAR_P opt_varying
-        2016 => (0xa771_08d3_389e_366e, character),
+        // CharacterWithoutLength: character
+        2014 => (0xc45d_9c73_c295_41d2, character_without_length),
+        // character: CHARACTER opt_varying | CHAR_P opt_varying
+        2015 | 2016 => (0xa771_08d3_389e_366e, character),
+        // character: VARCHAR
+        2017 => (0x1463_e599_0389_59b1, |_| Ok(word("varchar"))),
+        // opt_varying: VARYING
+        2021 => (0xbecc_7a2e_167f_61d9, |_| Ok(Value::Bool(true))),
         // opt_varying: /* EMPTY */
         2022 => (0xf9a7_c703_e0b2_bd02, |_| Ok(Value::Bool(false))),
         // ConstDatetime: TIMESTAMP opt_timezone
@@ -1105,8 +1135,12 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2055 => (0x34ef_b0cc_0323_8888, |r| a_expr_op(r, "+")),
         // a_expr: a_expr '-' a_expr
         2056 => (0x94b8_110d_a054_53de, |r| a_expr_op(r, "-")),
+        // a_expr: a_expr '*' a_expr
+        2057 => (0x218d_c77a_5136_8b1d, |r| a_expr_op(r, "*")),
         // a_expr: a_expr '/' a_expr
         2058 => (0x25dc_16de_5219_d95c, |r| a_expr_op(r, "/")),
+        // a_expr: a_expr '%' a_expr
+        2059 => (0x2b46_abe5_3837_13b6, |r| a_expr_op(r, "%")),
         // a_expr: a_expr '<' a_expr
         2061 => (0x40e8_d732_92b6_8e93, |r| a_expr_op(r, "<")),
         // a_expr: a_expr '>' a_expr
@@ -1121,8 +1155,10 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2066 => (0x9ded_22b4_57b1_9aff, |r| a_expr_op(r, "<>")),
         // a_expr: a_expr AND a_expr
         2069 => (0x9b8b_3cb2_7846_ac2b, and_expr),
+        // a_expr: a_expr IS NULL_P
+        2085 => (0x474b_94da_45eb_9c68, |r| null_test(r, 0)),
         // a_expr: a_expr IS NOT NULL_P
-        2087 => (0x2ce6_900c_856e_049e, is_not_null),
+        2087 => (0x2ce6_900c_856e_049e, |r| null_test(r, 1)),
         // c_expr: columnref
         2140 => (0x9113_5026_c13a_e4a7, top),
         // c_expr: AexprConst
@@ -1187,6 +1223,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2456 => (0x5aa0_8862_5693_2d5f, list1),
         // target_list: target_list ',' target_el
         2457 => (0xc5c0_8990_2dd2_681e, append),
+        // target_el: a_expr AS ColLabel
+        2458 => (0x0bea_7f6f_72c6_7f43, aliased_target_el),
         // target_el: a_expr
         2460 => (0xfe9d_afba_fed1_0593, target_el),
         // qualified_name: ColId
@@ -1214,7 +1252,11 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         // AexprConst: Sconst
         2475 => (0xeb6d_7390_faf1_1cfe, string_const),
         // AexprConst: TRUE_P
-        2483 => (0x8819_5c83_6cd1_1185, true_const),
+        2483 => (0x8819_5c83_6cd1_1185, |r| bool_const(r, true)),
+        // AexprConst: FALSE_P
+        2484 => (0xeb1a_c717_bd55_2462, |r| bool_const(r, false)),
+        // AexprConst: NULL_P
+        2485 => (0x33c6_9495_fd52_87ee, null_const),
         // Iconst: ICONST
         2486 => (0x35a8_92e8_20e5_a06b, top),
         // Sconst: SCONST
@@ -1227,10 +1269,14 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2490 => (0x39c0_f4c2_5e5c_17aa, negative_iconst),
         // ColId: IDENT
         2504 => (0xa007_892c_3e21_a49b, top),
+        // ColId: unreserved_keyword
+        2505 => (0x1d4d_f16c_54a7_2564, top),
+        // ColId: col_name_keyword
+        2506 => (0x0f87_a177_22a9_8584, top),
         // type_function_name: IDENT
         2507 => (0x2c4d_653c_2123_81fb, top),
-        // type_function_name: unreserved_keyword
-        2508 => (0x1d4d_f16c_54a7_2564, top),
+        // type_function_name: unreserved_keyword | type_func_name_keyword
+        2508 | 2509 => (0x1d4d_f16c_54a7_2564, top),
         // NonReservedWord: IDENT
         2510 => (0x2c4d_653c_2123_81fb, top),
         // NonReservedWord: unreserved_keyword
@@ -1347,8 +1393,12 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2122 => (0x34ef_b0cc_0323_8888, |r| a_expr_op(r, "+")),
         // b_expr: b_expr '-' b_expr
         2123 => (0x94b8_110d_a054_53de, |r| a_expr_op(r, "-")),
+        // b_expr: b_expr '*' b_expr
+        2124 => (0x218d_c77a_5136_8b1d, |r| a_expr_op(r, "*")),
         // b_expr: b_expr '/' b_expr
         2125 => (0x25dc_16de_5219_d95c, |r| a_expr_op(r, "/")),
+        // b_expr: b_expr '%' b_expr
+        2126 => (0x2b46_abe5_3837_13b6, |r| a_expr_op(r, "%")),
         // b_expr: b_expr '<' b_expr
         2128 => (0x40e8_d732_92b6_8e93, |r| a_expr_op(r, "<")),
         // b_expr: b_expr '>' b_expr
@@ -2001,6 +2051,19 @@ fn aliased_relation(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     Ok(Value::Node(Some(relation)))
 }
 
+/// `target_el: a_expr AS ColLabel`: a ResTarget named `$3`.
+fn aliased_target_el(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let val = r.node(1)?;
+    let name = r.string(3)?;
+    let location = r.at(1)?;
+    r.make(Node::ResTarget {
+        name: Some(name),
+        indirection: Vec::new(),
+        val,
+        location,
+    })
+}
+
 /// `target_el: a_expr`: a ResTarget with no name.
 fn target_el(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     let val = r.node(1)?;
@@ -2010,6 +2073,20 @@ fn target_el(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
         indirection: Vec::new(),
         val,
         location,
+    })
+}
+
+/// `insert_rest: SelectStmt` (no explicit column list).
+fn insert_rest_all(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let select_stmt = r.node(1)?;
+    r.make(Node::InsertStmt {
+        relation: None,
+        cols: Vec::new(),
+        select_stmt,
+        on_conflict_clause: None,
+        returning_clause: None,
+        with_clause: None,
+        override_kind: 0,
     })
 }
 
@@ -2661,13 +2738,13 @@ fn and_expr(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// `a_expr IS NOT NULL_P`: IS_NOT_NULL, 1.
-fn is_not_null(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+/// `a_expr IS [NOT] NULL_P`: IS_NULL (0) or IS_NOT_NULL (1).
+fn null_test(r: &mut Reduce<'_>, nulltesttype: i32) -> Result<Value, Refusal> {
     let arg = r.node(1)?;
     let location = r.at(2)?;
     r.make(Node::NullTest {
         arg,
-        nulltesttype: 1,
+        nulltesttype,
         argisrow: false,
         location,
     })
@@ -2737,13 +2814,19 @@ fn dotted_relation(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     })
 }
 
-/// makeBoolAConst(true, @1).
-fn true_const(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+/// makeBoolAConst(value, @1).
+fn bool_const(r: &mut Reduce<'_>, value: bool) -> Result<Value, Refusal> {
     let location = r.at(1)?;
     r.make(Node::AConst {
-        val: Val::Boolean(true),
+        val: Val::Boolean(value),
         location,
     })
+}
+
+/// makeNullAConst(@1).
+fn null_const(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let location = r.at(1)?;
+    r.make(Node::NullConst { location })
 }
 
 /// makeIntConst.
@@ -2866,6 +2949,62 @@ fn timestamp(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
 /// `character: CHAR_P opt_varying`.
 fn character(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
     Ok(word(if r.boolean(2)? { "varchar" } else { "bpchar" }))
+}
+
+/// `Numeric: FLOAT_P opt_float`.
+fn float_type(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let location = r.at(1)?;
+    let id = r.node(2)?.ok_or_else(fault)?;
+    let Node::TypeName { location: at, .. } = r.tree.get_mut(id)? else {
+        return Err(fault());
+    };
+    *at = location;
+    Ok(Value::Node(Some(id)))
+}
+
+/// `opt_float: '(' Iconst ')'`: PG 19 IEEE precision bounds (1..=24 -> float4, 25..=53 -> float8).
+fn opt_float(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let precision = r.int(2)?;
+    if precision < 1 {
+        return Err(r.refuse(
+            INVALID_PARAMETER_VALUE,
+            2,
+            "precision for type float must be at least 1 bit",
+        ));
+    }
+    if precision <= 24 {
+        return system_type(r, "float4".to_owned(), Vec::new(), -1);
+    }
+    if precision <= 53 {
+        return system_type(r, "float8".to_owned(), Vec::new(), -1);
+    }
+    Err(r.refuse(
+        INVALID_PARAMETER_VALUE,
+        2,
+        "precision for type float must be less than 54 bits",
+    ))
+}
+
+/// `Numeric: DECIMAL_P | DEC | NUMERIC opt_type_modifiers`.
+fn numeric_type(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let typmods = r.list(2)?;
+    let location = r.at(1)?;
+    system_type(r, "numeric".to_owned(), typmods, location)
+}
+
+/// `CharacterWithoutLength: character`: char defaults to char(1), varchar has no length limit.
+fn character_without_length(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let name = r.string(1)?;
+    let location = r.at(1)?;
+    let typmods = if name == "bpchar" {
+        vec![r.push(Node::AConst {
+            val: Val::Integer(1),
+            location: -1,
+        })?]
+    } else {
+        Vec::new()
+    };
+    system_type(r, name, typmods, location)
 }
 
 /// `CharacterWithLength: character '(' Iconst ')'`: the length a typmod, makeIntConst at @3.
@@ -4076,7 +4215,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 546);
+        assert_eq!(n, 576);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte

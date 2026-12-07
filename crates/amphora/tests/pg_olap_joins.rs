@@ -724,3 +724,1655 @@ fn analyze_and_vacuum_analyze_write_the_engines_statistics() {
     let missing = simple(&mut session, "ANALYZE nope");
     assert_eq!(sqlstates(&missing), ["42P01"]);
 }
+
+/// W4-B4a2 E2E PG wire parity: SELECT */t.*, DISTINCT, HAVING, CASE, COALESCE, BETWEEN,
+/// LIKE/ILIKE/ESCAPE, IN (list), NULL/IS NULL/IS DISTINCT FROM, BOOL & VARCHAR(n) text+binary,
+/// WITH non-recursive CTEs, EXISTS/IN/scalar SubLinks (including exact 21000 cardinality error),
+/// CREATE [UNIQUE] INDEX [IF NOT EXISTS], ALTER TABLE ADD PRIMARY KEY on nullable column,
+/// multi-col UPDATE, multi-row INSERT, and INSERT ... ON CONFLICT DO NOTHING / DO UPDATE.
+#[test]
+fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. BOOL, VARCHAR(n), CHAR(n) DDL + multi-row INSERT (omitted & explicit column lists) +
+    //    VARCHAR(4) trailing space trim & 22001 overflow + ALTER TABLE ADD PRIMARY KEY on nullable col.
+    ok(
+        &mut session,
+        "CREATE TABLE items (id integer, grp integer, name text, code char(4), tag varchar(4), active boolean)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO items VALUES \
+         (1, 10, 'Alpha', 'ab', 'xy    ', true), \
+         (2, 10, 'beta', 'cd  ', 'zw', false), \
+         (3, 20, 'ALPHA', 'ef', NULL, NULL), \
+         (4, 20, 'a%b_c', 'gh', 'ok', true)",
+    );
+    // VARCHAR(4) overflow with non-space refuses 22001.
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, tag) VALUES (99, 'abcde')"
+        )),
+        ["22001"]
+    );
+    // ALTER TABLE ADD PRIMARY KEY on nullable column with non-NULL rows adds NOT NULL + unique index.
+    ok(&mut session, "ALTER TABLE items ADD PRIMARY KEY (id)");
+    // Subsequent NULL insert into PK column refuses 23502; duplicate refuses 23505.
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, grp) VALUES (NULL, 1)"
+        )),
+        ["23502"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, grp) VALUES (1, 1)"
+        )),
+        ["23505"]
+    );
+    // Nullable column containing NULL refuses ALTER TABLE ADD PRIMARY KEY with 23502.
+    ok(
+        &mut session,
+        "CREATE TABLE has_nulls (k integer, v integer); INSERT INTO has_nulls VALUES (1, 10), (NULL, 20)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "ALTER TABLE has_nulls ADD PRIMARY KEY (k)"
+        )),
+        ["23502"]
+    );
+
+    // Binary & text round-trip for BOOL and VARCHAR(4).
+    let bin_bt = extended(
+        &mut session,
+        "SELECT active, tag FROM items WHERE id = $1",
+        &[INT4],
+        &[Param::Binary(Some(1i32.to_be_bytes().to_vec()))],
+        1,
+    );
+    assert_eq!(
+        data_rows(&bin_bt),
+        [vec![Some(vec![1u8]), Some(b"xy  ".to_vec())]]
+    );
+
+    // 2. SELECT * / t.*, DISTINCT, HAVING.
+    let star = ok(&mut session, "SELECT i.* FROM items AS i WHERE i.id = 1");
+    assert_eq!(
+        text_rows(&star),
+        [vec![
+            s("1"),
+            s("10"),
+            s("Alpha"),
+            s("ab  "),
+            s("xy  "),
+            s("t")
+        ]]
+    );
+    let distinct = ok(&mut session, "SELECT DISTINCT grp FROM items ORDER BY grp");
+    assert_eq!(text_rows(&distinct), [vec![s("10")], vec![s("20")]]);
+    let having = ok(
+        &mut session,
+        "SELECT grp, count(*), sum(id) FROM items GROUP BY grp HAVING sum(id) > 3 ORDER BY grp",
+    );
+    assert_eq!(text_rows(&having), [vec![s("20"), s("2"), s("7")]]);
+
+    // 3. CASE (searched & simple + runtime short-circuit & plan-time folding/pruning),
+    //    COALESCE (1-arg, multi-arg, folding/pruning),
+    //    BETWEEN / NOT BETWEEN / SYMMETRIC, LIKE / ILIKE / ESCAPE (incl. bpchar padded LIKE),
+    //    IN / NOT IN (3VL NULLs), IS NULL / IS DISTINCT FROM / NULLIF.
+    let exprs_out = ok(
+        &mut session,
+        "SELECT \
+         CASE WHEN id = 1 THEN 'one' WHEN id = 2 THEN 'two' ELSE 'other' END, \
+         CASE grp WHEN 10 THEN 100 ELSE 200 END, \
+         CASE WHEN id > 0 THEN id ELSE 1 / (id - id) END, \
+         COALESCE(tag, 'none'), \
+         COALESCE(id) \
+         FROM items WHERE id IN (1, 3) ORDER BY id",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT CASE WHEN id > 0 THEN id ELSE 1 / 0 END FROM items"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT COALESCE(id, 1 / 0) FROM items"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT CASE WHEN true THEN 7 ELSE 1 / 0 END, COALESCE(7, 1 / 0)"
+        )),
+        [vec![s("7"), s("7")]]
+    );
+    assert_eq!(
+        text_rows(&exprs_out),
+        [
+            vec![s("one"), s("100"), s("1"), s("xy  "), s("1")],
+            vec![s("other"), s("200"), s("3"), s("none"), s("3")],
+        ]
+    );
+    let preds = ok(
+        &mut session,
+        "SELECT \
+         5 BETWEEN 1 AND 10, \
+         5 BETWEEN SYMMETRIC 10 AND 1, \
+         5 NOT BETWEEN SYMMETRIC 10 AND 1, \
+         1 IN (1, NULL), \
+         2 IN (1, NULL), \
+         1 NOT IN (2, NULL), \
+         1 NOT IN (1, NULL), \
+         NULL IS NULL, \
+         1 IS DISTINCT FROM NULL, \
+         NULLIF(5, 5)",
+    );
+    assert_eq!(
+        text_rows(&preds),
+        [vec![
+            s("t"),
+            s("t"),
+            s("f"),
+            s("t"),
+            None,
+            None,
+            s("f"),
+            s("t"),
+            s("t"),
+            None,
+        ]]
+    );
+    let likes = ok(
+        &mut session,
+        "SELECT id FROM items WHERE name ILIKE 'alpha' ORDER BY id",
+    );
+    assert_eq!(text_rows(&likes), [vec![s("1")], vec![s("3")]]);
+    let esc = ok(
+        &mut session,
+        "SELECT id FROM items WHERE name LIKE 'a!%b!_c' ESCAPE '!'",
+    );
+    assert_eq!(text_rows(&esc), [vec![s("4")]]);
+    let bp_like = ok(
+        &mut session,
+        "SELECT code LIKE 'ab', code LIKE 'ab  ', code LIKE 'ab%' FROM items WHERE id = 1",
+    );
+    assert_eq!(text_rows(&bp_like), [vec![s("f"), s("t"), s("t")]]);
+
+    // 4. Non-recursive WITH CTEs (column aliases & chaining).
+    let cte = ok(
+        &mut session,
+        "WITH g(group_id, total) AS (SELECT grp, sum(id) FROM items GROUP BY grp), \
+         big AS (SELECT group_id, total FROM g WHERE total > 3) \
+         SELECT * FROM big ORDER BY group_id",
+    );
+    assert_eq!(text_rows(&cte), [vec![s("20"), s("7")]]);
+
+    // 5. SubLink: EXISTS (correlated), IN / NOT IN (subquery), scalar (0, 1, and >1 -> 21000).
+    let sub_ok = ok(
+        &mut session,
+        "SELECT id, (SELECT count(*) FROM items AS inner_i WHERE inner_i.grp = outer_i.grp) \
+         FROM items AS outer_i \
+         WHERE EXISTS (SELECT 1 FROM items AS e WHERE e.grp = outer_i.grp AND e.active = true) \
+         AND id IN (SELECT id FROM items WHERE grp = 10) \
+         ORDER BY id",
+    );
+    assert_eq!(
+        text_rows(&sub_ok),
+        [vec![s("1"), s("2")], vec![s("2"), s("2")]]
+    );
+    let scalar_01 = ok(
+        &mut session,
+        "SELECT (SELECT name FROM items WHERE id = 999), (SELECT name FROM items WHERE id = 1)",
+    );
+    assert_eq!(text_rows(&scalar_01), [vec![None, s("Alpha")]]);
+    // Uncorrelated scalar subquery returning >1 row -> exact PG 19 SQLSTATE 21000!
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT (SELECT id FROM items)")),
+        ["21000"]
+    );
+    // Correlated scalar subquery returning >1 row -> exact PG 19 SQLSTATE 21000!
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT id, (SELECT inner_i.id FROM items AS inner_i WHERE inner_i.grp = outer_i.grp) FROM items AS outer_i"
+        )),
+        ["21000"]
+    );
+
+    // 6. CREATE [UNIQUE] INDEX [IF NOT EXISTS] + duplicate 42P07 + missing col 42703.
+    let cidx = ok(
+        &mut session,
+        "CREATE INDEX idx_items_grp ON items(grp DESC)",
+    );
+    assert_eq!(command_tags(&cidx), ["CREATE INDEX"]);
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX idx_items_grp ON items(grp)"
+        )),
+        ["42P07"]
+    );
+    let cidx_ine = ok(
+        &mut session,
+        "CREATE INDEX IF NOT EXISTS idx_items_grp ON items(grp)",
+    );
+    assert_eq!(command_tags(&cidx_ine), ["CREATE INDEX"]);
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX idx_bad ON items(nosuch)"
+        )),
+        ["42703"]
+    );
+    ok(
+        &mut session,
+        "CREATE UNIQUE INDEX idx_items_name ON items(name)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, name) VALUES (9, 'Alpha')"
+        )),
+        ["23505"]
+    );
+
+    // 7. Multi-column UPDATE + INSERT ... ON CONFLICT DO NOTHING / DO UPDATE (column & ON CONSTRAINT).
+    let upd = ok(
+        &mut session,
+        "UPDATE items SET grp = grp + 1, active = false WHERE id = 1",
+    );
+    assert_eq!(command_tags(&upd), ["UPDATE 1"]);
+    let after_upd = ok(&mut session, "SELECT grp, active FROM items WHERE id = 1");
+    assert_eq!(text_rows(&after_upd), [vec![s("11"), s("f")]]);
+
+    let dn = ok(
+        &mut session,
+        "INSERT INTO items (id, grp, name) VALUES (1, 99, 'dup') ON CONFLICT ON CONSTRAINT items_pkey DO NOTHING",
+    );
+    assert_eq!(command_tags(&dn), ["INSERT 0 0"]);
+    let du = ok(
+        &mut session,
+        "INSERT INTO items (id, grp, name) VALUES (1, 5, 'Alpha') ON CONFLICT (id) DO UPDATE SET grp = items.grp + excluded.grp, active = true WHERE items.grp < 20",
+    );
+    assert_eq!(command_tags(&du), ["INSERT 0 1"]);
+    let after_du = ok(&mut session, "SELECT grp, active FROM items WHERE id = 1");
+    assert_eq!(text_rows(&after_du), [vec![s("16"), s("t")]]);
+
+    // 8. Exact PG 19 error SQLSTATEs and honest fail-closed 0A000 boundaries.
+    for (sql, expected) in [
+        ("SELECT *", "42601"),
+        ("SELECT DISTINCT grp FROM items ORDER BY id", "42P10"),
+        ("SELECT DISTINCT ON (grp) grp FROM items", "0A000"),
+        ("SELECT grp FROM items HAVING count(*) > 0", "42803"),
+        ("SELECT CASE WHEN true THEN 1 ELSE true END", "42804"),
+        ("SELECT COALESCE(1, true)", "42804"),
+        ("SELECT 'a' LIKE 'a' ESCAPE '!!'", "22025"),
+        (
+            "WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c",
+            "42712",
+        ),
+        ("WITH c(a, b) AS (SELECT 1) SELECT * FROM c", "42P10"),
+        ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
+        ("SELECT (SELECT id, grp FROM items LIMIT 1)", "42601"),
+        ("SELECT 1 IN (SELECT id, grp FROM items)", "42601"),
+        ("UPDATE items SET grp = 1, grp = 2 WHERE id = 1", "42601"),
+        (
+            "INSERT INTO items (id, grp) VALUES (50, 1), (51, 2, 3)",
+            "42601",
+        ),
+        (
+            "INSERT INTO items (id, grp) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET grp = grp + 1",
+            "42702",
+        ),
+        (
+            "INSERT INTO items (id, grp) VALUES (1, 2) ON CONFLICT ON CONSTRAINT nope DO NOTHING",
+            "42704",
+        ),
+        ("CREATE TABLE flt (x float8)", "0A000"),
+        ("CREATE TABLE num (x numeric(10, 2))", "0A000"),
+        ("CREATE TABLE dt (x date)", "0A000"),
+        ("DELETE FROM items WHERE id = 1 RETURNING id", "0A000"),
+    ] {
+        assert_eq!(sqlstates(&simple(&mut session, sql)), [expected], "{sql}");
+    }
+    // Extended Bind of SELECT ... FOR UPDATE remains explicitly refused 0A000 by portal.rs.
+    let resp = extended(
+        &mut session,
+        "SELECT id FROM items WHERE id = $1 FOR UPDATE",
+        &[INT4],
+        &[Param::Binary(Some(1i32.to_be_bytes().to_vec()))],
+        0,
+    );
+    assert_eq!(sqlstates(&resp), ["0A000"]);
+}
+
+/// Each RowDescription field's `(name, table_oid != 0, attnum, type_oid, typmod)`.
+fn field_meta(msgs: &[(u8, Vec<u8>)]) -> Vec<(String, bool, i16, u32, i32)> {
+    let Some((_, body)) = msgs.iter().find(|(t, _)| *t == b'T') else {
+        return Vec::new();
+    };
+    let count = usize::try_from(i16::from_be_bytes(body[0..2].try_into().unwrap())).unwrap();
+    let mut at = 2usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end = at + body[at..].iter().position(|b| *b == 0).unwrap();
+        let name = String::from_utf8(body[at..end].to_vec()).unwrap();
+        at = end + 1;
+        let table = u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+        let attnum = i16::from_be_bytes(body[at + 4..at + 6].try_into().unwrap());
+        let type_oid = u32::from_be_bytes(body[at + 6..at + 10].try_into().unwrap());
+        let typmod = i32::from_be_bytes(body[at + 12..at + 16].try_into().unwrap());
+        at += 18;
+        out.push((name, table != 0, attnum, type_oid, typmod));
+    }
+    out
+}
+
+/// W4-B4a2-FIX-1 E2E PG 19 wire parity regressions covering all blind-review differential fixes.
+#[test]
+fn olap2_fix1_pg19_differential_regressions_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. P0: WITH ... INSERT / UPDATE / DELETE write strictly to their target relation.
+    ok(
+        &mut session,
+        "CREATE TABLE incoming(id int); CREATE TABLE archive(id int); INSERT INTO incoming VALUES (10)",
+    );
+    ok(
+        &mut session,
+        "WITH batch AS (SELECT id FROM incoming) INSERT INTO archive(id) VALUES (1)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT id FROM incoming ORDER BY id")),
+        [vec![s("10")]]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT id FROM archive ORDER BY id")),
+        [vec![s("1")]]
+    );
+    ok(
+        &mut session,
+        "WITH batch AS (SELECT id FROM incoming) UPDATE archive SET id = (SELECT max(id) FROM batch) WHERE id = 1",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT id FROM archive")),
+        [vec![s("10")]]
+    );
+    ok(
+        &mut session,
+        "WITH batch AS (SELECT id FROM incoming) DELETE FROM archive WHERE id IN (SELECT id FROM batch)",
+    );
+    assert!(text_rows(&ok(&mut session, "SELECT id FROM archive")).is_empty());
+
+    // 2. Duplicate CTE column names & CTE name/scope isolation.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH c(x, x) AS (SELECT 1, 2) SELECT * FROM c"
+        )),
+        [vec![s("1"), s("2")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH c AS (SELECT 1 AS v, 2 AS v) SELECT c.* FROM c"
+        )),
+        [vec![s("1"), s("2")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH c(x, x) AS (SELECT 1, 2) SELECT x FROM c"
+        )),
+        ["42702"]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE bag(x int); INSERT INTO bag VALUES (4); \
+         CREATE TABLE saved(x int); INSERT INTO saved VALUES (9); \
+         CREATE TABLE laterct(x int); INSERT INTO laterct VALUES (13)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH bag AS (SELECT x FROM public.bag) SELECT * FROM bag"
+        )),
+        [vec![s("4")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH saved(x) AS (SELECT 1) SELECT x FROM public.saved"
+        )),
+        [vec![s("9")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH early AS (SELECT x FROM laterct), laterct(x) AS (SELECT 17) SELECT * FROM early"
+        )),
+        [vec![s("13")]]
+    );
+
+    // 3. bpchar padding preserved through CASE, COALESCE, NULLIF, and mixed-width branches.
+    ok(
+        &mut session,
+        "CREATE TABLE pad(x char(4)); INSERT INTO pad VALUES ('xy'); \
+         CREATE TABLE bw(a char(2), b char(4), i int); INSERT INTO bw VALUES ('p', 'q', 1), ('p', 'q', 2)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (CASE WHEN true THEN x ELSE NULL END) LIKE 'xy__', \
+                    COALESCE(x, NULL) LIKE 'xy__', \
+                    NULLIF(x, 'zz') LIKE 'xy__' FROM pad"
+        )),
+        [vec![s("t"), s("t"), s("t")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT i, (CASE WHEN i = 1 THEN a ELSE b END) LIKE '_ ', \
+                       (CASE WHEN i = 1 THEN a ELSE b END) LIKE '_   ' FROM bw ORDER BY i"
+        )),
+        [vec![s("1"), s("t"), s("f")], vec![s("2"), s("f"), s("t")],]
+    );
+
+    // 4. UPDATE/DELETE subqueries (SET correlated+uncorrelated, DELETE WHERE correlated, UPDATE WHERE -> 0A000).
+    ok(
+        &mut session,
+        "CREATE TABLE dml(k int, v int); INSERT INTO dml VALUES (1, 10), (2, 20)",
+    );
+    ok(
+        &mut session,
+        "UPDATE dml SET v = (SELECT dml.v + 1) WHERE k = 1",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM dml ORDER BY k")),
+        [vec![s("1"), s("11")], vec![s("2"), s("20")]]
+    );
+    ok(&mut session, "UPDATE dml SET v = (SELECT 7) WHERE k = 1");
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM dml ORDER BY k")),
+        [vec![s("1"), s("7")], vec![s("2"), s("20")]]
+    );
+    ok(
+        &mut session,
+        "DELETE FROM dml WHERE EXISTS (SELECT 1 WHERE dml.k = 2)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k FROM dml ORDER BY k")),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "UPDATE dml SET v = 1 WHERE EXISTS (SELECT 1 WHERE dml.k = 1)"
+        )),
+        ["0A000"]
+    );
+
+    // 5. Correlated scalar subquery with SELECT DISTINCT avoids false 21000 and still catches >1 distinct.
+    ok(
+        &mut session,
+        "CREATE TABLE sdu(k int); INSERT INTO sdu VALUES (1), (1)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT DISTINCT k FROM sdu WHERE k = outerr.k) FROM sdu AS outerr"
+        )),
+        [vec![s("1")], vec![s("1")]]
+    );
+    ok(&mut session, "INSERT INTO sdu VALUES (2)");
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (SELECT DISTINCT k FROM sdu WHERE k >= outerr.k) FROM sdu AS outerr"
+        )),
+        ["21000"]
+    );
+
+    // 6. User CREATE INDEX *_pkey refused 0A000 so fake PK never masks 42803 or blocks ADD PRIMARY KEY.
+    ok(
+        &mut session,
+        "CREATE TABLE orders_at(store int, amount int); INSERT INTO orders_at VALUES (1, 10), (1, 20)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX orders_at_pkey ON orders_at(store)"
+        )),
+        ["0A000"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT store, amount, count(*) FROM orders_at GROUP BY store"
+        )),
+        ["42803"]
+    );
+    ok(
+        &mut session,
+        "ALTER TABLE orders_at ADD PRIMARY KEY (amount)",
+    );
+
+    // 7. Ungrouped outer columns in correlated subqueries and outer-aggregate subqueries -> 42803.
+    ok(
+        &mut session,
+        "CREATE TABLE gr(i int, j int); INSERT INTO gr VALUES (1, 10), (1, 20)",
+    );
+    for sql in [
+        "SELECT i, (SELECT gr.j) FROM gr GROUP BY i",
+        "SELECT i FROM gr GROUP BY i HAVING (SELECT gr.j) > 0",
+        "SELECT i, (SELECT count(gr.i)) FROM gr",
+    ] {
+        assert_eq!(sqlstates(&simple(&mut session, sql)), ["42803"], "{sql}");
+    }
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT (SELECT sum(gr.j)) FROM gr")),
+        [vec![s("30")]]
+    );
+
+    // 8. HAVING without GROUP BY or aggregate.
+    ok(
+        &mut session,
+        "CREATE TABLE hv(i int); INSERT INTO hv VALUES (1), (2)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT 4 FROM hv HAVING true")),
+        [vec![s("4")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT 4 FROM hv WHERE false HAVING true"
+        )),
+        [vec![s("4")]]
+    );
+    assert!(text_rows(&ok(&mut session, "SELECT 4 HAVING false")).is_empty());
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT i FROM hv HAVING true")),
+        ["42803"]
+    );
+
+    // 9. CREATE INDEX IF NOT EXISTS across tables & repeated anonymous auto-naming.
+    ok(
+        &mut session,
+        "CREATE TABLE ia(k int); CREATE TABLE ib(k int); CREATE INDEX ix_name ON ia(k)",
+    );
+    ok(&mut session, "CREATE INDEX IF NOT EXISTS ix_name ON ib(k)");
+    ok(&mut session, "CREATE INDEX ON ib(k)");
+    ok(&mut session, "CREATE INDEX ON ib(k)");
+
+    // 10. Prefix INSERT with omitted column list vs explicit column list.
+    ok(
+        &mut session,
+        "CREATE TABLE pref(i int, j int); INSERT INTO pref VALUES (1), (2)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT i, j FROM pref ORDER BY i")),
+        [vec![s("1"), None], vec![s("2"), None]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO pref(i, j) VALUES (3), (4)"
+        )),
+        ["42601"]
+    );
+
+    // 11. EXISTS target simplification (incl. agg_exists & LIMIT 0) & unused CTE omission.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT 1/0), EXISTS(SELECT 1/0 WHERE false)"
+        )),
+        [vec![s("t"), s("f")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT EXISTS(SELECT 1/0 LIMIT 0)")),
+        ["22012"]
+    );
+    ok(&mut session, "CREATE TABLE aggex(i int)");
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT count(*) FROM aggex)"
+        )),
+        [vec![s("t")]]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "WITH unused AS (SELECT 1/0) SELECT 7")),
+        [vec![s("7")]]
+    );
+
+    // 12. rpad empty fill with >MaxAttrSize length returns source immediately.
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT rpad('a', 10485761, '')")),
+        [vec![s("a")]]
+    );
+
+    // 13. CASE ELSE-first type OID, FigureColname, CTE origins, DISTINCT+ORDER BY SubLink equality.
+    let vt = ok(
+        &mut session,
+        "SELECT CASE WHEN true THEN 'a'::varchar ELSE 'b'::text END",
+    );
+    assert_eq!(field_meta(&vt)[0].3, 25);
+    let tv = ok(
+        &mut session,
+        "SELECT CASE WHEN true THEN 'a'::text ELSE 'b'::varchar END",
+    );
+    assert_eq!(field_meta(&tv)[0].3, 1043);
+    let nm = ok(&mut session, "SELECT (SELECT 7 AS y), NULLIF(1, 2)");
+    assert_eq!(field_meta(&nm)[0].0, "y");
+    assert_eq!(field_meta(&nm)[1].0, "nullif");
+    ok(&mut session, "CREATE TABLE og(i int, v text)");
+    let orig = ok(
+        &mut session,
+        "WITH c AS (SELECT v, i FROM og) SELECT * FROM c",
+    );
+    assert_eq!(
+        field_meta(&orig)
+            .into_iter()
+            .map(|(n, has_t, att, _, _)| (n, has_t, att))
+            .collect::<Vec<_>>(),
+        [("v".to_owned(), true, 2), ("i".to_owned(), true, 1)]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE os(i int); INSERT INTO os VALUES (2), (1)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT DISTINCT (SELECT os.i) FROM os ORDER BY (SELECT os.i)"
+        )),
+        [vec![s("1")], vec![s("2")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT DISTINCT (SELECT i FROM os LIMIT 1) ORDER BY (SELECT i FROM os LIMIT 1)"
+        )),
+        [vec![s("2")]]
+    );
+}
+
+#[test]
+fn olap2_fix2_pg19_differential_regressions_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. UPDATE self-reading subquery sees pre-statement snapshot even when first row skips branch.
+    ok(
+        &mut session,
+        "CREATE TABLE upd(k int, v int); INSERT INTO upd VALUES (1,1),(2,2),(3,3)",
+    );
+    ok(
+        &mut session,
+        "UPDATE upd AS u SET v = (SELECT sum(i.v) FROM upd AS i WHERE i.k <= u.k)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM upd ORDER BY k")),
+        [
+            vec![s("1"), s("1")],
+            vec![s("2"), s("3")],
+            vec![s("3"), s("6")],
+        ]
+    );
+    ok(
+        &mut session,
+        "UPDATE upd AS u SET v = CASE WHEN u.k = 1 THEN 100 ELSE (SELECT sum(i.v) FROM upd AS i) END",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM upd ORDER BY k")),
+        [
+            vec![s("1"), s("100")],
+            vec![s("2"), s("10")],
+            vec![s("3"), s("10")],
+        ]
+    );
+    // Multi-row INSERT ... ON CONFLICT DO UPDATE reading target fails closed (0A000) without mutating rows.
+    ok(
+        &mut session,
+        "CREATE TABLE ucf(k int NOT NULL, v int); ALTER TABLE ucf ADD PRIMARY KEY (k); INSERT INTO ucf VALUES (1,1),(2,2)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO ucf VALUES (1,10),(2,20) ON CONFLICT(k) DO UPDATE SET v = (SELECT sum(v) FROM ucf)"
+        )),
+        ["0A000"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM ucf ORDER BY k")),
+        [vec![s("1"), s("1")], vec![s("2"), s("2")]]
+    );
+
+    // 2. UPSERT target alias and aliased table named `excluded`.
+    ok(
+        &mut session,
+        "CREATE TABLE up_a(k int NOT NULL, v int); ALTER TABLE up_a ADD PRIMARY KEY (k); INSERT INTO up_a VALUES (1,2)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO up_a AS t2 VALUES (1,5) ON CONFLICT(k) DO UPDATE SET v = t2.v + excluded.v",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM up_a")),
+        [vec![s("1"), s("7")]]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE excluded(k int NOT NULL, v int); ALTER TABLE excluded ADD PRIMARY KEY (k); INSERT INTO excluded VALUES (1,2)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO excluded AS dest VALUES (1,5) ON CONFLICT(k) DO UPDATE SET v = dest.v + excluded.v",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM excluded")),
+        [vec![s("1"), s("7")]]
+    );
+
+    // 3. Collision-free reachable generate_series avoids shadowing `pg_generate_series` & dead zero-step.
+    ok(
+        &mut session,
+        "CREATE TABLE pg_generate_series(value int); INSERT INTO pg_generate_series VALUES (29)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH unused AS (SELECT i FROM generate_series(1,3,0) AS g(i)) SELECT value FROM public.pg_generate_series"
+        )),
+        [vec![s("29")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT i FROM generate_series(1,3) AS g(i)) SELECT value FROM public.pg_generate_series WHERE EXISTS(SELECT 1 FROM q)"
+        )),
+        [vec![s("29")]]
+    );
+
+    // 4. SELECT ... FOR UPDATE with table alias, CTE projection, and WHERE subquery 0A000.
+    ok(
+        &mut session,
+        "CREATE TABLE lk(k int NOT NULL, v int); ALTER TABLE lk ADD PRIMARY KEY (k); INSERT INTO lk VALUES (8,10)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH ct(k) AS (SELECT 20) SELECT l.k, l.v, (SELECT max(c.k) FROM ct AS c) FROM lk AS l FOR UPDATE"
+        )),
+        [vec![s("8"), s("10"), s("20")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT l.k FROM lk AS l WHERE EXISTS(SELECT 1 FROM lk AS i WHERE i.k = l.k) FOR UPDATE"
+        )),
+        ["0A000"]
+    );
+
+    // 5 & 6. Outer-owned aggregates lifted from SubLinks; nested / GROUP BY sublink aggs raise 42803.
+    ok(
+        &mut session,
+        "CREATE TABLE quantities(k int); INSERT INTO quantities VALUES (2),(3)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT sum(o.k)) FROM quantities AS o"
+        )),
+        [vec![s("t")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT 1 WHERE max(o.k) > 0) FROM quantities AS o"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT max((SELECT o.k))) FROM quantities AS o"
+        )),
+        [vec![s("3")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT max((SELECT max(o.k))) FROM quantities AS o"
+        )),
+        ["42803"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (SELECT max(o.k)) FROM quantities AS o GROUP BY 1"
+        )),
+        ["42803"]
+    );
+
+    // 7. Mixed-width BPCHAR keeps padding through CTEs/scalars/DISTINCT while comparisons stay blank-insensitive.
+    ok(
+        &mut session,
+        "CREATE TABLE codes(k int, a char(2), b char(4)); INSERT INTO codes VALUES (1,'x','q'),(2,'x','q')",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT k, CASE WHEN k=1 THEN a ELSE b END AS s FROM codes) \
+             SELECT k, s, s LIKE '_ ', s ILIKE '_   ', s = 'x' FROM q ORDER BY k"
+        )),
+        [
+            vec![s("1"), s("x "), s("t"), s("f"), s("t")],
+            vec![s("2"), s("q   "), s("f"), s("t"), s("f")],
+        ]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT k, (SELECT CASE WHEN k=1 THEN a ELSE b END) LIKE '_   ' FROM codes ORDER BY k"
+        )),
+        [vec![s("1"), s("f")], vec![s("2"), s("t")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT DISTINCT CASE WHEN k=1 THEN a ELSE b END AS s FROM codes ORDER BY s"
+        )),
+        [vec![s("q   ")], vec![s("x ")]]
+    );
+
+    // 8. Mixed-literal IN / NOT IN resolves common type across all RHS constants.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT '02' IN ('2', 1), '02' NOT IN ('2', 1), 1 IN ('01', 2)"
+        )),
+        [vec![s("t"), s("f"), s("t")]]
+    );
+
+    // 9. CASE FigureColname follows PG 19 precedence in ORDER BY and CTEs.
+    ok(
+        &mut session,
+        "CREATE TABLE ranks(a int, b int); INSERT INTO ranks VALUES (1,20),(2,10)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT CASE WHEN true THEN a ELSE b END FROM ranks ORDER BY b"
+        )),
+        [vec![s("1")], vec![s("2")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT CASE WHEN true THEN a ELSE b END FROM ranks) SELECT b FROM q ORDER BY b"
+        )),
+        [vec![s("1")], vec![s("2")]]
+    );
+
+    // 11 (P3). 60-byte table anonymous unique index truncates cleanly to 63 bytes preserving `_idx`.
+    let long_tbl = "a".repeat(60);
+    ok(&mut session, &format!("CREATE TABLE {long_tbl}(k int)"));
+    ok(
+        &mut session,
+        &format!("CREATE UNIQUE INDEX ON {long_tbl}(k)"),
+    );
+
+    // 12. EXISTS drops GROUP BY without failing on empty/error targets.
+    ok(&mut session, "CREATE TABLE eg(a int, b int)");
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT 1 / 0 FROM eg GROUP BY a)"
+        )),
+        [vec![s("f")]]
+    );
+    ok(&mut session, "INSERT INTO eg VALUES (1, 10), (1, 20)");
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT 1 / 0 FROM eg GROUP BY a)"
+        )),
+        [vec![s("t")]]
+    );
+
+    // 13. Structural SubLink equality distinguishes target names.
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT DISTINCT (SELECT 1 AS x) ORDER BY (SELECT 1 AS y)"
+        )),
+        ["42P10"]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT DISTINCT (SELECT 1 AS x) ORDER BY (SELECT 1 AS x)"
+        )),
+        [vec![s("1")]]
+    );
+
+    // P3s: LIKE post-% trailing escape 22025, rpad >10 MiB, correlated scalar row-1/row-2 error order.
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT '' LIKE '%_!' ESCAPE '!'")),
+        [vec![s("f")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 'a' LIKE '%_!' ESCAPE '!'")),
+        ["22025"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT '' LIKE '%!' ESCAPE '!'")),
+        [vec![s("f")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 'a' LIKE '%!' ESCAPE '!'")),
+        ["22025"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT rpad('x', 10485761, 'a') IS NULL")),
+        [vec![s("f")]]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE sc(k int, v int); INSERT INTO sc VALUES (1,0),(1,1)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (SELECT 1 / i.v FROM sc AS i WHERE i.k = o.k ORDER BY i.v) FROM sc AS o LIMIT 1"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (SELECT 1 / i.v FROM sc AS i WHERE i.k = o.k ORDER BY i.v DESC) FROM sc AS o LIMIT 1"
+        )),
+        ["22012"]
+    );
+}
+
+/// W4-B4a2-FIX-3 (`T-PG.9.2`, `T-PG.9.3`): end-to-end wire regressions covering all 12 R3
+/// blind-review P1–P2 findings and P3/P4 fixes with exact SQLSTATEs and post-statement rows.
+#[test]
+fn olap2_fix3_r3_pg19_differential_regressions_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. Target read inside CTE `JOIN ON` triggers UPDATE snapshot and refuses multi-row UPSERT.
+    ok(
+        &mut session,
+        "CREATE TABLE ledger(k int, v int); CREATE TABLE f(k int); \
+         INSERT INTO f VALUES (1); INSERT INTO ledger VALUES (1,1),(2,2),(3,3)",
+    );
+    ok(
+        &mut session,
+        "WITH j AS (SELECT a.k FROM f AS a JOIN f AS b ON EXISTS(SELECT 1 FROM ledger WHERE k=1 AND v=1)) \
+         UPDATE ledger AS d SET v = CASE WHEN k=1 THEN 9 ELSE (SELECT count(*) FROM j) END",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM ledger ORDER BY k")),
+        [
+            vec![s("1"), s("9")],
+            vec![s("2"), s("1")],
+            vec![s("3"), s("1")],
+        ]
+    );
+
+    ok(
+        &mut session,
+        "CREATE TABLE bal(k int, v int); ALTER TABLE bal ADD PRIMARY KEY (k); \
+         CREATE TABLE f2(k int); INSERT INTO f2 VALUES (1); INSERT INTO bal VALUES (1,5)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH j AS (SELECT a.k FROM f2 AS a JOIN f2 AS b ON EXISTS(SELECT 1 FROM bal WHERE k=2)) \
+             INSERT INTO bal VALUES (2,8),(1,0) ON CONFLICT(k) DO UPDATE SET v = (SELECT count(*) FROM j)"
+        )),
+        ["0A000"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM bal ORDER BY k")),
+        [vec![s("1"), s("5")]]
+    );
+
+    // 2. Mixed-width BPCHAR deduplication in grouped `SELECT DISTINCT`, `count(DISTINCT)`, and scalar subquery.
+    ok(
+        &mut session,
+        "CREATE TABLE codes3(k int, a char(1), b char(4)); INSERT INTO codes3 VALUES (1,'é','é'),(2,NULL,'é')",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT DISTINCT coalesce(a,b) AS s FROM codes3 GROUP BY k,a,b) SELECT count(*) FROM q"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT coalesce(a,b) AS s FROM codes3) SELECT count(DISTINCT s) FROM q"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT DISTINCT coalesce(a,b) FROM codes3 GROUP BY k,a,b) IS NULL"
+        )),
+        [vec![s("f")]]
+    );
+
+    // 3. `FOR UPDATE` on tables shadowing `rowid` (and fail-closed `0A000` when all 3 aliases are shadowed).
+    ok(
+        &mut session,
+        "CREATE TABLE lid(k int, rowid int); INSERT INTO lid VALUES (1,9),(2,9),(3,NULL)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k FROM lid ORDER BY k FOR UPDATE")),
+        [vec![s("1")], vec![s("2")], vec![s("3")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT k FROM lid AS q WHERE q.k < 3 ORDER BY k FOR UPDATE"
+        )),
+        [vec![s("1")], vec![s("2")]]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE lid_all(rowid int, \"_RowId_\" int, \"OID\" int); INSERT INTO lid_all VALUES (1,2,3)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT rowid FROM lid_all FOR UPDATE"
+        )),
+        ["0A000"]
+    );
+
+    // 4. Case-insensitive `_pkey` reserved-name guard preserves PK catalog contract.
+    ok(&mut session, "CREATE TABLE casing(k int, v int)");
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE UNIQUE INDEX \"casing_PKEY\" ON casing(k)"
+        )),
+        ["0A000"]
+    );
+    ok(&mut session, "INSERT INTO casing VALUES (1, 10)");
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT k, v FROM casing GROUP BY k")),
+        ["42803"]
+    );
+    ok(&mut session, "ALTER TABLE casing ADD PRIMARY KEY (v)");
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM casing ORDER BY v")),
+        [vec![s("1"), s("10")]]
+    );
+
+    // 5. Pruned dead-branch CTEs / `generate_series(..., 0)` and `LIMIT 0` zero-row deferral.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT CASE WHEN false THEN (SELECT i FROM generate_series(1,2,0) AS g(i)) ELSE 7 END"
+        )),
+        [vec![s("7")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT i FROM generate_series(1,2,0) AS g(i)) WHERE false"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q(i) AS (SELECT 1/0) SELECT CASE WHEN true THEN 7 ELSE (SELECT i FROM q) END"
+        )),
+        [vec![s("7")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT i FROM generate_series(1,4,0) AS t(i) LIMIT 0"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH vals AS (SELECT i FROM generate_series(1,3,0) AS t(i)) SELECT 9 FROM vals LIMIT 0"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT i FROM generate_series(1,4,0) AS t(i) LIMIT 1"
+        )),
+        ["22023"]
+    );
+
+    // 6 & 7. Correlated nested aggregates & nested lifted aggregates (iterative lowering).
+    ok(
+        &mut session,
+        "CREATE TABLE lift3(k int); INSERT INTO lift3 VALUES (2),(3)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT (SELECT max(i.k)) FROM lift3 AS i WHERE i.k = o.k) FROM lift3 AS o ORDER BY o.k"
+        )),
+        [vec![s("2")], vec![s("3")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT (SELECT max(i.k + o.k)) FROM lift3 AS i WHERE i.k = o.k) FROM lift3 AS o ORDER BY o.k"
+        )),
+        [vec![s("4")], vec![s("6")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT (SELECT (SELECT max(i.k)) FROM lift3 AS i WHERE (SELECT (SELECT max(j.k)) FROM lift3 AS j) > 0)"
+        )),
+        [vec![s("3")]]
+    );
+
+    // 8. Nested non-recursive `WITH` inside CTEs and scalar subqueries with lexical shadowing.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH topq AS (WITH localq(v) AS (SELECT 8) SELECT v FROM localq) SELECT * FROM topq"
+        )),
+        [vec![s("8")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH t(x) AS (SELECT 1) SELECT (WITH t(x) AS (SELECT 2) SELECT x FROM t), x FROM t"
+        )),
+        [vec![s("2"), s("1")]]
+    );
+
+    // 9. Mixed `IN` / `NOT IN` short-circuiting with 3VL NULL semantics.
+    ok(
+        &mut session,
+        "CREATE TABLE il3(v int); INSERT INTO il3 VALUES (0)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT 1 IN (10/v, 1), 1 NOT IN (10/v, 1), 1 IN (10/v, 0, 1), 1 NOT IN (10/v, 0, 1), \
+                    v IN (0, 10/v), v NOT IN (0, 10/v), 1 IN (NULL, v+1, 10/v), 1 NOT IN (NULL, v+1, 10/v) \
+             FROM il3"
+        )),
+        [vec![
+            s("t"),
+            s("f"),
+            s("t"),
+            s("f"),
+            s("t"),
+            s("f"),
+            s("t"),
+            s("f"),
+        ]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 1 IN (v, 1/0) FROM il3")),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 0 IN (v, 1/0) FROM il3")),
+        ["22012"]
+    );
+
+    // 10. Nested local aggregate inside discarded `EXISTS` target drops outer `GROUP BY`.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT EXISTS(SELECT (SELECT count(*) FROM lift3) FROM lift3 GROUP BY k/(k-k))"
+        )),
+        [vec![s("t")]]
+    );
+
+    // 11. Scalar subquery output name propagates through `CASE` and outer cast.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT CASE WHEN true THEN 1 ELSE (SELECT 2::int) END) SELECT int4 FROM q"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q AS (SELECT (SELECT 2::int)::bigint) SELECT int4 FROM q"
+        )),
+        [vec![s("2")]]
+    );
+
+    // 12. Multi-column anonymous index naming on repeated columns and 63-byte truncation.
+    ok(
+        &mut session,
+        "CREATE TABLE indexlist(k int, v int); CREATE INDEX ON indexlist(k, k)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX indexlist_k_k1_idx ON indexlist(v)"
+        )),
+        ["42P07"]
+    );
+    let long_t = "x".repeat(45);
+    let long_y = "y".repeat(34);
+    let long_z = "z".repeat(35);
+    ok(
+        &mut session,
+        &format!(
+            "CREATE TABLE {long_t}({long_y} int, {long_z} int); CREATE INDEX ON {long_t}({long_y}, {long_z})"
+        ),
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            &format!(
+                "CREATE INDEX {}_{}_idx ON {long_t}({long_y})",
+                "x".repeat(29),
+                "y".repeat(29)
+            )
+        )),
+        ["42P07"]
+    );
+
+    // 13 (P3/P4). Left-to-right `CASE`/`COALESCE` folding order & `WITH ... DELETE`.
+    ok(
+        &mut session,
+        "CREATE TABLE fcase(k int); INSERT INTO fcase VALUES (1)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT CASE WHEN k=1 THEN 2147483647+1 WHEN 1/0=0 THEN 3 ELSE 4 END FROM fcase"
+        )),
+        ["22003"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT CASE WHEN k=1 THEN 1/0 WHEN 2147483647+1=0 THEN 3 ELSE 4 END FROM fcase"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT COALESCE(CASE WHEN k=1 THEN 2147483647+1 ELSE 0 END, 1/0) FROM fcase"
+        )),
+        ["22003"]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE removals(k int); INSERT INTO removals VALUES (1)",
+    );
+    ok(
+        &mut session,
+        "WITH doomed AS (SELECT 1 AS k) DELETE FROM removals WHERE k IN (SELECT k FROM doomed)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k FROM removals")),
+        Vec::<Vec<Option<String>>>::new()
+    );
+}
+
+/// W4-B4a2-FIX-4 (`T-PG.9.2`, `T-PG.9.3`): end-to-end wire regressions covering all 9 R4
+/// blind-review P1–P2 blockers and all 4 P3 suggestions against exact PostgreSQL 19.0 results
+/// and post-error table preservation.
+#[test]
+fn olap2_fix4_r4_pg19_differential_regressions_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. `in_constant` & `mixed_in`: constant RHS array folding aborts UPDATE before mutation;
+    // >=2 constant RHS items evaluate before Var RHS items; single constant preserves source order.
+    ok(
+        &mut session,
+        "CREATE TABLE prices(k int, v int); INSERT INTO prices VALUES (1,10),(2,20)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "UPDATE prices SET v = 0 WHERE 1 IN (1, 1/0)"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM prices ORDER BY k")),
+        [vec![s("1"), s("10")], vec![s("2"), s("20")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 1 IN (1, 1/0)")),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT 1 NOT IN (1, 2147483647+1)")),
+        ["22003"]
+    );
+    ok(
+        &mut session,
+        "CREATE TABLE items(k int, z int); INSERT INTO items VALUES (1, 0)",
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k IN (10/z, 1, 2) FROM items")),
+        [vec![s("t")]]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k NOT IN (10/z, 1, 2) FROM items")),
+        [vec![s("f")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT k FROM items WHERE k IN (10/z, 1, 2)"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT k IN (10/z, 1) FROM items")),
+        ["22012"]
+    );
+
+    // 2. `lift_phase`: correlated lifted aggregates evaluate before CASE/HAVING and preserve rows on abort.
+    ok(
+        &mut session,
+        "CREATE TABLE ac(k int, v int); INSERT INTO ac VALUES (1,0),(2,1); \
+         CREATE TABLE derived(k int, v int); INSERT INTO derived VALUES (1,100),(2,200)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT o.k, (SELECT CASE WHEN o.k=1 THEN 7 ELSE (SELECT max(1/i.v)) END FROM ac AS i WHERE i.k=o.k) FROM ac AS o ORDER BY o.k"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT o.k, (SELECT (SELECT max(1/i.v)) FROM ac AS i WHERE i.k=o.k HAVING count(*)>9) FROM ac AS o ORDER BY o.k"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "UPDATE derived AS o SET v = (SELECT CASE WHEN o.k=1 THEN 7 ELSE (SELECT max(1/i.v)) END FROM ac AS i WHERE i.k=o.k)"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        text_rows(&ok(&mut session, "SELECT k, v FROM derived ORDER BY k")),
+        [vec![s("1"), s("100")], vec![s("2"), s("200")]]
+    );
+    // Empty-group correlated lifted aggregate control still holds.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT o.k, (SELECT (SELECT count(i.v)) FROM ac AS i WHERE i.k > o.k), \
+                    (SELECT (SELECT max(i.v)) FROM ac AS i WHERE i.k > o.k) \
+             FROM ac AS o ORDER BY o.k"
+        )),
+        [vec![s("1"), s("1"), s("1")], vec![s("2"), s("0"), None],]
+    );
+
+    // 3. `null_in`: strict NULL simplification after folding constant children.
+    ok(
+        &mut session,
+        "CREATE TABLE denom(z int); INSERT INTO denom VALUES (0)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT NULL::int IN (z, 10/z), NULL::int NOT IN (z, 10/z), NULL::int = 10/z FROM denom"
+        )),
+        [vec![None, None, None]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT z FROM denom WHERE NULL::int IN (z, 10/z)"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT NULL::int = z + (1/0) FROM denom"
+        )),
+        ["22012"]
+    );
+
+    // 4. `nested_scope`: correlated nested CTE sees outer table aliases (single- and multi-ref).
+    ok(
+        &mut session,
+        "CREATE TABLE members(k int); INSERT INTO members VALUES (2),(5)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT o.k, (WITH local(x) AS (SELECT o.k+1) SELECT x FROM local) FROM members AS o ORDER BY o.k"
+        )),
+        [vec![s("2"), s("3")], vec![s("5"), s("6")]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT o.k, (WITH local(x) AS (SELECT o.k+1) SELECT a.x + b.x FROM local AS a, local AS b) FROM members AS o ORDER BY o.k"
+        )),
+        [vec![s("2"), s("6")], vec![s("5"), s("12")]]
+    );
+
+    // 5. `cte_identity`: structural local-CTE comparison in `SELECT DISTINCT ... ORDER BY`.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT DISTINCT (WITH q(x) AS (SELECT 1) SELECT x FROM q) ORDER BY (WITH q(x) AS (SELECT 1) SELECT x FROM q)"
+        )),
+        [vec![s("1")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT DISTINCT (WITH q(x) AS (SELECT 1) SELECT 8) ORDER BY (WITH q(x) AS (SELECT 2) SELECT 8)"
+        )),
+        ["42P10"]
+    );
+
+    // 6. `limit_planning`.
+    ok(&mut session, "CREATE TABLE pairs(k int)");
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT (SELECT 1/0) LIMIT 0")),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH q(x) AS (SELECT 1/0) SELECT x FROM q LIMIT 0"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT 1 FROM pairs AS a JOIN pairs AS b ON a.k=b.k AND 1/0=0 LIMIT 0"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT 1 FROM generate_series(1,5,0) AS s(i) LIMIT 0"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH q(x) AS (SELECT 1/0) SELECT 5 FROM q LIMIT 0"
+        )),
+        Vec::<Vec<Option<String>>>::new()
+    );
+
+    // 7. `bool_planning`.
+    ok(
+        &mut session,
+        "CREATE TABLE amounts(k int); INSERT INTO amounts VALUES (0)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (k+1/0>0) AND false FROM amounts"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT k FROM amounts WHERE (k+1/0>0) AND (2147483647+1>0)"
+        )),
+        ["22012"]
+    );
+
+    // 8. `series_demand`.
+    ok(
+        &mut session,
+        "CREATE TABLE driving(k int); INSERT INTO driving VALUES (1),(2)",
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT d.k, g.x FROM driving AS d LEFT JOIN generate_series(1,3,0) AS g(x) ON false ORDER BY d.k"
+        )),
+        [vec![s("1"), None], vec![s("2"), None]]
+    );
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "SELECT x FROM generate_series(1,2,1) AS g(x) WHERE NOT EXISTS(SELECT 1 FROM generate_series(1,2,0) AS h(x) WHERE false)"
+        )),
+        [vec![s("1")], vec![s("2")]]
+    );
+
+    // 9. `unused_projection`.
+    assert_eq!(
+        text_rows(&ok(
+            &mut session,
+            "WITH c(x,y) AS (SELECT 42, 1/0) SELECT x FROM c"
+        )),
+        [vec![s("42")]]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH c(x,y) AS (SELECT 42, 1/0) SELECT y FROM c"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH c(x,y) AS (SELECT 42, 1/0) SELECT (SELECT x FROM c), (SELECT x FROM c)"
+        )),
+        ["22012"]
+    );
+
+    // 10. `index_keys` (P3): 32 keys accepted, 33 keys refused 54011 without taking name.
+    ok(&mut session, "CREATE TABLE dim(k int)");
+    let cols32 = vec!["k"; 32].join(",");
+    let cols33 = vec!["k"; 33].join(",");
+    ok(
+        &mut session,
+        &format!("CREATE INDEX keys32 ON dim({cols32})"),
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            &format!("CREATE INDEX keys33 ON dim({cols33})")
+        )),
+        ["54011"]
+    );
+    ok(&mut session, "CREATE INDEX keys33 ON dim(k)");
+
+    // 11. `limit_order` (P3).
+    ok(
+        &mut session,
+        "CREATE TABLE switches(k int); INSERT INTO switches VALUES (0)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT CASE WHEN k=0 THEN 1/0 WHEN 2147483647+1=0 THEN 4 END FROM switches LIMIT 0"
+        )),
+        ["22012"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT COALESCE(CASE WHEN k=0 THEN 2147483647+1 END, 1/0) FROM switches LIMIT 0"
+        )),
+        ["22003"]
+    );
+
+    // 12. `sublink_order` (P3).
+    ok(
+        &mut session,
+        "CREATE TABLE ratings(k int); INSERT INTO ratings VALUES (0)",
+    );
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT (SELECT 1/0), 2147483647+1")),
+        ["22003"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT CASE WHEN k=0 THEN (SELECT 1/0) WHEN 2147483647+1=0 THEN 2 END FROM ratings"
+        )),
+        ["22003"]
+    );
+
+    // 13. `duplicate_names` (P3).
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "WITH q(x) AS (SELECT missing), q(x) AS (SELECT 2) SELECT x FROM q"
+        )),
+        ["42712"]
+    );
+}

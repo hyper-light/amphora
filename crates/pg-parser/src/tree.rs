@@ -280,6 +280,11 @@ pub enum Node {
         val: Val,
         location: i32,
     },
+    /// PG 19's `A_Const` with `isnull = true` (`makeNullAConst`). Kept distinct from `AConst` so
+    /// downstream callers matching `Val` exhaustively keep working unchanged.
+    NullConst {
+        location: i32,
+    },
     ParamRef {
         number: i32,
         location: i32,
@@ -1314,6 +1319,11 @@ impl Tree {
                         p.push(Text("\""));
                     }
                 }
+                location(p, " :location ", *at);
+                p.push(Text("}"));
+            }
+            Node::NullConst { location: at } => {
+                p.push(Text("{A_CONST NULL"));
                 location(p, " :location ", *at);
                 p.push(Text("}"));
             }

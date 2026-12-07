@@ -52,6 +52,8 @@ pub mod sqlstate {
     pub const DIVISION_BY_ZERO: &str = "22012";
     pub const STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
     pub const INVALID_PARAMETER_VALUE: &str = "22023";
+    pub const INVALID_ESCAPE_SEQUENCE: &str = "22025";
+    pub const CARDINALITY_VIOLATION: &str = "21000";
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
     pub const INVALID_SCHEMA_NAME: &str = "3F000";
     pub const INVALID_NAME: &str = "42602";
@@ -79,6 +81,7 @@ pub mod sqlstate {
     pub const ARRAY_SUBSCRIPT_ERROR: &str = "2202E";
     pub const INVALID_ROW_COUNT_IN_LIMIT_CLAUSE: &str = "2201W";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+    pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const AMBIGUOUS_COLUMN: &str = "42702";
     pub const DUPLICATE_ALIAS: &str = "42712";
     pub const GROUPING_ERROR: &str = "42803";
@@ -178,6 +181,11 @@ pub trait Relations {
     fn columns(&self, oid: u32) -> Vec<Column>;
     /// Whether a relation has an index of that name.
     fn index(&self, _relation: u32, _name: &str) -> bool {
+        false
+    }
+    /// Whether any relation in `namespace` owns an index of that name (PostgreSQL shares one
+    /// relation namespace across tables and indexes).
+    fn index_in_namespace(&self, _namespace: u32, _name: &str) -> bool {
         false
     }
     /// A relation's primary key's columns, as `attnum`s: none where it has none.

@@ -7,7 +7,9 @@
 
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{TypeError, column_type};
-use amphora_pg_parser::tree::{ColumnDef, Constraint, CreateStmt, Node, NodeId, Tree, Val};
+use amphora_pg_parser::tree::{
+    ColumnDef, Constraint, CreateStmt, IndexStmt, Node, NodeId, Tree, Val,
+};
 
 use crate::lower::quoted;
 use crate::reloptions;
@@ -85,6 +87,7 @@ pub fn utility(
     };
     match tree.get(*stmt)? {
         Node::CreateStmt(create) => create_table(tree, create, session).map(Some),
+        Node::IndexStmt(index) => create_index(tree, index, session).map(Some),
         Node::AlterTableStmt {
             relation,
             cmds,
@@ -270,15 +273,17 @@ fn type_text(tree: &Tree, id: NodeId) -> Result<String, Error> {
     })?;
     match (found.oid, modifiers.as_slice()) {
         (
-            type_oid::INT4
+            type_oid::BOOL
+            | type_oid::INT4
             | type_oid::INT8
             | type_oid::TEXT
+            | type_oid::VARCHAR
             | type_oid::BPCHAR
             | type_oid::TIMESTAMP
             | type_oid::TIMESTAMPTZ,
             [],
         ) => Ok(name.to_owned()),
-        (type_oid::BPCHAR, [width]) => Ok(format!("{name}({width})")),
+        (type_oid::BPCHAR | type_oid::VARCHAR, [width]) => Ok(format!("{name}({width})")),
         _ => Err(Error::unsupported(&format!(
             "a column of type {}",
             crate::format_type(found.oid)
@@ -371,11 +376,6 @@ fn add_primary_key(
             format!("column \"{key}\" of relation \"{table}\" does not exist"),
         ));
     };
-    if !column.not_null {
-        return Err(Error::unsupported(
-            "a primary key on a column without NOT NULL",
-        ));
-    }
     if index.len() > NAME_MAX {
         return Err(Error::unsupported("a primary key's name this long"));
     }
@@ -386,16 +386,277 @@ fn add_primary_key(
             format!("multiple primary keys for table \"{table}\" are not allowed"),
         ));
     }
-    Ok(Utility::of(
-        format!(
-            "CREATE UNIQUE INDEX {} ON {}({})",
-            quoted(&index),
-            quoted(table),
-            quoted(key)
-        ),
-        "ALTER TABLE",
-        Effect::Keyed(index),
-    ))
+    let create_idx = format!(
+        "CREATE UNIQUE INDEX {} ON {}({})",
+        quoted(&index),
+        quoted(table),
+        quoted(key)
+    );
+    if column.not_null {
+        return Ok(Utility::of(create_idx, "ALTER TABLE", Effect::Keyed(index)));
+    }
+    let col_type = stored_column_type(column.type_oid, column.typmod)?;
+    let alter_not_null = format!(
+        "ALTER TABLE {} ALTER COLUMN {} TO {} {col_type} NOT NULL",
+        quoted(table),
+        quoted(key),
+        quoted(key),
+    );
+    Ok(Utility {
+        sql: vec![alter_not_null, create_idx],
+        notices: Vec::new(),
+        tag: "ALTER TABLE",
+        effect: Effect::Keyed(index),
+    })
+}
+
+/// The engine type spelling for an existing stored column when rewriting its definition via
+/// `ALTER TABLE ... ALTER COLUMN ... NOT NULL`.
+fn stored_column_type(type_oid: u32, typmod: i32) -> Result<String, Error> {
+    let width = |name: &str| match typmod.checked_sub(4).filter(|n| *n > 0) {
+        Some(n) => format!("{name}({n})"),
+        None => name.to_owned(),
+    };
+    Ok(match type_oid {
+        type_oid::BOOL => "bool".to_owned(),
+        type_oid::INT4 => "int4".to_owned(),
+        type_oid::INT8 => "int8".to_owned(),
+        type_oid::TEXT => "text".to_owned(),
+        type_oid::BPCHAR => width("bpchar"),
+        type_oid::VARCHAR => width("varchar"),
+        type_oid::TIMESTAMP => "timestamp".to_owned(),
+        type_oid::TIMESTAMPTZ => "timestamptz".to_owned(),
+        other => {
+            return Err(Error::unsupported(&format!(
+                "adding NOT NULL for a primary key on column of type {}",
+                crate::format_type(other)
+            )));
+        }
+    })
+}
+
+/// `DefineIndex` (REL_19_0 src/backend/commands/indexcmds.c): `CREATE [UNIQUE] INDEX [IF NOT EXISTS]`.
+fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Utility, Error> {
+    let table = table_name(tree, s.relation)?;
+    let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
+    if let Some(am) = &s.access_method
+        && am != "btree"
+    {
+        return Err(Error::unsupported(&format!("index access method \"{am}\"")));
+    }
+    if s.concurrent {
+        return Err(Error::unsupported("CREATE INDEX CONCURRENTLY"));
+    }
+    if s.nulls_not_distinct {
+        return Err(Error::unsupported("NULLS NOT DISTINCT on an index"));
+    }
+    if !s.index_including_params.is_empty() {
+        return Err(Error::unsupported("CREATE INDEX ... INCLUDE"));
+    }
+    if !s.options.is_empty() {
+        return Err(Error::unsupported("CREATE INDEX ... WITH (...)"));
+    }
+    if s.table_space.is_some() {
+        return Err(Error::unsupported("CREATE INDEX ... TABLESPACE"));
+    }
+    if s.where_clause.is_some() {
+        return Err(Error::unsupported("a partial index (WHERE clause)"));
+    }
+    if s.index_params.is_empty() {
+        return Err(Error::unsupported("an index with no columns"));
+    }
+    // REL_19_0 `src/include/pg_config_manual.h:79` (`INDEX_MAX_KEYS`) and
+    // `src/backend/commands/indexcmds.c:691` (`DefineIndex`).
+    const INDEX_MAX_KEYS: usize = 32;
+    if s.index_params.len() > INDEX_MAX_KEYS {
+        return Err(Error::new(
+            sqlstate::TOO_MANY_COLUMNS,
+            format!("cannot use more than {INDEX_MAX_KEYS} columns in an index"),
+        ));
+    }
+    let columns = session.relations.columns(oid);
+    let mut key_names: Vec<&str> = Vec::with_capacity(s.index_params.len());
+    let mut key_sql: Vec<String> = Vec::with_capacity(s.index_params.len());
+    for param in &s.index_params {
+        let Node::IndexElem {
+            name,
+            expr,
+            collation,
+            opclass,
+            opclassopts,
+            ordering,
+            nulls_ordering,
+            location,
+            ..
+        } = tree.get(*param)?
+        else {
+            return Err(Error::unsupported("this index element"));
+        };
+        if expr.is_some() {
+            return Err(Error::unsupported("an expression index").at(*location));
+        }
+        if !collation.is_empty() || !opclass.is_empty() || !opclassopts.is_empty() {
+            return Err(Error::unsupported("index collation or operator class").at(*location));
+        }
+        if *nulls_ordering != 0 {
+            return Err(Error::unsupported("NULLS FIRST / NULLS LAST on an index").at(*location));
+        }
+        let Some(col) = name.as_deref() else {
+            return Err(Error::unsupported("this index element").at(*location));
+        };
+        if !columns.iter().any(|c| c.name == col) {
+            return Err(Error::new(
+                sqlstate::UNDEFINED_COLUMN,
+                format!("column \"{col}\" does not exist"),
+            )
+            .at(*location));
+        }
+        key_names.push(col);
+        let dir = match *ordering {
+            2 => " DESC",
+            0 | 1 => "",
+            _ => return Err(Error::unsupported("this index ordering").at(*location)),
+        };
+        key_sql.push(format!("{}{dir}", quoted(col)));
+    }
+    let public = session
+        .relations
+        .namespace("public")
+        .ok_or_else(|| Error::unsupported("a database with no public schema"))?;
+    let name = match &s.idxname {
+        Some(given) => {
+            if given.to_ascii_lowercase().ends_with("_pkey") {
+                return Err(Error::new(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "an index name ending in \"_pkey\" is reserved for primary keys".to_owned(),
+                ));
+            }
+            given.clone()
+        }
+        None => {
+            let mut chosen = None;
+            for counter in 0u32..u32::MAX {
+                let candidate = choose_index_name(table, &key_names, counter);
+                if candidate.len() > NAME_MAX {
+                    return Err(Error::unsupported("an index name this long"));
+                }
+                let taken = session.relations.index_in_namespace(public, &candidate)
+                    || session.relations.index(oid, &candidate)
+                    || session
+                        .relations
+                        .try_relation(public, &candidate)?
+                        .is_some();
+                if !taken {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| Error::unsupported("an index name this long"))?
+        }
+    };
+    if name.len() > NAME_MAX {
+        return Err(Error::unsupported("an index name this long"));
+    }
+    let exists = session.relations.index_in_namespace(public, &name)
+        || session.relations.index(oid, &name)
+        || session.relations.try_relation(public, &name)?.is_some();
+    if exists {
+        if s.if_not_exists {
+            return Ok(Utility {
+                sql: Vec::new(),
+                notices: vec![format!("relation \"{name}\" already exists, skipping")],
+                tag: "CREATE INDEX",
+                effect: Effect::None,
+            });
+        }
+        return Err(Error::new(
+            sqlstate::DUPLICATE_TABLE,
+            format!("relation \"{name}\" already exists"),
+        ));
+    }
+    let unique = if s.unique { "UNIQUE " } else { "" };
+    let if_not_exists = if s.if_not_exists {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
+    let sql = format!(
+        "CREATE {unique}INDEX {if_not_exists}{} ON {}({})",
+        quoted(&name),
+        quoted(table),
+        key_sql.join(", "),
+    );
+    let effect = if s.unique {
+        Effect::Keyed(name)
+    } else {
+        Effect::None
+    };
+    Ok(Utility::of(sql, "CREATE INDEX", effect))
+}
+
+/// Truncate `s` to the longest valid UTF-8 prefix of at most `max_bytes` bytes (`pg_mbcliplen`).
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx.saturating_add(ch.len_utf8());
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s.get(..end).unwrap_or("")
+}
+
+/// `ChooseIndexName` / `ChooseIndexColumnNames` / `makeObjectName` (REL_19_0
+/// `src/backend/commands/indexcmds.c`): disambiguate duplicate index column names (`k`, `k1`, ...),
+/// join them into `name2`, then truncate `(table, name2)` on UTF-8 boundaries to fit `NAME_MAX`
+/// bytes while preserving `_idx[counter]`.
+fn choose_index_name(table: &str, key_names: &[&str], counter: u32) -> String {
+    let mut col_names: Vec<String> = Vec::with_capacity(key_names.len());
+    for &col in key_names {
+        if !col_names.iter().any(|existing| existing == col) {
+            col_names.push(col.to_owned());
+            continue;
+        }
+        for suffix_num in 1u32..u32::MAX {
+            let suffix = suffix_num.to_string();
+            let prefix = truncate_utf8_bytes(col, NAME_MAX.saturating_sub(suffix.len()));
+            let candidate = format!("{prefix}{suffix}");
+            if !col_names.iter().any(|existing| existing == &candidate) {
+                col_names.push(candidate);
+                break;
+            }
+        }
+    }
+    let name2 = col_names.join("_");
+    let label = if counter == 0 {
+        "idx".to_owned()
+    } else {
+        format!("idx{counter}")
+    };
+    let overhead = label
+        .len()
+        .saturating_add(if name2.is_empty() { 1 } else { 2 });
+    let avail = NAME_MAX.saturating_sub(overhead);
+    let mut n1 = table.len();
+    let mut n2 = name2.len();
+    while n1.saturating_add(n2) > avail {
+        if n1 > n2 {
+            n1 = n1.saturating_sub(1);
+        } else {
+            n2 = n2.saturating_sub(1);
+        }
+    }
+    let part1 = truncate_utf8_bytes(table, n1);
+    if name2.is_empty() {
+        format!("{part1}_{label}")
+    } else {
+        let part2 = truncate_utf8_bytes(&name2, n2);
+        format!("{part1}_{part2}_{label}")
+    }
 }
 
 /// `ATAddForeignKeyConstraint`'s checks (REL_19_0 src/backend/commands/tablecmds.c) that need
@@ -933,13 +1194,128 @@ mod tests {
                 sqlstate::UNDEFINED_COLUMN,
             ),
             (
-                "alter table t add primary key (bid)",
+                "alter table t add primary key (aid, bid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            ("create index i1 on u(aid)", sqlstate::UNDEFINED_TABLE),
+            ("create index i1 on t(nope)", sqlstate::UNDEFINED_COLUMN),
+            ("create index t on t(aid)", sqlstate::DUPLICATE_TABLE),
+            (
+                "create index i1 on t using hash (aid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "create index concurrently i1 on t(aid)",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "create index i1 on t(aid) where aid > 0",
                 sqlstate::FEATURE_NOT_SUPPORTED,
             ),
         ] {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(sqlstate), "{sql}");
         }
+        // Nullable column ADD PRIMARY KEY adds NOT NULL before creating the unique index.
+        assert_eq!(
+            lowered("alter table t add primary key (bid)").unwrap(),
+            Some(Utility {
+                sql: vec![
+                    "ALTER TABLE \"t\" ALTER COLUMN \"bid\" TO \"bid\" int4 NOT NULL".to_owned(),
+                    "CREATE UNIQUE INDEX \"t_pkey\" ON \"t\"(\"bid\")".to_owned(),
+                ],
+                notices: Vec::new(),
+                tag: "ALTER TABLE",
+                effect: Effect::Keyed("t_pkey".to_owned()),
+            })
+        );
+        // CREATE [UNIQUE] INDEX [IF NOT EXISTS] lowers cleanly.
+        assert_eq!(
+            lowered("create index on t(aid, bid desc)").unwrap(),
+            Some(Utility::of(
+                "CREATE INDEX \"t_aid_bid_idx\" ON \"t\"(\"aid\", \"bid\" DESC)".to_owned(),
+                "CREATE INDEX",
+                Effect::None,
+            ))
+        );
+        assert_eq!(
+            lowered("create unique index idx_u on t(aid)").unwrap(),
+            Some(Utility::of(
+                "CREATE UNIQUE INDEX \"idx_u\" ON \"t\"(\"aid\")".to_owned(),
+                "CREATE INDEX",
+                Effect::Keyed("idx_u".to_owned()),
+            ))
+        );
+        assert_eq!(
+            lowered("create index if not exists t on t(aid)").unwrap(),
+            Some(Utility {
+                sql: Vec::new(),
+                notices: vec!["relation \"t\" already exists, skipping".to_owned()],
+                tag: "CREATE INDEX",
+                effect: Effect::None,
+            })
+        );
+        // Reserved `_pkey` index names fail closed 0A000 so user indexes never spoof PKs.
+        for sql in [
+            "create index t_pkey on t(aid)",
+            "create unique index if not exists custom_pkey on t(aid)",
+        ] {
+            assert_eq!(
+                lowered(sql).map_err(|e| e.sqlstate),
+                Err(sqlstate::FEATURE_NOT_SUPPORTED),
+                "{sql}"
+            );
+        }
+        // `IF NOT EXISTS` emits `IF NOT EXISTS` in lowered SQL so cross-table name collisions are no-ops.
+        assert_eq!(
+            lowered("create index if not exists ix_cross on t(aid)").unwrap(),
+            Some(Utility::of(
+                "CREATE INDEX IF NOT EXISTS \"ix_cross\" ON \"t\"(\"aid\")".to_owned(),
+                "CREATE INDEX",
+                Effect::None,
+            ))
+        );
+        // Anonymous index auto-naming picks `<table>_<cols>_idx1` when `<table>_<cols>_idx` exists.
+        struct WithExistingIndex;
+        impl Relations for WithExistingIndex {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                Public.namespace(name)
+            }
+            fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+                Public.relation(namespace, name)
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                Public.name(oid)
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                Public.namespace_name(oid)
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                Public.columns(oid)
+            }
+            fn index(&self, relation: u32, name: &str) -> bool {
+                relation == 16384 && name == "t_aid_idx"
+            }
+        }
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |n| {
+            WithExistingIndex.namespace(n)
+        });
+        let session = Session {
+            path: &path,
+            relations: &WithExistingIndex,
+            time_zone: &zone,
+            now: None,
+        };
+        let (tree, stmts) = gram::parse(b"create index on t(aid)").unwrap();
+        assert_eq!(
+            utility(&tree, stmts[0], &session).unwrap(),
+            Some(Utility::of(
+                "CREATE INDEX \"t_aid_idx1\" ON \"t\"(\"aid\")".to_owned(),
+                "CREATE INDEX",
+                Effect::None,
+            ))
+        );
     }
 
     /// T-PG.9.3: a primary key named as 19 names it by default lowers as the unnamed one does, and
@@ -1329,5 +1705,319 @@ mod tests {
             let refused = lowered(sql).map(|_| ()).map_err(|e| e.message);
             assert_eq!(refused, Err(message.to_owned()), "{sql}");
         }
+    }
+
+    /// T-PG.9.3: index names share the schema namespace across tables (`Relations::index_in_namespace`)
+    /// and anonymous names longer than `NAME_MAX` (63 bytes) truncate components to keep `_idx[N]`.
+    #[test]
+    fn t_pg_9_3_index_namespace_and_long_generated_names() {
+        struct NsRelations {
+            long_table: String,
+        }
+        impl Relations for NsRelations {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+                if namespace != 2200 {
+                    return None;
+                }
+                if name == "az" {
+                    Some(20001)
+                } else if name == "bz" {
+                    Some(20002)
+                } else if name == self.long_table {
+                    Some(20003)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                match oid {
+                    20001 => Some((2200, "az".to_owned())),
+                    20002 => Some((2200, "bz".to_owned())),
+                    20003 => Some((2200, self.long_table.clone())),
+                    _ => None,
+                }
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, _oid: u32) -> Vec<Column> {
+                vec![Column {
+                    name: "k".to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: false,
+                }]
+            }
+            fn index(&self, relation: u32, name: &str) -> bool {
+                relation == 20001 && matches!(name, "bz_k_idx" | "foo_a")
+            }
+            fn index_in_namespace(&self, namespace: u32, name: &str) -> bool {
+                namespace == 2200 && matches!(name, "bz_k_idx" | "foo_a")
+            }
+        }
+        let rels = NsRelations {
+            long_table: "a".repeat(60),
+        };
+        let run = |sql: &str| -> Result<Option<Utility>, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| rels.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &rels,
+                time_zone: &zone,
+                now: None,
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            utility(&tree, stmts[0], &session)
+        };
+
+        // Cross-table collision on `bz_k_idx` (owned by `az`) advances anonymous index to `bz_k_idx1`.
+        assert_eq!(
+            run("CREATE UNIQUE INDEX ON bz(k)").unwrap(),
+            Some(Utility::of(
+                "CREATE UNIQUE INDEX \"bz_k_idx1\" ON \"bz\"(\"k\")".to_owned(),
+                "CREATE INDEX",
+                Effect::Keyed("bz_k_idx1".to_owned()),
+            ))
+        );
+        // Explicit duplicate index name across tables refuses with 42P07; IF NOT EXISTS emits notice + no-op.
+        assert_eq!(
+            run("CREATE INDEX foo_a ON bz(k)").unwrap_err().sqlstate,
+            sqlstate::DUPLICATE_TABLE
+        );
+        let ine = run("CREATE INDEX IF NOT EXISTS foo_a ON bz(k)")
+            .unwrap()
+            .unwrap();
+        assert!(ine.sql.is_empty());
+        assert_eq!(ine.notices, ["relation \"foo_a\" already exists, skipping"]);
+        // Column validation still runs before IF NOT EXISTS skip.
+        assert_eq!(
+            run("CREATE INDEX IF NOT EXISTS foo_a ON bz(no_such_col)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::UNDEFINED_COLUMN
+        );
+
+        // 60-byte table name truncates component instead of slicing off `_idx`, fitting within 63 bytes.
+        let long_sql = format!("CREATE UNIQUE INDEX ON {}(k)", rels.long_table);
+        let long_out = run(&long_sql).unwrap().unwrap();
+        let expected_name = format!("{}_k_idx", "a".repeat(57));
+        assert_eq!(expected_name.len(), 63);
+        assert_eq!(
+            long_out.sql,
+            [format!(
+                "CREATE UNIQUE INDEX \"{expected_name}\" ON \"{}\"(\"k\")",
+                rels.long_table
+            )]
+        );
+    }
+
+    /// W4-B4a2-FIX-3 (`T-PG.9.3`): case-insensitive `_pkey` reserved-name guard and PG 19
+    /// `ChooseIndexName` / `makeObjectName` disambiguation for repeated columns and 63-byte
+    /// multi-column / UTF-8 truncation.
+    #[test]
+    fn t_pg_9_3_w4_b4a2_fix3_index_naming_and_pkey_guard() {
+        struct MultiIdxRelations {
+            long_table: String,
+            long_c1: String,
+            long_c2: String,
+            utf8_table: String,
+            utf8_c1: String,
+        }
+        impl Relations for MultiIdxRelations {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+                if namespace != 2200 {
+                    return None;
+                }
+                if name == "indexlist" {
+                    Some(21001)
+                } else if name == self.long_table {
+                    Some(21002)
+                } else if name == self.utf8_table {
+                    Some(21003)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                match oid {
+                    21001 => Some((2200, "indexlist".to_owned())),
+                    21002 => Some((2200, self.long_table.clone())),
+                    21003 => Some((2200, self.utf8_table.clone())),
+                    _ => None,
+                }
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                let col = |name: &str| Column {
+                    name: name.to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: false,
+                };
+                match oid {
+                    21001 => vec![col("k"), col("v")],
+                    21002 => vec![col(&self.long_c1), col(&self.long_c2)],
+                    21003 => vec![col(&self.utf8_c1), col("c")],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let rels = MultiIdxRelations {
+            long_table: "x".repeat(45),
+            long_c1: "y".repeat(34),
+            long_c2: "z".repeat(35),
+            utf8_table: format!("a{}", "é".repeat(26)),
+            utf8_c1: format!("b{}", "é".repeat(26)),
+        };
+        let run = |sql: &str| -> Result<Option<Utility>, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| rels.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &rels,
+                time_zone: &zone,
+                now: None,
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            utility(&tree, stmts[0], &session)
+        };
+
+        // Case-insensitive `_pkey` reserved-name refusal.
+        assert_eq!(
+            run("CREATE UNIQUE INDEX \"indexlist_PKEY\" ON indexlist(k)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            run("CREATE INDEX \"IndexList_PKey\" ON indexlist(k)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::FEATURE_NOT_SUPPORTED
+        );
+
+        // Repeated columns disambiguate `k, k` -> `indexlist_k_k1_idx` and `k, k, k` -> `indexlist_k_k1_k2_idx`.
+        let dup2 = run("CREATE INDEX ON indexlist(k, k)").unwrap().unwrap();
+        assert_eq!(
+            dup2.sql,
+            ["CREATE INDEX \"indexlist_k_k1_idx\" ON \"indexlist\"(\"k\", \"k\")"]
+        );
+        let dup3 = run("CREATE INDEX ON indexlist(k, k, k)").unwrap().unwrap();
+        assert_eq!(
+            dup3.sql,
+            ["CREATE INDEX \"indexlist_k_k1_k2_idx\" ON \"indexlist\"(\"k\", \"k\", \"k\")"]
+        );
+
+        // Long 2-column anonymous index truncates `(table, joined_cols)` to 29 + 1 + 29 + 4 = 63 bytes.
+        let long_sql = format!(
+            "CREATE INDEX ON {}({}, {})",
+            rels.long_table, rels.long_c1, rels.long_c2
+        );
+        let long_out = run(&long_sql).unwrap().unwrap();
+        let expected_long = format!("{}_{}_idx", "x".repeat(29), "y".repeat(29));
+        assert_eq!(expected_long.len(), 63);
+        assert!(long_out.sql[0].contains(&format!("\"{expected_long}\"")));
+
+        // UTF-8 multi-byte truncation stays on valid char boundaries within 63 bytes.
+        let utf8_sql = format!(
+            "CREATE INDEX ON \"{}\"(\"{}\", c)",
+            rels.utf8_table, rels.utf8_c1
+        );
+        let utf8_out = run(&utf8_sql).unwrap().unwrap();
+        let expected_utf8 = format!("a{}_b{}_idx", "é".repeat(14), "é".repeat(14));
+        assert_eq!(expected_utf8.len(), 63);
+        assert!(utf8_out.sql[0].contains(&format!("\"{expected_utf8}\"")));
+    }
+
+    /// W4-B4a2-FIX-4 (`T-PG.9.3`): PG 19 `INDEX_MAX_KEYS` (32) enforcement raises `54011`
+    /// (`too_many_columns`) before per-column validation and after table lookup (`42P01`).
+    #[test]
+    fn t_pg_9_3_w4_b4a2_fix4_index_max_keys() {
+        struct DimRel;
+        impl Relations for DimRel {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+                if ns == 2200 && name == "dim" {
+                    Some(22001)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                (oid == 22001).then(|| (2200, "dim".to_owned()))
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                if oid == 22001 {
+                    vec![Column {
+                        name: "k".to_owned(),
+                        type_oid: type_oid::INT4,
+                        typmod: -1,
+                        not_null: false,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let run = |sql: &str| -> Result<Option<Utility>, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| DimRel.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &DimRel,
+                time_zone: &zone,
+                now: None,
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            utility(&tree, stmts[0], &session)
+        };
+        let cols32 = vec!["k"; 32].join(",");
+        let cols33 = vec!["k"; 33].join(",");
+        let bad33 = vec!["missing"; 33].join(",");
+        assert!(run(&format!("CREATE INDEX keys32 ON dim({cols32})")).is_ok());
+        assert_eq!(
+            run(&format!("CREATE INDEX keys33 ON dim({cols33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::TOO_MANY_COLUMNS
+        );
+        assert_eq!(
+            run(&format!("CREATE INDEX bad33 ON dim({bad33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::TOO_MANY_COLUMNS
+        );
+        assert_eq!(
+            run(&format!("CREATE INDEX dup33 ON nonexistent({cols33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::UNDEFINED_TABLE
+        );
     }
 }

@@ -11,6 +11,101 @@ use crate::func::{self, Value};
 use crate::resolve::{self, Call, Name};
 use crate::{Error, Session, format_type, sqlstate};
 
+/// Internal `Proc.src` tags for special expression constructs represented inside `ExprKind::Func`
+/// without altering the public `ExprKind` enum matched exhaustively by external crates.
+pub(crate) const CASE_SRC: &str = "__pg_case";
+pub(crate) const COALESCE_SRC: &str = "__pg_coalesce";
+pub(crate) const SUBLINK_EXISTS_SRC: &str = "__pg_sublink_exists";
+pub(crate) const SUBLINK_IN_SRC: &str = "__pg_sublink_in";
+pub(crate) const SUBLINK_SCALAR_SRC: &str = "__pg_sublink_scalar";
+
+pub(crate) static CASE_PROC: Proc = Proc {
+    oid: 0,
+    name: "case",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: CASE_SRC,
+};
+
+pub(crate) static COALESCE_PROC: Proc = Proc {
+    oid: 0,
+    name: "coalesce",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: COALESCE_SRC,
+};
+
+pub(crate) static SUBLINK_EXISTS_PROC: Proc = Proc {
+    oid: 0,
+    name: "exists",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: type_oid::BOOL,
+    args: &[],
+    src: SUBLINK_EXISTS_SRC,
+};
+
+pub(crate) static SUBLINK_IN_PROC: Proc = Proc {
+    oid: 0,
+    name: "in_subquery",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: type_oid::BOOL,
+    args: &[],
+    src: SUBLINK_IN_SRC,
+};
+
+pub(crate) static SUBLINK_SCALAR_PROC: Proc = Proc {
+    oid: 0,
+    name: "scalar_subquery",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: SUBLINK_SCALAR_SRC,
+};
+
+pub(crate) fn is_conditional_proc(function: &Proc) -> bool {
+    function.oid == 0 && matches!(function.src, CASE_SRC | COALESCE_SRC)
+}
+
+pub(crate) fn is_sublink_proc(function: &Proc) -> bool {
+    function.oid == 0
+        && matches!(
+            function.src,
+            SUBLINK_EXISTS_SRC | SUBLINK_IN_SRC | SUBLINK_SCALAR_SRC
+        )
+}
+
 /// An expression's place in its [`Exprs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExprId(u32);
@@ -126,6 +221,41 @@ pub struct Expr {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Exprs {
     nodes: Vec<Expr>,
+    /// Whether the top-level SELECT has `DISTINCT`.
+    pub(crate) distinct: bool,
+    /// The top-level SELECT's `HAVING` predicate, if any.
+    pub(crate) having: Option<ExprId>,
+    /// Whether the top-level SELECT owns any aggregate function call.
+    pub(crate) has_aggregates: bool,
+    /// `query_id` of the top-level SELECT (0 for non-SELECT commands).
+    pub(crate) top_query_id: usize,
+    /// Range-table index of an INSERT, UPDATE, or DELETE's target table.
+    pub(crate) result_relation: Option<usize>,
+    /// Maps each `ExprKind::Agg` expression to the `query_id` of the `SelectFrame` that owns it.
+    pub(crate) agg_owners: Vec<(ExprId, usize)>,
+    /// Non-recursive `WITH` CTEs attached to the statement, in declaration order.
+    pub(crate) ctes: Vec<crate::stmt::Cte>,
+    /// Range-table index -> CTE index (in `ctes`), for tables referring to a CTE.
+    pub(crate) cte_refs: Vec<(usize, usize)>,
+    /// Range-table index of `ON CONFLICT ... DO UPDATE`'s `excluded` pseudo-table, if any.
+    pub(crate) excluded_table: Option<usize>,
+    /// `INSERT ... ON CONFLICT` clause metadata, if any.
+    pub(crate) on_conflict: Option<crate::stmt::OnConflict>,
+    /// Analyzed `SubLink` subqueries (`EXISTS`, `IN`, scalar), indexed by `SubLink` ID.
+    pub(crate) subqueries: Vec<crate::stmt::SubQuery>,
+    /// For multi-row `INSERT ... VALUES (...), (...)`, the number of columns per row (0 when
+    /// single-row INSERT or other command).
+    pub(crate) values_width: usize,
+}
+
+/// Scratch state threaded through iterative structural comparison of two `SelectCore` blocks.
+struct SelectEqCtx<'a> {
+    tables: &'a [Table],
+    joins: &'a [crate::stmt::Join],
+    pairs: &'a mut Vec<(ExprId, ExprId)>,
+    cte_pairs: &'a mut Vec<(usize, usize)>,
+    table_map: &'a mut Vec<(usize, usize)>,
+    cte_map: &'a mut Vec<(usize, usize)>,
 }
 
 impl Exprs {
@@ -164,99 +294,527 @@ impl Exprs {
     /// For each expression, whether it is computed from constants and parameters alone: there is no
     /// column in it. Analysis makes an expression after its arguments.
     pub(crate) fn constant(&self) -> Vec<bool> {
-        self.each(|expr| !matches!(expr.kind, ExprKind::Var { .. } | ExprKind::Agg { .. }))
+        self.each(|expr| match &expr.kind {
+            ExprKind::Var { .. } | ExprKind::Agg { .. } => false,
+            ExprKind::Func { function, .. } => !is_sublink_proc(function),
+            _ => true,
+        })
+    }
+
+    pub(crate) fn agg_owner(&self, id: ExprId) -> Option<usize> {
+        self.agg_owners
+            .iter()
+            .find(|(expr_id, _)| *expr_id == id)
+            .map(|(_, owner)| *owner)
     }
 
     /// `equal` (src/backend/nodes/equalfuncs.c): whether two expressions are the same, their locations
-    /// and how their coercions show aside.
-    pub(crate) fn equal(&self, one: ExprId, other: ExprId) -> Result<bool, Error> {
-        let mut pairs = vec![(one, other)];
-        while let Some((one, other)) = pairs.pop() {
-            if one == other {
-                continue;
-            }
-            let (one, other) = (self.get(one)?, self.get(other)?);
-            let mut below = |one: &[ExprId], other: &[ExprId]| {
-                pairs.extend(one.iter().copied().zip(other.iter().copied()));
-                one.len() == other.len()
-            };
-            let same = match (&one.kind, &other.kind) {
-                (ExprKind::Const(a), ExprKind::Const(b)) => a == b,
-                (ExprKind::Param(a), ExprKind::Param(b)) => a == b,
-                (ExprKind::Var { .. }, ExprKind::Var { .. }) => one.kind == other.kind,
-                (ExprKind::CurrentTimestamp, ExprKind::CurrentTimestamp) => true,
-                (
-                    ExprKind::Op { operator, args, .. },
-                    ExprKind::Op {
-                        operator: b,
-                        args: others,
-                        ..
-                    },
-                ) => operator == b && below(args, others),
-                (
-                    ExprKind::Func { function, args, .. },
-                    ExprKind::Func {
-                        function: b,
-                        args: others,
-                        ..
-                    },
-                ) => function == b && below(args, others),
-                (
-                    ExprKind::Agg {
-                        function,
-                        args,
-                        distinct,
-                    },
-                    ExprKind::Agg {
-                        function: b,
-                        args: others,
-                        distinct: other,
-                    },
-                ) => function == b && distinct == other && below(args, others),
-                (
-                    ExprKind::ScalarArrayOp {
-                        operator,
-                        use_or,
-                        left,
-                        right,
-                        ..
-                    },
-                    ExprKind::ScalarArrayOp {
-                        operator: b,
-                        use_or: other,
-                        left: l,
-                        right: r,
-                        ..
-                    },
-                ) => operator == b && use_or == other && below(&[*left, *right], &[*l, *r]),
-                (ExprKind::Array { elements }, ExprKind::Array { elements: others }) => {
-                    below(elements, others)
+    /// and how their coercions show aside. Compares `SubLink` subqueries and their local `WITH`
+    /// CTE declarations structurally by content, iteratively with zero recursion.
+    pub(crate) fn equal(
+        &self,
+        one: ExprId,
+        other: ExprId,
+        tables: &[Table],
+        joins: &[crate::stmt::Join],
+    ) -> Result<bool, Error> {
+        #[derive(Clone, Copy)]
+        enum SelectRef {
+            SubQuery(usize),
+            Cte(usize),
+        }
+        enum EqWork {
+            Expr(ExprId, ExprId),
+            Select(SelectRef, SelectRef),
+        }
+        let mut work = vec![EqWork::Expr(one, other)];
+        let mut table_map: Vec<(usize, usize)> = Vec::new();
+        let mut cte_map: Vec<(usize, usize)> = Vec::new();
+        while let Some(item) = work.pop() {
+            match item {
+                EqWork::Expr(one, other) => {
+                    if one == other && table_map.is_empty() && cte_map.is_empty() {
+                        continue;
+                    }
+                    let (one, other) = (self.get(one)?, self.get(other)?);
+                    let mut below = |one: &[ExprId], other: &[ExprId]| {
+                        work.extend(
+                            one.iter()
+                                .copied()
+                                .zip(other.iter().copied())
+                                .map(|(a, b)| EqWork::Expr(a, b)),
+                        );
+                        one.len() == other.len()
+                    };
+                    let same = match (&one.kind, &other.kind) {
+                        (ExprKind::Const(a), ExprKind::Const(b)) => a == b,
+                        (ExprKind::Param(a), ExprKind::Param(b)) => a == b,
+                        (
+                            ExprKind::Var {
+                                table: ta,
+                                attnum: aa,
+                            },
+                            ExprKind::Var {
+                                table: tb,
+                                attnum: ab,
+                            },
+                        ) => {
+                            *aa == *ab
+                                && if let Some((_, mapped)) =
+                                    table_map.iter().find(|(l, _)| *l == *ta)
+                                {
+                                    *mapped == *tb
+                                } else if table_map.iter().any(|(_, r)| *r == *tb) {
+                                    false
+                                } else {
+                                    *ta == *tb
+                                }
+                        }
+                        (ExprKind::CurrentTimestamp, ExprKind::CurrentTimestamp) => true,
+                        (
+                            ExprKind::Op { operator, args, .. },
+                            ExprKind::Op {
+                                operator: b,
+                                args: others,
+                                ..
+                            },
+                        ) => operator == b && below(args, others),
+                        (
+                            ExprKind::Func { function, args, .. },
+                            ExprKind::Func {
+                                function: b,
+                                args: others,
+                                ..
+                            },
+                        ) if function == b && is_sublink_proc(function) => {
+                            if args.len() != others.len() {
+                                false
+                            } else {
+                                if let (Some(&lhs_a), Some(&lhs_b)) = (args.get(1), others.get(1)) {
+                                    work.push(EqWork::Expr(lhs_a, lhs_b));
+                                }
+                                let idx_a = self.sublink_index_of(args)?;
+                                let idx_b = self.sublink_index_of(others)?;
+                                let sa = self
+                                    .subqueries
+                                    .get(idx_a)
+                                    .ok_or_else(|| Error::internal("SubQuery missing"))?;
+                                let sb = self
+                                    .subqueries
+                                    .get(idx_b)
+                                    .ok_or_else(|| Error::internal("SubQuery missing"))?;
+                                if sa.kind != sb.kind {
+                                    false
+                                } else {
+                                    work.push(EqWork::Select(
+                                        SelectRef::SubQuery(idx_a),
+                                        SelectRef::SubQuery(idx_b),
+                                    ));
+                                    true
+                                }
+                            }
+                        }
+                        (
+                            ExprKind::Func { function, args, .. },
+                            ExprKind::Func {
+                                function: b,
+                                args: others,
+                                ..
+                            },
+                        ) => function == b && below(args, others),
+                        (
+                            ExprKind::Agg {
+                                function,
+                                args,
+                                distinct,
+                            },
+                            ExprKind::Agg {
+                                function: b,
+                                args: others,
+                                distinct: other,
+                            },
+                        ) => function == b && distinct == other && below(args, others),
+                        (
+                            ExprKind::ScalarArrayOp {
+                                operator,
+                                use_or,
+                                left,
+                                right,
+                                ..
+                            },
+                            ExprKind::ScalarArrayOp {
+                                operator: b,
+                                use_or: other,
+                                left: l,
+                                right: r,
+                                ..
+                            },
+                        ) => operator == b && use_or == other && below(&[*left, *right], &[*l, *r]),
+                        (ExprKind::Array { elements }, ExprKind::Array { elements: others }) => {
+                            below(elements, others)
+                        }
+                        (
+                            ExprKind::Bool { op, args },
+                            ExprKind::Bool {
+                                op: b,
+                                args: others,
+                            },
+                        ) => op == b && below(args, others),
+                        (ExprKind::Relabel { arg, .. }, ExprKind::Relabel { arg: b, .. })
+                        | (ExprKind::ViaIo { arg, .. }, ExprKind::ViaIo { arg: b, .. }) => {
+                            below(std::slice::from_ref(arg), std::slice::from_ref(b))
+                        }
+                        (
+                            ExprKind::NullTest { arg, not },
+                            ExprKind::NullTest { arg: b, not: other },
+                        ) => {
+                            not == other
+                                && below(std::slice::from_ref(arg), std::slice::from_ref(b))
+                        }
+                        _ => false,
+                    };
+                    if !same || one.type_oid != other.type_oid || one.typmod != other.typmod {
+                        return Ok(false);
+                    }
                 }
-                (
-                    ExprKind::Bool { op, args },
-                    ExprKind::Bool {
-                        op: b,
-                        args: others,
-                    },
-                ) => op == b && below(args, others),
-                (ExprKind::Relabel { arg, .. }, ExprKind::Relabel { arg: b, .. })
-                | (ExprKind::ViaIo { arg, .. }, ExprKind::ViaIo { arg: b, .. }) => {
-                    below(std::slice::from_ref(arg), std::slice::from_ref(b))
+                EqWork::Select(ref_a, ref_b) => {
+                    let core_a = match ref_a {
+                        SelectRef::SubQuery(idx) => {
+                            &self
+                                .subqueries
+                                .get(idx)
+                                .ok_or_else(|| Error::internal("SubQuery missing"))?
+                                .query
+                        }
+                        SelectRef::Cte(idx) => {
+                            &self
+                                .ctes
+                                .get(idx)
+                                .ok_or_else(|| Error::internal("CTE missing"))?
+                                .query
+                        }
+                    };
+                    let core_b = match ref_b {
+                        SelectRef::SubQuery(idx) => {
+                            &self
+                                .subqueries
+                                .get(idx)
+                                .ok_or_else(|| Error::internal("SubQuery missing"))?
+                                .query
+                        }
+                        SelectRef::Cte(idx) => {
+                            &self
+                                .ctes
+                                .get(idx)
+                                .ok_or_else(|| Error::internal("CTE missing"))?
+                                .query
+                        }
+                    };
+                    let mut expr_pairs = Vec::new();
+                    let mut cte_pairs = Vec::new();
+                    let mut eq_ctx = SelectEqCtx {
+                        tables,
+                        joins,
+                        pairs: &mut expr_pairs,
+                        cte_pairs: &mut cte_pairs,
+                        table_map: &mut table_map,
+                        cte_map: &mut cte_map,
+                    };
+                    if !self.compare_select_cores(core_a, core_b, &mut eq_ctx)? {
+                        return Ok(false);
+                    }
+                    for (ea, eb) in expr_pairs {
+                        work.push(EqWork::Expr(ea, eb));
+                    }
+                    for (ca, cb) in cte_pairs {
+                        work.push(EqWork::Select(SelectRef::Cte(ca), SelectRef::Cte(cb)));
+                    }
                 }
-                (ExprKind::NullTest { arg, not }, ExprKind::NullTest { arg: b, not: other }) => {
-                    not == other && below(std::slice::from_ref(arg), std::slice::from_ref(b))
-                }
-                _ => false,
-            };
-            if !same || one.type_oid != other.type_oid || one.typmod != other.typmod {
-                return Ok(false);
             }
         }
         Ok(true)
     }
 
+    pub(crate) fn sublink_index_of(&self, args: &[ExprId]) -> Result<usize, Error> {
+        let Some(&id) = args.first() else {
+            return Err(Error::internal("SubLink missing index"));
+        };
+        match self.get(id)?.kind {
+            ExprKind::Const(Some(Value::Int4(idx))) => {
+                usize::try_from(idx).map_err(|_| Error::internal("SubLink index out of range"))
+            }
+            _ => Err(Error::internal("SubLink index is not an int4")),
+        }
+    }
+
+    fn compare_select_cores(
+        &self,
+        ca: &crate::stmt::SelectCore,
+        cb: &crate::stmt::SelectCore,
+        ctx: &mut SelectEqCtx<'_>,
+    ) -> Result<bool, Error> {
+        let tables = ctx.tables;
+        let joins = ctx.joins;
+        let pairs = &mut *ctx.pairs;
+        let cte_pairs = &mut *ctx.cte_pairs;
+        let table_map = &mut *ctx.table_map;
+        let cte_map = &mut *ctx.cte_map;
+        if ca.distinct != cb.distinct
+            || ca.has_aggregates != cb.has_aggregates
+            || ca.local_ctes.len() != cb.local_ctes.len()
+        {
+            return Ok(false);
+        }
+        for (&cte_a, &cte_b) in ca.local_ctes.iter().zip(&cb.local_ctes) {
+            let def_a = self
+                .ctes
+                .get(cte_a)
+                .ok_or_else(|| Error::internal("CTE missing"))?;
+            let def_b = self
+                .ctes
+                .get(cte_b)
+                .ok_or_else(|| Error::internal("CTE missing"))?;
+            if def_a.name != def_b.name
+                || def_a.explicit_aliases != def_b.explicit_aliases
+                || def_a.columns != def_b.columns
+            {
+                return Ok(false);
+            }
+            cte_map.push((cte_a, cte_b));
+            cte_pairs.push((cte_a, cte_b));
+        }
+        match (ca.from, cb.from) {
+            (None, None) => {}
+            (Some(ja), Some(jb)) => {
+                let mut jpairs = vec![(ja, jb)];
+                while let Some((a_id, b_id)) = jpairs.pop() {
+                    let ja = joins
+                        .get(a_id)
+                        .ok_or_else(|| Error::internal("join missing"))?;
+                    let jb = joins
+                        .get(b_id)
+                        .ok_or_else(|| Error::internal("join missing"))?;
+                    match (*ja, *jb) {
+                        (crate::stmt::Join::Table(ta), crate::stmt::Join::Table(tb)) => {
+                            let t_a = tables
+                                .get(ta)
+                                .ok_or_else(|| Error::internal("table missing"))?;
+                            let t_b = tables
+                                .get(tb)
+                                .ok_or_else(|| Error::internal("table missing"))?;
+                            let cte_a = self
+                                .cte_refs
+                                .iter()
+                                .find(|(t, _)| *t == ta)
+                                .map(|(_, c)| *c);
+                            let cte_b = self
+                                .cte_refs
+                                .iter()
+                                .find(|(t, _)| *t == tb)
+                                .map(|(_, c)| *c);
+                            let cte_same = match (cte_a, cte_b) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => {
+                                    if let Some((_, mapped)) = cte_map.iter().find(|(l, _)| *l == a)
+                                    {
+                                        *mapped == b
+                                    } else if cte_map.iter().any(|(_, r)| *r == b) {
+                                        false
+                                    } else {
+                                        a == b
+                                    }
+                                }
+                                _ => false,
+                            };
+                            if t_a.oid != t_b.oid
+                                || !cte_same
+                                || t_a.refname != t_b.refname
+                                || t_a.aliased != t_b.aliased
+                                || t_a.columns.len() != t_b.columns.len()
+                                || t_a
+                                    .columns
+                                    .iter()
+                                    .zip(&t_b.columns)
+                                    .any(|(col_a, col_b)| col_a.name != col_b.name)
+                            {
+                                return Ok(false);
+                            }
+                            match (&t_a.series, &t_b.series) {
+                                (None, None) => {}
+                                (Some(s_a), Some(s_b)) => {
+                                    pairs.push((s_a.start, s_b.start));
+                                    pairs.push((s_a.stop, s_b.stop));
+                                    match (s_a.step, s_b.step) {
+                                        (None, None) => {}
+                                        (Some(xa), Some(xb)) => pairs.push((xa, xb)),
+                                        _ => return Ok(false),
+                                    }
+                                }
+                                _ => return Ok(false),
+                            }
+                            match (&t_a.outputs, &t_b.outputs) {
+                                (None, None) => {}
+                                (Some(oa), Some(ob)) if oa.len() == ob.len() => {
+                                    pairs.extend(oa.iter().copied().zip(ob.iter().copied()));
+                                }
+                                _ => return Ok(false),
+                            }
+                            table_map.push((ta, tb));
+                        }
+                        (
+                            crate::stmt::Join::Of {
+                                left: la,
+                                right: ra,
+                                outer: oa,
+                                on: ona,
+                            },
+                            crate::stmt::Join::Of {
+                                left: lb,
+                                right: rb,
+                                outer: ob,
+                                on: onb,
+                            },
+                        ) => {
+                            if oa != ob {
+                                return Ok(false);
+                            }
+                            match (ona, onb) {
+                                (None, None) => {}
+                                (Some(xa), Some(xb)) => pairs.push((xa, xb)),
+                                _ => return Ok(false),
+                            }
+                            jpairs.push((ra, rb));
+                            jpairs.push((la, lb));
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        let non_junk_a: Vec<(&str, ExprId)> = ca
+            .targets
+            .iter()
+            .filter(|t| !t.junk)
+            .map(|t| (t.name.as_str(), t.expr))
+            .collect();
+        let non_junk_b: Vec<(&str, ExprId)> = cb
+            .targets
+            .iter()
+            .filter(|t| !t.junk)
+            .map(|t| (t.name.as_str(), t.expr))
+            .collect();
+        if non_junk_a.len() != non_junk_b.len() {
+            return Ok(false);
+        }
+        for ((na, ea), (nb, eb)) in non_junk_a.into_iter().zip(non_junk_b) {
+            if na != nb {
+                return Ok(false);
+            }
+            pairs.push((ea, eb));
+        }
+        for (opt_a, opt_b) in [
+            (ca.filter, cb.filter),
+            (ca.having, cb.having),
+            (ca.limit, cb.limit),
+        ] {
+            match (opt_a, opt_b) {
+                (None, None) => {}
+                (Some(a), Some(b)) => pairs.push((a, b)),
+                _ => return Ok(false),
+            }
+        }
+        if ca.group.len() != cb.group.len() || ca.sort.len() != cb.sort.len() {
+            return Ok(false);
+        }
+        for (&ga, &gb) in ca.group.iter().zip(&cb.group) {
+            let ta = ca
+                .targets
+                .get(ga)
+                .ok_or_else(|| Error::internal("group target missing"))?;
+            let tb = cb
+                .targets
+                .get(gb)
+                .ok_or_else(|| Error::internal("group target missing"))?;
+            pairs.push((ta.expr, tb.expr));
+        }
+        for (soa, sob) in ca.sort.iter().zip(&cb.sort) {
+            if soa.descending != sob.descending || soa.nulls_first != sob.nulls_first {
+                return Ok(false);
+            }
+            let ta = ca
+                .targets
+                .get(soa.target)
+                .ok_or_else(|| Error::internal("sort target missing"))?;
+            let tb = cb
+                .targets
+                .get(sob.target)
+                .ok_or_else(|| Error::internal("sort target missing"))?;
+            pairs.push((ta.expr, tb.expr));
+        }
+        Ok(true)
+    }
+
+    /// Direct expression roots inside `subqueries[idx]` (targets, WHERE, HAVING, LIMIT, JOIN ON,
+    /// series bounds, one-row subquery outputs, and local CTEs), gathered iteratively with zero
+    /// recursion.
+    pub(crate) fn subquery_roots(
+        &self,
+        idx: usize,
+        tables: &[Table],
+        joins: &[crate::stmt::Join],
+    ) -> Result<Vec<ExprId>, Error> {
+        let subq = self
+            .subqueries
+            .get(idx)
+            .ok_or_else(|| Error::internal("SubQuery missing"))?;
+        let mut roots = Vec::new();
+        let mut cores = vec![&subq.query];
+        while let Some(core) = cores.pop() {
+            roots.extend(core.targets.iter().map(|t| t.expr));
+            roots.extend(core.filter);
+            roots.extend(core.having);
+            roots.extend(core.limit);
+            if let Some(from_root) = core.from {
+                let mut jstack = vec![from_root];
+                while let Some(jid) = jstack.pop() {
+                    let join = joins
+                        .get(jid)
+                        .ok_or_else(|| Error::internal("join missing"))?;
+                    match *join {
+                        crate::stmt::Join::Table(t_idx) => {
+                            if let Some(tbl) = tables.get(t_idx) {
+                                if let Some(series) = &tbl.series {
+                                    roots.push(series.start);
+                                    roots.push(series.stop);
+                                    roots.extend(series.step);
+                                }
+                                if let Some(outputs) = &tbl.outputs {
+                                    roots.extend(outputs.iter().copied());
+                                }
+                            }
+                        }
+                        crate::stmt::Join::Of {
+                            left, right, on, ..
+                        } => {
+                            roots.extend(on);
+                            jstack.push(right);
+                            jstack.push(left);
+                        }
+                    }
+                }
+            }
+            for &cte_idx in &core.local_ctes {
+                if let Some(cte) = self.ctes.get(cte_idx) {
+                    cores.push(&cte.query);
+                }
+            }
+        }
+        Ok(roots)
+    }
+
     /// What an expression is made of, in order.
-    fn below(&self, id: ExprId) -> Result<Vec<ExprId>, Error> {
+    pub(crate) fn below(&self, id: ExprId) -> Result<Vec<ExprId>, Error> {
         Ok(match &self.get(id)?.kind {
             ExprKind::Const(_)
             | ExprKind::CurrentTimestamp
@@ -279,7 +837,7 @@ impl Exprs {
     pub(crate) fn first(
         &self,
         root: ExprId,
-        is: impl Fn(&Expr) -> bool,
+        mut is: impl FnMut(&Expr) -> bool,
         past: impl Fn(ExprId, &Expr) -> Result<bool, Error>,
     ) -> Result<Option<ExprId>, Error> {
         let mut rest = vec![root];
@@ -304,9 +862,10 @@ impl Exprs {
         let io = |oid: u32| proc_by_oid(oid).is_some_and(immutable);
         self.each(|expr| match &expr.kind {
             ExprKind::Var { .. } | ExprKind::Agg { .. } | ExprKind::CurrentTimestamp => false,
-            ExprKind::Op { function, .. }
-            | ExprKind::Func { function, .. }
-            | ExprKind::ScalarArrayOp { function, .. } => immutable(function),
+            ExprKind::Op { function, .. } | ExprKind::ScalarArrayOp { function, .. } => {
+                immutable(function)
+            }
+            ExprKind::Func { function, .. } => immutable(function) || is_conditional_proc(function),
             ExprKind::ViaIo { arg, .. } => {
                 let output = self.get(*arg).ok().and_then(|e| type_by_oid(e.type_oid));
                 let input = type_by_oid(expr.type_oid);
@@ -380,6 +939,9 @@ pub(crate) struct Visible {
 pub(crate) struct Scope {
     pub visible: Vec<Visible>,
     pub lateral: bool,
+    pub query_id: usize,
+    pub place_in_parent: Option<Place>,
+    pub has_aggregates: bool,
 }
 
 /// What an expression is part of (`ParseExprKind`), as far as an aggregate in it is judged by it.
@@ -387,6 +949,7 @@ pub(crate) struct Scope {
 pub(crate) enum Place {
     Target,
     Where,
+    Having,
     JoinOn,
     Function,
     Subselect,
@@ -419,9 +982,11 @@ pub struct Analysis<'a> {
     pub joins: Vec<crate::stmt::Join>,
     /// What names mean, the innermost query's last.
     pub(crate) scopes: Vec<Scope>,
+    /// Lexical stack of active `WITH` clauses (`(cte_name, cte_idx)`), innermost last.
+    pub(crate) cte_scopes: Vec<Vec<(String, usize)>>,
     pub(crate) place: Place,
-    /// `p_hasAggs`.
-    pub(crate) aggregates: bool,
+    /// Monotonic query-level identifier generator for `Scope.query_id`.
+    pub(crate) next_query_id: usize,
     /// `$n`'s types (`VarParamState`): 0 not seen, UNKNOWN not resolved yet.
     pub params: Vec<u32>,
 }
@@ -433,6 +998,66 @@ enum Step {
     Leave(NodeId),
 }
 
+/// Iterative expression walker state that yields whenever a `Node::SubLink` requires analyzing a
+/// nested `SelectStmt`, allowing `stmt.rs` to drive arbitrarily nested subqueries on an explicit
+/// heap stack with zero Rust call-stack recursion (CLAUDE.md section 11).
+pub(crate) struct ExprState {
+    steps: Vec<Step>,
+    made: Vec<ExprId>,
+}
+
+pub(crate) enum ExprYield {
+    Done(ExprId),
+    SubLink {
+        node: NodeId,
+        testexpr: Option<ExprId>,
+    },
+}
+
+impl ExprState {
+    pub(crate) fn new(root: NodeId) -> Self {
+        Self {
+            steps: vec![Step::Enter(root)],
+            made: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_result(&mut self, id: ExprId) {
+        self.made.push(id);
+    }
+
+    pub(crate) fn advance(&mut self, a: &mut Analysis<'_>) -> Result<ExprYield, Error> {
+        while let Some(step) = self.steps.pop() {
+            match step {
+                Step::Enter(id) => {
+                    if let Some(leaf) = a.leaf(id)? {
+                        self.made.push(leaf);
+                        continue;
+                    }
+                    self.steps.push(Step::Leave(id));
+                    for child in a.children(id)?.into_iter().rev() {
+                        self.steps.push(Step::Enter(child));
+                    }
+                }
+                Step::Leave(id) => {
+                    let n = a.children(id)?.len();
+                    let at = self.made.len().saturating_sub(n);
+                    let args = self.made.split_off(at);
+                    if matches!(a.node(id)?, Node::SubLink { .. }) {
+                        let testexpr = args.first().copied();
+                        return Ok(ExprYield::SubLink { node: id, testexpr });
+                    }
+                    self.made.push(a.make(id, args)?);
+                }
+            }
+        }
+        self.made
+            .pop()
+            .map(ExprYield::Done)
+            .ok_or_else(|| Error::internal("an expression has no value"))
+    }
+}
+
 /// `MaxAllocSize / sizeof(Oid)` (src/include/utils/memutils.h): the highest parameter number.
 const MAX_PARAMS: i32 = 0x3fff_ffff / 4;
 
@@ -441,36 +1066,13 @@ impl Analysis<'_> {
         Ok(self.tree.get(id)?)
     }
 
-    fn type_of(&self, id: ExprId) -> Result<u32, Error> {
+    pub(crate) fn type_of(&self, id: ExprId) -> Result<u32, Error> {
         Ok(self.exprs.get(id)?.type_oid)
     }
 
     /// `transformExprRecurse` (parse_expr.c): a raw expression's typed one.
     pub fn expression(&mut self, root: NodeId) -> Result<ExprId, Error> {
-        let mut steps = vec![Step::Enter(root)];
-        let mut made: Vec<ExprId> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(id) => {
-                    if let Some(leaf) = self.leaf(id)? {
-                        made.push(leaf);
-                        continue;
-                    }
-                    steps.push(Step::Leave(id));
-                    for child in self.children(id)?.into_iter().rev() {
-                        steps.push(Step::Enter(child));
-                    }
-                }
-                Step::Leave(id) => {
-                    let n = self.children(id)?.len();
-                    let at = made.len().saturating_sub(n);
-                    let args = made.split_off(at);
-                    made.push(self.make(id, args)?);
-                }
-            }
-        }
-        made.pop()
-            .ok_or_else(|| Error::internal("an expression has no value"))
+        self.eval_expr_iter(root)
     }
 
     /// The raw expressions a node's own is made of, in the order 19 transforms them.
@@ -478,11 +1080,77 @@ impl Analysis<'_> {
         Ok(match self.node(id)? {
             Node::AExprOp { lexpr, rexpr, .. }
             | Node::AExpr {
-                kind: AExprKind::OpAny | AExprKind::OpAll,
+                kind:
+                    AExprKind::OpAny
+                    | AExprKind::OpAll
+                    | AExprKind::Like
+                    | AExprKind::ILike
+                    | AExprKind::NullIf
+                    | AExprKind::Distinct
+                    | AExprKind::NotDistinct,
                 lexpr,
                 rexpr,
                 ..
             } => lexpr.iter().chain(rexpr).copied().collect(),
+            Node::AExpr {
+                kind:
+                    AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym
+                    | AExprKind::In,
+                lexpr,
+                rexpr,
+                ..
+            } => {
+                let mut out: Vec<NodeId> = lexpr.iter().copied().collect();
+                if let Some(list_id) = rexpr {
+                    let Node::List(items) = self.node(*list_id)? else {
+                        return Err(Error::internal("BETWEEN/IN right side is not a List"));
+                    };
+                    for item in items {
+                        let Some(node) = item else {
+                            return Err(Error::internal("BETWEEN/IN list element is missing"));
+                        };
+                        out.push(*node);
+                    }
+                }
+                out
+            }
+            Node::CaseExpr {
+                arg,
+                args,
+                defresult,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(
+                    usize::from(arg.is_some())
+                        .saturating_add(args.len().saturating_mul(2))
+                        .saturating_add(usize::from(defresult.is_some())),
+                );
+                if let Some(arg) = arg {
+                    out.push(*arg);
+                }
+                for when_id in args {
+                    let Node::CaseWhen {
+                        expr: Some(expr),
+                        result: Some(result),
+                        ..
+                    } = self.node(*when_id)?
+                    else {
+                        return Err(Error::internal("a CASE WHEN clause is malformed"));
+                    };
+                    out.push(*expr);
+                    out.push(*result);
+                }
+                if let Some(defresult) = defresult {
+                    out.push(*defresult);
+                }
+                out
+            }
+            Node::CoalesceExpr { args, .. } => args.clone(),
+            Node::BooleanTest { arg, .. } => arg.iter().copied().collect(),
+            Node::SubLink { testexpr, .. } => testexpr.iter().copied().collect(),
             Node::AArrayExpr { elements, .. } => elements.clone(),
             Node::TypeCast { arg, type_name, .. } => match self.array_cast(*arg, *type_name)? {
                 Some(cast) => cast.elements,
@@ -500,6 +1168,10 @@ impl Analysis<'_> {
         let node = self.tree.get(id)?;
         Ok(Some(match node {
             Node::AConst { val, location } => self.constant(val, *location)?,
+            Node::NullConst { location } => {
+                self.exprs
+                    .push(ExprKind::Const(None), type_oid::UNKNOWN, -1, *location)?
+            }
             Node::ParamRef { number, location } => self.param(*number, *location)?,
             Node::ColumnRef { fields, location } => {
                 let fields = self.strings(fields)?;
@@ -536,9 +1208,25 @@ impl Analysis<'_> {
             }
             Node::AExprOp { .. }
             | Node::AExpr {
-                kind: AExprKind::OpAny | AExprKind::OpAll,
+                kind:
+                    AExprKind::OpAny
+                    | AExprKind::OpAll
+                    | AExprKind::Like
+                    | AExprKind::ILike
+                    | AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym
+                    | AExprKind::In
+                    | AExprKind::NullIf
+                    | AExprKind::Distinct
+                    | AExprKind::NotDistinct,
                 ..
             }
+            | Node::CaseExpr { .. }
+            | Node::CoalesceExpr { .. }
+            | Node::BooleanTest { .. }
+            | Node::SubLink { .. }
             | Node::BoolExpr { .. }
             | Node::NullTest { .. }
             | Node::FuncCall(_) => return Ok(None),
@@ -605,6 +1293,97 @@ impl Analysis<'_> {
                 let use_or = *kind == AExprKind::OpAny;
                 self.scalar_array_op(&name, use_or, *left, *right, *location)
             }
+            // LIKE / ILIKE / NOT LIKE / NOT ILIKE (parse_expr.c:1066).
+            Node::AExpr {
+                kind: AExprKind::Like | AExprKind::ILike,
+                name,
+                location,
+                ..
+            } => {
+                let name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("LIKE/ILIKE has no two arguments"));
+                };
+                self.make_op(&name, Some(*left), *right, *location)
+            }
+            // transformAExprBetween (parse_expr.c:1295).
+            Node::AExpr {
+                kind:
+                    kind @ (AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym),
+                location,
+                ..
+            } => {
+                let [val, lo, hi] = args.as_slice() else {
+                    return Err(Error::internal("BETWEEN has no three arguments"));
+                };
+                self.make_between(*kind, *val, *lo, *hi, *location)
+            }
+            // transformAExprIn (parse_expr.c:1126).
+            Node::AExpr {
+                kind: AExprKind::In,
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let Some((&left, rhs)) = args.split_first() else {
+                    return Err(Error::internal("IN expression has no left argument"));
+                };
+                self.make_in_list(&op_name, left, rhs, *location)
+            }
+            // transformAExprNullIf (parse_expr.c:1080).
+            Node::AExpr {
+                kind: AExprKind::NullIf,
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("NULLIF has no two arguments"));
+                };
+                self.make_nullif(&op_name, *left, *right, *location)
+            }
+            // transformAExprDistinct (parse_expr.c:1032).
+            Node::AExpr {
+                kind: kind @ (AExprKind::Distinct | AExprKind::NotDistinct),
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("IS DISTINCT FROM has no two arguments"));
+                };
+                self.make_distinct_from(
+                    &op_name,
+                    *kind == AExprKind::NotDistinct,
+                    *left,
+                    *right,
+                    *location,
+                )
+            }
+            Node::CaseExpr {
+                arg,
+                args: whens,
+                defresult,
+                location,
+            } => self.make_case(
+                arg.is_some(),
+                whens.len(),
+                defresult.is_some(),
+                args,
+                *location,
+            ),
+            Node::CoalesceExpr { location, .. } => self.make_coalesce(args, *location),
+            Node::BooleanTest {
+                booltesttype,
+                location,
+                ..
+            } => self.make_boolean_test(single(&args)?, *booltesttype, *location),
             Node::AArrayExpr { location, .. } => self.array(args, None, *location),
             Node::TypeCast {
                 arg,
@@ -768,7 +1547,11 @@ impl Analysis<'_> {
         }
     }
 
-    fn var(&mut self, (table, attnum): (usize, usize), location: i32) -> Result<ExprId, Error> {
+    pub(crate) fn var(
+        &mut self,
+        (table, attnum): (usize, usize),
+        location: i32,
+    ) -> Result<ExprId, Error> {
         let column = self
             .tables
             .get(table)
@@ -824,7 +1607,7 @@ impl Analysis<'_> {
     }
 
     /// `refnameNamespaceItem` (parse_relation.c:130): the table a name means.
-    fn table_named(
+    pub(crate) fn table_named(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -875,7 +1658,7 @@ impl Analysis<'_> {
     }
 
     /// `errorMissingRTE` (parse_relation.c:3723).
-    fn no_table(&self, schema: Option<&str>, name: &str) -> Error {
+    pub(crate) fn no_table(&self, schema: Option<&str>, name: &str) -> Error {
         let oid = match self.session.relation(schema, name) {
             Ok(oid) => oid,
             Err(failed) => return failed,
@@ -907,7 +1690,7 @@ impl Analysis<'_> {
     }
 
     /// `DeconstructQualifiedName` (src/backend/catalog/namespace.c) of a list of String nodes.
-    fn name(&self, list: &[NodeId]) -> Result<Name, Error> {
+    pub(crate) fn name(&self, list: &[NodeId]) -> Result<Name, Error> {
         match <[String; 1]>::try_from(self.strings(list)?) {
             Ok([name]) => Ok(Name { schema: None, name }),
             Err(parts) => match <[String; 2]>::try_from(parts) {
@@ -1004,7 +1787,7 @@ impl Analysis<'_> {
     }
 
     /// `make_op` (parse_oper.c:705).
-    fn make_op(
+    pub(crate) fn make_op(
         &mut self,
         name: &Name,
         left: Option<ExprId>,
@@ -1053,17 +1836,17 @@ impl Analysis<'_> {
         self.exprs.push(kind, operator.result, -1, location)
     }
 
-    /// A function in FROM (`transformRangeFunction`, parse_clause.c): `generate_series` of integers, whose rows are a
-    /// column of the same name as its alias or its own (`addRangeTableEntryForFunction`, parse_relation.c).
-    pub(crate) fn function_table(&mut self, id: NodeId) -> Result<Table, Error> {
+    /// Extract the raw argument `NodeId`s of a `RangeFunction` in FROM (e.g. `generate_series`),
+    /// validating its structural shape before evaluating its arguments iteratively.
+    pub(crate) fn function_table_args(&self, id: NodeId) -> Result<(NodeId, Vec<NodeId>), Error> {
         let refuse = || Error::unsupported("this function in FROM");
         let Node::RangeFunction {
             lateral: false,
             ordinality: false,
             is_rowsfrom: false,
             functions,
-            alias,
             coldeflist,
+            ..
         } = self.tree.get(id)?
         else {
             return Err(refuse());
@@ -1090,14 +1873,24 @@ impl Analysis<'_> {
         {
             return Err(refuse().at(f.location));
         }
+        Ok((*call, f.args.clone()))
+    }
+
+    /// Finish `transformRangeFunction` once its arguments have been evaluated iteratively.
+    pub(crate) fn finish_function_table(
+        &mut self,
+        id: NodeId,
+        call_id: NodeId,
+        args: Vec<ExprId>,
+    ) -> Result<Table, Error> {
+        let refuse = || Error::unsupported("this function in FROM");
+        let Node::RangeFunction { alias, .. } = self.tree.get(id)? else {
+            return Err(refuse());
+        };
+        let Node::FuncCall(f) = self.tree.get(call_id)? else {
+            return Err(refuse());
+        };
         let name = self.name(&f.funcname)?;
-        // transformRangeFunction: a function's arguments are LATERAL, said or not.
-        self.lateral(true);
-        let mut args = Vec::with_capacity(f.args.len());
-        for arg in &f.args {
-            args.push(self.expression(*arg)?);
-        }
-        self.lateral(false);
         let mut inputs = Vec::with_capacity(args.len());
         for arg in &args {
             inputs.push(self.type_of(*arg)?);
@@ -1274,19 +2067,78 @@ impl Analysis<'_> {
         distinct: bool,
         location: i32,
     ) -> Result<ExprId, Error> {
-        let any = |_: ExprId, _: &Expr| Ok(false);
-        for arg in &args {
-            let nested = |e: &Expr| matches!(e.kind, ExprKind::Agg { .. });
-            if let Some(inner) = self.exprs.first(*arg, nested, any)? {
-                return Err(Error::new(
-                    sqlstate::GROUPING_ERROR,
-                    "aggregate function calls cannot be nested".to_owned(),
-                )
-                .at(self.exprs.get(inner)?.location));
+        // Walk `args` iteratively, descending into nested `SubLink` query roots to compute
+        // `max_var_scope` and reject nested aggregates at or below this aggregate's owning level
+        // (`check_agg_arguments`, REL_19_0 `parse_agg.c:470`).
+        let last_scope = self.scopes.len().saturating_sub(1);
+        let mut max_var_scope: Option<usize> = None;
+        let mut max_active_agg: Option<(usize, i32)> = None;
+        let mut stack: Vec<ExprId> = args.iter().copied().rev().collect();
+        while let Some(id) = stack.pop() {
+            let e = self.exprs.get(id)?;
+            match &e.kind {
+                ExprKind::Agg { .. } => {
+                    if let Some(qid) = self.exprs.agg_owner(id)
+                        && let Some(agg_scope) = self.scopes.iter().position(|s| s.query_id == qid)
+                    {
+                        max_active_agg = Some(match max_active_agg {
+                            Some((cur_scope, cur_loc)) if cur_scope >= agg_scope => {
+                                (cur_scope, cur_loc)
+                            }
+                            _ => (agg_scope, e.location),
+                        });
+                        continue;
+                    }
+                    stack.extend(self.exprs.below(id)?.into_iter().rev());
+                }
+                ExprKind::Var { table, .. } => {
+                    if let Some(scope_idx) = self
+                        .scopes
+                        .iter()
+                        .rposition(|s| s.visible.iter().any(|v| v.table == *table))
+                    {
+                        max_var_scope =
+                            Some(max_var_scope.map_or(scope_idx, |cur| cur.max(scope_idx)));
+                    }
+                }
+                ExprKind::Func {
+                    function: func,
+                    args: sub_args,
+                    ..
+                } if is_sublink_proc(func) => {
+                    if let Some(&lhs) = sub_args.get(1) {
+                        stack.push(lhs);
+                    }
+                    let idx = self.exprs.sublink_index_of(sub_args)?;
+                    let sub_roots = self.exprs.subquery_roots(idx, &self.tables, &self.joins)?;
+                    stack.extend(sub_roots.into_iter().rev());
+                }
+                _ => {
+                    stack.extend(self.exprs.below(id)?.into_iter().rev());
+                }
             }
         }
-        let place = match self.place {
-            Place::Target | Place::OrderBy => None,
+        let target_scope = max_var_scope.unwrap_or(last_scope);
+        if let Some((agg_scope, agg_loc)) = max_active_agg
+            && agg_scope >= target_scope
+        {
+            return Err(Error::new(
+                sqlstate::GROUPING_ERROR,
+                "aggregate function calls cannot be nested".to_owned(),
+            )
+            .at(agg_loc));
+        }
+        let lifted = target_scope < last_scope;
+        let effective_place = if lifted {
+            self.scopes
+                .get(target_scope.saturating_add(1))
+                .and_then(|s| s.place_in_parent)
+                .unwrap_or(self.place)
+        } else {
+            self.place
+        };
+        let place = match effective_place {
+            Place::Target | Place::OrderBy | Place::Having => None,
             Place::Where => Some("WHERE"),
             Place::JoinOn => Some("JOIN conditions"),
             Place::Function => Some("functions in FROM"),
@@ -1297,15 +2149,8 @@ impl Analysis<'_> {
             Place::InsertSelect => {
                 return Err(Error::unsupported("an aggregate in an INSERT's SELECT").at(location));
             }
-            // Its level is its arguments' columns' query's, which is the one the subquery is read in: a
-            // subquery here reads no table of its own.
             Place::Subselect => {
-                let column = |e: &Expr| matches!(e.kind, ExprKind::Var { .. });
-                let mut outer = false;
-                for arg in &args {
-                    outer = outer || self.exprs.first(*arg, column, any)?.is_some();
-                }
-                if !outer {
+                if !lifted {
                     return Err(
                         Error::unsupported("an aggregate in a subquery in FROM").at(location)
                     );
@@ -1329,13 +2174,20 @@ impl Analysis<'_> {
             ))
             .at(location));
         }
-        self.aggregates = true;
+        let owner_query_id = if let Some(scope) = self.scopes.get_mut(target_scope) {
+            scope.has_aggregates = true;
+            scope.query_id
+        } else {
+            0
+        };
         let kind = ExprKind::Agg {
             function,
             args,
             distinct,
         };
-        self.exprs.push(kind, function.result, -1, location)
+        let agg_id = self.exprs.push(kind, function.result, -1, location)?;
+        self.exprs.agg_owners.push((agg_id, owner_query_id));
+        Ok(agg_id)
     }
 
     /// `make_scalar_array_op` (parse_oper.c:779): `left op ANY (right)` where `use_or`, else `left op ALL
@@ -1513,6 +2365,591 @@ impl Analysis<'_> {
         }
         let kind = ExprKind::Array { elements: coerced };
         self.exprs.push(kind, array, typmod, location)
+    }
+
+    /// `coerce_to_common_type` (parse_coerce.c:1566) for ARRAY, CASE, COALESCE.
+    fn coerce_to_common_type(
+        &mut self,
+        id: ExprId,
+        target: u32,
+        context: &str,
+    ) -> Result<ExprId, Error> {
+        let (input, at) = {
+            let made = self.exprs.get(id)?;
+            (made.type_oid, made.location)
+        };
+        if input == target {
+            return Ok(id);
+        }
+        if coerce::can_coerce(&[input], &[target], Context::Implicit) {
+            return self.coerce_type(id, Cast::implicit(target));
+        }
+        Err(Error::new(
+            sqlstate::CANNOT_COERCE,
+            format!(
+                "{context} could not convert type {} to {}",
+                format_type(input),
+                format_type(target)
+            ),
+        )
+        .at(at))
+    }
+
+    /// `select_common_typmod` (parse_coerce.c:1600): common typmod if every expression agrees.
+    fn common_typmod(&self, exprs: &[ExprId], target: u32) -> Result<i32, Error> {
+        let Some(&first) = exprs.first() else {
+            return Ok(-1);
+        };
+        let first_expr = self.exprs.get(first)?;
+        if first_expr.type_oid != target || first_expr.typmod < 0 {
+            return Ok(-1);
+        }
+        let typmod = first_expr.typmod;
+        for &id in exprs.iter().skip(1) {
+            let e = self.exprs.get(id)?;
+            if e.type_oid != target || e.typmod != typmod {
+                return Ok(-1);
+            }
+        }
+        Ok(typmod)
+    }
+
+    /// `transformCaseExpr` (REL_19_0 parse_expr.c:1645): searched and simple CASE expressions,
+    /// packed as `[cond0, res0, cond1, res1, ..., default]` inside `ExprKind::Func(&CASE_PROC)`.
+    fn make_case(
+        &mut self,
+        has_arg: bool,
+        when_count: usize,
+        has_default: bool,
+        args: Vec<ExprId>,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let mut iter = args.into_iter();
+        let arg = if has_arg {
+            let mut a = iter
+                .next()
+                .ok_or_else(|| Error::internal("simple CASE arg is missing"))?;
+            if self.type_of(a)? == type_oid::UNKNOWN {
+                a = self.coerce_type(a, Cast::implicit(type_oid::TEXT))?;
+            }
+            Some(a)
+        } else {
+            None
+        };
+        let eq_name = Name {
+            schema: None,
+            name: "=".to_owned(),
+        };
+        let mut conds = Vec::with_capacity(when_count);
+        let mut results = Vec::with_capacity(when_count.saturating_add(1));
+        for _ in 0..when_count {
+            let when_expr = iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE WHEN expr is missing"))?;
+            let result_expr = iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE THEN expr is missing"))?;
+            let cond = match arg {
+                Some(a) => {
+                    let at = self.exprs.get(when_expr)?.location;
+                    let eq = self.make_op(&eq_name, Some(a), when_expr, at)?;
+                    self.coerce_to_boolean(eq, "CASE/WHEN")?
+                }
+                None => self.coerce_to_boolean(when_expr, "CASE/WHEN")?,
+            };
+            conds.push(cond);
+            results.push(result_expr);
+        }
+        let default = if has_default {
+            iter.next()
+                .ok_or_else(|| Error::internal("CASE ELSE expr is missing"))?
+        } else {
+            self.exprs
+                .push(ExprKind::Const(None), type_oid::UNKNOWN, -1, location)?
+        };
+        // REL_19_0 parse_expr.c:1740 (`lcons(newc->defresult, resultexprs)`): ELSE is placed first
+        // when determining the common type.
+        let mut type_order = Vec::with_capacity(results.len().saturating_add(1));
+        type_order.push(default);
+        type_order.extend_from_slice(&results);
+        let casetype = self.common_type(&type_order, "CASE")?;
+        results.push(default);
+        let mut coerced_results = Vec::with_capacity(results.len());
+        for r in results {
+            coerced_results.push(self.coerce_to_common_type(r, casetype, "CASE")?);
+        }
+        let typmod = self.common_typmod(&coerced_results, casetype)?;
+        let mut packed = Vec::with_capacity(when_count.saturating_mul(2).saturating_add(1));
+        let mut res_iter = coerced_results.into_iter();
+        for cond in conds {
+            packed.push(cond);
+            packed.push(
+                res_iter
+                    .next()
+                    .ok_or_else(|| Error::internal("CASE result missing"))?,
+            );
+        }
+        packed.push(
+            res_iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE default missing"))?,
+        );
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: packed,
+                form: Form::ExplicitCall,
+            },
+            casetype,
+            typmod,
+            location,
+        )
+    }
+
+    /// `transformCoalesceExpr` (REL_19_0 parse_expr.c:1770).
+    fn make_coalesce(&mut self, args: Vec<ExprId>, location: i32) -> Result<ExprId, Error> {
+        let common = self.common_type(&args, "COALESCE")?;
+        let mut coerced = Vec::with_capacity(args.len());
+        for a in args {
+            coerced.push(self.coerce_to_common_type(a, common, "COALESCE")?);
+        }
+        let typmod = self.common_typmod(&coerced, common)?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &COALESCE_PROC,
+                args: coerced,
+                form: Form::ExplicitCall,
+            },
+            common,
+            typmod,
+            location,
+        )
+    }
+
+    /// `transformAExprBetween` (REL_19_0 parse_expr.c:1295): expands BETWEEN / NOT BETWEEN /
+    /// BETWEEN SYMMETRIC / NOT BETWEEN SYMMETRIC into comparison operators and BoolExpr.
+    fn make_between(
+        &mut self,
+        kind: AExprKind,
+        val: ExprId,
+        lo: ExprId,
+        hi: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let op = |s: &str| Name {
+            schema: None,
+            name: s.to_owned(),
+        };
+        let (cmp_lo, cmp_hi, inner_op, outer_op) = match kind {
+            AExprKind::Between => (">=", "<=", BoolOp::And, None),
+            AExprKind::NotBetween => ("<", ">", BoolOp::Or, None),
+            AExprKind::BetweenSym => (">=", "<=", BoolOp::And, Some(BoolOp::Or)),
+            AExprKind::NotBetweenSym => ("<", ">", BoolOp::Or, Some(BoolOp::And)),
+            _ => return Err(Error::internal("unexpected BETWEEN kind")),
+        };
+        let a = self.make_op(&op(cmp_lo), Some(val), lo, location)?;
+        let a = self.coerce_to_boolean(a, "BETWEEN")?;
+        let b = self.make_op(&op(cmp_hi), Some(val), hi, location)?;
+        let b = self.coerce_to_boolean(b, "BETWEEN")?;
+        let first = self.exprs.push(
+            ExprKind::Bool {
+                op: inner_op,
+                args: vec![a, b],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let Some(outer) = outer_op else {
+            return Ok(first);
+        };
+        let c = self.make_op(&op(cmp_lo), Some(val), hi, location)?;
+        let c = self.coerce_to_boolean(c, "BETWEEN")?;
+        let d = self.make_op(&op(cmp_hi), Some(val), lo, location)?;
+        let d = self.coerce_to_boolean(d, "BETWEEN")?;
+        let second = self.exprs.push(
+            ExprKind::Bool {
+                op: inner_op,
+                args: vec![c, d],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        self.exprs.push(
+            ExprKind::Bool {
+                op: outer,
+                args: vec![first, second],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// `transformAExprIn` (REL_19_0 parse_expr.c:1126): partitions RHS into non-Var (`rnonvars`)
+    /// and Var (`rvars`) items. When `rnonvars.len() > 1` and a common array type exists, builds
+    /// `ScalarArrayOpExpr` FIRST (so all `rnonvars` fold at plan time and evaluate before `rvars`),
+    /// then combines with `rvars` in source order via `OR` (`IN`) / `AND` (`NOT IN`).
+    fn make_in_list(
+        &mut self,
+        op_name: &Name,
+        left: ExprId,
+        rhs: &[ExprId],
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let use_or = op_name.name != "<>";
+        let constant = self.exprs.constant();
+        let left_is_const = constant.get(left.index()) == Some(&true);
+        let mut nonvar_indices = Vec::new();
+        let mut var_indices = Vec::new();
+        for (idx, &r) in rhs.iter().enumerate() {
+            if constant.get(r.index()) == Some(&true) {
+                nonvar_indices.push(idx);
+            } else {
+                var_indices.push(idx);
+            }
+        }
+        let mut parts = Vec::with_capacity(rhs.len());
+        let mut handled_nonvars = false;
+        if nonvar_indices.len() > 1 {
+            let mut all_types = Vec::with_capacity(nonvar_indices.len().saturating_add(1));
+            all_types.push(self.type_of(left)?);
+            for &idx in &nonvar_indices {
+                let Some(&r) = rhs.get(idx) else {
+                    return Err(Error::internal("IN list index out of range"));
+                };
+                all_types.push(self.type_of(r)?);
+            }
+            if let Some(common) = coerce::common_type(&all_types) {
+                let left_type = self.type_of(left)?;
+                let left_ok = left_type == common
+                    || coerce::can_coerce(&[left_type], &[common], Context::Implicit);
+                let rhs_ok = nonvar_indices.iter().all(|&idx| {
+                    rhs.get(idx)
+                        .and_then(|&r| self.type_of(r).ok())
+                        .is_some_and(|t| {
+                            t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
+                        })
+                });
+                let arr_oid = type_by_oid(common).map_or(0, |t| t.array);
+                if left_ok && rhs_ok && arr_oid != 0 {
+                    let mut elems = Vec::with_capacity(nonvar_indices.len());
+                    for &idx in &nonvar_indices {
+                        let Some(&r) = rhs.get(idx) else {
+                            return Err(Error::internal("IN list index out of range"));
+                        };
+                        elems.push(self.coerce_to_common_type(r, common, "IN")?);
+                    }
+                    let use_sao = left_is_const
+                        || (common != type_oid::BPCHAR
+                            && self.can_use_scalar_array_in_left(left)?);
+                    if use_sao {
+                        let arr = self.exprs.push(
+                            ExprKind::Array {
+                                elements: elems.clone(),
+                            },
+                            arr_oid,
+                            -1,
+                            location,
+                        )?;
+                        let cmp_name = Name {
+                            schema: op_name.schema.clone(),
+                            name: op_name.name.clone(),
+                        };
+                        if let Ok(sao) =
+                            self.scalar_array_op(&cmp_name, use_or, left, arr, location)
+                        {
+                            parts.push(sao);
+                            handled_nonvars = true;
+                        }
+                    }
+                    if !handled_nonvars {
+                        let coerced_left = self.coerce_to_common_type(left, common, "IN")?;
+                        for coerced_item in elems {
+                            let cmp =
+                                self.make_op(op_name, Some(coerced_left), coerced_item, location)?;
+                            parts.push(self.coerce_to_boolean(cmp, "IN")?);
+                        }
+                        handled_nonvars = true;
+                    }
+                }
+            }
+        }
+        if handled_nonvars {
+            for idx in var_indices {
+                let Some(&item) = rhs.get(idx) else {
+                    return Err(Error::internal("IN list index out of range"));
+                };
+                let cmp = self.make_op(op_name, Some(left), item, location)?;
+                parts.push(self.coerce_to_boolean(cmp, "IN")?);
+            }
+        } else {
+            for &item in rhs {
+                let cmp = self.make_op(op_name, Some(left), item, location)?;
+                parts.push(self.coerce_to_boolean(cmp, "IN")?);
+            }
+        }
+        if parts.len() == 1 {
+            return parts
+                .pop()
+                .ok_or_else(|| Error::internal("IN list is empty"));
+        }
+        self.exprs.push(
+            ExprKind::Bool {
+                op: if use_or { BoolOp::Or } else { BoolOp::And },
+                args: parts,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// Whether `left` is a table column (or text/varchar relabel of one) of an engine-comparable
+    /// type that `lower.rs::scalar_array_op` lowers directly to SQLite `IN`/`NOT IN`.
+    fn can_use_scalar_array_in_left(&self, left: ExprId) -> Result<bool, Error> {
+        let mut lhs = self.exprs.get(left)?;
+        if let ExprKind::Relabel { arg, .. } = lhs.kind {
+            let from = self.exprs.get(arg)?;
+            if matches!(lhs.type_oid, type_oid::TEXT | type_oid::VARCHAR)
+                && matches!(from.type_oid, type_oid::TEXT | type_oid::VARCHAR)
+            {
+                lhs = from;
+            }
+        }
+        let ExprKind::Var { table, .. } = lhs.kind else {
+            return Ok(false);
+        };
+        if self.tables.get(table).is_none_or(|t| t.outputs.is_some()) {
+            return Ok(false);
+        }
+        Ok(matches!(
+            coerce::base_type(lhs.type_oid),
+            type_oid::BOOL
+                | type_oid::INT4
+                | type_oid::INT8
+                | type_oid::OID
+                | type_oid::REGCLASS
+                | type_oid::TEXT
+                | type_oid::VARCHAR
+                | type_oid::NAME
+                | type_oid::TIMESTAMP
+        ))
+    }
+
+    /// `transformAExprNullIf` (REL_19_0 parse_expr.c:1080): `CASE WHEN a = b THEN NULL ELSE a END`.
+    fn make_nullif(
+        &mut self,
+        op_name: &Name,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let eq = self.make_op(op_name, Some(left), right, location)?;
+        let cond = self.coerce_to_boolean(eq, "NULLIF")?;
+        let left_val = match &self.exprs.get(eq)?.kind {
+            ExprKind::Op { args, .. } => *args
+                .first()
+                .ok_or_else(|| Error::internal("NULLIF operator has no left arg"))?,
+            _ => left,
+        };
+        let res_type = self.type_of(left_val)?;
+        let res_typmod = self.exprs.get(left_val)?.typmod;
+        let null_val = self
+            .exprs
+            .push(ExprKind::Const(None), res_type, res_typmod, location)?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: vec![cond, null_val, left_val],
+                form: Form::ExplicitCall,
+            },
+            res_type,
+            res_typmod,
+            location,
+        )
+    }
+
+    /// `transformAExprDistinct` (REL_19_0 parse_expr.c:1032).
+    fn make_distinct_from(
+        &mut self,
+        op_name: &Name,
+        not_distinct: bool,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let is_untyped_null = |id: ExprId| -> Result<bool, Error> {
+            let e = self.exprs.get(id)?;
+            Ok(e.type_oid == type_oid::UNKNOWN && matches!(e.kind, ExprKind::Const(None)))
+        };
+        if is_untyped_null(right)? {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: left,
+                    not: !not_distinct,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
+        if is_untyped_null(left)? {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: right,
+                    not: !not_distinct,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
+        let eq = self.make_op(op_name, Some(left), right, location)?;
+        let eq = self.coerce_to_boolean(eq, "IS DISTINCT FROM")?;
+        let l_null = self.exprs.push(
+            ExprKind::NullTest {
+                arg: left,
+                not: false,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let r_null = self.exprs.push(
+            ExprKind::NullTest {
+                arg: right,
+                not: false,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let both_null = self.exprs.push(
+            ExprKind::Bool {
+                op: BoolOp::And,
+                args: vec![l_null, r_null],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let either_null = self.exprs.push(
+            ExprKind::Bool {
+                op: BoolOp::Or,
+                args: vec![l_null, r_null],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let t = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(true))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let f = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(false))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let args = if not_distinct {
+            vec![both_null, t, either_null, f, eq]
+        } else {
+            let neq = self.exprs.push(
+                ExprKind::Bool {
+                    op: BoolOp::Not,
+                    args: vec![eq],
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            )?;
+            vec![both_null, f, either_null, t, neq]
+        };
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args,
+                form: Form::ExplicitCall,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// `transformBooleanTest` (REL_19_0 parse_expr.c:1602).
+    fn make_boolean_test(
+        &mut self,
+        arg: ExprId,
+        booltesttype: i32,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let construct = match booltesttype {
+            0 => "IS TRUE",
+            1 => "IS NOT TRUE",
+            2 => "IS FALSE",
+            3 => "IS NOT FALSE",
+            4 => "IS UNKNOWN",
+            5 => "IS NOT UNKNOWN",
+            _ => return Err(Error::internal("unknown BooleanTest type")),
+        };
+        let b = self.coerce_to_boolean(arg, construct)?;
+        if booltesttype == 4 || booltesttype == 5 {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: b,
+                    not: booltesttype == 5,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
+        let cond = if booltesttype == 2 || booltesttype == 3 {
+            self.exprs.push(
+                ExprKind::Bool {
+                    op: BoolOp::Not,
+                    args: vec![b],
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            )?
+        } else {
+            b
+        };
+        let (then_val, else_val) = if booltesttype == 0 || booltesttype == 2 {
+            (true, false)
+        } else {
+            (false, true)
+        };
+        let t = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(then_val))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let e = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(else_val))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: vec![cond, t, e],
+                form: Form::ExplicitCall,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
     }
 
     /// `select_common_type` (parse_coerce.c:1336) of expressions, for the construct `context`.
