@@ -628,11 +628,14 @@ mod unix_imp {
         pub(crate) async fn wait_async(&self) -> Result<(), ShmError> {
             #[cfg(target_os = "linux")]
             {
-                let _ = crate::combine::race2(
+                match crate::combine::race2(
                     crate::readiness::readable(self.rx_efd.as_raw_fd()),
                     crate::readiness::readable(self.ctrl.as_raw_fd()),
                 )
-                .await;
+                .await
+                {
+                    crate::combine::Either::First(r) | crate::combine::Either::Second(r) => r?,
+                }
                 self.drain_wakes()
             }
             #[cfg(not(target_os = "linux"))]
@@ -1480,6 +1483,14 @@ mod windows_imp {
         }
     }
 
+    struct TempPathGuard<'a>(&'a Path);
+
+    impl Drop for TempPathGuard<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+
     pub(crate) fn create_pair(
         ring_bytes: usize,
         init_header: impl FnOnce(&Mapping),
@@ -1492,10 +1503,11 @@ mod windows_imp {
         let sock_suffix = random_hex_128()?;
         let sock_path = std::env::temp_dir().join(format!("hyper-rt-shm-pair-{sock_suffix}.sock"));
         let _ = std::fs::remove_file(&sock_path);
+        // Declared before `listener` so drop closes the listening socket before unlinking.
+        let _cleanup = TempPathGuard(&sock_path);
         let listener = OsListener::bind(&sock_path)?;
         let ctrl_b = connect_ctrl_blocking(&sock_path)?;
         let ctrl_a = listener.accept_blocking()?;
-        let _ = std::fs::remove_file(&sock_path);
         Ok((
             (map_a, WakeChannel { ctrl: ctrl_a }),
             (map_b, WakeChannel { ctrl: ctrl_b }),
@@ -1647,5 +1659,46 @@ mod windows_imp {
         let mapping = open_and_verify_mapping(name, total_bytes)?;
         write_all_ctrl_async(&ctrl, &[0xACu8]).await?;
         Ok((mapping, WakeChannel { ctrl }, ring_bytes))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{TempPathGuard, random_hex_128};
+
+        #[test]
+        fn temp_path_guard_unlinks_on_early_return() {
+            let suffix = random_hex_128().unwrap();
+            let path = std::env::temp_dir().join(format!("hyper-rt-shm-guard-{suffix}.tmp"));
+            std::fs::write(&path, b"").unwrap();
+            assert!(path.exists());
+            let early = || -> Result<(), ()> {
+                let _cleanup = TempPathGuard(&path);
+                Err(())
+            };
+            assert_eq!(early(), Err(()));
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future as _;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::create_pair;
+    use crate::error::RtError;
+    use crate::shm::layout::ShmError;
+
+    #[test]
+    fn wait_async_off_shard_propagates_rt_error() {
+        let ((_map_a, wake_a), (_map_b, _wake_b)) = create_pair(4096, |_| {}).unwrap();
+        let mut fut = pin!(wake_a.wait_async());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ShmError::Rt(RtError::NotOnShardThread)))
+        );
     }
 }
