@@ -2782,3 +2782,141 @@ fn database_open_refuses_versioned_owned_state_db_without_mutation() {
     drop(client);
     reopened.shutdown().unwrap();
 }
+
+fn folder_snapshot(folder: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let content = if entry.file_type().unwrap().is_dir() {
+            None
+        } else {
+            Some(std::fs::read(&path).unwrap())
+        };
+        entries.insert(entry.file_name().to_string_lossy().into_owned(), content);
+    }
+    entries
+}
+
+/// REV-CP25-FIX-2-R3-CLAUDE P2: every `Database::open_replicated*` entry point shares the single
+/// `<path>-versioned/` guard in `Database::owner`, returning `Refusal::Invalid` on a daemon-created
+/// versioned folder while leaving the folder byte-unchanged with no `raft.log`, `raft.log.client`,
+/// or `state.db.client`.
+#[test]
+fn database_open_replicated_refuses_versioned_owned_state_db_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("versioned-replicated-guard");
+    {
+        let daemon = Daemon::start_versioned(spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let before_root = folder_snapshot(&data);
+    let before_ver = folder_snapshot(&data.join("state.db-versioned"));
+    assert!(!before_root.contains_key("raft.log"));
+    assert!(!before_root.contains_key("raft.log.client"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    let state_db = data.join("state.db");
+    let raft_log = data.join("raft.log");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let config = amphora_api::replication::ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: vec![],
+        bootstrap: None,
+    };
+
+    let check_refused = |name: &str, result: Result<amphora::database::Database, Refusal>| {
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("{name} must refuse a Versioned-owned state.db"));
+        match &err {
+            Refusal::Invalid { what, why } => {
+                assert_eq!(what, "database storage", "{name}: unexpected what={what:?}");
+                assert!(
+                    why.to_lowercase().contains("versioned"),
+                    "{name}: refusal reason must mention versioned storage: why={why:?}"
+                );
+            }
+            other => panic!("{name}: expected Refusal::Invalid, got {other:?}"),
+        }
+    };
+
+    check_refused(
+        "open_replicated",
+        amphora::database::Database::open_replicated(&state_db, &raft_log, config.clone(), until),
+    );
+    check_refused(
+        "open_replicated_guarded",
+        amphora::database::Database::open_replicated_guarded(
+            &state_db,
+            &raft_log,
+            config.clone(),
+            amphora::database::Guards::new([7u8; 32], std::sync::Arc::new(())),
+            until,
+        ),
+    );
+    check_refused(
+        "open_replicated_with",
+        amphora::database::Database::open_replicated_with(
+            &state_db,
+            &raft_log,
+            config.clone(),
+            amphora_api::replication::Durability::Persisted,
+            until,
+        ),
+    );
+    check_refused(
+        "open_replicated_with_policy",
+        amphora::database::Database::open_replicated_with_policy(
+            &state_db,
+            &raft_log,
+            config,
+            amphora_api::replication::Durability::Persisted,
+            amphora_api::replication::QuorumPolicy::default(),
+            until,
+        ),
+    );
+
+    assert!(
+        !data.join("raft.log").exists(),
+        "refused open_replicated* must not create raft.log"
+    );
+    assert!(
+        !data.join("raft.log.client").exists(),
+        "refused open_replicated* must not create raft.log.client"
+    );
+    assert!(
+        !data.join("state.db.client").exists(),
+        "refused open_replicated* must not create state.db.client"
+    );
+    assert_eq!(
+        folder_snapshot(&data),
+        before_root,
+        "refused open_replicated* must leave data folder byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&data.join("state.db-versioned")),
+        before_ver,
+        "refused open_replicated* must leave state.db-versioned/ byte-unchanged"
+    );
+
+    let reopened = Daemon::start_versioned(spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
+}

@@ -1705,6 +1705,14 @@ pub(crate) fn wake_changed(changed: &Changed) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Returns the sibling `<path>-versioned` directory path for a database file without lossy UTF-8
+/// formatting.
+pub(crate) fn versioned_dir_of(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-versioned");
+    PathBuf::from(os)
+}
+
 impl Database {
     fn open_owned(
         path: &Path,
@@ -1713,32 +1721,6 @@ impl Database {
         guards: Option<Guards>,
         initialize: impl FnOnce(&mut Db) -> Result<(), Refusal>,
     ) -> Result<Self, Refusal> {
-        let resolved = match guards {
-            Some(_) => existing_path(path)?,
-            None => resolved_path(path)?,
-        };
-        let versioned_of = |p: &Path| {
-            let mut os = p.as_os_str().to_os_string();
-            os.push("-versioned");
-            PathBuf::from(os)
-        };
-        let resolved_versioned = versioned_of(&resolved);
-        let raw_versioned = versioned_of(path);
-        if resolved_versioned.is_dir() || raw_versioned.is_dir() {
-            let dir = if resolved_versioned.is_dir() {
-                resolved_versioned
-            } else {
-                raw_versioned
-            };
-            return Err(Refusal::Invalid {
-                what: "database storage".to_owned(),
-                why: format!(
-                    "{} uses versioned storage ({}); Database::open serves legacy Store storage only and refuses to open a versioned database",
-                    resolved.display(),
-                    dir.display(),
-                ),
-            });
-        }
         Self::owner(path, until, restoring, None, guards, |path, owner| {
             let mut db = open_db(path, &owner)?;
             db.hold_owner(owner.clone());
@@ -1760,11 +1742,34 @@ impl Database {
         guards: Option<Guards>,
         create: impl FnOnce(&Path, Owned) -> Result<Self, Refusal>,
     ) -> Result<Self, Refusal> {
+        let raw_path = path;
         let path = match guards {
-            Some(_) => existing_path(path)?,
+            Some(_) => existing_path(raw_path)?,
             // Its parent is made by the lease, past every refusal before it.
-            None => resolved_path(path)?,
+            None => resolved_path(raw_path)?,
         };
+        let resolved_versioned = versioned_dir_of(&path);
+        let raw_versioned = versioned_dir_of(raw_path);
+        if resolved_versioned.is_dir() || raw_versioned.is_dir() {
+            let dir = if resolved_versioned.is_dir() {
+                resolved_versioned
+            } else {
+                raw_versioned
+            };
+            let entry = if replica.is_some() {
+                "Database::open_replicated"
+            } else {
+                "Database::open"
+            };
+            return Err(Refusal::Invalid {
+                what: "database storage".to_owned(),
+                why: format!(
+                    "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
+                    path.display(),
+                    dir.display(),
+                ),
+            });
+        }
         let mut pause = None;
         let mut waited: Option<Instant> = None;
         loop {
@@ -5903,5 +5908,24 @@ mod records_reads {
             Err(Refusal::Invalid { ref what, .. }) if what == "replica ownership"
         ));
         drop(strict_owner);
+    }
+
+    #[test]
+    fn versioned_dir_of_appends_suffix_without_lossy_utf8() {
+        assert_eq!(
+            versioned_dir_of(Path::new("/data/state.db")),
+            PathBuf::from("/data/state.db-versioned")
+        );
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+            let raw = PathBuf::from(OsString::from_vec(vec![b'd', b'b', 0xff]));
+            let expected = vec![
+                b'd', b'b', 0xff, b'-', b'v', b'e', b'r', b's', b'i', b'o', b'n', b'e', b'd',
+            ];
+            assert_eq!(versioned_dir_of(&raw).as_os_str().as_bytes(), expected);
+        }
     }
 }

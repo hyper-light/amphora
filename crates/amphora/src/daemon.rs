@@ -59,7 +59,7 @@ use hyper_tls::server::WebPkiClientVerifier;
 use hyper_tls::{RootCertStore, ServerConfig, ServerConnection};
 use sha2::Sha256;
 
-use crate::database::{AnswerMax, Database};
+use crate::database::{AnswerMax, Database, versioned_dir_of};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
     InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
@@ -2568,14 +2568,6 @@ fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<
     })
 }
 
-/// Returns the sibling `<path>-versioned` directory path for a database file without lossy UTF-8
-/// formatting.
-fn versioned_dir_of(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push("-versioned");
-    PathBuf::from(os)
-}
-
 /// Flushes directory entries to durable storage on Unix; Windows NTFS journals directory metadata
 /// and rejects unprivileged `FlushFileBuffers` on directories.
 fn sync_dir(dir: &Path) -> anyhow::Result<()> {
@@ -3563,7 +3555,7 @@ impl SqliteEngine {
         is_replicated: bool,
     ) -> anyhow::Result<Self> {
         let state_db = data_dir.join("state.db");
-        let versioned = PathBuf::from(format!("{}-versioned", state_db.display())).is_dir();
+        let versioned = versioned_dir_of(&state_db).is_dir();
         let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
         match asked {
             None | Some("store") if versioned => Ok(Self::Versioned),
@@ -4121,7 +4113,7 @@ impl Embedded {
         } else {
             target_path.to_path_buf()
         };
-        let versioned = PathBuf::from(format!("{}-versioned", db_path.display()));
+        let versioned = versioned_dir_of(&db_path);
         if !versioned.is_dir() {
             return Ok(Self::Records(
                 Database::open(&db_path, until)
@@ -5088,7 +5080,7 @@ mod pg_backup {
         let _ = dest_path
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 restore destination path {}", dest_path.display()))?;
-        let dest_versioned = PathBuf::from(format!("{}-versioned", dest_path.display()));
+        let dest_versioned = super::versioned_dir_of(dest_path);
         let dest_wal = PathBuf::from(format!("{}-wal", dest_path.display()));
 
         // Pre-flight destination checks before touching disk.
@@ -5181,7 +5173,7 @@ mod pg_backup {
         let stage_dir = dest_parent.join(format!(".amphora-restore-{nonce}"));
         let stage_db = stage_dir.join("restored.db");
         let stage_wal = stage_dir.join("restored.db-wal");
-        let stage_versioned = stage_dir.join("restored.db-versioned");
+        let stage_versioned = super::versioned_dir_of(&stage_db);
 
         let outcome = (|| -> anyhow::Result<u64> {
             fs::create_dir_all(&stage_versioned)
