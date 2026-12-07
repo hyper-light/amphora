@@ -11146,7 +11146,7 @@ mod tests {
             .unwrap()
             .run_collect_rows()
             .unwrap();
-        let mut blob = r.blob_open("t", "v", 2, true).unwrap();
+        let mut blob = r.blob_open("t", "v", 2, false).unwrap();
         let mut buf = [0u8; 1];
         blob.read(0, &mut buf).unwrap();
         assert_eq!(&buf, b"b");

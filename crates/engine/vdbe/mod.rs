@@ -2827,6 +2827,10 @@ pub struct PreparedProgram {
     /// counts, integrity check, checkpoint, vacuum, vtables) and therefore requires an active pager
     /// read transaction even when all user tables live on versioned storage.
     pub reads_pager_directly: bool,
+    /// Whether the program executes incremental blob I/O (`BlobLen`/`BlobRead`/`BlobWrite`),
+    /// requiring a tracked versioned transaction (`ActiveTx::Txn`) so `VersionedCursor::blob_row`
+    /// observes when another statement ends the handle's transaction.
+    pub uses_blob_io: bool,
 }
 
 /// Whether `insns` write the pager's database header (`PreparedProgram::writes_pager_header`).
@@ -3102,7 +3106,7 @@ impl Program {
     #[inline]
     pub(crate) fn opening(&self) -> crate::storage::versioned::switch::Opening {
         use crate::storage::versioned::switch::Opening;
-        if !self.connection.get_auto_commit() {
+        if !self.connection.get_auto_commit() || self.prepared.uses_blob_io {
             Opening::InTransaction
         } else if self.writes_blind {
             Opening::AutocommitBlindWrite

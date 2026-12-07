@@ -401,6 +401,7 @@ impl ProgramBuilderFlags {
     const SUPPRESS_CUSTOM_TYPE_DECODE: u16 = 1 << 6;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
+    const USES_BLOB_IO: u16 = 1 << 9;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -528,6 +529,16 @@ impl ProgramBuilderFlags {
     /// as SQLite clears `pIdxEpr`, so the same index match does not recur.
     pub const fn set_skip_expression_index_values(&mut self, value: bool) {
         self.set(Self::SKIP_EXPRESSION_INDEX_VALUES, value)
+    }
+
+    #[inline]
+    pub const fn uses_blob_io(self) -> bool {
+        self.get(Self::USES_BLOB_IO)
+    }
+
+    #[inline]
+    pub const fn set_uses_blob_io(&mut self, value: bool) {
+        self.set(Self::USES_BLOB_IO, value)
     }
 }
 
@@ -1430,6 +1441,12 @@ impl ProgramBuilder {
         tracing::trace!("");
         self.flags
             .set_readonly(self.flags.readonly() & insn.is_readonly());
+        if matches!(
+            insn,
+            Insn::BlobLen { .. } | Insn::BlobRead { .. } | Insn::BlobWrite { .. }
+        ) {
+            self.flags.set_uses_blob_io(true);
+        }
         // See Self::may_abort.
         if matches!(
             insn,
@@ -2754,6 +2771,7 @@ impl ProgramBuilder {
         let memory_tables = memory_tables(&self.insns);
         let writes_pager_header = super::writes_pager_header(&self.insns);
         let reads_pager_directly = super::reads_pager_directly(&self.insns);
+        let uses_blob_io = self.flags.uses_blob_io();
         let refreshes_analyze_stats = sql
             .trim_start()
             .as_bytes()
@@ -2763,6 +2781,7 @@ impl ProgramBuilder {
             && !self.flags.is_subprogram()
             && !writes_pager_header
             && !reads_pager_directly
+            && !uses_blob_io
             && !refreshes_analyze_stats
             && self.write_databases.is_empty()
             && row_count_sites.is_empty()
@@ -2811,6 +2830,7 @@ impl ProgramBuilder {
             rowid_point_lookup,
             writes_pager_header,
             reads_pager_directly,
+            uses_blob_io,
         };
         Ok(prepared)
     }

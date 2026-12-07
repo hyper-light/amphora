@@ -1047,7 +1047,7 @@ fn provisional_ddl_sparse_and_out_of_order_replay_recovers_cleanly() {
         );
 
         // Next provisional tree allocates slot 5 cleanly without colliding with 3 or 4.
-        let sw_c = Switch::new(storage.clone());
+        let sw_c = Switch::new(storage);
         let root_c = sw_c.make_tree(true).unwrap();
         assert_eq!(root_c, 5);
         sw_c.finish(false).unwrap();
@@ -1066,7 +1066,7 @@ fn provisional_ddl_sparse_and_out_of_order_replay_recovers_cleanly() {
     }
     sim_ooo.power_cut().unwrap();
     {
-        let vdb = VDatabase::open(sim_ooo.clone(), 256, 2, cmp).unwrap();
+        let vdb = VDatabase::open(sim_ooo, 256, 2, cmp).unwrap();
         let mut d = Descender::new();
         let snap = vdb.snapshot().unwrap();
         assert_eq!(
@@ -1114,7 +1114,7 @@ fn provisional_ddl_sparse_and_out_of_order_replay_recovers_cleanly() {
     }
     sim_ckpt.power_cut().unwrap();
     {
-        let vdb = VDatabase::open(sim_ckpt.clone(), 256, 2, cmp).unwrap();
+        let vdb = VDatabase::open(sim_ckpt, 256, 2, cmp).unwrap();
         let mut d = Descender::new();
         let mut txn = vdb.begin().unwrap();
         vdb.put(&mut d, &mut txn, 3, b"p3", b"post_ckpt_3").unwrap();
