@@ -10080,7 +10080,7 @@ mod tests {
         conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
         let root = conn
             .schema
-            .borrow()
+            .read()
             .get_btree_table("acct")
             .unwrap()
             .root_page;
@@ -10142,7 +10142,8 @@ mod tests {
                     crate::Value::from_i64(100 + i as i64),
                 ],
                 2,
-            );
+            )
+            .expect("encode test record");
             db.put(&mut d, &mut tx, tree, b"k", rec.get_payload())
                 .unwrap();
             db.commit(tx, &mut d, db.lane(), true).unwrap();
