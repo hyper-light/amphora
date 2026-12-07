@@ -93,6 +93,7 @@ pub(crate) mod constraints;
 pub(crate) mod cost;
 pub(crate) mod cost_fit;
 mod cost_params;
+pub(crate) mod diamond;
 pub(crate) mod join;
 pub(crate) mod learned_costs;
 pub(crate) mod lift_common_subexpressions;
@@ -1477,10 +1478,26 @@ fn apply_select_table_plan(
     let Some(table_plan) = table_plan else {
         return Ok(());
     };
-    let (lip_params, lip_base_rows, lip_filtered_rows) = (
+    let sort_was_eliminated = table_plan.sort_eliminated;
+    let saved_order_by = if sort_was_eliminated {
+        Some(plan.order_by.clone())
+    } else {
+        None
+    };
+    let group_sort_already_elided = plan
+        .group_by
+        .as_ref()
+        .is_some_and(|group| group.sort_elided);
+    let dp_sort_penalty = if sort_was_eliminated {
+        cost::estimate_sort_cpu_cost(table_plan.join.output_cardinality, &table_plan.params).0
+    } else {
+        0.0
+    };
+    let (lip_params, lip_base_rows, lip_filtered_rows, dp_plan_cost) = (
         table_plan.params.clone(),
         table_plan.base_rows.clone(),
         table_plan.filtered_rows.clone(),
+        table_plan.join.cost.0,
     );
     let (join_order, loop_order) = apply_table_access_plan(
         resolver,
@@ -1509,21 +1526,83 @@ fn apply_select_table_plan(
             allow_build_materialization,
             params: &lip_params,
         });
+    plan.table_references.set_predicate_transfer(transfer_plan);
+    // Amphora (W3-6A): upgrade cyclic equi-join cores and multi-branch hash-join diamonds to the
+    // unified Diamond `Lookup`/`Expand` + Free Join Lazy `COLT` execution plan before finalizing
+    // binary build-input materialization.
+    let applied_diamond = diamond::apply_diamond_colt_plan(
+        plan,
+        resolver,
+        &diamond::DiamondPlanInput {
+            base_rows: &lip_base_rows,
+            filtered_rows: &lip_filtered_rows,
+            params: &lip_params,
+            dp_plan_cost,
+            sort_was_eliminated,
+            dp_sort_penalty,
+        },
+    )?;
+    if applied_diamond && sort_was_eliminated {
+        plan.loop_order.clear();
+        if let Some(order_by) = saved_order_by {
+            plan.order_by = order_by;
+        }
+        if let Some(group) = plan.group_by.as_mut() {
+            group.sort_elided = group_sort_already_elided;
+        }
+    }
     // When an inner hash-join build table receives an RPT+ lookahead filter, materialize its
     // filtered rowids so `star::emit_builds`/`star::emit_probes` prune rows BEFORE `HashBuild`.
-    if allow_build_materialization && !transfer_plan.is_empty() {
-        for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
-            if let Operation::HashJoin(ref mut hj) = joined_table.op {
-                if hj.join_type == HashJoinType::Inner
-                    && !hj.materialize_build_input
-                    && transfer_plan.probes_for(hj.build_table_idx).is_some()
-                {
-                    hj.materialize_build_input = true;
+    // Restrict to the leading probe loop (`join_order[0]`) with a plain table-scan build input
+    // and no bushy `build_group` so `select.rs` emits pure `RowidOnly` materialization and never
+    // absorbs prior loops into a multi-table `KeyPayload` prefix.
+    // Diamond/COLT plans probe RPT+ directly inside each build scan without ephemeral copies.
+    if !applied_diamond
+        && allow_build_materialization
+        && !plan.table_references.predicate_transfer().is_empty()
+    {
+        let first_loop_idx = plan.join_order.first().map(|m| m.original_idx);
+        let has_bushy_build_group = plan
+            .table_references
+            .joined_tables()
+            .iter()
+            .any(|t| matches!(&t.op, Operation::HashJoin(hj) if !hj.build_group.is_empty()));
+        if !has_bushy_build_group {
+            let plain_scan_targets: Vec<bool> = plan
+                .table_references
+                .joined_tables()
+                .iter()
+                .enumerate()
+                .map(|(idx, table)| {
+                    matches!(
+                        &table.op,
+                        Operation::Scan(Scan::BTreeTable { index: None, .. })
+                    ) && !table.selected_index_stores_used_columns()
+                        && plan
+                            .table_references
+                            .predicate_transfer()
+                            .probes_for(idx)
+                            .is_some()
+                })
+                .collect();
+            for joined_table in plan.table_references.joined_tables_mut().iter_mut() {
+                if let Operation::HashJoin(ref mut hj) = joined_table.op {
+                    if hj.join_type == HashJoinType::Inner
+                        && !hj.materialize_build_input
+                        && hj.build_group.is_empty()
+                        && hj.diamond_plan.is_none()
+                        && first_loop_idx == Some(hj.probe_table_idx)
+                        && plain_scan_targets
+                            .get(hj.build_table_idx)
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        hj.materialize_build_input = true;
+                    }
                 }
             }
         }
     }
-    plan.table_references.set_predicate_transfer(transfer_plan);
     Ok(())
 }
 
@@ -4216,6 +4295,11 @@ pub(crate) mod bushy_test_hook {
         pub(crate) static PIN_HASH_JOINS: Cell<u64> = const { Cell::new(0) };
     }
 
+    /// Whether a bushy-plan test hook is actively pinning the join order or split.
+    pub(crate) fn is_active() -> bool {
+        PIN.with(Cell::get) || SPLIT.with(|split| split.get().is_some())
+    }
+
     /// Whether the pinned plan's table at `position`, of `tables`, probes a hash join.
     pub(crate) fn hash_join_pinned_at(position: usize, tables: usize) -> bool {
         match PIN_HASH_JOINS.with(Cell::get) {
@@ -6296,6 +6380,7 @@ fn apply_table_access_plan(
                             .find(|(probe_position, _)| *probe_position == i)
                             .map(|(_, group)| group.clone())
                             .unwrap_or_default(),
+                        diamond_plan: None,
                     });
             }
             AccessMethodParams::IndexMethod {

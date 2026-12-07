@@ -3122,3 +3122,101 @@ flowchart LR
 from `StarFilters::Off`; any cyclic join graph producing a cycle or runtime recursion in stage
 order; any peak `star_filter_bytes` exceeding `statement_memory`; or any unselective predicate
 emitting unprofitable transfer under `StarFilters::ByCost`.
+
+## Decision (lane W3-6A): Diamond-Hardened Lookup/Expand and Free Join Lazy COLT multi-way WCOJ
+
+**Decision.** W3-6A. Adds a unified Diamond-Hardened `Lookup`/`Expand` and Free Join Lazy `COLT`
+worst-case-optimal join path (`translate/optimizer/diamond.rs`, `translate/plan.rs`,
+`translate/emitter/select.rs`, `translate/main_loop/{hash,close}.rs`, `vdbe/hash_table.rs`,
+`vdbe/{insn,builder,explain,execute,mod}.rs`)
+shared identically across SQLite 3.54.1 and PostgreSQL 19.0 dialects, avoiding $O(N^2)$ binary
+wedges on cyclic inner equi-joins (triangles, 4-cycles, 4-cliques) and n:m hash-join diamonds
+without duplicating the hash-join infrastructure.
+
+```mermaid
+flowchart LR
+    D["Driving scan (RPT+ probes + local prefilter)"] --> L0["HashLookup(B0) -> handle0"]
+    L0 --> L1["HashLookup(B1) -> handle1"]
+    L1 --> CI["HashColtIntersect(B0, B1, ...) [smallest bucket drives]"]
+    CI --> CN["HashColtNext -> materialize matched rowids + payloads"]
+    CN --> E["HashExpand (remaining looked-up branches)"]
+    E --> R["Residual predicates & downstream loops / aggregates"]
+    L0 -. "empty / NULL" .-> Next["Skip driving row"]
+    L1 -. "empty / NULL" .-> Next
+```
+
+- **Cycle & diamond recognition (`translate/optimizer/diamond.rs`).** Operates on the maximal
+  leading prefix of plain inner rowid B-tree tables before any `LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`
+  barrier (`outer_join_may_null_extend == false`, inner `HashJoin` only). Extracts pure deterministic
+  `=` equality predicates (`ast::Operator::Equals`, never `IS`) with non-custom collations, builds
+  equivalence classes via an iterative Union-Find matching `(comparison_affinity, CollationSeq)`,
+  partitions connected components via iterative BFS, and identifies genuine hypergraph cycles via
+  exact iterative GYO hypergraph reduction (`component_is_cyclic`, zero runtime recursion).
+  Acyclic multi-branch hash-join diamonds (`>= 2` runtime-built inner joins—inner hash joins and
+  ephemeral autoindexes—with at least one inner hash join, no `no_reorder` `CROSS JOIN` barrier,
+  and no bushy `build_group` override) qualify for hoisted `Lookup`-before-`Expand`. Under
+  `JoinMethods::ByCost` / `ByCostWithMerge`, plans are admitted only when `CostModelParams`-derived
+  scan, build, `table_share` spill, step-by-step `Lookup`/`Expand`/`ColtIntersect` fanout, and
+  sort-restoration costs do not exceed the DP join plan's cost, and `sort_eliminated` elision is
+  restored only when a Diamond/COLT plan is actually admitted.
+- **Separated `Lookup`/`Expand` & O(1) hub handles (`vdbe/hash_table.rs`, `vdbe/execute.rs`).**
+  `Insn::HashLookup` resolves a compact `LookupHandle { partition_idx, bucket_idx, key_hash,
+  match_count }` without copying payload rows; `HashBucket::uniform_key` tracks whether all entries
+  in a bucket share one primary key so skewed hubs resolve exact cardinality in O(1) without
+  scanning. Spilled tables re-enter `load_spilled_partition` cleanly via async `IOResult::IO`
+  before calling `lookup_partition`. Empty or `NULL` lookups short-circuit immediately before any
+  sibling `HashExpand`. `Insn::HashExpand` yields matching entries on demand and resets its cursor
+  on exhaustion so nested outer `Expand`/`ColtNext` iterations re-enter cleanly.
+- **Free Join Lazy `COLT` multi-way intersection (`colt_init_iter`, `colt_step_iter`).**
+  `Insn::HashColtIntersect` inspects `handle.match_count` across `>= 2` already-looked-up build
+  tables sharing an unbound join variable, dynamically picks the smallest bucket as driver, and
+  lazily materializes a flat 4-Vec `ColtSubIndex` (`sub_buckets`, `sub_next`, `sub_hashes`,
+  `sub_entry_idxs`) on non-driver buckets ONLY when:
+  1. `bucket.entries.len() >= 2` (1:1 PK/FK joins allocate zero sub-index memory),
+  2. `CostModelParams`-derived ski-rental (`cumulative_probes * bucket_len * cpu_cost_per_where_step
+     > bucket_len * hash_insert_cost + cumulative_probes * hash_lookup_cost`, zero picked
+     constants) proves sub-indexing beats linear scanning, and
+  3. Exact sub-index heap bytes fit within `HashTable::mem_budget = table_share(statement_memory,
+     build_tables.len())`; otherwise `colt_init_iter` falls back transparently to linear scanning.
+  `Insn::HashColtNext` advances a zero-recursion, resumable odometer bounded per VDBE dispatch step
+  by `ProgramState::remaining_check_budget()` (derived from `MAX_CHECK_INTERVAL` / `progress_ops`,
+  zero picked constants) so even budget-starved linear fallback yields cleanly to `periodic_checks`
+  for `Connection::interrupt()`, deadlines, and progress handlers (`CLAUDE.md §2`). It yields exact
+  multiset cross-products while excluding `NULL` and honoring SQLite numeric equivalence
+  (`10 == 10.0`), `2^53+1` exact integer boundaries, and `BINARY`/`NOCASE`/`RTRIM` collations via
+  affinity-normalized payload `colt_keys` stored after user projection columns.
+- **Composition with RPT+ (`W3-5`), enclosing loops, materialized prefixes, and bounded memory.**
+  Every build table is built once inside `Insn::Once` while probing RPT+ cascade filters
+  (`star::emit_builds`/`star::emit_probes`) and local single-table prefilters before `HashBuild`,
+  with `materialize_build_input = false` and `mem_budget = table_share(statement_memory,
+  build_tables.len())`. All Diamond build hash tables (`build_tables[0..]`) are closed in
+  `CloseLoop::emit` only after all enclosing outer loops finish, and `materialization_prefix` /
+  `probed_builds` in `translate/emitter/select.rs` propagate `HashJoinOp::build_group` so
+  downstream materialized hash joins preserve every Diamond build table's columns and predicates.
+  Evicting a spilled partition reclaims its `ColtSubIndex` bytes cleanly. Non-COLT `HashBucket`s
+  pay only a single `Option<Box>` word (`None`).
+
+**Sources.**
+- A. Birler, A. Kemper, T. Neumann, "Robust Join Processing with Diamond Hardened Joins", PVLDB
+  2024.
+- Y. R. Wang, M. Willsey, D. Suciu, "Free Join: Unifying Worst-Case Optimal and Traditional Joins",
+  SIGMOD 2023.
+
+**Evidence.**
+- `crates/engine/tests/diamond_colt.rs`: dual-dialect (`SqliteDialect` + `PostgresDialect`) parity
+  and work-reduction suites covering skewed star+dual-hub+clique triangles, 4-cycle diamonds,
+  6-edge 4-cliques ($K_4$), acyclic n:m diamonds, adversarial SQL semantics (`NULL`, mixed
+  `INT`/`REAL`, `2^53+1`, `NOCASE`/`BINARY`, duplicates, residuals, `GROUP BY`, `ORDER BY`,
+  trailing `LEFT JOIN`, empty tables, prepared re-execution), tight-budget spill, outer-loop-nested
+  Diamond reuse, Diamond components inside downstream materialized hash-join prefixes, and
+  tight-budget linear-fallback `Connection::interrupt()` responsiveness.
+- `crates/engine/translate/optimizer/diamond.rs::tests` (GYO hypergraph reduction) and
+  `crates/engine/vdbe/hash_table.rs::hashtests` (`LookupHandle`, `uniform_key`, 1:1 PK/FK zero
+  `COLT` overhead, skewed ski-rental reuse, strict `mem_budget` fallback, 3-way duplicates/NULL/
+  numeric/`NOCASE`, spilled partition intersection, and bounded yield/resume equivalence).
+
+**Falsified by.** Any query whose `HashJoinsOnly` or `ByCost` Diamond+COLT output differs from
+`NestedLoopsOnly` / `MergeJoinsOnly` in either SQLite or PostgreSQL dialect; any 1:1 PK/FK bucket
+allocating a `ColtSubIndex`; any `HashTable` exceeding its `table_share` memory budget for a lazy
+`ColtSubIndex`; any runtime recursion in GYO reduction or multi-way intersection; or any failure
+to avoid $O(N^2)$ wedge blowup on skewed triangles, 4-cycles, and 4-cliques.

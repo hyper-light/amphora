@@ -2120,6 +2120,12 @@ impl ProgramBuilder {
                     resolve(deferred_target_pc, "HashProbe")?;
                 }
                 Insn::HashNext { target_pc, .. } => resolve(target_pc, "HashNext")?,
+                Insn::HashLookup { data } => resolve(&mut data.target_pc, "HashLookup")?,
+                Insn::HashExpand { data } => resolve(&mut data.target_pc, "HashExpand")?,
+                Insn::HashColtIntersect { data } => {
+                    resolve(&mut data.target_pc, "HashColtIntersect")?
+                }
+                Insn::HashColtNext { data } => resolve(&mut data.target_pc, "HashColtNext")?,
                 Insn::JoinSwitchStep { data } => {
                     resolve(&mut data.build_pc, "JoinSwitchStep")?;
                     resolve(&mut data.probe_pc, "JoinSwitchStep")?;

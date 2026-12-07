@@ -381,6 +381,11 @@ pub(crate) fn emit_materialized_build_inputs(
         if let Operation::HashJoin(hash_join_op) = &table.op {
             let build_table = &plan.table_references.joined_tables()[hash_join_op.build_table_idx];
             hash_tables_to_keep_open.set(build_table.internal_id.into())?;
+            if let Some(diamond) = hash_join_op.diamond_plan.as_deref() {
+                for bt in diamond.build_tables.iter().skip(1) {
+                    hash_tables_to_keep_open.set(bt.table_id.into())?;
+                }
+            }
         }
     }
 
@@ -858,6 +863,7 @@ fn materialization_prefix(
             let table_ref = &plan.table_references.joined_tables()[member.original_idx];
             if let Operation::HashJoin(hash_join_op) = &table_ref.op {
                 included_tables.set(hash_join_op.build_table_idx)?;
+                included_tables.try_extend(hash_join_op.build_group.iter())?;
             }
         }
         return Ok((join_order, included_tables));
@@ -907,6 +913,7 @@ fn materialization_prefix(
         let table_ref = &plan.table_references.joined_tables()[member.original_idx];
         if let Operation::HashJoin(hash_join_op) = &table_ref.op {
             included_tables.set(hash_join_op.build_table_idx)?;
+            included_tables.try_extend(hash_join_op.build_group.iter())?;
         }
     }
     Ok((prefix_join_order, included_tables))
@@ -1082,6 +1089,7 @@ fn build_materialized_build_input_plan(
             .map(|table| &table.op)
         {
             probed_builds.set(hash_join_op.build_table_idx)?;
+            probed_builds.try_extend(hash_join_op.build_group.iter())?;
         }
     }
 
@@ -1172,6 +1180,16 @@ fn build_materialized_build_input_plan(
             // Downgrade to a default scan. This ensures the subplan only uses
             // access paths that are valid within the prefix join order.
             joined_table.op = Operation::default_scan_for(&joined_table.table);
+        }
+
+        if let Operation::HashJoin(hash_join_op) = &joined_table.op {
+            if let Some(diamond) = hash_join_op.diamond_plan.as_deref() {
+                for &term_idx in &diamond.consumed_terms {
+                    if let Some(term) = where_clause.get_mut(term_idx) {
+                        term.consumed = true;
+                    }
+                }
+            }
         }
 
         if let Some(index) = partial_index(joined_table.op.index()) {

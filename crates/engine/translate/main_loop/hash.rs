@@ -2,9 +2,15 @@ use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
 use crate::translate::emitter::HashLabels;
-use crate::translate::expr::{comparison_affinity, maybe_apply_affinity};
-use crate::translate::plan::ColumnUsedMask;
+use crate::translate::expr::{
+    as_binary_components, comparison_affinity, expr_references_any_subquery, maybe_apply_affinity,
+};
+use crate::translate::plan::{ColumnUsedMask, DiamondColtPlan, DiamondKeyRef, DiamondStep};
 use crate::vdbe::builder::SelfTableContext;
+use crate::vdbe::hash_table::ColtMemberSpec;
+use crate::vdbe::insn::{
+    HashColtIntersectData, HashColtNextData, HashColtOutput, HashExpandData, HashLookupData,
+};
 
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
@@ -547,6 +553,27 @@ pub(super) fn build_prefilter_where_terms(
     hash_join_op: &HashJoinOp,
     uses_materialized_keys_and_payload: bool,
 ) -> Result<Vec<usize>> {
+    if let Some(diamond) = hash_join_op.diamond_plan.as_deref() {
+        let mut term_indices = single_table_prefilter_terms(
+            predicates,
+            table_references,
+            subqueries,
+            diamond.driving_table_idx,
+        )?;
+        for bt in &diamond.build_tables {
+            for idx in single_table_prefilter_terms(
+                predicates,
+                table_references,
+                subqueries,
+                bt.table_idx,
+            )? {
+                if !term_indices.contains(&idx) {
+                    term_indices.push(idx);
+                }
+            }
+        }
+        return Ok(term_indices);
+    }
     if uses_materialized_keys_and_payload || hash_join_op.join_type == HashJoinType::FullOuter {
         return Ok(Vec::new());
     }
@@ -568,6 +595,49 @@ pub(super) fn build_prefilter_where_terms(
         term_indices.push(cond_idx);
     }
     Ok(term_indices)
+}
+
+fn single_table_prefilter_terms(
+    predicates: &[WhereTerm],
+    table_references: &TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    table_idx: usize,
+) -> Result<Vec<usize>> {
+    let mut term_indices = Vec::new();
+    for (cond_idx, cond) in predicates.iter().enumerate() {
+        if cond.consumed || cond.origin.is_outer_join() || expr_references_any_subquery(&cond.expr)
+        {
+            continue;
+        }
+        let mask = table_mask_from_expr(&cond.expr, table_references, subqueries)?;
+        if mask.count() != 1 || !mask.get(table_idx) {
+            continue;
+        }
+        if expr_reads_an_outer_query(&cond.expr, table_references, subqueries)? {
+            continue;
+        }
+        term_indices.push(cond_idx);
+    }
+    Ok(term_indices)
+}
+
+fn diamond_key_exprs(
+    predicates: &[WhereTerm],
+    key: DiamondKeyRef,
+) -> Result<(&Expr, &Expr, &Expr, &Expr)> {
+    let term = predicates.get(key.where_clause_idx).ok_or_else(|| {
+        crate::LimboError::InternalError("diamond key where_clause index out of range".to_string())
+    })?;
+    let Some((lhs, _, rhs)) = as_binary_components(&term.expr)? else {
+        return Err(crate::LimboError::InternalError(
+            "diamond key term is not a binary equality".to_string(),
+        ));
+    };
+    let (build_expr, probe_expr) = match key.build_side {
+        BinaryExprSide::Lhs => (lhs, rhs),
+        BinaryExprSide::Rhs => (rhs, lhs),
+    };
+    Ok((lhs, rhs, build_expr, probe_expr))
 }
 
 /// Whether `subqueries`, a plan's, holds every subquery `expr` reads. A materialized build input's
@@ -949,9 +1019,552 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
     }
 
     pub(super) fn emit(mut self) -> Result<()> {
+        if let Some(diamond) = self.hash_join_op.diamond_plan.as_deref() {
+            return self.emit_diamond_colt(diamond);
+        }
         let prepared = self.prepare_build()?;
         let state = self.emit_probe(prepared)?;
         self.install_context(state)
+    }
+
+    /// Emit the unified Diamond-Hardened `Lookup`/`Expand` + Free Join Lazy `COLT` multi-way join.
+    fn emit_diamond_colt(&mut self, diamond: &DiamondColtPlan) -> Result<()> {
+        struct BuiltDiamondMeta {
+            hash_table_id: usize,
+            table_id: TableInternalId,
+            lookup_affinities: String,
+            user_payload_cols: Vec<MaterializedColumnRef>,
+            colt_payload_offset: usize,
+            match_reg: usize,
+            payload_dest_reg: Option<usize>,
+        }
+
+        let mut built_metas: Vec<BuiltDiamondMeta> = Vec::with_capacity(diamond.build_tables.len());
+
+        // Phase 1: Build every build table once via `Insn::Once`, probing RPT+ cascade filters and
+        // local single-table predicates before `HashBuild` so pruned rows never enter memory.
+        for bt in &diamond.build_tables {
+            let build_table = self
+                .table_references
+                .joined_tables()
+                .get(bt.table_idx)
+                .ok_or_else(|| {
+                    crate::LimboError::InternalError("diamond build table out of range".to_string())
+                })?;
+            let btree = build_table.btree().ok_or_else(|| {
+                crate::LimboError::InternalError(
+                    "diamond build table must be a BTree table".to_string(),
+                )
+            })?;
+            let hash_table_id: usize = build_table.internal_id.into();
+
+            let schema_cookie = self
+                .t_ctx
+                .resolver
+                .with_schema(build_table.database_id, |s| s.schema_version);
+            self.program
+                .begin_read_on_database(build_table.database_id, schema_cookie)?;
+
+            let num_lookup_keys = bt.lookup_keys.len();
+            let mut lookup_affinities = String::new();
+            let mut lookup_collations: Vec<CollationSeq> = Vec::with_capacity(num_lookup_keys);
+            for &key in &bt.lookup_keys {
+                let (lhs, rhs, build_expr, probe_expr) = diamond_key_exprs(self.predicates, key)?;
+                let aff =
+                    comparison_affinity(build_expr, probe_expr, Some(self.table_references), None);
+                lookup_affinities.push(aff.aff_mask());
+                let coll = resolve_comparison_collseq_with_symbols(
+                    lhs,
+                    rhs,
+                    self.table_references,
+                    Some(self.t_ctx.resolver.symbol_table),
+                )?;
+                lookup_collations.push(coll);
+            }
+
+            let mut colt_affinities = String::new();
+            for &key in &bt.colt_keys {
+                let (_, _, build_expr, probe_expr) = diamond_key_exprs(self.predicates, key)?;
+                let aff =
+                    comparison_affinity(build_expr, probe_expr, Some(self.table_references), None);
+                colt_affinities.push(aff.aff_mask());
+            }
+
+            let user_col_mask: ColumnUsedMask = build_table.col_used_mask.try_clone()?;
+            let mut user_payload_cols: Vec<MaterializedColumnRef> = Vec::new();
+            for col_idx in user_col_mask.iter() {
+                let column = build_table.columns().get(col_idx).ok_or_else(|| {
+                    crate::LimboError::InternalError(
+                        "diamond build table column missing".to_string(),
+                    )
+                })?;
+                user_payload_cols.push(MaterializedColumnRef::Column {
+                    table_id: build_table.internal_id,
+                    column_idx: col_idx,
+                    is_rowid_alias: column.is_rowid_alias(),
+                });
+            }
+            let colt_payload_offset = user_payload_cols.len();
+            let total_payload = colt_payload_offset
+                .checked_add(bt.colt_keys.len())
+                .ok_or(crate::LimboError::IntegerOverflow)?;
+
+            // Emit RPT+ cascade filter stages feeding this build table before `Insn::Once`.
+            let build_star_probes = super::star::emit_builds(
+                self.program,
+                self.t_ctx,
+                self.table_references,
+                self.predicates,
+                bt.table_idx,
+            )?;
+
+            let hash_build_cursor_id = self.program.alloc_cursor_id_keyed_if_not_exists(
+                CursorKey::hash_build(build_table.internal_id),
+                CursorType::BTreeTable(btree.clone()),
+            );
+
+            let build_loop_start = self.program.allocate_label();
+            let build_loop_end = self.program.allocate_label();
+            let skip_to_next = self.program.allocate_label();
+            let label_hash_build_end = self.program.allocate_label();
+
+            self.program.emit_insn(Insn::Once {
+                target_pc_when_reentered: label_hash_build_end,
+            });
+            self.program.emit_insn(Insn::OpenRead {
+                cursor_id: hash_build_cursor_id,
+                root_page: btree.root_page,
+                db: build_table.database_id,
+            });
+            self.program.emit_insn(Insn::Rewind {
+                cursor_id: hash_build_cursor_id,
+                pc_if_empty: build_loop_end,
+            });
+            self.program
+                .set_table_cursor_override(build_table.internal_id, hash_build_cursor_id);
+            self.program.preassign_label_to_next_insn(build_loop_start);
+
+            let prefilter = single_table_prefilter_terms(
+                self.predicates,
+                self.table_references,
+                self.subqueries,
+                bt.table_idx,
+            )?;
+            for cond_idx in prefilter {
+                if let Some(cond) = self.predicates.get(cond_idx) {
+                    super::conditions::emit_where_term(
+                        self.program,
+                        self.table_references,
+                        cond,
+                        skip_to_next,
+                        &self.t_ctx.resolver,
+                    )?;
+                }
+            }
+            super::star::emit_probes(
+                self.program,
+                self.t_ctx,
+                self.table_references,
+                self.predicates,
+                &build_star_probes,
+                skip_to_next,
+            )?;
+
+            let build_key_start_reg = self.program.alloc_registers(num_lookup_keys);
+            for (idx, &key) in bt.lookup_keys.iter().enumerate() {
+                let (_, _, build_expr, _) = diamond_key_exprs(self.predicates, key)?;
+                let dest = build_key_start_reg
+                    .checked_add(idx)
+                    .ok_or(crate::LimboError::IntegerOverflow)?;
+                translate_expr(
+                    self.program,
+                    Some(self.table_references),
+                    build_expr,
+                    dest,
+                    &self.t_ctx.resolver,
+                )?;
+            }
+            if let Some(count) = std::num::NonZeroUsize::new(num_lookup_keys) {
+                self.program.emit_insn(Insn::Affinity {
+                    start_reg: build_key_start_reg,
+                    count,
+                    affinities: lookup_affinities.clone(),
+                });
+            }
+
+            let payload_start_reg = if total_payload > 0 {
+                let payload_reg = self.program.alloc_registers(total_payload);
+                for (i, col_idx) in user_col_mask.iter().enumerate() {
+                    let dest = payload_reg
+                        .checked_add(i)
+                        .ok_or(crate::LimboError::IntegerOverflow)?;
+                    let column = build_table.columns().get(col_idx).ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "diamond build table column missing".to_string(),
+                        )
+                    })?;
+                    match column.generated_type() {
+                        GeneratedType::Virtual { expr, .. } => {
+                            self.t_ctx.resolver.with_self_table_context(
+                                self.program,
+                                Some(&SelfTableContext::ForSelect {
+                                    table_ref_id: build_table.internal_id,
+                                    referenced_tables: self.table_references.clone(),
+                                }),
+                                |program, _| -> Result<()> {
+                                    translate_expr(
+                                        program,
+                                        Some(self.table_references),
+                                        expr,
+                                        dest,
+                                        &self.t_ctx.resolver,
+                                    )?;
+                                    Ok(())
+                                },
+                            )?;
+                            self.program.emit_column_affinity(dest, column.affinity());
+                        }
+                        _ => {
+                            self.program
+                                .emit_column_or_rowid(hash_build_cursor_id, col_idx, dest);
+                            if self
+                                .t_ctx
+                                .resolver
+                                .schema()
+                                .get_type_def(&column.ty_str, build_table.table.is_strict())
+                                .is_none()
+                            {
+                                maybe_apply_affinity(column.ty(), dest, self.program);
+                            }
+                        }
+                    }
+                }
+                for (slot, &key) in bt.colt_keys.iter().enumerate() {
+                    let (_, _, build_expr, _) = diamond_key_exprs(self.predicates, key)?;
+                    let dest = payload_reg
+                        .checked_add(colt_payload_offset)
+                        .and_then(|r| r.checked_add(slot))
+                        .ok_or(crate::LimboError::IntegerOverflow)?;
+                    translate_expr(
+                        self.program,
+                        Some(self.table_references),
+                        build_expr,
+                        dest,
+                        &self.t_ctx.resolver,
+                    )?;
+                }
+                if let Some(count) = std::num::NonZeroUsize::new(bt.colt_keys.len()) {
+                    let colt_start = payload_reg
+                        .checked_add(colt_payload_offset)
+                        .ok_or(crate::LimboError::IntegerOverflow)?;
+                    self.program.emit_insn(Insn::Affinity {
+                        start_reg: colt_start,
+                        count,
+                        affinities: colt_affinities,
+                    });
+                }
+                Some(payload_reg)
+            } else {
+                None
+            };
+
+            self.program
+                .clear_table_cursor_override(build_table.internal_id);
+
+            self.program.emit_insn(Insn::HashBuild {
+                data: Box::new(HashBuildData {
+                    cursor_id: hash_build_cursor_id,
+                    key_start_reg: build_key_start_reg,
+                    num_keys: num_lookup_keys,
+                    hash_table_id,
+                    mem_budget: self.hash_join_op.mem_budget,
+                    collations: lookup_collations,
+                    payload_start_reg,
+                    num_payload: total_payload,
+                    track_matched: false,
+                    merge: false,
+                }),
+            });
+
+            self.program.preassign_label_to_next_insn(skip_to_next);
+            self.program.emit_insn(Insn::Next {
+                cursor_id: hash_build_cursor_id,
+                pc_if_next: build_loop_start,
+                fullscan: false,
+                is_index: false,
+            });
+            self.program.preassign_label_to_next_insn(build_loop_end);
+            self.program
+                .emit_insn(Insn::HashBuildFinalize { hash_table_id });
+            self.program
+                .preassign_label_to_next_insn(label_hash_build_end);
+
+            let match_reg = self.program.alloc_register();
+            let payload_dest_reg = if user_payload_cols.is_empty() {
+                None
+            } else {
+                Some(self.program.alloc_registers(user_payload_cols.len()))
+            };
+            built_metas.push(BuiltDiamondMeta {
+                hash_table_id,
+                table_id: build_table.internal_id,
+                lookup_affinities,
+                user_payload_cols,
+                colt_payload_offset,
+                match_reg,
+                payload_dest_reg,
+            });
+        }
+
+        // Phase 2: Cache every build table's rowid and user-payload columns in `t_ctx.resolver`
+        // so downstream `Lookup` keys, residual predicates, projections, and trailing joins read
+        // directly from materialized registers without B-tree `SeekRowid`s.
+        self.t_ctx.resolver.enable_expr_to_reg_cache();
+        for meta in &built_metas {
+            let rowid_expr = Expr::RowId {
+                database: None,
+                table: meta.table_id,
+            };
+            self.t_ctx
+                .resolver
+                .cache_expr_reg(Cow::Owned(rowid_expr), meta.match_reg, false, None);
+            if let Some(payload_reg) = meta.payload_dest_reg {
+                for (i, payload) in meta.user_payload_cols.iter().enumerate() {
+                    let dest = payload_reg
+                        .checked_add(i)
+                        .ok_or(crate::LimboError::IntegerOverflow)?;
+                    if let MaterializedColumnRef::Column {
+                        table_id,
+                        column_idx,
+                        is_rowid_alias,
+                    } = *payload
+                    {
+                        let expr = Expr::Column {
+                            database: None,
+                            table: table_id,
+                            column: column_idx,
+                            is_rowid_alias,
+                        };
+                        self.t_ctx.resolver.cache_scalar_expr_reg(
+                            Cow::Owned(expr),
+                            dest,
+                            true,
+                            self.table_references,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Scan the driving table and execute hoisted `HashLookup`, `HashExpand`, and
+        // multi-way Lazy `HashColtIntersect` / `HashColtNext` steps.
+        let driving_star_probes = super::star::emit_builds(
+            self.program,
+            self.t_ctx,
+            self.table_references,
+            self.predicates,
+            diamond.driving_table_idx,
+        )?;
+        self.program.emit_insn(Insn::Rewind {
+            cursor_id: self.probe_cursor_id,
+            pc_if_empty: self.loop_end,
+        });
+        self.program.preassign_label_to_next_insn(self.loop_start);
+
+        let driving_prefilter = single_table_prefilter_terms(
+            self.predicates,
+            self.table_references,
+            self.subqueries,
+            diamond.driving_table_idx,
+        )?;
+        for cond_idx in driving_prefilter {
+            if let Some(cond) = self.predicates.get(cond_idx) {
+                super::conditions::emit_where_term(
+                    self.program,
+                    self.table_references,
+                    cond,
+                    self.next,
+                    &self.t_ctx.resolver,
+                )?;
+            }
+        }
+        super::star::emit_probes(
+            self.program,
+            self.t_ctx,
+            self.table_references,
+            self.predicates,
+            &driving_star_probes,
+            self.next,
+        )?;
+
+        let mut backtrack_label = self.next;
+        for step in &diamond.steps {
+            match step {
+                DiamondStep::Lookup { build_idx } => {
+                    let bt = diamond.build_tables.get(*build_idx).ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "diamond lookup build index out of range".to_string(),
+                        )
+                    })?;
+                    let meta = built_metas.get(*build_idx).ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "diamond lookup metadata out of range".to_string(),
+                        )
+                    })?;
+                    let num_keys = bt.lookup_keys.len();
+                    let key_start_reg = self.program.alloc_registers(num_keys);
+                    for (idx, &key) in bt.lookup_keys.iter().enumerate() {
+                        let (_, _, _, probe_expr) = diamond_key_exprs(self.predicates, key)?;
+                        let dest = key_start_reg
+                            .checked_add(idx)
+                            .ok_or(crate::LimboError::IntegerOverflow)?;
+                        translate_expr(
+                            self.program,
+                            Some(self.table_references),
+                            probe_expr,
+                            dest,
+                            &self.t_ctx.resolver,
+                        )?;
+                    }
+                    if let Some(count) = std::num::NonZeroUsize::new(num_keys) {
+                        self.program.emit_insn(Insn::Affinity {
+                            start_reg: key_start_reg,
+                            count,
+                            affinities: meta.lookup_affinities.clone(),
+                        });
+                    }
+                    self.program.emit_insn(Insn::HashLookup {
+                        data: Box::new(HashLookupData {
+                            hash_table_id: meta.hash_table_id,
+                            key_start_reg,
+                            num_keys,
+                            target_pc: backtrack_label,
+                        }),
+                    });
+                }
+                DiamondStep::Expand { build_idx } => {
+                    let meta = built_metas.get(*build_idx).ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "diamond expand metadata out of range".to_string(),
+                        )
+                    })?;
+                    let expand_label = self.program.allocate_label();
+                    self.program.preassign_label_to_next_insn(expand_label);
+                    self.program.emit_insn(Insn::HashExpand {
+                        data: Box::new(HashExpandData {
+                            hash_table_id: meta.hash_table_id,
+                            dest_reg: meta.match_reg,
+                            payload_dest_reg: meta.payload_dest_reg,
+                            num_payload: meta.user_payload_cols.len(),
+                            target_pc: backtrack_label,
+                        }),
+                    });
+                    backtrack_label = expand_label;
+                }
+                DiamondStep::ColtIntersect {
+                    members,
+                    collation_term_idx,
+                } => {
+                    let term = self.predicates.get(*collation_term_idx).ok_or_else(|| {
+                        crate::LimboError::InternalError(
+                            "COLT collation term index out of range".to_string(),
+                        )
+                    })?;
+                    let Some((lhs, _, rhs)) = as_binary_components(&term.expr)? else {
+                        return Err(crate::LimboError::InternalError(
+                            "COLT collation term is not a binary equality".to_string(),
+                        ));
+                    };
+                    let collation = resolve_comparison_collseq_with_symbols(
+                        lhs,
+                        rhs,
+                        self.table_references,
+                        Some(self.t_ctx.resolver.symbol_table),
+                    )?;
+
+                    let mut colt_members: Vec<ColtMemberSpec> = Vec::with_capacity(members.len());
+                    let mut colt_outputs: Vec<HashColtOutput> = Vec::with_capacity(members.len());
+                    for member in members {
+                        let meta = built_metas.get(member.build_idx).ok_or_else(|| {
+                            crate::LimboError::InternalError(
+                                "COLT member metadata out of range".to_string(),
+                            )
+                        })?;
+                        let payload_col_idx = meta
+                            .colt_payload_offset
+                            .checked_add(member.colt_key_slot)
+                            .ok_or(crate::LimboError::IntegerOverflow)?;
+                        colt_members.push(ColtMemberSpec {
+                            hash_table_id: meta.hash_table_id,
+                            payload_col_idx,
+                        });
+                        colt_outputs.push(HashColtOutput {
+                            hash_table_id: meta.hash_table_id,
+                            dest_reg: meta.match_reg,
+                            payload_dest_reg: meta.payload_dest_reg,
+                            num_payload: meta.user_payload_cols.len(),
+                        });
+                    }
+                    let leader_hash_table_id = colt_members
+                        .first()
+                        .map(|m| m.hash_table_id)
+                        .ok_or_else(|| {
+                            crate::LimboError::InternalError(
+                                "COLT intersection requires members".to_string(),
+                            )
+                        })?;
+
+                    self.program.emit_insn(Insn::HashColtIntersect {
+                        data: Box::new(HashColtIntersectData {
+                            leader_hash_table_id,
+                            members: colt_members.into_boxed_slice(),
+                            collation,
+                            cost: diamond.colt_cost,
+                            target_pc: backtrack_label,
+                        }),
+                    });
+                    let colt_next_label = self.program.allocate_label();
+                    self.program.preassign_label_to_next_insn(colt_next_label);
+                    self.program.emit_insn(Insn::HashColtNext {
+                        data: Box::new(HashColtNextData {
+                            leader_hash_table_id,
+                            outputs: colt_outputs.into_boxed_slice(),
+                            target_pc: backtrack_label,
+                        }),
+                    });
+                    backtrack_label = colt_next_label;
+                }
+            }
+        }
+
+        let match_found_label = self.program.allocate_label();
+        self.program.preassign_label_to_next_insn(match_found_label);
+
+        // Phase 4: Install `HashCtx` for the primary build table (`build_tables[0]`) with
+        // `labels.next = backtrack_label` so residual failures and `CloseLoop` jump directly
+        // to the innermost `HashExpand` / `HashColtNext`.
+        let primary = built_metas.first().ok_or_else(|| {
+            crate::LimboError::InternalError("diamond plan missing primary build table".to_string())
+        })?;
+        let labels = HashLabels::new(match_found_label, backtrack_label);
+        self.t_ctx.hash_table_contexts.insert(
+            self.hash_join_op.build_table_idx,
+            HashCtx {
+                labels,
+                hash_table_reg: primary.hash_table_id,
+                match_reg: primary.match_reg,
+                payload_start_reg: primary.payload_dest_reg,
+                payload_columns: primary.user_payload_cols.clone(),
+                build_table_cursor_id: None,
+                join_type: HashJoinType::Inner,
+                inner_loop_gosub_reg: None,
+                probe_rowid_reg: None,
+                key_start_reg: 0,
+                num_keys: 0,
+                grace_flag_reg: None,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -1135,6 +1748,15 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
     }
 
     pub(super) fn emit(mut self) -> Result<HashProbeCloseOutcome> {
+        if self.hash_join_op.diamond_plan.is_some() {
+            let backtrack = self.hash_ctx.labels.next;
+            self.program.emit_insn(Insn::Goto {
+                target_pc: backtrack,
+            });
+            return Ok(HashProbeCloseOutcome {
+                semi_anti_next_anchor: Some(backtrack),
+            });
+        }
         let state = self.emit_matched_iteration()?;
         let state = self.emit_probe_miss_rows(state)?;
         Ok(self.finish(state))
@@ -1231,6 +1853,9 @@ impl GraceHashLoop {
         hash_ctx: &HashCtx,
         probe_cursor_id: CursorID,
     ) -> Result<()> {
+        if hash_join_op.diamond_plan.is_some() {
+            return Ok(());
+        }
         // Need grace_flag_reg + probe_rowid_reg for grace processing
         let Some(probe_rowid_reg) = hash_ctx.probe_rowid_reg else {
             return Ok(());

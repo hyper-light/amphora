@@ -19,6 +19,7 @@ use crate::{
 use amphora_engine_macros::{turso_assert_eq, AtomicEnum};
 use branches::{mark_unlikely, unlikely};
 use rapidhash::fast::RapidHasher;
+use smallvec::SmallVec;
 use std::{cell::RefCell, cmp::Ordering, hash::Hasher};
 
 const DEFAULT_SEED: u64 = 1337;
@@ -666,20 +667,268 @@ impl Partitioning {
     }
 }
 
-/// A bucket in the hash table. Uses chaining for collision resolution.
+/// Cost weights from `CostModelParams` governing lazy COLT sub-index materialization.
+/// Zero picked constants: thresholds are derived from host-calibrated planner cost weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColtCostParams {
+    pub hash_insert_cost: f64,
+    pub hash_lookup_cost: f64,
+    pub cpu_cost_per_where_step: f64,
+}
+
+/// Compact handle returned by `HashTable::lookup` identifying a bucket slice without
+/// expanding or copying payload rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookupHandle {
+    /// Resident spilled partition index, or `None` for in-memory main buckets.
+    pub partition_idx: Option<usize>,
+    /// Bucket index within the table or loaded partition.
+    pub bucket_idx: usize,
+    /// Precomputed hash of the lookup key.
+    pub key_hash: u64,
+    /// Exact number of matching entries in the bucket for this lookup key.
+    pub match_count: usize,
+}
+
+/// Active lookup cursor stored inside `HashTable` between `HashLookup` and `HashExpand`
+/// (or `HashColtIntersect`).
+#[derive(Debug, Clone, Copy)]
+struct ActiveLookup {
+    handle: LookupHandle,
+    expand_next_idx: usize,
+}
+
+/// Read-only diagnostic counters for Diamond `Lookup`/`Expand` and Free Join Lazy `COLT`
+/// execution on a `HashTable`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DiamondColtStats {
+    pub lookup_calls: u64,
+    pub lookup_empty_short_circuits: u64,
+    pub expand_rows: u64,
+    pub colt_intersections: u64,
+    pub colt_trie_builds: u64,
+    pub colt_rows_yielded: u64,
+    pub colt_rows_avoided: u64,
+    pub colt_mem_bytes: usize,
+}
+
+/// Flat contiguous lazy COLT sub-index built on demand for one secondary payload column of a
+/// single `HashBucket` when ski-rental cost analysis proves sub-indexing beats linear scanning.
+#[derive(Debug, Clone)]
+struct ColtSubIndex {
+    payload_col_idx: usize,
+    collation: CollationSeq,
+    /// Power-of-two bucket head array storing `slot_idx + 1` (`0` = empty).
+    sub_buckets: Vec<u32>,
+    /// Chained next pointer per indexed entry (`slot_idx + 1`, `0` = end).
+    sub_next: Vec<u32>,
+    /// Precomputed hash of `entry.payload_values[payload_col_idx]`.
+    sub_hashes: Vec<u64>,
+    /// Index into the parent `HashBucket::entries`.
+    sub_entry_idxs: Vec<u32>,
+    /// Heap bytes charged against `HashTable::mem_budget`.
+    mem_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColtProbeWork {
+    payload_col_idx: usize,
+    collation: CollationSeq,
+    cumulative_probes: usize,
+}
+
+/// Specification of one member in a multi-way `HashColtIntersect` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColtMemberSpec {
+    pub hash_table_id: usize,
+    pub payload_col_idx: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ColtPeerCursorMode {
+    Indexed {
+        sub_index_pos: usize,
+        first_matched_entry_idx: usize,
+        first_next_slot: u32,
+        next_slot: u32,
+    },
+    Linear {
+        first_matched_entry_idx: usize,
+        first_next_entry_idx: usize,
+        next_entry_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ColtPeerState {
+    member_pos: usize,
+    hash_table_id: usize,
+    payload_col_idx: usize,
+    handle: LookupHandle,
+    sub_index_pos: Option<usize>,
+    matched_entry_idx: usize,
+    mode: ColtPeerCursorMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColtIterPhase {
+    SeekingDriver,
+    MatchingPeers {
+        peer_pos: usize,
+        resume_cursor: usize,
+        resume_indexed: bool,
+    },
+    AdvancingGroup {
+        peer_pos: usize,
+    },
+}
+
+/// Iterative, zero-recursion multi-way Lazy `COLT` intersection iterator stored on the
+/// leader `HashTable` (`members[0]`) between `HashColtIntersect` and `HashColtNext`.
+#[derive(Debug, Clone)]
+pub struct ColtIntersectionIter {
+    driver_member_pos: usize,
+    driver_hash_table_id: usize,
+    driver_payload_col_idx: usize,
+    driver_handle: LookupHandle,
+    driver_next_idx: usize,
+    driver_current_idx: usize,
+    current_key: Value,
+    current_key_hash: u64,
+    collation: CollationSeq,
+    phase: ColtIterPhase,
+    peers: Vec<ColtPeerState>,
+}
+
+/// Outcome of one bounded [`colt_step_iter`] invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColtStepOutcome {
+    Matched { probes_used: u64 },
+    Yield { probes_used: u64 },
+    Exhausted { probes_used: u64 },
+}
+
+impl ColtIntersectionIter {
+    /// Iterate the currently matched tuple entries (`driver` followed by each peer) with zero
+    /// heap allocation and zero intermediate buffer copies.
+    pub(crate) fn current_match_entries(&self) -> impl Iterator<Item = ColtMatchEntry> + '_ {
+        std::iter::once(ColtMatchEntry {
+            member_pos: self.driver_member_pos,
+            hash_table_id: self.driver_hash_table_id,
+            handle: self.driver_handle,
+            entry_idx: self.driver_current_idx,
+        })
+        .chain(self.peers.iter().map(|peer| ColtMatchEntry {
+            member_pos: peer.member_pos,
+            hash_table_id: peer.hash_table_id,
+            handle: peer.handle,
+            entry_idx: peer.matched_entry_idx,
+        }))
+    }
+}
+
+/// One matched table entry yielded by [`colt_step_iter`].
+#[derive(Debug, Clone, Copy)]
+pub struct ColtMatchEntry {
+    pub member_pos: usize,
+    pub hash_table_id: usize,
+    pub handle: LookupHandle,
+    pub entry_idx: usize,
+}
+
+/// Hash a single secondary COLT intersection value with collation awareness.
+#[inline]
+fn hash_single_colt_value(value: &ValueRef, collation: CollationSeq) -> u64 {
+    let mut hasher = RapidHasher::new(DEFAULT_SEED);
+    hash_key_part(&mut hasher, 0, value, &[collation]);
+    hasher.finish()
+}
+
+/// Optional heap-allocated lazy COLT metadata stored on a `HashBucket` only when a bucket
+/// actually receives secondary COLT probes, keeping non-COLT hash buckets compact.
+#[derive(Debug, Clone, Default)]
+struct BucketColtState {
+    /// Lazy COLT sub-indexes materialized only for hot multi-entry buckets on demand.
+    colt_indexes: Vec<ColtSubIndex>,
+    /// Cumulative linear probe count per `(payload_col_idx, collation)` for ski-rental gating.
+    colt_probe_work: Vec<ColtProbeWork>,
+}
+
+/// A bucket in the hash table. Uses chaining for collision resolution and optional
+/// per-bucket lazy `COLT` sub-indexes on secondary payload columns.
 #[derive(Debug, Clone)]
 pub struct HashBucket {
     entries: Vec<HashEntry>,
+    /// True while every entry in `entries` shares the exact same primary join key.
+    /// Allows O(1) `HashLookup` cardinality resolution on skewed hub buckets without scanning.
+    uniform_key: bool,
+    /// Lazily allocated COLT sub-index state (`None` for all standard binary hash joins).
+    colt: Option<Box<BucketColtState>>,
 }
 
 impl HashBucket {
     fn new() -> Self {
-        Self { entries: vec![] }
+        Self {
+            entries: vec![],
+            uniform_key: true,
+            colt: None,
+        }
     }
 
     fn insert(&mut self, entry: HashEntry) -> Result<()> {
+        if !self.entries.is_empty() {
+            self.uniform_key = false;
+        }
         self.entries.try_push(entry)?;
         Ok(())
+    }
+
+    fn insert_with_collations(
+        &mut self,
+        entry: HashEntry,
+        collations: &[CollationSeq],
+    ) -> Result<()> {
+        if let Some(first) = self.entries.first() {
+            if self.uniform_key
+                && (first.hash != entry.hash
+                    || !keys_equal_values(&first.key_values, &entry.key_values, collations))
+            {
+                self.uniform_key = false;
+            }
+        }
+        self.entries.try_push(entry)?;
+        Ok(())
+    }
+
+    fn clear_all(&mut self) -> usize {
+        let freed = self.colt_mem_bytes();
+        self.entries.clear();
+        self.uniform_key = true;
+        self.colt = None;
+        freed
+    }
+
+    fn colt_mem_bytes(&self) -> usize {
+        self.colt.as_ref().map_or(0, |state| {
+            state
+                .colt_indexes
+                .iter()
+                .fold(0usize, |acc, idx| acc.saturating_add(idx.mem_bytes))
+        })
+    }
+
+    fn find_colt_index(&self, payload_col_idx: usize, collation: CollationSeq) -> Option<usize> {
+        self.colt.as_ref().and_then(|state| {
+            state.colt_indexes.iter().position(|idx| {
+                idx.payload_col_idx == payload_col_idx && idx.collation == collation
+            })
+        })
+    }
+
+    fn colt_index_at(&self, pos: usize) -> Option<&ColtSubIndex> {
+        self.colt
+            .as_ref()
+            .and_then(|state| state.colt_indexes.get(pos))
     }
 
     const fn is_empty(&self) -> bool {
@@ -687,7 +936,11 @@ impl HashBucket {
     }
 
     fn size_bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.size_bytes()).sum()
+        let entry_bytes = self
+            .entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.size_bytes()));
+        entry_bytes.saturating_add(self.colt_mem_bytes())
     }
 }
 
@@ -1098,6 +1351,12 @@ pub struct HashTable {
     merge_run: usize,
     /// The position in `merge_order` that `next_match` tests next.
     merge_next: usize,
+    /// Active Diamond `HashLookup` handle awaiting `HashExpand` or `HashColtIntersect`.
+    active_lookup: Option<ActiveLookup>,
+    /// Active multi-way Lazy `COLT` intersection iterator (stored on the group leader).
+    colt_iter: Option<ColtIntersectionIter>,
+    /// Diagnostic counters for Diamond `Lookup`/`Expand` and Lazy `COLT` operations.
+    diamond_stats: DiamondColtStats,
 }
 
 crate::assert::assert_send!(HashTable);
@@ -1196,6 +1455,9 @@ impl HashTable {
             merge_order: vec![],
             merge_run: 0,
             merge_next: 0,
+            active_lookup: None,
+            colt_iter: None,
+            diamond_stats: DiamondColtStats::default(),
         })
     }
 
@@ -1480,7 +1742,7 @@ impl HashTable {
             if self.buckets[bucket_idx].entries.is_empty() {
                 self.non_empty_buckets.try_push(bucket_idx)?;
             }
-            self.buckets[bucket_idx].insert(entry)?;
+            self.buckets[bucket_idx].insert_with_collations(entry, &self.collations)?;
             if self.track_matched {
                 self.matched_bits[bucket_idx].try_push(false)?;
             }
@@ -1681,7 +1943,7 @@ impl HashTable {
                 if bucket.is_empty() {
                     self.non_empty_buckets.try_push(idx)?;
                 }
-                bucket.insert(entry)?;
+                bucket.insert_with_collations(entry, &self.collations)?;
                 if let Some(slot) = matched_bits.get_mut(idx) {
                     slot.try_push(bits.get(i).copied().unwrap_or(false))?;
                 }
@@ -1698,6 +1960,9 @@ impl HashTable {
         self.merge_order.clear();
         self.merge_run = 0;
         self.merge_next = 0;
+        self.active_lookup = None;
+        self.colt_iter = None;
+        self.diamond_stats.colt_mem_bytes = 0;
         if self.num_entries == 0 && self.spill_state.is_none() {
             self.state = HashTableState::Building;
             self.current_probe_keys = None;
@@ -1722,7 +1987,9 @@ impl HashTable {
             self.non_empty_buckets.clear();
         } else {
             for &idx in &self.non_empty_buckets {
-                self.buckets[idx].entries.clear();
+                if let Some(bucket) = self.buckets.get_mut(idx) {
+                    let _ = bucket.clear_all();
+                }
             }
             self.non_empty_buckets.clear();
         }
@@ -2107,8 +2374,10 @@ impl HashTable {
         let bucket_count = entries.len().next_power_of_two().max(64);
         let mut buckets: Vec<_> = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
         for entry in entries {
-            let bucket_idx = (entry.hash as usize) % bucket_count;
-            buckets[bucket_idx].insert(entry)?;
+            let bucket_idx = Self::bucket_of(entry.hash, bucket_count);
+            if let Some(bucket) = buckets.get_mut(bucket_idx) {
+                bucket.insert_with_collations(entry, &self.collations)?;
+            }
         }
 
         let matched_bits = if self.track_matched {
@@ -2875,8 +3144,10 @@ impl HashTable {
                     "expected to consume entire entry"
                 );
 
-                let bucket_idx = (entry.hash as usize) % partition.buckets.len();
-                partition.buckets[bucket_idx].insert(entry)?;
+                let bucket_idx = Self::bucket_of(entry.hash, partition.buckets.len());
+                if let Some(bucket) = partition.buckets.get_mut(bucket_idx) {
+                    bucket.insert_with_collations(entry, &self.collations)?;
+                }
                 partition.parsed_entries += 1;
                 offset += total_needed;
             }
@@ -3032,10 +3303,14 @@ impl HashTable {
             };
 
             let mut freed = 0;
+            let mut freed_colt: usize = 0;
             if let Some(spill_state) = self.spill_state.as_mut() {
                 if let Some(victim) = spill_state.find_partition_mut(victim_idx) {
                     if matches!(victim.state, PartitionState::Loaded) {
                         freed = victim.resident_mem;
+                        for bucket in &victim.buckets {
+                            freed_colt = freed_colt.saturating_add(bucket.colt_mem_bytes());
+                        }
                         victim.buckets.clear();
                         victim.state = PartitionState::OnDisk;
                         victim.resident_mem = 0;
@@ -3050,6 +3325,8 @@ impl HashTable {
             }
 
             self.loaded_partitions_mem = self.loaded_partitions_mem.saturating_sub(freed);
+            self.diamond_stats.colt_mem_bytes =
+                self.diamond_stats.colt_mem_bytes.saturating_sub(freed_colt);
         }
     }
 
@@ -3664,9 +3941,1085 @@ impl HashTable {
         self.mem_used = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
         self.loaded_partitions_mem = 0;
+        self.active_lookup = None;
+        self.colt_iter = None;
+        self.diamond_stats.colt_mem_bytes = 0;
         let _ = self.spill_state.take();
         self.probe_spill_state = None;
         self.grace_state = None;
+    }
+
+    /// Read-only Diamond `Lookup`/`Expand` and Lazy `COLT` execution counters.
+    pub const fn diamond_colt_stats(&self) -> DiamondColtStats {
+        self.diamond_stats
+    }
+
+    /// Active lookup handle installed by the most recent [`Self::lookup`] or
+    /// [`Self::lookup_partition`].
+    pub fn active_lookup_handle(&self) -> Option<LookupHandle> {
+        self.active_lookup.map(|active| active.handle)
+    }
+
+    /// Record one completed `HashColtIntersect` invocation on this leader table.
+    pub fn record_colt_intersection(&mut self, rows_avoided: u64) {
+        self.diamond_stats.colt_intersections =
+            self.diamond_stats.colt_intersections.saturating_add(1);
+        self.diamond_stats.colt_rows_avoided = self
+            .diamond_stats
+            .colt_rows_avoided
+            .saturating_add(rows_avoided);
+    }
+
+    /// Record one yielded tuple from `HashColtNext`.
+    pub fn record_colt_row_yielded(&mut self) {
+        self.diamond_stats.colt_rows_yielded =
+            self.diamond_stats.colt_rows_yielded.saturating_add(1);
+    }
+
+    /// Store the active multi-way COLT intersection iterator on this leader table.
+    pub fn set_colt_iter(&mut self, iter: ColtIntersectionIter) {
+        self.colt_iter = Some(iter);
+    }
+
+    /// Temporarily take the active COLT intersection iterator so `op_hash_colt_next` can
+    /// borrow all participating hash tables immutably with zero allocations or `unsafe`.
+    pub fn take_colt_iter(&mut self) -> Option<ColtIntersectionIter> {
+        self.colt_iter.take()
+    }
+
+    /// Resolve the bucket referenced by `handle` for read-only access.
+    fn bucket_by_handle(&self, handle: LookupHandle) -> Option<&HashBucket> {
+        match handle.partition_idx {
+            Some(partition_idx) => {
+                let partition = self.spill_state.as_ref()?.find_partition(partition_idx)?;
+                if !partition.is_loaded() {
+                    return None;
+                }
+                partition.buckets.get(handle.bucket_idx)
+            }
+            None => self.buckets.get(handle.bucket_idx),
+        }
+    }
+
+    /// Fetch an entry by `(handle, entry_idx)` after `HashColtNext` resolves a match.
+    pub fn get_entry_by_handle(
+        &self,
+        handle: LookupHandle,
+        entry_idx: usize,
+    ) -> Option<&HashEntry> {
+        self.bucket_by_handle(handle)?.entries.get(entry_idx)
+    }
+
+    /// Whether `entry` matches the primary lookup key stored in this table for `handle`.
+    fn entry_matches_active_key(
+        &self,
+        bucket: &HashBucket,
+        handle: LookupHandle,
+        entry: &HashEntry,
+    ) -> bool {
+        if bucket.uniform_key {
+            return true;
+        }
+        let Some(probe_keys) = self.current_probe_keys.as_deref() else {
+            return false;
+        };
+        entry.hash == handle.key_hash
+            && keys_equal_values(&entry.key_values, probe_keys, &self.collations)
+    }
+
+    /// Diamond `HashLookup` on an in-memory hash table: returns a compact [`LookupHandle`]
+    /// without expanding or copying payload rows. Runs in O(1) on uniform hub buckets.
+    pub fn lookup(
+        &mut self,
+        probe_keys: Vec<Value>,
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> Result<Option<LookupHandle>> {
+        self.diamond_stats.lookup_calls = self.diamond_stats.lookup_calls.saturating_add(1);
+        if has_null_key(&probe_keys) {
+            self.current_probe_keys = Some(probe_keys);
+            self.current_probe_hash = None;
+            self.active_lookup = None;
+            self.diamond_stats.lookup_empty_short_circuits = self
+                .diamond_stats
+                .lookup_empty_short_circuits
+                .saturating_add(1);
+            return Ok(None);
+        }
+
+        let hash = hash_join_values(&probe_keys, &self.collations);
+        self.current_probe_keys = Some(probe_keys);
+        self.current_probe_hash = Some(hash);
+        self.record_probe_call(metrics);
+
+        if self.buckets.is_empty() {
+            self.active_lookup = None;
+            self.diamond_stats.lookup_empty_short_circuits = self
+                .diamond_stats
+                .lookup_empty_short_circuits
+                .saturating_add(1);
+            return Ok(None);
+        }
+
+        let bucket_idx = Self::bucket_of(hash, self.buckets.len());
+        let match_count = self.count_bucket_matches(None, bucket_idx, hash);
+        if match_count == 0 {
+            self.active_lookup = None;
+            self.diamond_stats.lookup_empty_short_circuits = self
+                .diamond_stats
+                .lookup_empty_short_circuits
+                .saturating_add(1);
+            return Ok(None);
+        }
+
+        let handle = LookupHandle {
+            partition_idx: None,
+            bucket_idx,
+            key_hash: hash,
+            match_count,
+        };
+        self.active_lookup = Some(ActiveLookup {
+            handle,
+            expand_next_idx: 0,
+        });
+        Ok(Some(handle))
+    }
+
+    /// Diamond `HashLookup` against a loaded spilled partition. The caller must ensure
+    /// `partition_idx` is loaded via [`Self::load_spilled_partition`] first.
+    pub fn lookup_partition(
+        &mut self,
+        partition_idx: usize,
+        probe_keys: &[Value],
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> Result<Option<LookupHandle>> {
+        self.diamond_stats.lookup_calls = self.diamond_stats.lookup_calls.saturating_add(1);
+        self.keep_probe_keys(probe_keys)?;
+        if has_null_key(probe_keys) {
+            self.current_probe_hash = None;
+            self.active_lookup = None;
+            self.diamond_stats.lookup_empty_short_circuits = self
+                .diamond_stats
+                .lookup_empty_short_circuits
+                .saturating_add(1);
+            return Ok(None);
+        }
+
+        let hash = hash_join_values(probe_keys, &self.collations);
+        self.current_probe_hash = Some(hash);
+        self.record_probe_call(metrics);
+        self.touch_partition_lru(partition_idx);
+
+        let bucket_len = match self
+            .spill_state
+            .as_ref()
+            .and_then(|s| s.find_partition(partition_idx))
+        {
+            Some(partition) if partition.is_loaded() && !partition.buckets.is_empty() => {
+                partition.buckets.len()
+            }
+            _ => {
+                self.active_lookup = None;
+                self.diamond_stats.lookup_empty_short_circuits = self
+                    .diamond_stats
+                    .lookup_empty_short_circuits
+                    .saturating_add(1);
+                return Ok(None);
+            }
+        };
+
+        let bucket_idx = Self::bucket_of(hash, bucket_len);
+        let match_count = self.count_bucket_matches(Some(partition_idx), bucket_idx, hash);
+        if match_count == 0 {
+            self.active_lookup = None;
+            self.diamond_stats.lookup_empty_short_circuits = self
+                .diamond_stats
+                .lookup_empty_short_circuits
+                .saturating_add(1);
+            return Ok(None);
+        }
+
+        let handle = LookupHandle {
+            partition_idx: Some(partition_idx),
+            bucket_idx,
+            key_hash: hash,
+            match_count,
+        };
+        self.active_lookup = Some(ActiveLookup {
+            handle,
+            expand_next_idx: 0,
+        });
+        Ok(Some(handle))
+    }
+
+    fn count_bucket_matches(
+        &self,
+        partition_idx: Option<usize>,
+        bucket_idx: usize,
+        hash: u64,
+    ) -> usize {
+        let Some(probe_keys) = self.current_probe_keys.as_deref() else {
+            return 0;
+        };
+        let bucket = match partition_idx {
+            Some(pidx) => self
+                .spill_state
+                .as_ref()
+                .and_then(|s| s.find_partition(pidx))
+                .filter(|p| p.is_loaded())
+                .and_then(|p| p.buckets.get(bucket_idx)),
+            None => self.buckets.get(bucket_idx),
+        };
+        let Some(bucket) = bucket else {
+            return 0;
+        };
+        let Some(first) = bucket.entries.first() else {
+            return 0;
+        };
+        if bucket.uniform_key {
+            if first.hash == hash
+                && keys_equal_values(&first.key_values, probe_keys, &self.collations)
+            {
+                bucket.entries.len()
+            } else {
+                0
+            }
+        } else {
+            bucket
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.hash == hash
+                        && keys_equal_values(&entry.key_values, probe_keys, &self.collations)
+                })
+                .count()
+        }
+    }
+
+    /// Diamond `HashExpand`: yield the next matching entry from the active [`LookupHandle`].
+    pub fn expand_next(&mut self) -> Result<Option<&HashEntry>> {
+        let Some(active) = self.active_lookup else {
+            return Ok(None);
+        };
+        let handle = active.handle;
+        let start_idx = active.expand_next_idx;
+
+        let found_idx = {
+            let Some(bucket) = self.bucket_by_handle(handle) else {
+                return Ok(None);
+            };
+            if bucket.uniform_key {
+                if start_idx < bucket.entries.len() {
+                    Some(start_idx)
+                } else {
+                    None
+                }
+            } else {
+                let Some(probe_keys) = self.current_probe_keys.as_deref() else {
+                    return Ok(None);
+                };
+                bucket
+                    .entries
+                    .get(start_idx..)
+                    .and_then(|slice| {
+                        slice.iter().position(|entry| {
+                            entry.hash == handle.key_hash
+                                && keys_equal_values(
+                                    &entry.key_values,
+                                    probe_keys,
+                                    &self.collations,
+                                )
+                        })
+                    })
+                    .and_then(|rel| start_idx.checked_add(rel))
+            }
+        };
+
+        let Some(entry_idx) = found_idx else {
+            // Reset cursor to 0 on exhaustion so nested outer `HashExpand` / `HashColtNext`
+            // steps re-enter this inner `HashExpand` cleanly from the first match.
+            if let Some(active_mut) = self.active_lookup.as_mut() {
+                active_mut.expand_next_idx = 0;
+            }
+            return Ok(None);
+        };
+        let next_idx = entry_idx
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if let Some(active_mut) = self.active_lookup.as_mut() {
+            active_mut.expand_next_idx = next_idx;
+        }
+        self.diamond_stats.expand_rows = self.diamond_stats.expand_rows.saturating_add(1);
+        Ok(self.get_entry_by_handle(handle, entry_idx))
+    }
+
+    /// Lazily materialize a flat `ColtSubIndex` on `handle`'s bucket for `(payload_col_idx, collation)`
+    /// if and only if:
+    /// 1. `bucket.entries.len() >= 2` (1:1 PK/FK joins pay zero overhead),
+    /// 2. CostModelParams-derived ski-rental shows sub-indexing beats linear scanning, and
+    /// 3. The exact sub-index bytes fit within `self.mem_budget`.
+    ///
+    /// Returns the index into `bucket.colt_indexes` if materialized (or already cached), or `None`
+    /// to fall back cleanly to linear scanning.
+    pub fn ensure_colt_index(
+        &mut self,
+        handle: LookupHandle,
+        payload_col_idx: usize,
+        collation: CollationSeq,
+        probe_count: usize,
+        cost: ColtCostParams,
+    ) -> Result<Option<usize>> {
+        let existing_or_len = {
+            let Some(bucket) = self.bucket_by_handle(handle) else {
+                return Ok(None);
+            };
+            if let Some(pos) = bucket.find_colt_index(payload_col_idx, collation) {
+                return Ok(Some(pos));
+            }
+            bucket.entries.len()
+        };
+        if existing_or_len < 2 {
+            return Ok(None);
+        }
+
+        // Compute ski-rental break-even from CostModelParams (zero picked constants).
+        let (table_len, needed_bytes) = {
+            let Some(table_len) = existing_or_len.checked_next_power_of_two() else {
+                return Ok(None);
+            };
+            let bucket_bytes = table_len.checked_mul(std::mem::size_of::<u32>());
+            let per_entry = std::mem::size_of::<u32>()
+                .checked_add(std::mem::size_of::<u64>())
+                .and_then(|s| s.checked_add(std::mem::size_of::<u32>()));
+            let entry_bytes = per_entry.and_then(|p| existing_or_len.checked_mul(p));
+            let Some(needed_bytes) =
+                bucket_bytes.and_then(|b| entry_bytes.and_then(|e| b.checked_add(e)))
+            else {
+                return Ok(None);
+            };
+            (table_len, needed_bytes)
+        };
+
+        let budget_ok = match handle.partition_idx {
+            None => self
+                .mem_used
+                .checked_add(self.bucket_mem)
+                .and_then(|u| u.checked_add(needed_bytes))
+                .is_some_and(|u| u <= self.mem_budget),
+            Some(_) => self
+                .mem_used
+                .checked_add(self.loaded_partitions_mem)
+                .and_then(|u| u.checked_add(needed_bytes))
+                .is_some_and(|u| u <= self.mem_budget),
+        };
+
+        let bucket = match handle.partition_idx {
+            Some(pidx) => {
+                let Some(partition) = self
+                    .spill_state
+                    .as_mut()
+                    .and_then(|s| s.find_partition_mut(pidx))
+                else {
+                    return Ok(None);
+                };
+                if !partition.is_loaded() {
+                    return Ok(None);
+                }
+                partition.buckets.get_mut(handle.bucket_idx)
+            }
+            None => self.buckets.get_mut(handle.bucket_idx),
+        };
+        let Some(bucket) = bucket else {
+            return Ok(None);
+        };
+
+        let state = bucket
+            .colt
+            .get_or_insert_with(|| Box::new(BucketColtState::default()));
+        let cumulative_probes = if let Some(work) = state
+            .colt_probe_work
+            .iter_mut()
+            .find(|w| w.payload_col_idx == payload_col_idx && w.collation == collation)
+        {
+            work.cumulative_probes = work.cumulative_probes.saturating_add(probe_count);
+            work.cumulative_probes
+        } else {
+            state.colt_probe_work.try_push(ColtProbeWork {
+                payload_col_idx,
+                collation,
+                cumulative_probes: probe_count,
+            })?;
+            probe_count
+        };
+
+        let linear_cost = (cumulative_probes as f64)
+            * (existing_or_len as f64)
+            * cost.cpu_cost_per_where_step.max(0.0);
+        let colt_cost = (existing_or_len as f64) * cost.hash_insert_cost.max(0.0)
+            + (cumulative_probes as f64) * cost.hash_lookup_cost.max(0.0);
+        if !linear_cost.is_finite()
+            || !colt_cost.is_finite()
+            || linear_cost <= colt_cost
+            || !budget_ok
+        {
+            return Ok(None);
+        }
+
+        let mut sub_buckets: Vec<u32> = Vec::new();
+        sub_buckets.try_reserve_exact(table_len)?;
+        sub_buckets.resize(table_len, 0u32);
+        let mut sub_next: Vec<u32> = Vec::new();
+        sub_next.try_reserve_exact(existing_or_len)?;
+        let mut sub_hashes: Vec<u64> = Vec::new();
+        sub_hashes.try_reserve_exact(existing_or_len)?;
+        let mut sub_entry_idxs: Vec<u32> = Vec::new();
+        sub_entry_idxs.try_reserve_exact(existing_or_len)?;
+
+        for (entry_idx, entry) in bucket.entries.iter().enumerate() {
+            let Some(val) = entry.payload_values.get(payload_col_idx) else {
+                continue;
+            };
+            if matches!(val, Value::Null) {
+                continue;
+            }
+            let Ok(entry_idx_u32) = u32::try_from(entry_idx) else {
+                return Ok(None);
+            };
+            let Ok(node_pos_plus_one) = u32::try_from(
+                sub_entry_idxs
+                    .len()
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?,
+            ) else {
+                return Ok(None);
+            };
+            let sub_hash = hash_single_colt_value(&val.as_ref(), collation);
+            let slot = Self::bucket_of(sub_hash, table_len);
+            let prev_head = sub_buckets.get(slot).copied().unwrap_or(0);
+            if let Some(head_slot) = sub_buckets.get_mut(slot) {
+                *head_slot = node_pos_plus_one;
+            }
+            sub_next.try_push(prev_head)?;
+            sub_hashes.try_push(sub_hash)?;
+            sub_entry_idxs.try_push(entry_idx_u32)?;
+        }
+
+        let state = bucket
+            .colt
+            .get_or_insert_with(|| Box::new(BucketColtState::default()));
+        let sub_pos = state.colt_indexes.len();
+        state.colt_indexes.try_push(ColtSubIndex {
+            payload_col_idx,
+            collation,
+            sub_buckets,
+            sub_next,
+            sub_hashes,
+            sub_entry_idxs,
+            mem_bytes: needed_bytes,
+        })?;
+
+        match handle.partition_idx {
+            None => {
+                self.mem_used = self.mem_used.saturating_add(needed_bytes);
+            }
+            Some(pidx) => {
+                if let Some(partition) = self
+                    .spill_state
+                    .as_mut()
+                    .and_then(|s| s.find_partition_mut(pidx))
+                {
+                    partition.resident_mem = partition.resident_mem.saturating_add(needed_bytes);
+                }
+                self.loaded_partitions_mem =
+                    self.loaded_partitions_mem.saturating_add(needed_bytes);
+            }
+        }
+        self.diamond_stats.colt_trie_builds = self.diamond_stats.colt_trie_builds.saturating_add(1);
+        self.diamond_stats.colt_mem_bytes = self
+            .diamond_stats
+            .colt_mem_bytes
+            .saturating_add(needed_bytes);
+        Ok(Some(sub_pos))
+    }
+}
+
+/// Initialize a multi-way Free Join Lazy `COLT` intersection iterator over `members` (`>= 2`).
+///
+/// Picks the member with the smallest active lookup bucket as the dynamic driver, lazily builds
+/// flat `ColtSubIndex` hash-tries on non-driver buckets when ski-rental beats linear scanning
+/// within `mem_budget`, and returns `(driver_member_pos, rows_avoided, iter)` or `None` if any
+/// member has no active matches.
+pub(crate) fn colt_init_iter(
+    tables: &mut crate::vdbe::id_map::IdMap<HashTable>,
+    members: &[ColtMemberSpec],
+    collation: CollationSeq,
+    cost: ColtCostParams,
+) -> Result<Option<(usize, u64, ColtIntersectionIter)>> {
+    if members.len() < 2 {
+        return Err(LimboError::InternalError(
+            "COLT intersection requires at least two members".to_string(),
+        ));
+    }
+
+    let mut handles: SmallVec<[LookupHandle; 4]> = SmallVec::with_capacity(members.len());
+    let mut best_driver_pos: usize = 0;
+    let mut best_driver_len: usize = usize::MAX;
+    let mut cartesian_rows: u64 = 1;
+
+    for (pos, spec) in members.iter().enumerate() {
+        let Some(ht) = tables.get(&spec.hash_table_id) else {
+            return Ok(None);
+        };
+        let Some(handle) = ht.active_lookup_handle() else {
+            return Ok(None);
+        };
+        if handle.match_count == 0 {
+            return Ok(None);
+        }
+        let count_u64 = u64::try_from(handle.match_count).unwrap_or(u64::MAX);
+        cartesian_rows = cartesian_rows.saturating_mul(count_u64);
+        if handle.match_count < best_driver_len {
+            best_driver_len = handle.match_count;
+            best_driver_pos = pos;
+        }
+        handles.push(handle);
+    }
+
+    let Some(driver_spec) = members.get(best_driver_pos) else {
+        return Ok(None);
+    };
+    let Some(&driver_handle) = handles.get(best_driver_pos) else {
+        return Ok(None);
+    };
+
+    let mut peers: Vec<ColtPeerState> = Vec::new();
+    peers.try_reserve_exact(members.len().saturating_sub(1))?;
+    for (pos, (spec, &handle)) in members.iter().zip(handles.iter()).enumerate() {
+        if pos == best_driver_pos {
+            continue;
+        }
+        let Some(ht) = tables.get_mut(&spec.hash_table_id) else {
+            return Ok(None);
+        };
+        let sub_index_pos = ht.ensure_colt_index(
+            handle,
+            spec.payload_col_idx,
+            collation,
+            best_driver_len,
+            cost,
+        )?;
+        let mode = match sub_index_pos {
+            Some(sub_pos) => ColtPeerCursorMode::Indexed {
+                sub_index_pos: sub_pos,
+                first_matched_entry_idx: 0,
+                first_next_slot: 0,
+                next_slot: 0,
+            },
+            None => ColtPeerCursorMode::Linear {
+                first_matched_entry_idx: 0,
+                first_next_entry_idx: 0,
+                next_entry_idx: 0,
+            },
+        };
+        peers.try_push(ColtPeerState {
+            member_pos: pos,
+            hash_table_id: spec.hash_table_id,
+            payload_col_idx: spec.payload_col_idx,
+            handle,
+            sub_index_pos,
+            matched_entry_idx: 0,
+            mode,
+        })?;
+    }
+
+    let driver_u64 = u64::try_from(best_driver_len).unwrap_or(u64::MAX);
+    let rows_avoided = cartesian_rows.saturating_sub(driver_u64);
+    Ok(Some((
+        best_driver_pos,
+        rows_avoided,
+        ColtIntersectionIter {
+            driver_member_pos: best_driver_pos,
+            driver_hash_table_id: driver_spec.hash_table_id,
+            driver_payload_col_idx: driver_spec.payload_col_idx,
+            driver_handle,
+            driver_next_idx: 0,
+            driver_current_idx: 0,
+            current_key: Value::Null,
+            current_key_hash: 0,
+            collation,
+            phase: ColtIterPhase::SeekingDriver,
+            peers,
+        },
+    )))
+}
+
+enum PeerSearchOutcome {
+    Matched {
+        entry_idx: usize,
+        next_cursor: usize,
+    },
+    Paused {
+        resume_cursor: usize,
+    },
+    Exhausted,
+}
+
+enum PeerInitOutcome {
+    Matched,
+    Paused {
+        resume_cursor: usize,
+        is_indexed: bool,
+    },
+    Exhausted,
+}
+
+enum PeerAdvanceOutcome {
+    Matched,
+    Paused,
+    Exhausted,
+}
+
+struct PeerProbeCtx<'a> {
+    probe_val: ValueRef<'a>,
+    probe_hash: u64,
+    collation: CollationSeq,
+    remaining_budget: &'a mut u64,
+    probes_used: &'a mut u64,
+}
+
+fn find_peer_match_indexed_bounded(
+    ht: &HashTable,
+    bucket: &HashBucket,
+    handle: LookupHandle,
+    sub_idx: &ColtSubIndex,
+    mut slot_plus_one: u32,
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerSearchOutcome {
+    while slot_plus_one != 0 {
+        if *ctx.remaining_budget == 0 {
+            let resume_cursor = usize::try_from(slot_plus_one).unwrap_or(0);
+            return PeerSearchOutcome::Paused { resume_cursor };
+        }
+        *ctx.remaining_budget = ctx.remaining_budget.saturating_sub(1);
+        *ctx.probes_used = ctx.probes_used.saturating_add(1);
+        let Some(node_idx) = usize::try_from(slot_plus_one)
+            .ok()
+            .and_then(|v| v.checked_sub(1))
+        else {
+            return PeerSearchOutcome::Exhausted;
+        };
+        let next_slot = sub_idx.sub_next.get(node_idx).copied().unwrap_or(0);
+        if sub_idx.sub_hashes.get(node_idx).copied() == Some(ctx.probe_hash) {
+            if let Some(entry_idx) = sub_idx
+                .sub_entry_idxs
+                .get(node_idx)
+                .and_then(|&idx| usize::try_from(idx).ok())
+            {
+                if let Some(entry) = bucket.entries.get(entry_idx) {
+                    if ht.entry_matches_active_key(bucket, handle, entry) {
+                        if let Some(val) = entry.payload_values.get(sub_idx.payload_col_idx) {
+                            if values_equal(val.as_ref(), ctx.probe_val, sub_idx.collation) {
+                                let next_cursor = usize::try_from(next_slot).unwrap_or(0);
+                                return PeerSearchOutcome::Matched {
+                                    entry_idx,
+                                    next_cursor,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        slot_plus_one = next_slot;
+    }
+    PeerSearchOutcome::Exhausted
+}
+
+fn find_peer_match_linear_bounded(
+    ht: &HashTable,
+    bucket: &HashBucket,
+    handle: LookupHandle,
+    payload_col_idx: usize,
+    start_idx: usize,
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerSearchOutcome {
+    let mut entry_idx = start_idx;
+    while let Some(entry) = bucket.entries.get(entry_idx) {
+        if *ctx.remaining_budget == 0 {
+            return PeerSearchOutcome::Paused {
+                resume_cursor: entry_idx,
+            };
+        }
+        *ctx.remaining_budget = ctx.remaining_budget.saturating_sub(1);
+        *ctx.probes_used = ctx.probes_used.saturating_add(1);
+        let Some(next_idx) = entry_idx.checked_add(1) else {
+            return PeerSearchOutcome::Exhausted;
+        };
+        if ht.entry_matches_active_key(bucket, handle, entry) {
+            if let Some(val) = entry.payload_values.get(payload_col_idx) {
+                if values_equal(val.as_ref(), ctx.probe_val, ctx.collation) {
+                    return PeerSearchOutcome::Matched {
+                        entry_idx,
+                        next_cursor: next_idx,
+                    };
+                }
+            }
+        }
+        entry_idx = next_idx;
+    }
+    PeerSearchOutcome::Exhausted
+}
+
+fn init_peer_for_key_bounded(
+    peer: &mut ColtPeerState,
+    ht: &HashTable,
+    resume_cursor: usize,
+    resume_indexed: bool,
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerInitOutcome {
+    let Some(bucket) = ht.bucket_by_handle(peer.handle) else {
+        return PeerInitOutcome::Exhausted;
+    };
+    if let Some(sub_pos) = peer.sub_index_pos {
+        let Some(sub_idx) = bucket.colt_index_at(sub_pos) else {
+            return PeerInitOutcome::Exhausted;
+        };
+        if sub_idx.sub_buckets.is_empty() {
+            return PeerInitOutcome::Exhausted;
+        }
+        let head = if resume_indexed {
+            u32::try_from(resume_cursor).unwrap_or(0)
+        } else {
+            let slot = HashTable::bucket_of(ctx.probe_hash, sub_idx.sub_buckets.len());
+            sub_idx.sub_buckets.get(slot).copied().unwrap_or(0)
+        };
+        match find_peer_match_indexed_bounded(ht, bucket, peer.handle, sub_idx, head, ctx) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                let next_slot = u32::try_from(next_cursor).unwrap_or(0);
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Indexed {
+                    sub_index_pos: sub_pos,
+                    first_matched_entry_idx: entry_idx,
+                    first_next_slot: next_slot,
+                    next_slot,
+                };
+                PeerInitOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => PeerInitOutcome::Paused {
+                resume_cursor,
+                is_indexed: true,
+            },
+            PeerSearchOutcome::Exhausted => PeerInitOutcome::Exhausted,
+        }
+    } else {
+        match find_peer_match_linear_bounded(
+            ht,
+            bucket,
+            peer.handle,
+            peer.payload_col_idx,
+            resume_cursor,
+            ctx,
+        ) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx: entry_idx,
+                    first_next_entry_idx: next_cursor,
+                    next_entry_idx: next_cursor,
+                };
+                PeerInitOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => PeerInitOutcome::Paused {
+                resume_cursor,
+                is_indexed: false,
+            },
+            PeerSearchOutcome::Exhausted => PeerInitOutcome::Exhausted,
+        }
+    }
+}
+
+fn advance_peer_for_key_bounded(
+    peer: &mut ColtPeerState,
+    ht: &HashTable,
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerAdvanceOutcome {
+    let Some(bucket) = ht.bucket_by_handle(peer.handle) else {
+        return PeerAdvanceOutcome::Exhausted;
+    };
+    match peer.mode {
+        ColtPeerCursorMode::Indexed {
+            sub_index_pos,
+            first_matched_entry_idx,
+            first_next_slot,
+            next_slot,
+        } => {
+            let Some(sub_idx) = bucket.colt_index_at(sub_index_pos) else {
+                return PeerAdvanceOutcome::Exhausted;
+            };
+            match find_peer_match_indexed_bounded(ht, bucket, peer.handle, sub_idx, next_slot, ctx)
+            {
+                PeerSearchOutcome::Matched {
+                    entry_idx,
+                    next_cursor,
+                } => {
+                    peer.matched_entry_idx = entry_idx;
+                    peer.mode = ColtPeerCursorMode::Indexed {
+                        sub_index_pos,
+                        first_matched_entry_idx,
+                        first_next_slot,
+                        next_slot: u32::try_from(next_cursor).unwrap_or(0),
+                    };
+                    PeerAdvanceOutcome::Matched
+                }
+                PeerSearchOutcome::Paused { resume_cursor } => {
+                    peer.mode = ColtPeerCursorMode::Indexed {
+                        sub_index_pos,
+                        first_matched_entry_idx,
+                        first_next_slot,
+                        next_slot: u32::try_from(resume_cursor).unwrap_or(0),
+                    };
+                    PeerAdvanceOutcome::Paused
+                }
+                PeerSearchOutcome::Exhausted => PeerAdvanceOutcome::Exhausted,
+            }
+        }
+        ColtPeerCursorMode::Linear {
+            first_matched_entry_idx,
+            first_next_entry_idx,
+            next_entry_idx,
+        } => match find_peer_match_linear_bounded(
+            ht,
+            bucket,
+            peer.handle,
+            peer.payload_col_idx,
+            next_entry_idx,
+            ctx,
+        ) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx,
+                    first_next_entry_idx,
+                    next_entry_idx: next_cursor,
+                };
+                PeerAdvanceOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => {
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx,
+                    first_next_entry_idx,
+                    next_entry_idx: resume_cursor,
+                };
+                PeerAdvanceOutcome::Paused
+            }
+            PeerSearchOutcome::Exhausted => PeerAdvanceOutcome::Exhausted,
+        },
+    }
+}
+
+fn reset_peer_to_first(peer: &mut ColtPeerState) {
+    match peer.mode {
+        ColtPeerCursorMode::Indexed {
+            sub_index_pos,
+            first_matched_entry_idx,
+            first_next_slot,
+            ..
+        } => {
+            peer.matched_entry_idx = first_matched_entry_idx;
+            peer.mode = ColtPeerCursorMode::Indexed {
+                sub_index_pos,
+                first_matched_entry_idx,
+                first_next_slot,
+                next_slot: first_next_slot,
+            };
+        }
+        ColtPeerCursorMode::Linear {
+            first_matched_entry_idx,
+            first_next_entry_idx,
+            ..
+        } => {
+            peer.matched_entry_idx = first_matched_entry_idx;
+            peer.mode = ColtPeerCursorMode::Linear {
+                first_matched_entry_idx,
+                first_next_entry_idx,
+                next_entry_idx: first_next_entry_idx,
+            };
+        }
+    }
+}
+
+/// Advance a multi-way Lazy `COLT` intersection iterator by at most one output tuple within
+/// `probe_budget` entry probes, preserving exact multiset multiplicity with zero per-step heap
+/// allocations and zero recursion. Yields resumable state on budget exhaustion so the VDBE loop
+/// checks `Connection::interrupt()`, deadlines, and progress handlers (`CLAUDE.md §2`).
+pub(crate) fn colt_step_iter(
+    tables: &crate::vdbe::id_map::IdMap<HashTable>,
+    iter: &mut ColtIntersectionIter,
+    probe_budget: u64,
+) -> Result<ColtStepOutcome> {
+    let mut remaining_budget = probe_budget.max(1);
+    let mut probes_used: u64 = 0;
+
+    loop {
+        match iter.phase {
+            ColtIterPhase::AdvancingGroup { peer_pos } => {
+                let Some(peer) = iter.peers.get_mut(peer_pos) else {
+                    iter.phase = ColtIterPhase::SeekingDriver;
+                    continue;
+                };
+                let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut ctx = PeerProbeCtx {
+                    probe_val: iter.current_key.as_ref(),
+                    probe_hash: iter.current_key_hash,
+                    collation: iter.collation,
+                    remaining_budget: &mut remaining_budget,
+                    probes_used: &mut probes_used,
+                };
+                match advance_peer_for_key_bounded(peer, peer_ht, &mut ctx) {
+                    PeerAdvanceOutcome::Matched => {
+                        if let Some(tail) = iter.peers.get_mut(peer_pos.saturating_add(1)..) {
+                            for inner_peer in tail {
+                                reset_peer_to_first(inner_peer);
+                            }
+                        }
+                        iter.phase = ColtIterPhase::AdvancingGroup {
+                            peer_pos: iter.peers.len().saturating_sub(1),
+                        };
+                        return Ok(ColtStepOutcome::Matched { probes_used });
+                    }
+                    PeerAdvanceOutcome::Paused => {
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    PeerAdvanceOutcome::Exhausted => {
+                        if let Some(prev_pos) = peer_pos.checked_sub(1) {
+                            iter.phase = ColtIterPhase::AdvancingGroup { peer_pos: prev_pos };
+                        } else {
+                            iter.phase = ColtIterPhase::SeekingDriver;
+                        }
+                    }
+                }
+            }
+            ColtIterPhase::SeekingDriver => {
+                let Some(driver_ht) = tables.get(&iter.driver_hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_bucket) = driver_ht.bucket_by_handle(iter.driver_handle) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut found_driver = false;
+                while let Some(entry) = driver_bucket.entries.get(iter.driver_next_idx) {
+                    if remaining_budget == 0 {
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(1);
+                    probes_used = probes_used.saturating_add(1);
+                    let idx = iter.driver_next_idx;
+                    iter.driver_next_idx = idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    if !driver_ht.entry_matches_active_key(driver_bucket, iter.driver_handle, entry)
+                    {
+                        continue;
+                    }
+                    let Some(val) = entry.payload_values.get(iter.driver_payload_col_idx) else {
+                        continue;
+                    };
+                    if matches!(val, Value::Null) {
+                        continue;
+                    }
+                    iter.driver_current_idx = idx;
+                    iter.current_key_hash = hash_single_colt_value(&val.as_ref(), iter.collation);
+                    iter.phase = ColtIterPhase::MatchingPeers {
+                        peer_pos: 0,
+                        resume_cursor: 0,
+                        resume_indexed: false,
+                    };
+                    found_driver = true;
+                    break;
+                }
+                if !found_driver {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                }
+            }
+            ColtIterPhase::MatchingPeers {
+                peer_pos,
+                resume_cursor,
+                resume_indexed,
+            } => {
+                let Some(driver_ht) = tables.get(&iter.driver_hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_bucket) = driver_ht.bucket_by_handle(iter.driver_handle) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_val) = driver_bucket
+                    .entries
+                    .get(iter.driver_current_idx)
+                    .and_then(|e| e.payload_values.get(iter.driver_payload_col_idx))
+                else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(peer) = iter.peers.get_mut(peer_pos) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut ctx = PeerProbeCtx {
+                    probe_val: driver_val.as_ref(),
+                    probe_hash: iter.current_key_hash,
+                    collation: iter.collation,
+                    remaining_budget: &mut remaining_budget,
+                    probes_used: &mut probes_used,
+                };
+                match init_peer_for_key_bounded(
+                    peer,
+                    peer_ht,
+                    resume_cursor,
+                    resume_indexed,
+                    &mut ctx,
+                ) {
+                    PeerInitOutcome::Matched => {
+                        let next_pos =
+                            peer_pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        if next_pos == iter.peers.len() {
+                            iter.current_key.try_clone_from(driver_val)?;
+                            iter.phase = ColtIterPhase::AdvancingGroup {
+                                peer_pos: iter.peers.len().saturating_sub(1),
+                            };
+                            return Ok(ColtStepOutcome::Matched { probes_used });
+                        }
+                        iter.phase = ColtIterPhase::MatchingPeers {
+                            peer_pos: next_pos,
+                            resume_cursor: 0,
+                            resume_indexed: false,
+                        };
+                    }
+                    PeerInitOutcome::Paused {
+                        resume_cursor,
+                        is_indexed,
+                    } => {
+                        iter.phase = ColtIterPhase::MatchingPeers {
+                            peer_pos,
+                            resume_cursor,
+                            resume_indexed: is_indexed,
+                        };
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    PeerInitOutcome::Exhausted => {
+                        iter.phase = ColtIterPhase::SeekingDriver;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5709,5 +7062,697 @@ mod hashtests {
         expected_unmatched.sort_unstable();
         actual_unmatched.sort_unstable();
         assert_eq!(actual_unmatched, expected_unmatched);
+    }
+
+    fn make_diamond_ht(mem_budget: usize, collations: Vec<CollationSeq>) -> HashTable {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            initial_buckets: 16,
+            mem_budget,
+            num_keys: collations.len(),
+            collations,
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        HashTable::new(config, io).expect("HashTable::new")
+    }
+
+    #[test]
+    fn diamond_lookup_uniform_key_and_expand_short_circuits() {
+        let mut ht = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+        // Hub bucket with 64 rows sharing key=7 -> uniform_key fast path.
+        for i in 0..64_i64 {
+            let _ = ht
+                .insert(
+                    vec![Value::from_i64(7)],
+                    100 + i,
+                    vec![Value::from_i64(i * 10)],
+                    None,
+                )
+                .unwrap();
+        }
+        // Single-entry key=9.
+        let _ = ht
+            .insert(
+                vec![Value::from_i64(9)],
+                900,
+                vec![Value::from_i64(999)],
+                None,
+            )
+            .unwrap();
+        let _ = ht.finalize_build(None).unwrap();
+
+        // NULL probe short-circuits immediately without scanning.
+        let null_hit = ht.lookup(vec![Value::Null], None).unwrap();
+        assert!(null_hit.is_none());
+        // Missing key short-circuits immediately.
+        let miss = ht.lookup(vec![Value::from_i64(404)], None).unwrap();
+        assert!(miss.is_none());
+        assert_eq!(ht.diamond_colt_stats().lookup_empty_short_circuits, 2);
+
+        // Hub lookup hits exact 64 matches via uniform_key O(1) path.
+        let handle = ht.lookup(vec![Value::from_i64(7)], None).unwrap().unwrap();
+        assert_eq!(handle.match_count, 64);
+        assert!(ht.bucket_by_handle(handle).unwrap().uniform_key);
+
+        let mut expanded = Vec::new();
+        while let Some(entry) = ht.expand_next().unwrap() {
+            expanded.push((entry.rowid, entry.payload_values[0].as_int().unwrap()));
+        }
+        assert_eq!(expanded.len(), 64);
+        assert_eq!(expanded[0], (100, 0));
+        assert_eq!(expanded[63], (163, 630));
+        // Exhaustion resets the expand cursor so nested outer loops re-enter cleanly.
+        let reentered = ht.expand_next().unwrap().unwrap();
+        assert_eq!(reentered.rowid, 100);
+        assert_eq!(reentered.payload_values[0].as_int().unwrap(), 0);
+    }
+
+    #[test]
+    fn colt_lazy_zero_overhead_on_pk_fk_and_ski_rental_on_skewed_hubs() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+
+        // 1:1 PK/FK: every lookup bucket has 1 row -> zero lazy COLT trie allocations!
+        let mut tables_pk = crate::vdbe::id_map::IdMap::default();
+        let mut ht_a = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+        let mut ht_b = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+        for i in 0..100_i64 {
+            let _ = ht_a
+                .insert(vec![Value::from_i64(i)], i, vec![Value::from_i64(i)], None)
+                .unwrap();
+            let _ = ht_b
+                .insert(
+                    vec![Value::from_i64(i)],
+                    1000 + i,
+                    vec![Value::from_i64(i)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = ht_a.finalize_build(None).unwrap();
+        let _ = ht_b.finalize_build(None).unwrap();
+        tables_pk.insert(1usize, ht_a);
+        tables_pk.insert(2usize, ht_b);
+
+        let members = [
+            ColtMemberSpec {
+                hash_table_id: 1,
+                payload_col_idx: 0,
+            },
+            ColtMemberSpec {
+                hash_table_id: 2,
+                payload_col_idx: 0,
+            },
+        ];
+        let mut pk_matches = 0usize;
+        for i in 0..100_i64 {
+            let _ = tables_pk
+                .get_mut(&1usize)
+                .unwrap()
+                .lookup(vec![Value::from_i64(i)], None)
+                .unwrap();
+            let _ = tables_pk
+                .get_mut(&2usize)
+                .unwrap()
+                .lookup(vec![Value::from_i64(i)], None)
+                .unwrap();
+            if let Some((_, _, mut iter)) =
+                colt_init_iter(&mut tables_pk, &members, CollationSeq::Binary, cost).unwrap()
+            {
+                while matches!(
+                    colt_step_iter(&tables_pk, &mut iter, u64::MAX).unwrap(),
+                    ColtStepOutcome::Matched { .. }
+                ) {
+                    let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
+                    let r0 = tables_pk
+                        .get(&m[0].hash_table_id)
+                        .unwrap()
+                        .get_entry_by_handle(m[0].handle, m[0].entry_idx)
+                        .unwrap()
+                        .rowid;
+                    let r1 = tables_pk
+                        .get(&m[1].hash_table_id)
+                        .unwrap()
+                        .get_entry_by_handle(m[1].handle, m[1].entry_idx)
+                        .unwrap()
+                        .rowid;
+                    assert_eq!(r0, i);
+                    assert_eq!(r1, 1000 + i);
+                    pk_matches += 1;
+                }
+            }
+        }
+        assert_eq!(pk_matches, 100);
+        assert_eq!(
+            tables_pk
+                .get(&1usize)
+                .unwrap()
+                .diamond_colt_stats()
+                .colt_trie_builds,
+            0
+        );
+        assert_eq!(
+            tables_pk
+                .get(&2usize)
+                .unwrap()
+                .diamond_colt_stats()
+                .colt_trie_builds,
+            0
+        );
+        assert_eq!(
+            tables_pk
+                .get(&2usize)
+                .unwrap()
+                .diamond_colt_stats()
+                .colt_mem_bytes,
+            0
+        );
+
+        // Skewed hubs: bucket 1 has 40 entries, bucket 2 has 400 entries -> ski-rental materializes
+        // ColtSubIndex on table 2 (bigger bucket) and avoids quadratic scan!
+        let mut tables_skew = crate::vdbe::id_map::IdMap::default();
+        let mut ht_s1 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+        let mut ht_s2 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+        for i in 0..40_i64 {
+            let _ = ht_s1
+                .insert(
+                    vec![Value::from_i64(0)],
+                    i,
+                    vec![Value::from_i64(i * 10)],
+                    None,
+                )
+                .unwrap();
+        }
+        for j in 0..400_i64 {
+            let _ = ht_s2
+                .insert(
+                    vec![Value::from_i64(0)],
+                    10_000 + j,
+                    vec![Value::from_i64(j)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = ht_s1.finalize_build(None).unwrap();
+        let _ = ht_s2.finalize_build(None).unwrap();
+        tables_skew.insert(1usize, ht_s1);
+        tables_skew.insert(2usize, ht_s2);
+
+        // Run twice to verify sub-index is built once and reused on second probe.
+        for _ in 0..2 {
+            let _ = tables_skew
+                .get_mut(&1usize)
+                .unwrap()
+                .lookup(vec![Value::from_i64(0)], None)
+                .unwrap();
+            let _ = tables_skew
+                .get_mut(&2usize)
+                .unwrap()
+                .lookup(vec![Value::from_i64(0)], None)
+                .unwrap();
+            let (driver_pos, avoided, mut iter) =
+                colt_init_iter(&mut tables_skew, &members, CollationSeq::Binary, cost)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(driver_pos, 0, "smaller bucket (40) must drive");
+            assert!(avoided > 0, "expected avoided work on skewed hub");
+            let mut count = 0usize;
+            while matches!(
+                colt_step_iter(&tables_skew, &mut iter, u64::MAX).unwrap(),
+                ColtStepOutcome::Matched { .. }
+            ) {
+                let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
+                let r0 = tables_skew
+                    .get(&m[0].hash_table_id)
+                    .unwrap()
+                    .get_entry_by_handle(m[0].handle, m[0].entry_idx)
+                    .unwrap()
+                    .rowid;
+                let r1 = tables_skew
+                    .get(&m[1].hash_table_id)
+                    .unwrap()
+                    .get_entry_by_handle(m[1].handle, m[1].entry_idx)
+                    .unwrap()
+                    .rowid;
+                assert_eq!(r0 * 10, r1 - 10_000);
+                count += 1;
+            }
+            assert_eq!(count, 40);
+        }
+        assert_eq!(
+            tables_skew
+                .get(&2usize)
+                .unwrap()
+                .diamond_colt_stats()
+                .colt_trie_builds,
+            1,
+            "lazy COLT sub-index must be built once and reused across repeated hub probes"
+        );
+        assert!(
+            tables_skew
+                .get(&2usize)
+                .unwrap()
+                .diamond_colt_stats()
+                .colt_mem_bytes
+                > 0
+        );
+    }
+
+    #[test]
+    fn colt_strict_mem_budget_falls_back_to_linear_scan() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+        let mut tables = crate::vdbe::id_map::IdMap::default();
+        let mut ht_a = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+        let mut ht_b = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+        for i in 0..30_i64 {
+            let _ = ht_a
+                .insert(vec![Value::from_i64(0)], i, vec![Value::from_i64(i)], None)
+                .unwrap();
+        }
+        for j in 0..300_i64 {
+            let _ = ht_b
+                .insert(
+                    vec![Value::from_i64(0)],
+                    1000 + j,
+                    vec![Value::from_i64(j)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = ht_a.finalize_build(None).unwrap();
+        let _ = ht_b.finalize_build(None).unwrap();
+        // Tighten ht_b's mem_budget to its exact current footprint so COLT sub-index cannot fit.
+        ht_b.mem_budget = ht_b.mem_used;
+        let strict_cap = ht_b.mem_budget;
+        tables.insert(1usize, ht_a);
+        tables.insert(2usize, ht_b);
+
+        let _ = tables
+            .get_mut(&1usize)
+            .unwrap()
+            .lookup(vec![Value::from_i64(0)], None)
+            .unwrap();
+        let _ = tables
+            .get_mut(&2usize)
+            .unwrap()
+            .lookup(vec![Value::from_i64(0)], None)
+            .unwrap();
+        let members = [
+            ColtMemberSpec {
+                hash_table_id: 1,
+                payload_col_idx: 0,
+            },
+            ColtMemberSpec {
+                hash_table_id: 2,
+                payload_col_idx: 0,
+            },
+        ];
+        let (_, _, mut iter) = colt_init_iter(&mut tables, &members, CollationSeq::Binary, cost)
+            .unwrap()
+            .unwrap();
+        let mut count = 0usize;
+        while matches!(
+            colt_step_iter(&tables, &mut iter, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
+            let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
+            let r0 = tables
+                .get(&m[0].hash_table_id)
+                .unwrap()
+                .get_entry_by_handle(m[0].handle, m[0].entry_idx)
+                .unwrap()
+                .rowid;
+            let r1 = tables
+                .get(&m[1].hash_table_id)
+                .unwrap()
+                .get_entry_by_handle(m[1].handle, m[1].entry_idx)
+                .unwrap()
+                .rowid;
+            assert_eq!(r0 + 1000, r1);
+            count += 1;
+        }
+        assert_eq!(count, 30, "linear fallback must still emit every match");
+        let ht_b_ref = tables.get(&2usize).unwrap();
+        assert_eq!(ht_b_ref.diamond_colt_stats().colt_trie_builds, 0);
+        assert!(
+            ht_b_ref.mem_used <= strict_cap,
+            "mem_used {} exceeded strict cap {}",
+            ht_b_ref.mem_used,
+            strict_cap
+        );
+    }
+
+    #[test]
+    fn colt_three_way_duplicates_nulls_numeric_and_nocase() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+        let mut tables = crate::vdbe::id_map::IdMap::default();
+        let mut h1 = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+        let mut h2 = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+        let mut h3 = make_diamond_ht(1024 * 1024, vec![CollationSeq::Binary]);
+
+        // 2x3x2 = 12 duplicates for 10 == 10.0, plus NULLs (excluded), plus NOCASE text.
+        for r in 0..2_i64 {
+            let _ = h1
+                .insert(vec![Value::from_i64(1)], r, vec![Value::from_i64(10)], None)
+                .unwrap();
+        }
+        let _ = h1
+            .insert(vec![Value::from_i64(1)], 90, vec![Value::Null], None)
+            .unwrap();
+        let _ = h1
+            .insert(
+                vec![Value::from_i64(1)],
+                91,
+                vec![Value::Text("AbC".into())],
+                None,
+            )
+            .unwrap();
+
+        for r in 0..3_i64 {
+            let _ = h2
+                .insert(
+                    vec![Value::from_i64(1)],
+                    100 + r,
+                    vec![Value::from_f64(10.0)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = h2
+            .insert(vec![Value::from_i64(1)], 190, vec![Value::Null], None)
+            .unwrap();
+        let _ = h2
+            .insert(
+                vec![Value::from_i64(1)],
+                191,
+                vec![Value::Text("abc".into())],
+                None,
+            )
+            .unwrap();
+
+        for r in 0..2_i64 {
+            let _ = h3
+                .insert(
+                    vec![Value::from_i64(1)],
+                    200 + r,
+                    vec![Value::from_i64(10)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = h3
+            .insert(vec![Value::from_i64(1)], 290, vec![Value::Null], None)
+            .unwrap();
+        let _ = h3
+            .insert(
+                vec![Value::from_i64(1)],
+                291,
+                vec![Value::Text("ABC".into())],
+                None,
+            )
+            .unwrap();
+
+        let _ = h1.finalize_build(None).unwrap();
+        let _ = h2.finalize_build(None).unwrap();
+        let _ = h3.finalize_build(None).unwrap();
+        tables.insert(1usize, h1);
+        tables.insert(2usize, h2);
+        tables.insert(3usize, h3);
+
+        let members = [
+            ColtMemberSpec {
+                hash_table_id: 1,
+                payload_col_idx: 0,
+            },
+            ColtMemberSpec {
+                hash_table_id: 2,
+                payload_col_idx: 0,
+            },
+            ColtMemberSpec {
+                hash_table_id: 3,
+                payload_col_idx: 0,
+            },
+        ];
+
+        // Under BINARY collation: 12 matches for 10==10.0, 0 for NULL, 0 for "AbC"/"abc"/"ABC".
+        for id in [1usize, 2, 3] {
+            let _ = tables
+                .get_mut(&id)
+                .unwrap()
+                .lookup(vec![Value::from_i64(1)], None)
+                .unwrap();
+        }
+        let (_, _, mut iter_bin) =
+            colt_init_iter(&mut tables, &members, CollationSeq::Binary, cost)
+                .unwrap()
+                .unwrap();
+        let mut bin_count = 0usize;
+        while matches!(
+            colt_step_iter(&tables, &mut iter_bin, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
+            bin_count += 1;
+        }
+        assert_eq!(bin_count, 12);
+
+        // Under NOCASE collation: 12 numeric + 1 case-folded text = 13 matches; NULL still excluded.
+        for id in [1usize, 2, 3] {
+            let _ = tables
+                .get_mut(&id)
+                .unwrap()
+                .lookup(vec![Value::from_i64(1)], None)
+                .unwrap();
+        }
+        let (_, _, mut iter_nc) = colt_init_iter(&mut tables, &members, CollationSeq::NoCase, cost)
+            .unwrap()
+            .unwrap();
+        let mut nc_count = 0usize;
+        while matches!(
+            colt_step_iter(&tables, &mut iter_nc, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
+            nc_count += 1;
+        }
+        assert_eq!(nc_count, 13);
+    }
+
+    #[test]
+    fn colt_spilled_partition_lookup_and_intersection_parity() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+        let mut tables = crate::vdbe::id_map::IdMap::default();
+        let mut h1 = make_diamond_ht(8 * 1024, vec![CollationSeq::Binary]);
+        let mut h2 = make_diamond_ht(8 * 1024, vec![CollationSeq::Binary]);
+
+        // Insert enough rows to force spilling on both tables.
+        for i in 0..600_i64 {
+            let _ = h1
+                .insert(
+                    vec![Value::from_i64(42)],
+                    i,
+                    vec![Value::from_i64(i % 50)],
+                    None,
+                )
+                .unwrap();
+            let _ = h2
+                .insert(
+                    vec![Value::from_i64(42)],
+                    10_000 + i,
+                    vec![Value::from_i64(i % 50)],
+                    None,
+                )
+                .unwrap();
+        }
+        let _ = h1.finalize_build(None).unwrap();
+        let _ = h2.finalize_build(None).unwrap();
+        assert!(h1.has_spilled(), "h1 should spill under 8KB budget");
+        assert!(h2.has_spilled(), "h2 should spill under 8KB budget");
+
+        let probe_key = [Value::from_i64(42)];
+        let p1 = h1.partition_for_keys(&probe_key).unwrap();
+        let p2 = h2.partition_for_keys(&probe_key).unwrap();
+        let _ = h1.load_spilled_partition(p1, None).unwrap();
+        let _ = h2.load_spilled_partition(p2, None).unwrap();
+        assert!(h1.lookup_partition(p1, &probe_key, None).unwrap().is_some());
+        assert!(h2.lookup_partition(p2, &probe_key, None).unwrap().is_some());
+
+        tables.insert(1usize, h1);
+        tables.insert(2usize, h2);
+        let members = [
+            ColtMemberSpec {
+                hash_table_id: 1,
+                payload_col_idx: 0,
+            },
+            ColtMemberSpec {
+                hash_table_id: 2,
+                payload_col_idx: 0,
+            },
+        ];
+        let (_, _, mut iter) = colt_init_iter(&mut tables, &members, CollationSeq::Binary, cost)
+            .unwrap()
+            .unwrap();
+        let mut count = 0usize;
+        while matches!(
+            colt_step_iter(&tables, &mut iter, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
+            count += 1;
+        }
+        // 600 rows across 50 values => 12 rows per value per side => 50 * 12 * 12 = 7200 matches.
+        assert_eq!(count, 7200);
+    }
+
+    #[test]
+    fn colt_step_iter_yield_and_resume_matches_unbounded_for_linear_and_indexed() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+        for force_linear in [true, false] {
+            let mut tables = crate::vdbe::id_map::IdMap::default();
+            let mut h1 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            let mut h2 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            let mut h3 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            // Driver has 20 rows (half matching, half non-matching); peers have duplicates and non-matches.
+            for i in 0..20_i64 {
+                let _ = h1
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        i,
+                        vec![Value::from_i64(i % 10)],
+                        None,
+                    )
+                    .unwrap();
+            }
+            for j in 0..60_i64 {
+                let val = if j % 3 == 0 { j % 10 } else { 100 + j };
+                let _ = h2
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        1000 + j,
+                        vec![Value::from_i64(val)],
+                        None,
+                    )
+                    .unwrap();
+                let _ = h3
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        2000 + j,
+                        vec![Value::from_i64(val)],
+                        None,
+                    )
+                    .unwrap();
+            }
+            let _ = h1.finalize_build(None).unwrap();
+            let _ = h2.finalize_build(None).unwrap();
+            let _ = h3.finalize_build(None).unwrap();
+            if force_linear {
+                h2.mem_budget = h2.mem_used;
+                h3.mem_budget = h3.mem_used;
+            }
+            tables.insert(1usize, h1);
+            tables.insert(2usize, h2);
+            tables.insert(3usize, h3);
+
+            let members = [
+                ColtMemberSpec {
+                    hash_table_id: 1,
+                    payload_col_idx: 0,
+                },
+                ColtMemberSpec {
+                    hash_table_id: 2,
+                    payload_col_idx: 0,
+                },
+                ColtMemberSpec {
+                    hash_table_id: 3,
+                    payload_col_idx: 0,
+                },
+            ];
+
+            let mut collect = |budget: u64| -> (Vec<(i64, i64, i64)>, usize) {
+                for id in [1usize, 2, 3] {
+                    let _ = tables
+                        .get_mut(&id)
+                        .unwrap()
+                        .lookup(vec![Value::from_i64(0)], None)
+                        .unwrap();
+                }
+                let (_, _, mut iter) =
+                    colt_init_iter(&mut tables, &members, CollationSeq::Binary, cost)
+                        .unwrap()
+                        .unwrap();
+                let mut rows = Vec::new();
+                let mut yields = 0usize;
+                loop {
+                    match colt_step_iter(&tables, &mut iter, budget).unwrap() {
+                        ColtStepOutcome::Matched { .. } => {
+                            let entries: Vec<ColtMatchEntry> =
+                                iter.current_match_entries().collect();
+                            let r0 = tables
+                                .get(&entries[0].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[0].handle, entries[0].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            let r1 = tables
+                                .get(&entries[1].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[1].handle, entries[1].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            let r2 = tables
+                                .get(&entries[2].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[2].handle, entries[2].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            rows.push((r0, r1, r2));
+                        }
+                        ColtStepOutcome::Yield { probes_used } => {
+                            assert!(probes_used >= 1, "yield must make forward progress");
+                            assert!(probes_used <= budget, "yield must respect probe_budget");
+                            yields += 1;
+                        }
+                        ColtStepOutcome::Exhausted { .. } => break,
+                    }
+                }
+                rows.sort_unstable();
+                (rows, yields)
+            };
+
+            let (expected, unbounded_yields) = collect(u64::MAX);
+            assert!(!expected.is_empty());
+            assert_eq!(unbounded_yields, 0);
+            for budget in [1_u64, 2, 3, 7, 19] {
+                let (got, yields) = collect(budget);
+                assert_eq!(
+                    got, expected,
+                    "force_linear={force_linear} budget={budget}: yield/resume diverged"
+                );
+                if force_linear || budget <= 3 {
+                    assert!(
+                        yields > 0,
+                        "force_linear={force_linear} budget={budget}: expected non-zero yields"
+                    );
+                }
+            }
+        }
     }
 }

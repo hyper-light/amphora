@@ -2736,6 +2736,57 @@ pub fn insn_to_row(
                 String::new(),
             )
         }
+        Insn::HashLookup { data } => (
+            "HashLookup",
+            i64::try_from(data.hash_table_id).unwrap_or(i64::MAX),
+            i64::try_from(data.key_start_reg).unwrap_or(i64::MAX),
+            i64::try_from(data.num_keys).unwrap_or(i64::MAX),
+            Value::build_text(format!("jmp={}", data.target_pc.as_debug_int())),
+            0,
+            "diamond lookup (no expand)".to_string(),
+        ),
+        Insn::HashExpand { data } => {
+            let payload_info = match (data.payload_dest_reg, data.num_payload.checked_sub(1)) {
+                (Some(p_reg), Some(last)) => {
+                    format!("payload=r[{}]..r[{}]", p_reg, p_reg.saturating_add(last))
+                }
+                _ => String::new(),
+            };
+            (
+                "HashExpand",
+                i64::try_from(data.hash_table_id).unwrap_or(i64::MAX),
+                i64::try_from(data.dest_reg).unwrap_or(i64::MAX),
+                i64::from(data.target_pc.as_debug_int()),
+                Value::build_text(payload_info),
+                0,
+                "diamond expand".to_string(),
+            )
+        }
+        Insn::HashColtIntersect { data } => {
+            let ids: Vec<String> = data
+                .members
+                .iter()
+                .map(|m| format!("{}:{}", m.hash_table_id, m.payload_col_idx))
+                .collect();
+            (
+                "HashColtIntersect",
+                i64::try_from(data.leader_hash_table_id).unwrap_or(i64::MAX),
+                i64::try_from(data.members.len()).unwrap_or(i64::MAX),
+                i64::from(data.target_pc.as_debug_int()),
+                Value::build_text(format!("colt=[{}]", ids.join(","))),
+                0,
+                "lazy COLT multi-way intersection".to_string(),
+            )
+        }
+        Insn::HashColtNext { data } => (
+            "HashColtNext",
+            i64::try_from(data.leader_hash_table_id).unwrap_or(i64::MAX),
+            i64::try_from(data.outputs.len()).unwrap_or(i64::MAX),
+            i64::from(data.target_pc.as_debug_int()),
+            Value::build_text(format!("outputs={}", data.outputs.len())),
+            0,
+            "lazy COLT next match".to_string(),
+        ),
         Insn::HashDistinct { data } => (
             "HashDistinct",
             data.hash_table_id as i64,
