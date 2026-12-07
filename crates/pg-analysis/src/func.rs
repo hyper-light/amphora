@@ -320,6 +320,7 @@ fn body(src: &str) -> Option<Body> {
             |a, _| like_match(text(a.first())?, text(a.get(1))?, true).map(|m| Value::Bool(!m))
         }
         "like_escape" => |a, _| like_escape(text(a.first())?, text(a.get(1))?).map(Value::Text),
+        "rpad" => |a, _| rpad(text(a.first())?, int4(a.get(1))?, text(a.get(2))?),
         "textcat" => |a, _| {
             let mut s = text(a.first())?.to_owned();
             s.push_str(text(a.get(1))?);
@@ -500,6 +501,36 @@ fn varchar(source: &str, typmod: i32, explicit: bool) -> Result<Value, Error> {
         return Ok(Value::Text(source.chars().take(length).collect()));
     }
     Ok(Value::Text(source.to_owned()))
+}
+
+/// `rpad` (REL_19_0 `src/backend/utils/adt/oracle_compat.c:rpad`): pads or truncates `source` to
+/// `length` characters using repeating `fill`. Bounded by PostgreSQL's `MaxAttrSize` (10 MiB,
+/// `src/include/access/htup_details.h`).
+fn rpad(source: &str, length: i32, fill: &str) -> Result<Value, Error> {
+    const MAX_ATTR_SIZE: usize = 10_485_760;
+    let Ok(target) = usize::try_from(length) else {
+        return Ok(Value::Text(String::new()));
+    };
+    if target == 0 {
+        return Ok(Value::Text(String::new()));
+    }
+    if target > MAX_ATTR_SIZE {
+        return Err(Error::new(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            format!("rpad length {target} exceeds maximum attribute size {MAX_ATTR_SIZE}"),
+        ));
+    }
+    let src_len = source.chars().count();
+    if src_len >= target {
+        return Ok(Value::Text(source.chars().take(target).collect()));
+    }
+    if fill.is_empty() {
+        return Ok(Value::Text(source.to_owned()));
+    }
+    let needed = target.saturating_sub(src_len);
+    let mut out = String::from(source);
+    out.extend(fill.chars().cycle().take(needed));
+    Ok(Value::Text(out))
 }
 
 /// Iterative O(n * m) SQL LIKE / ILIKE matcher (REL_19_0 `like_match.c`, zero recursion).

@@ -699,8 +699,8 @@ fn emit_column_constraints_validation(
             target_pc: notnull_passed,
         });
         program.emit_insn(Insn::Halt {
-            err_code: 1,
-            description: "NOT NULL constraint failed".to_string(),
+            err_code: crate::error::SQLITE_CONSTRAINT_NOTNULL,
+            description: format!("{}.{new_column_name}", resolved_table.name),
             on_error: None,
             description_reg: None,
         });

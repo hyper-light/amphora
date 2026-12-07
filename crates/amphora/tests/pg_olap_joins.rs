@@ -745,7 +745,7 @@ fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
     ok(
         &mut session,
         "INSERT INTO items VALUES \
-         (1, 10, 'Alpha', 'ab', 'xy  ', true), \
+         (1, 10, 'Alpha', 'ab', 'xy    ', true), \
          (2, 10, 'beta', 'cd  ', 'zw', false), \
          (3, 20, 'ALPHA', 'ef', NULL, NULL), \
          (4, 20, 'a%b_c', 'gh', 'ok', true)",
@@ -798,7 +798,7 @@ fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
     );
     assert_eq!(
         data_rows(&bin_bt),
-        [vec![Some(vec![1u8]), Some(b"xy".to_vec())]]
+        [vec![Some(vec![1u8]), Some(b"xy  ".to_vec())]]
     );
 
     // 2. SELECT * / t.*, DISTINCT, HAVING.
@@ -810,7 +810,7 @@ fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
             s("10"),
             s("Alpha"),
             s("ab  "),
-            s("xy"),
+            s("xy  "),
             s("t")
         ]]
     );
@@ -838,7 +838,7 @@ fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
     assert_eq!(
         text_rows(&exprs_out),
         [
-            vec![s("one"), s("100"), s("1"), s("xy"), s("1")],
+            vec![s("one"), s("100"), s("1"), s("xy  "), s("1")],
             vec![s("other"), s("200"), s("3"), s("none"), s("3")],
         ]
     );

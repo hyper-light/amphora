@@ -1418,19 +1418,18 @@ impl Writer<'_> {
             if i == 0 && pad_bpchar {
                 let arg_expr = self.query.exprs.get(arg)?;
                 if arg_expr.type_oid == type_oid::BPCHAR
-                    && arg_expr.typmod >= 4
-                    && self.constant.get(arg.index()) != Some(&true)
+                    && let Some(width) = arg_expr.typmod.checked_sub(4).filter(|w| *w >= 0)
                 {
-                    // Restore PG 19 char(n) right-padding stripped by engine storage before LIKE.
-                    let typmod_piece =
-                        self.bind(type_oid::INT4, Some(Value::Int4(arg_expr.typmod)));
-                    let explicit_piece = self.bind(type_oid::BOOL, Some(Value::Bool(true)));
-                    pieces.push(Piece::Text(format!("{PROC_FUNCTION}668(").into()));
+                    // Restore PG 19 char(n) right-padding stripped by engine storage before LIKE
+                    // via rpad(text, int4, text) (OID 874, returns TEXT so to_engine keeps spaces).
+                    let width_piece = self.bind(type_oid::INT4, Some(Value::Int4(width)));
+                    let space_piece = self.bind(type_oid::TEXT, Some(Value::Text(" ".to_owned())));
+                    pieces.push(Piece::Text(format!("{PROC_FUNCTION}874(").into()));
                     pieces.push(Piece::Expr(arg));
                     pieces.push(Piece::Text(", ".into()));
-                    pieces.push(typmod_piece);
+                    pieces.push(width_piece);
                     pieces.push(Piece::Text(", ".into()));
-                    pieces.push(explicit_piece);
+                    pieces.push(space_piece);
                     pieces.push(Piece::Text(")".into()));
                     continue;
                 }
