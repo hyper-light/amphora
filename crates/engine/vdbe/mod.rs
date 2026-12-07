@@ -4584,7 +4584,9 @@ impl Program {
                 .database_schemas()
                 .read()
                 .contains_key(&db_id);
-            let res = if !rollback && has_local_schema {
+            let res = if switch.is_read_only_snap_pinned() {
+                switch.finish(rollback)
+            } else if !rollback && has_local_schema {
                 let _header_guard = switch.storage().begin_schema_header_write();
                 let res = switch.finish(false);
                 if res.is_ok() {

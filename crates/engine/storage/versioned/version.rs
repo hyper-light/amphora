@@ -2956,6 +2956,10 @@ pub enum PendingDdl {
 pub(super) struct ProvisionalTrees {
     trees: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
     has_any: AtomicBool,
+    /// Provisional trees discarded from `Txn::drop` (without `&Pool`), drained to reclaim their
+    /// pool pages on the next DDL, collect, or checkpoint pass.
+    orphaned: Mutex<Vec<Arc<VTree>>>,
+    has_orphaned: AtomicBool,
 }
 
 impl ProvisionalTrees {
@@ -2963,23 +2967,48 @@ impl ProvisionalTrees {
         Self {
             trees: RwLock::new(FxHashMap::default()),
             has_any: AtomicBool::new(false),
+            orphaned: Mutex::new(Vec::new()),
+            has_orphaned: AtomicBool::new(false),
         }
     }
 
-    fn discard(&self, owner_txn_id: u64, ids: &[u64]) {
+    fn take(&self, owner_txn_id: u64, ids: &[u64]) -> Vec<Arc<VTree>> {
         if ids.is_empty() || !self.has_any.load(Ordering::Acquire) {
-            return;
+            return Vec::new();
         }
+        let mut removed = Vec::new();
         let mut map = self.trees.write();
         for &id in ids {
             if map
                 .get(&id)
                 .is_some_and(|(owner, _)| *owner == owner_txn_id)
             {
-                map.remove(&id);
+                if let Some((_, vt)) = map.remove(&id) {
+                    removed.push(vt);
+                }
             }
         }
         self.has_any.store(!map.is_empty(), Ordering::Release);
+        removed
+    }
+
+    fn discard(&self, owner_txn_id: u64, ids: &[u64]) {
+        let removed = self.take(owner_txn_id, ids);
+        if !removed.is_empty() {
+            let mut orphaned = self.orphaned.lock();
+            orphaned.extend(removed);
+            self.has_orphaned.store(true, Ordering::Release);
+        }
+    }
+
+    fn take_orphaned(&self) -> Vec<Arc<VTree>> {
+        if !self.has_orphaned.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut orphaned = self.orphaned.lock();
+        let out = std::mem::take(&mut *orphaned);
+        self.has_orphaned.store(false, Ordering::Release);
+        out
     }
 }
 
@@ -4270,6 +4299,13 @@ impl Txn {
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
+    /// True iff this transaction currently holds any uncommitted row writes, header deltas,
+    /// staged DDL, provisional trees, or escrow reservations.
+    #[inline]
+    pub(super) fn has_uncommitted_mutations(&self) -> bool {
+        self.wrote() || !self.escrow.is_empty() || !self.provisional_made.is_empty()
+    }
+
     #[inline]
     pub(super) fn has_staged_fresh_trees(&self) -> bool {
         !self.staged_fresh.is_empty()
@@ -4320,6 +4356,7 @@ impl Txn {
             overflow_chunks,
         });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.mark_writing();
     }
 
     /// Discards staged fresh trees from `keep..`, releasing their `fresh_builder` owner tokens,
@@ -4780,6 +4817,7 @@ impl Txn {
         };
         arena.put(lease, tree, key, value)?;
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.mark_writing();
         Ok(())
     }
 
@@ -4797,6 +4835,7 @@ impl Txn {
         };
         arena.remove(lease, tree, key)?;
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.mark_writing();
         Ok(())
     }
 
@@ -6241,13 +6280,6 @@ impl Clock {
         }
     }
 
-    /// Current published GC reclamation floor (`<=` every live snapshot's start).
-    #[inline]
-    #[must_use]
-    pub(crate) fn gc_floor(&self) -> Ts {
-        self.gc_floor.load(Ordering::Acquire)
-    }
-
     /// Records under `Clock::publish` (before `visible` advances) that a commit at `ts` carried an
     /// outgoing SSI `rw`-antidependency (`out_first.is_some()`).
     #[inline]
@@ -7626,6 +7658,7 @@ impl Clock {
     /// change is made, until it ends (G7 step 2, `AC-NS.2.1`).
     fn writes_to(&self, txn: &mut Txn, tree: u64) -> Result<()> {
         if txn.trees.contains(&tree) {
+            txn.mark_writing();
             return Ok(());
         }
         let thread = *txn
@@ -13146,6 +13179,7 @@ impl Versioned {
         cmp: super::blink::Comparator,
         max_slots: usize,
     ) -> Result<u64> {
+        self.drain_orphaned_provisional_trees();
         let _ddl = self.tree_ddl.lock();
         let committed_slots = self.tree_slots.load(Ordering::Acquire);
         let mut map = self.provisional.trees.write();
@@ -13175,13 +13209,33 @@ impl Versioned {
         }
     }
 
-    /// Releases uncommitted provisional tree IDs owned by `owner_txn_id` (0 leaked tree IDs).
+    fn reclaim_provisional_vtrees(&self, trees: Vec<Arc<VTree>>) {
+        for vt in trees {
+            if let Ok(pages) = vt.tree.collect_all_pages(&self.pool) {
+                self.pool.discard_uncommitted_pages(&pages);
+            }
+        }
+    }
+
+    /// Reclaims pool pages of any provisional trees discarded via `Txn::drop`.
+    pub(crate) fn drain_orphaned_provisional_trees(&self) {
+        let orphaned = self.provisional.take_orphaned();
+        if !orphaned.is_empty() {
+            self.reclaim_provisional_vtrees(orphaned);
+        }
+    }
+
+    /// Releases uncommitted provisional tree IDs owned by `owner_txn_id` and reclaims all pool
+    /// pages allocated to them (0 leaked tree IDs, 0 leaked data pages).
     pub(crate) fn discard_provisional_trees(&self, owner_txn_id: u64, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
-        let _ddl = self.tree_ddl.lock();
-        self.provisional.discard(owner_txn_id, ids);
+        let removed = {
+            let _ddl = self.tree_ddl.lock();
+            self.provisional.take(owner_txn_id, ids)
+        };
+        self.reclaim_provisional_vtrees(removed);
     }
 
     /// Promotes uncommitted provisional trees owned by `owner_txn_id` into live [`TreeTable`]
@@ -13752,11 +13806,24 @@ impl Versioned {
     }
 
     pub fn make_tree(&self, cmp: super::blink::Comparator) -> Result<u64> {
+        self.make_tree_bounded(cmp, usize::MAX)
+    }
+
+    /// Creates a new committed tree skipping provisional reservations, refusing `TooBig` if the
+    /// resulting slot count would exceed `max_slots`.
+    pub(crate) fn make_tree_bounded(
+        &self,
+        cmp: super::blink::Comparator,
+        max_slots: usize,
+    ) -> Result<u64> {
         let _ddl = self.tree_ddl.lock();
         let mut next = self.tree_slots.load(Ordering::Acquire);
         let id = if self.provisional.has_any.load(Ordering::Acquire) {
             let map = self.provisional.trees.read();
             loop {
+                if next >= max_slots {
+                    return Err(LimboError::TooBig);
+                }
                 let candidate = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
                 if !map.contains_key(&candidate) {
                     break candidate;
@@ -13764,6 +13831,9 @@ impl Versioned {
                 next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             }
         } else {
+            if next >= max_slots {
+                return Err(LimboError::TooBig);
+            }
             u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?
         };
         let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
@@ -17443,8 +17513,13 @@ impl Versioned {
             &mut payer,
             LOCKED_ROWS,
         )?;
-        txn.redo
-            .shrink_to_budgeted(sp.ops_bytes, &mut payer, &mut txn.charged)
+        let shrunk = txn
+            .redo
+            .shrink_to_budgeted(sp.ops_bytes, &mut payer, &mut txn.charged);
+        if !txn.has_uncommitted_mutations() {
+            txn.clear_writing();
+        }
+        shrunk
     }
 
     /// Drops the versions no open snapshot can see: rows whose cell's version every snapshot sees
@@ -17470,6 +17545,7 @@ impl Versioned {
             .unwrap_or(1)
             .max(1);
         let _steam_guard = self.clock.snap_workers.enter_steam_window();
+        self.drain_orphaned_provisional_trees();
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);

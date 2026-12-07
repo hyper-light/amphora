@@ -1406,3 +1406,600 @@ fn directory_fsync_preserves_existing_file_name() {
     assert_eq!(files.read_file("manifest").unwrap(), Some(b"new".to_vec()));
     assert_eq!(files.read_file("manifest.tmp").unwrap(), None);
 }
+
+fn rewrite_journals_with_ops(versioned_dir: &Path, ops: &[redo::Op]) {
+    for name in ["journal", "journal-next"] {
+        let journal_path = versioned_dir.join(name);
+        if !journal_path.exists() {
+            continue;
+        }
+        let raw = std::fs::read(&journal_path).unwrap();
+        if raw.len() < 24 + 32 {
+            continue;
+        }
+        let magic = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let body_len = usize::try_from(u64::from_le_bytes(raw[8..16].try_into().unwrap())).unwrap();
+        let body = &raw[24..24 + body_len];
+        let ts = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let roots = usize::try_from(u64::from_le_bytes(body[24..32].try_into().unwrap())).unwrap();
+        let list_len_at = 32 + roots * 8;
+        let old_list_len = usize::try_from(u64::from_le_bytes(
+            body[list_len_at..list_len_at + 8].try_into().unwrap(),
+        ))
+        .unwrap();
+        let pages_tail = &body[list_len_at + 8 + old_list_len..];
+
+        let new_list = redo::encode(ts, ops).unwrap();
+        let mut new_body = Vec::new();
+        new_body.extend_from_slice(&body[..list_len_at]);
+        new_body.extend_from_slice(&u64::try_from(new_list.len()).unwrap().to_le_bytes());
+        new_body.extend_from_slice(&new_list);
+        new_body.extend_from_slice(pages_tail);
+
+        let new_sum = twox_hash::XxHash3_64::oneshot(&new_body);
+        let mut resealed = Vec::with_capacity(24 + new_body.len());
+        resealed.extend_from_slice(&magic.to_le_bytes());
+        resealed.extend_from_slice(&u64::try_from(new_body.len()).unwrap().to_le_bytes());
+        resealed.extend_from_slice(&new_sum.to_le_bytes());
+        resealed.extend_from_slice(&new_body);
+        std::fs::write(&journal_path, resealed).unwrap();
+    }
+}
+
+#[test]
+fn r2_finding1_collect_preserves_row_and_header_for_snapshot_txn_and_read_only_snap() {
+    use amphora_engine::storage::versioned::{
+        blink::{Comparator, Descender},
+        durable::Database as VDatabase,
+    };
+
+    // 1. Direct durable::Database collect with open Snapshot & active Txn.
+    let db = VDatabase::open(
+        Arc::new(Simulated::new(127, 2).unwrap()),
+        256,
+        2,
+        || -> Comparator { Box::new(|a, b| a.cmp(b)) },
+    )
+    .unwrap();
+    let mut d = Descender::new();
+    let write = |d: &mut Descender, version: u8| {
+        let mut t = db.begin().unwrap();
+        db.put(d, &mut t, 1, b"k", &[version]).unwrap();
+        db.set_header(&mut t, HeaderMetadata::new(0, i32::from(version), 0, 0))
+            .unwrap();
+        db.commit(t, d, db.lane(), true).unwrap();
+    };
+    write(&mut d, 11);
+    let reader = db.snapshot().unwrap();
+    let observed = |d: &mut Descender| {
+        (
+            db.get(d, &reader, 1, b"k").unwrap().unwrap(),
+            db.header_at(reader.start).user_version,
+        )
+    };
+    assert_eq!(observed(&mut d), (vec![11], 11));
+    write(&mut d, 22);
+    let active_txn = db.begin().unwrap();
+    write(&mut d, 33);
+    assert_eq!(observed(&mut d), (vec![11], 11));
+    db.collect(&mut d).unwrap();
+    let after_collect = observed(&mut d);
+    let txn_header_after_collect = db.header_at(active_txn.start).user_version;
+    db.close_snapshot(reader);
+    db.abort(active_txn, &mut d).unwrap();
+    assert_eq!(after_collect, (vec![11], 11));
+    assert_eq!(txn_header_after_collect, 22);
+
+    // 2. SQL connection `with_read_only_snap` survives concurrent header writes + `collect()`.
+    let sim = Arc::new(Simulated::new(129, 2).unwrap());
+    let sql_db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim),
+    )
+    .unwrap();
+    let a = sql_db.connect(ConnectOpts::new()).unwrap();
+    let b = sql_db.connect(ConnectOpts::new()).unwrap();
+    b.execute("CREATE TABLE t(v INTEGER)").unwrap();
+    b.execute("INSERT INTO t VALUES (11)").unwrap();
+    b.execute("PRAGMA user_version = 11").unwrap();
+    let storage = a.versioned_storage().unwrap();
+    a.with_read_only_snap(|c| {
+        assert_eq!(
+            (
+                query_i64(c, "SELECT v FROM t"),
+                query_i64(c, "PRAGMA user_version")
+            ),
+            (11, 11)
+        );
+        b.execute("UPDATE t SET v = 22").unwrap();
+        b.execute("PRAGMA user_version = 22").unwrap();
+        b.execute("UPDATE t SET v = 33").unwrap();
+        b.execute("PRAGMA user_version = 33").unwrap();
+        storage
+            .checkpoint(amphora_engine::CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        assert_eq!(
+            (
+                query_i64(c, "SELECT v FROM t"),
+                query_i64(c, "PRAGMA user_version")
+            ),
+            (11, 11)
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version")
+        ),
+        (33, 33)
+    );
+}
+
+#[test]
+fn r2_finding3_absent_readonly_and_no_create_make_zero_fs_mutations_and_existing_readonly_works() {
+    use amphora_engine::OpenFlags;
+
+    for flags in [OpenFlags::None, OpenFlags::ReadOnly] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent");
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let result = Database::open(
+            io,
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect))
+                .flags(flags)
+                .with_versioned_storage(),
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|x| x.unwrap().file_name())
+            .collect();
+        assert!(
+            result.is_err() && entries.is_empty(),
+            "flags={flags:?} opened={} entries={entries:?}",
+            result.is_ok()
+        );
+    }
+
+    // Existing `<path>-versioned/` opened with `OpenFlags::ReadOnly` reads cleanly and refuses writes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("existing");
+    {
+        let (_db, conn) = open_versioned_sqlite(&path, None);
+        conn.execute("CREATE TABLE t(v INTEGER)").unwrap();
+        conn.execute("INSERT INTO t VALUES (42)").unwrap();
+    }
+    assert!(!path.exists());
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let ro_db = Database::open(
+        io,
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly)
+            .with_versioned_storage(),
+    )
+    .unwrap();
+    let ro_conn = ro_db.connect(ConnectOpts::new()).unwrap();
+    assert_eq!(query_i64(&ro_conn, "SELECT v FROM t"), 42);
+    assert!(matches!(
+        ro_conn.execute("INSERT INTO t VALUES (99)"),
+        Err(LimboError::ReadOnly)
+    ));
+}
+
+#[test]
+fn r2_finding4_registry_hit_rejects_versioned_mode_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let opts =
+        || OpenOptions::new(Arc::new(SqliteDialect)).db_opts(DatabaseOpts::new().with_attach(true));
+
+    // Pager-only open cached in registry -> versioned open must fail closed, never downgrade.
+    let pager = Database::open(io.clone(), path.to_str().unwrap(), opts()).unwrap();
+    let conn = pager.connect(ConnectOpts::new()).unwrap();
+    conn.execute("CREATE TABLE legacy(v)").unwrap();
+    let mismatched = Database::open(
+        io.clone(),
+        path.to_str().unwrap(),
+        opts().with_versioned_storage(),
+    );
+    assert!(
+        matches!(mismatched, Err(LimboError::InvalidArgument(_))),
+        "versioned open on already-open pager DB must fail closed, got {}",
+        mismatched.is_ok()
+    );
+    drop(conn);
+    drop(pager);
+
+    // Reverse direction: versioned open cached in registry -> non-versioned open fails closed.
+    let vpath = dir.path().join("vdb");
+    {
+        let p = Database::open(io.clone(), vpath.to_str().unwrap(), opts()).unwrap();
+        let c = p.connect(ConnectOpts::new()).unwrap();
+        c.execute("CREATE TABLE t(v)").unwrap();
+        let _ = query_rows(&c, "PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    let vdb = Database::open(
+        io.clone(),
+        vpath.to_str().unwrap(),
+        opts().with_versioned_storage(),
+    )
+    .unwrap();
+    let non_v = Database::open(io, vpath.to_str().unwrap(), opts());
+    assert!(
+        matches!(non_v, Err(LimboError::InvalidArgument(_))),
+        "non-versioned open on already-open versioned DB must fail closed, got {}",
+        non_v.is_ok()
+    );
+    drop(vdb);
+}
+
+#[test]
+fn r2_finding5_with_read_only_snap_pins_attached_versioned_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main");
+    let aux = dir.path().join("aux");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let opts = || {
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_attach(true))
+            .with_versioned_storage()
+    };
+    let db = Database::open(io.clone(), path.to_str().unwrap(), opts()).unwrap();
+    let c = db.connect(ConnectOpts::new()).unwrap();
+    c.execute(format!("ATTACH '{}' AS aux", aux.display()))
+        .unwrap();
+    c.execute("CREATE TABLE aux.t(v INTEGER)").unwrap();
+    c.execute("INSERT INTO aux.t VALUES (17)").unwrap();
+
+    let adb = Database::open(io, aux.to_str().unwrap(), opts()).unwrap();
+    let b = adb.connect(ConnectOpts::new()).unwrap();
+    let main_store = c.versioned_storage().unwrap();
+    let aux_store = b.versioned_storage().unwrap();
+    let main_gate_before = main_store.publish_gate_write_count();
+    let aux_gate_before = aux_store.publish_gate_write_count();
+
+    c.with_read_only_snap(|c| {
+        assert_eq!(query_i64(c, "SELECT v FROM aux.t"), 17);
+        // Writes to attached DB and ATTACH/DETACH must be refused ReadOnly while pinned.
+        assert!(matches!(
+            c.execute("UPDATE aux.t SET v = 99"),
+            Err(LimboError::ReadOnly)
+        ));
+        assert!(matches!(
+            c.execute("DETACH DATABASE aux"),
+            Err(LimboError::ReadOnly)
+        ));
+        b.execute("UPDATE t SET v = 29")?;
+        assert_eq!(query_i64(c, "SELECT v FROM aux.t"), 17);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(query_i64(&c, "SELECT v FROM aux.t"), 29);
+
+    // Also verify `with_read_only_snap_at` pins attached DBs and isolates concurrent attached DDL.
+    let min_ts = main_store.latest_sealed();
+    c.with_read_only_snap_at(min_ts, |c| {
+        assert_eq!(query_i64(c, "SELECT v FROM aux.t"), 29);
+        b.execute("BEGIN")?;
+        b.execute("DROP TABLE t")?;
+        b.execute("CREATE TABLE t(renamed INTEGER)")?;
+        b.execute("INSERT INTO t VALUES (55)")?;
+        b.execute("COMMIT")?;
+        assert_eq!(query_i64(c, "SELECT v FROM aux.t"), 29);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(query_i64(&c, "SELECT renamed FROM aux.t"), 55);
+    assert_eq!(
+        main_store.publish_gate_write_count(),
+        main_gate_before,
+        "with_read_only_snap must acquire zero publish_gate.write() on main"
+    );
+    let _ = aux_gate_before;
+}
+
+#[test]
+fn r2_finding6_rollback_ddl_reclaims_root_and_split_pages_in_data_file() {
+    use amphora_engine::CheckpointMode;
+
+    let sim = Arc::new(Simulated::new(73, 2).unwrap());
+    let db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim.clone()),
+    )
+    .unwrap();
+    let c = db.connect(ConnectOpts::new()).unwrap();
+    c.execute("CREATE TABLE live(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let store = c.versioned_storage().unwrap();
+    let checkpoint = || {
+        store
+            .checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+    };
+    checkpoint();
+    let before = sim.len(VFile::Data).unwrap();
+
+    // 1. 32 rolled-back empty tables must reclaim every root page cleanly.
+    for _ in 0..32 {
+        for sql in [
+            "BEGIN",
+            "CREATE TABLE transient(id INTEGER PRIMARY KEY)",
+            "ROLLBACK",
+        ] {
+            c.execute(sql).unwrap();
+        }
+    }
+    c.execute("INSERT INTO live VALUES (1)").unwrap();
+    checkpoint();
+    let after_empty = sim.len(VFile::Data).unwrap();
+    assert_eq!(
+        after_empty, before,
+        "32 rolled-back empty tables, one row in an existing leaf"
+    );
+
+    // 2. Rolled-back tables populated with enough rows to force multi-page leaf splits must
+    //    reclaim every internal and leaf page as well.
+    let pad = "x".repeat(400);
+    for _ in 0..4 {
+        c.execute("BEGIN").unwrap();
+        c.execute("CREATE TABLE transient_big(id INTEGER PRIMARY KEY, pad TEXT)")
+            .unwrap();
+        for i in 1..=60 {
+            c.execute(format!("INSERT INTO transient_big VALUES ({i}, '{pad}')"))
+                .unwrap();
+        }
+        c.execute("ROLLBACK").unwrap();
+    }
+    c.execute("INSERT INTO live VALUES (2)").unwrap();
+    checkpoint();
+    let after_splits = sim.len(VFile::Data).unwrap();
+    assert_eq!(
+        after_splits, before,
+        "rolled-back multi-page provisional tables must reclaim all root, inner, and leaf pages"
+    );
+
+    // 3. Savepoint-rolled-back provisional table inside a committing txn reclaims its pages too.
+    c.execute("BEGIN").unwrap();
+    c.execute("INSERT INTO live VALUES (3)").unwrap();
+    c.execute("SAVEPOINT sp").unwrap();
+    c.execute("CREATE TABLE transient_sp(id INTEGER PRIMARY KEY, pad TEXT)")
+        .unwrap();
+    for i in 1..=30 {
+        c.execute(format!("INSERT INTO transient_sp VALUES ({i}, '{pad}')"))
+            .unwrap();
+    }
+    c.execute("ROLLBACK TO sp").unwrap();
+    c.execute("RELEASE sp").unwrap();
+    c.execute("COMMIT").unwrap();
+    checkpoint();
+    assert_eq!(
+        sim.len(VFile::Data).unwrap(),
+        before,
+        "savepoint-rolled-back provisional table must not grow VFile::Data"
+    );
+}
+
+#[test]
+fn r2_finding7_low_reserved_provisional_tree_hole_fits_at_capacity() {
+    use amphora_engine::storage::versioned::switch::Switch;
+
+    let sim = Arc::new(Simulated::new(73, 2).unwrap());
+    let db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim),
+    )
+    .unwrap();
+    let c = db.connect(ConnectOpts::new()).unwrap();
+    let storage = c.versioned_storage().unwrap();
+    let low = Switch::new(storage.clone());
+    let high = Switch::new(storage.clone());
+    let first = low.make_tree(true).unwrap();
+    let mut highest = first;
+    loop {
+        match high.make_tree(true) {
+            Ok(root) => {
+                highest = root;
+                assert!(highest < 10_000);
+            }
+            Err(LimboError::TooBig) => break,
+            Err(e) => panic!("reserve: {e:?}"),
+        }
+    }
+    high.finish(false).unwrap();
+    let slots = storage.tree_slot_count();
+    low.finish(false).unwrap_or_else(|e| {
+        panic!("reserved {first}, highest {highest}, slots {slots}; existing hole: {e:?}")
+    });
+    assert_eq!(slots, storage.tree_slot_count());
+}
+
+#[test]
+fn r2_finding8_checkpoint_after_rollback_to_sole_write_and_subsequent_write() {
+    let sim = Arc::new(Simulated::new(73, 2).unwrap());
+    let db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim),
+    )
+    .unwrap();
+    let a = db.connect(ConnectOpts::new()).unwrap();
+    let b = db.connect(ConnectOpts::new()).unwrap();
+    for sql in [
+        "CREATE TABLE t(v INTEGER)",
+        "BEGIN",
+        "SAVEPOINT sp",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        a.execute(sql).unwrap();
+    }
+    assert_eq!(query_i64(&b, "PRAGMA wal_checkpoint(FULL)"), 1);
+    a.execute("ROLLBACK TO sp").unwrap();
+    assert_eq!(
+        query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
+        0,
+        "undoing the transaction's sole write via ROLLBACK TO must clear Clock::open_writers"
+    );
+
+    // Subsequent write in the same transaction on the same table must re-mark writing cleanly!
+    a.execute("INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(
+        query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
+        1,
+        "writing again after ROLLBACK TO must mark Clock::open_writers active"
+    );
+    a.execute("SAVEPOINT sp2").unwrap();
+    a.execute("INSERT INTO t VALUES (3)").unwrap();
+    a.execute("ROLLBACK TO sp2").unwrap();
+    assert_eq!(
+        query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
+        1,
+        "nested savepoint rollback with surviving outer write must keep open_writers active"
+    );
+    a.execute("ROLLBACK TO sp").unwrap();
+    assert_eq!(query_i64(&b, "PRAGMA wal_checkpoint(FULL)"), 0);
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(query_i64(&b, "PRAGMA wal_checkpoint(FULL)"), 0);
+}
+
+#[test]
+fn r2_finding9_rename_file_directory_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let os = Files::open(dir.path(), 2).unwrap();
+    let sim = Simulated::new(13, 2).unwrap();
+    for disk in [&os as &dyn Disk, &sim as &dyn Disk] {
+        disk.create_dir("staging").unwrap();
+    }
+    assert_eq!(
+        os.rename_file("staging", "published").is_ok(),
+        sim.rename_file("staging", "published").is_ok()
+    );
+    assert!(os.rename_file("staging", "published").is_err());
+}
+
+#[test]
+fn r2_finding10_pre_migration_v1_header_open_preserves_legacy_pager_page_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("live.db");
+
+    // 1. Create a legacy pager DB with custom page_size=8192, user_version=37, application_id=919.
+    {
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let db = Database::open(
+            io,
+            legacy_path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        conn.execute("PRAGMA page_size = 8192").unwrap();
+        conn.execute("CREATE TABLE saved(i INTEGER)").unwrap();
+        conn.execute("INSERT INTO saved VALUES (17)").unwrap();
+        conn.execute("PRAGMA user_version = 37").unwrap();
+        conn.execute("PRAGMA application_id = 919").unwrap();
+        let _ = query_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+
+    // 2. Construct a genuine pre-migration v1 (4-cookie, 28-byte) `<path>-versioned/` dir with
+    //    `saved(17)` and v1 `Op::Header { schema_cookie: 0, user_version: 0, application_id: 0,
+    //    pg_next_oid: 25_001 }` (matching c07201ea's layout).
+    let versioned_dir = dir.path().join("live.db-versioned");
+    {
+        let seed_path = dir.path().join("seed.db");
+        {
+            let (_db, conn) = open_versioned_sqlite(&seed_path, None);
+            conn.execute("CREATE TABLE saved(i INTEGER)").unwrap();
+            conn.execute("INSERT INTO saved VALUES (17)").unwrap();
+            let store = conn.versioned_storage().unwrap();
+            store
+                .checkpoint(amphora_engine::CheckpointMode::Passive {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+        }
+        let seed_vdir = dir.path().join("seed.db-versioned");
+        std::fs::create_dir_all(&versioned_dir).unwrap();
+        for entry in std::fs::read_dir(&seed_vdir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), versioned_dir.join(entry.file_name())).unwrap();
+        }
+        // Rewrite journal 0 with a compact 28-byte v1 Op::Header (`pg_next_oid = 25001`) and
+        // truncate redo files so recovery sees strictly V1Partial.
+        rewrite_journals_with_ops(
+            &versioned_dir,
+            &[redo::Op::Header(HeaderMetadata::new(0, 0, 0, 25_001))],
+        );
+        for entry in std::fs::read_dir(&versioned_dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("redo"))
+            {
+                std::fs::write(entry.path(), []).unwrap();
+            }
+        }
+    }
+
+    // 3. Detached reopen of a V1Partial root without the legacy pager file must refuse Corrupt.
+    {
+        let detached_path = dir.path().join("detached_v1.db");
+        let detached_vdir = dir.path().join("detached_v1.db-versioned");
+        std::fs::create_dir_all(&detached_vdir).unwrap();
+        for entry in std::fs::read_dir(&versioned_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), detached_vdir.join(entry.file_name())).unwrap();
+        }
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+        let err = Database::open(
+            io,
+            detached_path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, LimboError::Corrupt(_)), "got {err:?}");
+    }
+
+    // 4. Complete open alongside legacy `live.db` must merge legacy pager's page_size=8192 and
+    //    cookies with v1's pg_next_oid=25001 and durably upgrade to V2Complete.
+    {
+        let (_db, c) = open_versioned_sqlite(&legacy_path, None);
+        let row = query_i64(&c, "SELECT i FROM saved");
+        let oid = c.versioned_storage().unwrap().header_metadata().pg_next_oid;
+        let size = query_i64(&c, "PRAGMA page_size");
+        let uv = query_i64(&c, "PRAGMA user_version");
+        let app = query_i64(&c, "PRAGMA application_id");
+        assert_eq!((row, oid, size, uv, app), (17, 25_001, 8192, 37, 919));
+        assert!(c.versioned_storage().unwrap().has_authoritative_header());
+    }
+
+    // 5. Removing legacy `live.db` and reopening preserves every migrated v2 cookie!
+    std::fs::remove_file(&legacy_path).unwrap();
+    let _ = std::fs::remove_file(format!("{}-wal", legacy_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", legacy_path.display()));
+    {
+        let (_db, c) = open_versioned_sqlite(&legacy_path, None);
+        assert!(!legacy_path.exists());
+        assert_eq!(
+            (
+                query_i64(&c, "SELECT i FROM saved"),
+                c.versioned_storage().unwrap().header_metadata().pg_next_oid,
+                query_i64(&c, "PRAGMA page_size"),
+                query_i64(&c, "PRAGMA user_version"),
+                query_i64(&c, "PRAGMA application_id"),
+            ),
+            (17, 25_001, 8192, 37, 919)
+        );
+    }
+}

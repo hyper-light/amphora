@@ -116,6 +116,28 @@ impl Default for HeaderMetadata {
     }
 }
 
+/// Wire format version of a decoded [`HeaderMetadata`] record (`no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderFormat {
+    /// Compact 28-byte v1 record carrying only the 4 core fields (`schema_cookie`, `user_version`,
+    /// `application_id`, `pg_next_oid`).
+    V1,
+    /// Full 60-byte v2 record carrying all 12 database header fields.
+    V2,
+}
+
+impl HeaderFormat {
+    /// Returns the richer format between `self` and `other` (`V2` dominates `V1`).
+    #[inline]
+    #[must_use]
+    pub const fn max(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::V2, _) | (_, Self::V2) => Self::V2,
+            (Self::V1, Self::V1) => Self::V1,
+        }
+    }
+}
+
 /// Stack-allocated encoded [`HeaderMetadata`] bytes (v1 28-byte compact or v2 60-byte full).
 #[derive(Debug, Clone, Copy)]
 pub enum EncodedHeader {
@@ -425,6 +447,12 @@ impl HeaderMetadata {
     /// oversized, bad-magic, mismatched-version, non-zero-reserved, or checksum-corrupted slices
     /// with [`LimboError::Corrupt`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_versioned(bytes).map(|(meta, _)| meta)
+    }
+
+    /// Decodes a 28-byte v1 or 60-byte v2 [`HeaderMetadata`] record along with its wire
+    /// [`HeaderFormat`] tag so recovery distinguishes partial v1 headers from full v2 headers.
+    pub fn decode_versioned(bytes: &[u8]) -> Result<(Self, HeaderFormat)> {
         match bytes.len() {
             Self::ENCODED_LEN => {
                 let arr: [u8; Self::ENCODED_LEN] = bytes.try_into().map_err(|_| {
@@ -458,11 +486,14 @@ impl HeaderMetadata {
                         "header metadata: CRC32C mismatch (expected {expected_crc:#010x}, got {stored_crc:#010x})"
                     )));
                 }
-                Ok(Self::new(
-                    u32::from_le_bytes([s0, s1, s2, s3]),
-                    i32::from_le_bytes([u0, u1, u2, u3]),
-                    i32::from_le_bytes([a0, a1, a2, a3]),
-                    u32::from_le_bytes([o0, o1, o2, o3]),
+                Ok((
+                    Self::new(
+                        u32::from_le_bytes([s0, s1, s2, s3]),
+                        i32::from_le_bytes([u0, u1, u2, u3]),
+                        i32::from_le_bytes([a0, a1, a2, a3]),
+                        u32::from_le_bytes([o0, o1, o2, o3]),
+                    ),
+                    HeaderFormat::V1,
                 ))
             }
             Self::FULL_ENCODED_LEN => {
@@ -500,20 +531,23 @@ impl HeaderMetadata {
                         "header metadata: CRC32C mismatch (expected {expected_crc:#010x}, got {stored_crc:#010x})"
                     )));
                 }
-                Ok(Self {
-                    schema_cookie: u32::from_le_bytes(read4(8)?),
-                    user_version: i32::from_le_bytes(read4(12)?),
-                    application_id: i32::from_le_bytes(read4(16)?),
-                    pg_next_oid: u32::from_le_bytes(read4(20)?),
-                    database_format: u32::from_le_bytes(read4(24)?),
-                    default_page_cache_size: i32::from_le_bytes(read4(28)?),
-                    largest_root_page_number: u32::from_le_bytes(read4(32)?),
-                    text_encoding: u32::from_le_bytes(read4(36)?),
-                    incremental_vacuum: u32::from_le_bytes(read4(40)?),
-                    version_valid_for: u32::from_le_bytes(read4(44)?),
-                    free_page_count: u32::from_le_bytes(read4(48)?),
-                    page_size: u32::from_le_bytes(read4(52)?),
-                })
+                Ok((
+                    Self {
+                        schema_cookie: u32::from_le_bytes(read4(8)?),
+                        user_version: i32::from_le_bytes(read4(12)?),
+                        application_id: i32::from_le_bytes(read4(16)?),
+                        pg_next_oid: u32::from_le_bytes(read4(20)?),
+                        database_format: u32::from_le_bytes(read4(24)?),
+                        default_page_cache_size: i32::from_le_bytes(read4(28)?),
+                        largest_root_page_number: u32::from_le_bytes(read4(32)?),
+                        text_encoding: u32::from_le_bytes(read4(36)?),
+                        incremental_vacuum: u32::from_le_bytes(read4(40)?),
+                        version_valid_for: u32::from_le_bytes(read4(44)?),
+                        free_page_count: u32::from_le_bytes(read4(48)?),
+                        page_size: u32::from_le_bytes(read4(52)?),
+                    },
+                    HeaderFormat::V2,
+                ))
             }
             got => Err(LimboError::Corrupt(format!(
                 "header metadata: expected {} or {} bytes, got {got}",

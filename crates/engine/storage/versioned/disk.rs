@@ -1384,7 +1384,7 @@ impl DirAnchor {
 
     #[cfg(unix)]
     fn sync_file(&self, name: &str) -> Result<()> {
-        use rustix::fs::{self, Mode, OFlags};
+        use rustix::fs::{self, FileType, Mode, OFlags};
         let flags = OFlags::RDONLY | OFlags::CLOEXEC;
         let fd = loop {
             match fs::openat(&self.dir_fd, name, flags, Mode::empty()) {
@@ -1393,23 +1393,86 @@ impl DirAnchor {
                 Err(e) => return Err(io("an fsync", e.into())),
             }
         };
+        let stat = loop {
+            match fs::fstat(&fd) {
+                Ok(st) => break st,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("an fsync", e.into())),
+            }
+        };
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+            return Err(io(
+                "an fsync",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("directory {name:?} exists at file path"),
+                ),
+            ));
+        }
         sync_unix_fd(&fd)
     }
 
     #[cfg(not(unix))]
     fn sync_file(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| io("an fsync", e))?;
+        if meta.is_dir() {
+            return Err(io(
+                "an fsync",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("directory {name:?} exists at file path"),
+                ),
+            ));
+        }
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(self.dir.join(name))
+            .open(&path)
             .map_err(|e| io("an fsync", e))?;
         f.sync_all().map_err(|e| io("an fsync", e))
     }
 
     #[cfg(unix)]
     fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        use rustix::fs::{self, AtFlags, FileType};
+        let from_stat = loop {
+            match fs::statat(&self.dir_fd, from, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => break st,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a rename", e.into())),
+            }
+        };
+        if FileType::from_raw_mode(from_stat.st_mode) == FileType::Directory {
+            return Err(io(
+                "a rename",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("source {from:?} is a directory"),
+                ),
+            ));
+        }
         loop {
-            match rustix::fs::renameat(&self.dir_fd, from, &self.dir_fd, to) {
+            match fs::statat(&self.dir_fd, to, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+                        return Err(io(
+                            "a rename",
+                            std::io::Error::new(
+                                std::io::ErrorKind::IsADirectory,
+                                format!("destination {to:?} is a directory"),
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                Err(rustix::io::Errno::NOENT) => break,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a rename", e.into())),
+            }
+        }
+        loop {
+            match fs::renameat(&self.dir_fd, from, &self.dir_fd, to) {
                 Ok(()) => return Ok(()),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(io("a rename", e.into())),
@@ -1419,7 +1482,33 @@ impl DirAnchor {
 
     #[cfg(not(unix))]
     fn rename_file(&self, from: &str, to: &str) -> Result<()> {
-        std::fs::rename(self.dir.join(from), self.dir.join(to)).map_err(|e| io("a rename", e))
+        let from_path = self.dir.join(from);
+        let to_path = self.dir.join(to);
+        let from_meta = std::fs::symlink_metadata(&from_path).map_err(|e| io("a rename", e))?;
+        if from_meta.is_dir() {
+            return Err(io(
+                "a rename",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("source {from:?} is a directory"),
+                ),
+            ));
+        }
+        match std::fs::symlink_metadata(&to_path) {
+            Ok(to_meta) if to_meta.is_dir() => {
+                return Err(io(
+                    "a rename",
+                    std::io::Error::new(
+                        std::io::ErrorKind::IsADirectory,
+                        format!("destination {to:?} is a directory"),
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io("a rename", e)),
+        }
+        std::fs::rename(&from_path, &to_path).map_err(|e| io("a rename", e))
     }
 
     #[cfg(unix)]
@@ -1472,22 +1561,14 @@ impl DirAnchor {
 
     #[cfg(not(unix))]
     fn sync_dir(&self) -> Result<()> {
-        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let handle = match std::fs::OpenOptions::new()
-            .read(true)
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(&self.dir)
-        {
-            Ok(h) => h,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-            Err(e) => return Err(io("a directory sync", e)),
-        };
-        match handle.sync_all() {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
-            Err(e) => Err(io("a directory sync", e)),
-        }
+            .map_err(|e| io("a directory sync", e))?;
+        handle.sync_all().map_err(|e| io("a directory sync", e))
     }
 
     #[cfg(unix)]
@@ -2600,6 +2681,7 @@ impl Disk for Files {
 
     fn open_subdir(&self, name: &str, lanes: usize) -> Result<Arc<dyn Disk>> {
         validate_namespace_name(name)?;
+        check_lanes(lanes)?;
         let subpath = self.dir.dir.join(name);
         if !subpath.is_dir() {
             return Err(io(
@@ -3669,6 +3751,58 @@ mod tests {
             } else {
                 assert_eq!(buf, page1);
             }
+        }
+    }
+
+    /// R2 Findings #9 & #11: `Files` and `Simulated` enforce identical file-only semantics on
+    /// `rename_file` and `sync_file` (rejecting directories with `IsADirectory`), validate
+    /// namespace names consistently, and `Files::sync_dir` succeeds without swallowing errors.
+    #[test]
+    fn files_and_simulated_namespace_directory_parity_and_sync_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let os = Files::open(dir.path(), 2).unwrap();
+        let sim = Simulated::new(13, 2).unwrap();
+
+        for disk in [&os as &dyn Disk, &sim as &dyn Disk] {
+            disk.create_dir("staging").unwrap();
+            disk.create_dir("existing_dir").unwrap();
+            disk.write_file("regular", b"payload").unwrap();
+
+            assert!(
+                disk.rename_file("staging", "published").is_err(),
+                "rename_file must reject directory source"
+            );
+            assert!(
+                disk.rename_file("regular", "existing_dir").is_err(),
+                "rename_file must reject directory destination"
+            );
+            assert!(
+                disk.sync_file("staging").is_err(),
+                "sync_file must reject directory target"
+            );
+            assert!(
+                disk.open_subdir("staging", 0).is_err(),
+                "open_subdir must reject zero lanes"
+            );
+            for bad in ["", ".", "..", "a/b", "a\\b", "nul\0byte"] {
+                assert!(disk.create_dir(bad).is_err());
+                assert!(disk.write_file(bad, b"x").is_err());
+                assert!(disk.read_file(bad).is_err());
+                assert!(disk.sync_file(bad).is_err());
+                assert!(disk.rename_file(bad, "ok").is_err());
+                assert!(disk.rename_file("regular", bad).is_err());
+                assert!(disk.remove_file(bad).is_err());
+                assert!(disk.remove_dir_all(bad).is_err());
+            }
+
+            disk.sync_file("regular").unwrap();
+            disk.rename_file("regular", "renamed").unwrap();
+            disk.sync_dir().unwrap();
+            assert_eq!(
+                disk.read_file("renamed").unwrap(),
+                Some(b"payload".to_vec())
+            );
+            assert_eq!(disk.read_file("regular").unwrap(), None);
         }
     }
 }

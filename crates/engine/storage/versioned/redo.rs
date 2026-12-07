@@ -32,7 +32,7 @@
 
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
-use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
+use super::txn_arena::{HeaderFormat, HeaderMetadata, HEADER_META_TREE};
 use super::version::{contention_shard_count, CachePadded};
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -467,6 +467,20 @@ pub fn encode_header_bytes(meta: HeaderMetadata) -> Result<[u8; header_encoded_l
     Ok(out)
 }
 
+/// Encodes one full v2 `Header` op (60-byte LE CRC32C record carrying all 12 fields on
+/// [`HEADER_META_TREE`]) into a fixed-width stack byte array (zero heap allocations).
+pub fn encode_header_full_bytes(meta: HeaderMetadata) -> Result<[u8; header_full_encoded_len()]> {
+    let encoded = meta.encode_full();
+    let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
+    let mut out = [0u8; header_full_encoded_len()];
+    let mut at = 0usize;
+    write_fixed(&mut out, &mut at, &HEADER_META_TREE.to_le_bytes());
+    write_fixed(&mut out, &mut at, &[KIND_HEADER]);
+    write_fixed(&mut out, &mut at, &len_u32.to_le_bytes());
+    write_fixed(&mut out, &mut at, &encoded);
+    Ok(out)
+}
+
 /// Encodes one `Header` op into a stack buffer (v1 41B when extended fields are default, else
 /// v2 73B carrying all 12 fields) with zero heap allocations.
 pub fn encode_header_op_compact(meta: HeaderMetadata) -> Result<EncodedHeaderOp> {
@@ -733,19 +747,28 @@ pub fn build_header(
 
 /// Encodes one `MAGIC_V2` record with `FLAG_RAW` (`0x00`) payload.
 pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    encode_with_flags(ts, ops, FLAG_RAW)
+    encode_with_flags(ts, ops, FLAG_RAW, false)
+}
+
+/// Encodes one `MAGIC_V2` record with `FLAG_RAW`, encoding every [`Op::Header`] in full 60-byte
+/// v2 format regardless of default extended cookies.
+pub(super) fn encode_with_v2_headers(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
+    encode_with_flags(ts, ops, FLAG_RAW, true)
 }
 
 /// Encodes one `MAGIC_V2` parallel epoch-member record (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
 pub fn encode_epoch_member(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    encode_with_flags(ts, ops, FLAG_EPOCH_MEMBER)
+    encode_with_flags(ts, ops, FLAG_EPOCH_MEMBER, false)
 }
 
-fn encode_with_flags(ts: u64, ops: &[Op], flags: u8) -> Result<Vec<u8>> {
+fn encode_with_flags(ts: u64, ops: &[Op], flags: u8, force_v2_headers: bool) -> Result<Vec<u8>> {
     let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
     let mut raw_len = 0usize;
     for op in ops {
-        let add = op_encoded_len(op)?;
+        let add = match op {
+            Op::Header(_) if force_v2_headers => header_full_encoded_len(),
+            _ => op_encoded_len(op)?,
+        };
         raw_len = raw_len.checked_add(add).ok_or(LimboError::TooBig)?;
     }
     let raw_len_u32 = u32::try_from(raw_len).map_err(|_| LimboError::TooBig)?;
@@ -755,7 +778,12 @@ fn encode_with_flags(ts: u64, ops: &[Op], flags: u8) -> Result<Vec<u8>> {
         .map_err(|_| LimboError::OutOfMemory)?;
     out.resize(HEAD_V2, 0);
     for op in ops {
-        encode_op_into(&mut out, op)?;
+        match op {
+            Op::Header(meta) if force_v2_headers => {
+                out.extend_from_slice(&encode_header_full_bytes(*meta)?);
+            }
+            _ => encode_op_into(&mut out, op)?,
+        }
     }
     let payload = out
         .get(HEAD_V2..)
@@ -813,6 +841,12 @@ impl<'a> Reader<'a> {
 }
 
 fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
+    decode_one_op_with_header_format(r).map(|(op, _)| op)
+}
+
+fn decode_one_op_with_header_format<'a>(
+    r: &mut Reader<'a>,
+) -> Result<(OpRef<'a>, Option<HeaderFormat>)> {
     let bad = || corrupt("malformed redo operation stream");
     let tree = r.u64().ok_or_else(bad)?;
     let kind = r.u8().ok_or_else(bad)?;
@@ -827,21 +861,24 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
             } else if tree == PUBLISH_ROOT_TREE {
                 let _ = decode_publish_root(key, value)?;
             }
-            Ok(OpRef::Put { tree, key, value })
+            Ok((OpRef::Put { tree, key, value }, None))
         }
         KIND_REMOVE if tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
-            Ok(OpRef::Remove { tree, key })
+            Ok((OpRef::Remove { tree, key }, None))
         }
         KIND_MADE if key.is_empty() && tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
-            Ok(OpRef::Made { tree })
+            Ok((OpRef::Made { tree }, None))
         }
         KIND_DROPPED if key.is_empty() && tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
-            Ok(OpRef::Dropped { tree })
+            Ok((OpRef::Dropped { tree }, None))
         }
         KIND_ORDERED if tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
-            Ok(OpRef::Ordered { tree, order: key })
+            Ok((OpRef::Ordered { tree, order: key }, None))
         }
-        KIND_HEADER if tree == HEADER_META_TREE => Ok(OpRef::Header(HeaderMetadata::decode(key)?)),
+        KIND_HEADER if tree == HEADER_META_TREE => {
+            let (meta, format) = HeaderMetadata::decode_versioned(key)?;
+            Ok((OpRef::Header(meta), Some(format)))
+        }
         KIND_EPOCH_SEAL if tree == EPOCH_SEAL_TREE && key.len() == EPOCH_SEAL_KEY_LEN => {
             let mut fields = Reader { rest: key };
             let mut field = || fields.u64().ok_or_else(bad);
@@ -858,17 +895,20 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
                     digest: field()?,
                 },
             };
-            Ok(OpRef::EpochSeal { from_ts, members })
+            Ok((OpRef::EpochSeal { from_ts, members }, None))
         }
         KIND_ESCROW_ADD => {
             let col_idx = r.u16().ok_or_else(bad)?;
             let delta = r.i64().ok_or_else(bad)?;
-            Ok(OpRef::EscrowAdd {
-                tree,
-                key,
-                col_idx,
-                delta,
-            })
+            Ok((
+                OpRef::EscrowAdd {
+                    tree,
+                    key,
+                    col_idx,
+                    delta,
+                },
+                None,
+            ))
         }
         _ => Err(bad()),
     }
@@ -966,18 +1006,35 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
     })
 }
 
-fn decode_ops_stream(ops_stream: &[u8], op_count: usize) -> Result<Vec<Op>> {
+fn merge_header_format(
+    acc: Option<HeaderFormat>,
+    next: Option<HeaderFormat>,
+) -> Option<HeaderFormat> {
+    match (acc, next) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
+}
+
+fn decode_ops_stream_with_header_format(
+    ops_stream: &[u8],
+    op_count: usize,
+) -> Result<(Vec<Op>, Option<HeaderFormat>)> {
     let mut r = Reader { rest: ops_stream };
     let mut ops = Vec::new();
     ops.try_reserve_exact(op_count)
         .map_err(|_| LimboError::OutOfMemory)?;
+    let mut header_format = None;
     for _ in 0..op_count {
-        ops.push(decode_one_op(&mut r)?.to_owned());
+        let (op, fmt) = decode_one_op_with_header_format(&mut r)?;
+        header_format = merge_header_format(header_format, fmt);
+        ops.push(op.to_owned());
     }
     if !r.rest.is_empty() {
         return Err(corrupt("trailing bytes in redo operation stream"));
     }
-    Ok(ops)
+    Ok((ops, header_format))
 }
 
 /// Maximum mathematically possible LZ4 block expansion ratio (`lz4_Block_format.md`: every
@@ -1077,12 +1134,12 @@ fn decode_verified_payload(
     hdr: &HeaderV2,
     payload: &[u8],
     scratch: &mut Vec<u8>,
-) -> Result<Record> {
+) -> Result<(Record, Option<HeaderFormat>)> {
     if hdr.flags & !VALID_FLAGS_MASK != 0 {
         return Err(corrupt("redo header has nonzero reserved flags"));
     }
-    let ops = match hdr.flags & FLAG_LZ4 {
-        FLAG_RAW => decode_ops_stream(payload, hdr.op_count)?,
+    let (ops, header_format) = match hdr.flags & FLAG_LZ4 {
+        FLAG_RAW => decode_ops_stream_with_header_format(payload, hdr.op_count)?,
         FLAG_LZ4 => {
             validate_lz4_block_len(payload, hdr.raw_len)?;
             scratch.clear();
@@ -1097,11 +1154,11 @@ fn decode_verified_payload(
             if written != hdr.raw_len {
                 return Err(corrupt("redo record LZ4 decompressed length mismatch"));
             }
-            decode_ops_stream(scratch, hdr.op_count)?
+            decode_ops_stream_with_header_format(scratch, hdr.op_count)?
         }
         _ => return Err(corrupt("redo header has nonzero reserved flags")),
     };
-    Ok(Record { ts: hdr.ts, ops })
+    Ok((Record { ts: hdr.ts, ops }, header_format))
 }
 
 fn read_header_hash(slice: &[u8]) -> Option<u64> {
@@ -1118,6 +1175,13 @@ fn is_zero_padded_magic_v2_prefix(prefix: [u8; 4], rest_after_4: &[u8]) -> bool 
 /// `block_hash`-verified ring payloads): zero torn-tail tolerance; any corruption or trailing byte
 /// fails closed with `Err(LimboError::Corrupt)`.
 pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
+    decode_sealed_with_header_format(bytes).map(|(record, _)| record)
+}
+
+/// [`decode_sealed`], also returning the richest [`HeaderFormat`] decoded inside the record.
+pub(super) fn decode_sealed_with_header_format(
+    bytes: &[u8],
+) -> Result<(Record, Option<HeaderFormat>)> {
     if bytes.len() < HEAD_V2 {
         return Err(corrupt("sealed redo record truncated"));
     }
@@ -1199,6 +1263,8 @@ struct Tallied {
     member: bool,
     /// Its [`record_digest`].
     digest: u64,
+    /// Richest [`HeaderFormat`] decoded from any `Op::Header` inside this record.
+    header_format: Option<HeaderFormat>,
 }
 
 fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Tallied)>> {
@@ -1273,7 +1339,7 @@ fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Tallied)>> {
         if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
             break;
         }
-        let record = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
+        let (record, header_format) = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
         let header: &[u8; HEAD_V2] = rest
             .get(..HEAD_V2)
             .and_then(|h| h.try_into().ok())
@@ -1281,6 +1347,7 @@ fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Tallied)>> {
         let tallied = Tallied {
             member: (hdr.flags & FLAG_EPOCH_MEMBER) != 0,
             digest: record_digest(header),
+            header_format,
         };
         out.push((record, end, tallied));
         offset = end;
@@ -4727,6 +4794,8 @@ pub struct Replay {
     pub newest: u64,
     /// `ends[lane][turn]`: where each file's records end once cut after the last it replayed.
     pub ends: Vec<[u64; 2]>,
+    /// Richest [`HeaderFormat`] decoded across all kept replayed records.
+    pub(super) header_format: Option<HeaderFormat>,
 }
 
 /// Returns `Ok(Some((from_ts, members)))` if `record` is a valid standalone [`Op::EpochSeal`],
@@ -4966,6 +5035,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
 
     let mut ends = vec![[0u64; 2]; lanes];
     let mut records = Vec::new();
+    let mut header_format = None;
     for f in found {
         let mut keep = 0u64;
         let mut saw_unsealed_tail = false;
@@ -4974,7 +5044,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             .into_iter()
             .skip_while(|(r, _, _)| r.ts <= t)
             .take_while(|(r, _, _)| r.ts > t);
-        for (record, end, _) in fresh {
+        for (record, end, tallied) in fresh {
             if record.ts > newest {
                 saw_unsealed_tail = true;
                 continue;
@@ -4987,6 +5057,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             }
             keep = end;
             if extract_epoch_seal(&record)?.is_none() {
+                header_format = merge_header_format(header_format, tallied.header_format);
                 records.push(record);
             }
         }
@@ -4999,6 +5070,7 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         records,
         newest,
         ends,
+        header_format,
     })
 }
 

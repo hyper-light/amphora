@@ -37,7 +37,7 @@ use super::overflow;
 use super::page::{self, PAGE_SIZE};
 use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
-use super::txn_arena::{HeaderDelta, HeaderMetadata, HEADER_META_TREE};
+use super::txn_arena::{HeaderDelta, HeaderFormat, HeaderMetadata, HEADER_META_TREE};
 use super::version::{
     contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, Clock, DropReady,
     ExistingEscrow, FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked,
@@ -45,7 +45,9 @@ use super::version::{
     Ts, Txn, TxnScratch, VFreshTreeSession, VTree, Versioned,
 };
 use crate::error::LimboError;
-use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{
+    self, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::FxHashMap;
@@ -243,6 +245,7 @@ struct JournalPages {
 struct Journal {
     stamp: Stamp,
     list: Vec<Op>,
+    list_header_format: Option<HeaderFormat>,
     pages: JournalPages,
 }
 
@@ -271,6 +274,7 @@ impl Journal {
         disk: &dyn Disk,
         stamp: &Stamp,
         list: &[Op],
+        v2_headers: bool,
         copy: impl FnOnce(&mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<JournalPages> {
         use std::hash::Hasher;
@@ -278,7 +282,11 @@ impl Journal {
         disk.truncate(file, 0)?;
         let mut head = Vec::new();
         stamp.encode(&mut head)?;
-        let list = redo::encode(stamp.ts, list)?;
+        let list = if v2_headers {
+            redo::encode_with_v2_headers(stamp.ts, list)?
+        } else {
+            redo::encode(stamp.ts, list)?
+        };
         head.extend_from_slice(&to_u64(list.len())?.to_le_bytes());
         head.extend_from_slice(&list);
         let mut hash = twox_hash::XxHash3_64::with_seed(0);
@@ -414,7 +422,7 @@ impl Journal {
         let Some(list) = read_exact(disk, file, list_at, list_len)? else {
             return Ok(None);
         };
-        let record = redo::decode_sealed(&list)?;
+        let (record, list_header_format) = redo::decode_sealed_with_header_format(&list)?;
         if record.ts != stamp.ts {
             return Err(corrupt(
                 "sealed checkpoint journal redo record timestamp mismatch",
@@ -430,6 +438,7 @@ impl Journal {
         Ok(Some(Self {
             stamp,
             list,
+            list_header_format,
             pages: JournalPages {
                 file,
                 at: pages_at,
@@ -1831,6 +1840,7 @@ impl HeaderHistory {
     fn prepare_push(&self, clock: &Clock) -> Result<HeaderReserveGuard<'_>> {
         let lwm = clock.low_watermark();
         clock.advance_gc_floor(lwm);
+        let lwm = clock.low_watermark().min(lwm);
         let budget = clock.budget();
         let mut older = self.older.write();
         let latest_ts = self.latest_ts.load(Ordering::Acquire);
@@ -1888,6 +1898,7 @@ impl HeaderHistory {
     ) {
         let lwm = clock.low_watermark();
         clock.advance_gc_floor(lwm);
+        let lwm = clock.low_watermark().min(lwm);
         let mut older = self.older.write();
         let (prev_ts, prev_meta) = self.read_latest_seqlock();
         if ts > prev_ts && ts > lwm {
@@ -1919,6 +1930,30 @@ impl HeaderHistory {
         let freed = std::mem::take(&mut older.charged);
         if freed > 0 {
             budget.credit_budget().give(freed);
+        }
+    }
+}
+
+/// Persisted completeness state of this database's `Op::Header` metadata (`no-implicit-states`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HeaderAuthority {
+    /// Pre-migration store with no `Op::Header` record in checkpoint or redo.
+    Absent = 0,
+    /// Pre-migration store with only compact 4-cookie v1 `Op::Header` records (missing the 8
+    /// extended v2 cookies such as `page_size` that lived in the legacy pager header).
+    V1Partial = 1,
+    /// Authoritative full 12-field v2 `Op::Header` committed (fresh or migrated store).
+    V2Complete = 2,
+}
+
+impl HeaderAuthority {
+    #[inline]
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::V1Partial,
+            2 => Self::V2Complete,
+            _ => Self::Absent,
         }
     }
 }
@@ -1957,10 +1992,8 @@ pub struct Database {
     committed_pg_next_oid: AtomicU32,
     /// Lock-free mirror of `header.schema_cookie` updated under `header` lock.
     schema_cookie: AtomicU32,
-    /// `true` once the database has an authoritative `Op::Header` in its checkpoint or redo stream
-    /// (always `true` for newly created or migrated databases; `false` on legacy pre-migration
-    /// flat roots that have never committed `Op::Header`).
-    header_authoritative: AtomicBool,
+    /// Persisted [`HeaderAuthority`] state (`Absent`, `V1Partial`, or `V2Complete`).
+    header_authority: AtomicU8,
     /// Commit timestamp of the latest explicit `Op::Header` updating non-OID fields
     /// (`schema_cookie`, `user_version`, `application_id`), used to detect concurrent header
     /// lost updates without false conflicts against OID-only advances.
@@ -2729,7 +2762,12 @@ impl Database {
         if !finished {
             Journal::apply(&*disk, &journal.stamp, &journal.pages)?;
         }
-        let Journal { stamp, list, .. } = journal;
+        let Journal {
+            stamp,
+            list,
+            list_header_format,
+            ..
+        } = journal;
         // A checkpoint that switched turns and never finished leaves commits after T in both.
         let replay = redo::merge(redo::read(&*disk)?, disk.lanes(), stamp.ts)?;
         redo::trim(&*disk, &replay.ends)?;
@@ -2744,7 +2782,6 @@ impl Database {
         let mut orders: HashMap<u64, Vec<u8>> = HashMap::new();
         let mut replay_orders: HashMap<u64, Vec<u8>> = HashMap::new();
         let mut recovered_header = HeaderMetadata::default();
-        let mut saw_header = false;
         let mut replayed_header_after_ckpt = false;
         for (idx, op) in list
             .iter()
@@ -2760,7 +2797,6 @@ impl Database {
                     orders.remove(tree);
                 }
                 Op::Header(meta) => {
-                    saw_header = true;
                     let floor = recovered_header.pg_next_oid.max(meta.pg_next_oid);
                     recovered_header = meta.with_monotonic_oid(floor);
                     if idx >= list.len() {
@@ -2774,6 +2810,13 @@ impl Database {
                 | Op::EscrowAdd { .. } => {}
             }
         }
+        let header_authority = match (list_header_format, replay.header_format) {
+            (Some(HeaderFormat::V2), _) | (_, Some(HeaderFormat::V2)) => {
+                HeaderAuthority::V2Complete
+            }
+            (Some(HeaderFormat::V1), _) | (_, Some(HeaderFormat::V1)) => HeaderAuthority::V1Partial,
+            (None, None) => HeaderAuthority::Absent,
+        };
         let header_epoch = u64::from(replayed_header_after_ckpt);
         let mut ordered: HashMap<u64, Comparator> = HashMap::with_capacity(replay_orders.len());
         for (tree, bytes) in &replay_orders {
@@ -2825,7 +2868,7 @@ impl Database {
             header: HeaderHistory::new(recovered_header),
             committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
             schema_cookie: AtomicU32::new(recovered_header.schema_cookie),
-            header_authoritative: AtomicBool::new(saw_header),
+            header_authority: AtomicU8::new(header_authority as u8),
             header_content_ts: AtomicU64::new(0),
             header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
             header_oid_ts: AtomicU64::new(0),
@@ -3029,7 +3072,7 @@ impl Database {
         redo::trim(&*disk, &ends)?;
         let initial_header = HeaderMetadata::default();
         let initial_list = [Op::Header(initial_header)];
-        let pages = Journal::write(&*disk, &stamp, &initial_list, |each| {
+        let pages = Journal::write(&*disk, &stamp, &initial_list, true, |each| {
             v.pool.copy_owed(epoch, allocated, each)
         })?;
         Journal::apply(&*disk, &stamp, &pages)?;
@@ -3055,7 +3098,7 @@ impl Database {
             header: HeaderHistory::new(initial_header),
             committed_pg_next_oid: AtomicU32::new(initial_header.pg_next_oid),
             schema_cookie: AtomicU32::new(initial_header.schema_cookie),
-            header_authoritative: AtomicBool::new(true),
+            header_authority: AtomicU8::new(HeaderAuthority::V2Complete as u8),
             header_content_ts: AtomicU64::new(0),
             header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
             header_oid_ts: AtomicU64::new(0),
@@ -3099,7 +3142,7 @@ impl Database {
         if self.v.root_slots() >= HEADER_ROOT_SLOTS {
             return Err(LimboError::TooBig);
         }
-        let id = self.v.make_tree(cmp)?;
+        let id = self.v.make_tree_bounded(cmp, HEADER_ROOT_SLOTS)?;
         let logged = self.log_alone(d, Op::Made { tree: id }, |_| Ok(()));
         if logged.is_err() {
             self.v.drop_tree(id)?;
@@ -3240,16 +3283,23 @@ impl Database {
     #[inline]
     #[must_use]
     pub fn schema_cookie(&self) -> u32 {
-        self.schema_cookie.load(Ordering::Acquire)
+        self.schema_cookie.load(Ordering::SeqCst)
     }
 
-    /// Whether this database already holds an authoritative `Op::Header` record in its
-    /// checkpoint journal or redo stream (distinguishes newly created/migrated stores from
-    /// legacy pre-migration flat roots).
+    /// Current persisted [`HeaderAuthority`] state (`Absent`, `V1Partial`, or `V2Complete`).
+    #[inline]
+    #[must_use]
+    pub fn header_authority(&self) -> HeaderAuthority {
+        HeaderAuthority::from_u8(self.header_authority.load(Ordering::Acquire))
+    }
+
+    /// Whether this database already holds a complete v2 `Op::Header` record in its checkpoint
+    /// journal or redo stream (distinguishes newly created/migrated stores from legacy
+    /// pre-migration `Absent` or partial 4-cookie `V1Partial` roots).
     #[inline]
     #[must_use]
     pub fn has_authoritative_header(&self) -> bool {
-        self.header_authoritative.load(Ordering::Acquire)
+        self.header_authority() == HeaderAuthority::V2Complete
     }
 
     /// Whether tree `tree` already has a durable recorded order in `self.orders`.
@@ -3257,19 +3307,38 @@ impl Database {
         self.orders.lock().contains_key(&tree)
     }
 
-    /// Atomically imports a legacy pager header into a pre-migration flat root that lacked an
-    /// authoritative `Op::Header` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`), returning the
-    /// durable committed header. Idempotent under concurrent opens.
+    /// Atomically imports a legacy pager header into a pre-migration flat root (`Absent` or
+    /// `V1Partial`, `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`), merging v1's core fields with
+    /// the legacy pager's extended cookies and committing a full v2 `Op::Header`. Idempotent.
     pub fn import_legacy_header(
         &self,
         d: &mut Descender,
         meta: HeaderMetadata,
     ) -> Result<HeaderMetadata> {
-        if self.has_authoritative_header() {
-            return Ok(self.header_metadata());
-        }
+        let merged = match self.header_authority() {
+            HeaderAuthority::V2Complete => return Ok(self.header_metadata()),
+            HeaderAuthority::Absent => meta,
+            HeaderAuthority::V1Partial => {
+                let v1 = self.header_metadata();
+                HeaderMetadata {
+                    schema_cookie: v1.schema_cookie.max(meta.schema_cookie),
+                    user_version: if v1.user_version != 0 {
+                        v1.user_version
+                    } else {
+                        meta.user_version
+                    },
+                    application_id: if v1.application_id != 0 {
+                        v1.application_id
+                    } else {
+                        meta.application_id
+                    },
+                    pg_next_oid: v1.pg_next_oid.max(meta.pg_next_oid),
+                    ..meta
+                }
+            }
+        };
         let mut txn = self.begin()?;
-        self.set_header_delta(&mut txn, HeaderDelta::from_full(meta))?;
+        self.set_header_delta(&mut txn, HeaderDelta::from_full(merged))?;
         match self.commit_inner_with_header(txn, d, None, true, false, || Ok(())) {
             Ok((_, _, _, committed)) => Ok(committed.unwrap_or_else(|| self.header_metadata())),
             Err(LimboError::WriteWriteConflict) if self.has_authoritative_header() => {
@@ -4613,13 +4682,15 @@ impl Database {
                         self.settle_seals_gate_held()?;
                         pending_ddl.extend_from_slice(txn.pending_ddl());
                         provisional_made_ids.extend_from_slice(txn.provisional_made());
-                        if !provisional_made_ids.is_empty()
-                            && self
-                                .v
-                                .root_slots()
-                                .saturating_add(provisional_made_ids.len())
-                                > HEADER_ROOT_SLOTS
-                        {
+                        let mut required_slots = self.v.root_slots();
+                        for &id in &provisional_made_ids {
+                            let needed = usize::try_from(id)
+                                .ok()
+                                .and_then(|i| i.checked_add(1))
+                                .ok_or(LimboError::TooBig)?;
+                            required_slots = required_slots.max(needed);
+                        }
+                        if required_slots > HEADER_ROOT_SLOTS {
                             return Err(LimboError::TooBig);
                         }
                         for ddl in &pending_ddl {
@@ -4841,12 +4912,14 @@ impl Database {
                         }
                         let floor = cur.pg_next_oid.max(oid_floor).max(effective.pg_next_oid);
                         effective = effective.with_monotonic_oid(floor);
-                        let append =
-                            if txn_has_header_deltas || effective.pg_next_oid > meta.pg_next_oid {
-                                Some(effective)
-                            } else {
-                                None
-                            };
+                        let append = if txn_has_header_deltas
+                            || effective.pg_next_oid > meta.pg_next_oid
+                            || self.header_authority() != HeaderAuthority::V2Complete
+                        {
+                            Some(effective)
+                        } else {
+                            None
+                        };
                         (append, Some((effective, updated_mask)))
                     } else if txn_has_header_deltas {
                         let cur = self.header.latest();
@@ -4894,7 +4967,7 @@ impl Database {
                         (None, None) => redo.as_bytes(),
                     };
                     let hdr_op_buf = append_header
-                        .map(redo::encode_header_op_compact)
+                        .map(redo::encode_header_full_bytes)
                         .transpose()?;
                     let ready = if let Some(ref suffix) = hdr_op_buf {
                         let op_count = total_op_count.checked_add(1).ok_or(LimboError::TooBig)?;
@@ -4978,8 +5051,9 @@ impl Database {
                         self.committed_pg_next_oid
                             .store(effective.pg_next_oid, Ordering::Release);
                         self.schema_cookie
-                            .store(effective.schema_cookie, Ordering::Release);
-                        self.header_authoritative.store(true, Ordering::Release);
+                            .store(effective.schema_cookie, Ordering::SeqCst);
+                        self.header_authority
+                            .store(HeaderAuthority::V2Complete as u8, Ordering::Release);
                         if updated_content_mask != 0 {
                             self.header_content_ts.store(ts, Ordering::Release);
                             for bit_idx in 0..HeaderDelta::FIELD_COUNT {
@@ -5673,8 +5747,10 @@ impl Database {
     /// way and never blocks writers behind a full-table GC sweep.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
         let collected = self.v.collect_with_gate(d, Some(&self.gate))?;
-        self.header
-            .prune_with_lwm(self.v.clock.gc_floor(), self.v.clock.budget());
+        let lwm = self.v.clock.low_watermark();
+        self.v.clock.advance_gc_floor(lwm);
+        let lwm = self.v.clock.low_watermark().min(lwm);
+        self.header.prune_with_lwm(lwm, self.v.clock.budget());
         Ok(collected)
     }
 
@@ -5985,8 +6061,9 @@ impl Database {
         // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
         // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
         // checkpoint due still and runs it again, cutting the turn this one switched from.
-        let (stamp, list, epoch, from, catalog, header_ep) = {
+        let (stamp, list, v2_headers, epoch, from, catalog, header_ep) = {
             let _alone = self.gate.write();
+            self.v.drain_orphaned_provisional_trees();
             let ts = self.v.clock.at_publish(|ts| ts);
             let header_ep = self.header_epoch.load(Ordering::Acquire);
             if self.redo.logged() == 0
@@ -6005,9 +6082,9 @@ impl Database {
                 order: order.clone(),
             }));
             let header = self.header.latest();
-            if self.header_authoritative.load(Ordering::Acquire)
-                || header != HeaderMetadata::default()
-            {
+            let authority = self.header_authority();
+            let v2_headers = authority == HeaderAuthority::V2Complete;
+            if authority != HeaderAuthority::Absent || header != HeaderMetadata::default() {
                 list.push(Op::Header(header));
             }
             let (roots, catalog) = self.v.roots_with_epoch();
@@ -6027,14 +6104,14 @@ impl Database {
                      {ts}"
                 ))));
             }
-            (stamp, list, epoch, from, catalog, header_ep)
+            (stamp, list, v2_headers, epoch, from, catalog, header_ep)
         };
         // Off the commit path: writers go on, each keeping a page's bytes at the pause before its
         // first change of it.
         // Copied a page at a time into the journal: what it holds is a page, not the pages written.
         // A refusal for memory comes before the journal is sealed and before the data file is
         // touched; a recovery reads neither part, and the redo log still holds every commit.
-        let pages = Journal::write(&*self.disk, &stamp, &list, |each| {
+        let pages = Journal::write(&*self.disk, &stamp, &list, v2_headers, |each| {
             self.v.pool.copy_owed(epoch, stamp.allocated, each)
         })
         .map_err(|e| match e {
@@ -7491,6 +7568,7 @@ mod tests {
             &*disk,
             &stamp,
             &db.v.corrections(stamp.ts).unwrap(),
+            false,
             |each| db.v.pool.copy_owed(epoch, stamp.allocated, each),
         )
         .unwrap();
@@ -7565,6 +7643,7 @@ mod tests {
             &*disk,
             &stamp,
             &db.v.corrections(stamp.ts).unwrap(),
+            false,
             |each| db.v.pool.copy_owed(epoch, stamp.allocated, each),
         )
         .unwrap();
@@ -11327,5 +11406,148 @@ mod seal_settlement_tests {
             matches!(waited, Err(LimboError::CompletionError(_))),
             "{waited:?}"
         );
+    }
+
+    /// R2 Finding #1: `Database::collect()` prunes `HeaderHistory` strictly against the live
+    /// reader watermark (`Clock::low_watermark`), never against `let_go_accum`'s `Txn`-only
+    /// admission floor, preserving historical headers for open `Snapshot`s and active `Txn`s.
+    #[test]
+    fn collect_preserves_header_history_for_open_snapshot_and_txn() {
+        let disk = Arc::new(Simulated::new(127, 2).unwrap());
+        let db = Database::open(disk, 256, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        let write = |d: &mut Descender, version: u8| {
+            let mut t = db.begin().unwrap();
+            db.put(d, &mut t, 1, b"k", &[version]).unwrap();
+            db.set_header(&mut t, HeaderMetadata::new(0, i32::from(version), 0, 0))
+                .unwrap();
+            db.commit(t, d, db.lane(), true).unwrap();
+        };
+
+        write(&mut d, 11);
+        let reader_snap = db.snapshot().unwrap();
+        write(&mut d, 22);
+        let reader_txn = db.begin().unwrap();
+        write(&mut d, 33);
+
+        assert_eq!(
+            (
+                db.get(&mut d, &reader_snap, 1, b"k").unwrap().unwrap(),
+                db.header_at(reader_snap.start).user_version
+            ),
+            (vec![11], 11)
+        );
+        assert_eq!(db.header_at(reader_txn.start).user_version, 22);
+
+        db.collect(&mut d).unwrap();
+        assert_eq!(
+            (
+                db.get(&mut d, &reader_snap, 1, b"k").unwrap().unwrap(),
+                db.header_at(reader_snap.start).user_version
+            ),
+            (vec![11], 11)
+        );
+        assert_eq!(db.header_at(reader_txn.start).user_version, 22);
+        assert_eq!(db.header_metadata().user_version, 33);
+
+        // Closing the older snapshot lets collect prune version 11 while still protecting txn@22.
+        db.close_snapshot(reader_snap);
+        db.collect(&mut d).unwrap();
+        assert_eq!(db.header_at(reader_txn.start).user_version, 22);
+        assert_eq!(db.header_metadata().user_version, 33);
+
+        db.abort(reader_txn, &mut d).unwrap();
+        db.collect(&mut d).unwrap();
+        assert_eq!(db.header_metadata().user_version, 33);
+    }
+
+    /// R2 Finding #10: `HeaderAuthority` explicitly distinguishes `Absent`, `V1Partial`, and
+    /// `V2Complete` across recovery and promotes `V1Partial` to `V2Complete` on legacy import.
+    #[test]
+    fn header_authority_distinguishes_absent_v1_partial_and_v2_complete() {
+        let disk = Arc::new(Simulated::new(91, 2).unwrap());
+        {
+            let db = Database::open(disk.clone(), 256, 2, cmp).unwrap();
+            assert_eq!(db.header_authority(), HeaderAuthority::V2Complete);
+            assert!(db.has_authoritative_header());
+        }
+        // Overwrite redo lane 0 turn 0 with a compact v1 Op::Header after stripping journal 0's
+        // header list to simulate a genuine pre-migration c07201ea v1 store.
+        let j0_len = usize::try_from(disk.len(File::Journal).unwrap()).unwrap();
+        let mut j0 = vec![0u8; j0_len];
+        assert_eq!(disk.read_at(File::Journal, 0, &mut j0).unwrap(), j0_len);
+        let body_len = usize::try_from(u64::from_le_bytes(j0[8..16].try_into().unwrap())).unwrap();
+        let body = &j0[24..24 + body_len];
+        let ts = u64::from_le_bytes(body[8..16].try_into().unwrap());
+        let roots = usize::try_from(u64::from_le_bytes(body[24..32].try_into().unwrap())).unwrap();
+        let list_len_at = 32 + roots * 8;
+        let old_list_len = usize::try_from(u64::from_le_bytes(
+            body[list_len_at..list_len_at + 8].try_into().unwrap(),
+        ))
+        .unwrap();
+        let pages_tail = &body[list_len_at + 8 + old_list_len..];
+
+        // 1. Absent: empty list, no redo header.
+        let write_journal_ops = |ops: &[Op]| {
+            let encoded_list = redo::encode(ts, ops).unwrap();
+            let mut new_body = Vec::new();
+            new_body.extend_from_slice(&body[..list_len_at]);
+            new_body.extend_from_slice(&u64::try_from(encoded_list.len()).unwrap().to_le_bytes());
+            new_body.extend_from_slice(&encoded_list);
+            new_body.extend_from_slice(pages_tail);
+            let sealed = seal(JOURNAL_MAGIC, &new_body).unwrap();
+            disk.truncate(File::Journal, 0).unwrap();
+            disk.write_sync(File::Journal, 0, &sealed).unwrap();
+        };
+        write_journal_ops(&[]);
+        {
+            let db = Database::open(disk.clone(), 256, 2, cmp).unwrap();
+            assert_eq!(db.header_authority(), HeaderAuthority::Absent);
+            assert!(!db.has_authoritative_header());
+        }
+
+        // 2. V1Partial: compact 28-byte v1 Op::Header (pg_next_oid = 25001, default extended fields).
+        write_journal_ops(&[Op::Header(HeaderMetadata::new(0, 0, 0, 25_001))]);
+        {
+            let db = Database::open(disk.clone(), 256, 2, cmp).unwrap();
+            assert_eq!(db.header_authority(), HeaderAuthority::V1Partial);
+            assert!(!db.has_authoritative_header());
+            assert_eq!(db.header_metadata().pg_next_oid, 25_001);
+
+            let mut d = Descender::new();
+            let legacy_pager = HeaderMetadata {
+                schema_cookie: 2,
+                user_version: 37,
+                application_id: 919,
+                pg_next_oid: 0,
+                page_size: 8192,
+                ..HeaderMetadata::default()
+            };
+            let merged = db.import_legacy_header(&mut d, legacy_pager).unwrap();
+            assert_eq!(merged.pg_next_oid, 25_001);
+            assert_eq!(merged.page_size, 8192);
+            assert_eq!(merged.user_version, 37);
+            assert_eq!(merged.application_id, 919);
+            assert_eq!(merged.schema_cookie, 2);
+            assert_eq!(db.header_authority(), HeaderAuthority::V2Complete);
+            db.checkpoint().unwrap();
+        }
+
+        // 3. Reopen after checkpoint preserves V2Complete and all merged fields.
+        {
+            let db = Database::open(disk.clone(), 256, 2, cmp).unwrap();
+            assert_eq!(db.header_authority(), HeaderAuthority::V2Complete);
+            let meta = db.header_metadata();
+            assert_eq!(
+                (
+                    meta.schema_cookie,
+                    meta.user_version,
+                    meta.application_id,
+                    meta.pg_next_oid,
+                    meta.page_size
+                ),
+                (2, 37, 919, 25_001, 8192)
+            );
+        }
     }
 }

@@ -1401,6 +1401,25 @@ impl Database {
     /// Returns the cached Database if found, with encryption validation.
     /// This avoids opening a file (and acquiring a file lock) when the
     /// database is already open in this process.
+    fn validate_registry_storage_mode(db: &Database, wants_versioned: bool) -> Result<()> {
+        let db_has_versioned = db.has_versioned.load(Ordering::Acquire);
+        if wants_versioned && !db_has_versioned {
+            return Err(LimboError::InvalidArgument(
+                "database already open without versioned storage; \
+                 close the existing instance before reopening with versioned storage"
+                    .to_string(),
+            ));
+        }
+        if !wants_versioned && db_has_versioned {
+            return Err(LimboError::InvalidArgument(
+                "database already open with versioned storage; \
+                 close the existing instance before reopening without versioned storage"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn lookup_in_registry(
         io: &dyn IO,
         path: &str,
@@ -1445,6 +1464,7 @@ impl Database {
         db.validate_page_codec(page_codec)?;
 
         Self::check_registry_dialect(&db, dialect)?;
+        Self::validate_registry_storage_mode(&db, wants_versioned)?;
 
         Ok(Some(db))
     }
@@ -1528,6 +1548,27 @@ impl Database {
         // Versioned opens with no existing legacy `<path>` file (fresh DB, detached
         // `<path>-versioned/` reopen, or injected custom `Disk`) never create or touch a pager
         // database file on disk (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.1`).
+        if wants_versioned
+            && options.versioned_disk.is_none()
+            && !is_memory_like(path)
+            && !io.is_memory()
+        {
+            let can_create = !options.flags.contains(OpenFlags::ReadOnly)
+                && options.flags.contains(OpenFlags::Create);
+            let versioned_dir = std::path::PathBuf::from(format!("{path}-versioned"));
+            if !can_create && !versioned_dir.exists() {
+                return Err(io_error(
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "versioned database '{}' does not exist",
+                            versioned_dir.display()
+                        ),
+                    ),
+                    "open",
+                ));
+            }
+        }
         if wants_versioned
             && (options.versioned_disk.is_some()
                 || (!is_memory_like(path)
@@ -1716,6 +1757,15 @@ impl Database {
                     }
                     db.validate_page_codec(options.page_codec.as_deref())?;
                     Self::check_registry_dialect(&db, options.dialect.as_ref())?;
+                    Self::validate_registry_storage_mode(&db, wants_versioned)?;
+                    if options.durable_storage.is_some() && db.durable_storage.is_none() {
+                        return Err(LimboError::InvalidArgument(
+                            "database already open without custom durable storage; \
+                             close the existing instance before reopening with a custom DurableStorage"
+                                .to_string(),
+                        )
+                        .into());
+                    }
                     return Ok(IOResult::Done(db));
                 }
                 state.registry_key = Some(key);
@@ -2059,24 +2109,36 @@ impl Database {
                     let (header_schema_cookie, pg_next_oid) = if let Some(storage) =
                         state.db.as_ref().and_then(|db| db.active_versioned())
                     {
-                        if storage.has_authoritative_header() {
-                            let meta = storage.header_metadata();
-                            (meta.schema_cookie, meta.pg_next_oid)
-                        } else if state.pager_had_populated_header {
-                            // Pre-migration flat root opened alongside its legacy pager file:
-                            // import all 11 cookies atomically and durably into Versioned (`§1.2`).
-                            let imported = return_if_io!(pager.with_header(
-                                crate::storage::versioned::txn_arena::HeaderMetadata::from_database_header
-                            ));
-                            let committed = storage.import_legacy_header(imported)?;
-                            (committed.schema_cookie, committed.pg_next_oid)
-                        } else {
-                            // Detached pre-migration flat root without legacy pager header:
-                            // refuse loudly instead of silently zeroing cookies (`§1.2`).
-                            return Err(LimboError::Corrupt(
-                                "versioned storage: detached pre-migration flat root has no authoritative header metadata; reopen with the legacy database file to migrate".into(),
-                            )
-                            .into());
+                        match storage.header_authority() {
+                            crate::storage::versioned::durable::HeaderAuthority::V2Complete => {
+                                let meta = storage.header_metadata();
+                                (meta.schema_cookie, meta.pg_next_oid)
+                            }
+                            crate::storage::versioned::durable::HeaderAuthority::Absent
+                            | crate::storage::versioned::durable::HeaderAuthority::V1Partial
+                                if state.pager_had_populated_header =>
+                            {
+                                if state.db.as_ref().is_some_and(|db| db.is_readonly()) {
+                                    return Err(LimboError::ReadOnly.into());
+                                }
+                                // Pre-migration flat root (`Absent` or 4-cookie `V1Partial`)
+                                // opened alongside its legacy pager file: import/merge all 11
+                                // cookies atomically and durably into v2 Versioned (`§1.2`).
+                                let imported = return_if_io!(pager.with_header(
+                                    crate::storage::versioned::txn_arena::HeaderMetadata::from_database_header
+                                ));
+                                let committed = storage.import_legacy_header(imported)?;
+                                (committed.schema_cookie, committed.pg_next_oid)
+                            }
+                            crate::storage::versioned::durable::HeaderAuthority::Absent
+                            | crate::storage::versioned::durable::HeaderAuthority::V1Partial => {
+                                // Detached pre-migration flat root without legacy pager header:
+                                // refuse loudly instead of silently zeroing/defaulting cookies (`§1.2`).
+                                return Err(LimboError::Corrupt(
+                                    "versioned storage: detached pre-migration flat root has no complete v2 header metadata; reopen with the legacy database file to migrate".into(),
+                                )
+                                .into());
+                            }
                         }
                     } else {
                         return_if_io!(pager.with_header(|header| (
@@ -3261,6 +3323,7 @@ impl Database {
             pager: ArcSwap::new(pager),
             schema: RwLock::new(self.schema.lock().clone()),
             database_schemas: RwLock::new(HashMap::default()),
+            pinned_attached_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             transaction_state: AtomicTransactionState::new(TransactionState::None),
             poisoned_tx: AtomicBool::new(false),
@@ -3438,8 +3501,11 @@ impl Database {
         let has_legacy_pager = self.db_file.size()? >= 100 || wal_frames > 0;
         if !has_legacy_pager {
             return Err(LimboError::Corrupt(
-                "versioned storage: detached pre-migration flat root has no authoritative header metadata; reopen with the legacy database file to migrate".into(),
+                "versioned storage: detached pre-migration flat root has no complete v2 header metadata; reopen with the legacy database file to migrate".into(),
             ));
+        }
+        if self.is_readonly() {
+            return Err(LimboError::ReadOnly);
         }
         let imported = if let Some(pager) = pager_override {
             pager.io.block(|| {
@@ -3488,6 +3554,20 @@ impl Database {
                     Some(disk),
                 )?);
             } else {
+                if !memory_io && !is_memory_like(&self.path) {
+                    let can_create = !self.open_flags.contains(OpenFlags::ReadOnly)
+                        && self.open_flags.contains(OpenFlags::Create);
+                    let dir = std::path::PathBuf::from(format!("{}-versioned", self.path));
+                    if !can_create && !dir.exists() {
+                        return Err(io_error(
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("versioned storage '{}' does not exist", dir.display()),
+                            ),
+                            "open",
+                        ));
+                    }
+                }
                 let mut make = || {
                     crate::storage::versioned::switch::open(&self.path, memory_io, memory.clone())
                 };

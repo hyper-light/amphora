@@ -2429,6 +2429,43 @@ impl Tree {
         }
     }
 
+    /// Iteratively collects every page number reachable from this tree's root (for reclaiming
+    /// pages of discarded uncommitted provisional trees).
+    pub(super) fn collect_all_pages(&self, pool: &Pool) -> Result<Vec<u64>> {
+        let root = self.root();
+        if root == 0 {
+            return Ok(Vec::new());
+        }
+        let mut visited = rustc_hash::FxHashSet::default();
+        let mut stack = Vec::new();
+        let mut pages = Vec::new();
+        visited.insert(root);
+        stack.push(root);
+        while let Some(page_no) = stack.pop() {
+            pages.push(page_no);
+            let p = pool.read(page_no)?;
+            if let Some(right) = page::right(&p)? {
+                if right != 0 && visited.insert(right) {
+                    stack.push(right);
+                }
+            }
+            if page::kind(&p)? == Kind::Inner {
+                let first = page::first(&p)?;
+                if first != 0 && visited.insert(first) {
+                    stack.push(first);
+                }
+                let count = page::count(&p)?;
+                for i in 0..count {
+                    let child = page::child(&p, i)?;
+                    if child != 0 && visited.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(pages)
+    }
+
     pub(super) fn shared_comparator(&self) -> SharedComparator {
         std::sync::Arc::clone(&self.cmp)
     }

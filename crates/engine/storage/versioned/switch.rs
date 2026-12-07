@@ -233,13 +233,22 @@ pub(crate) struct SchemaHeaderWriteGuard<'a> {
 
 impl Drop for SchemaHeaderWriteGuard<'_> {
     fn drop(&mut self) {
-        let latest_cookie = self.storage.db.schema_cookie();
-        let cur = self.storage.schema_cookie_packed.load(Ordering::Acquire);
-        let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
-        let packed = (next_gen << 32) | u64::from(latest_cookie);
-        self.storage
-            .schema_cookie_packed
-            .store(packed, Ordering::SeqCst);
+        let mut cur = self.storage.schema_cookie_packed.load(Ordering::SeqCst);
+        loop {
+            let latest_cookie = self.storage.db.schema_cookie();
+            let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
+            let packed = (next_gen << 32) | u64::from(latest_cookie);
+            match self.storage.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                packed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.storage.sync_schema_cookie_from_db();
     }
 }
 
@@ -370,10 +379,20 @@ impl Storage {
     /// generation odd on entry and publishing `(even_gen << 32) | latest_schema_cookie` on exit.
     pub(crate) fn begin_schema_header_write(&self) -> SchemaHeaderWriteGuard<'_> {
         let writing = self.header_writes.write();
-        let cur = self.schema_cookie_packed.load(Ordering::Acquire);
-        let odd_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
-        let packed = (odd_gen << 32) | (cur & 0xffff_ffff);
-        self.schema_cookie_packed.store(packed, Ordering::SeqCst);
+        let mut cur = self.schema_cookie_packed.load(Ordering::SeqCst);
+        loop {
+            let odd_gen = ((cur >> 32).wrapping_add(1) | 1u64) & 0xffff_ffff;
+            let packed = (odd_gen << 32) | (cur & 0xffff_ffff);
+            match self.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                packed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
         SchemaHeaderWriteGuard {
             storage: self,
             _writing: writing,
@@ -391,14 +410,14 @@ impl Storage {
     /// [`SchemaHeaderWriteGuard`] is active (even generation).
     #[inline]
     pub(crate) fn sync_schema_cookie_from_db(&self) {
-        let latest = self.db.schema_cookie();
-        let mut cur = self.schema_cookie_packed.load(Ordering::Acquire);
+        let mut cur = self.schema_cookie_packed.load(Ordering::SeqCst);
         loop {
             let gen = cur >> 32;
             if (gen & 1) != 0 {
                 // `SchemaHeaderWriteGuard::drop` publishes the latest cookie atomically on drop.
                 return;
             }
+            let latest = self.db.schema_cookie();
             if (cur & 0xffff_ffff) == u64::from(latest) {
                 return;
             }
@@ -408,7 +427,7 @@ impl Storage {
                 cur,
                 next,
                 Ordering::SeqCst,
-                Ordering::Acquire,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => return,
                 Err(actual) => cur = actual,
@@ -419,11 +438,21 @@ impl Storage {
     /// Invalidates any cached schema cookie generation while refreshing the packed cookie.
     pub(crate) fn invalidate_schema_cookie(&self) {
         let _writing = self.header_writes.write();
-        let latest = self.db.schema_cookie();
-        let cur = self.schema_cookie_packed.load(Ordering::Acquire);
-        let next_gen = ((cur >> 32).wrapping_add(2) & !1u64) & 0xffff_ffff;
-        let next = (next_gen << 32) | u64::from(latest);
-        self.schema_cookie_packed.store(next, Ordering::SeqCst);
+        let mut cur = self.schema_cookie_packed.load(Ordering::SeqCst);
+        loop {
+            let latest = self.db.schema_cookie();
+            let next_gen = ((cur >> 32).wrapping_add(2) & !1u64) & 0xffff_ffff;
+            let next = (next_gen << 32) | u64::from(latest);
+            match self.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Lock-free committed `schema_cookie` read (single `Acquire` load, zero mutex acquisition —
@@ -452,20 +481,11 @@ impl Storage {
         u32::try_from(packed & 0xffff_ffff).ok()
     }
 
-    /// Refreshes the packed schema cookie if generation stayed at even `gen_before`.
+    /// Refreshes the packed schema cookie from authoritative storage if generation stayed even.
     #[inline]
-    pub(crate) fn cache_schema_cookie(&self, gen_before: u64, cookie: u32) {
+    pub(crate) fn cache_schema_cookie(&self, gen_before: u64, _cookie: u32) {
         if (gen_before & 1) == 0 {
-            let cur = self.schema_cookie_packed.load(Ordering::Acquire);
-            if (cur >> 32) == gen_before && (cur & 0xffff_ffff) != u64::from(cookie) {
-                let next = (gen_before << 32) | u64::from(cookie);
-                let _ = self.schema_cookie_packed.compare_exchange(
-                    cur,
-                    next,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
+            self.sync_schema_cookie_from_db();
         }
     }
 
@@ -719,7 +739,14 @@ impl Storage {
         self.db.v.clock.at_publish(f)
     }
 
-    /// Whether this storage already carries an authoritative `Op::Header` record.
+    /// Persisted completeness state of this storage's `Op::Header` metadata.
+    #[inline]
+    #[must_use]
+    pub fn header_authority(&self) -> super::durable::HeaderAuthority {
+        self.db.header_authority()
+    }
+
+    /// Whether this storage already carries a complete v2 `Op::Header` record.
     #[inline]
     #[must_use]
     pub fn has_authoritative_header(&self) -> bool {
@@ -12085,5 +12112,144 @@ mod tests {
         source.fail.store(false, Ordering::Release);
         sw.db.close_snapshot(old_snap);
         assert_eq!(sw.db.quiesce_escrow_tree(&mut d, tree).unwrap(), 1);
+    }
+
+    /// R2 Finding #2: `Storage::sync_schema_cookie_from_db`, `SchemaHeaderWriteGuard`, and
+    /// `invalidate_schema_cookie` never regress `Storage::schema_cookie()` backward under
+    /// concurrent monotonic header commits and lock-free readers.
+    #[test]
+    fn schema_cookie_publication_is_strictly_monotonic_under_concurrency() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        let storage = super::open(":memory:", true, None).unwrap();
+        let next_cookie = Arc::new(AtomicU32::new(1));
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+
+        let mut handles = Vec::new();
+        // 2 writers committing strictly increasing schema cookies without SchemaHeaderWriteGuard
+        // while racing `sync_schema_cookie_from_db`.
+        for _ in 0..2 {
+            let st = Arc::clone(&storage);
+            let next = Arc::clone(&next_cookie);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..80 {
+                    let c = next.fetch_add(1, Ordering::AcqRel);
+                    let mut d = super::Descender::new();
+                    loop {
+                        let mut txn = st.db.begin().unwrap();
+                        let cur = st.db.header_metadata().schema_cookie;
+                        let target = cur.max(c);
+                        st.db
+                            .set_header_delta(&mut txn, super::HeaderDelta::schema_cookie(target))
+                            .unwrap();
+                        match st.db.commit(txn, &mut d, st.db.lane(), false) {
+                            Ok(_) => {
+                                st.sync_schema_cookie_from_db();
+                                break;
+                            }
+                            Err(LimboError::WriteWriteConflict) => continue,
+                            Err(e) => panic!("unexpected header commit error: {e:?}"),
+                        }
+                    }
+                }
+            }));
+        }
+
+        // 1 thread toggling `SchemaHeaderWriteGuard` + `invalidate_schema_cookie` concurrently.
+        {
+            let st = Arc::clone(&storage);
+            let bar = Arc::clone(&barrier);
+            let done_flag = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut i = 0u32;
+                while !done_flag.load(Ordering::Acquire) {
+                    if i % 2 == 0 {
+                        let _guard = st.begin_schema_header_write();
+                        std::thread::yield_now();
+                    } else {
+                        st.invalidate_schema_cookie();
+                    }
+                    i = i.wrapping_add(1);
+                }
+            }));
+        }
+
+        // 1 thread hammering stale `sync_schema_cookie_from_db` + `cache_schema_cookie`.
+        {
+            let st = Arc::clone(&storage);
+            let bar = Arc::clone(&barrier);
+            let done_flag = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                while !done_flag.load(Ordering::Acquire) {
+                    st.sync_schema_cookie_from_db();
+                    st.cache_schema_cookie(0, 1);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+
+        // 2 lock-free readers verifying `Storage::schema_cookie()` never moves backward.
+        for _ in 0..2 {
+            let st = Arc::clone(&storage);
+            let bar = Arc::clone(&barrier);
+            let done_flag = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut highest_seen = 0u32;
+                while !done_flag.load(Ordering::Acquire) {
+                    let observed = st.schema_cookie();
+                    assert!(
+                        observed >= highest_seen,
+                        "Storage::schema_cookie regressed backward from {highest_seen} to {observed}"
+                    );
+                    highest_seen = observed;
+                }
+            }));
+        }
+
+        // Wait for the 2 committing writers first, then signal the auxiliary threads to stop.
+        let mut iter = handles.into_iter();
+        iter.next().unwrap().join().unwrap();
+        iter.next().unwrap().join().unwrap();
+        done.store(true, Ordering::Release);
+        for h in iter {
+            h.join().unwrap();
+        }
+        storage.sync_schema_cookie_from_db();
+        let final_db = storage.db.schema_cookie();
+        assert_eq!(storage.schema_cookie(), final_db);
+        assert!(final_db > 0);
+    }
+
+    /// R2 Finding #1: `db.collect()` preserves `HeaderHistory` for a pinned wait-free
+    /// `ReadOnlySnapGuard` (`with_read_only_snap`) while later header updates commit.
+    #[test]
+    fn collect_preserves_header_history_for_pinned_read_only_snap() {
+        let storage = super::open(":memory:", true, None).unwrap();
+        let reader = super::Switch::new(Arc::clone(&storage));
+        let mut d = super::Descender::new();
+
+        storage
+            .commit_header_delta(super::HeaderDelta::user_version(11))
+            .unwrap();
+        let observed_during_snap = reader
+            .with_read_only_snap(|_ts| {
+                assert_eq!(reader.effective_header().user_version, 11);
+                storage
+                    .commit_header_delta(super::HeaderDelta::user_version(22))
+                    .unwrap();
+                storage
+                    .commit_header_delta(super::HeaderDelta::user_version(33))
+                    .unwrap();
+                let _ = storage.db.collect(&mut d).unwrap();
+                Ok(reader.effective_header().user_version)
+            })
+            .unwrap();
+        assert_eq!(observed_during_snap, 11);
+        assert_eq!(storage.header_metadata().user_version, 33);
     }
 }

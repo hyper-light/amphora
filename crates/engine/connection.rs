@@ -1151,6 +1151,9 @@ pub struct Connection {
     /// Per-database schema cache (database_index -> schema)
     /// Loaded lazily to avoid copying all schemas on connection open
     pub(super) database_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
+    /// Attached database schemas frozen for the duration of `with_read_only_snap` /
+    /// `with_read_only_snap_at` so concurrent attached DDL cannot outrun pinned attached snapshots.
+    pub(super) pinned_attached_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
     /// Whether to automatically commit transaction
     pub(crate) auto_commit: AtomicBool,
     pub(super) transaction_state: AtomicTransactionState,
@@ -3836,40 +3839,100 @@ impl Connection {
     }
 
     /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned on this connection's
-    /// versioned storage (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.4`).
+    /// main and attached versioned storages (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.4`).
     ///
     /// Acquires zero `publish_gate.write()` locks: general SQL queries run inside `f` share the
-    /// pinned snapshot while writers hold `publish_gate.write()`, and any write attempt returns
-    /// [`LimboError::ReadOnly`].
+    /// pinned snapshots while writers hold `publish_gate.write()`, and any write, `ATTACH`, or
+    /// `DETACH` attempt returns [`LimboError::ReadOnly`].
     pub fn with_read_only_snap<T>(
         self: &Arc<Connection>,
         f: impl FnOnce(&Arc<Connection>) -> Result<T>,
     ) -> Result<T> {
-        let Some(switch) = self.versioned.as_ref() else {
-            return Err(LimboError::InvalidArgument(
-                "with_read_only_snap requires versioned storage".into(),
-            ));
-        };
-        let _guard = switch.enter_read_only_snap(None)?;
-        self.maybe_reparse_schema()?;
-        f(self)
+        self.with_read_only_snap_inner(None, f)
     }
 
-    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned at `>= min_ts`
-    /// with zero `publish_gate.write()` locks.
+    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned at `>= min_ts` on
+    /// main and pinned wait-free on every attached versioned database, with zero
+    /// `publish_gate.write()` locks.
     pub fn with_read_only_snap_at<T>(
         self: &Arc<Connection>,
         min_ts: crate::storage::versioned::version::Ts,
         f: impl FnOnce(&Arc<Connection>) -> Result<T>,
     ) -> Result<T> {
+        self.with_read_only_snap_inner(Some(min_ts), f)
+    }
+
+    fn with_read_only_snap_inner<T>(
+        self: &Arc<Connection>,
+        min_ts: Option<crate::storage::versioned::version::Ts>,
+        f: impl FnOnce(&Arc<Connection>) -> Result<T>,
+    ) -> Result<T> {
         let Some(switch) = self.versioned.as_ref() else {
             return Err(LimboError::InvalidArgument(
-                "with_read_only_snap_at requires versioned storage".into(),
+                if min_ts.is_some() {
+                    "with_read_only_snap_at requires versioned storage"
+                } else {
+                    "with_read_only_snap requires versioned storage"
+                }
+                .into(),
             ));
         };
-        let _guard = switch.enter_read_only_snap(Some(min_ts))?;
+        let _main_guard = switch.enter_read_only_snap(min_ts)?;
+        let attached: Vec<(usize, Arc<crate::storage::versioned::switch::Switch>)> =
+            if self.has_non_main_pagers.load(Ordering::Acquire) {
+                let mut list: Vec<_> = self
+                    .versioned_attached
+                    .read()
+                    .iter()
+                    .map(|(&db_id, s)| (db_id, Arc::clone(s)))
+                    .collect();
+                list.sort_unstable_by_key(|(db_id, _)| *db_id);
+                list
+            } else {
+                Vec::new()
+            };
+        let mut attached_guards = Vec::with_capacity(attached.len());
+        let mut pinned_schemas = if !attached.is_empty() {
+            self.database_schemas.read().clone()
+        } else {
+            HashMap::default()
+        };
+        if !attached.is_empty() {
+            let catalog = self.attached_databases.read();
+            for (db_id, attached_switch) in &attached {
+                let _schema_hold = attached_switch.storage().hold_schema();
+                attached_guards.push(attached_switch.enter_read_only_snap(None)?);
+                if let Some(entry) = catalog.index_to_data.get(db_id) {
+                    pinned_schemas.insert(*db_id, entry.db.schema.lock().clone());
+                }
+            }
+        }
+        struct PinnedAttachedSchemaGuard<'a> {
+            conn: &'a Connection,
+            active: bool,
+        }
+        impl Drop for PinnedAttachedSchemaGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.conn.pinned_attached_schemas.write().clear();
+                    self.conn.bump_prepare_context_generation();
+                }
+            }
+        }
+        let mut schema_guard = PinnedAttachedSchemaGuard {
+            conn: self,
+            active: false,
+        };
+        if !pinned_schemas.is_empty() {
+            *self.pinned_attached_schemas.write() = pinned_schemas;
+            self.bump_prepare_context_generation();
+            schema_guard.active = true;
+        }
         self.maybe_reparse_schema()?;
-        f(self)
+        let out = f(self);
+        drop(schema_guard);
+        drop(attached_guards);
+        out
     }
 
     /// Amphora: rebuild this writer's schema after importing unresolved-commit page images.
@@ -7381,6 +7444,13 @@ impl Connection {
                             LimboError::InternalError("Connection closed".to_string()).into()
                         );
                     }
+                    if self
+                        .versioned
+                        .as_ref()
+                        .is_some_and(|s| s.is_read_only_snap_pinned())
+                    {
+                        return Err(LimboError::ReadOnly.into());
+                    }
 
                     if self.is_attached(alias) {
                         return Err(LimboError::InvalidArgument(format!(
@@ -7599,6 +7669,13 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|s| s.is_read_only_snap_pinned())
+        {
+            return Err(LimboError::ReadOnly);
+        }
 
         // SQLite 3.54.1 (`detachFunc`) looks only among the open databases, which an unused
         // `temp` is not.
@@ -7734,6 +7811,20 @@ impl Connection {
         &self.database_schemas
     }
 
+    pub(crate) fn effective_database_schemas(&self) -> &RwLock<HashMap<usize, Arc<Schema>>> {
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|s| s.is_read_only_snap_pinned())
+            && self.has_non_main_pagers.load(Ordering::Acquire)
+            && !self.pinned_attached_schemas.read().is_empty()
+        {
+            &self.pinned_attached_schemas
+        } else {
+            &self.database_schemas
+        }
+    }
+
     fn cached_non_main_schema(&self, database_id: usize) -> Arc<Schema> {
         turso_assert_ne!(database_id, crate::MAIN_DB_ID);
         // TEMP is the sole source-of-truth path: writes go directly to
@@ -7747,6 +7838,20 @@ impl Connection {
                 .as_ref()
                 .map(|temp_db| temp_db.db.schema.lock().clone())
                 .unwrap_or_else(|| self.empty_temp_schema());
+        }
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|s| s.is_read_only_snap_pinned())
+        {
+            if let Some(schema) = self
+                .pinned_attached_schemas
+                .read()
+                .get(&database_id)
+                .cloned()
+            {
+                return schema;
+            }
         }
         if let Some(schema) = self.database_schemas.read().get(&database_id).cloned() {
             return schema;

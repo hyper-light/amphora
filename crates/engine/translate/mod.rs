@@ -120,7 +120,7 @@ pub fn translate(
     program.prologue();
     let mut resolver = Resolver::new(
         schema,
-        connection.database_schemas(),
+        connection.effective_database_schemas(),
         &connection.temp.database,
         connection.attached_databases(),
         syms,
@@ -368,7 +368,7 @@ pub(crate) fn translate_index_backfill(
     program.prologue();
     let resolver = Resolver::new(
         schema,
-        connection.database_schemas(),
+        connection.effective_database_schemas(),
         &connection.temp.database,
         connection.attached_databases(),
         syms,
