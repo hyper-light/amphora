@@ -18,7 +18,7 @@
 //!
 //! `cargo run --release -p amphora --example sqlite_official_runner -- --amphora-bin <amphora>
 //! --data <empty folder> --transport tcp|uds|embedded --suite kvtest|threadtest3|speedtest1
-//! [--seed 20261204]
+//! [--sqlite-engine versioned|store] [--seed 20261204]
 //! [--kv-count N --kv-blob-bytes N --kv-ops N] [--threads N --thread-ops N --thread-rows N]
 //! [--script <speedtest1 statements, NUL-separated>]`
 #![cfg_attr(
@@ -51,7 +51,8 @@ use amphora_engine_parser::parser::Parser;
 use anyhow::{Context as _, anyhow, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use wire::{
-    Client, Server, SplitMix64, Transport, json_string, keyset, rows_per_answer, statement,
+    Client, Server, SplitMix64, SqliteEngine, Transport, json_string, keyset, rows_per_answer,
+    statement,
 };
 
 /// kvtest's blob: this pattern repeated to its length (workload_runner.py's `payload_unit`).
@@ -828,6 +829,7 @@ fn run(args: &[String]) -> anyhow::Result<String> {
                     | "--data"
                     | "--transport"
                     | "--suite"
+                    | "--sqlite-engine"
                     | "--seed"
                     | "--kv-count"
                     | "--kv-blob-bytes"
@@ -878,7 +880,18 @@ fn run(args: &[String]) -> anyhow::Result<String> {
         };
     }
     let transport = Transport::parse(get("--transport")?)?;
-    let server = Server::start(Path::new(get("--amphora-bin")?), Path::new(get("--data")?))?;
+    let engine = SqliteEngine::parse(
+        flags
+            .get("--sqlite-engine")
+            .copied()
+            .unwrap_or(SqliteEngine::Versioned.name()),
+    )?;
+    let server = Server::start_with(
+        Path::new(get("--amphora-bin")?),
+        Path::new(get("--data")?),
+        engine,
+        transport == Transport::Uds,
+    )?;
     match suite {
         Suite::Kvtest => kvtest(&server, transport, &kv()?),
         Suite::Threadtest3 => threadtest3(
@@ -969,5 +982,76 @@ mod tests {
         for sql in ["SELEC 1;", "-- only a comment", "SELECT 1; SELECT 2;"] {
             assert!(control(sql).is_err(), "{sql:?}");
         }
+    }
+
+    /// BUG-CP25-2a: CLI parsing defaults to `--sqlite-engine versioned`, accepts explicit
+    /// `versioned` or `store`, and rejects unknown engine names.
+    #[test]
+    fn sqlite_engine_defaults_to_versioned_and_validates_explicit_values() {
+        let mk = |extra: &[&str]| {
+            let mut a = vec!["--amphora-bin", "a", "--data", "d", "--ops", "1"];
+            a.extend_from_slice(extra);
+            a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let (_, default_engine) = wire::parse_cli_args(&mk(&[])).unwrap();
+        assert_eq!(default_engine, SqliteEngine::Versioned);
+        let (_, explicit_versioned) =
+            wire::parse_cli_args(&mk(&["--sqlite-engine", "versioned"])).unwrap();
+        assert_eq!(explicit_versioned, SqliteEngine::Versioned);
+        let (_, explicit_store) = wire::parse_cli_args(&mk(&["--sqlite-engine", "store"])).unwrap();
+        assert_eq!(explicit_store, SqliteEngine::Store);
+        assert!(wire::parse_cli_args(&mk(&["--sqlite-engine", "bogus"])).is_err());
+    }
+
+    /// BUG-CP25-2b: OS `AF_UNIX` `sun_path` capacity is derived dynamically from `socket2` with
+    /// zero hardcoded magic numbers, and `Server::start_with` refuses over-long UDS paths before
+    /// spawning while naming both actual byte length and the OS limit.
+    #[test]
+    fn uds_sun_path_limit_is_derived_from_os_and_checked_before_spawn() {
+        let limit = wire::max_local_socket_path_bytes();
+        assert!(limit > 0);
+        let fits = "a".repeat(limit);
+        let too_long = "a".repeat(limit + 1);
+        assert!(socket2::SockAddr::unix(Path::new(&fits)).is_ok());
+        assert!(socket2::SockAddr::unix(Path::new(&too_long)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let pad_len = limit.saturating_add(16);
+        let deep = dir.path().join("x".repeat(pad_len));
+        let err = Server::start_with(
+            Path::new("nonexistent-amphora"),
+            &deep,
+            SqliteEngine::Versioned,
+            true,
+        )
+        .err()
+        .expect("over-long UDS path must be refused before spawn");
+        let msg = format!("{err:#}");
+        let expected_actual = deep
+            .join("amphora.sock")
+            .as_os_str()
+            .as_encoded_bytes()
+            .len();
+        assert!(
+            msg.contains(&expected_actual.to_string()) && msg.contains(&limit.to_string()),
+            "error must report actual ({expected_actual}) and OS limit ({limit}): {msg}"
+        );
+    }
+
+    /// BUG-CP25-2b: `read_log_tail` returns the trailing lines of `server.log` bounded to the
+    /// diagnostic line window and returns empty string if the file does not exist.
+    #[test]
+    fn read_log_tail_returns_bounded_trailing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(wire::read_log_tail(&dir.path().join("missing.log")), "");
+
+        let log = dir.path().join("server.log");
+        let content: String = (1..=40).map(|i| format!("line-{i:02}\n")).collect();
+        std::fs::write(&log, content).unwrap();
+        let tail = wire::read_log_tail(&log);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), 24);
+        assert_eq!(lines.first().copied(), Some("line-17"));
+        assert_eq!(lines.last().copied(), Some("line-40"));
     }
 }

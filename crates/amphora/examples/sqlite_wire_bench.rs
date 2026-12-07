@@ -13,10 +13,10 @@
 //! `cargo run --release -p amphora --example sqlite_wire_bench -- --amphora-bin <amphora>
 //! --data <empty folder> (--duration-s S | --ops N) [--clients 1,8,32,64] [--scale 1]
 //! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v4]
-//! [--pipeline 1] [--seed 1]`
+//! [--pipeline 1] [--sqlite-engine versioned|store] [--seed 1]`
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead as _, BufReader, Read, Write};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead as _, BufReader, Read, Seek as _, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -78,6 +78,30 @@ impl Transport {
             "tcp" => Ok(Self::Tcp),
             "uds" => Ok(Self::Uds),
             other => bail!("unknown transport {other:?}: expected tcp or uds"),
+        }
+    }
+}
+
+/// Which SQLite storage engine `amphora start` serves (`--sqlite-engine`, default `versioned`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteEngine {
+    Versioned,
+    Store,
+}
+
+impl SqliteEngine {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Versioned => "versioned",
+            Self::Store => "store",
+        }
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        match text {
+            "versioned" => Ok(Self::Versioned),
+            "store" => Ok(Self::Store),
+            other => bail!("unknown --sqlite-engine {other:?}: expected versioned or store"),
         }
     }
 }
@@ -396,16 +420,77 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Standard VT100/POSIX terminal height (`LINES=24`, IEEE Std 1003.1): bounds diagnostic
+/// `server.log` excerpts echoed on startup failure.
+const LOG_TAIL_LINES: usize = 24;
+
+/// Maximum byte length of a local (`AF_UNIX`) socket path on this OS, derived directly from the
+/// OS's `sockaddr_un.sun_path` capacity via [`socket2::SockAddr::unix`].
+pub fn max_local_socket_path_bytes() -> usize {
+    let mut lo = 0usize;
+    let mut hi = std::mem::size_of::<socket2::SockAddrStorage>();
+    let probe = vec![b'a'; hi];
+    let probe = std::str::from_utf8(&probe).unwrap_or("");
+    while lo < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo).div_ceil(2));
+        if probe
+            .get(..mid)
+            .is_some_and(|s| socket2::SockAddr::unix(Path::new(s)).is_ok())
+        {
+            lo = mid;
+        } else {
+            hi = mid.saturating_sub(1);
+        }
+    }
+    lo
+}
+
+/// Reads the trailing diagnostic lines of `log` (bounded to [`amphora_api::VALUE_MAX`] bytes and
+/// [`LOG_TAIL_LINES`] lines) so child startup errors are immediately visible.
+pub fn read_log_tail(log: &Path) -> String {
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return String::new();
+    };
+    let max_bytes = u64::try_from(amphora_api::VALUE_MAX).unwrap_or(u64::MAX);
+    if let Ok(meta) = file.metadata() {
+        let len = meta.len();
+        if len > max_bytes {
+            let _ = file.seek(SeekFrom::Start(len.saturating_sub(max_bytes)));
+        }
+    }
+    let mut raw = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut raw).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut tail = VecDeque::with_capacity(LOG_TAIL_LINES);
+    for line in text.lines() {
+        if tail.len() == LOG_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+    let mut out = String::new();
+    for (idx, line) in tail.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// A spawned `amphora start`, killed when dropped. Started with the PostgreSQL listener off, the
-/// native `Q` listener and the metrics endpoint on ephemeral loopback ports, and the local socket
-/// in its data folder.
+/// native `Q` listener and the metrics endpoint on ephemeral loopback ports, and an optional local
+/// owner socket in its data folder (disabled with `--local off` when only TCP is used).
 pub struct Server {
     child: ChildGuard,
     bin: PathBuf,
     data: PathBuf,
+    engine: SqliteEngine,
     native: SocketAddr,
     metrics: SocketAddr,
-    local: PathBuf,
+    local: Option<PathBuf>,
     keys: Keys,
     deadline: Duration,
 }
@@ -493,27 +578,56 @@ fn copy_stderr(stderr: impl Read, log: &Path, ready: &mpsc::SyncSender<String>) 
 
 impl Server {
     pub fn start(bin: &Path, data: &Path) -> anyhow::Result<Self> {
+        Self::start_with(bin, data, SqliteEngine::Versioned, true)
+    }
+
+    pub fn start_with(
+        bin: &Path,
+        data: &Path,
+        engine: SqliteEngine,
+        local_socket: bool,
+    ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data)
             .with_context(|| format!("creating the data folder {}", data.display()))?;
         // The client waits on a request as long as the server's own default deadline does.
         let deadline = ServerSpec::local(data.to_path_buf()).deadline;
-        let local = data.join("amphora.sock");
+        let local = if local_socket {
+            let local_path = data.join("amphora.sock");
+            if socket2::SockAddr::unix(&local_path).is_err() {
+                let limit = max_local_socket_path_bytes();
+                let actual = local_path.as_os_str().as_encoded_bytes().len();
+                bail!(
+                    "local socket path {} is {actual} bytes, exceeding this OS's AF_UNIX \
+                     sun_path limit of {limit} bytes; use a shorter --data path or --transport tcp",
+                    local_path.display()
+                );
+            }
+            Some(local_path)
+        } else {
+            None
+        };
+        let mut cmd = Command::new(bin);
+        cmd.arg("start").arg("--data").arg(data).args([
+            "--sqlite-engine",
+            engine.name(),
+            "--pg",
+            "off",
+            "--listen",
+            "127.0.0.1:0",
+            "--metrics",
+            "127.0.0.1:0",
+            "--local",
+        ]);
+        match &local {
+            Some(local_path) => {
+                cmd.arg(local_path);
+            }
+            None => {
+                cmd.arg("off");
+            }
+        }
         let mut child = ChildGuard(Some(
-            Command::new(bin)
-                .arg("start")
-                .arg("--data")
-                .arg(data)
-                .args([
-                    "--pg",
-                    "off",
-                    "--listen",
-                    "127.0.0.1:0",
-                    "--metrics",
-                    "127.0.0.1:0",
-                    "--local",
-                ])
-                .arg(&local)
-                .stdin(Stdio::null())
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -527,18 +641,28 @@ impl Server {
         let log = data.join("server.log");
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let log_for_copy = log.clone();
-        std::thread::Builder::new()
+        let copy_handle = std::thread::Builder::new()
             .name("amphora-stderr".to_owned())
             .spawn(move || copy_stderr(stderr, &log_for_copy, &ready_tx))
             .context("spawning the server's stderr copier")?;
-        let line = ready_rx
-            .recv_timeout(deadline.max(READY_BUDGET))
-            .map_err(|why| {
-                anyhow!(
-                    "the server never said it was serving ({why}); its log: {}",
+        let line = match ready_rx.recv_timeout(deadline.max(READY_BUDGET)) {
+            Ok(line) => line,
+            Err(why) => {
+                let _ = child.kill();
+                let _ = copy_handle.join();
+                let tail = read_log_tail(&log);
+                if tail.is_empty() {
+                    bail!(
+                        "the server never said it was serving ({why}); its log {} is empty",
+                        log.display()
+                    );
+                }
+                bail!(
+                    "the server never said it was serving ({why}); tail of {}:\n{tail}",
                     log.display()
-                )
-            })?;
+                );
+            }
+        };
         let (mut native, mut metrics) = (None, None);
         for field in line.split_whitespace() {
             if let Some(addr) = field.strip_prefix("native=") {
@@ -559,6 +683,7 @@ impl Server {
             child,
             bin: bin.to_path_buf(),
             data: data.to_path_buf(),
+            engine,
             native,
             metrics,
             local,
@@ -573,8 +698,14 @@ impl Server {
                 SqlClient::connect(&self.native.to_string(), &self.keys, self.deadline)
                     .map(|c| Client::Tcp(Box::new(c)))
             }
-            Transport::Uds => LocalOwnerClient::connect(&self.local, self.deadline)
-                .map(|c| Client::Uds(Box::new(c))),
+            Transport::Uds => {
+                let local = self.local.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "the server was started with --local off; local UDS transport is disabled"
+                    )
+                })?;
+                LocalOwnerClient::connect(local, self.deadline).map(|c| Client::Uds(Box::new(c)))
+            }
         }
     }
 
@@ -606,7 +737,7 @@ impl Server {
     /// again on the same files: what was acknowledged before the kill must still be there.
     pub fn kill_and_restart(mut self) -> anyhow::Result<Self> {
         self.child.kill()?;
-        Self::start(&self.bin, &self.data)
+        Self::start_with(&self.bin, &self.data, self.engine, self.local.is_some())
     }
 }
 
@@ -1494,6 +1625,10 @@ fn list<T>(text: &str, parse: impl Fn(&str) -> anyhow::Result<T>) -> anyhow::Res
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
+    parse_cli_args(args).map(|(config, _)| config)
+}
+
+pub fn parse_cli_args(args: &[String]) -> anyhow::Result<(Config, SqliteEngine)> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -1511,6 +1646,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
                     | "--workloads"
                     | "--protocol"
                     | "--pipeline"
+                    | "--sqlite-engine"
                     | "--seed"
             ),
             "unknown argument {name:?}"
@@ -1527,6 +1663,12 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .copied()
             .ok_or_else(|| anyhow!("{name} is required"))
     };
+    let engine = SqliteEngine::parse(
+        flags
+            .get("--sqlite-engine")
+            .copied()
+            .unwrap_or(SqliteEngine::Versioned.name()),
+    )?;
     let protocol = flags.get("--protocol").copied().unwrap_or("v4");
     ensure!(
         protocol == "v4",
@@ -1562,38 +1704,41 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             Ok(n)
         },
     )?;
-    Ok(Config {
-        amphora_bin: PathBuf::from(required("--amphora-bin")?),
-        data: PathBuf::from(required("--data")?),
-        clients,
-        scale: Scale::new(
-            flags
-                .get("--scale")
+    Ok((
+        Config {
+            amphora_bin: PathBuf::from(required("--amphora-bin")?),
+            data: PathBuf::from(required("--data")?),
+            clients,
+            scale: Scale::new(
+                flags
+                    .get("--scale")
+                    .copied()
+                    .unwrap_or("1")
+                    .parse()
+                    .context("--scale")?,
+            )?,
+            stop,
+            transports: list(
+                flags.get("--transport").copied().unwrap_or("tcp,uds"),
+                Transport::parse,
+            )?,
+            workloads: list(
+                flags
+                    .get("--workloads")
+                    .copied()
+                    .unwrap_or("select_only,simple_update,tpcb"),
+                Workload::parse,
+            )?,
+            pipeline,
+            seed: flags
+                .get("--seed")
                 .copied()
                 .unwrap_or("1")
                 .parse()
-                .context("--scale")?,
-        )?,
-        stop,
-        transports: list(
-            flags.get("--transport").copied().unwrap_or("tcp,uds"),
-            Transport::parse,
-        )?,
-        workloads: list(
-            flags
-                .get("--workloads")
-                .copied()
-                .unwrap_or("select_only,simple_update,tpcb"),
-            Workload::parse,
-        )?,
-        pipeline,
-        seed: flags
-            .get("--seed")
-            .copied()
-            .unwrap_or("1")
-            .parse()
-            .context("--seed")?,
-    })
+                .context("--seed")?,
+        },
+        engine,
+    ))
 }
 
 /// The ledger checked against the database while the server ran, and again after it was killed
@@ -1723,12 +1868,21 @@ pub fn markdown(report: &Report) -> String {
 /// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
 /// to `jsonl` as it ends.
 pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
+    run_with_engine(config, SqliteEngine::Versioned, jsonl)
+}
+
+pub fn run_with_engine(
+    config: &Config,
+    engine: SqliteEngine,
+    jsonl: &mut impl Write,
+) -> anyhow::Result<Report> {
     let admin_transport = config
         .transports
         .first()
         .copied()
         .ok_or_else(|| anyhow!("no transport to run"))?;
-    let server = Server::start(&config.amphora_bin, &config.data)?;
+    let need_local = config.transports.contains(&Transport::Uds);
+    let server = Server::start_with(&config.amphora_bin, &config.data, engine, need_local)?;
     init(&mut server.connect(admin_transport)?, config.scale)?;
     let mut ledger = Ledger::default();
     let mut runs = Vec::new();
@@ -1778,8 +1932,10 @@ pub fn main() -> ExitCode {
         .collect();
     let outcome = args
         .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| parse_args(&args))
-        .and_then(|config| run(&config, &mut std::io::stdout().lock()));
+        .and_then(|args| parse_cli_args(&args))
+        .and_then(|(config, engine)| {
+            run_with_engine(&config, engine, &mut std::io::stdout().lock())
+        });
     let mut stderr = std::io::stderr().lock();
     match outcome {
         Ok(report) => {
