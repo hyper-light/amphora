@@ -33,9 +33,415 @@ use crate::storage::versioned::durable::Database as VDatabase;
 use crate::storage::versioned::switch::tree_of;
 use crate::storage::versioned::version::Snapshot;
 use crate::sync::Arc;
-use crate::types::{IOResult, ImmutableRecordRef, SeekKey, SeekOp, SeekResult, Value};
+use crate::types::{
+    AsValueRef, IOResult, ImmutableRecordRef, KeyInfo, SeekKey, SeekOp, SeekResult, Value,
+};
 use crate::util::IOExt;
-use crate::vdbe::insn::MorselOuter;
+use crate::vdbe::insn::{Insn, MorselOuter};
+
+/// Process-wide monotonic telemetry proving parallel bounded Top-N heaps executed across workers
+/// (read as `after - before` in tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopNStats {
+    /// Parallel Top-N queries where at least 2 workers ran bounded worker-local max-heaps.
+    pub parallel_runs: u64,
+    /// Total worker-local bounded Top-N heaps created.
+    pub worker_heaps: u64,
+    /// Total rows pruned at O(1) peek comparison without cloning or charging memory.
+    pub rows_pruned: u64,
+    /// Total surviving candidates merged across workers (`<= workers * (limit + offset)`).
+    pub candidates_merged: u64,
+}
+
+static TOP_N_PARALLEL_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOP_N_WORKER_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOP_N_ROWS_PRUNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TOP_N_CANDIDATES_MERGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of monotonic parallel Top-N heap telemetry.
+pub fn top_n_stats() -> TopNStats {
+    TopNStats {
+        parallel_runs: TOP_N_PARALLEL_RUNS.load(std::sync::atomic::Ordering::Relaxed),
+        worker_heaps: TOP_N_WORKER_HEAPS.load(std::sync::atomic::Ordering::Relaxed),
+        rows_pruned: TOP_N_ROWS_PRUNED.load(std::sync::atomic::Ordering::Relaxed),
+        candidates_merged: TOP_N_CANDIDATES_MERGED.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Extracted `ORDER BY` sort keys (with explicit `NullsOrder`) and optional bounded `limit + offset`
+/// Top-N capacity for a morsel rows pipeline.
+#[derive(Clone, Debug, Default)]
+struct OrderSpec {
+    keys: Vec<(usize, KeyInfo)>,
+    top_n: Option<usize>,
+}
+
+fn build_order_spec(
+    program: &crate::vdbe::Program,
+    body: &crate::vdbe::insn::MorselBody,
+    registers: &[(usize, Value)],
+    order: &[(usize, bool)],
+    explicit_want: Option<usize>,
+) -> OrderSpec {
+    if order.is_empty() {
+        return OrderSpec::default();
+    }
+    let reg_i64 = |reg: usize| -> Option<i64> {
+        registers.iter().find_map(|(at, val)| {
+            if *at == reg {
+                match val {
+                    Value::Numeric(crate::numeric::Numeric::Integer(v)) => Some(*v),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    let mut keys: Vec<(usize, KeyInfo)> = Vec::new();
+    let mut extracted_top_n: Option<usize> = None;
+    for (pc, (insn, _)) in program.insns.iter().enumerate() {
+        let Insn::MorselAggregate { data } = insn else {
+            continue;
+        };
+        if !data.body.as_deref().is_some_and(|b| b.start == body.start) {
+            continue;
+        }
+        if data.group_order.len() == order.len() {
+            for ((col, _), info) in order.iter().zip(data.group_order.iter()) {
+                keys.push((*col, *info));
+            }
+        }
+        let mut offset = 0i64;
+        let mut limit: Option<i64> = None;
+        let start = pc.saturating_add(1);
+        let end = start.saturating_add(16).min(program.insns.len());
+        if let Some(window) = program.insns.get(start..end) {
+            for (next_insn, _) in window {
+                match next_insn {
+                    Insn::IfPos { reg, .. } => {
+                        if let Some(v) = reg_i64(*reg) {
+                            offset = v.max(0);
+                        }
+                    }
+                    Insn::DecrJumpZero { reg, .. } => {
+                        if let Some(v) = reg_i64(*reg) {
+                            if v > 0 {
+                                limit = Some(v);
+                            }
+                        }
+                    }
+                    Insn::Goto { .. } | Insn::MorselAggregate { .. } => break,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(lim) = limit {
+            extracted_top_n = usize::try_from(lim.saturating_add(offset)).ok();
+        }
+        break;
+    }
+    if keys.is_empty() {
+        for &(col, desc) in order {
+            keys.push((
+                col,
+                KeyInfo {
+                    sort_order: if desc {
+                        amphora_engine_parser::ast::SortOrder::Desc
+                    } else {
+                        amphora_engine_parser::ast::SortOrder::Asc
+                    },
+                    collation: crate::translate::collate::CollationSeq::Binary,
+                    nulls_order: None,
+                },
+            ));
+        }
+    }
+    OrderSpec {
+        keys,
+        top_n: explicit_want.or(extracted_top_n),
+    }
+}
+
+fn compare_row_with_keys(
+    keys: &[(usize, KeyInfo)],
+    a: &[Value],
+    b: &[Value],
+) -> std::cmp::Ordering {
+    for (at, info) in keys {
+        let ord = match (a.get(*at), b.get(*at)) {
+            (Some(x), Some(y)) => {
+                crate::types::cmp_in_column(&x.as_value_ref(), &y.as_value_ref(), info)
+            }
+            _ => std::cmp::Ordering::Equal,
+        };
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn row_charge_bytes(out: &[Value]) -> usize {
+    out.iter().fold(
+        std::mem::size_of::<Value>().saturating_mul(out.len()),
+        |sum, value| {
+            sum.saturating_add(match value {
+                Value::Text(text) => text.as_str().len(),
+                Value::Blob(blob) => blob.len(),
+                _ => 0,
+            })
+        },
+    )
+}
+
+#[derive(Debug)]
+struct TopNEntry {
+    /// Deterministic tie-breaker matching serial VDBE arrival order (`(phase, primary, secondary)`).
+    tie: (usize, usize, usize),
+    row: Vec<Value>,
+    bytes: usize,
+}
+
+fn top_n_cmp(keys: &[(usize, KeyInfo)], a: &TopNEntry, b: &TopNEntry) -> std::cmp::Ordering {
+    compare_row_with_keys(keys, &a.row, &b.row).then_with(|| a.tie.cmp(&b.tie))
+}
+
+/// Per-worker bounded binary max-heap keeping at most `limit` best rows (`ORDER BY ... LIMIT k
+/// [OFFSET m]`), charged to [`MemoryBudget`] with immediate refund on eviction and refusal.
+#[derive(Debug, Default)]
+pub struct TopNHeap {
+    limit: usize,
+    entries: Vec<TopNEntry>,
+    charged: usize,
+    pruned: u64,
+    active: bool,
+}
+
+impl TopNHeap {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: Vec::new(),
+            charged: 0,
+            pruned: 0,
+            active: true,
+        }
+    }
+
+    pub fn binary_key(desc: bool) -> KeyInfo {
+        KeyInfo {
+            sort_order: if desc {
+                amphora_engine_parser::ast::SortOrder::Desc
+            } else {
+                amphora_engine_parser::ast::SortOrder::Asc
+            },
+            collation: crate::translate::collate::CollationSeq::Binary,
+            nulls_order: None,
+        }
+    }
+
+    pub fn charged(&self) -> usize {
+        self.charged
+    }
+
+    pub fn refund(self, budget: &MemoryBudget) {
+        budget.release(self.charged);
+    }
+
+    fn sift_up(&mut self, keys: &[(usize, KeyInfo)], mut idx: usize) {
+        while idx > 0 {
+            let parent = idx.saturating_sub(1) / 2;
+            let swap = match (self.entries.get(idx), self.entries.get(parent)) {
+                (Some(child), Some(par)) => {
+                    top_n_cmp(keys, child, par) == std::cmp::Ordering::Greater
+                }
+                _ => false,
+            };
+            if !swap {
+                break;
+            }
+            self.entries.swap(idx, parent);
+            idx = parent;
+        }
+    }
+
+    fn sift_down(&mut self, keys: &[(usize, KeyInfo)], mut idx: usize) {
+        let len = self.entries.len();
+        loop {
+            let left = idx.saturating_mul(2).saturating_add(1);
+            let right = left.saturating_add(1);
+            let mut largest = idx;
+            if left < len {
+                if let (Some(l), Some(cur)) = (self.entries.get(left), self.entries.get(largest)) {
+                    if top_n_cmp(keys, l, cur) == std::cmp::Ordering::Greater {
+                        largest = left;
+                    }
+                }
+            }
+            if right < len {
+                if let (Some(r), Some(cur)) = (self.entries.get(right), self.entries.get(largest)) {
+                    if top_n_cmp(keys, r, cur) == std::cmp::Ordering::Greater {
+                        largest = right;
+                    }
+                }
+            }
+            if largest == idx {
+                break;
+            }
+            self.entries.swap(idx, largest);
+            idx = largest;
+        }
+    }
+
+    /// Offers `out` at deterministic position `tie` to this bounded max-heap. When the heap is
+    /// full and `out` does not strictly beat the current worst entry, prunes in O(1) with zero
+    /// allocations.
+    pub fn offer(
+        &mut self,
+        keys: &[(usize, KeyInfo)],
+        out: &[Value],
+        tie: (usize, usize, usize),
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        if self.limit == 0 {
+            return Ok(());
+        }
+        if self.entries.len() < self.limit {
+            let bytes = std::mem::size_of::<TopNEntry>().saturating_add(row_charge_bytes(out));
+            budget.charge(bytes)?;
+            let mut row = Vec::new();
+            if let Err(err) = self
+                .entries
+                .try_reserve(1)
+                .and_then(|()| row.try_reserve_exact(out.len()))
+            {
+                budget.release(bytes);
+                return Err(err.into());
+            }
+            row.extend(out.iter().cloned());
+            self.entries.push(TopNEntry { tie, row, bytes });
+            self.charged = self.charged.saturating_add(bytes);
+            let last = self.entries.len().saturating_sub(1);
+            self.sift_up(keys, last);
+            return Ok(());
+        }
+        let Some(worst) = self.entries.first() else {
+            return Ok(());
+        };
+        let ord = compare_row_with_keys(keys, out, &worst.row).then_with(|| tie.cmp(&worst.tie));
+        if ord != std::cmp::Ordering::Less {
+            self.pruned = self.pruned.saturating_add(1);
+            return Ok(());
+        }
+        let old_bytes = worst.bytes;
+        let new_bytes = std::mem::size_of::<TopNEntry>().saturating_add(row_charge_bytes(out));
+        let extra = new_bytes.saturating_sub(old_bytes);
+        if extra > 0 {
+            budget.charge(extra)?;
+        }
+        let mut row = Vec::new();
+        if let Err(err) = row.try_reserve_exact(out.len()) {
+            if extra > 0 {
+                budget.release(extra);
+            }
+            return Err(err.into());
+        }
+        row.extend(out.iter().cloned());
+        if let Some(root) = self.entries.first_mut() {
+            *root = TopNEntry {
+                tie,
+                row,
+                bytes: new_bytes,
+            };
+        }
+        let freed = old_bytes.saturating_sub(new_bytes);
+        if freed > 0 {
+            budget.release(freed);
+        }
+        self.charged = self
+            .charged
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
+        self.sift_down(keys, 0);
+        Ok(())
+    }
+
+    /// Merges multiple worker Top-N heaps into one sorted top-`limit` heap, recording non-vacuous
+    /// [`TopNStats`] and refunding evicted candidates immediately to `budget`.
+    pub fn merge_all(
+        heaps: Vec<TopNHeap>,
+        keys: &[(usize, KeyInfo)],
+        limit: usize,
+        budget: &MemoryBudget,
+    ) -> Result<TopNHeap, MorselError> {
+        let mut active_heaps = 0u64;
+        let mut total_pruned = 0u64;
+        let mut total_candidates = 0usize;
+        let mut total_charged = 0usize;
+        for h in &heaps {
+            if h.active {
+                active_heaps = active_heaps.saturating_add(1);
+            }
+            total_pruned = total_pruned.saturating_add(h.pruned);
+            total_candidates = total_candidates.saturating_add(h.entries.len());
+            total_charged = total_charged.saturating_add(h.charged);
+        }
+        let mut all = Vec::new();
+        if let Err(err) = all.try_reserve_exact(total_candidates) {
+            for h in heaps {
+                h.refund(budget);
+            }
+            return Err(err.into());
+        }
+        for h in heaps {
+            all.extend(h.entries);
+        }
+        all.sort_by(|a, b| top_n_cmp(keys, a, b));
+        let mut kept_charged = total_charged;
+        if all.len() > limit {
+            let mut dropped_bytes = 0usize;
+            for evicted in all.drain(limit..) {
+                dropped_bytes = dropped_bytes.saturating_add(evicted.bytes);
+            }
+            budget.release(dropped_bytes);
+            kept_charged = kept_charged.saturating_sub(dropped_bytes);
+        }
+        if active_heaps >= 2 {
+            TOP_N_PARALLEL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if active_heaps > 0 {
+            TOP_N_WORKER_HEAPS.fetch_add(active_heaps, std::sync::atomic::Ordering::Relaxed);
+        }
+        if total_pruned > 0 {
+            TOP_N_ROWS_PRUNED.fetch_add(total_pruned, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cand_u64 = u64::try_from(total_candidates).unwrap_or(u64::MAX);
+        if cand_u64 > 0 {
+            TOP_N_CANDIDATES_MERGED.fetch_add(cand_u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(TopNHeap {
+            limit,
+            entries: all,
+            charged: kept_charged,
+            pruned: total_pruned,
+            active: active_heaps > 0,
+        })
+    }
+
+    pub fn into_sorted_rows(
+        mut self,
+        keys: &[(usize, KeyInfo)],
+    ) -> Result<Vec<Vec<Value>>, MorselError> {
+        self.entries.sort_by(|a, b| top_n_cmp(keys, a, b));
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.entries.len())?;
+        for entry in self.entries {
+            out.push(entry.row);
+        }
+        Ok(out)
+    }
+}
 
 fn storage(error: crate::LimboError) -> MorselError {
     MorselError::Storage(Box::new(error))
@@ -486,6 +892,14 @@ impl Pipeline for TableAggregate<'_> {
         self.shape.empty()
     }
 
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        self.shape.empty_for_workers(workers, budget)
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.shape.configure_partial(partial, workers, budget);
+    }
+
     fn run(
         &self,
         leaves: Range<usize>,
@@ -509,6 +923,19 @@ impl Pipeline for TableAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
         self.shape.merge(into, from, budget)
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        self.shape.combine_partials(partials, workers, budget)
     }
 }
 
@@ -546,7 +973,7 @@ impl TableAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute(self, mode, costs, budget)?;
-        Ok((self.shape.finish(partial)?, stats))
+        Ok((self.shape.finish_unordered(partial)?, stats))
     }
 
     /// The answer at a stated degree, its morsels counted in leaf pages.
@@ -556,7 +983,7 @@ impl TableAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute_at(self, 0, degree, None, budget)?;
-        Ok((self.shape.finish(partial)?, stats))
+        Ok((self.shape.finish_unordered(partial)?, stats))
     }
 }
 
@@ -591,6 +1018,18 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
             aggregate: self.shape.empty(),
             driver: None,
         }
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        JitMorselPartial {
+            aggregate: self.shape.empty_for_workers(workers, budget),
+            driver: None,
+        }
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.shape
+            .configure_partial(&mut partial.aggregate, workers, budget);
     }
 
     fn run(
@@ -643,6 +1082,33 @@ impl<'a> Pipeline for JitTableAggregate<'a> {
         self.shape
             .merge(&mut into.aggregate, from.aggregate, budget)
     }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.aggregate.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let mut aggs = Vec::new();
+        if let Err(err) = aggs.try_reserve_exact(partials.len()) {
+            for p in partials {
+                p.aggregate.refund(budget);
+            }
+            return Err(err.into());
+        }
+        for p in partials {
+            aggs.push(p.aggregate);
+        }
+        let aggregate = self.shape.combine_partials(aggs, workers, budget)?;
+        Ok(JitMorselPartial {
+            aggregate,
+            driver: None,
+        })
+    }
 }
 
 impl JitTableAggregate<'_> {
@@ -654,7 +1120,7 @@ impl JitTableAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute(self, mode, costs, budget)?;
-        Ok((self.shape.finish(partial.aggregate)?, stats))
+        Ok((self.shape.finish_unordered(partial.aggregate)?, stats))
     }
 
     /// The answer at a stated degree, its morsels counted in leaf pages.
@@ -664,7 +1130,7 @@ impl JitTableAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute_at(self, 0, degree, None, budget)?;
-        Ok((self.shape.finish(partial.aggregate)?, stats))
+        Ok((self.shape.finish_unordered(partial.aggregate)?, stats))
     }
 }
 
@@ -976,7 +1442,7 @@ impl TableBodyAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute(self, mode, costs, budget)?;
-        Ok((self.shape.finish(partial.aggregate)?, stats))
+        Ok((self.shape.finish_unordered(partial.aggregate)?, stats))
     }
 }
 
@@ -988,7 +1454,22 @@ impl Pipeline for TableBodyAggregate<'_> {
     }
 
     fn empty(&self) -> Self::Partial {
-        BodyPartial::default()
+        BodyPartial {
+            aggregate: self.shape.empty(),
+            worker: None,
+        }
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        BodyPartial {
+            aggregate: self.shape.empty_for_workers(workers, budget),
+            worker: None,
+        }
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.shape
+            .configure_partial(&mut partial.aggregate, workers, budget);
     }
 
     fn run(
@@ -1027,15 +1508,41 @@ impl Pipeline for TableBodyAggregate<'_> {
         self.shape
             .merge(&mut into.aggregate, from.aggregate, budget)
     }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.aggregate.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let mut aggs = Vec::new();
+        if let Err(err) = aggs.try_reserve_exact(partials.len()) {
+            for p in partials {
+                p.aggregate.refund(budget);
+            }
+            return Err(err.into());
+        }
+        for p in partials {
+            aggs.push(p.aggregate);
+        }
+        let aggregate = self.shape.combine_partials(aggs, workers, budget)?;
+        Ok(BodyPartial {
+            aggregate,
+            worker: None,
+        })
+    }
 }
 
 /// A one-table scan's rows through the copy of the serial loop's body (lane qs6-8): each worker
 /// runs the body per row as [`TableBodyAggregate`] does and keeps the outputs of the rows that
 /// pass; the runs are joined in leaf order, so the rows come out in the serial loop's order. Under
-/// a LIMIT (`want`) no morsel is claimed once that many rows are kept, and a morsel stops once it
-/// alone holds that many. Under an ORDER BY (lane qs6-17) each worker sorts its morsel's rows and
-/// the runs, in leaf order, are merged by a stable merge, as [`TableJoinRows`]' are: rows equal
-/// under the keys keep their rowid order; no LIMIT stops it early.
+/// an unsorted LIMIT (`want`), no morsel is claimed once that many rows are kept. Under an
+/// `ORDER BY ... LIMIT k [OFFSET m]`, each worker maintains a bounded `k + offset` binary max-heap
+/// charged to [`MemoryBudget`], merging only the surviving `workers * (k + offset)` candidates.
 pub struct TableBodyRows<'a> {
     pub body: &'a TableBodyAggregate<'a>,
     pub want: Option<usize>,
@@ -1045,33 +1552,53 @@ pub struct TableBodyRows<'a> {
     pub order: &'a [(usize, bool)],
 }
 
-/// The partial of [`TableBodyRows`]: each morsel's rows tagged with its first leaf, and the
-/// worker that runs the body.
+/// The partial of [`TableBodyRows`]: each morsel's rows tagged with its first leaf, an optional
+/// per-worker bounded Top-N heap when `ORDER BY ... LIMIT` applies, charged run bytes for exact
+/// refund on refusal, and the worker that runs the body.
 #[derive(Default)]
 pub struct BodyRowsPartial {
     runs: Vec<(usize, Vec<Vec<Value>>)>,
+    runs_charged: usize,
+    top_n: Option<TopNHeap>,
     worker: Option<Box<BodyWorker>>,
 }
 
 impl TableBodyRows<'_> {
-    /// The rows in leaf order, the first `want` of them under a LIMIT.
+    fn order_spec(&self) -> OrderSpec {
+        build_order_spec(
+            self.body.program,
+            self.body.body,
+            self.body.registers,
+            self.order,
+            self.want,
+        )
+    }
+
+    /// The rows in leaf or `ORDER BY` order, bounded to `k + offset` under Top-N.
     pub fn finish(&self, mut partial: BodyRowsPartial) -> Result<Vec<Vec<Value>>, MorselError> {
+        let spec = self.order_spec();
+        if let Some(heap) = partial.top_n {
+            return heap.into_sorted_rows(&spec.keys);
+        }
         partial.runs.sort_by_key(|(first, _)| *first);
         let total = partial
             .runs
             .iter()
             .map(|(_, run)| run.len())
             .fold(0usize, usize::saturating_add);
-        let take = self.want.map_or(total, |want| want.min(total));
+        let take = if spec.keys.is_empty() {
+            self.want.map_or(total, |want| want.min(total))
+        } else {
+            total
+        };
         let mut out = Vec::new();
         out.try_reserve_exact(take)?;
         for (_, run) in partial.runs {
             let room = take.saturating_sub(out.len());
             out.extend(run.into_iter().take(room));
         }
-        // `sort_by` is a stable merge sort that finds the workers' sorted runs and merges them.
-        if !self.order.is_empty() {
-            out.sort_by(|a, b| compare_rows(self.order, a, b));
+        if !spec.keys.is_empty() {
+            out.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
         Ok(out)
     }
@@ -1084,6 +1611,16 @@ impl TableBodyRows<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute(self, mode, costs, budget)?;
+        Ok((self.finish(partial)?, stats))
+    }
+
+    /// The rows at a stated degree, its morsels counted in leaf pages.
+    pub fn run_at(
+        &self,
+        degree: Degree,
+        budget: &MemoryBudget,
+    ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
+        let (partial, stats) = execute_at(self, 0, degree, None, budget)?;
         Ok((self.finish(partial)?, stats))
     }
 }
@@ -1100,8 +1637,10 @@ impl Pipeline for TableBodyRows<'_> {
     }
 
     fn done(&self) -> bool {
-        self.want
-            .is_some_and(|want| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= want)
+        self.order.is_empty()
+            && self
+                .want
+                .is_some_and(|want| self.kept.load(std::sync::atomic::Ordering::Relaxed) >= want)
     }
 
     fn run(
@@ -1110,13 +1649,38 @@ impl Pipeline for TableBodyRows<'_> {
         partial: &mut Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        let BodyRowsPartial { runs, worker } = partial;
+        let spec = self.order_spec();
+        let BodyRowsPartial {
+            runs,
+            runs_charged,
+            top_n,
+            worker,
+        } = partial;
         let worker = match worker {
             Some(worker) => worker,
             None => worker.insert(Box::new(self.body.worker()?)),
         };
+        if let Some(limit) = spec.top_n {
+            let heap = top_n.get_or_insert_with(|| TopNHeap::new(limit));
+            let mut ran = 0u64;
+            let scanned = self.body.table.scan(leaves, |rowid, row| {
+                ran = ran.saturating_add(1);
+                if !self.body.row(worker, rowid, row)? {
+                    return Ok(());
+                }
+                let tie = (0usize, position(rowid)?, 0usize);
+                heap.offer(&spec.keys, &worker.out, tie, budget)
+            });
+            if scanned.is_ok() {
+                self.body
+                    .ran
+                    .fetch_add(ran, std::sync::atomic::Ordering::Relaxed);
+            }
+            return scanned;
+        }
         let first = leaves.start;
         let mut found: Vec<Vec<Value>> = Vec::new();
+        let mut local_charged = 0usize;
         let mut ran = 0u64;
         let scanned = self.body.table.scan_while(leaves, |rowid, row| {
             ran = ran.saturating_add(1);
@@ -1124,24 +1688,31 @@ impl Pipeline for TableBodyRows<'_> {
                 return Ok(true);
             }
             found.try_reserve(1)?;
-            found.push(kept(&worker.out, budget)?);
+            let (row_owned, bytes) = kept_charged(&worker.out, budget)?;
+            local_charged = local_charged.saturating_add(bytes);
+            found.push(row_owned);
             self.kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // This morsel alone holds the rows the LIMIT takes: none after them is among those.
             Ok(match self.want {
-                Some(want) => found.len() < want,
-                None => true,
+                Some(want) if self.order.is_empty() => found.len() < want,
+                _ => true,
             })
         });
         if scanned.is_ok() {
             self.body
                 .ran
                 .fetch_add(ran, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            budget.release(local_charged);
         }
         scanned?;
-        if !self.order.is_empty() {
-            found.sort_by(|a, b| compare_rows(self.order, a, b));
+        if !spec.keys.is_empty() {
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
-        runs.try_reserve(1)?;
+        if let Err(err) = runs.try_reserve(1) {
+            budget.release(local_charged);
+            return Err(err.into());
+        }
+        *runs_charged = runs_charged.saturating_add(local_charged);
         runs.push((first, found));
         Ok(())
     }
@@ -1150,11 +1721,82 @@ impl Pipeline for TableBodyRows<'_> {
         &self,
         into: &mut Self::Partial,
         from: Self::Partial,
-        _budget: &MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        into.runs.try_reserve(from.runs.len())?;
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Some(h) = into.top_n.take() {
+                heaps.push(h);
+            }
+            if let Some(h) = from.top_n {
+                heaps.push(h);
+            }
+            if !heaps.is_empty() {
+                into.top_n = Some(TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?);
+            }
+            return Ok(());
+        }
+        if let Err(err) = into.runs.try_reserve(from.runs.len()) {
+            self.refund(from, budget);
+            return Err(err.into());
+        }
         into.runs.extend(from.runs);
+        into.runs_charged = into.runs_charged.saturating_add(from.runs_charged);
         Ok(())
+    }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        if let Some(heap) = partial.top_n {
+            heap.refund(budget);
+        }
+        budget.release(partial.runs_charged);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        _workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Err(err) = heaps.try_reserve_exact(partials.len()) {
+                for p in partials {
+                    self.refund(p, budget);
+                }
+                return Err(err.into());
+            }
+            for p in partials {
+                budget.release(p.runs_charged);
+                if let Some(h) = p.top_n {
+                    heaps.push(h);
+                }
+            }
+            let merged = TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?;
+            return Ok(BodyRowsPartial {
+                runs: Vec::new(),
+                runs_charged: 0,
+                top_n: Some(merged),
+                worker: None,
+            });
+        }
+        let mut out = BodyRowsPartial::default();
+        let mut iter = partials.into_iter();
+        while let Some(p) = iter.next() {
+            if let Err(err) = out.runs.try_reserve(p.runs.len()) {
+                self.refund(out, budget);
+                self.refund(p, budget);
+                for rem in iter {
+                    self.refund(rem, budget);
+                }
+                return Err(err.into());
+            }
+            out.runs.extend(p.runs);
+            out.runs_charged = out.runs_charged.saturating_add(p.runs_charged);
+        }
+        Ok(out)
     }
 }
 
@@ -1648,7 +2290,23 @@ impl Pipeline for TableJoinAggregate<'_> {
     }
 
     fn empty(&self) -> Self::Partial {
-        BodyPartial::default()
+        BodyPartial {
+            aggregate: self.body.shape.empty(),
+            worker: None,
+        }
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> Self::Partial {
+        BodyPartial {
+            aggregate: self.body.shape.empty_for_workers(workers, budget),
+            worker: None,
+        }
+    }
+
+    fn prepare_worker(&self, partial: &mut Self::Partial, workers: usize, budget: &MemoryBudget) {
+        self.body
+            .shape
+            .configure_partial(&mut partial.aggregate, workers, budget);
     }
 
     fn run(
@@ -1713,6 +2371,33 @@ impl Pipeline for TableJoinAggregate<'_> {
             .shape
             .merge(&mut into.aggregate, from.aggregate, budget)
     }
+
+    fn refund(&self, partial: Self::Partial, budget: &MemoryBudget) {
+        partial.aggregate.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let mut aggs = Vec::new();
+        if let Err(err) = aggs.try_reserve_exact(partials.len()) {
+            for p in partials {
+                p.aggregate.refund(budget);
+            }
+            return Err(err.into());
+        }
+        for p in partials {
+            aggs.push(p.aggregate);
+        }
+        let aggregate = self.body.shape.combine_partials(aggs, workers, budget)?;
+        Ok(BodyPartial {
+            aggregate,
+            worker: None,
+        })
+    }
 }
 
 impl TableJoinAggregate<'_> {
@@ -1724,7 +2409,7 @@ impl TableJoinAggregate<'_> {
         budget: &MemoryBudget,
     ) -> Result<(Vec<Vec<Value>>, RunStats), MorselError> {
         let (partial, stats) = execute(self, mode, costs, budget)?;
-        Ok((self.body.shape.finish(partial.aggregate)?, stats))
+        Ok((self.body.shape.finish_unordered(partial.aggregate)?, stats))
     }
 }
 
@@ -1748,22 +2433,33 @@ pub struct TableJoinRows<'a> {
     pub order: &'a [(usize, bool)],
 }
 
-/// A worker's output rows, each run tagged with its morsel's first leaf, and the worker that runs
-/// the body.
+/// A worker's output rows, each run tagged with its morsel's first leaf, optional bounded Top-N
+/// heap under `ORDER BY ... LIMIT`, and the worker that runs the body.
 #[derive(Default)]
 pub struct JoinRowsPartial {
     runs: Vec<(usize, Vec<Vec<Value>>)>,
+    runs_charged: usize,
+    top_n: Option<TopNHeap>,
     worker: Option<Box<BodyWorker>>,
 }
 
 impl TableJoinRows<'_> {
-    fn compare(&self, a: &[Value], b: &[Value]) -> std::cmp::Ordering {
-        compare_rows(self.order, a, b)
+    fn order_spec(&self) -> OrderSpec {
+        build_order_spec(
+            self.body.program,
+            self.body.body,
+            self.body.registers,
+            self.order,
+            None,
+        )
     }
 
-    /// The rows in leaf order, sorted when the query asks: `sort_by` is a stable merge sort that
-    /// finds the workers' sorted runs and merges them.
+    /// The rows in leaf order, sorted when the query asks (or merged from bounded Top-N heaps).
     pub fn finish(&self, mut partial: JoinRowsPartial) -> Result<Vec<Vec<Value>>, MorselError> {
+        let spec = self.order_spec();
+        if let Some(heap) = partial.top_n {
+            return heap.into_sorted_rows(&spec.keys);
+        }
         partial.runs.sort_by_key(|(first, _)| *first);
         let total = partial
             .runs
@@ -1775,8 +2471,8 @@ impl TableJoinRows<'_> {
         for (_, run) in partial.runs {
             out.extend(run);
         }
-        if !self.order.is_empty() {
-            out.sort_by(|a, b| self.compare(a, b));
+        if !spec.keys.is_empty() {
+            out.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
         Ok(out)
     }
@@ -1810,18 +2506,29 @@ impl Pipeline for TableJoinRows<'_> {
         partial: &mut JoinRowsPartial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        let JoinRowsPartial { runs, worker } = partial;
+        let spec = self.order_spec();
+        let JoinRowsPartial {
+            runs,
+            runs_charged,
+            top_n,
+            worker,
+        } = partial;
         let worker = match worker {
             Some(worker) => worker,
             None => worker.insert(Box::new(self.body.worker()?)),
         };
         let first = leaves.start;
         let mut found: Vec<Vec<Value>> = Vec::new();
+        let mut local_charged = 0usize;
         let mut joined: Vec<Value> = Vec::new();
         let mut last: Vec<Value> = Vec::new();
         let mut walk = Vec::new();
         let mut seeks = seek_slots(self.stages)?;
         let mut ran = 0u64;
+        let mut seq = 0usize;
+        let mut heap = spec
+            .top_n
+            .map(|limit| top_n.take().unwrap_or_else(|| TopNHeap::new(limit)));
         let scanned = self.table.scan(leaves, |rowid, row| {
             for term in self.probe_filter {
                 if !term.holds(row)? {
@@ -1839,23 +2546,43 @@ impl Pipeline for TableJoinRows<'_> {
                         self.body
                             .joined_row(worker, rowid, joined, self.pad_last, padded)?;
                     if passed {
-                        found.try_reserve(1)?;
-                        found.push(kept(&worker.out, budget)?);
+                        if let Some(h) = heap.as_mut() {
+                            let tie = (0usize, first, seq);
+                            seq = seq.saturating_add(1);
+                            h.offer(&spec.keys, &worker.out, tie, budget)?;
+                        } else {
+                            found.try_reserve(1)?;
+                            let (row_owned, bytes) = kept_charged(&worker.out, budget)?;
+                            local_charged = local_charged.saturating_add(bytes);
+                            found.push(row_owned);
+                        }
                     }
                     Ok(matched)
                 },
             )
         });
+        if let Some(h) = heap {
+            *top_n = Some(h);
+        }
         if scanned.is_ok() {
             self.body
                 .ran
                 .fetch_add(ran, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            budget.release(local_charged);
         }
         scanned?;
-        if !self.order.is_empty() {
-            found.sort_by(|a, b| self.compare(a, b));
+        if spec.top_n.is_some() {
+            return Ok(());
         }
-        runs.try_reserve(1)?;
+        if !spec.keys.is_empty() {
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
+        }
+        if let Err(err) = runs.try_reserve(1) {
+            budget.release(local_charged);
+            return Err(err.into());
+        }
+        *runs_charged = runs_charged.saturating_add(local_charged);
         runs.push((first, found));
         Ok(())
     }
@@ -1864,11 +2591,82 @@ impl Pipeline for TableJoinRows<'_> {
         &self,
         into: &mut JoinRowsPartial,
         from: JoinRowsPartial,
-        _budget: &MemoryBudget,
+        budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        into.runs.try_reserve(from.runs.len())?;
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Some(h) = into.top_n.take() {
+                heaps.push(h);
+            }
+            if let Some(h) = from.top_n {
+                heaps.push(h);
+            }
+            if !heaps.is_empty() {
+                into.top_n = Some(TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?);
+            }
+            return Ok(());
+        }
+        if let Err(err) = into.runs.try_reserve(from.runs.len()) {
+            self.refund(from, budget);
+            return Err(err.into());
+        }
         into.runs.extend(from.runs);
+        into.runs_charged = into.runs_charged.saturating_add(from.runs_charged);
         Ok(())
+    }
+
+    fn refund(&self, partial: JoinRowsPartial, budget: &MemoryBudget) {
+        if let Some(heap) = partial.top_n {
+            heap.refund(budget);
+        }
+        budget.release(partial.runs_charged);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<JoinRowsPartial>,
+        _workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<JoinRowsPartial, MorselError> {
+        let spec = self.order_spec();
+        if let Some(limit) = spec.top_n {
+            let mut heaps = Vec::new();
+            if let Err(err) = heaps.try_reserve_exact(partials.len()) {
+                for p in partials {
+                    self.refund(p, budget);
+                }
+                return Err(err.into());
+            }
+            for p in partials {
+                budget.release(p.runs_charged);
+                if let Some(h) = p.top_n {
+                    heaps.push(h);
+                }
+            }
+            let merged = TopNHeap::merge_all(heaps, &spec.keys, limit, budget)?;
+            return Ok(JoinRowsPartial {
+                runs: Vec::new(),
+                runs_charged: 0,
+                top_n: Some(merged),
+                worker: None,
+            });
+        }
+        let mut out = JoinRowsPartial::default();
+        let mut iter = partials.into_iter();
+        while let Some(p) = iter.next() {
+            if let Err(err) = out.runs.try_reserve(p.runs.len()) {
+                self.refund(out, budget);
+                self.refund(p, budget);
+                for rem in iter {
+                    self.refund(rem, budget);
+                }
+                return Err(err.into());
+            }
+            out.runs.extend(p.runs);
+            out.runs_charged = out.runs_charged.saturating_add(p.runs_charged);
+        }
+        Ok(out)
     }
 }
 
@@ -2015,9 +2813,16 @@ impl TableOuterJoin<'_> {
             self.body
                 .shape
                 .merge(&mut probed.aggregate, padded.aggregate, budget)?;
-            return Ok((self.body.shape.finish(probed.aggregate)?, stats));
+            return Ok((self.body.shape.finish_unordered(probed.aggregate)?, stats));
         }
         // The probe's rows in leaf order, then the padded build rows in build order.
+        let spec = build_order_spec(
+            self.body.program,
+            self.body.body,
+            self.body.registers,
+            self.order,
+            None,
+        );
         probed.runs.sort_by_key(|(first, _)| *first);
         let mut tail = padded.runs;
         tail.sort_by_key(|(first, _)| *first);
@@ -2032,8 +2837,11 @@ impl TableOuterJoin<'_> {
         for (_, run) in probed.runs.into_iter().chain(tail) {
             out.extend(run);
         }
-        if !self.order.is_empty() {
-            out.sort_by(|a, b| compare_rows(self.order, a, b));
+        if !spec.keys.is_empty() {
+            out.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
+            if let Some(limit) = spec.top_n {
+                out.truncate(limit);
+            }
         }
         Ok((out, stats))
     }
@@ -2134,7 +2942,14 @@ impl Pipeline for TableOuterJoin<'_> {
         }
         scanned?;
         if !self.order.is_empty() {
-            found.sort_by(|a, b| compare_rows(self.order, a, b));
+            let spec = build_order_spec(
+                self.body.program,
+                self.body.body,
+                self.body.registers,
+                self.order,
+                None,
+            );
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
         runs.try_reserve(1)?;
         runs.push((first, found));
@@ -2216,7 +3031,14 @@ impl Pipeline for TableOuterRest<'_> {
         // Every row this morsel ran was padded after the bitmaps merged.
         OuterCounters::add(&self.join.counts.bitmap_pads, ran);
         if !self.join.order.is_empty() {
-            found.sort_by(|a, b| compare_rows(self.join.order, a, b));
+            let spec = build_order_spec(
+                self.join.body.program,
+                self.join.body.body,
+                self.join.body.registers,
+                self.join.order,
+                None,
+            );
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
         runs.try_reserve(1)?;
         runs.push((first, found));
@@ -2470,8 +3292,15 @@ impl<'a> TableChain<'a> {
         }
         let stats = stats.unwrap_or_default();
         if !self.body.body.rows {
-            return Ok((self.body.shape.finish(aggregate)?, stats));
+            return Ok((self.body.shape.finish_unordered(aggregate)?, stats));
         }
+        let spec = build_order_spec(
+            self.body.program,
+            self.body.body,
+            self.body.registers,
+            self.order,
+            None,
+        );
         runs.sort_by_key(|(phase, first, _)| (*phase, *first));
         let total = runs
             .iter()
@@ -2482,8 +3311,11 @@ impl<'a> TableChain<'a> {
         for (_, _, run) in runs {
             out.extend(run);
         }
-        if !self.order.is_empty() {
-            out.sort_by(|a, b| compare_rows(self.order, a, b));
+        if !spec.keys.is_empty() {
+            out.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
+            if let Some(limit) = spec.top_n {
+                out.truncate(limit);
+            }
         }
         Ok((out, stats))
     }
@@ -2660,7 +3492,14 @@ impl Pipeline for ChainPhase<'_> {
         }
         walked?;
         if !chain.order.is_empty() {
-            found.sort_by(|a, b| compare_rows(chain.order, a, b));
+            let spec = build_order_spec(
+                chain.body.program,
+                chain.body.body,
+                chain.body.registers,
+                chain.order,
+                None,
+            );
+            found.sort_by(|a, b| compare_row_with_keys(&spec.keys, a, b));
         }
         runs.try_reserve(1)?;
         runs.push((first, found));
@@ -2684,39 +3523,23 @@ impl Pipeline for ChainPhase<'_> {
     }
 }
 
-/// Orders two output rows by the sort keys: each one's place in the row, and whether it descends.
-fn compare_rows(order: &[(usize, bool)], a: &[Value], b: &[Value]) -> std::cmp::Ordering {
-    for (at, descending) in order {
-        let order = match (a.get(*at), b.get(*at)) {
-            (Some(x), Some(y)) => x.cmp(y),
-            _ => std::cmp::Ordering::Equal,
-        };
-        let order = if *descending { order.reverse() } else { order };
-        if order.is_ne() {
-            return order;
-        }
+/// A copy of an output row the body kept, returning both the owned row and its charged byte count.
+fn kept_charged(out: &[Value], budget: &MemoryBudget) -> Result<(Vec<Value>, usize), MorselError> {
+    let bytes = row_charge_bytes(out);
+    budget.charge(bytes)?;
+    let mut row = Vec::new();
+    if let Err(err) = row.try_reserve_exact(out.len()) {
+        budget.release(bytes);
+        return Err(err.into());
     }
-    std::cmp::Ordering::Equal
+    row.extend(out.iter().cloned());
+    Ok((row, bytes))
 }
 
 /// A copy of an output row the body kept, its values and their text and blob bytes charged to
 /// the statement's budget.
 fn kept(out: &[Value], budget: &MemoryBudget) -> Result<Vec<Value>, MorselError> {
-    let bytes = out.iter().fold(
-        std::mem::size_of::<Value>().saturating_mul(out.len()),
-        |sum, value| {
-            sum.saturating_add(match value {
-                Value::Text(text) => text.as_str().len(),
-                Value::Blob(blob) => blob.len(),
-                _ => 0,
-            })
-        },
-    );
-    budget.charge(bytes)?;
-    let mut row = Vec::new();
-    row.try_reserve_exact(out.len())?;
-    row.extend(out.iter().cloned());
-    Ok(row)
+    kept_charged(out, budget).map(|(row, _)| row)
 }
 
 #[cfg(test)]

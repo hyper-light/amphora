@@ -282,7 +282,14 @@ impl MemoryBudget {
         }
     }
 
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub fn charge(&self, bytes: usize) -> Result<(), MorselError> {
+        if bytes == 0 {
+            return Ok(());
+        }
         self.used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|total| *total <= self.limit)
@@ -295,8 +302,86 @@ impl MemoryBudget {
             })
     }
 
+    /// Releases previously charged bytes back to the statement's budget (e.g., when a partial
+    /// table is consumed in Phase 2 combine or dropped on refusal).
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(bytes))
+            });
+    }
+
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Acquire)
+    }
+}
+
+/// Process-wide monotonic telemetry proving 2-phase radix-partitioned parallel combine ran across
+/// multiple workers (read as `after - before` in tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RadixCombineStats {
+    /// Combines where at least two distinct worker threads combined disjoint radix partitions.
+    pub parallel_combines: u64,
+    /// Total non-empty radix partitions combined in Phase 2 parallel combine.
+    pub partitions_combined: u64,
+    /// Sum of distinct worker threads that combined at least one partition across parallel runs.
+    pub worker_participations: u64,
+    /// Phase 1 L2 pre-aggregation table flushes into thread-local radix overflow partitions.
+    pub l2_spills: u64,
+    /// Maximum number of workers observed combining disjoint radix partitions in one query.
+    pub max_workers_seen: u64,
+}
+
+static RADIX_PARALLEL_COMBINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RADIX_PARTITIONS_COMBINED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RADIX_WORKER_PARTICIPATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static RADIX_L2_SPILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RADIX_MAX_WORKERS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot of monotonic radix parallel combine telemetry.
+pub fn radix_combine_stats() -> RadixCombineStats {
+    RadixCombineStats {
+        parallel_combines: RADIX_PARALLEL_COMBINES.load(Ordering::Relaxed),
+        partitions_combined: RADIX_PARTITIONS_COMBINED.load(Ordering::Relaxed),
+        worker_participations: RADIX_WORKER_PARTICIPATIONS.load(Ordering::Relaxed),
+        l2_spills: RADIX_L2_SPILLS.load(Ordering::Relaxed),
+        max_workers_seen: RADIX_MAX_WORKERS_SEEN.load(Ordering::Relaxed),
+    }
+}
+
+/// Derives a worker's Phase 1 L2 pre-aggregation table byte cap from [`crate::storage::MachineProfile`].
+/// Uses half of per-core L2 cache (falling back to L1d or OS page size when the OS omits cache
+/// topology) so thread-local hash tables stay L2-resident without hardcoded magic constants.
+pub fn worker_l2_agg_bytes() -> usize {
+    let raw = match crate::storage::MachineProfile::current() {
+        Ok(profile) => profile
+            .l2_bytes
+            .map(NonZeroUsize::get)
+            .or_else(|| profile.l1d_bytes.map(NonZeroUsize::get))
+            .unwrap_or(profile.os_page_bytes)
+            .checked_div(2)
+            .unwrap_or(profile.os_page_bytes),
+        Err(_) => crate::storage::versioned::memory::os_page_size().unwrap_or(4096),
+    };
+    raw.max(std::mem::size_of::<FlatGroup>())
+}
+
+/// Derives the power-of-two radix partition count `P = next_power_of_two(workers * 2)` (`1` when
+/// running serially).
+pub fn radix_partition_count(workers: usize) -> usize {
+    if workers <= 1 {
+        1
+    } else {
+        workers
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(1usize.rotate_right(1))
     }
 }
 
@@ -306,6 +391,10 @@ pub trait Pipeline: Sync {
     /// How many input rows the pipeline reads.
     fn rows(&self) -> usize;
     fn empty(&self) -> Self::Partial;
+    /// Creates a worker partial sized for `workers` concurrent threads and `budget`.
+    fn empty_for(&self, _workers: usize, _budget: &MemoryBudget) -> Self::Partial {
+        self.empty()
+    }
     /// Whether the pipeline holds all it needs (a LIMIT's rows, lane qs6-8): no more morsels are
     /// claimed. It is asked before each claim, and a morsel claimed runs, so the morsels run are a
     /// prefix of the input.
@@ -326,6 +415,37 @@ pub trait Pipeline: Sync {
         from: Self::Partial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError>;
+    /// Refunds all bytes charged by `partial` to `budget` when discarded (e.g. on refusal/error).
+    fn refund(&self, _partial: Self::Partial, _budget: &MemoryBudget) {}
+    /// Configures an existing partial (e.g. the pilot's partial handed to worker 0) for a parallel
+    /// execution with `workers` workers.
+    fn prepare_worker(
+        &self,
+        _partial: &mut Self::Partial,
+        _workers: usize,
+        _budget: &MemoryBudget,
+    ) {
+    }
+    /// Combines all worker partials after Phase 1. Pipelines supporting parallel Phase 2 combine
+    /// (such as radix-partitioned aggregation or Top-N candidate merging) override this method.
+    fn combine_all(
+        &self,
+        partials: Vec<Self::Partial>,
+        _workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<Self::Partial, MorselError> {
+        let mut iter = partials.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return Ok(self.empty());
+        };
+        for from in iter {
+            if let Err(err) = self.merge(&mut merged, from, budget) {
+                self.refund(merged, budget);
+                return Err(err);
+            }
+        }
+        Ok(merged)
+    }
 }
 
 /// What a run did: the workers that ran, its morsels, and the pilot's share.
@@ -357,7 +477,10 @@ pub fn execute<P: Pipeline>(
         .mean()
         .filter(|_| mode == ParallelMode::On)
     else {
-        pipeline.run(0..total, &mut partial, budget)?;
+        if let Err(err) = pipeline.run(0..total, &mut partial, budget) {
+            pipeline.refund(partial, budget);
+            return Err(err);
+        }
         stats.morsels = 1;
         stats.morsel_rows = total;
         stats.pilot_rows = total;
@@ -369,7 +492,10 @@ pub fn execute<P: Pipeline>(
     // Ends: every pass moves `done` forward by at least one row, and `done` stops at `total`.
     while done < total && !pipeline.done() {
         let end = done.saturating_add(size).min(total);
-        pipeline.run(done..end, &mut partial, budget)?;
+        if let Err(err) = pipeline.run(done..end, &mut partial, budget) {
+            pipeline.refund(partial, budget);
+            return Err(err);
+        }
         stats.morsels = stats.morsels.saturating_add(1);
         done = end;
         if nanos(began.elapsed()) >= start_nanos {
@@ -384,12 +510,12 @@ pub fn execute<P: Pipeline>(
     }
     let row_nanos = nanos(began.elapsed()) / done.max(1) as f64;
     let degree = choose_degree(mode, rest, row_nanos, costs);
-    let (more, run) = execute_at(pipeline, done, degree, Some(costs), budget)?;
-    pipeline.merge(&mut partial, more, budget)?;
+    let (combined, run) =
+        execute_at_with_seed(pipeline, done, degree, Some(costs), budget, Some(partial))?;
     stats.workers = run.workers;
     stats.morsels = stats.morsels.saturating_add(run.morsels);
     stats.morsel_rows = run.morsel_rows;
-    Ok((partial, stats))
+    Ok((combined, stats))
 }
 
 /// Runs a pipeline's rows from `first` on at a stated degree; `costs`, when given, learns this
@@ -401,6 +527,17 @@ pub fn execute_at<P: Pipeline>(
     costs: Option<&mut MachineCosts>,
     budget: &MemoryBudget,
 ) -> Result<(P::Partial, RunStats), MorselError> {
+    execute_at_with_seed(pipeline, first, degree, costs, budget, None)
+}
+
+fn execute_at_with_seed<P: Pipeline>(
+    pipeline: &P,
+    first: usize,
+    degree: Degree,
+    costs: Option<&mut MachineCosts>,
+    budget: &MemoryBudget,
+    seed: Option<P::Partial>,
+) -> Result<(P::Partial, RunStats), MorselError> {
     let total = pipeline.rows();
     let rest = total.saturating_sub(first);
     let (workers, morsel_rows) = match degree {
@@ -409,8 +546,11 @@ pub fn execute_at<P: Pipeline>(
             morsel_rows,
         } if workers.get() > 1 && rest > 0 => (workers.get(), morsel_rows.get()),
         _ => {
-            let mut partial = pipeline.empty();
-            pipeline.run(first..total.max(first), &mut partial, budget)?;
+            let mut partial = seed.unwrap_or_else(|| pipeline.empty_for(1, budget));
+            if let Err(err) = pipeline.run(first..total.max(first), &mut partial, budget) {
+                pipeline.refund(partial, budget);
+                return Err(err);
+            }
             return Ok((
                 partial,
                 RunStats {
@@ -426,8 +566,7 @@ pub fn execute_at<P: Pipeline>(
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // One worker's loop: claim a morsel, run it, until the morsels run out or a worker fails.
-    let work = || -> WorkerResult<P::Partial> {
-        let mut partial = pipeline.empty();
+    let work = |mut partial: P::Partial| -> WorkerResult<P::Partial> {
         let mut claim_nanos = 0.0;
         let mut claims = 0u64;
         // Ends: each pass takes the next morsel index, and indexes past `morsels` end the loop.
@@ -458,6 +597,7 @@ pub fn execute_at<P: Pipeline>(
             });
             if let Err(error) = ran {
                 stop.store(true, Ordering::Relaxed);
+                pipeline.refund(partial, budget);
                 return WorkerResult {
                     partial: Err(error),
                     claim_nanos,
@@ -474,6 +614,7 @@ pub fn execute_at<P: Pipeline>(
         }
     };
     let work = &work;
+    let mut seed = seed;
     let mut started = 1usize;
     let outcome = std::thread::scope(|scope| -> Result<Joined<P::Partial>, MorselError> {
         let mut handles = Vec::new();
@@ -482,7 +623,7 @@ pub fn execute_at<P: Pipeline>(
             let spawned_at = Instant::now();
             let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let began = Instant::now();
-                let mut result = work();
+                let mut result = work(pipeline.empty_for(workers, budget));
                 result.began = began;
                 result
             });
@@ -495,7 +636,11 @@ pub fn execute_at<P: Pipeline>(
                 Err(_) => break,
             }
         }
-        let mine = work();
+        let mut mine_partial = seed
+            .take()
+            .unwrap_or_else(|| pipeline.empty_for(workers, budget));
+        pipeline.prepare_worker(&mut mine_partial, workers, budget);
+        let mine = work(mine_partial);
         let mut results = Vec::new();
         results.try_reserve_exact(handles.len().saturating_add(1))?;
         let mut starts = Vec::new();
@@ -512,11 +657,26 @@ pub fn execute_at<P: Pipeline>(
             }
         }
         match lost {
-            Some(worker) => Err(MorselError::WorkerLost { worker }),
+            Some(worker) => {
+                for result in results {
+                    if let Ok(partial) = result.partial {
+                        pipeline.refund(partial, budget);
+                    }
+                }
+                Err(MorselError::WorkerLost { worker })
+            }
             None => Ok((results, starts)),
         }
-    })?;
-    let (results, starts) = outcome;
+    });
+    let (results, starts) = match outcome {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(seed) = seed {
+                pipeline.refund(seed, budget);
+            }
+            return Err(err);
+        }
+    };
     if let Some(costs) = costs {
         for start in starts {
             costs.worker_start.record(start);
@@ -529,10 +689,33 @@ pub fn execute_at<P: Pipeline>(
             }
         }
     }
-    let mut merged = pipeline.empty();
-    for result in results {
-        pipeline.merge(&mut merged, result.partial?, budget)?;
+    let mut partials = Vec::new();
+    if let Err(err) = partials.try_reserve_exact(results.len()) {
+        for result in results {
+            if let Ok(partial) = result.partial {
+                pipeline.refund(partial, budget);
+            }
+        }
+        return Err(err.into());
     }
+    let mut first_err: Option<MorselError> = None;
+    for result in results {
+        match result.partial {
+            Ok(partial) => partials.push(partial),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for partial in partials {
+            pipeline.refund(partial, budget);
+        }
+        return Err(err);
+    }
+    let merged = pipeline.combine_all(partials, started, budget)?;
     Ok((
         merged,
         RunStats {
@@ -1506,15 +1689,1048 @@ fn exact_total(integers: i128, mut reals: ExactSum) -> Result<f64, MorselError> 
     Ok(reals.value())
 }
 
-#[derive(Clone, Debug)]
-struct Group {
-    first_row: usize,
-    key: Vec<Value>,
-    accumulators: Vec<Accumulator>,
+/// Borrowed canonical key part used during hash lookup without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyPartRef<'a> {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(&'a [u8]),
+    Blob(&'a [u8]),
 }
 
-/// A scan with a filter, grouped or not, and its aggregates: the morsel-driven pipeline of a
-/// whole-table aggregate (Leis et al. section 4.4: partial aggregates per worker, merged once).
+#[inline]
+fn canonical_real_bits(f: f64) -> u64 {
+    if f.is_nan() {
+        f64::NAN.to_bits()
+    } else if f == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        f.to_bits()
+    }
+}
+
+fn key_part_ref(value: &Value) -> KeyPartRef<'_> {
+    match value {
+        Value::Null => KeyPartRef::Null,
+        Value::Numeric(Numeric::Integer(i)) => KeyPartRef::Int(*i),
+        Value::Numeric(Numeric::Float(f)) => {
+            let f = f64::from(*f);
+            match integral(f) {
+                Some(i) => KeyPartRef::Int(i),
+                None => KeyPartRef::Real(canonical_real_bits(f)),
+            }
+        }
+        Value::Text(text) => KeyPartRef::Text(text.as_str().as_bytes()),
+        Value::Blob(_) => KeyPartRef::Blob(value.to_blob().unwrap_or_default()),
+    }
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ z.wrapping_shr(30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ z.wrapping_shr(27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ z.wrapping_shr(31)
+}
+
+#[inline]
+fn hash_bytes(mut acc: u64, bytes: &[u8]) -> u64 {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        acc = splitmix64(acc ^ word);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            let shift = u32::try_from(i.saturating_mul(8)).unwrap_or(0);
+            tail |= u64::from(b).wrapping_shl(shift);
+        }
+        acc = splitmix64(acc ^ tail);
+    }
+    acc = splitmix64(acc ^ u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    acc
+}
+
+fn hash_key_refs(parts: &[KeyPartRef<'_>]) -> u64 {
+    let mut h = splitmix64(u64::try_from(parts.len()).unwrap_or(u64::MAX));
+    for part in parts {
+        match *part {
+            KeyPartRef::Null => {
+                h = splitmix64(h ^ 0x01);
+            }
+            KeyPartRef::Int(i) => {
+                h = splitmix64(h ^ 0x02 ^ u64::from_ne_bytes(i.to_ne_bytes()));
+            }
+            KeyPartRef::Real(bits) => {
+                h = splitmix64(h ^ 0x03 ^ bits);
+            }
+            KeyPartRef::Text(bytes) => {
+                h = hash_bytes(splitmix64(h ^ 0x04), bytes);
+            }
+            KeyPartRef::Blob(bytes) => {
+                h = hash_bytes(splitmix64(h ^ 0x05), bytes);
+            }
+        }
+    }
+    splitmix64(h)
+}
+
+#[inline]
+fn radix_partition_of(hash: u64, radix_bits: u32) -> usize {
+    if radix_bits == 0 {
+        return 0;
+    }
+    let shift = 64u32.saturating_sub(radix_bits);
+    usize::try_from(hash.wrapping_shr(shift)).unwrap_or(0)
+}
+
+/// Canonical scalar key part stored inline with variable bytes in a contiguous arena.
+#[derive(Clone, Copy, Debug)]
+enum ScalarKey {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text { offset: u32, len: u32 },
+    Blob { offset: u32, len: u32 },
+}
+
+/// Inline key storage for 0, 1, or 2 scalar key columns; 3+ columns live in `multi_parts`.
+#[derive(Clone, Copy, Debug)]
+enum FlatKey {
+    Empty,
+    One(ScalarKey),
+    Two(ScalarKey, ScalarKey),
+    Multi { offset: u32, len: u32 },
+}
+
+/// Open-addressing hash slot storing 64-bit hash beside the flat group index.
+#[derive(Clone, Copy, Debug)]
+struct HashSlot {
+    hash: u64,
+    group: u32,
+}
+
+const EMPTY_SLOT: u32 = u32::MAX;
+/// One cache line of open-addressing hash slots (`64 / size_of::<HashSlot>() == 4`).
+const INITIAL_HASH_SLOTS: usize = 64 / std::mem::size_of::<HashSlot>();
+
+#[derive(Clone, Copy, Debug)]
+struct FlatGroup {
+    hash: u64,
+    first_row: usize,
+    key: FlatKey,
+}
+
+fn value_payload_bytes(v: &Value) -> usize {
+    match v {
+        Value::Text(t) => t.as_str().len(),
+        Value::Blob(b) => b.len(),
+        Value::Null | Value::Numeric(_) => 0,
+    }
+}
+
+fn key_part_payload_bytes(part: KeyPartRef<'_>) -> usize {
+    match part {
+        KeyPartRef::Text(b) | KeyPartRef::Blob(b) => b.len(),
+        KeyPartRef::Null | KeyPartRef::Int(_) | KeyPartRef::Real(_) => 0,
+    }
+}
+
+fn scalar_matches<'a>(scalar: ScalarKey, arena_bytes: &[u8], rhs: KeyPartRef<'a>) -> bool {
+    match (scalar, rhs) {
+        (ScalarKey::Null, KeyPartRef::Null) => true,
+        (ScalarKey::Int(a), KeyPartRef::Int(b)) => a == b,
+        (ScalarKey::Real(a), KeyPartRef::Real(b)) => a == b,
+        (ScalarKey::Text { offset, len }, KeyPartRef::Text(b))
+        | (ScalarKey::Blob { offset, len }, KeyPartRef::Blob(b)) => {
+            let Some(start) = usize::try_from(offset).ok() else {
+                return false;
+            };
+            let Some(length) = usize::try_from(len).ok() else {
+                return false;
+            };
+            let Some(end) = start.checked_add(length) else {
+                return false;
+            };
+            arena_bytes.get(start..end) == Some(b)
+        }
+        _ => false,
+    }
+}
+
+fn scalar_as_ref(scalar: ScalarKey, arena_bytes: &[u8]) -> Result<KeyPartRef<'_>, MorselError> {
+    match scalar {
+        ScalarKey::Null => Ok(KeyPartRef::Null),
+        ScalarKey::Int(i) => Ok(KeyPartRef::Int(i)),
+        ScalarKey::Real(bits) => Ok(KeyPartRef::Real(bits)),
+        ScalarKey::Text { offset, len } => {
+            let start = usize::try_from(offset).map_err(|_| MorselError::Overflow {
+                what: "key arena offset",
+            })?;
+            let length = usize::try_from(len).map_err(|_| MorselError::Overflow {
+                what: "key arena length",
+            })?;
+            let end = start.checked_add(length).ok_or(MorselError::Overflow {
+                what: "key arena end",
+            })?;
+            let slice = arena_bytes
+                .get(start..end)
+                .ok_or(MorselError::Corrupt("key arena text slice out of bounds"))?;
+            Ok(KeyPartRef::Text(slice))
+        }
+        ScalarKey::Blob { offset, len } => {
+            let start = usize::try_from(offset).map_err(|_| MorselError::Overflow {
+                what: "key arena offset",
+            })?;
+            let length = usize::try_from(len).map_err(|_| MorselError::Overflow {
+                what: "key arena length",
+            })?;
+            let end = start.checked_add(length).ok_or(MorselError::Overflow {
+                what: "key arena end",
+            })?;
+            let slice = arena_bytes
+                .get(start..end)
+                .ok_or(MorselError::Corrupt("key arena blob slice out of bounds"))?;
+            Ok(KeyPartRef::Blob(slice))
+        }
+    }
+}
+
+fn flat_key_equals(
+    key: FlatKey,
+    arena_bytes: &[u8],
+    multi_parts: &[ScalarKey],
+    rhs: &[KeyPartRef<'_>],
+) -> bool {
+    match key {
+        FlatKey::Empty => rhs.is_empty(),
+        FlatKey::One(s0) => rhs
+            .first()
+            .is_some_and(|r0| rhs.len() == 1 && scalar_matches(s0, arena_bytes, *r0)),
+        FlatKey::Two(s0, s1) => match (rhs.first(), rhs.get(1)) {
+            (Some(r0), Some(r1)) if rhs.len() == 2 => {
+                scalar_matches(s0, arena_bytes, *r0) && scalar_matches(s1, arena_bytes, *r1)
+            }
+            _ => false,
+        },
+        FlatKey::Multi { offset, len } => {
+            let Some(start) = usize::try_from(offset).ok() else {
+                return false;
+            };
+            let Some(length) = usize::try_from(len).ok() else {
+                return false;
+            };
+            if length != rhs.len() {
+                return false;
+            }
+            let Some(end) = start.checked_add(length) else {
+                return false;
+            };
+            let Some(slice) = multi_parts.get(start..end) else {
+                return false;
+            };
+            slice
+                .iter()
+                .zip(rhs.iter())
+                .all(|(&s, &r)| scalar_matches(s, arena_bytes, r))
+        }
+    }
+}
+
+fn push_scalar(part: KeyPartRef<'_>, arena_bytes: &mut Vec<u8>) -> Result<ScalarKey, MorselError> {
+    match part {
+        KeyPartRef::Null => Ok(ScalarKey::Null),
+        KeyPartRef::Int(i) => Ok(ScalarKey::Int(i)),
+        KeyPartRef::Real(bits) => Ok(ScalarKey::Real(bits)),
+        KeyPartRef::Text(b) => {
+            let offset = u32::try_from(arena_bytes.len()).map_err(|_| MorselError::Overflow {
+                what: "key arena byte offset",
+            })?;
+            let len = u32::try_from(b.len()).map_err(|_| MorselError::Overflow {
+                what: "key text length",
+            })?;
+            arena_bytes.try_reserve(b.len())?;
+            arena_bytes.extend_from_slice(b);
+            Ok(ScalarKey::Text { offset, len })
+        }
+        KeyPartRef::Blob(b) => {
+            let offset = u32::try_from(arena_bytes.len()).map_err(|_| MorselError::Overflow {
+                what: "key arena byte offset",
+            })?;
+            let len = u32::try_from(b.len()).map_err(|_| MorselError::Overflow {
+                what: "key blob length",
+            })?;
+            arena_bytes.try_reserve(b.len())?;
+            arena_bytes.extend_from_slice(b);
+            Ok(ScalarKey::Blob { offset, len })
+        }
+    }
+}
+
+fn push_flat_key(
+    parts: &[KeyPartRef<'_>],
+    arena_bytes: &mut Vec<u8>,
+    multi_parts: &mut Vec<ScalarKey>,
+) -> Result<FlatKey, MorselError> {
+    let prev_bytes = arena_bytes.len();
+    let prev_multi = multi_parts.len();
+    let res = match parts {
+        [] => Ok(FlatKey::Empty),
+        [p0] => push_scalar(*p0, arena_bytes).map(FlatKey::One),
+        [p0, p1] => {
+            let s0 = push_scalar(*p0, arena_bytes)?;
+            let s1 = push_scalar(*p1, arena_bytes)?;
+            Ok(FlatKey::Two(s0, s1))
+        }
+        many => {
+            let offset = u32::try_from(multi_parts.len()).map_err(|_| MorselError::Overflow {
+                what: "key multi_parts offset",
+            })?;
+            let len = u32::try_from(many.len()).map_err(|_| MorselError::Overflow {
+                what: "key multi_parts length",
+            })?;
+            multi_parts.try_reserve(many.len())?;
+            for &part in many {
+                let s = push_scalar(part, arena_bytes)?;
+                multi_parts.push(s);
+            }
+            Ok(FlatKey::Multi { offset, len })
+        }
+    };
+    if res.is_err() {
+        arena_bytes.truncate(prev_bytes);
+        multi_parts.truncate(prev_multi);
+    }
+    res
+}
+
+fn extract_key_refs<'a>(
+    key: FlatKey,
+    arena_bytes: &'a [u8],
+    multi_parts: &[ScalarKey],
+    out: &mut smallvec::SmallVec<[KeyPartRef<'a>; 4]>,
+) -> Result<(), MorselError> {
+    out.clear();
+    match key {
+        FlatKey::Empty => {}
+        FlatKey::One(s0) => out.push(scalar_as_ref(s0, arena_bytes)?),
+        FlatKey::Two(s0, s1) => {
+            out.push(scalar_as_ref(s0, arena_bytes)?);
+            out.push(scalar_as_ref(s1, arena_bytes)?);
+        }
+        FlatKey::Multi { offset, len } => {
+            let start = usize::try_from(offset).map_err(|_| MorselError::Overflow {
+                what: "key multi_parts offset",
+            })?;
+            let length = usize::try_from(len).map_err(|_| MorselError::Overflow {
+                what: "key multi_parts length",
+            })?;
+            let end = start.checked_add(length).ok_or(MorselError::Overflow {
+                what: "key multi_parts end",
+            })?;
+            let slice = multi_parts
+                .get(start..end)
+                .ok_or(MorselError::Corrupt("key multi_parts out of bounds"))?;
+            for &s in slice {
+                out.push(scalar_as_ref(s, arena_bytes)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ordered_input_bytes(accs: &[Accumulator]) -> usize {
+    accs.iter().fold(0usize, |sum, acc| {
+        sum.saturating_add(match acc {
+            Accumulator::Ordered { inputs, .. } => inputs
+                .len()
+                .saturating_mul(std::mem::size_of::<(usize, Value)>()),
+            _ => 0,
+        })
+    })
+}
+
+fn entry_payload_bytes(parts: &[KeyPartRef<'_>], rep_values: &[Value], num_aggs: usize) -> usize {
+    let key_bytes: usize = parts.iter().map(|&p| key_part_payload_bytes(p)).sum();
+    let multi_bytes = if parts.len() > 2 {
+        parts.len().saturating_mul(std::mem::size_of::<ScalarKey>())
+    } else {
+        0
+    };
+    let rep_bytes = rep_values.iter().fold(
+        rep_values
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>()),
+        |sum, v| sum.saturating_add(value_payload_bytes(v)),
+    );
+    let acc_bytes = num_aggs.saturating_mul(std::mem::size_of::<Accumulator>());
+    std::mem::size_of::<FlatGroup>()
+        .saturating_add(key_bytes)
+        .saturating_add(multi_bytes)
+        .saturating_add(rep_bytes)
+        .saturating_add(acc_bytes)
+}
+
+/// Flat contiguous radix partition buffer holding spilled/scattered groups without a hash index.
+#[derive(Debug, Default)]
+struct SpillPartition {
+    num_keys: usize,
+    num_aggs: usize,
+    groups: Vec<FlatGroup>,
+    arena_bytes: Vec<u8>,
+    multi_parts: Vec<ScalarKey>,
+    rep_values: Vec<Value>,
+    accs: Vec<Accumulator>,
+    charged: usize,
+}
+
+impl SpillPartition {
+    fn new(num_keys: usize, num_aggs: usize) -> Self {
+        Self {
+            num_keys,
+            num_aggs,
+            groups: Vec::new(),
+            arena_bytes: Vec::new(),
+            multi_parts: Vec::new(),
+            rep_values: Vec::new(),
+            accs: Vec::new(),
+            charged: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    fn refund(self, budget: &MemoryBudget) {
+        let total = self.charged.saturating_add(ordered_input_bytes(&self.accs));
+        budget.release(total);
+    }
+
+    /// Appends one pre-charged group moved out of a `FlatGroupTable` or another `SpillPartition`.
+    fn push_moved(
+        &mut self,
+        hash: u64,
+        first_row: usize,
+        key_refs: &[KeyPartRef<'_>],
+        rep_vals: &mut [Value],
+        accs: &mut [Accumulator],
+        transferred_bytes: usize,
+    ) -> Result<(), MorselError> {
+        let prev_bytes = self.arena_bytes.len();
+        let prev_multi = self.multi_parts.len();
+        let prev_reps = self.rep_values.len();
+        let prev_accs = self.accs.len();
+
+        let key = push_flat_key(key_refs, &mut self.arena_bytes, &mut self.multi_parts)?;
+        if let Err(err) = self
+            .rep_values
+            .try_reserve(rep_vals.len())
+            .and_then(|()| self.accs.try_reserve(accs.len()))
+            .and_then(|()| self.groups.try_reserve(1))
+        {
+            self.arena_bytes.truncate(prev_bytes);
+            self.multi_parts.truncate(prev_multi);
+            return Err(err.into());
+        }
+        for slot in rep_vals.iter_mut() {
+            self.rep_values.push(std::mem::replace(slot, Value::Null));
+        }
+        for slot in accs.iter_mut() {
+            self.accs
+                .push(std::mem::replace(slot, Accumulator::Count(0)));
+        }
+        self.groups.push(FlatGroup {
+            hash,
+            first_row,
+            key,
+        });
+        let _ = (prev_reps, prev_accs);
+        self.charged = self.charged.saturating_add(transferred_bytes);
+        Ok(())
+    }
+}
+
+/// Flat open-addressing group hash table backed by contiguous key, representative-value, and
+/// accumulator arenas (zero per-group heap `Vec` allocations).
+#[derive(Debug, Default)]
+struct FlatGroupTable {
+    num_keys: usize,
+    num_aggs: usize,
+    slots: Vec<HashSlot>,
+    groups: Vec<FlatGroup>,
+    arena_bytes: Vec<u8>,
+    multi_parts: Vec<ScalarKey>,
+    rep_values: Vec<Value>,
+    accs: Vec<Accumulator>,
+    charged: usize,
+}
+
+impl FlatGroupTable {
+    fn new(num_keys: usize, num_aggs: usize) -> Self {
+        Self {
+            num_keys,
+            num_aggs,
+            slots: Vec::new(),
+            groups: Vec::new(),
+            arena_bytes: Vec::new(),
+            multi_parts: Vec::new(),
+            rep_values: Vec::new(),
+            accs: Vec::new(),
+            charged: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    fn slot_index(hash: u64, mask: usize) -> usize {
+        let low =
+            usize::try_from(hash & u64::try_from(usize::MAX).unwrap_or(u64::MAX)).unwrap_or(0);
+        low & mask
+    }
+
+    fn refund(self, budget: &MemoryBudget) {
+        let total = self.charged.saturating_add(ordered_input_bytes(&self.accs));
+        budget.release(total);
+    }
+
+    fn find(&self, hash: u64, key_refs: &[KeyPartRef<'_>]) -> Result<Option<usize>, MorselError> {
+        if self.slots.is_empty() {
+            return Ok(None);
+        }
+        let mask = self.slots.len().checked_sub(1).ok_or(MorselError::Corrupt(
+            "flat group table slots unexpectedly empty",
+        ))?;
+        let mut idx = Self::slot_index(hash, mask);
+        loop {
+            let slot = *self
+                .slots
+                .get(idx)
+                .ok_or(MorselError::Corrupt("flat group slot out of bounds"))?;
+            if slot.group == EMPTY_SLOT {
+                return Ok(None);
+            }
+            if slot.hash == hash {
+                let g = usize::try_from(slot.group).map_err(|_| MorselError::Overflow {
+                    what: "flat group index",
+                })?;
+                let group = self
+                    .groups
+                    .get(g)
+                    .ok_or(MorselError::Corrupt("flat group entry missing"))?;
+                if flat_key_equals(group.key, &self.arena_bytes, &self.multi_parts, key_refs) {
+                    return Ok(Some(g));
+                }
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
+    }
+
+    fn ensure_slot_capacity(&mut self, budget: &MemoryBudget) -> Result<(), MorselError> {
+        let next_groups = self.groups.len().saturating_add(1);
+        let need_grow = self.slots.is_empty()
+            || next_groups.saturating_mul(10) > self.slots.len().saturating_mul(7);
+        if !need_grow {
+            return Ok(());
+        }
+        let old_len = self.slots.len();
+        let new_len = if old_len == 0 {
+            INITIAL_HASH_SLOTS.max(4)
+        } else {
+            old_len.checked_mul(2).ok_or(MorselError::Overflow {
+                what: "flat group table slots",
+            })?
+        };
+        let delta_bytes = new_len
+            .saturating_sub(old_len)
+            .saturating_mul(std::mem::size_of::<HashSlot>());
+        budget.charge(delta_bytes)?;
+        let mut new_slots = Vec::new();
+        if let Err(err) = new_slots.try_reserve_exact(new_len) {
+            budget.release(delta_bytes);
+            return Err(err.into());
+        }
+        new_slots.resize(
+            new_len,
+            HashSlot {
+                hash: 0,
+                group: EMPTY_SLOT,
+            },
+        );
+        let mask = new_len.checked_sub(1).ok_or(MorselError::Overflow {
+            what: "flat group slot mask",
+        })?;
+        for slot in &self.slots {
+            if slot.group == EMPTY_SLOT {
+                continue;
+            }
+            let mut idx = Self::slot_index(slot.hash, mask);
+            loop {
+                let dst = new_slots
+                    .get_mut(idx)
+                    .ok_or(MorselError::Corrupt("rehash slot out of bounds"))?;
+                if dst.group == EMPTY_SLOT {
+                    *dst = *slot;
+                    break;
+                }
+                idx = idx.wrapping_add(1) & mask;
+            }
+        }
+        self.slots = new_slots;
+        self.charged = self.charged.saturating_add(delta_bytes);
+        Ok(())
+    }
+
+    fn insert_slot_unchecked(&mut self, hash: u64, g: u32) -> Result<(), MorselError> {
+        let mask = self.slots.len().checked_sub(1).ok_or(MorselError::Corrupt(
+            "flat group table slots empty on insert",
+        ))?;
+        let mut idx = Self::slot_index(hash, mask);
+        loop {
+            let slot = self
+                .slots
+                .get_mut(idx)
+                .ok_or(MorselError::Corrupt("flat group slot out of bounds"))?;
+            if slot.group == EMPTY_SLOT {
+                *slot = HashSlot { hash, group: g };
+                return Ok(());
+            }
+            idx = idx.wrapping_add(1) & mask;
+        }
+    }
+
+    fn accs_mut(&mut self, group_idx: usize) -> Result<&mut [Accumulator], MorselError> {
+        let start = group_idx
+            .checked_mul(self.num_aggs)
+            .ok_or(MorselError::Overflow {
+                what: "accumulator slice start",
+            })?;
+        let end = start
+            .checked_add(self.num_aggs)
+            .ok_or(MorselError::Overflow {
+                what: "accumulator slice end",
+            })?;
+        self.accs
+            .get_mut(start..end)
+            .ok_or(MorselError::Corrupt("accumulator slice out of bounds"))
+    }
+
+    fn rep_slice_mut(&mut self, group_idx: usize) -> Result<&mut [Value], MorselError> {
+        let start = group_idx
+            .checked_mul(self.num_keys)
+            .ok_or(MorselError::Overflow {
+                what: "representative value slice start",
+            })?;
+        let end = start
+            .checked_add(self.num_keys)
+            .ok_or(MorselError::Overflow {
+                what: "representative value slice end",
+            })?;
+        self.rep_values
+            .get_mut(start..end)
+            .ok_or(MorselError::Corrupt("representative slice out of bounds"))
+    }
+
+    /// Inserts a brand-new group for `(hash, key_refs)` from a scanned row, charging its exact
+    /// bytes to `budget` before allocating.
+    fn insert_new_from_row(
+        &mut self,
+        hash: u64,
+        key_refs: &[KeyPartRef<'_>],
+        row: &[Value],
+        shape: &ScanAggregate<'_>,
+        position: usize,
+        budget: &MemoryBudget,
+    ) -> Result<usize, MorselError> {
+        let group_by = shape.group_by;
+        let aggregates = shape.aggregates;
+        let sums = shape.sums;
+        if self.groups.is_empty() && self.num_keys == 0 && self.num_aggs == 0 {
+            self.num_keys = group_by.len();
+            self.num_aggs = aggregates.len();
+        }
+        let g = self.groups.len();
+        let g_u32 = u32::try_from(g).map_err(|_| MorselError::Overflow {
+            what: "group count",
+        })?;
+        if g_u32 == EMPTY_SLOT {
+            return Err(MorselError::Overflow {
+                what: "group count",
+            });
+        }
+        // Compute exact charge before reserving or cloning.
+        let key_bytes: usize = key_refs.iter().map(|&p| key_part_payload_bytes(p)).sum();
+        let multi_bytes = if key_refs.len() > 2 {
+            key_refs
+                .len()
+                .saturating_mul(std::mem::size_of::<ScalarKey>())
+        } else {
+            0
+        };
+        let mut rep_payload = 0usize;
+        for &at in group_by {
+            rep_payload = rep_payload.saturating_add(value_payload_bytes(column(row, at)?));
+        }
+        let rep_bytes = group_by
+            .len()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(rep_payload);
+        let acc_bytes = aggregates
+            .len()
+            .saturating_mul(std::mem::size_of::<Accumulator>());
+        let entry_bytes = std::mem::size_of::<FlatGroup>()
+            .saturating_add(key_bytes)
+            .saturating_add(multi_bytes)
+            .saturating_add(rep_bytes)
+            .saturating_add(acc_bytes);
+
+        self.ensure_slot_capacity(budget)?;
+        budget.charge(entry_bytes)?;
+
+        let prev_bytes = self.arena_bytes.len();
+        let prev_multi = self.multi_parts.len();
+        let prev_reps = self.rep_values.len();
+        let prev_accs = self.accs.len();
+        let insert_res = (|| -> Result<(), MorselError> {
+            let flat_key = push_flat_key(key_refs, &mut self.arena_bytes, &mut self.multi_parts)?;
+            self.rep_values.try_reserve(group_by.len())?;
+            for &at in group_by {
+                self.rep_values.push(
+                    column(row, at)?
+                        .try_clone()
+                        .map_err(|_| MorselError::Alloc)?,
+                );
+            }
+            self.accs.try_reserve(aggregates.len())?;
+            for agg in aggregates {
+                self.accs.push(Accumulator::new(*agg, sums));
+            }
+            self.groups.try_reserve(1)?;
+            self.groups.push(FlatGroup {
+                hash,
+                first_row: position,
+                key: flat_key,
+            });
+            self.insert_slot_unchecked(hash, g_u32)?;
+            Ok(())
+        })();
+        if let Err(err) = insert_res {
+            self.arena_bytes.truncate(prev_bytes);
+            self.multi_parts.truncate(prev_multi);
+            self.rep_values.truncate(prev_reps);
+            self.accs.truncate(prev_accs);
+            self.groups.truncate(g);
+            budget.release(entry_bytes);
+            return Err(err);
+        }
+        self.charged = self.charged.saturating_add(entry_bytes);
+        Ok(g)
+    }
+
+    /// Merges a pre-charged moved group into `self`. Returns `true` if `transferred_bytes` was
+    /// absorbed into `self.charged`, or `false` if the group merged into an existing entry (so the
+    /// caller should immediately release `transferred_bytes` back to `budget`).
+    fn fold_moved_group(
+        &mut self,
+        (hash, first_row): (u64, usize),
+        key_refs: &[KeyPartRef<'_>],
+        rep_vals: &mut [Value],
+        accs: &mut [Accumulator],
+        transferred_bytes: usize,
+        budget: &MemoryBudget,
+    ) -> Result<bool, MorselError> {
+        if let Some(existing) = self.find(hash, key_refs)? {
+            let group = self
+                .groups
+                .get_mut(existing)
+                .ok_or(MorselError::Corrupt("existing flat group missing"))?;
+            if first_row < group.first_row {
+                group.first_row = first_row;
+                let dst_reps = self.rep_slice_mut(existing)?;
+                for (dst, src) in dst_reps.iter_mut().zip(rep_vals.iter_mut()) {
+                    *dst = std::mem::replace(src, Value::Null);
+                }
+            }
+            let dst_accs = self.accs_mut(existing)?;
+            for (dst, src) in dst_accs.iter_mut().zip(accs.iter_mut()) {
+                let moved = std::mem::replace(src, Accumulator::Count(0));
+                dst.merge(moved)?;
+            }
+            return Ok(false);
+        }
+        let g = self.groups.len();
+        let g_u32 = u32::try_from(g).map_err(|_| MorselError::Overflow {
+            what: "group count",
+        })?;
+        if g_u32 == EMPTY_SLOT {
+            return Err(MorselError::Overflow {
+                what: "group count",
+            });
+        }
+        self.ensure_slot_capacity(budget)?;
+        let prev_bytes = self.arena_bytes.len();
+        let prev_multi = self.multi_parts.len();
+        let prev_reps = self.rep_values.len();
+        let prev_accs = self.accs.len();
+        let insert_res = (|| -> Result<(), MorselError> {
+            let flat_key = push_flat_key(key_refs, &mut self.arena_bytes, &mut self.multi_parts)?;
+            self.rep_values.try_reserve(rep_vals.len())?;
+            self.accs.try_reserve(accs.len())?;
+            self.groups.try_reserve(1)?;
+            for slot in rep_vals.iter_mut() {
+                self.rep_values.push(std::mem::replace(slot, Value::Null));
+            }
+            for slot in accs.iter_mut() {
+                self.accs
+                    .push(std::mem::replace(slot, Accumulator::Count(0)));
+            }
+            self.groups.push(FlatGroup {
+                hash,
+                first_row,
+                key: flat_key,
+            });
+            self.insert_slot_unchecked(hash, g_u32)?;
+            Ok(())
+        })();
+        if let Err(err) = insert_res {
+            self.arena_bytes.truncate(prev_bytes);
+            self.multi_parts.truncate(prev_multi);
+            self.rep_values.truncate(prev_reps);
+            self.accs.truncate(prev_accs);
+            self.groups.truncate(g);
+            return Err(err);
+        }
+        self.charged = self.charged.saturating_add(transferred_bytes);
+        Ok(true)
+    }
+
+    /// Scatters all entries out of `self` into `buckets` (`buckets.len() == 1 << radix_bits`),
+    /// transferring their charged bytes to the destination `SpillPartition`s. When `keep_slots` is
+    /// true, clears `self` in place so its already-charged slot array is reused for L2 pre-agg.
+    fn scatter_into(
+        &mut self,
+        buckets: &mut [SpillPartition],
+        radix_bits: u32,
+        keep_slots: bool,
+        budget: &MemoryBudget,
+    ) -> Result<(), MorselError> {
+        let slots_bytes = self
+            .slots
+            .len()
+            .saturating_mul(std::mem::size_of::<HashSlot>());
+        let mut remaining_payload_charge = self.charged.saturating_sub(slots_bytes);
+        {
+            let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> = smallvec::SmallVec::new();
+            for g_idx in 0..self.groups.len() {
+                let group = *self
+                    .groups
+                    .get(g_idx)
+                    .ok_or(MorselError::Corrupt("flat group missing during scatter"))?;
+                extract_key_refs(
+                    group.key,
+                    &self.arena_bytes,
+                    &self.multi_parts,
+                    &mut key_refs,
+                )?;
+                let rep_start = g_idx
+                    .checked_mul(self.num_keys)
+                    .ok_or(MorselError::Overflow {
+                        what: "scatter rep start",
+                    })?;
+                let rep_end =
+                    rep_start
+                        .checked_add(self.num_keys)
+                        .ok_or(MorselError::Overflow {
+                            what: "scatter rep end",
+                        })?;
+                let acc_start = g_idx
+                    .checked_mul(self.num_aggs)
+                    .ok_or(MorselError::Overflow {
+                        what: "scatter acc start",
+                    })?;
+                let acc_end =
+                    acc_start
+                        .checked_add(self.num_aggs)
+                        .ok_or(MorselError::Overflow {
+                            what: "scatter acc end",
+                        })?;
+                let rep_slice = self
+                    .rep_values
+                    .get_mut(rep_start..rep_end)
+                    .ok_or(MorselError::Corrupt("scatter rep slice out of bounds"))?;
+                let acc_slice = self
+                    .accs
+                    .get_mut(acc_start..acc_end)
+                    .ok_or(MorselError::Corrupt("scatter acc slice out of bounds"))?;
+                let bytes = entry_payload_bytes(&key_refs, rep_slice, self.num_aggs)
+                    .min(remaining_payload_charge);
+                let part = radix_partition_of(group.hash, radix_bits);
+                let dst = buckets.get_mut(part).ok_or(MorselError::Overflow {
+                    what: "radix partition index",
+                })?;
+                dst.push_moved(
+                    group.hash,
+                    group.first_row,
+                    &key_refs,
+                    rep_slice,
+                    acc_slice,
+                    bytes,
+                )?;
+                remaining_payload_charge = remaining_payload_charge.saturating_sub(bytes);
+                self.charged = self.charged.saturating_sub(bytes);
+            }
+        }
+        self.groups.clear();
+        self.arena_bytes.clear();
+        self.multi_parts.clear();
+        self.rep_values.clear();
+        self.accs.clear();
+        if remaining_payload_charge > 0 {
+            budget.release(remaining_payload_charge);
+        }
+        if keep_slots {
+            self.slots.fill(HashSlot {
+                hash: 0,
+                group: EMPTY_SLOT,
+            });
+            self.charged = slots_bytes;
+        } else {
+            self.slots.clear();
+            self.slots.shrink_to_fit();
+            budget.release(slots_bytes);
+            self.charged = 0;
+        }
+        Ok(())
+    }
+
+    fn drain_finish(self, out: &mut Vec<Vec<Value>>) -> Result<(), MorselError> {
+        out.try_reserve(self.groups.len())?;
+        let mut reps = self.rep_values.into_iter();
+        let mut accs = self.accs.into_iter();
+        for _ in 0..self.groups.len() {
+            let mut row = Vec::new();
+            row.try_reserve_exact(self.num_keys.saturating_add(self.num_aggs))?;
+            for _ in 0..self.num_keys {
+                let value = reps
+                    .next()
+                    .ok_or(MorselError::Corrupt("missing group key value"))?;
+                row.push(value);
+            }
+            for _ in 0..self.num_aggs {
+                let acc = accs
+                    .next()
+                    .ok_or(MorselError::Corrupt("missing group accumulator"))?;
+                row.push(acc.finish()?);
+            }
+            out.push(row);
+        }
+        Ok(())
+    }
+}
+
+/// Folds a single `SpillPartition` into `into`, immediately refunding duplicate group charges and
+/// remaining spill bytes back to `budget`.
+fn fold_spill_into(
+    into: &mut FlatGroupTable,
+    mut spill: SpillPartition,
+    budget: &MemoryBudget,
+) -> Result<(), MorselError> {
+    let mut remaining_charge = spill.charged;
+    let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> = smallvec::SmallVec::new();
+    for g_idx in 0..spill.groups.len() {
+        let group = *spill
+            .groups
+            .get(g_idx)
+            .ok_or(MorselError::Corrupt("spill group missing"))?;
+        let res = (|| -> Result<(), MorselError> {
+            extract_key_refs(
+                group.key,
+                &spill.arena_bytes,
+                &spill.multi_parts,
+                &mut key_refs,
+            )?;
+            let rep_start = g_idx
+                .checked_mul(spill.num_keys)
+                .ok_or(MorselError::Overflow {
+                    what: "spill rep start",
+                })?;
+            let rep_end = rep_start
+                .checked_add(spill.num_keys)
+                .ok_or(MorselError::Overflow {
+                    what: "spill rep end",
+                })?;
+            let acc_start = g_idx
+                .checked_mul(spill.num_aggs)
+                .ok_or(MorselError::Overflow {
+                    what: "spill acc start",
+                })?;
+            let acc_end = acc_start
+                .checked_add(spill.num_aggs)
+                .ok_or(MorselError::Overflow {
+                    what: "spill acc end",
+                })?;
+            let rep_slice = spill
+                .rep_values
+                .get_mut(rep_start..rep_end)
+                .ok_or(MorselError::Corrupt("spill rep slice out of bounds"))?;
+            let acc_slice = spill
+                .accs
+                .get_mut(acc_start..acc_end)
+                .ok_or(MorselError::Corrupt("spill acc slice out of bounds"))?;
+            let bytes =
+                entry_payload_bytes(&key_refs, rep_slice, spill.num_aggs).min(remaining_charge);
+            remaining_charge = remaining_charge.saturating_sub(bytes);
+            let absorbed = into.fold_moved_group(
+                (group.hash, group.first_row),
+                &key_refs,
+                rep_slice,
+                acc_slice,
+                bytes,
+                budget,
+            )?;
+            if !absorbed {
+                budget.release(bytes);
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            // Release remaining spill bytes plus any unmoved `Accumulator::Ordered` inputs.
+            let unmoved_ordered = ordered_input_bytes(&spill.accs);
+            budget.release(remaining_charge.saturating_add(unmoved_ordered));
+            return Err(err);
+        }
+    }
+    if remaining_charge > 0 {
+        budget.release(remaining_charge);
+    }
+    Ok(())
+}
+
+fn ensure_spilled_buckets(
+    spilled: &mut Vec<SpillPartition>,
+    p_count: usize,
+    num_keys: usize,
+    num_aggs: usize,
+) -> Result<(), MorselError> {
+    if spilled.len() == p_count {
+        return Ok(());
+    }
+    spilled.clear();
+    spilled.try_reserve_exact(p_count)?;
+    spilled.resize_with(p_count, || SpillPartition::new(num_keys, num_aggs));
+    Ok(())
+}
+
+/// A scan with a filter, grouped or not, and its aggregates: 2-phase radix-partitioned parallel
+/// hash aggregation (Leis et al., SIGMOD 2014).
 pub struct ScanAggregate<'a> {
     pub rows: &'a [Vec<Value>],
     pub filter: &'a [Predicate],
@@ -1524,38 +2740,161 @@ pub struct ScanAggregate<'a> {
     pub sums: RealSums,
 }
 
-/// The partial state of a [`ScanAggregate`]: its groups by key.
+/// The partial state of a [`ScanAggregate`]: an L2-sized flat arena group table, optional
+/// thread-local radix overflow partitions during Phase 1, and disjoint combined radix partitions
+/// after Phase 2.
 #[derive(Debug, Default)]
 pub struct AggregatePartial {
-    groups: HashMap<Vec<KeyPart>, Group>,
+    table: FlatGroupTable,
+    spilled: Vec<SpillPartition>,
+    combined: Vec<FlatGroupTable>,
+    l2_cap_bytes: usize,
+    radix_partitions: usize,
+    l2_spills: u64,
+}
+
+impl AggregatePartial {
+    /// Refunds all bytes held by this partial back to `budget`.
+    pub(crate) fn refund(self, budget: &MemoryBudget) {
+        self.table.refund(budget);
+        for spill in self.spilled {
+            spill.refund(budget);
+        }
+        for table in self.combined {
+            table.refund(budget);
+        }
+    }
+
+    fn has_any_groups(&self) -> bool {
+        !self.table.is_empty()
+            || self.spilled.iter().any(|s| !s.is_empty())
+            || self.combined.iter().any(|t| !t.is_empty())
+    }
 }
 
 impl ScanAggregate<'_> {
+    /// Creates a Phase 1 worker partial configured with hardware-derived L2 pre-aggregation
+    /// capacity and radix partition count `next_power_of_two(workers * 2)`.
+    pub(crate) fn empty_for_workers(
+        &self,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> AggregatePartial {
+        let num_keys = self.group_by.len();
+        let num_aggs = self.aggregates.len();
+        let radix_partitions = if workers > 1 && num_keys > 0 {
+            radix_partition_count(workers)
+        } else {
+            1
+        };
+        let per_worker_budget = budget
+            .limit()
+            .checked_div(workers.max(1))
+            .unwrap_or_else(|| budget.limit());
+        let l2_cap_bytes = worker_l2_agg_bytes()
+            .min(per_worker_budget)
+            .max(self.group_bytes().saturating_mul(2));
+        AggregatePartial {
+            table: FlatGroupTable::new(num_keys, num_aggs),
+            spilled: Vec::new(),
+            combined: Vec::new(),
+            l2_cap_bytes,
+            radix_partitions,
+            l2_spills: 0,
+        }
+    }
+
+    /// Configures an already-started pilot partial for parallel Phase 1 execution.
+    pub(crate) fn configure_partial(
+        &self,
+        partial: &mut AggregatePartial,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) {
+        if partial.l2_cap_bytes == 0 && workers > 1 && !self.group_by.is_empty() {
+            let cfg = self.empty_for_workers(workers, budget);
+            partial.l2_cap_bytes = cfg.l2_cap_bytes;
+            partial.radix_partitions = cfg.radix_partitions;
+        }
+    }
+
+    /// Finalizes all groups into output rows without sorting (`O(groups)`), used when callers
+    /// either need no order or apply their own `group_order`.
+    pub fn finish_unordered(
+        &self,
+        partial: AggregatePartial,
+    ) -> Result<Vec<Vec<Value>>, MorselError> {
+        let AggregatePartial {
+            table,
+            spilled,
+            combined,
+            ..
+        } = partial;
+        let mut out = Vec::new();
+        let has_groups = !table.is_empty()
+            || combined.iter().any(|t| !t.is_empty())
+            || spilled.iter().any(|s| !s.is_empty());
+        if !has_groups && self.group_by.is_empty() {
+            let mut row = Vec::new();
+            row.try_reserve_exact(self.aggregates.len())?;
+            for agg in self.aggregates {
+                row.push(Accumulator::new(*agg, self.sums).finish()?);
+            }
+            out.try_reserve_exact(1)?;
+            out.push(row);
+            return Ok(out);
+        }
+        let total_groups = table
+            .len()
+            .saturating_add(
+                combined
+                    .iter()
+                    .map(FlatGroupTable::len)
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                spilled
+                    .iter()
+                    .map(|s| s.groups.len())
+                    .fold(0usize, usize::saturating_add),
+            );
+        out.try_reserve_exact(total_groups)?;
+        if !table.is_empty() {
+            table.drain_finish(&mut out)?;
+        }
+        for part in combined {
+            if !part.is_empty() {
+                part.drain_finish(&mut out)?;
+            }
+        }
+        if spilled.iter().any(|s| !s.is_empty()) {
+            // Only reachable if a caller called `finish_unordered` directly on an uncombined
+            // Phase 1 partial; merge any spilled entries into a single table before draining.
+            let budget = MemoryBudget::new(usize::MAX);
+            let mut merged = FlatGroupTable::new(self.group_by.len(), self.aggregates.len());
+            for spill in spilled {
+                if !spill.is_empty() {
+                    fold_spill_into(&mut merged, spill, &budget)?;
+                }
+            }
+            if !merged.is_empty() {
+                merged.drain_finish(&mut out)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// The answer: one row per group, `group_by`'s values then the aggregates, in key order; with
     /// no `group_by`, one row even over no input.
     pub fn finish(&self, partial: AggregatePartial) -> Result<Vec<Vec<Value>>, MorselError> {
-        let mut groups: Vec<Group> = partial.groups.into_values().collect();
-        if groups.is_empty() && self.group_by.is_empty() {
-            groups.push(Group {
-                first_row: 0,
-                key: Vec::new(),
-                accumulators: self
-                    .aggregates
-                    .iter()
-                    .map(|a| Accumulator::new(*a, self.sums))
-                    .collect(),
+        let mut out = self.finish_unordered(partial)?;
+        let num_keys = self.group_by.len();
+        if num_keys > 0 && out.len() > 1 {
+            out.sort_by(|a, b| {
+                let ka = a.get(..num_keys).unwrap_or_default();
+                let kb = b.get(..num_keys).unwrap_or_default();
+                ka.cmp(kb)
             });
-        }
-        groups.sort_by(|a, b| a.key.cmp(&b.key).then(a.first_row.cmp(&b.first_row)));
-        let mut out = Vec::new();
-        out.try_reserve_exact(groups.len())?;
-        for group in groups {
-            let mut row = group.key;
-            row.try_reserve_exact(group.accumulators.len())?;
-            for accumulator in group.accumulators {
-                row.push(accumulator.finish()?);
-            }
-            out.push(row);
         }
         Ok(out)
     }
@@ -1586,38 +2925,56 @@ impl ScanAggregate<'_> {
         partial: &mut AggregatePartial,
         budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        let mut key = Vec::new();
-        key.try_reserve_exact(self.group_by.len())?;
-        for at in self.group_by {
-            key.push(key_part(column(row, *at)?));
+        let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> = smallvec::SmallVec::new();
+        for &at in self.group_by {
+            key_refs.push(key_part_ref(column(row, at)?));
         }
-        let group = match partial.groups.get_mut(&key) {
-            Some(group) => group,
-            None => {
-                budget.charge(self.group_bytes())?;
-                let mut values = Vec::new();
-                values.try_reserve_exact(self.group_by.len())?;
-                for at in self.group_by {
-                    values.push(
-                        column(row, *at)?
-                            .try_clone()
-                            .map_err(|_| MorselError::Alloc)?,
-                    );
+        let hash = hash_key_refs(&key_refs);
+        let group_idx = match partial.table.find(hash, &key_refs)? {
+            Some(idx) => {
+                if let Some(group) = partial.table.groups.get_mut(idx) {
+                    if position < group.first_row {
+                        group.first_row = position;
+                        let dst_reps = partial.table.rep_slice_mut(idx)?;
+                        for (dst, &at) in dst_reps.iter_mut().zip(self.group_by.iter()) {
+                            *dst = column(row, at)?
+                                .try_clone()
+                                .map_err(|_| MorselError::Alloc)?;
+                        }
+                    }
                 }
-                let accumulators = self
-                    .aggregates
-                    .iter()
-                    .map(|a| Accumulator::new(*a, self.sums))
-                    .collect();
-                partial.groups.try_reserve(1)?;
-                partial.groups.entry(key).or_insert(Group {
-                    first_row: position,
-                    key: values,
-                    accumulators,
-                })
+                idx
+            }
+            None => {
+                // Phase 1 L2 spill: when this worker's thread-local table reaches its L2 cache cap
+                // on a parallel grouped query, flush it into `P` thread-local radix partitions and
+                // reuse its L2 slot buffer.
+                if !self.group_by.is_empty()
+                    && partial.radix_partitions > 1
+                    && partial.l2_cap_bytes > 0
+                    && !partial.table.is_empty()
+                    && partial.table.charged >= partial.l2_cap_bytes
+                {
+                    let p_count = partial.radix_partitions;
+                    let radix_bits = p_count.trailing_zeros();
+                    ensure_spilled_buckets(
+                        &mut partial.spilled,
+                        p_count,
+                        self.group_by.len(),
+                        self.aggregates.len(),
+                    )?;
+                    partial
+                        .table
+                        .scatter_into(&mut partial.spilled, radix_bits, true, budget)?;
+                    partial.l2_spills = partial.l2_spills.saturating_add(1);
+                }
+                partial
+                    .table
+                    .insert_new_from_row(hash, &key_refs, row, self, position, budget)?
             }
         };
-        for (accumulator, aggregate) in group.accumulators.iter_mut().zip(self.aggregates) {
+        let accs = partial.table.accs_mut(group_idx)?;
+        for (accumulator, aggregate) in accs.iter_mut().zip(self.aggregates) {
             accumulator.step(*aggregate, row, position, budget)?;
         }
         Ok(())
@@ -1642,28 +2999,25 @@ impl ScanAggregate<'_> {
         if agg.count_star == 0 {
             return Ok(());
         }
-        let key = Vec::new();
-        let group = match partial.groups.get_mut(&key) {
-            Some(group) => {
-                if first_position < group.first_row {
-                    group.first_row = first_position;
+        let empty_keys: [KeyPartRef<'_>; 0] = [];
+        let hash = hash_key_refs(&empty_keys);
+        let group_idx = match partial.table.find(hash, &empty_keys)? {
+            Some(idx) => {
+                if let Some(group) = partial.table.groups.get_mut(idx) {
+                    if first_position < group.first_row {
+                        group.first_row = first_position;
+                    }
                 }
-                group
+                idx
             }
-            None => {
-                budget.charge(self.group_bytes())?;
-                let accumulators = self
-                    .aggregates
-                    .iter()
-                    .map(|a| Accumulator::new(*a, self.sums))
-                    .collect();
-                partial.groups.try_reserve(1)?;
-                partial.groups.entry(key).or_insert(Group {
-                    first_row: first_position,
-                    key: Vec::new(),
-                    accumulators,
-                })
-            }
+            None => partial.table.insert_new_from_row(
+                hash,
+                &empty_keys,
+                &[],
+                self,
+                first_position,
+                budget,
+            )?,
         };
         let cell_to_value = |cell: Cell| -> Option<Value> {
             match cell {
@@ -1672,7 +3026,8 @@ impl ScanAggregate<'_> {
                 Cell::Real(f) => Some(Value::from_f64(f)),
             }
         };
-        for (accumulator, aggregate) in group.accumulators.iter_mut().zip(self.aggregates) {
+        let accs = partial.table.accs_mut(group_idx)?;
+        for (accumulator, aggregate) in accs.iter_mut().zip(self.aggregates) {
             match (accumulator, *aggregate) {
                 (Accumulator::Count(count), Aggregate::CountStar) => {
                     *count = count.saturating_add(agg.count_star);
@@ -1783,13 +3138,499 @@ impl ScanAggregate<'_> {
     }
 
     fn group_bytes(&self) -> usize {
-        let key = std::mem::size_of::<KeyPart>()
-            .saturating_add(std::mem::size_of::<Value>())
-            .saturating_mul(self.group_by.len());
+        let rep = std::mem::size_of::<Value>().saturating_mul(self.group_by.len());
+        let multi = if self.group_by.len() > 2 {
+            std::mem::size_of::<ScalarKey>().saturating_mul(self.group_by.len())
+        } else {
+            0
+        };
         let accumulators = std::mem::size_of::<Accumulator>().saturating_mul(self.aggregates.len());
-        std::mem::size_of::<Group>()
-            .saturating_add(key)
+        std::mem::size_of::<FlatGroup>()
+            .saturating_add(std::mem::size_of::<HashSlot>().saturating_mul(2))
+            .saturating_add(rep)
+            .saturating_add(multi)
             .saturating_add(accumulators)
+    }
+
+    /// Phase 2 parallel radix-partitioned combine across `workers` threads. Every partition
+    /// `p in 0..P` holds strictly disjoint keys and is combined by one worker without locks,
+    /// leaving disjoint `FlatGroupTable`s in `AggregatePartial::combined` with zero serial merge.
+    pub(crate) fn combine_partials(
+        &self,
+        partials: Vec<AggregatePartial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<AggregatePartial, MorselError> {
+        let total_spills: u64 = partials.iter().map(|p| p.l2_spills).sum();
+        if total_spills > 0 {
+            RADIX_L2_SPILLS.fetch_add(total_spills, Ordering::Relaxed);
+        }
+        let non_empty: Vec<AggregatePartial> = partials
+            .into_iter()
+            .filter_map(|p| {
+                if p.has_any_groups() {
+                    Some(p)
+                } else {
+                    p.refund(budget);
+                    None
+                }
+            })
+            .collect();
+        if non_empty.is_empty() {
+            return Ok(self.empty());
+        }
+        let num_keys = self.group_by.len();
+        let num_aggs = self.aggregates.len();
+        // Fast path: ungrouped or single non-empty partial with no L2 spill.
+        if num_keys == 0 || workers <= 1 {
+            let mut iter = non_empty.into_iter();
+            let Some(mut acc) = iter.next() else {
+                return Ok(self.empty());
+            };
+            // If this single partial had L2 spills, fold them cleanly into its table.
+            if !acc.spilled.is_empty() {
+                let spilled = std::mem::take(&mut acc.spilled);
+                for spill in spilled {
+                    if !spill.is_empty() {
+                        if let Err(err) = fold_spill_into(&mut acc.table, spill, budget) {
+                            acc.refund(budget);
+                            for rest in iter {
+                                rest.refund(budget);
+                            }
+                            return Err(err);
+                        }
+                    } else {
+                        spill.refund(budget);
+                    }
+                }
+            }
+            for other in iter {
+                if let Err(err) = self.merge(&mut acc, other, budget) {
+                    acc.refund(budget);
+                    return Err(err);
+                }
+            }
+            return Ok(acc);
+        }
+
+        // Phase 2 parallel radix combine across `P = next_power_of_two(workers * 2)` disjoint
+        // partitions (`no-shared-writes`: each partition is owned and combined by one worker).
+        let p_count = radix_partition_count(workers);
+        let radix_bits = p_count.trailing_zeros();
+
+        // Step 2a: scatter each worker's remaining L2 table (and any mismatched spills) into `P`
+        // radix partitions in parallel across `workers` threads.
+        let mut partial_slots: Vec<crate::sync::Mutex<Option<AggregatePartial>>> = Vec::new();
+        if let Err(err) = partial_slots.try_reserve_exact(non_empty.len()) {
+            for p in non_empty {
+                p.refund(budget);
+            }
+            return Err(err.into());
+        }
+        partial_slots.extend(
+            non_empty
+                .into_iter()
+                .map(|p| crate::sync::Mutex::new(Some(p))),
+        );
+
+        let next_scatter = AtomicUsize::new(0);
+        let stop_scatter = AtomicBool::new(false);
+        let scatter_worker = || -> Result<Vec<Vec<SpillPartition>>, MorselError> {
+            let mut local_out: Vec<Vec<SpillPartition>> = Vec::new();
+            loop {
+                if stop_scatter.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = next_scatter.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = partial_slots.get(idx) else {
+                    break;
+                };
+                let Some(mut partial) = slot.lock().take() else {
+                    continue;
+                };
+                let mut buckets = if partial.spilled.len() == p_count {
+                    std::mem::take(&mut partial.spilled)
+                } else {
+                    let old_spilled = std::mem::take(&mut partial.spilled);
+                    let mut fresh = Vec::new();
+                    if let Err(err) = fresh.try_reserve_exact(p_count) {
+                        partial.refund(budget);
+                        for s in old_spilled {
+                            s.refund(budget);
+                        }
+                        for vecs in local_out {
+                            for s in vecs {
+                                s.refund(budget);
+                            }
+                        }
+                        stop_scatter.store(true, Ordering::Relaxed);
+                        return Err(err.into());
+                    }
+                    fresh.resize_with(p_count, || SpillPartition::new(num_keys, num_aggs));
+                    // Re-partition any old spills (e.g. if partition count differed).
+                    for mut old in old_spilled {
+                        if old.is_empty() {
+                            old.refund(budget);
+                            continue;
+                        }
+                        let mut rem_charge = old.charged;
+                        let mut key_refs: smallvec::SmallVec<[KeyPartRef<'_>; 4]> =
+                            smallvec::SmallVec::new();
+                        for g_idx in 0..old.groups.len() {
+                            let group = match old.groups.get(g_idx).copied() {
+                                Some(g) => g,
+                                None => break,
+                            };
+                            let step = (|| -> Result<(), MorselError> {
+                                extract_key_refs(
+                                    group.key,
+                                    &old.arena_bytes,
+                                    &old.multi_parts,
+                                    &mut key_refs,
+                                )?;
+                                let r0 = g_idx.saturating_mul(old.num_keys);
+                                let r1 = r0.saturating_add(old.num_keys);
+                                let a0 = g_idx.saturating_mul(old.num_aggs);
+                                let a1 = a0.saturating_add(old.num_aggs);
+                                let reps = old
+                                    .rep_values
+                                    .get_mut(r0..r1)
+                                    .ok_or(MorselError::Corrupt("rescat reps out of bounds"))?;
+                                let accs = old
+                                    .accs
+                                    .get_mut(a0..a1)
+                                    .ok_or(MorselError::Corrupt("rescat accs out of bounds"))?;
+                                let bytes = entry_payload_bytes(&key_refs, reps, old.num_aggs)
+                                    .min(rem_charge);
+                                rem_charge = rem_charge.saturating_sub(bytes);
+                                let p = radix_partition_of(group.hash, radix_bits);
+                                let dst = fresh.get_mut(p).ok_or(MorselError::Overflow {
+                                    what: "radix partition",
+                                })?;
+                                dst.push_moved(
+                                    group.hash,
+                                    group.first_row,
+                                    &key_refs,
+                                    reps,
+                                    accs,
+                                    bytes,
+                                )
+                            })();
+                            if let Err(err) = step {
+                                budget.release(
+                                    rem_charge.saturating_add(ordered_input_bytes(&old.accs)),
+                                );
+                                partial.refund(budget);
+                                for s in fresh {
+                                    s.refund(budget);
+                                }
+                                for vecs in local_out {
+                                    for s in vecs {
+                                        s.refund(budget);
+                                    }
+                                }
+                                stop_scatter.store(true, Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        }
+                        if rem_charge > 0 {
+                            budget.release(rem_charge);
+                        }
+                    }
+                    fresh
+                };
+                if !partial.table.is_empty() {
+                    if let Err(err) =
+                        partial
+                            .table
+                            .scatter_into(&mut buckets, radix_bits, false, budget)
+                    {
+                        partial.refund(budget);
+                        for s in buckets {
+                            s.refund(budget);
+                        }
+                        for vecs in local_out {
+                            for s in vecs {
+                                s.refund(budget);
+                            }
+                        }
+                        stop_scatter.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                } else {
+                    partial.table.refund(budget);
+                }
+                for mut combined_table in partial.combined {
+                    if !combined_table.is_empty() {
+                        if let Err(err) =
+                            combined_table.scatter_into(&mut buckets, radix_bits, false, budget)
+                        {
+                            combined_table.refund(budget);
+                            for s in buckets {
+                                s.refund(budget);
+                            }
+                            for vecs in local_out {
+                                for s in vecs {
+                                    s.refund(budget);
+                                }
+                            }
+                            stop_scatter.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    } else {
+                        combined_table.refund(budget);
+                    }
+                }
+                if let Err(err) = local_out.try_reserve(1) {
+                    for s in buckets {
+                        s.refund(budget);
+                    }
+                    for vecs in local_out {
+                        for s in vecs {
+                            s.refund(budget);
+                        }
+                    }
+                    stop_scatter.store(true, Ordering::Relaxed);
+                    return Err(err.into());
+                }
+                local_out.push(buckets);
+            }
+            Ok(local_out)
+        };
+
+        let scatter_threads = workers.min(partial_slots.len()).max(1);
+        let scatter_res =
+            std::thread::scope(|scope| -> Result<Vec<Vec<SpillPartition>>, MorselError> {
+                let mut handles = Vec::new();
+                handles.try_reserve_exact(scatter_threads.saturating_sub(1))?;
+                for _ in 1..scatter_threads {
+                    if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, scatter_worker) {
+                        handles.push(h);
+                    }
+                }
+                let mine = scatter_worker();
+                let mut all_buckets = Vec::new();
+                let mut first_err = None;
+                match mine {
+                    Ok(v) => all_buckets.extend(v),
+                    Err(e) => first_err = Some(e),
+                }
+                for (idx, h) in handles.into_iter().enumerate() {
+                    match h.join() {
+                        Ok(Ok(v)) => all_buckets.extend(v),
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(MorselError::WorkerLost {
+                                    worker: idx.saturating_add(1),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    for vecs in all_buckets {
+                        for s in vecs {
+                            s.refund(budget);
+                        }
+                    }
+                    return Err(err);
+                }
+                Ok(all_buckets)
+            });
+        let all_buckets = match scatter_res {
+            Ok(v) => v,
+            Err(err) => {
+                for slot in partial_slots {
+                    if let Some(p) = slot.lock().take() {
+                        p.refund(budget);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        // Transpose worker buckets into `P` disjoint partition queues (move-only, zero element copy).
+        let mut by_part: Vec<Vec<SpillPartition>> = Vec::new();
+        if let Err(err) = by_part.try_reserve_exact(p_count) {
+            for vecs in all_buckets {
+                for s in vecs {
+                    s.refund(budget);
+                }
+            }
+            return Err(err.into());
+        }
+        by_part.resize_with(p_count, Vec::new);
+        for worker_buckets in all_buckets {
+            for (dst, spill) in by_part.iter_mut().zip(worker_buckets) {
+                if !spill.is_empty() {
+                    if let Err(err) = dst.try_reserve(1) {
+                        spill.refund(budget);
+                        for list in by_part {
+                            for s in list {
+                                s.refund(budget);
+                            }
+                        }
+                        return Err(err.into());
+                    }
+                    dst.push(spill);
+                } else {
+                    spill.refund(budget);
+                }
+            }
+        }
+        let mut part_slots: Vec<crate::sync::Mutex<Vec<SpillPartition>>> = Vec::new();
+        if let Err(err) = part_slots.try_reserve_exact(p_count) {
+            for list in by_part {
+                for s in list {
+                    s.refund(budget);
+                }
+            }
+            return Err(err.into());
+        }
+        part_slots.extend(by_part.into_iter().map(crate::sync::Mutex::new));
+
+        // Step 2b: All workers combine disjoint radix partitions in parallel.
+        let next_part = AtomicUsize::new(0);
+        let stop_combine = AtomicBool::new(false);
+        let combine_worker = || -> Result<(Vec<FlatGroupTable>, usize, bool), MorselError> {
+            let mut out_tables: Vec<FlatGroupTable> = Vec::new();
+            let mut parts_done = 0usize;
+            loop {
+                if stop_combine.load(Ordering::Relaxed) {
+                    break;
+                }
+                let p = next_part.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = part_slots.get(p) else {
+                    break;
+                };
+                let spills = std::mem::take(&mut *slot.lock());
+                if spills.is_empty() {
+                    continue;
+                }
+                let mut table = FlatGroupTable::new(num_keys, num_aggs);
+                let mut iter = spills.into_iter();
+                for spill in &mut iter {
+                    if let Err(err) = fold_spill_into(&mut table, spill, budget) {
+                        table.refund(budget);
+                        for rest in iter {
+                            rest.refund(budget);
+                        }
+                        for t in out_tables {
+                            t.refund(budget);
+                        }
+                        stop_combine.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                }
+                if !table.is_empty() {
+                    if let Err(err) = out_tables.try_reserve(1) {
+                        table.refund(budget);
+                        for t in out_tables {
+                            t.refund(budget);
+                        }
+                        stop_combine.store(true, Ordering::Relaxed);
+                        return Err(err.into());
+                    }
+                    out_tables.push(table);
+                    parts_done = parts_done.saturating_add(1);
+                } else {
+                    table.refund(budget);
+                }
+            }
+            let did_work = parts_done > 0;
+            Ok((out_tables, parts_done, did_work))
+        };
+
+        let combine_res = std::thread::scope(
+            |scope| -> Result<(Vec<FlatGroupTable>, usize, usize), MorselError> {
+                let mut handles = Vec::new();
+                handles.try_reserve_exact(workers.saturating_sub(1))?;
+                for _ in 1..workers {
+                    if let Ok(h) = std::thread::Builder::new().spawn_scoped(scope, combine_worker) {
+                        handles.push(h);
+                    }
+                }
+                let mine = combine_worker();
+                let mut all_tables = Vec::new();
+                let mut total_parts = 0usize;
+                let mut active_workers = 0usize;
+                let mut first_err = None;
+                match mine {
+                    Ok((tables, parts, active)) => {
+                        all_tables.extend(tables);
+                        total_parts = total_parts.saturating_add(parts);
+                        active_workers = active_workers.saturating_add(usize::from(active));
+                    }
+                    Err(e) => first_err = Some(e),
+                }
+                for (idx, h) in handles.into_iter().enumerate() {
+                    match h.join() {
+                        Ok(Ok((tables, parts, active))) => {
+                            all_tables.extend(tables);
+                            total_parts = total_parts.saturating_add(parts);
+                            active_workers = active_workers.saturating_add(usize::from(active));
+                        }
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err = Some(MorselError::WorkerLost {
+                                    worker: idx.saturating_add(1),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    for t in all_tables {
+                        t.refund(budget);
+                    }
+                    return Err(err);
+                }
+                Ok((all_tables, total_parts, active_workers))
+            },
+        );
+
+        // Refund any untouched partitions on error.
+        let (combined_tables, total_parts, active_workers) = match combine_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                for slot in part_slots {
+                    for spill in std::mem::take(&mut *slot.lock()) {
+                        spill.refund(budget);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        let active_u64 = u64::try_from(active_workers).unwrap_or(u64::MAX);
+        let parts_u64 = u64::try_from(total_parts).unwrap_or(u64::MAX);
+        if active_workers >= 2 {
+            RADIX_PARALLEL_COMBINES.fetch_add(1, Ordering::Relaxed);
+        }
+        if active_u64 > 0 {
+            RADIX_WORKER_PARTICIPATIONS.fetch_add(active_u64, Ordering::Relaxed);
+            RADIX_PARTITIONS_COMBINED.fetch_add(parts_u64, Ordering::Relaxed);
+            RADIX_MAX_WORKERS_SEEN.fetch_max(active_u64, Ordering::Relaxed);
+        }
+
+        Ok(AggregatePartial {
+            table: FlatGroupTable::new(num_keys, num_aggs),
+            spilled: Vec::new(),
+            combined: combined_tables,
+            l2_cap_bytes: 0,
+            radix_partitions: p_count,
+            l2_spills: 0,
+        })
     }
 }
 
@@ -1801,7 +3642,27 @@ impl Pipeline for ScanAggregate<'_> {
     }
 
     fn empty(&self) -> AggregatePartial {
-        AggregatePartial::default()
+        AggregatePartial {
+            table: FlatGroupTable::new(self.group_by.len(), self.aggregates.len()),
+            spilled: Vec::new(),
+            combined: Vec::new(),
+            l2_cap_bytes: 0,
+            radix_partitions: 1,
+            l2_spills: 0,
+        }
+    }
+
+    fn empty_for(&self, workers: usize, budget: &MemoryBudget) -> AggregatePartial {
+        self.empty_for_workers(workers, budget)
+    }
+
+    fn prepare_worker(
+        &self,
+        partial: &mut AggregatePartial,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) {
+        self.configure_partial(partial, workers, budget);
     }
 
     fn run(
@@ -1825,28 +3686,87 @@ impl Pipeline for ScanAggregate<'_> {
     fn merge(
         &self,
         into: &mut AggregatePartial,
-        from: AggregatePartial,
-        _budget: &MemoryBudget,
+        mut from: AggregatePartial,
+        budget: &MemoryBudget,
     ) -> Result<(), MorselError> {
-        into.groups.try_reserve(from.groups.len())?;
-        for (key, group) in from.groups {
-            match into.groups.get_mut(&key) {
-                None => {
-                    into.groups.insert(key, group);
+        // Ensure `into.table` has valid dimensions and absorbs any prior `into.combined`/`spilled`.
+        if into.table.num_keys == 0 && into.table.num_aggs == 0 {
+            into.table.num_keys = self.group_by.len();
+            into.table.num_aggs = self.aggregates.len();
+        }
+        let absorb_table =
+            |dst: &mut FlatGroupTable, mut src: FlatGroupTable| -> Result<(), MorselError> {
+                if src.is_empty() {
+                    src.refund(budget);
+                    return Ok(());
                 }
-                Some(mine) => {
-                    if group.first_row < mine.first_row {
-                        mine.first_row = group.first_row;
-                        mine.key = group.key;
+                let mut single = [SpillPartition::new(src.num_keys, src.num_aggs)];
+                if let Err(err) = src.scatter_into(&mut single, 0, false, budget) {
+                    src.refund(budget);
+                    for s in single {
+                        s.refund(budget);
                     }
-                    for (accumulator, other) in mine.accumulators.iter_mut().zip(group.accumulators)
-                    {
-                        accumulator.merge(other)?;
+                    return Err(err);
+                }
+                for spill in single {
+                    if !spill.is_empty() {
+                        fold_spill_into(dst, spill, budget)?;
+                    } else {
+                        spill.refund(budget);
                     }
                 }
+                Ok(())
+            };
+        for prev in std::mem::take(&mut into.combined) {
+            if let Err(err) = absorb_table(&mut into.table, prev) {
+                from.refund(budget);
+                return Err(err);
+            }
+        }
+        for spill in std::mem::take(&mut into.spilled) {
+            if !spill.is_empty() {
+                if let Err(err) = fold_spill_into(&mut into.table, spill, budget) {
+                    from.refund(budget);
+                    return Err(err);
+                }
+            } else {
+                spill.refund(budget);
+            }
+        }
+        if let Err(err) = absorb_table(&mut into.table, std::mem::take(&mut from.table)) {
+            from.refund(budget);
+            return Err(err);
+        }
+        for spill in std::mem::take(&mut from.spilled) {
+            if !spill.is_empty() {
+                if let Err(err) = fold_spill_into(&mut into.table, spill, budget) {
+                    from.refund(budget);
+                    return Err(err);
+                }
+            } else {
+                spill.refund(budget);
+            }
+        }
+        for part in std::mem::take(&mut from.combined) {
+            if let Err(err) = absorb_table(&mut into.table, part) {
+                from.refund(budget);
+                return Err(err);
             }
         }
         Ok(())
+    }
+
+    fn refund(&self, partial: AggregatePartial, budget: &MemoryBudget) {
+        partial.refund(budget);
+    }
+
+    fn combine_all(
+        &self,
+        partials: Vec<AggregatePartial>,
+        workers: usize,
+        budget: &MemoryBudget,
+    ) -> Result<AggregatePartial, MorselError> {
+        self.combine_partials(partials, workers, budget)
     }
 }
 

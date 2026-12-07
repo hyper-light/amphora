@@ -250,8 +250,25 @@ moving rows out of blocks over positional deltas, which complicate reads [c80].
    wider granule promotes from direct indexing to hashing, and promoting seamlessly to the generic
    `BTreeMap` if a mixed or non-integer group key appears); key-range scans binary-search sorted
    blocks, granules, and boundary-granule keys to skip selection masks whenever no column filter is
-   present, letting unfiltered `COUNT(*)` run in `O(granules)` time. What the copy can't answer
-   exactly reads the rows, counted with its
+   present, letting unfiltered `COUNT(*)` run in `O(granules)` time. `translate/parallel.rs` also
+   lifts `Affinity::Real` restrictions across parallel and columnar shapes for `COUNT`, `MIN`,
+   `MAX`, `SUM`, `AVG`, `GROUP BY`, and numeric comparison or `BETWEEN` predicates (widening stored
+   integers on `REAL` columns via `MorselAggregateData::reals` and preserving `-0.0`/`0.0`,
+   `1`/`1.0`, `NULL`, and mixed-cell semantics while keeping `When::Compare` restricted to
+   `Affinity::Integer`). High-cardinality parallel `GROUP BY` uses a two-phase radix-partitioned
+   flat-arena hash table (`FlatGroupTable` in `vdbe/morsel.rs`, matched by flat value and
+   accumulator arenas in `vdbe/group_table.rs`): each worker pre-aggregates inside an L2-derived
+   budget (`MachineProfile::l2_bytes / 2`) using inline scalar keys and contiguous byte arenas,
+   spills overflow into `P = next_power_of_two(workers * 2)` thread-local radix partitions, and
+   combines disjoint partitions in parallel across all workers (`O(groups / workers)`) with zero
+   serial merge and direct unordered drain (`ScanAggregate::finish_unordered`, with
+   `GroupTable::sort(&[])` skipping redundant sorting), refunding every charged byte to
+   `MemoryBudget` on refusal (`zero` leaked bytes). Sorted `ORDER BY ... LIMIT k` (with optional
+   `OFFSET`) queries run per-worker bounded `k + offset` binary max-heaps (`TopNHeap` in
+   `vdbe/morsel_scan.rs`) with `O(1)` worst-entry pruning, explicit `NULLS FIRST`/`NULLS LAST` and
+   deterministic rowid tie-breaking matching serial VDBE, immediate `MemoryBudget` refund on
+   eviction or refusal, and a bounded `O(workers * (k + offset))` candidate merge. What the copy
+   can't answer exactly reads the rows, counted with its
    reason: text or a blob in a column it sums or tests for truth (SQLite takes their numeric prefix),
    a transaction that wrote, a snapshot no generation answers, groups past the statement's memory.
 
