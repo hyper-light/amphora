@@ -401,7 +401,7 @@ fn any_and_all_of_bound_arrays_answer_19s_truth_table_and_seek_the_key() {
     let (conn, mut session) = open(&dir);
     ok(
         &mut session,
-        "CREATE TABLE acct (aid int4 PRIMARY KEY, big int8 NOT NULL, name text NOT NULL)",
+        "CREATE TABLE acct (aid int4 NOT NULL, big int8 NOT NULL, name text NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (aid)",
     );
     insert(
         &mut session,
@@ -553,7 +553,7 @@ fn aggregates_answer_19s_values_and_types_over_the_wire() {
     let (_conn, mut session) = open(&dir);
     ok(
         &mut session,
-        "CREATE TABLE m (id int4 PRIMARY KEY, g int4, v int4, s text)",
+        "CREATE TABLE m (id int4 NOT NULL, g int4, v int4, s text); ALTER TABLE m ADD PRIMARY KEY (id)",
     );
     let s = |v: &str| Some(v.to_owned());
     let empty = ok(
@@ -670,7 +670,7 @@ fn analyze_and_vacuum_analyze_write_the_engines_statistics() {
     let (conn, mut session) = open(&dir);
     ok(
         &mut session,
-        "CREATE TABLE s (id int4 PRIMARY KEY, k int4 NOT NULL)",
+        "CREATE TABLE s (id int4 NOT NULL, k int4 NOT NULL); ALTER TABLE s ADD PRIMARY KEY (id)",
     );
     // Analysis has no CREATE INDEX yet: the engine's own, on the connection the session runs on.
     conn.execute("CREATE INDEX s_k ON s (k)").unwrap();
