@@ -1741,7 +1741,11 @@ impl Writer<'_> {
         let Some(limit) = limit else {
             return Ok(None);
         };
-        let value = match self.value(limit)? {
+        let value = match self.folded_const(limit) {
+            Some(value) => value.clone(),
+            None => self.value(limit)?,
+        };
+        let value = match value {
             None => return Ok(None),
             Some(Value::Int8(value)) => value,
             Some(_) => return Err(Error::internal("a limit isn't a bigint")),
@@ -2055,7 +2059,7 @@ impl Writer<'_> {
         if matches!(mode, SelectMode::Full { .. }) && core.targets.iter().all(|t| t.junk) {
             return Err(Error::unsupported("a SELECT of no columns"));
         }
-        let evaluated_limit = if force_limit.is_none() {
+        let evaluated_limit = if force_limit.is_none() && !matches!(mode, SelectMode::ExistsOne) {
             self.eval_limit_opt(core.limit)?
         } else {
             None
@@ -3194,13 +3198,12 @@ impl Writer<'_> {
                 let simplify = !subq.query.has_aggregates
                     && !has_unrewritten_agg
                     && subq.query.having.is_none()
-                    && limit_allows_exists_simplify(
-                        self.query,
-                        self.session,
-                        self.params,
-                        &self.constant,
-                        subq.query.limit,
-                    );
+                    && subq.query.limit.is_none_or(|l| {
+                        self.plan
+                            .fold_cache
+                            .get(l.index())
+                            .is_some_and(FoldedVal::allows_exists_simplify)
+                    });
                 let select_ref = if simplify {
                     SelectRef::SubQueryExists(idx)
                 } else {
@@ -3761,6 +3764,15 @@ impl FoldedVal {
             Self::Const(None) | Self::Const(Some(Value::Bool(false)))
         )
     }
+
+    /// REL_19_0 `simplify_EXISTS_query` (`subselect.c:1922-1928`): only a folded constant `NULL`
+    /// (`LIMIT ALL`) or positive `int8` (`> 0`) permits dropping the `EXISTS` targetlist.
+    fn allows_exists_simplify(&self) -> bool {
+        matches!(
+            self,
+            Self::Const(None) | Self::Const(Some(Value::Int8(1..)))
+        )
+    }
 }
 
 /// Demand, constant-folding, and row-pulling plan produced once per statement by `plan_statement`.
@@ -3827,29 +3839,6 @@ fn cte_non_junk_target(targets: &[Target], attnum: usize) -> Option<ExprId> {
         .filter(|t| !t.junk)
         .nth(col_idx)
         .map(|t| t.expr)
-}
-
-/// REL_19_0 `simplify_EXISTS_query` (`subselect.c:1888`) limit eligibility check: an `EXISTS`
-/// target list may be dropped only when there is no `LIMIT` or `LIMIT` is a constant evaluating to
-/// `NULL` (`ALL`) or a positive integer (`> 0`). `LIMIT 0`, `LIMIT -1`, or non-constant limits
-/// disqualify simplification so target planning errors fire first.
-fn limit_allows_exists_simplify(
-    query: &Query,
-    session: &Session<'_>,
-    params: &[Option<Value>],
-    constant: &[bool],
-    limit: Option<ExprId>,
-) -> bool {
-    let Some(l) = limit else {
-        return true;
-    };
-    if constant.get(l.index()) != Some(&true) {
-        return false;
-    }
-    matches!(
-        func::eval(&query.exprs, l, session, params),
-        Ok(None) | Ok(Some(Value::Int8(1..)))
-    )
 }
 
 /// Whether `root` (including through correlated `SubLink`s) references any `Var` belonging to
@@ -4121,7 +4110,9 @@ impl<'a> Planner<'a> {
                     && cte.query.group.is_empty()
                     && cte.query.having.is_none()
                     && !cte.query.has_aggregates
+                    && cte.query.sort.is_empty()
                     && cte.query.limit.is_none()
+                    && cte.query.local_ctes.is_empty()
             })
             .collect();
         let local_cte = query
@@ -4252,12 +4243,16 @@ impl<'a> Planner<'a> {
     }
 
     fn peek_limit_zero(&self, limit: Option<ExprId>) -> bool {
-        limit.is_some_and(|l| {
-            self.constant.get(l.index()) == Some(&true)
-                && matches!(
-                    func::eval(&self.query.exprs, l, self.session, self.params),
-                    Ok(Some(Value::Int8(0)))
-                )
+        limit.is_some_and(|l| match self.fold_cache.get(l.index()) {
+            Some(FoldedVal::Const(Some(Value::Int8(0)))) => true,
+            Some(FoldedVal::Const(_) | FoldedVal::Runtime) => false,
+            Some(FoldedVal::Unvisited) | None => {
+                self.constant.get(l.index()) == Some(&true)
+                    && matches!(
+                        func::eval(&self.query.exprs, l, self.session, self.params),
+                        Ok(Some(Value::Int8(0)))
+                    )
+            }
         })
     }
 
@@ -5480,23 +5475,26 @@ impl<'a> Planner<'a> {
                         .subqueries
                         .get(idx)
                         .ok_or_else(|| Error::internal("SubQuery missing"))?;
-                    let sub_limit_zero = self.peek_limit_zero(subq.query.limit);
+                    let subq_has_aggregates = subq.query.has_aggregates;
+                    let subq_having_none = subq.query.having.is_none();
+                    let subq_limit = subq.query.limit;
+                    // REL_19_0 `simplify_EXISTS_query` (`subselect.c:1888-1932`): fold `LIMIT`
+                    // before planning the targetlist so LIMIT folding errors fire first.
                     let simplified_exists = if is_exists {
                         let has_unrewritten_agg =
                             subquery_has_unrewritten_agg(self.query, idx, &[])?;
-                        !subq.query.has_aggregates
-                            && !has_unrewritten_agg
-                            && subq.query.having.is_none()
-                            && limit_allows_exists_simplify(
-                                self.query,
-                                self.session,
-                                self.params,
-                                self.constant,
-                                subq.query.limit,
-                            )
+                        if !subq_has_aggregates && !has_unrewritten_agg && subq_having_none {
+                            match subq_limit {
+                                None => true,
+                                Some(limit) => self.fold_expr(limit)?.allows_exists_simplify(),
+                            }
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
+                    let sub_limit_zero = self.peek_limit_zero(subq_limit);
                     let sub_pull = pull_rows && !sub_limit_zero;
                     let already_mode = if simplified_exists {
                         self.planned_subq_full.get(idx) == Some(&true)
@@ -8344,5 +8342,167 @@ mod tests {
             .unwrap()
             .join();
         assert!(done.is_ok());
+    }
+
+    /// W4-B4a2-R6 (`T-PG.9.2`): PG 19 `is_simple_subquery` CTE pull-up barriers (`ORDER BY` and
+    /// nested `WITH`).
+    #[test]
+    fn t_pg_9_2_w4_b4a2_r6_cte_barriers() {
+        struct R6Fixture;
+        impl Relations for R6Fixture {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+                if ns == 2200 && name == "totals" {
+                    Some(60001)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                (oid == 60001).then(|| (2200, "totals".to_owned()))
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                if oid == 60001 {
+                    vec![Column {
+                        name: "v".to_owned(),
+                        type_oid: type_oid::INT4,
+                        typmod: -1,
+                        not_null: false,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let run = |sql: &str| -> Result<Lowered, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| R6Fixture.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &R6Fixture,
+                time_zone: &zone,
+                now: Some(820_000_000_000_000),
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            let q = analyze(&tree, stmts[0], &session, &[])?;
+            lower(&q, &session, &[])
+        };
+
+        // ORDER BY, nested WITH, and LIMIT block PG 19 `is_simple_subquery` pull-up so
+        // COALESCE(x, 1/0) still evaluates 1/0 -> 22012.
+        for sql in [
+            "WITH q(x) AS (SELECT 7 ORDER BY 1) INSERT INTO totals VALUES ((SELECT COALESCE(x,1/0) FROM q))",
+            "WITH q(x) AS (WITH c AS (SELECT 1) SELECT 8) INSERT INTO totals VALUES ((SELECT COALESCE(x,1/0) FROM q))",
+            "WITH q(x) AS (SELECT 9 LIMIT 1) INSERT INTO totals VALUES ((SELECT COALESCE(x,1/0) FROM q))",
+            "WITH q(x) AS (SELECT 7 ORDER BY 1) SELECT COALESCE(x, 1/0) FROM q",
+            "WITH q(x) AS (WITH c AS (SELECT 1) SELECT 8) SELECT COALESCE(x, 1/0) FROM q",
+            "WITH q(x) AS (WITH c(y) AS (SELECT 8) SELECT y FROM c) SELECT COALESCE(x, 1/0) FROM q",
+        ] {
+            let err = run(sql).expect_err(sql);
+            assert_eq!(err.sqlstate, sqlstate::DIVISION_BY_ZERO, "{sql}");
+        }
+        // Plain single-ref CTE without barriers still folds x = 10 and drops 1/0.
+        let plain_insert = run(
+            "WITH q(x) AS (SELECT 10) INSERT INTO totals VALUES ((SELECT COALESCE(x,1/0) FROM q))",
+        )
+        .unwrap();
+        assert!(
+            !plain_insert.sql.contains("pg_proc_154"),
+            "{}",
+            plain_insert.sql
+        );
+        assert!(
+            plain_insert
+                .binds
+                .contains(&(type_oid::INT4, Some(Value::Int4(10)))),
+            "{:?}",
+            plain_insert.binds
+        );
+        // Non-erroring CTEs with ORDER BY or nested WITH still lower cleanly; inner simple CTE
+        // pulls up inside outer CTE's own body.
+        for sql in [
+            "WITH q(x) AS (SELECT 7 ORDER BY 1) INSERT INTO totals VALUES ((SELECT COALESCE(x,0) FROM q))",
+            "WITH q(x) AS (WITH c AS (SELECT 1) SELECT 8) INSERT INTO totals VALUES ((SELECT COALESCE(x,0) FROM q))",
+            "WITH q(x) AS (WITH c(y) AS (SELECT 8) SELECT COALESCE(y, 1/0) FROM c) SELECT x FROM q",
+        ] {
+            assert!(run(sql).is_ok(), "{sql}");
+        }
+    }
+
+    /// W4-B4a2-R6 (`T-PG.9.2`): PG 19 `simplify_EXISTS_query` folds `LIMIT` before targetlist when
+    /// no aggregate or `HAVING` blocker prevents simplification.
+    #[test]
+    fn t_pg_9_2_w4_b4a2_r6_exists_error_order() {
+        for (sql, expected) in [
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT 2147483647+1)",
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "SELECT EXISTS(SELECT 2147483647+1 LIMIT 1/0)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT 0)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT -1)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT CASE WHEN false THEN 1 ELSE 2147483647+1 END)",
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT (SELECT 1) + (2147483647+1))",
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 LIMIT (SELECT 2147483647+1))",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT EXISTS(SELECT max(1/0) LIMIT 2147483647+1)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 HAVING true LIMIT 2147483647+1)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT (SELECT 1/0 LIMIT 2147483647+1)",
+                sqlstate::DIVISION_BY_ZERO,
+            ),
+            (
+                "SELECT 1 WHERE EXISTS(SELECT 1/0 LIMIT 2147483647+1)",
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "SELECT EXISTS(SELECT 1/0 FROM pgbench_accounts GROUP BY aid LIMIT 2147483647+1)",
+                sqlstate::NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+        ] {
+            let err = lowered(sql).expect_err(sql);
+            assert_eq!(err.sqlstate, expected, "{sql}");
+        }
+        for sql in [
+            "SELECT EXISTS(SELECT 1/0 LIMIT 1)",
+            "SELECT EXISTS(SELECT 1/0 LIMIT NULL)",
+            "SELECT EXISTS(SELECT 1/0 LIMIT CASE WHEN true THEN 1 ELSE 2147483647+1 END)",
+            "SELECT EXISTS(SELECT 1/0 LIMIT CASE WHEN true THEN 1 ELSE (SELECT 1/0) END)",
+        ] {
+            let out = lowered(sql).unwrap();
+            assert_eq!(out.sql, "SELECT (EXISTS (SELECT 1))", "{sql}");
+        }
     }
 }
