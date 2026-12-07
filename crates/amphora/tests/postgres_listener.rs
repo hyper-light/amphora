@@ -716,7 +716,8 @@ fn t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_i
         waiter.log_in().await;
         for sql in [
             "create table t(a int not null, b int)",
-            "insert into t(a, b) values (1, 10), (2, 20)",
+            "insert into t(a, b) values (1, 10)",
+            "insert into t(a, b) values (2, 20)",
             "begin",
             "update t set b = b + 1 where a = 2",
         ] {
@@ -743,9 +744,10 @@ fn t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_i
         assert_eq!(answer[0], (b'C', b"COMMIT\0".to_vec()));
         assert_eq!(waiter.recv().await, Some((b'C', b"UPDATE 1\0".to_vec())));
         assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
-        let answer = holder.query("select b from t order by a").await;
+        let answer = holder.query("select b from t where a = 1").await;
         assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x0211".to_vec()));
-        assert_eq!(answer[2], (b'D', b"\x00\x01\x00\x00\x00\x03121".to_vec()));
+        let answer = holder.query("select b from t where a = 2").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x03121".to_vec()));
     });
 }
 
