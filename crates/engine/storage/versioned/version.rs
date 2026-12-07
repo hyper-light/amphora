@@ -13746,25 +13746,39 @@ impl Versioned {
 
     pub fn make_tree(&self, cmp: super::blink::Comparator) -> Result<u64> {
         let _ddl = self.tree_ddl.lock();
-        let next = self.tree_slots.load(Ordering::Acquire);
-        let id = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
+        let mut next = self.tree_slots.load(Ordering::Acquire);
+        let id = if self.provisional.has_any.load(Ordering::Acquire) {
+            let map = self.provisional.trees.read();
+            loop {
+                let candidate = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
+                if !map.contains_key(&candidate) {
+                    break candidate;
+                }
+                next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+        } else {
+            u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?
+        };
         let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         let vt = Arc::new(VTree::new(id, Tree::create(&self.pool, cmp)?));
         self.trees.insert(slot_id, TreeSlotEntry::new(vt))?;
         let new_slots = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        self.tree_slots.store(new_slots, Ordering::Release);
+        self.tree_slots.fetch_max(new_slots, Ordering::AcqRel);
         self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(id)
     }
 
-    /// Recovery's replay of a tree made: an empty tree ordered by `cmp` under `id`, at or past the
-    /// next (`AC-NS.2.5`). Ids between are of trees whose making failed before its record was
-    /// durable: none of them is a tree.
+    /// Recovery's replay of a tree made: an empty tree ordered by `cmp` under `id` (`AC-NS.2.5`).
+    /// Supports both sparse gaps (concurrent provisional DDL rolled back before a higher ID
+    /// committed) and out-of-order commits (a higher provisional tree ID committed before a lower
+    /// one, including across a passive checkpoint whose root table left the lower slot empty),
+    /// while refusing duplicate creation on an already-occupied slot with [`LimboError::Corrupt`].
     pub fn remake_tree(&self, id: u64, cmp: super::blink::Comparator) -> Result<()> {
         let _ddl = self.tree_ddl.lock();
         let cur_slots = self.tree_slots.load(Ordering::Acquire);
         let at = usize::try_from(id).map_err(|_| LimboError::IntegerOverflow)?;
-        if at < cur_slots {
+        let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        if self.trees.get_initialized_unpinned(slot_id).is_some() {
             return Err(LimboError::Corrupt(format!(
                 "versioned storage: tree {id} made twice"
             )));
@@ -13777,12 +13791,21 @@ impl Versioned {
                 "versioned storage: tree {id} made past every tree the pages could hold"
             )));
         }
-        let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         let tree = Tree::create(&self.pool, cmp)?;
-        self.trees
-            .insert(slot_id, TreeSlotEntry::new(Arc::new(VTree::new(id, tree))))?;
+        match self
+            .trees
+            .insert(slot_id, TreeSlotEntry::new(Arc::new(VTree::new(id, tree))))
+        {
+            Ok(()) => {}
+            Err(LimboError::Conflict(_)) => {
+                return Err(LimboError::Corrupt(format!(
+                    "versioned storage: tree {id} made twice"
+                )));
+            }
+            Err(err) => return Err(err),
+        }
         let new_slots = at.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        self.tree_slots.store(new_slots, Ordering::Release);
+        self.tree_slots.fetch_max(new_slots, Ordering::AcqRel);
         self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }

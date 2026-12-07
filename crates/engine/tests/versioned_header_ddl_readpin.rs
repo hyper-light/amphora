@@ -934,3 +934,214 @@ fn analyze_and_provisional_table_auto_rowid_commit_and_rollback() {
         );
     }
 }
+
+#[test]
+fn provisional_ddl_sparse_and_out_of_order_replay_recovers_cleanly() {
+    use amphora_engine::storage::versioned::blink::{Comparator, Descender};
+    use amphora_engine::storage::versioned::durable::Database as VDatabase;
+    use amphora_engine::storage::versioned::switch::Switch;
+    use amphora_engine::CheckpointMode;
+
+    let cmp = || -> Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+
+    // (a) Sparse gap: Conn A stages provisional tree 3 and rolls back while Conn B commits
+    // provisional tree 4 -> detached reopen recovers tree 4 cleanly and subsequent DDL works.
+    let dir = tempfile::tempdir().unwrap();
+    let sparse_path = dir.path().join("sparse_provisional.db");
+    {
+        let (db, conn_a) = open_versioned_sqlite(&sparse_path, None);
+        let conn_b = db.connect(ConnectOpts::new()).unwrap();
+        let storage = conn_a.versioned_storage().unwrap();
+        assert_eq!(storage.tree_slot_count(), 3);
+
+        conn_a.execute("BEGIN").unwrap();
+        conn_a
+            .execute("CREATE TABLE rolled_a (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        assert_eq!(storage.tree_slot_count(), 3);
+
+        conn_b.execute("BEGIN").unwrap();
+        conn_b
+            .execute("CREATE TABLE kept_b (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn_b
+            .execute("INSERT INTO kept_b VALUES (1, 'from_b')")
+            .unwrap();
+        conn_b.execute("COMMIT").unwrap();
+        assert_eq!(
+            storage.tree_slot_count(),
+            5,
+            "tree 4 committed past provisional tree 3 leaves slot 3 empty"
+        );
+
+        conn_a.execute("ROLLBACK").unwrap();
+        assert_eq!(storage.tree_slot_count(), 5);
+    }
+    {
+        let (_db, conn) = open_versioned_sqlite(&sparse_path, None);
+        assert_eq!(
+            query_text(&conn, "SELECT v FROM kept_b WHERE id = 1"),
+            "from_b"
+        );
+        assert!(conn.prepare("SELECT * FROM rolled_a").is_err());
+        conn.execute("CREATE TABLE after_reopen (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO after_reopen VALUES (1, 'ok')")
+            .unwrap();
+    }
+    {
+        let (_db, conn) = open_versioned_sqlite(&sparse_path, None);
+        assert_eq!(
+            query_text(&conn, "SELECT v FROM kept_b WHERE id = 1"),
+            "from_b"
+        );
+        assert_eq!(
+            query_text(&conn, "SELECT v FROM after_reopen WHERE id = 1"),
+            "ok"
+        );
+    }
+
+    // (b) Out-of-order commit: Conn B commits provisional tree 4 BEFORE Conn A commits
+    // provisional tree 3 -> crash reopen replays Op::Made(4) then Op::Made(3) cleanly.
+    let sim_ooo = Arc::new(Simulated::new(31, 4).unwrap());
+    let (root_a, root_b);
+    {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open(
+            io,
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim_ooo.clone()),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let sw_a = Switch::new(storage.clone());
+        let sw_b = Switch::new(storage.clone());
+
+        root_a = sw_a.make_tree(true).unwrap();
+        root_b = sw_b.make_tree(true).unwrap();
+        assert_eq!(root_a, 3);
+        assert_eq!(root_b, 4);
+
+        // Commit tree 4 first, then tree 3 out of provisional ID order.
+        sw_b.finish(false).unwrap();
+        assert_eq!(storage.tree_slot_count(), 5);
+        sw_a.finish(false).unwrap();
+        assert_eq!(storage.tree_slot_count(), 5);
+    }
+    sim_ooo.power_cut().unwrap();
+    {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open(
+            io,
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim_ooo.clone()),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        assert_eq!(
+            storage.tree_slot_count(),
+            5,
+            "tree_slots must stay 5 (never shrink to 4 after replaying tree 3)"
+        );
+
+        // Next provisional tree allocates slot 5 cleanly without colliding with 3 or 4.
+        let sw_c = Switch::new(storage.clone());
+        let root_c = sw_c.make_tree(true).unwrap();
+        assert_eq!(root_c, 5);
+        sw_c.finish(false).unwrap();
+    }
+    // Verify BOTH recovered trees 3 and 4 (plus newly created tree 5) are live and writable/readable
+    // directly through durable::Database across another crash reopen.
+    sim_ooo.power_cut().unwrap();
+    {
+        let vdb = VDatabase::open(sim_ooo.clone(), 256, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = vdb.begin().unwrap();
+        vdb.put(&mut d, &mut txn, 3, b"k3", b"tree3_row").unwrap();
+        vdb.put(&mut d, &mut txn, 4, b"k4", b"tree4_row").unwrap();
+        vdb.put(&mut d, &mut txn, 5, b"k5", b"tree5_row").unwrap();
+        vdb.commit(txn, &mut d, vdb.lane(), true).unwrap();
+    }
+    sim_ooo.power_cut().unwrap();
+    {
+        let vdb = VDatabase::open(sim_ooo.clone(), 256, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        let snap = vdb.snapshot().unwrap();
+        assert_eq!(
+            vdb.get(&mut d, &snap, 3, b"k3").unwrap().as_deref(),
+            Some(&b"tree3_row"[..])
+        );
+        assert_eq!(
+            vdb.get(&mut d, &snap, 4, b"k4").unwrap().as_deref(),
+            Some(&b"tree4_row"[..])
+        );
+        assert_eq!(
+            vdb.get(&mut d, &snap, 5, b"k5").unwrap().as_deref(),
+            Some(&b"tree5_row"[..])
+        );
+        vdb.close_snapshot(snap);
+    }
+
+    // (c) Passive checkpoint between Conn B committing tree 4 (roots[3] == 0, roots[4] != 0)
+    // and Conn A committing tree 3 -> post-checkpoint Op::Made(3) replays into empty slot 3.
+    let sim_ckpt = Arc::new(Simulated::new(37, 4).unwrap());
+    {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open(
+            io,
+            ":memory:",
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_disk(sim_ckpt.clone()),
+        )
+        .unwrap();
+        let conn = db.connect(ConnectOpts::new()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let sw_a = Switch::new(storage.clone());
+        let sw_b = Switch::new(storage.clone());
+
+        let ra = sw_a.make_tree(true).unwrap();
+        let rb = sw_b.make_tree(true).unwrap();
+        assert_eq!((ra, rb), (3, 4));
+
+        sw_b.finish(false).unwrap();
+        storage
+            .checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        sw_a.finish(false).unwrap();
+    }
+    sim_ckpt.power_cut().unwrap();
+    {
+        let vdb = VDatabase::open(sim_ckpt.clone(), 256, 2, cmp).unwrap();
+        let mut d = Descender::new();
+        let mut txn = vdb.begin().unwrap();
+        vdb.put(&mut d, &mut txn, 3, b"p3", b"post_ckpt_3").unwrap();
+        vdb.put(&mut d, &mut txn, 4, b"p4", b"pre_ckpt_4").unwrap();
+        vdb.commit(txn, &mut d, vdb.lane(), true).unwrap();
+        let snap = vdb.snapshot().unwrap();
+        assert_eq!(
+            vdb.get(&mut d, &snap, 3, b"p3").unwrap().as_deref(),
+            Some(&b"post_ckpt_3"[..])
+        );
+        assert_eq!(
+            vdb.get(&mut d, &snap, 4, b"p4").unwrap().as_deref(),
+            Some(&b"pre_ckpt_4"[..])
+        );
+        vdb.close_snapshot(snap);
+
+        // (d) Negative control: duplicate remake_tree on an already-occupied slot fails closed
+        // with typed LimboError::Corrupt.
+        let dup3 = vdb.v.remake_tree(3, cmp());
+        assert!(
+            matches!(dup3, Err(LimboError::Corrupt(_))),
+            "duplicate remake_tree on live tree 3 must return Corrupt, got {dup3:?}"
+        );
+        let dup4 = vdb.v.remake_tree(4, cmp());
+        assert!(
+            matches!(dup4, Err(LimboError::Corrupt(_))),
+            "duplicate remake_tree on live tree 4 must return Corrupt, got {dup4:?}"
+        );
+    }
+}
