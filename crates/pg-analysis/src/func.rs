@@ -9,9 +9,9 @@ use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{Proc, type_by_oid};
 use amphora_pg_parser::tree::BoolOp;
 
-use crate::array::{self, Array};
+use crate::array::{self, Array, Dimension};
 use crate::binary::NAMEDATALEN;
-use crate::coerce::element_type;
+use crate::coerce::{self, element_type};
 use crate::expr::{ExprId, ExprKind, Exprs};
 use crate::{Error, Session, datetime, format_type, sqlstate};
 
@@ -827,9 +827,16 @@ pub fn eval(
                         })?;
                     values.push(value.clone());
                 }
-                ExprKind::Op { args, .. } | ExprKind::Func { args, .. } => {
+                ExprKind::Op { args, .. }
+                | ExprKind::Func { args, .. }
+                | ExprKind::Array { elements: args } => {
                     steps.push(Step::Leave(id));
                     steps.extend(args.iter().rev().map(|a| Step::Enter(*a)));
+                }
+                ExprKind::ScalarArrayOp { left, right, .. } => {
+                    steps.push(Step::Leave(id));
+                    steps.push(Step::Enter(*right));
+                    steps.push(Step::Enter(*left));
                 }
                 ExprKind::Relabel { arg, .. }
                 | ExprKind::ViaIo { arg, .. }
@@ -926,10 +933,78 @@ fn leave(
         ExprKind::NullTest { not, .. } => {
             Some(Value::Bool(values.pop().flatten().is_some() == *not))
         }
+        ExprKind::ScalarArrayOp {
+            function, use_or, ..
+        } => {
+            let array = values.pop().flatten();
+            let scalar = values.pop().flatten();
+            scalar_array_op(function, *use_or, scalar, array, session)?
+        }
+        ExprKind::Array { elements } => {
+            let at = values.len().saturating_sub(elements.len());
+            let elements = values.split_off(at);
+            let length = i32::try_from(elements.len()).map_err(|_| {
+                Error::new(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "array size exceeds the maximum allowed".to_owned(),
+                )
+            })?;
+            let dimensions = if length == 0 {
+                Vec::new()
+            } else {
+                vec![Dimension { lower: 1, length }]
+            };
+            Some(Value::Array(Array {
+                element: coerce::element_type(coerce::base_type(e.type_oid)),
+                dimensions,
+                elements,
+            }))
+        }
         _ => return Err(Error::internal("an expression has no value")),
     };
     values.push(value);
     Ok(())
+}
+
+/// `ExecEvalScalarArrayOp` (REL_19_0 src/backend/executor/execExprInterp.c): `scalar op ANY (array)`
+/// where `use_or`, else `scalar op ALL (array)`. A NULL array is NULL; an empty one is FALSE for ANY
+/// and TRUE for ALL, whatever the scalar; else a NULL scalar of a strict operator is NULL; else
+/// ANY is TRUE at the first element it holds of and ALL FALSE at the first it doesn't, and either is
+/// NULL past an element the operator gives NULL for.
+pub fn scalar_array_op(
+    function: &Proc,
+    use_or: bool,
+    scalar: Option<Value>,
+    array: Option<Value>,
+    session: &Session<'_>,
+) -> Result<Option<Value>, Error> {
+    let Some(array) = array else {
+        return Ok(None);
+    };
+    let Value::Array(array) = array else {
+        return Err(mismatch());
+    };
+    if array.elements.is_empty() {
+        return Ok(Some(Value::Bool(!use_or)));
+    }
+    if scalar.is_none() && function.strict {
+        return Ok(None);
+    }
+    let mut null = false;
+    for element in array.elements {
+        match call(function, &[scalar.clone(), element], session)? {
+            None => null = true,
+            Some(held) if boolean(Some(&held))? == use_or => {
+                return Ok(Some(Value::Bool(use_or)));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(if null {
+        None
+    } else {
+        Some(Value::Bool(!use_or))
+    })
 }
 
 /// A built-in function's value over these arguments: NULL over a NULL where it is strict

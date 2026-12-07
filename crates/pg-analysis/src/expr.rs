@@ -4,7 +4,7 @@
 
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_catalog::{Kind, Operator, Proc, column_type, proc_by_oid, type_by_oid, type_named};
-use amphora_pg_parser::tree::{BoolOp, Node, NodeId, Tree, Val};
+use amphora_pg_parser::tree::{AExprKind, BoolOp, Node, NodeId, Tree, Val};
 
 use crate::coerce::{self, Context, Path};
 use crate::func::{self, Value};
@@ -39,10 +39,12 @@ pub enum ExprKind {
     Param(i32),
     /// Var: a column of a table of the statement's range table, by its place there and its `attnum`.
     Var { table: usize, attnum: usize },
-    /// Aggref: `count`, of nothing where its argument is `*`.
+    /// Aggref: `count`, `sum`, `min` or `max`, of nothing where `count`'s argument is `*`, over
+    /// its arguments' distinct values where `distinct` (`aggdistinct`).
     Agg {
         function: &'static Proc,
         args: Vec<ExprId>,
+        distinct: bool,
     },
     /// OpExpr: its operator and that operator's function.
     Op {
@@ -50,6 +52,16 @@ pub enum ExprKind {
         function: &'static Proc,
         args: Vec<ExprId>,
     },
+    /// ScalarArrayOpExpr: `left op ANY (right)` where `use_or`, `left op ALL (right)` where not.
+    ScalarArrayOp {
+        operator: u32,
+        function: &'static Proc,
+        use_or: bool,
+        left: ExprId,
+        right: ExprId,
+    },
+    /// ArrayExpr: `ARRAY[...]` of one dimension, its elements of its element type.
+    Array { elements: Vec<ExprId> },
     /// FuncExpr.
     Func {
         function: &'static Proc,
@@ -188,14 +200,38 @@ impl Exprs {
                         args: others,
                         ..
                     },
-                )
-                | (
-                    ExprKind::Agg { function, args },
+                ) => function == b && below(args, others),
+                (
+                    ExprKind::Agg {
+                        function,
+                        args,
+                        distinct,
+                    },
                     ExprKind::Agg {
                         function: b,
                         args: others,
+                        distinct: other,
                     },
-                ) => function == b && below(args, others),
+                ) => function == b && distinct == other && below(args, others),
+                (
+                    ExprKind::ScalarArrayOp {
+                        operator,
+                        use_or,
+                        left,
+                        right,
+                        ..
+                    },
+                    ExprKind::ScalarArrayOp {
+                        operator: b,
+                        use_or: other,
+                        left: l,
+                        right: r,
+                        ..
+                    },
+                ) => operator == b && use_or == other && below(&[*left, *right], &[*l, *r]),
+                (ExprKind::Array { elements }, ExprKind::Array { elements: others }) => {
+                    below(elements, others)
+                }
                 (
                     ExprKind::Bool { op, args },
                     ExprKind::Bool {
@@ -220,19 +256,21 @@ impl Exprs {
     }
 
     /// What an expression is made of, in order.
-    fn below(&self, id: ExprId) -> Result<&[ExprId], Error> {
+    fn below(&self, id: ExprId) -> Result<Vec<ExprId>, Error> {
         Ok(match &self.get(id)?.kind {
             ExprKind::Const(_)
             | ExprKind::CurrentTimestamp
             | ExprKind::Param(_)
-            | ExprKind::Var { .. } => &[],
+            | ExprKind::Var { .. } => Vec::new(),
             ExprKind::Op { args, .. }
             | ExprKind::Func { args, .. }
             | ExprKind::Agg { args, .. }
-            | ExprKind::Bool { args, .. } => args,
+            | ExprKind::Bool { args, .. }
+            | ExprKind::Array { elements: args } => args.clone(),
+            ExprKind::ScalarArrayOp { left, right, .. } => vec![*left, *right],
             ExprKind::Relabel { arg, .. }
             | ExprKind::ViaIo { arg, .. }
-            | ExprKind::NullTest { arg, .. } => std::slice::from_ref(arg),
+            | ExprKind::NullTest { arg, .. } => vec![*arg],
         })
     }
 
@@ -253,7 +291,7 @@ impl Exprs {
             if is(expr) {
                 return Ok(Some(id));
             }
-            rest.extend(self.below(id)?.iter().rev());
+            rest.extend(self.below(id)?.into_iter().rev());
         }
         Ok(None)
     }
@@ -266,7 +304,9 @@ impl Exprs {
         let io = |oid: u32| proc_by_oid(oid).is_some_and(immutable);
         self.each(|expr| match &expr.kind {
             ExprKind::Var { .. } | ExprKind::Agg { .. } | ExprKind::CurrentTimestamp => false,
-            ExprKind::Op { function, .. } | ExprKind::Func { function, .. } => immutable(function),
+            ExprKind::Op { function, .. }
+            | ExprKind::Func { function, .. }
+            | ExprKind::ScalarArrayOp { function, .. } => immutable(function),
             ExprKind::ViaIo { arg, .. } => {
                 let output = self.get(*arg).ok().and_then(|e| type_by_oid(e.type_oid));
                 let input = type_by_oid(expr.type_oid);
@@ -293,7 +333,9 @@ impl Exprs {
                 ExprKind::Op { args, .. }
                 | ExprKind::Func { args, .. }
                 | ExprKind::Agg { args, .. }
-                | ExprKind::Bool { args, .. } => all(args),
+                | ExprKind::Bool { args, .. }
+                | ExprKind::Array { elements: args } => all(args),
+                ExprKind::ScalarArrayOp { left, right, .. } => all(&[*left, *right]),
                 ExprKind::Relabel { arg, .. }
                 | ExprKind::ViaIo { arg, .. }
                 | ExprKind::NullTest { arg, .. } => all(std::slice::from_ref(arg)),
@@ -434,10 +476,19 @@ impl Analysis<'_> {
     /// The raw expressions a node's own is made of, in the order 19 transforms them.
     fn children(&self, id: NodeId) -> Result<Vec<NodeId>, Error> {
         Ok(match self.node(id)? {
-            Node::AExprOp { lexpr, rexpr, .. } => lexpr.iter().chain(rexpr).copied().collect(),
-            Node::TypeCast { arg, .. } | Node::NullTest { arg, .. } => {
-                arg.iter().copied().collect()
-            }
+            Node::AExprOp { lexpr, rexpr, .. }
+            | Node::AExpr {
+                kind: AExprKind::OpAny | AExprKind::OpAll,
+                lexpr,
+                rexpr,
+                ..
+            } => lexpr.iter().chain(rexpr).copied().collect(),
+            Node::AArrayExpr { elements, .. } => elements.clone(),
+            Node::TypeCast { arg, type_name, .. } => match self.array_cast(*arg, *type_name)? {
+                Some(cast) => cast.elements,
+                None => arg.iter().copied().collect(),
+            },
+            Node::NullTest { arg, .. } => arg.iter().copied().collect(),
             Node::BoolExpr { args, .. } => args.clone(),
             Node::FuncCall(f) => f.args.clone(),
             _ => Vec::new(),
@@ -469,11 +520,55 @@ impl Analysis<'_> {
                 self.type_name(*type_name)?;
                 return Ok(None);
             }
+            // transformArrayExpr (parse_expr.c) of no type to take: there is no element to give one.
+            Node::AArrayExpr {
+                elements, location, ..
+            } => {
+                one_dimension(self.tree, elements, *location)?;
+                if elements.is_empty() {
+                    return Err(Error::new(
+                        sqlstate::INDETERMINATE_DATATYPE,
+                        "cannot determine type of empty array".to_owned(),
+                    )
+                    .at(*location));
+                }
+                return Ok(None);
+            }
             Node::AExprOp { .. }
+            | Node::AExpr {
+                kind: AExprKind::OpAny | AExprKind::OpAll,
+                ..
+            }
             | Node::BoolExpr { .. }
             | Node::NullTest { .. }
             | Node::FuncCall(_) => return Ok(None),
             _ => return Err(Error::unsupported("this expression")),
+        }))
+    }
+
+    /// `transformTypeCast`'s A_ArrayExpr (parse_expr.c): an `ARRAY[...]` cast to an array type is built
+    /// of that type, so its elements, its type, type modifier and location; none for any other cast.
+    fn array_cast(
+        &self,
+        arg: Option<NodeId>,
+        type_name: Option<NodeId>,
+    ) -> Result<Option<ArrayCast>, Error> {
+        let Some(Node::AArrayExpr {
+            elements, location, ..
+        }) = arg.map(|id| self.tree.get(id)).transpose()?
+        else {
+            return Ok(None);
+        };
+        let (target, typmod, _) = self.type_name(type_name)?;
+        if coerce::element_type(coerce::base_type(target)) == 0 {
+            return Ok(None);
+        }
+        one_dimension(self.tree, elements, *location)?;
+        Ok(Some(ArrayCast {
+            elements: elements.clone(),
+            target,
+            typmod,
+            location: *location,
         }))
     }
 
@@ -496,11 +591,29 @@ impl Analysis<'_> {
                     )),
                 }
             }
-            Node::TypeCast {
-                type_name,
+            // transformAExprOpAny and transformAExprOpAll (parse_expr.c).
+            Node::AExpr {
+                kind: kind @ (AExprKind::OpAny | AExprKind::OpAll),
+                name,
                 location,
                 ..
             } => {
+                let name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("op ANY/ALL has no two arguments"));
+                };
+                let use_or = *kind == AExprKind::OpAny;
+                self.scalar_array_op(&name, use_or, *left, *right, *location)
+            }
+            Node::AArrayExpr { location, .. } => self.array(args, None, *location),
+            Node::TypeCast {
+                arg,
+                type_name,
+                location,
+            } => {
+                if let Some(cast) = self.array_cast(*arg, *type_name)? {
+                    return self.array(args, Some((cast.target, cast.typmod)), cast.location);
+                }
                 let (target, typmod, type_location) = self.type_name(*type_name)?;
                 let location = if *location < 0 {
                     type_location
@@ -559,8 +672,7 @@ impl Analysis<'_> {
                 self.exprs.push(kind, type_oid::BOOL, -1, *location)
             }
             Node::FuncCall(f) => {
-                if f.agg_distinct
-                    || f.func_variadic
+                if f.func_variadic
                     || f.agg_within_group
                     || f.over.is_some()
                     || f.agg_filter.is_some()
@@ -571,7 +683,12 @@ impl Analysis<'_> {
                     );
                 }
                 let name = self.name(&f.funcname)?;
-                self.make_call(&name, args, f.agg_star, f.location)
+                let call = Called {
+                    star: f.agg_star,
+                    distinct: f.agg_distinct,
+                    location: f.location,
+                };
+                self.make_call(&name, args, call)
             }
             _ => Err(Error::internal("an expression has no value")),
         }
@@ -1063,13 +1180,12 @@ impl Analysis<'_> {
     }
 
     /// `ParseFuncOrColumn` (parse_func.c:92) for a plain call of a function, of an aggregate or of a type's name.
-    fn make_call(
-        &mut self,
-        name: &Name,
-        args: Vec<ExprId>,
-        star: bool,
-        location: i32,
-    ) -> Result<ExprId, Error> {
+    fn make_call(&mut self, name: &Name, args: Vec<ExprId>, call: Called) -> Result<ExprId, Error> {
+        let Called {
+            star,
+            distinct,
+            location,
+        } = call;
         let mut inputs = Vec::with_capacity(args.len());
         for arg in &args {
             inputs.push(self.type_of(*arg)?);
@@ -1095,6 +1211,12 @@ impl Analysis<'_> {
                 "{name}(*) specified, but {name} is not an aggregate function"
             ));
         }
+        if distinct && !aggregate {
+            return wrong(format!(
+                "DISTINCT specified, but {} is not an aggregate function",
+                name.text()
+            ));
+        }
         match call {
             Call::Coercion(target) => {
                 let cast = Cast {
@@ -1115,7 +1237,7 @@ impl Analysis<'_> {
                 if function.kind == b'p' {
                     return wrong(format!("{} is a procedure", name.text()));
                 }
-                if aggregate && function.name == "count" {
+                if aggregate {
                     let args = self.arguments(args, &declared)?;
                     if args.is_empty() && !star {
                         return wrong(format!(
@@ -1123,7 +1245,7 @@ impl Analysis<'_> {
                             name.text()
                         ));
                     }
-                    return self.aggregate(function, args, location);
+                    return self.aggregate(function, args, distinct, location);
                 }
                 self.body(function, location)?;
                 if function.kind != b'f' || function.retset || variadic > 0 || defaults > 0 {
@@ -1149,6 +1271,7 @@ impl Analysis<'_> {
         &mut self,
         function: &'static Proc,
         args: Vec<ExprId>,
+        distinct: bool,
         location: i32,
     ) -> Result<ExprId, Error> {
         let any = |_: ExprId, _: &Expr| Ok(false);
@@ -1197,9 +1320,227 @@ impl Analysis<'_> {
             )
             .at(location));
         }
+        if !engine_aggregate(function) {
+            let args: Vec<String> = function.args.iter().map(|t| format_type(*t)).collect();
+            return Err(Error::unsupported(&format!(
+                "the aggregate {}({})",
+                function.name,
+                args.join(", ")
+            ))
+            .at(location));
+        }
         self.aggregates = true;
-        let kind = ExprKind::Agg { function, args };
+        let kind = ExprKind::Agg {
+            function,
+            args,
+            distinct,
+        };
         self.exprs.push(kind, function.result, -1, location)
+    }
+
+    /// `make_scalar_array_op` (parse_oper.c:779): `left op ANY (right)` where `use_or`, else `left op ALL
+    /// (right)`, the operator resolved against the array's element type.
+    fn scalar_array_op(
+        &mut self,
+        name: &Name,
+        use_or: bool,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let left_type = self.type_of(left)?;
+        let array_type = self.type_of(right)?;
+        // An untyped literal on the right stays one, for the operator to resolve.
+        let element = if array_type == type_oid::UNKNOWN {
+            type_oid::UNKNOWN
+        } else {
+            match coerce::element_type(coerce::base_type(array_type)) {
+                0 => {
+                    return Err(Error::new(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "op ANY/ALL (array) requires array on right side".to_owned(),
+                    )
+                    .at(location));
+                }
+                element => element,
+            }
+        };
+        let operator = resolve::operator(
+            self.session.path,
+            |schema| self.session.relations.namespace(schema),
+            name,
+            Some(left_type),
+            element,
+        )
+        .map_err(|e| e.at(location))?;
+        let function = proc_by_oid(operator.code).ok_or_else(|| {
+            Error::new(
+                sqlstate::UNDEFINED_FUNCTION,
+                format!("operator is only a shell: {}", operator.name),
+            )
+            .at(location)
+        })?;
+        if operator.result != type_oid::BOOL {
+            return Err(Error::new(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "op ANY/ALL (array) requires operator to yield boolean".to_owned(),
+            )
+            .at(location));
+        }
+        if function.retset {
+            return Err(Error::new(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "op ANY/ALL (array) requires operator not to return a set".to_owned(),
+            )
+            .at(location));
+        }
+        // The array of the operator's right type, where that type is no polymorphic one.
+        let declared_array = if coerce::is_polymorphic(operator.right) {
+            array_type
+        } else {
+            match type_by_oid(operator.right).map_or(0, |t| t.array) {
+                0 => {
+                    return Err(Error::new(
+                        sqlstate::UNDEFINED_OBJECT,
+                        format!(
+                            "could not find array type for data type {}",
+                            format_type(operator.right)
+                        ),
+                    )
+                    .at(location));
+                }
+                array => array,
+            }
+        };
+        self.body(function, location)?;
+        let args = self.arguments(vec![left, right], &[operator.left, declared_array])?;
+        let [left, right] = args.as_slice() else {
+            return Err(Error::internal("op ANY/ALL has no two arguments"));
+        };
+        let kind = ExprKind::ScalarArrayOp {
+            operator: operator.oid,
+            function,
+            use_or,
+            left: *left,
+            right: *right,
+        };
+        self.exprs.push(kind, type_oid::BOOL, -1, location)
+    }
+
+    /// `transformArrayExpr` (parse_expr.c) of one dimension: of `typed`'s array type and type modifier, each
+    /// element cast to its element type; else of the array of the elements' common type.
+    fn array(
+        &mut self,
+        elements: Vec<ExprId>,
+        typed: Option<(u32, i32)>,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let (array, element, typmod) = match typed {
+            Some((array, typmod)) => (
+                array,
+                coerce::element_type(coerce::base_type(array)),
+                typmod,
+            ),
+            None => {
+                let element = self.common_type(&elements, "ARRAY")?;
+                match type_by_oid(element).map_or(0, |t| t.array) {
+                    0 => {
+                        return Err(Error::new(
+                            sqlstate::UNDEFINED_OBJECT,
+                            format!(
+                                "could not find array type for data type {}",
+                                format_type(element)
+                            ),
+                        )
+                        .at(location));
+                    }
+                    array => (array, element, -1),
+                }
+            }
+        };
+        let mut coerced = Vec::with_capacity(elements.len());
+        for e in elements {
+            let (input, at) = {
+                let made = self.exprs.get(e)?;
+                (made.type_oid, made.location)
+            };
+            let made = if typed.is_some() {
+                let cast = Cast {
+                    target: element,
+                    typmod,
+                    context: Context::Explicit,
+                    form: Form::ExplicitCast,
+                    location: -1,
+                };
+                self.coerce_to_target(e, cast)?.ok_or_else(|| {
+                    Error::new(
+                        sqlstate::CANNOT_COERCE,
+                        format!(
+                            "cannot cast type {} to {}",
+                            format_type(input),
+                            format_type(element)
+                        ),
+                    )
+                    .at(at)
+                })?
+            } else if input == element {
+                e
+            } else if coerce::can_coerce(&[input], &[element], Context::Implicit) {
+                self.coerce_type(e, Cast::implicit(element))?
+            } else {
+                // coerce_to_common_type (parse_coerce.c).
+                return Err(Error::new(
+                    sqlstate::CANNOT_COERCE,
+                    format!(
+                        "ARRAY could not convert type {} to {}",
+                        format_type(input),
+                        format_type(element)
+                    ),
+                )
+                .at(at));
+            };
+            coerced.push(made);
+        }
+        let kind = ExprKind::Array { elements: coerced };
+        self.exprs.push(kind, array, typmod, location)
+    }
+
+    /// `select_common_type` (parse_coerce.c:1336) of expressions, for the construct `context`.
+    fn common_type(&self, exprs: &[ExprId], context: &str) -> Result<u32, Error> {
+        let mut types = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            types.push(self.type_of(*e)?);
+        }
+        if let Some(common) = coerce::common_type(&types) {
+            return Ok(common);
+        }
+        // The categories differ: 19 names the first type, and the first of another category.
+        let first = types
+            .iter()
+            .copied()
+            .find(|t| *t != type_oid::UNKNOWN)
+            .unwrap_or(type_oid::UNKNOWN);
+        let category = coerce::type_category(coerce::base_type(first));
+        for (at, t) in types.iter().enumerate() {
+            if *t != type_oid::UNKNOWN && coerce::type_category(coerce::base_type(*t)) != category {
+                let location = match exprs.get(at) {
+                    Some(e) => self.exprs.get(*e)?.location,
+                    None => -1,
+                };
+                return Err(Error::new(
+                    sqlstate::DATATYPE_MISMATCH,
+                    format!(
+                        "{context} types {} and {} cannot be matched",
+                        format_type(first),
+                        format_type(*t)
+                    ),
+                )
+                .at(location));
+            }
+        }
+        Err(Error::internal(
+            "the elements of an ARRAY have no common type",
+        ))
     }
 
     /// `coerce_to_boolean` (parse_coerce.c:1163).
@@ -1424,6 +1765,58 @@ fn ambiguous(name: &str) -> Error {
         sqlstate::AMBIGUOUS_COLUMN,
         format!("column reference \"{name}\" is ambiguous"),
     )
+}
+
+/// An `ARRAY[...]` cast to an array type (`transformTypeCast`): its elements, the array type, its type
+/// modifier, and where the `ARRAY` is.
+struct ArrayCast {
+    elements: Vec<NodeId>,
+    target: u32,
+    typmod: i32,
+    location: i32,
+}
+
+/// What a call's syntax says beside its name and arguments: `f(*)`, `f(DISTINCT ...)`, and where it is.
+#[derive(Debug, Clone, Copy)]
+struct Called {
+    star: bool,
+    distinct: bool,
+    location: i32,
+}
+
+/// Whether the engine computes an aggregate as 19 does, into a value of its result type that section 5
+/// stores: `count`; `sum` of `int2` and `int4`, which is `int8` (`int2_sum` and `int4_sum`, REL_19_0
+/// src/backend/utils/adt/numeric.c); `min` and `max` of the types whose values the engine stores as they
+/// are and compares as 19 does. `avg`, and `sum` of `int8`, are `numeric`, which the engine stores no value
+/// of, and `min` and `max` of `bpchar` keep a padding the engine strips.
+fn engine_aggregate(function: &Proc) -> bool {
+    match function.name {
+        "count" => true,
+        "sum" => {
+            function.result == type_oid::INT8
+                && matches!(function.args, [type_oid::INT2 | type_oid::INT4])
+        }
+        "min" | "max" => matches!(
+            function.result,
+            type_oid::INT4
+                | type_oid::INT8
+                | type_oid::TEXT
+                | type_oid::OID
+                | type_oid::TIMESTAMP
+                | type_oid::TIMESTAMPTZ
+        ),
+        _ => false,
+    }
+}
+
+/// Refuses an `ARRAY[...]` of `ARRAY[...]`s: a multidimensional array is built of none here.
+fn one_dimension(tree: &Tree, elements: &[NodeId], location: i32) -> Result<(), Error> {
+    for element in elements {
+        if matches!(tree.get(*element)?, Node::AArrayExpr { .. }) {
+            return Err(Error::unsupported("a multidimensional ARRAY").at(location));
+        }
+    }
+    Ok(())
 }
 
 /// The one argument of a node that has one.
