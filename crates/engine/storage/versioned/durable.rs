@@ -37,12 +37,12 @@ use super::overflow;
 use super::page::{self, PAGE_SIZE};
 use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
-use super::txn_arena::{HeaderMetadata, HEADER_META_TREE};
+use super::txn_arena::{HeaderDelta, HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, ExistingEscrow,
-    FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked, RedoBuf, Savepoint,
-    ScratchRecycle, ShardedGate, Snapshot, StagedOverflowChunks, Ts, Txn, TxnScratch,
-    VFreshTreeSession, VTree, Versioned,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, DropReady,
+    ExistingEscrow, FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked,
+    PendingDdl, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, StagedOverflowChunks,
+    Ts, Txn, TxnScratch, VFreshTreeSession, VTree, Versioned,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{self, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -62,7 +62,8 @@ const PAGES_FLUSHED: u64 = 1;
 /// The seal's magic, body length and hash are each an encoded u64.
 const SEAL_LEN: usize = size_of::<[u64; 3]>();
 /// A header page holds the seal, the four fixed words in `Stamp::encode`, and one word per root.
-const HEADER_ROOT_SLOTS: usize = (PAGE_SIZE - SEAL_LEN - size_of::<[u64; 4]>()) / size_of::<u64>();
+pub(super) const HEADER_ROOT_SLOTS: usize =
+    (PAGE_SIZE - SEAL_LEN - size_of::<[u64; 4]>()) / size_of::<u64>();
 
 /// A checkpoint as a header or journal names it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1016,6 +1017,242 @@ pub struct DurableFlusherStats {
     pub commits_flushed: u64,
 }
 
+/// Shared passive notification hub for [`DurableAdvanceSubscription`] observers.
+struct DurableAdvanceHub {
+    state: parking_lot::Mutex<DurableAdvanceState>,
+    cv: parking_lot::Condvar,
+}
+
+struct DurableAdvanceState {
+    durable_ts: Ts,
+    error: Option<LimboError>,
+    closed: bool,
+    wakers: Vec<(u64, Waker)>,
+    next_id: u64,
+}
+
+impl DurableAdvanceHub {
+    fn new(initial_ts: Ts) -> Self {
+        Self {
+            state: parking_lot::Mutex::new(DurableAdvanceState {
+                durable_ts: initial_ts,
+                error: None,
+                closed: false,
+                wakers: Vec::new(),
+                next_id: 1,
+            }),
+            cv: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn notify(&self, durable_ts: Ts, error: Option<&LimboError>, close: bool) {
+        let woken: SmallVec<[Waker; 8]> = {
+            let mut st = self.state.lock();
+            let mut changed = false;
+            if durable_ts > st.durable_ts {
+                st.durable_ts = durable_ts;
+                changed = true;
+            }
+            if let Some(err) = error {
+                if st.error.is_none() {
+                    st.error = Some(err.clone());
+                    changed = true;
+                }
+            }
+            if close && !st.closed {
+                st.closed = true;
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+            self.cv.notify_all();
+            st.wakers.drain(..).map(|(_, w)| w).collect()
+        };
+        for w in woken {
+            w.wake();
+        }
+    }
+}
+
+/// Passive observer of [`Database::durable_published`] advances (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.3`).
+///
+/// Subscribing never requests a redo flush or bumps [`DurableFlusher::requested`]: it only observes
+/// durable advances driven by commits, checkpoints, or explicit kicks.
+pub struct DurableAdvanceSubscription {
+    db: Weak<Database>,
+    hub: Arc<DurableAdvanceHub>,
+    seen: Ts,
+    waker_id: Option<u64>,
+}
+
+impl DurableAdvanceSubscription {
+    /// Current known durable watermark.
+    #[inline]
+    #[must_use]
+    pub fn current(&self) -> Ts {
+        let live = self.db.upgrade().map_or(0, |db| db.durable_published());
+        let hub_ts = self.hub.state.lock().durable_ts;
+        live.max(hub_ts)
+    }
+
+    /// Last watermark already returned by [`Self::try_advance`], [`Self::wait_next`],
+    /// [`Self::wait_through`], or [`Self::poll_next`].
+    #[inline]
+    #[must_use]
+    pub const fn seen(&self) -> Ts {
+        self.seen
+    }
+
+    /// Returns `Ok(Some(ts))` immediately if durability has advanced past [`Self::seen`],
+    /// `Ok(None)` if not yet, or `Err` if a durable flush failed.
+    pub fn try_advance(&mut self) -> Result<Option<Ts>> {
+        let mut st = self.hub.state.lock();
+        if let Some(db) = self.db.upgrade() {
+            let live = db.durable_published();
+            if live > st.durable_ts {
+                st.durable_ts = live;
+            }
+            if let Err(err) = db.durable_wait_error() {
+                if st.error.is_none() {
+                    st.error = Some(err);
+                }
+            }
+        }
+        if st.durable_ts > self.seen {
+            self.seen = st.durable_ts;
+            return Ok(Some(self.seen));
+        }
+        if let Some(err) = st.error.clone() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    /// Blocks passively (zero polling, never triggers flushes) until durability advances strictly
+    /// past [`Self::seen`] (`Ok(Some(ts))`), the database closes (`Ok(None)`), or a flush fails.
+    pub fn wait_next(&mut self) -> Result<Option<Ts>> {
+        let mut st = self.hub.state.lock();
+        loop {
+            if let Some(db) = self.db.upgrade() {
+                let live = db.durable_published();
+                if live > st.durable_ts {
+                    st.durable_ts = live;
+                }
+                if let Err(err) = db.durable_wait_error() {
+                    if st.error.is_none() {
+                        st.error = Some(err);
+                    }
+                }
+            }
+            if st.durable_ts > self.seen {
+                self.seen = st.durable_ts;
+                return Ok(Some(self.seen));
+            }
+            if let Some(err) = st.error.clone() {
+                return Err(err);
+            }
+            if st.closed {
+                return Ok(None);
+            }
+            self.hub.cv.wait(&mut st);
+        }
+    }
+
+    /// Blocks passively (zero polling, never triggers flushes) until durability reaches at least
+    /// `target`, returning the observed durable watermark, or an error if flushing failed or the
+    /// database closed before reaching `target`.
+    pub fn wait_through(&mut self, target: Ts) -> Result<Ts> {
+        let mut st = self.hub.state.lock();
+        loop {
+            if let Some(db) = self.db.upgrade() {
+                let live = db.durable_published();
+                if live > st.durable_ts {
+                    st.durable_ts = live;
+                }
+                if let Err(err) = db.durable_wait_error() {
+                    if st.error.is_none() {
+                        st.error = Some(err);
+                    }
+                }
+            }
+            if st.durable_ts >= target {
+                self.seen = self.seen.max(st.durable_ts);
+                return Ok(st.durable_ts);
+            }
+            if let Some(err) = st.error.clone() {
+                return Err(err);
+            }
+            if st.closed {
+                return Err(LimboError::InternalError(
+                    "versioned storage: database closed before durable advance reached target"
+                        .into(),
+                ));
+            }
+            self.hub.cv.wait(&mut st);
+        }
+    }
+
+    /// Non-blocking async-friendly poll: returns `Ok(Some(ts))` if durability advanced past
+    /// [`Self::seen`], `Err` on flush failure, or registers `waker` passively and returns `Ok(None)`.
+    pub fn poll_next(&mut self, waker: &Waker) -> Result<Option<Ts>> {
+        let mut st = self.hub.state.lock();
+        if let Some(db) = self.db.upgrade() {
+            let live = db.durable_published();
+            if live > st.durable_ts {
+                st.durable_ts = live;
+            }
+            if let Err(err) = db.durable_wait_error() {
+                if st.error.is_none() {
+                    st.error = Some(err);
+                }
+            }
+        }
+        if st.durable_ts > self.seen {
+            self.seen = st.durable_ts;
+            return Ok(Some(self.seen));
+        }
+        if let Some(err) = st.error.clone() {
+            return Err(err);
+        }
+        if st.closed {
+            return Ok(None);
+        }
+        let id = match self.waker_id {
+            Some(id) => id,
+            None => {
+                let id = st.next_id;
+                st.next_id = id.wrapping_add(1).max(1);
+                self.waker_id = Some(id);
+                id
+            }
+        };
+        if let Some(slot) = st.wakers.iter_mut().find(|(existing, _)| *existing == id) {
+            if !slot.1.will_wake(waker) {
+                slot.1.clone_from(waker);
+            }
+        } else {
+            st.wakers.push((id, waker.clone()));
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for DurableAdvanceSubscription {
+    fn drop(&mut self) {
+        if let Some(id) = self.waker_id {
+            self.hub.state.lock().wakers.retain(|(wid, _)| *wid != id);
+        }
+        if let Some(db) = self.db.upgrade() {
+            let _ =
+                db.advance_subscribers_count
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+        }
+    }
+}
+
 /// Built-in event-driven group-commit `F_FULLFSYNC` flusher shared by all synchronous
 /// (`Statement::step`) and async (`Statement::step_with_waker`) SQL callers on a [`Database`]
 /// (`T-T1.3.1`, `event-driven`, `no-shared-writes`).
@@ -1349,6 +1586,7 @@ impl DurableFlusher {
                 }
                 let now_errored = self.has_error.load(Ordering::Acquire);
                 let now_durable = db.v.clock.durable_published();
+                db.notify_durable_advance(now_durable, res.as_ref().err());
                 let woke_async = self.wake_ready(now_durable, now_errored);
                 if res.is_ok() && (woke_async || db.v.clock.has_deferred_writers()) {
                     db.wake_background_collect_if_due();
@@ -1455,10 +1693,19 @@ pub struct Database {
     /// Lock-free mirror of `header.pg_next_oid` updated under `header` lock for zero-lock
     /// steady-state commit/abort/end_unwritten checks.
     committed_pg_next_oid: AtomicU32,
+    /// Lock-free mirror of `header.schema_cookie` updated under `header` lock.
+    schema_cookie: AtomicU32,
+    /// `true` once the database has an authoritative `Op::Header` in its checkpoint or redo stream
+    /// (always `true` for newly created or migrated databases; `false` on legacy pre-migration
+    /// flat roots that have never committed `Op::Header`).
+    header_authoritative: AtomicBool,
     /// Commit timestamp of the latest explicit `Op::Header` updating non-OID fields
     /// (`schema_cookie`, `user_version`, `application_id`), used to detect concurrent header
     /// lost updates without false conflicts against OID-only advances.
     header_content_ts: AtomicU64,
+    /// Per-field commit timestamps indexed by [`HeaderDelta`] bit positions (`0..12`) so
+    /// independent concurrent cookie updates merge cleanly while same-cookie races conflict.
+    header_field_ts: [AtomicU64; HeaderDelta::FIELD_COUNT],
     /// Commit timestamp of the latest commit that advanced `pg_next_oid` (stored with `Release`
     /// before `committed_pg_next_oid` so `advance_pg_next_oid` can verify durability).
     header_oid_ts: AtomicU64,
@@ -1479,6 +1726,10 @@ pub struct Database {
     bg_checkpoint: OnceLock<BgCheckpointer>,
     /// Lazily-started built-in event-driven group-commit `F_FULLFSYNC` flusher.
     durable_flusher: OnceLock<Arc<DurableFlusher>>,
+    /// Number of active passive [`DurableAdvanceSubscription`] handles (zero fast-path skip).
+    advance_subscribers_count: AtomicUsize,
+    /// Passive notification hub for [`DurableAdvanceSubscription`].
+    advance_hub: Arc<DurableAdvanceHub>,
     /// Serializes parallel `Op::EpochSeal` flush/emission order across concurrent sync callers so
     /// lane 0 always receives strictly ascending seal timestamps (`T-T1.3.1`).
     seal_flush_lock: Mutex<()>,
@@ -1488,6 +1739,8 @@ impl Drop for Database {
     fn drop(&mut self) {
         self.stop_durable_flusher();
         self.stop_background_checkpoint();
+        self.advance_hub
+            .notify(self.v.clock.durable_published(), None, true);
     }
 }
 
@@ -2226,7 +2479,9 @@ impl Database {
         // checkpoint's list names the orders and header recorded before it, the records after it
         // the rest. `pg_next_oid` never regresses across replay.
         let mut orders: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut replay_orders: HashMap<u64, Vec<u8>> = HashMap::new();
         let mut recovered_header = HeaderMetadata::default();
+        let mut saw_header = false;
         let mut replayed_header_after_ckpt = false;
         for (idx, op) in list
             .iter()
@@ -2236,11 +2491,13 @@ impl Database {
             match op {
                 Op::Ordered { tree, order } => {
                     orders.insert(*tree, order.clone());
+                    replay_orders.insert(*tree, order.clone());
                 }
                 Op::Dropped { tree } => {
                     orders.remove(tree);
                 }
                 Op::Header(meta) => {
+                    saw_header = true;
                     let floor = recovered_header.pg_next_oid.max(meta.pg_next_oid);
                     recovered_header = meta.with_monotonic_oid(floor);
                     if idx >= list.len() {
@@ -2255,8 +2512,8 @@ impl Database {
             }
         }
         let header_epoch = u64::from(replayed_header_after_ckpt);
-        let mut ordered: HashMap<u64, Comparator> = HashMap::with_capacity(orders.len());
-        for (tree, bytes) in &orders {
+        let mut ordered: HashMap<u64, Comparator> = HashMap::with_capacity(replay_orders.len());
+        for (tree, bytes) in &replay_orders {
             ordered.insert(*tree, order(*tree, bytes)?);
         }
         let ordered = Mutex::new(ordered);
@@ -2304,7 +2561,10 @@ impl Database {
             orders: Mutex::new(orders),
             header: Mutex::new(recovered_header),
             committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
+            schema_cookie: AtomicU32::new(recovered_header.schema_cookie),
+            header_authoritative: AtomicBool::new(saw_header),
             header_content_ts: AtomicU64::new(0),
+            header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
             header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(header_epoch),
             settled_header_epoch: AtomicU64::new(0),
@@ -2314,6 +2574,8 @@ impl Database {
             settled_ts: AtomicU64::new(stamp.ts),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            advance_subscribers_count: AtomicUsize::new(0),
+            advance_hub: Arc::new(DurableAdvanceHub::new(replay.newest)),
             seal_flush_lock: Mutex::new(()),
         })
     }
@@ -2502,7 +2764,9 @@ impl Database {
         // What the redo files hold is no record (the caller found none) of this database.
         let ends = vec![[0, 0]; disk.lanes()];
         redo::trim(&*disk, &ends)?;
-        let pages = Journal::write(&*disk, &stamp, &[], |each| {
+        let initial_header = HeaderMetadata::default();
+        let initial_list = [Op::Header(initial_header)];
+        let pages = Journal::write(&*disk, &stamp, &initial_list, |each| {
             v.pool.copy_owed(epoch, allocated, each)
         })?;
         Journal::apply(&*disk, &stamp, &pages)?;
@@ -2525,9 +2789,12 @@ impl Database {
             has_columns: AtomicBool::new(false),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
-            header: Mutex::new(HeaderMetadata::default()),
-            committed_pg_next_oid: AtomicU32::new(0),
+            header: Mutex::new(initial_header),
+            committed_pg_next_oid: AtomicU32::new(initial_header.pg_next_oid),
+            schema_cookie: AtomicU32::new(initial_header.schema_cookie),
+            header_authoritative: AtomicBool::new(true),
             header_content_ts: AtomicU64::new(0),
+            header_field_ts: [const { AtomicU64::new(0) }; HeaderDelta::FIELD_COUNT],
             header_oid_ts: AtomicU64::new(0),
             header_epoch: AtomicU64::new(0),
             settled_header_epoch: AtomicU64::new(0),
@@ -2537,6 +2804,8 @@ impl Database {
             settled_ts: AtomicU64::new(0),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            advance_subscribers_count: AtomicUsize::new(0),
+            advance_hub: Arc::new(DurableAdvanceHub::new(0)),
             seal_flush_lock: Mutex::new(()),
         })
     }
@@ -2690,10 +2959,64 @@ impl Database {
         disk.write_at(File::Data, 0, &page)
     }
 
-    /// Current committed atomic database header metadata (`schema_cookie`, `user_version`,
-    /// `application_id`, monotonic `pg_next_oid`).
+    /// Current committed atomic database header metadata (all 11 SQLite/PG header cookies +
+    /// `version_valid_for`).
     pub fn header_metadata(&self) -> HeaderMetadata {
         *self.header.lock()
+    }
+
+    /// Lock-free committed `schema_cookie` mirror.
+    #[inline]
+    #[must_use]
+    pub fn schema_cookie(&self) -> u32 {
+        self.schema_cookie.load(Ordering::Acquire)
+    }
+
+    /// Whether this database already holds an authoritative `Op::Header` record in its
+    /// checkpoint journal or redo stream (distinguishes newly created/migrated stores from
+    /// legacy pre-migration flat roots).
+    #[inline]
+    #[must_use]
+    pub fn has_authoritative_header(&self) -> bool {
+        self.header_authoritative.load(Ordering::Acquire)
+    }
+
+    /// Whether tree `tree` already has a durable recorded order in `self.orders`.
+    pub fn has_recorded_order(&self, tree: u64) -> bool {
+        self.orders.lock().contains_key(&tree)
+    }
+
+    /// Atomically imports a legacy pager header into a pre-migration flat root that lacked an
+    /// authoritative `Op::Header` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`), returning the
+    /// durable committed header. Idempotent under concurrent opens.
+    pub fn import_legacy_header(
+        &self,
+        d: &mut Descender,
+        meta: HeaderMetadata,
+    ) -> Result<HeaderMetadata> {
+        if self.has_authoritative_header() {
+            return Ok(self.header_metadata());
+        }
+        let mut txn = self.begin()?;
+        self.set_header_delta(&mut txn, HeaderDelta::from_full(meta))?;
+        match self.commit_inner_with_header(txn, d, None, true, false, || Ok(())) {
+            Ok((_, _, _, committed)) => Ok(committed.unwrap_or_else(|| self.header_metadata())),
+            Err(LimboError::WriteWriteConflict) if self.has_authoritative_header() => {
+                Ok(self.header_metadata())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Buffers a per-field [`HeaderDelta`] update on `txn`, resolved against the latest committed
+    /// header under `Clock::publish` so independent cookie updates merge without clobbering.
+    pub fn set_header_delta(&self, txn: &mut Txn, mut delta: HeaderDelta) -> Result<()> {
+        if (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0 {
+            let floor = self.committed_pg_next_oid.load(Ordering::Acquire);
+            delta.values.pg_next_oid = delta.values.pg_next_oid.max(floor);
+        }
+        txn.set_header_delta(delta);
+        Ok(())
     }
 
     /// Buffers an atomic [`HeaderMetadata`] update on `txn` (`Op::Header`), enforcing the
@@ -3235,7 +3558,7 @@ impl Database {
                     self.v.refuse_escrowed_write(tree_id, key)?;
                 }
                 self.v.attach_trees(txn);
-                let outcome = self.v.with_tree(tree_id, |t| {
+                let outcome = self.v.with_tree_for_txn(tree_id, txn.id, |t| {
                     t.put_sorted_fresh_batch(&self.v.pool, d, &self.v.clock, txn, slice)
                 })?;
                 match outcome {
@@ -3264,7 +3587,8 @@ impl Database {
                 let visible = {
                     let mut scratch = Vec::new();
                     let _changing = self.gate.read();
-                    self.v.with_tree(tree_id, |t| t.check_writable_for(txn))?;
+                    self.v
+                        .with_tree_for_txn(tree_id, txn.id, |t| t.check_writable_for(txn))?;
                     self.v.with_tree_at(tree_id, &txn.newest(), |t| {
                         t.get_into(
                             &self.v.pool,
@@ -3305,7 +3629,7 @@ impl Database {
         // is wholly before the check or wholly after the install.
         let _changing = self.gate.read();
         self.v.refuse_escrowed_write(tree, key)?;
-        let before = self.v.with_tree(tree, |t| {
+        let before = self.v.with_tree_for_txn(tree, txn.id, |t| {
             t.put(&self.v.pool, d, &self.v.clock, txn, key, head)
         })?;
         self.put_overflow_tail(d, txn, tree, key, before, chunks)
@@ -3329,6 +3653,7 @@ impl Database {
         let (head, chunks) = overflow::split(key, value)?;
         let _changing = self.gate.read();
         self.v.refuse_escrowed_write(tree, key)?;
+        let txn_id = txn.id;
         let mut put = |vt: &VTree| {
             if let Some(rowid) = table_rowid {
                 self.v.observe_rowid_on_vtree(txn, vt, rowid)?;
@@ -3337,7 +3662,7 @@ impl Database {
         };
         let before = match held.current(&self.v, None) {
             Some(vt) => put(vt)?,
-            None => self.v.with_tree(tree, put)?,
+            None => self.v.with_tree_for_txn(tree, txn_id, put)?,
         };
         self.put_overflow_tail(d, txn, tree, key, before, chunks)
     }
@@ -3362,6 +3687,7 @@ impl Database {
         let _changing = self.gate.read();
         self.v.refuse_escrowed_write(tree, key)?;
         self.v.attach_trees(txn);
+        let txn_id = txn.id;
         let mut put = |vt: &VTree| {
             let inserted = vt.put_if_absent(&self.v.pool, d, &self.v.clock, txn, key, head)?;
             if inserted {
@@ -3371,7 +3697,7 @@ impl Database {
         };
         match held.current(&self.v, None) {
             Some(vt) => put(vt),
-            None => self.v.with_tree(tree, put),
+            None => self.v.with_tree_for_txn(tree, txn_id, put),
         }
     }
 
@@ -3450,7 +3776,7 @@ impl Database {
         // the gate `register_escrow_column` takes exclusive (§16.6).
         let _changing = self.gate.read();
         self.v.refuse_escrowed_write(id, key)?;
-        let locked = self.v.with_tree(id, |t| {
+        let locked = self.v.with_tree_for_txn(id, txn.id, |t| {
             t.lock(&self.v.pool, d, &self.v.clock, txn, key, seen)
         })?;
         Ok(match locked {
@@ -3475,9 +3801,9 @@ impl Database {
         let tree = self.user_tree(tree)?;
         let _changing = self.gate.read();
         self.v.refuse_escrowed_write(tree, key)?;
-        let mut before = self
-            .v
-            .with_tree(tree, |t| t.remove(&self.v.pool, d, &self.v.clock, txn, key))?;
+        let mut before = self.v.with_tree_for_txn(tree, txn.id, |t| {
+            t.remove(&self.v.pool, d, &self.v.clock, txn, key)
+        })?;
         if before.as_ref().is_some_and(|b| overflow::continues(key, b)) {
             self.remove_chunks(d, txn, tree, key, 0, before.as_mut())?;
         }
@@ -3942,22 +4268,32 @@ impl Database {
         scratch_out: Option<&mut Option<TxnScratch>>,
         with: Option<impl FnOnce() -> Result<()>>,
     ) -> Result<(Ts, LaneId, Option<HeaderMetadata>)> {
-        // Shared for the publish, which a checkpoint's timestamp must not split, and for a
-        // rollback a failed append makes, which changes pages.
+        // Shared for normal commits (a checkpoint's timestamp must not split them) and exclusive
+        // when the transaction stages DDL (`Made`/`Ordered`/`Dropped`), so DDL publishes atomically
+        // in one compound redo record without eager `log_alone()`.
         let header_base = txn.header_base();
-        let txn_has_header = txn.latest_header().is_some();
+        let txn_has_legacy_header = txn.latest_header().is_some();
+        let txn_deltas: SmallVec<[(HeaderDelta, Ts); 4]> =
+            txn.header_deltas().iter().copied().collect();
+        let txn_has_header_deltas = !txn_deltas.is_empty();
+        let txn_has_header = txn_has_legacy_header || txn_has_header_deltas;
+        let txn_has_ddl = txn.has_ddl();
+        let txn_id = txn.id;
         let oid_floor = opts.oid_floor.max(txn.pg_next_oid_high_water());
         let mut changes = 0usize;
         let mut chosen_lane = opts.fixed_lane.unwrap_or_else(LaneId::zero);
         let mut committed_header: Option<HeaderMetadata> = None;
+        let mut dropped_trees_after_commit: SmallVec<[u64; 4]> = SmallVec::new();
 
         let ts = {
-            let _changing = self.gate.read();
+            let _gate_exclusive = txn_has_ddl.then(|| self.gate.write());
+            let _gate_shared = (!txn_has_ddl).then(|| self.gate.read());
             // Escrow deltas settle under the publish lock ([`Versioned::escrow_add`]).
             let fast_eligible = with.is_none()
                 && !txn.holds_escrow()
                 && !txn.has_staged_fresh_trees()
                 && !txn_has_header
+                && !txn_has_ddl
                 && oid_floor <= self.committed_pg_next_oid.load(Ordering::Acquire)
                 && !self.has_columns.load(Ordering::Acquire)
                 && !txn.has_buffered_writes();
@@ -3992,6 +4328,77 @@ impl Database {
                 chosen_lane = lane;
                 ts
             } else {
+                let mut pending_ddl: Vec<PendingDdl> = Vec::new();
+                let mut provisional_made_ids: SmallVec<[u64; 4]> = SmallVec::new();
+                let mut ready_drops: Vec<(u64, DropReady)> = Vec::new();
+                let mut same_txn_drop_ids: SmallVec<[u64; 4]> = SmallVec::new();
+                let mut ddl_prefix_bytes: Vec<u8> = Vec::new();
+                let mut ddl_prefix_ops = 0u32;
+                let mut ddl_suffix_bytes: Vec<u8> = Vec::new();
+                let mut ddl_suffix_ops = 0u32;
+
+                if txn_has_ddl {
+                    let ddl_prep: Result<()> = (|| {
+                        self.settle_seals_gate_held()?;
+                        pending_ddl.extend_from_slice(txn.pending_ddl());
+                        provisional_made_ids.extend_from_slice(txn.provisional_made());
+                        if !provisional_made_ids.is_empty()
+                            && self
+                                .v
+                                .root_slots()
+                                .saturating_add(provisional_made_ids.len())
+                                > HEADER_ROOT_SLOTS
+                        {
+                            return Err(LimboError::TooBig);
+                        }
+                        for ddl in &pending_ddl {
+                            match ddl {
+                                PendingDdl::Made { tree } => {
+                                    let _ = self.user_tree(*tree)?;
+                                    let op = Op::Made { tree: *tree };
+                                    redo::encode_op_into(&mut ddl_prefix_bytes, &op)?;
+                                    ddl_prefix_ops =
+                                        ddl_prefix_ops.checked_add(1).ok_or(LimboError::TooBig)?;
+                                }
+                                PendingDdl::Ordered { tree, order } => {
+                                    let _ = self.user_tree(*tree)?;
+                                    if !provisional_made_ids.contains(tree) {
+                                        self.v.with_tree(*tree, |_| Ok(()))?;
+                                    }
+                                    let op = Op::Ordered {
+                                        tree: *tree,
+                                        order: order.clone(),
+                                    };
+                                    redo::encode_op_into(&mut ddl_prefix_bytes, &op)?;
+                                    ddl_prefix_ops =
+                                        ddl_prefix_ops.checked_add(1).ok_or(LimboError::TooBig)?;
+                                }
+                                PendingDdl::Dropped { tree } => {
+                                    let _ = self.user_tree(*tree)?;
+                                    if provisional_made_ids.contains(tree) {
+                                        same_txn_drop_ids.push(*tree);
+                                    } else {
+                                        if self.v.open_changes_excluding(*tree, Some(txn_id))? {
+                                            return Err(LimboError::Busy);
+                                        }
+                                        ready_drops.push((*tree, self.v.ready_drop(*tree)?));
+                                    }
+                                    dropped_trees_after_commit.push(*tree);
+                                    let op = Op::Dropped { tree: *tree };
+                                    redo::encode_op_into(&mut ddl_suffix_bytes, &op)?;
+                                    ddl_suffix_ops =
+                                        ddl_suffix_ops.checked_add(1).ok_or(LimboError::TooBig)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = ddl_prep {
+                        let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
+                        return Err(err);
+                    }
+                }
+
                 if txn.has_staged_fresh_overflow() {
                     if let Err(err) = self.materialize_staged_fresh_overflow(txn, d) {
                         let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
@@ -4023,10 +4430,12 @@ impl Database {
                         None
                     };
                 let prepare = |redo: &RedoBuf| {
+                    let has_ddl_bytes =
+                        !ddl_prefix_bytes.is_empty() || !ddl_suffix_bytes.is_empty();
                     let (combined_owned, total_op_count): (Option<BudgetedBulkBytes<'_>>, u32) =
-                        match &bulk_redo {
-                            None => (None, redo.op_count()),
-                            Some((bulk_bytes, bulk_ops)) => {
+                        match (&bulk_redo, has_ddl_bytes) {
+                            (None, false) => (None, redo.op_count()),
+                            (Some((bulk_bytes, bulk_ops)), false) => {
                                 let ops = redo
                                     .op_count()
                                     .checked_add(*bulk_ops)
@@ -4045,15 +4454,39 @@ impl Database {
                                     (Some(merged), ops)
                                 }
                             }
+                            (bulk_opt, true) => {
+                                let bulk_slice =
+                                    bulk_opt.as_ref().map_or(&[][..], |(b, _)| b.as_slice());
+                                let bulk_ops = bulk_opt.as_ref().map_or(0u32, |(_, n)| *n);
+                                let ops = ddl_prefix_ops
+                                    .checked_add(redo.op_count())
+                                    .and_then(|n| n.checked_add(bulk_ops))
+                                    .and_then(|n| n.checked_add(ddl_suffix_ops))
+                                    .ok_or(LimboError::TooBig)?;
+                                let total_len = ddl_prefix_bytes
+                                    .len()
+                                    .checked_add(redo.len())
+                                    .and_then(|n| n.checked_add(bulk_slice.len()))
+                                    .and_then(|n| n.checked_add(ddl_suffix_bytes.len()))
+                                    .ok_or(LimboError::TooBig)?;
+                                let mut merged = BudgetedBulkBytes::new(self.v.clock.budget());
+                                merged.reserve_more(total_len)?;
+                                merged.bytes.extend_from_slice(&ddl_prefix_bytes);
+                                merged.bytes.extend_from_slice(redo.as_bytes());
+                                merged.bytes.extend_from_slice(bulk_slice);
+                                merged.bytes.extend_from_slice(&ddl_suffix_bytes);
+                                (Some(merged), ops)
+                            }
                         };
                     let raw_slice: &[u8] = match (&combined_owned, &bulk_redo) {
                         (Some(merged), _) => merged.as_slice(),
                         (None, Some((bulk_bytes, _))) => bulk_bytes.as_slice(),
                         (None, None) => redo.as_bytes(),
                     };
-                    let needs_raw_oid_suffix = !txn_has_header
-                        && oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire);
-                    let (frame, compressed) = if needs_raw_oid_suffix {
+                    let needs_raw_header_suffix = txn_has_header_deltas
+                        || (!txn_has_legacy_header
+                            && oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire));
+                    let (frame, compressed) = if needs_raw_header_suffix {
                         (PreparedFrame::prepare_raw(raw_slice, total_op_count)?, None)
                     } else {
                         self.lz4_scratch.prepare_frame(
@@ -4072,7 +4505,22 @@ impl Database {
                             drop(fresh_col_ops);
                             None
                         } else {
-                            Some(self.whole_from_redo_budgeted(redo, fresh_col_ops, &kept_trees)?)
+                            let mut ops =
+                                self.whole_from_redo_budgeted(redo, fresh_col_ops, &kept_trees)?;
+                            for ddl in &pending_ddl {
+                                match ddl {
+                                    PendingDdl::Made { tree } => {
+                                        ops.push_unit(Op::Made { tree: *tree })?;
+                                    }
+                                    PendingDdl::Ordered { tree, order } => {
+                                        ops.push_ordered(*tree, order)?;
+                                    }
+                                    PendingDdl::Dropped { tree } => {
+                                        ops.push_unit(Op::Dropped { tree: *tree })?;
+                                    }
+                                }
+                            }
+                            Some(ops)
                         }
                     };
                     Ok((frame, compressed, combined_owned, total_op_count, whole))
@@ -4089,29 +4537,74 @@ impl Database {
                     let lane = opts.fixed_lane.unwrap_or_else(|| self.redo.route_lane(ts));
                     chosen_lane = lane;
 
-                    let latest_redo_header = if txn_has_header {
+                    let latest_redo_header = if txn_has_legacy_header {
                         Self::latest_header_in_redo(redo)?
                     } else {
                         None
                     };
-                    let (append_header, new_header) = if let Some(meta) = latest_redo_header {
+                    let (append_header, new_header): (
+                        Option<HeaderMetadata>,
+                        Option<(HeaderMetadata, u16)>,
+                    ) = if let Some(meta) = latest_redo_header {
                         if self.header_content_ts.load(Ordering::Acquire) > header_base {
                             return Err(LimboError::WriteWriteConflict);
                         }
                         let cur = *self.header.lock();
-                        let floor = cur.pg_next_oid.max(oid_floor).max(meta.pg_next_oid);
-                        let effective = meta.with_monotonic_oid(floor);
-                        let append = if effective.pg_next_oid > meta.pg_next_oid {
-                            Some(effective)
-                        } else {
-                            None
-                        };
-                        (append, Some((effective, true)))
+                        let mut effective = meta;
+                        let mut updated_mask = HeaderDelta::ALL_CONTENT_MASK;
+                        for &(delta, base_ts) in &txn_deltas {
+                            let cmask = delta.content_mask();
+                            for bit_idx in 0..HeaderDelta::FIELD_COUNT {
+                                let bit = 1u16.wrapping_shl(u32::try_from(bit_idx).unwrap_or(0));
+                                if (cmask & bit) != 0
+                                    && self
+                                        .header_field_ts
+                                        .get(bit_idx)
+                                        .is_some_and(|t| t.load(Ordering::Acquire) > base_ts)
+                                {
+                                    return Err(LimboError::WriteWriteConflict);
+                                }
+                            }
+                            effective = delta.apply_to(effective);
+                            updated_mask |= cmask;
+                        }
+                        let floor = cur.pg_next_oid.max(oid_floor).max(effective.pg_next_oid);
+                        effective = effective.with_monotonic_oid(floor);
+                        let append =
+                            if txn_has_header_deltas || effective.pg_next_oid > meta.pg_next_oid {
+                                Some(effective)
+                            } else {
+                                None
+                            };
+                        (append, Some((effective, updated_mask)))
+                    } else if txn_has_header_deltas {
+                        let cur = *self.header.lock();
+                        let mut effective = cur;
+                        let mut updated_mask = 0u16;
+                        for &(delta, base_ts) in &txn_deltas {
+                            let cmask = delta.content_mask();
+                            for bit_idx in 0..HeaderDelta::FIELD_COUNT {
+                                let bit = 1u16.wrapping_shl(u32::try_from(bit_idx).unwrap_or(0));
+                                if (cmask & bit) != 0
+                                    && self
+                                        .header_field_ts
+                                        .get(bit_idx)
+                                        .is_some_and(|t| t.load(Ordering::Acquire) > base_ts)
+                                {
+                                    return Err(LimboError::WriteWriteConflict);
+                                }
+                            }
+                            effective = delta.apply_to(effective);
+                            updated_mask |= cmask;
+                        }
+                        let floor = cur.pg_next_oid.max(oid_floor).max(effective.pg_next_oid);
+                        effective = effective.with_monotonic_oid(floor);
+                        (Some(effective), Some((effective, updated_mask)))
                     } else if oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire) {
                         let cur = *self.header.lock();
                         if oid_floor > cur.pg_next_oid {
                             let effective = cur.with_monotonic_oid(oid_floor);
-                            (Some(effective), Some((effective, false)))
+                            (Some(effective), Some((effective, 0)))
                         } else {
                             (None, None)
                         }
@@ -4124,18 +4617,23 @@ impl Database {
                         (None, Some((bulk_bytes, _))) => bulk_bytes.as_slice(),
                         (None, None) => redo.as_bytes(),
                     };
-                    let hdr_op_buf = append_header.map(redo::encode_header_bytes).transpose()?;
+                    let hdr_op_buf = append_header
+                        .map(redo::encode_header_op_compact)
+                        .transpose()?;
                     let ready = if let Some(ref suffix) = hdr_op_buf {
                         let op_count = total_op_count.checked_add(1).ok_or(LimboError::TooBig)?;
                         changes = usize::try_from(op_count).unwrap_or(usize::MAX);
-                        let synth_frame =
-                            PreparedFrame::prepare_raw_parts(raw_slice, suffix, op_count)?;
+                        let synth_frame = PreparedFrame::prepare_raw_parts(
+                            raw_slice,
+                            suffix.as_slice(),
+                            op_count,
+                        )?;
                         self.redo.ready_framed_with_suffix(
                             lane,
                             ts,
                             &synth_frame,
                             raw_slice,
-                            suffix,
+                            suffix.as_slice(),
                         )?
                     } else {
                         changes = usize::try_from(total_op_count).unwrap_or(usize::MAX);
@@ -4166,7 +4664,34 @@ impl Database {
                         with()?;
                     }
                     self.redo.push_framed(ready)?;
-                    if let Some((effective, is_content_update)) = new_header {
+                    if txn_has_ddl {
+                        self.v
+                            .promote_provisional_trees(txn_id, &provisional_made_ids)
+                            .inspect_err(|e| self.redo.poison(e))?;
+                        for (_, ready_drop) in std::mem::take(&mut ready_drops) {
+                            ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
+                        }
+                        for &same_drop in &same_txn_drop_ids {
+                            let ready_drop = self
+                                .v
+                                .ready_drop(same_drop)
+                                .inspect_err(|e| self.redo.poison(e))?;
+                            ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
+                        }
+                        let mut orders = self.orders.lock();
+                        for ddl in &pending_ddl {
+                            match ddl {
+                                PendingDdl::Ordered { tree, order } => {
+                                    orders.insert(*tree, order.clone());
+                                }
+                                PendingDdl::Dropped { tree } => {
+                                    orders.remove(tree);
+                                }
+                                PendingDdl::Made { .. } => {}
+                            }
+                        }
+                    }
+                    if let Some((effective, updated_content_mask)) = new_header {
                         let mut hdr = self.header.lock();
                         let prev_oid = hdr.pg_next_oid;
                         *hdr = effective;
@@ -4175,8 +4700,19 @@ impl Database {
                         }
                         self.committed_pg_next_oid
                             .store(effective.pg_next_oid, Ordering::Release);
-                        if is_content_update {
+                        self.schema_cookie
+                            .store(effective.schema_cookie, Ordering::Release);
+                        self.header_authoritative.store(true, Ordering::Release);
+                        if updated_content_mask != 0 {
                             self.header_content_ts.store(ts, Ordering::Release);
+                            for bit_idx in 0..HeaderDelta::FIELD_COUNT {
+                                let bit = 1u16.wrapping_shl(u32::try_from(bit_idx).unwrap_or(0));
+                                if (updated_content_mask & bit) != 0 {
+                                    if let Some(slot) = self.header_field_ts.get(bit_idx) {
+                                        slot.store(ts, Ordering::Release);
+                                    }
+                                }
+                            }
                         }
                         self.header_epoch.fetch_add(1, Ordering::AcqRel);
                         committed_header = Some(effective);
@@ -4190,8 +4726,26 @@ impl Database {
                     }
                     Ok(())
                 };
-                self.v
-                    .commit_logged_in_place(txn, d, opts.recycle, scratch_out, prepare, log)?
+                let commit_ts = self.v.commit_logged_in_place(
+                    txn,
+                    d,
+                    opts.recycle,
+                    scratch_out,
+                    prepare,
+                    log,
+                )?;
+                for tree in dropped_trees_after_commit {
+                    if let Err(error) = self.v.dropped(tree) {
+                        tracing::warn!(
+                            target: "amphora.versioned",
+                            event = "drop_retire_deferred",
+                            tree,
+                            %error,
+                            "a durable drop's slot was left for the next collection to retire"
+                        );
+                    }
+                }
+                commit_ts
             }
         };
         match opts.durability {
@@ -4227,8 +4781,41 @@ impl Database {
     /// wake parked with its commit already durable.
     fn advance_durable_and_wake(&self, ts: Ts) {
         self.v.clock.advance_durable(ts);
+        let now_durable = self.v.clock.durable_published();
+        self.notify_durable_advance(now_durable, None);
         if let Some(flusher) = self.durable_flusher.get() {
-            let _ = flusher.wake_ready(self.v.clock.durable_published(), false);
+            let _ = flusher.wake_ready(now_durable, false);
+        }
+    }
+
+    #[inline]
+    fn notify_durable_advance(&self, durable_ts: Ts, error: Option<&LimboError>) {
+        // Dekker fence pairing with `subscribe_durable_advance`'s `fetch_add(1, SeqCst)`.
+        atomic::fence(Ordering::SeqCst);
+        if self.advance_subscribers_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.advance_hub.notify(durable_ts, error, false);
+    }
+
+    /// Creates a passive [`DurableAdvanceSubscription`] that observes durable watermark advances
+    /// without ever requesting a redo flush or waking [`DurableFlusher`].
+    pub fn subscribe_durable_advance(self: &Arc<Self>) -> DurableAdvanceSubscription {
+        self.advance_subscribers_count
+            .fetch_add(1, Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
+        let current = self.v.clock.durable_published();
+        {
+            let mut st = self.advance_hub.state.lock();
+            if current > st.durable_ts {
+                st.durable_ts = current;
+            }
+        }
+        DurableAdvanceSubscription {
+            db: Arc::downgrade(self),
+            hub: Arc::clone(&self.advance_hub),
+            seen: current,
+            waker_id: None,
         }
     }
 
@@ -4286,10 +4873,18 @@ impl Database {
     /// flusher, asks it to make every commit made so far durable, and wakes it if it sleeps.
     #[inline]
     pub fn kick_durable_flusher(self: &Arc<Self>) {
+        self.kick_durable_flusher_through(self.v.clock.newest_committed());
+    }
+
+    /// Compaction-driven flusher kick: lazily starts (if needed) the built-in group-commit flusher
+    /// and asks it to advance durability through at least `target_ts` (`§1.3`).
+    #[inline]
+    pub fn kick_durable_flusher_through(self: &Arc<Self>, target_ts: Ts) {
+        if target_ts <= self.v.clock.durable_published() {
+            return;
+        }
         let flusher = self.durable_flusher();
-        flusher
-            .requested
-            .fetch_max(self.v.clock.newest_committed(), Ordering::SeqCst);
+        flusher.requested.fetch_max(target_ts, Ordering::SeqCst);
         flusher.kick_if_sleeping();
     }
 
@@ -5130,7 +5725,9 @@ impl Database {
                 order: order.clone(),
             }));
             let header = *self.header.lock();
-            if header != HeaderMetadata::default() {
+            if self.header_authoritative.load(Ordering::Acquire)
+                || header != HeaderMetadata::default()
+            {
                 list.push(Op::Header(header));
             }
             let (roots, catalog) = self.v.roots_with_epoch();

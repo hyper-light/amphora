@@ -102,10 +102,12 @@ impl DbOpener {
 impl Database {
     /// The database at `path`, made as needed, its storage's memory taken from `memory`.
     pub fn open(path: &str, memory: Arc<dyn Source>) -> Result<Self, LimboError> {
-        let engine = amphora_engine::Database::open_file(
+        let engine = amphora_engine::Database::open(
             Arc::new(PlatformIO::new()?),
             path,
-            Arc::new(PostgresDialect::new()),
+            amphora_engine::OpenOptions::new(Arc::new(PostgresDialect::new()))
+                .with_versioned_storage()
+                .with_memory(Arc::clone(&memory)),
         )?;
         let database = Self {
             engine,

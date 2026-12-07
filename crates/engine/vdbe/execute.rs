@@ -6136,6 +6136,20 @@ pub fn op_transaction_inner(
                         if conn.get_auto_commit() && !conn.is_nested_stmt() {
                             state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                         }
+                        if let Some(switch) = conn.versioned_for(*db) {
+                            if switch.is_read_only_snap_pinned() {
+                                if matches!(tx_mode, TransactionMode::Write) {
+                                    return Err(LimboError::ReadOnly.into());
+                                }
+                                *state.active_op_state.transaction() =
+                                    OpTransactionState::CheckSchemaCookie;
+                                continue;
+                            }
+                            switch.pager_read_begins();
+                            *state.active_op_state.transaction() =
+                                OpTransactionState::CheckSchemaCookie;
+                            continue;
+                        }
                         // If the pager already holds a read lock (e.g., after
                         // SchemaUpdated reprepare or prior write tx), skip
                         // locks that are already held.
@@ -6150,11 +6164,6 @@ pub fn op_transaction_inner(
                             *state.active_op_state.transaction() =
                                 OpTransactionState::CheckSchemaCookie;
                             continue;
-                        }
-                        // Amphora (lane g7s2-19, `AC-NS.2.1`): the limit of the schema checks
-                        // made in this read, read before it begins (`Switch::pager_read_begins`).
-                        if let Some(switch) = conn.versioned_for(*db) {
-                            switch.pager_read_begins();
                         }
                         pager.begin_read_tx()?;
                         started_secondary_tx = true;
@@ -6176,39 +6185,52 @@ pub fn op_transaction_inner(
                             !conn.is_nested_stmt(),
                             "nested stmt should not begin a new read transaction"
                         );
-                        // Lock-free autocommit schema-cookie fast path for versioned storage: when
-                        // no pager header write is in flight and the verified generation-tagged
-                        // schema cookie matches `*schema_cookie`, skip `pager.begin_read_tx()` and
-                        // page-1 header reads so reads and row writes avoid shared WAL read-lock
-                        // contention across cores (`AC-NS.2.1`).
-                        if conn.get_auto_commit()
-                            && !program.writes_pager_header
-                            && !program.reads_pager_directly
-                            && !conn.has_non_main_pagers.load(Ordering::Acquire)
-                            && !pager.holds_read_lock()
-                        {
-                            if let Some(switch) = conn.main_versioned() {
+                        if let Some(switch) = conn.main_versioned() {
+                            if switch.is_read_only_snap_pinned() {
                                 if write {
-                                    // Record `header_at` before validating the cached cookie so any
+                                    return Err(LimboError::ReadOnly.into());
+                                }
+                                if !switch.storage().schema_cookie_matches(*schema_cookie) {
+                                    return Err(LimboError::SchemaUpdated.into());
+                                }
+                                if conn.get_auto_commit() {
+                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                }
+                                conn.set_tx_state(new_transaction_state);
+                                *state.active_op_state.transaction() =
+                                    OpTransactionState::BeginStatement;
+                                continue;
+                            }
+                            if !program.writes_pager_header
+                                && !program.reads_pager_directly
+                                && !conn.has_non_main_pagers.load(Ordering::Acquire)
+                                && !pager.holds_read_lock()
+                            {
+                                if write || !conn.get_auto_commit() {
+                                    // Record `header_at` before validating the cookie so any
                                     // concurrent catalog change after this point is rejected at
                                     // commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
                                     switch.pager_read_begins();
                                 }
                                 if switch.storage().schema_cookie_matches(*schema_cookie) {
-                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                    if conn.get_auto_commit() {
+                                        state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                    }
                                     conn.set_tx_state(new_transaction_state);
                                     *state.active_op_state.transaction() =
                                         OpTransactionState::BeginStatement;
                                     continue;
                                 }
-                                switch.note_pager_cookie_gen(
-                                    switch.storage().schema_cookie_gen_snapshot(),
-                                );
+                                // Schema cookie changed (or DDL write guard active): check directly
+                                // via `CheckSchemaCookie` with zero pager read lock.
+                                if conn.get_auto_commit() {
+                                    state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
+                                }
+                                conn.set_tx_state(new_transaction_state);
+                                *state.active_op_state.transaction() =
+                                    OpTransactionState::CheckSchemaCookie;
+                                continue;
                             }
-                        }
-                        // Amphora (lane g7s2-19, `AC-NS.2.1`): the limit of the schema checks
-                        // made in this read, read before it begins (`Switch::pager_read_begins`).
-                        if let Some(switch) = conn.main_versioned() {
                             switch.pager_read_begins();
                         }
                         pager.begin_read_tx()?;
@@ -18867,6 +18889,25 @@ pub fn op_read_cookie(
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ReadCookie { db, dest, cookie }, insn);
+    if let Some(switch) = program.connection.versioned_for(*db) {
+        let header = switch.effective_header();
+        let cookie_value: i64 = match cookie {
+            Cookie::ApplicationId => i64::from(header.application_id),
+            Cookie::DatabaseFormat => i64::from(header.database_format),
+            Cookie::DatabaseTextEncoding => i64::from(header.text_encoding),
+            Cookie::DefaultPageCacheSize => i64::from(header.default_page_cache_size),
+            Cookie::UserVersion => i64::from(header.user_version),
+            Cookie::SchemaVersion => i64::from(header.schema_cookie),
+            Cookie::LargestRootPageNumber => i64::from(header.largest_root_page_number),
+            Cookie::IncrementalVacuum => i64::from(header.incremental_vacuum),
+            Cookie::PageSize => i64::from(header.page_size),
+            Cookie::FreePageCount => i64::from(header.free_page_count),
+            Cookie::PgNextOid => i64::from(header.pg_next_oid),
+        };
+        state.registers[*dest].set_int(cookie_value);
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let pager = program.get_pager_from_database_index(db)?;
     let mv_store = program.connection.mv_store_for_db(*db);
 
@@ -18921,6 +18962,68 @@ pub fn op_set_cookie(
         },
         insn
     );
+    if let Some(switch) = program.connection.versioned_for(*db) {
+        use crate::storage::versioned::txn_arena::HeaderDelta;
+        let delta = match cookie {
+            Cookie::ApplicationId => HeaderDelta::application_id(*value),
+            Cookie::PgNextOid => HeaderDelta::pg_next_oid(value.cast_unsigned()),
+            Cookie::DatabaseFormat => HeaderDelta::database_format(value.cast_unsigned()),
+            Cookie::DatabaseTextEncoding => {
+                if !matches!(*value, 1..=3) {
+                    return Err(LimboError::InternalError(format!(
+                        "unsupported text encoding cookie value: {value}",
+                    ))
+                    .into());
+                }
+                HeaderDelta::text_encoding(value.cast_unsigned())
+            }
+            Cookie::DefaultPageCacheSize => HeaderDelta::default_page_cache_size(*value),
+            Cookie::UserVersion => HeaderDelta::user_version(*value),
+            Cookie::LargestRootPageNumber => {
+                HeaderDelta::largest_root_page_number(value.cast_unsigned())
+            }
+            Cookie::IncrementalVacuum => HeaderDelta::incremental_vacuum(value.cast_unsigned()),
+            Cookie::SchemaVersion => {
+                if *db == crate::MAIN_DB_ID {
+                    match program.connection.get_tx_state() {
+                        TransactionState::Write { .. } => {
+                            program.connection.set_tx_state(TransactionState::Write {
+                                schema_did_change: true,
+                            });
+                        }
+                        other => {
+                            return Err(LimboError::InternalError(format!(
+                                "invalid transaction state for SetCookie(SchemaVersion): {other:?}"
+                            ))
+                            .into());
+                        }
+                    }
+                } else if *db == crate::TEMP_DB_ID {
+                    program.connection.mark_temp_schema_did_change();
+                }
+                let version = value.cast_unsigned();
+                program
+                    .connection
+                    .with_database_schema_mut(*db, |schema| schema.schema_version = version)?;
+                HeaderDelta::schema_cookie(version)
+            }
+            Cookie::PageSize => {
+                return Err(LimboError::InternalError(
+                    "page size is not set via SetCookie; changing it is deferred to Connection::reset_page_size".into(),
+                )
+                .into());
+            }
+            Cookie::FreePageCount => {
+                return Err(LimboError::InternalError(
+                    "freelist page count is not set via SetCookie".into(),
+                )
+                .into());
+            }
+        };
+        switch.set_header_delta(delta)?;
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
     let pager = program.get_pager_from_database_index(db)?;
     let mv_store = program.connection.mv_store_for_db(*db);
     if let Some(mv_store) = mv_store.as_ref() {
@@ -23411,6 +23514,18 @@ fn op_journal_mode_inner(
     use crate::storage::sqlite3_ondisk::begin_write_btree_page;
 
     load_insn!(JournalMode { db, dest, new_mode }, insn);
+    if program.connection.versioned_for(*db).is_some()
+        && program.connection.mv_store_for_db(*db).is_none()
+    {
+        let wants_mvcc = new_mode
+            .as_ref()
+            .is_some_and(|m| m.as_str().eq_ignore_ascii_case("mvcc"));
+        if !wants_mvcc {
+            state.registers[*dest].set_text(Text::new("wal"))?;
+            state.pc += 1;
+            return Ok(InsnFunctionStepResult::Step);
+        }
+    }
     let pager = program.get_pager_from_database_index(db)?;
     let pager = &pager;
 
@@ -24450,6 +24565,9 @@ fn get_schema_cookie(
     program: &Program,
     db: usize,
 ) -> IOResultOr<u32> {
+    if let Some(switch) = program.connection.versioned_for(db) {
+        return Ok(IOResult::Done(switch.effective_schema_cookie()));
+    }
     if let Some(mv_store) = mv_store {
         let tx_id = program.connection.get_mv_tx_id_for_db(db);
         mv_store

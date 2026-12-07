@@ -20,13 +20,13 @@ use super::blink::{
 };
 use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
-use super::durable::Database as VDatabase;
+use super::durable::{Database as VDatabase, DurableAdvanceSubscription, HEADER_ROOT_SLOTS};
 use super::epoch_slots::WorkerTable;
 use super::escrow_bamboo::{self, EscrowDelta, IntDomain};
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
-use super::txn_arena::HeaderMetadata;
+use super::txn_arena::{HeaderDelta, HeaderMetadata};
 use super::version::{
     Clock, GetIntoCtx, GetIntoState, HeldTree, RowidTryAlloc, Rules, Savepoint, Snapshot, Ts, Txn,
     TxnScratch, UnwrittenRefusal, Validation,
@@ -72,22 +72,66 @@ pub fn pager_only(why: &str) -> bool {
 /// every tree made later takes the next id, which is its root page.
 const TREES: usize = 2;
 
+/// Shared per-index-tree order slot holding the resolved [`KeyOrder`] and whether its
+/// `Op::Ordered` record has already been committed durably to [`VDatabase`].
+struct OrderSlot {
+    order: OnceLock<KeyOrder>,
+    recorded: AtomicBool,
+}
+
+impl OrderSlot {
+    fn new_unrecorded() -> Self {
+        Self {
+            order: OnceLock::new(),
+            recorded: AtomicBool::new(false),
+        }
+    }
+
+    fn new_recorded(order: KeyOrder) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(order);
+        Self {
+            order: cell,
+            recorded: AtomicBool::new(true),
+        }
+    }
+
+    #[inline]
+    fn get(&self) -> Option<&KeyOrder> {
+        self.order.get()
+    }
+
+    #[inline]
+    fn get_or_init(&self, f: impl FnOnce() -> KeyOrder) -> &KeyOrder {
+        self.order.get_or_init(f)
+    }
+
+    #[inline]
+    fn is_recorded(&self) -> bool {
+        self.recorded.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_recorded(&self) {
+        self.recorded.store(true, Ordering::Release);
+    }
+}
+
 /// A database's versioned storage, shared by its connections, and the order of each index tree made
 /// while it runs: known once a cursor first opens the tree with its index's key (an index's tree is
 /// empty until then, so nothing is compared before), and kept for every later cursor and the
 /// tree's own comparison, which share it.
 pub struct Storage {
     db: Arc<VDatabase>,
-    orders: RwLock<FxHashMap<u64, Arc<OnceLock<KeyOrder>>>>,
+    source: Arc<dyn Source>,
+    orders: RwLock<FxHashMap<u64, Arc<OrderSlot>>>,
     /// The SQL tables' column copies (G11 step 5, CS.5; [`super::columns_sql`]).
     pub(crate) copies: super::columns_sql::Copies,
-    /// Odd/even generation counter wrapping pager header commits (`SchemaHeaderWriteGuard`) so
-    /// lock-free read-only autocommit queries can validate `schema_cookie` without touching the
-    /// pager WAL read lock (`AC-NS.2.1`).
-    schema_cookie_gen: AtomicU64,
-    /// Packed `((gen >> 1) + 1) << 32 | schema_cookie` validated against `schema_cookie_gen`.
-    schema_cookie_cached: AtomicU64,
-    /// Held written across a pager header commit and the shared schema it publishes after
+    /// Packed `(gen << 32) | schema_cookie` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`):
+    /// odd `gen` marks an in-flight schema header commit (`SchemaHeaderWriteGuard`), even `gen`
+    /// publishes the current committed `schema_cookie` lock-free in a single `Acquire` load.
+    schema_cookie_packed: AtomicU64,
+    /// Held written across a schema header commit and the shared schema it publishes after
     /// (`SchemaHeaderWriteGuard`), and read by a READ COMMITTED statement taking the schema
     /// again ([`Storage::hold_schema`]): the header it reads then never holds a cookie whose
     /// schema is not yet the database's.
@@ -189,9 +233,13 @@ pub(crate) struct SchemaHeaderWriteGuard<'a> {
 
 impl Drop for SchemaHeaderWriteGuard<'_> {
     fn drop(&mut self) {
+        let latest_cookie = self.storage.db.schema_cookie();
+        let cur = self.storage.schema_cookie_packed.load(Ordering::Acquire);
+        let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
+        let packed = (next_gen << 32) | u64::from(latest_cookie);
         self.storage
-            .schema_cookie_gen
-            .fetch_add(1, Ordering::SeqCst);
+            .schema_cookie_packed
+            .store(packed, Ordering::SeqCst);
     }
 }
 
@@ -218,11 +266,24 @@ type BuildPause = (
 /// pages and row versions alike, as they grow: no part is set aside for either. Its redo log takes
 /// a lane per thread the machine runs (decision 11).
 pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result<Arc<Storage>> {
+    open_with_disk(path, memory, source, None)
+}
+
+/// Opens the versioned storage for `path`, optionally backed by a caller-supplied [`Disk`]
+/// (`OpenOptions::with_versioned_disk`) and memory budget (`OpenOptions::with_memory`).
+pub fn open_with_disk(
+    path: &str,
+    memory: bool,
+    source: Option<Arc<dyn Source>>,
+    custom_disk: Option<Arc<dyn Disk>>,
+) -> Result<Arc<Storage>> {
     let source = source.unwrap_or_else(super::memory::machine);
     let lanes = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     #[cfg(test)]
     let mut sim_handle: Option<Arc<Simulated>> = None;
-    let disk: Arc<dyn Disk> = if memory || crate::database::is_memory_like(path) {
+    let disk: Arc<dyn Disk> = if let Some(disk) = custom_disk {
+        disk
+    } else if memory || crate::database::is_memory_like(path) {
         let sim = Arc::new(Simulated::new(0, lanes)?);
         #[cfg(test)]
         {
@@ -237,8 +298,7 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         Arc::new(Files::open(&dir, lanes)?)
     };
     // The index trees' orders the storage recorded, decoded once each as recovery reads them.
-    let recovered: Mutex<FxHashMap<u64, Arc<OnceLock<KeyOrder>>>> =
-        Mutex::new(FxHashMap::default());
+    let recovered: Mutex<FxHashMap<u64, Arc<OrderSlot>>> = Mutex::new(FxHashMap::default());
     let db = Arc::new(VDatabase::open_in(
         disk,
         Room::Shared(source.clone()),
@@ -248,8 +308,7 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
             // The tree's comparison and its cursors share the order (its mark of a record it
             // can't read).
             let order = decode_order(bytes)?;
-            let slot = Arc::new(OnceLock::new());
-            let _ = slot.set(order.clone());
+            let slot = Arc::new(OrderSlot::new_recorded(order.clone()));
             recovered.lock().insert(tree, slot);
             Ok(order.comparator())
         },
@@ -269,14 +328,15 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
     db.enable_adaptive_lanes();
     // Move due checkpoints off the committing writer thread onto an event-driven worker.
     db.enable_background_checkpoint();
+    let initial_cookie = db.schema_cookie();
     Ok(Arc::new(Storage {
         db,
+        source: Arc::clone(&source),
         orders: RwLock::new(recovered),
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
-        schema_cookie_gen: AtomicU64::new(0),
-        schema_cookie_cached: AtomicU64::new(0),
+        schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
         header_writes: RwLock::new(()),
         ssi_fast_read_floor: AtomicU64::new(0),
         #[cfg(test)]
@@ -300,67 +360,112 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
 }
 
 impl Storage {
-    /// Marks a pager header write in progress until the returned guard drops, invalidating any
-    /// cached schema cookie for the lock-free read-only autocommit path.
+    /// Shared memory budget source governing this storage (reused by `ATTACH` databases).
+    #[inline]
+    pub(crate) fn memory_source(&self) -> Arc<dyn Source> {
+        Arc::clone(&self.source)
+    }
+
+    /// Marks a schema header write in progress until the returned guard drops, bumping the packed
+    /// generation odd on entry and publishing `(even_gen << 32) | latest_schema_cookie` on exit.
     pub(crate) fn begin_schema_header_write(&self) -> SchemaHeaderWriteGuard<'_> {
         let writing = self.header_writes.write();
-        self.schema_cookie_gen.fetch_add(1, Ordering::SeqCst);
+        let cur = self.schema_cookie_packed.load(Ordering::Acquire);
+        let odd_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
+        let packed = (odd_gen << 32) | (cur & 0xffff_ffff);
+        self.schema_cookie_packed.store(packed, Ordering::SeqCst);
         SchemaHeaderWriteGuard {
             storage: self,
             _writing: writing,
         }
     }
 
-    /// Waits out a pager header commit under way and keeps the next from starting until the
-    /// guard drops: a pager read begun under it sees only headers whose schema the database
-    /// has published (`Program::commit_versioned_with_header`, lane g7s2-18).
+    /// Waits out a schema header commit under way and keeps the next from starting until the
+    /// guard drops: a read begun under it sees only headers whose schema the database
+    /// has published.
     pub(crate) fn hold_schema(&self) -> crate::sync::RwLockReadGuard<'_, ()> {
         self.header_writes.read()
     }
 
-    /// Invalidates any cached schema cookie without leaving an odd in-flight mark.
-    pub(crate) fn invalidate_schema_cookie(&self) {
-        self.schema_cookie_gen.fetch_add(2, Ordering::SeqCst);
-    }
-
-    /// Current generation snapshot for pairing a slow-path pager cookie read with
-    /// [`Storage::cache_schema_cookie`].
+    /// Publishes the latest committed `schema_cookie` into `schema_cookie_packed` when no
+    /// [`SchemaHeaderWriteGuard`] is active (even generation).
     #[inline]
-    pub(crate) fn schema_cookie_gen_snapshot(&self) -> u64 {
-        self.schema_cookie_gen.load(Ordering::Acquire)
+    pub(crate) fn sync_schema_cookie_from_db(&self) {
+        let latest = self.db.schema_cookie();
+        let mut cur = self.schema_cookie_packed.load(Ordering::Acquire);
+        loop {
+            let gen = cur >> 32;
+            if (gen & 1) != 0 {
+                // `SchemaHeaderWriteGuard::drop` publishes the latest cookie atomically on drop.
+                return;
+            }
+            if (cur & 0xffff_ffff) == u64::from(latest) {
+                return;
+            }
+            let next_gen = gen.wrapping_add(2) & 0xffff_ffff;
+            let next = (next_gen << 32) | u64::from(latest);
+            match self.schema_cookie_packed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    /// True iff no pager header write is in flight and the verified cached schema cookie for the
-    /// current generation equals `expected`.
+    /// Invalidates any cached schema cookie generation while refreshing the packed cookie.
+    pub(crate) fn invalidate_schema_cookie(&self) {
+        let _writing = self.header_writes.write();
+        let latest = self.db.schema_cookie();
+        let cur = self.schema_cookie_packed.load(Ordering::Acquire);
+        let next_gen = ((cur >> 32).wrapping_add(2) & !1u64) & 0xffff_ffff;
+        let next = (next_gen << 32) | u64::from(latest);
+        self.schema_cookie_packed.store(next, Ordering::SeqCst);
+    }
+
+    /// Lock-free committed `schema_cookie` read (single `Acquire` load, zero mutex acquisition —
+    /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`).
+    #[inline]
+    #[must_use]
+    pub fn schema_cookie(&self) -> u32 {
+        u32::try_from(self.schema_cookie_packed.load(Ordering::Acquire) & 0xffff_ffff).unwrap_or(0)
+    }
+
+    /// True iff no schema header write is in flight and the verified committed schema cookie
+    /// equals `expected`. Single `Acquire` load.
     #[inline]
     pub(crate) fn schema_cookie_matches(&self, expected: u32) -> bool {
         self.cached_schema_cookie() == Some(expected)
     }
 
-    /// The verified cached schema cookie for the current generation, or `None` while a pager
-    /// header write is in flight or before a reader has cached the generation's cookie.
+    /// The verified committed schema cookie when no schema write is in flight, or `None` while
+    /// [`SchemaHeaderWriteGuard`] holds an odd generation. Single `Acquire` load.
     #[inline]
     pub(crate) fn cached_schema_cookie(&self) -> Option<u32> {
-        let g = self.schema_cookie_gen.load(Ordering::Acquire);
-        if (g & 1) != 0 {
+        let packed = self.schema_cookie_packed.load(Ordering::Acquire);
+        if ((packed >> 32) & 1) != 0 {
             return None;
         }
-        let c = self.schema_cookie_cached.load(Ordering::Acquire);
-        let want_tag = (g >> 1).wrapping_add(1);
-        if (c >> 32) != want_tag {
-            return None;
-        }
-        u32::try_from(c & 0xffff_ffff).ok()
+        u32::try_from(packed & 0xffff_ffff).ok()
     }
 
-    /// Publishes a slow-path pager schema cookie read iff `schema_cookie_gen` remained at the even
-    /// generation `gen_before` across the read.
+    /// Refreshes the packed schema cookie if generation stayed at even `gen_before`.
     #[inline]
     pub(crate) fn cache_schema_cookie(&self, gen_before: u64, cookie: u32) {
-        if (gen_before & 1) == 0 && self.schema_cookie_gen.load(Ordering::Acquire) == gen_before {
-            let tag = (gen_before >> 1).wrapping_add(1);
-            let packed = (tag << 32) | u64::from(cookie);
-            self.schema_cookie_cached.store(packed, Ordering::Release);
+        if (gen_before & 1) == 0 {
+            let cur = self.schema_cookie_packed.load(Ordering::Acquire);
+            if (cur >> 32) == gen_before && (cur & 0xffff_ffff) != u64::from(cookie) {
+                let next = (gen_before << 32) | u64::from(cookie);
+                let _ = self.schema_cookie_packed.compare_exchange(
+                    cur,
+                    next,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -582,6 +687,64 @@ impl Storage {
         self.db.kick_durable_flusher();
     }
 
+    /// Compaction-driven flusher kick targeting at least `target_ts` (`§1.3`).
+    #[inline]
+    pub fn kick_durable_flusher_through(&self, target_ts: Ts) {
+        self.db.kick_durable_flusher_through(target_ts);
+    }
+
+    /// Passive subscription to durable watermark advances (never requests a flush or wakes
+    /// [`DurableFlusher`]).
+    pub fn subscribe_durable_advance(&self) -> DurableAdvanceSubscription {
+        self.db.subscribe_durable_advance()
+    }
+
+    /// Writer-side sealed watermark readable wait-free without acquiring `publish_gate.write()`.
+    #[inline]
+    #[must_use]
+    pub fn latest_sealed(&self) -> Ts {
+        self.db.v.clock.latest_sealed()
+    }
+
+    /// Cumulative `publish_gate.write()` acquisitions observed on this storage's clock.
+    #[inline]
+    #[must_use]
+    pub fn publish_gate_write_count(&self) -> u64 {
+        self.db.v.clock.publish_gate_writes()
+    }
+
+    /// Runs `f` while holding `publish_gate.write()` exclusively (used for coordination and
+    /// verifying wait-free sealed read independence).
+    pub fn at_publish<R>(&self, f: impl FnOnce(Ts) -> R) -> R {
+        self.db.v.clock.at_publish(f)
+    }
+
+    /// Whether this storage already carries an authoritative `Op::Header` record.
+    #[inline]
+    #[must_use]
+    pub fn has_authoritative_header(&self) -> bool {
+        self.db.has_authoritative_header()
+    }
+
+    /// Atomically imports a legacy pager header into a pre-migration flat root that lacked
+    /// `Op::Header` (`§1.2`).
+    pub fn import_legacy_header(&self, meta: HeaderMetadata) -> Result<HeaderMetadata> {
+        let mut d = Descender::new();
+        let committed = self.db.import_legacy_header(&mut d, meta)?;
+        self.sync_schema_cookie_from_db();
+        Ok(committed)
+    }
+
+    /// Atomically commits a sparse `HeaderDelta` in a standalone durable transaction (`§1.2`).
+    pub fn commit_header_delta(&self, delta: HeaderDelta) -> Result<HeaderMetadata> {
+        let mut txn = self.db.begin()?;
+        self.db.set_header_delta(&mut txn, delta)?;
+        let mut d = Descender::new();
+        let _ = self.db.commit(txn, &mut d, self.db.lane(), true)?;
+        self.sync_schema_cookie_from_db();
+        Ok(self.db.header_metadata())
+    }
+
     /// Blocks cleanly on the built-in group-commit flusher until `durable_published() >= ts`,
     /// propagating any flush failure.
     pub fn wait_durable(&self, ts: Ts) -> Result<()> {
@@ -660,9 +823,14 @@ impl Storage {
     }
 
     /// The trees the storage holds now, dropped ones not counted.
-    #[cfg(test)]
     pub fn live_trees(&self) -> usize {
         self.db.v.roots().iter().filter(|&&r| r != 0).count()
+    }
+
+    /// Total committed tree-ID slots allocated in `TreeTable` (never incremented by rolled-back DDL).
+    #[must_use]
+    pub fn tree_slot_count(&self) -> usize {
+        self.db.v.root_slots()
     }
 }
 
@@ -858,7 +1026,7 @@ pub fn decode_order(bytes: &[u8]) -> Result<KeyOrder> {
 
 /// A comparison that orders as `slot`'s order once it is known, and by bytes before (when the tree
 /// holds nothing to compare).
-fn late(slot: Arc<OnceLock<KeyOrder>>) -> Comparator {
+fn late(slot: Arc<OrderSlot>) -> Comparator {
     Box::new(move |a: &[u8], b: &[u8]| match slot.get() {
         Some(order) => order.compare(a, b),
         None => a.cmp(b),
@@ -1132,6 +1300,9 @@ enum OwnPin {
     },
     /// A snapshot of every commit published.
     Visible,
+    /// Borrowed from an active closure-pinned [`ReadOnlySnapGuard`]: closing the reading does not
+    /// release the outer snapshot slot.
+    Borrowed,
 }
 
 /// How a statement opening a cursor stands to the transaction the open begins when none is open
@@ -1184,8 +1355,48 @@ enum ActiveTx {
         slot: usize,
         snap: Snapshot,
         ssi_seq_before: Option<u64>,
+        pinned_closure: bool,
     },
     Txn(SharedTxn),
+}
+
+/// RAII guard pinning a standalone wait-free sealed read-only snapshot on a [`Switch`]
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.4`).
+///
+/// Acquires zero `publish_gate.write()` locks; general SQL queries run inside the guard share the
+/// exact pinned snapshot, while any write attempt fails cleanly with [`LimboError::ReadOnly`].
+pub struct ReadOnlySnapGuard<'a> {
+    switch: &'a Switch,
+    slot: usize,
+    snap: Snapshot,
+}
+
+impl ReadOnlySnapGuard<'_> {
+    /// Commit timestamp pinned by this wait-free sealed snapshot.
+    #[inline]
+    #[must_use]
+    pub const fn snap_ts(&self) -> Ts {
+        self.snap.start
+    }
+}
+
+impl Drop for ReadOnlySnapGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.switch.state.lock();
+            if matches!(
+                state.tx,
+                ActiveTx::ReadOnlySnap {
+                    slot,
+                    pinned_closure: true,
+                    ..
+                } if slot == self.slot
+            ) {
+                state.tx = ActiveTx::None;
+            }
+        }
+        self.switch.db.v.clock.close_snapshot_slot(self.slot);
+    }
 }
 
 /// Explicit recycled `SharedTxn` state held on [`SwitchState`] (`no-implicit-states`).
@@ -1210,6 +1421,12 @@ struct SwitchState {
     made: Vec<u64>,
     dropped: Vec<u64>,
     undone: Vec<u64>,
+    /// Index order slots for uncommitted provisional trees created in this transaction (promoted
+    /// to `storage.orders` on commit, discarded cleanly on rollback or savepoint unwind).
+    provisional_orders: FxHashMap<u64, Arc<OrderSlot>>,
+    /// Existing committed index trees whose `Op::Ordered` was staged in this transaction and
+    /// should be marked `recorded = true` once the commit succeeds.
+    staged_recorded_orders: SmallVec<[Arc<OrderSlot>; 2]>,
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
@@ -1261,18 +1478,25 @@ impl SwitchState {
         Mark {
             made: self.made.len(),
             dropped: self.dropped.len(),
+            staged_recorded_orders: self.staged_recorded_orders.len(),
         }
     }
 
     fn undo_to(&mut self, mark: Mark) {
         let from = mark.made.min(self.made.len());
-        self.undone.extend(self.made.drain(from..));
+        for tree in self.made.drain(from..) {
+            self.provisional_orders.remove(&tree);
+            self.local_orders.remove(&tree);
+        }
         self.dropped.truncate(mark.dropped);
+        self.staged_recorded_orders
+            .truncate(mark.staged_recorded_orders);
     }
 }
 
 const FAST_FLAG_IDLE_CLEAN: u8 = 1 << 0;
 const FAST_FLAG_IS_SSI: u8 = 1 << 1;
+const FAST_FLAG_PINNED_RO_SNAP: u8 = 1 << 2;
 
 /// Lock-guarded [`SwitchState`] that automatically mirrors `(idle_clean, is_ssi)` into an atomic
 /// byte on every lock release so [`Switch::read_rowid_point_fast`] checks preconditions lock-free
@@ -1300,6 +1524,11 @@ impl SwitchStateCell {
             bits & FAST_FLAG_IDLE_CLEAN != 0,
             bits & FAST_FLAG_IS_SSI != 0,
         )
+    }
+
+    #[inline]
+    fn is_pinned_ro_snap(&self) -> bool {
+        (self.fast_flags.load(Ordering::Acquire) & FAST_FLAG_PINNED_RO_SNAP) != 0
     }
 
     #[inline]
@@ -1353,15 +1582,29 @@ impl SwitchStateGuard<'_> {
     #[inline]
     fn publish_fast_flags(&self) {
         let state = &*self.guard;
+        let pinned_ro = matches!(
+            state.tx,
+            ActiveTx::ReadOnlySnap {
+                pinned_closure: true,
+                ..
+            }
+        );
         let idle_clean = matches!(state.tx, ActiveTx::None)
             && state.failed.is_none()
             && state.statements.is_empty()
             && state.named.is_empty()
             && state.made.is_empty()
             && state.dropped.is_empty()
-            && state.undone.is_empty();
+            && state.undone.is_empty()
+            && state.provisional_orders.is_empty()
+            && state.staged_recorded_orders.is_empty();
         let bits = (if idle_clean { FAST_FLAG_IDLE_CLEAN } else { 0 })
-            | (if self.is_ssi() { FAST_FLAG_IS_SSI } else { 0 });
+            | (if self.is_ssi() { FAST_FLAG_IS_SSI } else { 0 })
+            | (if pinned_ro {
+                FAST_FLAG_PINNED_RO_SNAP
+            } else {
+                0
+            });
         self.fast_flags.store(bits, Ordering::Release);
     }
 }
@@ -1445,6 +1688,7 @@ impl Drop for Switch {
 struct Mark {
     made: usize,
     dropped: usize,
+    staged_recorded_orders: usize,
 }
 
 impl Switch {
@@ -1582,11 +1826,6 @@ impl Switch {
     #[inline]
     pub(crate) fn db(&self) -> &Arc<VDatabase> {
         &self.db
-    }
-
-    #[inline]
-    pub(crate) fn note_pager_cookie_gen(&self, g: u64) {
-        self.last_pager_cookie_gen.store(g, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1781,6 +2020,132 @@ impl Switch {
     /// Current committed atomic database header metadata (`Op::Header`).
     pub fn header_metadata(&self) -> HeaderMetadata {
         self.db.header_metadata()
+    }
+
+    /// Effective header metadata visible to this connection (overlaying any uncommitted
+    /// `HeaderDelta` / `Op::Header` buffered in the active transaction).
+    pub fn effective_header(&self) -> HeaderMetadata {
+        let base = self.db.header_metadata();
+        let shared = {
+            let state = self.state.lock();
+            state.shared_txn().cloned()
+        };
+        match shared {
+            Some(shared) => shared
+                .lock()
+                .as_ref()
+                .map_or(base, |txn| txn.effective_header(base)),
+            None => base,
+        }
+    }
+
+    /// Effective `schema_cookie` visible to this connection (lock-free single `Acquire` load when
+    /// idle; overlays uncommitted `SchemaVersion` delta when in a DDL transaction).
+    #[inline]
+    pub fn effective_schema_cookie(&self) -> u32 {
+        let committed = self.storage.schema_cookie();
+        if self.is_idle_clean() {
+            return committed;
+        }
+        let shared = {
+            let state = self.state.lock();
+            state.shared_txn().cloned()
+        };
+        match shared {
+            Some(shared) => shared
+                .lock()
+                .as_ref()
+                .map_or(committed, |txn| txn.effective_schema_cookie(committed)),
+            None => committed,
+        }
+    }
+
+    /// Buffers a per-field [`HeaderDelta`] update in the connection's active transaction so
+    /// independent cookie updates merge cleanly at commit without touching the pager.
+    pub fn set_header_delta(&self, delta: HeaderDelta) -> Result<()> {
+        let shared = self.txn()?;
+        let mut guard = shared.lock();
+        let txn = guard
+            .as_mut()
+            .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
+        self.db.set_header_delta(txn, delta)
+    }
+
+    /// Whether the connection's active transaction holds any uncommitted header cookie update.
+    pub fn has_pending_header_update(&self) -> bool {
+        if self.is_idle_clean() {
+            return false;
+        }
+        let shared = {
+            let state = self.state.lock();
+            state.shared_txn().cloned()
+        };
+        shared
+            .as_ref()
+            .is_some_and(|s| s.lock().as_ref().is_some_and(Txn::has_header_updates))
+    }
+
+    /// Whether this connection is currently inside a closure-pinned wait-free sealed
+    /// [`ReadOnlySnapGuard`].
+    #[inline]
+    #[must_use]
+    pub fn is_read_only_snap_pinned(&self) -> bool {
+        self.state.is_pinned_ro_snap()
+    }
+
+    /// Pins a standalone wait-free sealed read-only snapshot on this connection with **zero**
+    /// `publish_gate.write()` acquisitions (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.4`).
+    pub fn enter_read_only_snap(&self, min_ts: Option<Ts>) -> Result<ReadOnlySnapGuard<'_>> {
+        let mut state = self.state.lock();
+        if !matches!(state.tx, ActiveTx::None) {
+            return Err(LimboError::TxError(
+                "versioned storage: cannot enter read-only snapshot while a transaction is active"
+                    .into(),
+            ));
+        }
+        if let Some(error) = state.failed.take() {
+            return Err(error);
+        }
+        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+        let hint = (raw_hint != usize::MAX).then_some(raw_hint);
+        let (slot, snap) = self
+            .db
+            .v
+            .clock
+            .pin_sealed_read_snapshot_at(min_ts.unwrap_or(0), hint)?;
+        self.last_snap_slot.store(slot, Ordering::Relaxed);
+        state.tx = ActiveTx::ReadOnlySnap {
+            slot,
+            snap,
+            ssi_seq_before: None,
+            pinned_closure: true,
+        };
+        self.read_at(snap.start);
+        Ok(ReadOnlySnapGuard {
+            switch: self,
+            slot,
+            snap,
+        })
+    }
+
+    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned on this connection
+    /// (zero `publish_gate.write()` calls).
+    pub fn with_read_only_snap<R>(&self, f: impl FnOnce(Ts) -> Result<R>) -> Result<R> {
+        let guard = self.enter_read_only_snap(None)?;
+        let ts = guard.snap_ts();
+        f(ts)
+    }
+
+    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned at `>= min_ts`
+    /// (zero `publish_gate.write()` calls).
+    pub fn with_read_only_snap_at<R>(
+        &self,
+        min_ts: Ts,
+        f: impl FnOnce(Ts) -> Result<R>,
+    ) -> Result<R> {
+        let guard = self.enter_read_only_snap(Some(min_ts))?;
+        let ts = guard.snap_ts();
+        f(ts)
     }
 
     /// Buffers an atomic [`HeaderMetadata`] update (`Op::Header`) in the connection's transaction.
@@ -2033,10 +2398,28 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
-        let (open, is_ssi) = {
+        let (open, pinned_snap, is_ssi) = {
             let state = self.state.lock();
-            (state.shared_txn().cloned(), self.is_ssi(&state))
+            let pinned_snap = match state.tx {
+                ActiveTx::ReadOnlySnap {
+                    snap,
+                    pinned_closure: true,
+                    ..
+                } => Some(snap),
+                _ => None,
+            };
+            (
+                state.shared_txn().cloned(),
+                pinned_snap,
+                self.is_ssi(&state),
+            )
         };
+        if let Some(snap) = pinned_snap {
+            return Ok(Reading::Own(OwnSnapshot {
+                snap,
+                pin: OwnPin::Borrowed,
+            }));
+        }
         match open {
             Some(txn) => {
                 let seen = txn
@@ -2112,6 +2495,7 @@ impl Switch {
                 self.db.close_snapshot(own.snap);
                 Ok(())
             }
+            OwnPin::Borrowed => Ok(()),
         }
     }
 
@@ -2317,7 +2701,17 @@ impl Switch {
                 }
                 return Ok(txn);
             }
-            ActiveTx::ReadOnlySnap { slot, .. } => {
+            ActiveTx::ReadOnlySnap {
+                pinned_closure: true,
+                ..
+            } => {
+                return Err(LimboError::ReadOnly);
+            }
+            ActiveTx::ReadOnlySnap {
+                slot,
+                pinned_closure: false,
+                ..
+            } => {
                 let slot = *slot;
                 state.tx = ActiveTx::None;
                 self.db.v.clock.close_snapshot_slot(slot);
@@ -2586,7 +2980,15 @@ impl Switch {
                     .map(Access::Write)
             }
             ActiveTx::ReadOnlySnap { snap, .. } if !for_write => return Ok(Access::Read(*snap)),
-            ActiveTx::ReadOnlySnap { slot, .. } => {
+            ActiveTx::ReadOnlySnap {
+                pinned_closure: true,
+                ..
+            } => return Err(LimboError::ReadOnly),
+            ActiveTx::ReadOnlySnap {
+                slot,
+                pinned_closure: false,
+                ..
+            } => {
                 let slot = *slot;
                 state.tx = ActiveTx::None;
                 self.db.v.clock.close_snapshot_slot(slot);
@@ -2606,6 +3008,7 @@ impl Switch {
                     slot,
                     snap,
                     ssi_seq_before,
+                    pinned_closure: false,
                 };
                 self.read_at(snap.start);
                 return Ok(Access::Read(snap));
@@ -4381,19 +4784,77 @@ impl Switch {
             }
             let order = match make_index {
                 Some(make_info) => {
-                    if let Some(cached) = state.local_orders.get(&tree) {
+                    let provisional_slot = state.provisional_orders.get(&tree).cloned();
+                    if let Some(slot) = provisional_slot {
+                        if let Some(order) = slot.get() {
+                            order.clone()
+                        } else {
+                            drop(state);
+                            let resolved = match make_info()? {
+                                Some(info) => {
+                                    let order = if info.unique_int_be8 {
+                                        KeyOrder::unique_int_be8(info)
+                                    } else {
+                                        KeyOrder::index(info)
+                                    };
+                                    let encoded = encode_order(&order)?;
+                                    let shared = self.txn()?;
+                                    {
+                                        let mut guard = shared.lock();
+                                        let txn = guard.as_mut().ok_or_else(|| {
+                                            LimboError::TxError(
+                                                "versioned storage: no transaction".into(),
+                                            )
+                                        })?;
+                                        txn.stage_order_tree(tree, encoded);
+                                        if order.is_byte_order() {
+                                            self.db
+                                                .v
+                                                .mark_provisional_tree_byte_order(tree, txn.id);
+                                        }
+                                    }
+                                    slot.get_or_init(|| order).clone()
+                                }
+                                None => {
+                                    let shared = self.txn()?;
+                                    if let Some(txn) = shared.lock().as_ref() {
+                                        self.db.v.mark_provisional_tree_byte_order(tree, txn.id);
+                                    }
+                                    KeyOrder::rowid()
+                                }
+                            };
+                            let mut state = self.state.lock();
+                            let access = self.access_for_open(&mut state, for_write, opening)?;
+                            return VersionedCursor::new(
+                                self.db.clone(),
+                                tree,
+                                resolved,
+                                access,
+                                pager,
+                            );
+                        }
+                    } else if let Some(cached) = state.local_orders.get(&tree) {
                         cached.clone()
                     } else {
                         let existing_slot = self.storage.orders.read().get(&tree).cloned();
-                        let resolved = if let Some(order) =
-                            existing_slot.as_ref().and_then(|slot| slot.get())
-                        {
-                            order.clone()
+                        let ready_order = existing_slot
+                            .as_ref()
+                            .filter(|slot| !for_write || slot.is_recorded())
+                            .and_then(|slot| slot.get().cloned());
+                        let resolved = if let Some(order) = ready_order {
+                            if order.is_byte_order() {
+                                self.db.v.mark_tree_byte_order(tree);
+                            }
+                            if existing_slot.as_ref().is_some_and(|s| s.is_recorded()) {
+                                state.local_orders.insert(tree, order.clone());
+                            }
+                            order
                         } else {
-                            // Cold path (first cursor on a newly created or reopened unrecorded
-                            // index tree): release `self.state` before reading the connection's
-                            // schema or logging `order_tree`.
+                            // Cold path (first cursor on an unrecorded committed index tree):
+                            // release `self.state` before reading the connection's schema and
+                            // stage `Op::Ordered` transactionally on writes (zero eager `log_alone`).
                             drop(state);
+                            let mut newly_staged_slot: Option<Arc<OrderSlot>> = None;
                             let resolved = match make_info()? {
                                 Some(info) => {
                                     let slot = match existing_slot {
@@ -4403,10 +4864,12 @@ impl Switch {
                                             .orders
                                             .write()
                                             .entry(tree)
-                                            .or_insert_with(|| Arc::new(OnceLock::new()))
+                                            .or_insert_with(
+                                                || Arc::new(OrderSlot::new_unrecorded()),
+                                            )
                                             .clone(),
                                     };
-                                    match slot.get() {
+                                    let order = match slot.get() {
                                         Some(order) => order.clone(),
                                         None => {
                                             let order = if info.unique_int_be8 {
@@ -4414,14 +4877,24 @@ impl Switch {
                                             } else {
                                                 KeyOrder::index(info)
                                             };
-                                            self.db.order_tree(
-                                                &mut self.d.lock(),
-                                                tree,
-                                                encode_order(&order)?,
-                                            )?;
                                             slot.get_or_init(|| order).clone()
                                         }
+                                    };
+                                    if for_write && !slot.is_recorded() {
+                                        let encoded = encode_order(&order)?;
+                                        let shared = self.txn()?;
+                                        {
+                                            let mut guard = shared.lock();
+                                            let txn = guard.as_mut().ok_or_else(|| {
+                                                LimboError::TxError(
+                                                    "versioned storage: no transaction".into(),
+                                                )
+                                            })?;
+                                            txn.stage_order_tree(tree, encoded);
+                                        }
+                                        newly_staged_slot = Some(slot);
                                     }
+                                    order
                                 }
                                 None => {
                                     self.db.v.mark_tree_byte_order(tree);
@@ -4432,12 +4905,24 @@ impl Switch {
                                 self.db.v.mark_tree_byte_order(tree);
                             }
                             let mut state = self.state.lock();
-                            let latest_epoch = self.db.v.catalog_epoch();
-                            if state.local_orders_epoch != latest_epoch {
-                                state.local_orders.clear();
-                                state.local_orders_epoch = latest_epoch;
+                            if let Some(slot) = newly_staged_slot {
+                                state.staged_recorded_orders.push(slot);
+                            } else {
+                                let latest_epoch = self.db.v.catalog_epoch();
+                                if state.local_orders_epoch != latest_epoch {
+                                    state.local_orders.clear();
+                                    state.local_orders_epoch = latest_epoch;
+                                }
+                                if self
+                                    .storage
+                                    .orders
+                                    .read()
+                                    .get(&tree)
+                                    .is_some_and(|s| s.is_recorded())
+                                {
+                                    state.local_orders.insert(tree, resolved.clone());
+                                }
                             }
-                            state.local_orders.insert(tree, resolved.clone());
                             let access = self.access_for_open(&mut state, for_write, opening)?;
                             return VersionedCursor::new(
                                 self.db.clone(),
@@ -4447,15 +4932,20 @@ impl Switch {
                                 pager,
                             );
                         };
-                        if resolved.is_byte_order() {
-                            self.db.v.mark_tree_byte_order(tree);
-                        }
-                        state.local_orders.insert(tree, resolved.clone());
                         resolved
                     }
                 }
                 None => {
-                    self.db.v.mark_tree_byte_order(tree);
+                    let provisional = match &state.tx {
+                        ActiveTx::Txn(shared) => shared
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|txn| self.db.v.has_provisional_tree(tree, txn.id)),
+                        ActiveTx::None | ActiveTx::ReadOnlySnap { .. } => false,
+                    };
+                    if !provisional {
+                        self.db.v.mark_tree_byte_order(tree);
+                    }
                     KeyOrder::rowid()
                 }
             };
@@ -4465,40 +4955,71 @@ impl Switch {
         VersionedCursor::new(self.db.clone(), tree, order, access, pager)
     }
 
-    /// Makes a tree: a table's, keyed by rowid, or an index's (or a WITHOUT ROWID table's), keyed
-    /// by record in the order its first cursor brings. Its root page.
+    /// Makes a provisional tree inside the connection's active transaction (`PendingDdl::Made`,
+    /// zero eager `log_alone()`): a table's, keyed by rowid, or an index's (or a WITHOUT ROWID
+    /// table's), keyed by record in the order its first cursor brings. Promoted atomically to
+    /// `TreeTable` on commit and discarded with zero leaked tree IDs on rollback (`§1.2`).
     pub fn make_tree(&self, table: bool) -> Result<i64> {
-        let mut d = self.d.lock();
-        let id = if table {
-            let id = self.db.make_tree(&mut d, KeyOrder::rowid().comparator())?;
-            self.db.v.mark_tree_byte_order(id);
-            id
-        } else {
-            let slot = Arc::new(OnceLock::new());
-            let mut orders = self.storage.orders.write();
-            let id = self.db.make_tree(&mut d, late(slot.clone()))?;
-            orders.insert(id, slot);
-            id
+        let shared = self.txn()?;
+        let (id, maybe_slot) = {
+            let mut guard = shared.lock();
+            let txn = guard
+                .as_mut()
+                .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
+            if table {
+                let id = self.db.v.make_provisional_tree(
+                    txn,
+                    KeyOrder::rowid().comparator(),
+                    HEADER_ROOT_SLOTS,
+                )?;
+                self.db.v.mark_provisional_tree_byte_order(id, txn.id);
+                (id, None)
+            } else {
+                let slot = Arc::new(OrderSlot::new_unrecorded());
+                let id =
+                    self.db
+                        .v
+                        .make_provisional_tree(txn, late(slot.clone()), HEADER_ROOT_SLOTS)?;
+                (id, Some(slot))
+            }
         };
-        self.state.lock().made.push(id);
+        let mut state = self.state.lock();
+        state.made.push(id);
+        if let Some(slot) = maybe_slot {
+            state.provisional_orders.insert(id, slot);
+        }
         i64::try_from(id).map_err(|_| LimboError::IntegerOverflow)
     }
 
-    /// Drops the tree at `root_page` (DROP TABLE, DROP INDEX) once the transaction commits, so a
-    /// rollback keeps it.
+    /// Stages dropping the tree at `root_page` (`PendingDdl::Dropped`) inside the connection's
+    /// active transaction so the drop commits atomically in the same compound redo record as
+    /// `sqlite_schema` and `HeaderDelta`, and is undone cleanly on rollback (`§1.2`).
     pub fn drop_tree(&self, root_page: i64) -> Result<()> {
-        self.state.lock().dropped.push(tree_of(root_page)?);
+        let tree = tree_of(root_page)?;
+        let shared = self.txn()?;
+        {
+            let mut guard = shared.lock();
+            let txn = guard
+                .as_mut()
+                .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
+            txn.stage_drop_tree(tree);
+        }
+        self.state.lock().dropped.push(tree);
         Ok(())
     }
 
-    /// Drops `trees` now, each durable before the next.
-    fn drop_now(&self, trees: Vec<u64>) -> Result<()> {
+    /// Cleans up connection/storage metadata for trees dropped by a committed transaction.
+    fn finish_committed_drops(&self, trees: &[u64]) {
         if trees.is_empty() {
-            return Ok(());
+            return;
         }
-        for &tree in &trees {
-            self.db.drop_tree(&mut self.d.lock(), tree)?;
-            self.state.lock().local_orders.remove(&tree);
+        {
+            let mut state = self.state.lock();
+            for &tree in trees {
+                state.local_orders.remove(&tree);
+            }
+        }
+        for &tree in trees {
             self.storage.copies.forget(&self.db, tree);
         }
         // A dropped index's order stays while a snapshot older than its drop may read it
@@ -4507,8 +5028,7 @@ impl Switch {
             .orders
             .write()
             .retain(|&tree, _| !self.db.v.tree_retired(tree));
-        self.storage.prune_retired_escrow(&trees);
-        Ok(())
+        self.storage.prune_retired_escrow(trees);
     }
 
     /// `PRAGMA integrity_check` on the versioned storage (G7 step 2, `AC-NS.2.1`): reads every
@@ -4751,18 +5271,42 @@ impl Switch {
         let durable = mode == SyncMode::Full;
         let mut pending_durable_ts: Option<Ts> = None;
         let mut in_place_done: Option<Result<()>> = None;
-        let (made, dropped, mut gone, active_tx, pinned_write_trees) = {
+        let (
+            made,
+            dropped,
+            provisional_orders,
+            staged_recorded_orders,
+            active_tx,
+            pinned_write_trees,
+        ) = {
             let mut state = self.state.lock();
+            if matches!(
+                state.tx,
+                ActiveTx::ReadOnlySnap {
+                    pinned_closure: true,
+                    ..
+                }
+            ) {
+                // Keep closure-pinned wait-free snapshot open across statements inside the
+                // closure; only `ReadOnlySnapGuard::drop` unpins it.
+                let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
+                drop(state);
+                self.storage.unpin_general_write_trees(&pinned_write_trees);
+                return Ok(None);
+            }
             let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
             let clean_meta = state.made.is_empty()
                 && state.dropped.is_empty()
                 && state.undone.is_empty()
+                && state.provisional_orders.is_empty()
+                && state.staged_recorded_orders.is_empty()
                 && state.statements.is_empty()
                 && state.named.is_empty();
             if clean_meta && with.is_none() {
                 if let ActiveTx::ReadOnlySnap {
                     slot,
                     ssi_seq_before,
+                    pinned_closure: false,
                     ..
                 } = state.tx
                 {
@@ -4866,7 +5410,8 @@ impl Switch {
                             (
                                 Vec::new(),
                                 Vec::new(),
-                                Vec::new(),
+                                FxHashMap::default(),
+                                SmallVec::new(),
                                 ActiveTx::None,
                                 pinned_write_trees,
                             )
@@ -4874,7 +5419,8 @@ impl Switch {
                             (
                                 Vec::new(),
                                 Vec::new(),
-                                Vec::new(),
+                                FxHashMap::default(),
+                                SmallVec::new(),
                                 ActiveTx::Txn(s),
                                 pinned_write_trees,
                             )
@@ -4883,7 +5429,8 @@ impl Switch {
                         (
                             Vec::new(),
                             Vec::new(),
-                            Vec::new(),
+                            FxHashMap::default(),
+                            SmallVec::new(),
                             prev_tx,
                             pinned_write_trees,
                         )
@@ -4893,7 +5440,8 @@ impl Switch {
                     (
                         Vec::new(),
                         Vec::new(),
-                        Vec::new(),
+                        FxHashMap::default(),
+                        SmallVec::new(),
                         active_tx,
                         pinned_write_trees,
                     )
@@ -4903,9 +5451,18 @@ impl Switch {
                 state.named.clear();
                 let made = std::mem::take(&mut state.made);
                 let dropped = std::mem::take(&mut state.dropped);
-                let gone = std::mem::take(&mut state.undone);
+                state.undone.clear();
+                let provisional_orders = std::mem::take(&mut state.provisional_orders);
+                let staged_recorded_orders = std::mem::take(&mut state.staged_recorded_orders);
                 let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                (made, dropped, gone, active_tx, pinned_write_trees)
+                (
+                    made,
+                    dropped,
+                    provisional_orders,
+                    staged_recorded_orders,
+                    active_tx,
+                    pinned_write_trees,
+                )
             }
         };
         let (shared, read_snap_ended) = match active_tx {
@@ -5111,11 +5668,32 @@ impl Switch {
             self.refused();
         }
         if rollback || ended.is_err() {
-            gone.extend(made);
+            if !made.is_empty() {
+                let mut state = self.state.lock();
+                for tree in &made {
+                    state.local_orders.remove(tree);
+                }
+            }
+            drop(provisional_orders);
+            drop(staged_recorded_orders);
         } else {
-            gone.extend(dropped);
+            self.storage.sync_schema_cookie_from_db();
+            if !provisional_orders.is_empty() {
+                let mut orders = self.storage.orders.write();
+                for (tree, slot) in provisional_orders {
+                    if !dropped.contains(&tree) {
+                        if slot.get().is_some() && self.db.has_recorded_order(tree) {
+                            slot.mark_recorded();
+                        }
+                        orders.insert(tree, slot);
+                    }
+                }
+            }
+            for slot in staged_recorded_orders {
+                slot.mark_recorded();
+            }
+            self.finish_committed_drops(&dropped);
         }
-        let dropping = self.drop_now(gone);
         self.storage.unpin_general_write_trees(&pinned_write_trees);
         if self.db.v.has_pending_escrow_quiesces() {
             if let Err(error) = self.drain_pending_escrow_quiesces() {
@@ -5128,7 +5706,6 @@ impl Switch {
             }
         }
         ended?;
-        dropping?;
         if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
             self.drain_pending_escrow_promotions();
         }
@@ -5470,31 +6047,17 @@ impl Switch {
         }
     }
 
-    /// Verifies (or initializes on a newly created table before its first cursor open) that
-    /// `index_tree` uses [`KeyOrder::UniqueIntBe8`].
+    /// Verifies that `index_tree` is already durably recorded as [`KeyOrder::UniqueIntBe8`].
+    /// Unrecorded freshly created empty index trees fall back once to VDBE so `Op::Ordered` is
+    /// committed atomically inside the write transaction with zero eager `log_alone()`.
     fn ensure_unique_int_index_order(&self, index_tree: u64) -> Result<bool> {
-        let slot = match self.storage.orders.read().get(&index_tree).cloned() {
-            Some(slot) => slot,
-            None => return Ok(false),
+        let Some(slot) = self.storage.orders.read().get(&index_tree).cloned() else {
+            return Ok(false);
         };
-        if let Some(existing) = slot.get() {
-            return Ok(matches!(existing, KeyOrder::UniqueIntBe8(_)));
-        }
-        let key_info = KeyInfo {
-            sort_order: SortOrder::Asc,
-            collation: CollationSeq::Binary,
-            nulls_order: None,
-        };
-        let info = match IndexInfo::new([key_info, key_info], true, 2, true) {
-            Ok(info) => Arc::new(info.with_unique_int_be8(true)),
-            Err(_) => return Err(LimboError::OutOfMemory),
-        };
-        let order = KeyOrder::unique_int_be8(info);
-        self.db
-            .order_tree(&mut self.d.lock(), index_tree, encode_order(&order)?)?;
-        self.db.v.mark_tree_byte_order(index_tree);
-        let installed = slot.get_or_init(|| order);
-        Ok(matches!(installed, KeyOrder::UniqueIntBe8(_)))
+        Ok(slot.is_recorded()
+            && slot
+                .get()
+                .is_some_and(|existing| matches!(existing, KeyOrder::UniqueIntBe8(_))))
     }
 
     fn begin_direct_write_txn(

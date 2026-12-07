@@ -244,6 +244,13 @@ pub struct OpenOptions {
     /// time and shared by every user of the registered instance; a registry
     /// hit with a different dialect is an error.
     dialect: Arc<dyn Dialect>,
+    /// Open this database directly on versioned storage before header bootstrap (`§1.1`).
+    versioned_storage: bool,
+    /// Shared memory budget source governing versioned storage from open time (`§1.1`).
+    versioned_memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
+    /// Custom versioned [`crate::storage::versioned::disk::Disk`] backend (e.g. `Simulated` or
+    /// custom wrapper) wired directly into open-time versioned bootstrap (`§1.1`, `§1.3`).
+    versioned_disk: Option<Arc<dyn crate::storage::versioned::disk::Disk>>,
 }
 
 impl OpenOptions {
@@ -261,6 +268,9 @@ impl OpenOptions {
             durable_storage: None,
             allocators: DatabaseAllocators::default(),
             dialect: dialect.clone(),
+            versioned_storage: false,
+            versioned_memory: None,
+            versioned_disk: None,
         };
         dialect.register_native_extensions(options)
     }
@@ -309,6 +319,39 @@ impl OpenOptions {
     pub fn allocators(mut self, allocators: DatabaseAllocators) -> Self {
         self.allocators = allocators;
         self
+    }
+
+    /// Selects versioned storage BEFORE header bootstrap (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.1`).
+    pub fn with_versioned_storage(mut self) -> Self {
+        self.versioned_storage = true;
+        self
+    }
+
+    /// Binds versioned storage to `source` (e.g. `StorageMemory(budget)`) BEFORE header bootstrap.
+    pub fn with_memory(
+        mut self,
+        source: Arc<dyn crate::storage::versioned::memory::Source>,
+    ) -> Self {
+        self.versioned_memory = Some(source);
+        self
+    }
+
+    /// Injects a custom versioned [`crate::storage::versioned::disk::Disk`] backend BEFORE header
+    /// bootstrap (also implies [`Self::with_versioned_storage`]).
+    pub fn with_versioned_disk(
+        mut self,
+        disk: Arc<dyn crate::storage::versioned::disk::Disk>,
+    ) -> Self {
+        self.versioned_storage = true;
+        self.versioned_disk = Some(disk);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn wants_versioned(&self) -> bool {
+        self.versioned_storage
+            || self.versioned_disk.is_some()
+            || crate::storage::versioned::switch::asked()
     }
 }
 
@@ -598,6 +641,9 @@ pub struct OpenDbAsyncState {
     /// Sub state machine for `MvStore::bootstrap_nonblock`, driven in
     /// `BootstrapMvStore`.
     mvcc_bootstrap_state: mvcc::database::BootstrapState,
+    /// True iff the backing legacy pager file (or its WAL) held a populated SQLite header before
+    /// versioned storage bootstrap (used to distinguish pre-migration complete vs detached opens).
+    pager_had_populated_header: bool,
 }
 
 impl Default for OpenDbAsyncState {
@@ -621,6 +667,7 @@ impl OpenDbAsyncState {
             header_validation_state: HeaderValidationState::default(),
             mvcc_bootstrap_conn: None,
             mvcc_bootstrap_state: mvcc::database::BootstrapState::default(),
+            pager_had_populated_header: false,
         }
     }
 }
@@ -1360,12 +1407,17 @@ impl Database {
         encryption_opts: &Option<EncryptionOpts>,
         dialect: &dyn Dialect,
         page_codec: Option<&dyn PageCodec>,
+        wants_versioned: bool,
     ) -> Result<Option<Arc<Database>>> {
         if is_memory_like(path) {
             return Ok(None);
         }
         let file_id = match io.file_id(path) {
             Ok(id) => id,
+            Err(_) if wants_versioned => match io.file_id(&format!("{path}-versioned")) {
+                Ok(id) => id,
+                Err(_) => return Ok(None),
+            },
             Err(_) => return Ok(None), // file doesn't exist yet
         };
         let key = DatabaseKey::File(file_id, io.registry_scope());
@@ -1451,15 +1503,17 @@ impl Database {
         options: &mut OpenOptions,
         use_registry: bool,
     ) -> Result<Option<Arc<Database>>> {
+        let wants_versioned = options.wants_versioned();
         // Check the registry before opening the file to avoid acquiring a file
         // lock that would conflict with an already-open Database in this process.
-        if use_registry {
+        if use_registry && options.versioned_disk.is_none() {
             if let Some(db) = Self::lookup_in_registry(
                 io.as_ref(),
                 path,
                 &options.encryption,
                 options.dialect.as_ref(),
                 options.page_codec.as_deref(),
+                wants_versioned,
             )? {
                 if options.durable_storage.is_some() && db.durable_storage.is_none() {
                     return Err(LimboError::InvalidArgument(
@@ -1470,6 +1524,20 @@ impl Database {
                 }
                 return Ok(Some(db));
             }
+        }
+        // Versioned opens with no existing legacy `<path>` file (fresh DB, detached
+        // `<path>-versioned/` reopen, or injected custom `Disk`) never create or touch a pager
+        // database file on disk (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.1`).
+        if wants_versioned
+            && (options.versioned_disk.is_some()
+                || (!is_memory_like(path)
+                    && !io.is_memory()
+                    && !std::path::Path::new(path).exists()))
+        {
+            let inert_io = MemoryIO::new();
+            let inert_file = inert_io.open_file(":memory:", OpenFlags::default(), false)?;
+            options.storage = Some(Arc::new(DatabaseFile::new(inert_file)));
+            return Ok(None);
         }
         // Mixed legacy/multiprocess opens are incompatible, but the two modes
         // advertise themselves through different lock domains (`.tshm` vs DB
@@ -1601,13 +1669,24 @@ impl Database {
         #[cfg(not(feature = "fs"))]
         let flags = options.flags;
 
+        let wants_versioned = options.wants_versioned();
         // turso-sync-engine creates 2 databases with different names in the same IO if MemoryIO is used
         // in this case we need to bypass registry (as this is MemoryIO DB) but also preserve original distinction in names (e.g. :memory:-draft and :memory:-synced)
         // so, we bypass registry for all in memory dbs (i.e. db paths which starts with ":memory:")
-        if matches!(state.phase, OpenDbAsyncPhase::Init) && !is_memory_like(path) {
+        if matches!(state.phase, OpenDbAsyncPhase::Init)
+            && !is_memory_like(path)
+            && options.versioned_disk.is_none()
+        {
             // Reserve one backend-scoped identity atomically, but never validate or
             // drop a possibly last upgraded Database while holding the registry lock.
-            if let Ok(file_id) = io.file_id(path) {
+            let file_id_res = io.file_id(path).or_else(|e| {
+                if wants_versioned {
+                    io.file_id(&format!("{path}-versioned"))
+                } else {
+                    Err(e)
+                }
+            });
+            if let Ok(file_id) = file_id_res {
                 let key = DatabaseKey::File(file_id, io.registry_scope());
                 let cached = {
                     let mut registry = DATABASE_MANAGER.lock();
@@ -1660,6 +1739,9 @@ impl Database {
             options.allocators.clone(),
             options.dialect.clone(),
             &options.native_extensions,
+            wants_versioned,
+            options.versioned_memory.clone(),
+            options.versioned_disk.clone(),
         );
 
         match &result {
@@ -1668,6 +1750,21 @@ impl Database {
                 if let Some(registry_key) = state.registry_key.take() {
                     let mut registry = DATABASE_MANAGER.lock();
                     registry.insert(registry_key, RegistryEntry::Ready(Arc::downgrade(db)));
+                } else if wants_versioned
+                    && !is_memory_like(path)
+                    && options.versioned_disk.is_none()
+                {
+                    if let Ok(file_id) = io.file_id(&format!("{path}-versioned")) {
+                        let key = DatabaseKey::File(file_id, io.registry_scope());
+                        if matches!(key, DatabaseKey::File(_, Some(_))) {
+                            let _ = db.registry_registration.set(ScopedRegistration {
+                                key: key.clone(),
+                                owner: Arc::downgrade(db),
+                            });
+                        }
+                        let mut registry = DATABASE_MANAGER.lock();
+                        registry.insert(key, RegistryEntry::Ready(Arc::downgrade(db)));
+                    }
                 }
             }
             Err(_) => {
@@ -1738,6 +1835,9 @@ impl Database {
             options.allocators.clone(),
             options.dialect.clone(),
             &options.native_extensions,
+            options.wants_versioned(),
+            options.versioned_memory.clone(),
+            options.versioned_disk.clone(),
         )
     }
 
@@ -1759,6 +1859,9 @@ impl Database {
         allocators: DatabaseAllocators,
         dialect: Arc<dyn Dialect>,
         native_extensions: &crate::native_ext::NativeExtensions,
+        wants_versioned: bool,
+        versioned_memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
+        versioned_disk: Option<Arc<dyn crate::storage::versioned::disk::Disk>>,
     ) -> IOResultOr<Arc<Database>> {
         Self::validate_external_page_codec_options(opts, page_codec.is_some())?;
         if encryption_opts.is_some() && page_codec.is_some() {
@@ -1781,6 +1884,9 @@ impl Database {
             allocators,
             dialect,
             native_extensions,
+            wants_versioned,
+            versioned_memory,
+            versioned_disk,
         );
         if result.is_err() {
             let _ = state.schema_guard.take();
@@ -1803,6 +1909,9 @@ impl Database {
         allocators: DatabaseAllocators,
         dialect: Arc<dyn Dialect>,
         native_extensions: &crate::native_ext::NativeExtensions,
+        wants_versioned: bool,
+        versioned_memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
+        versioned_disk: Option<Arc<dyn crate::storage::versioned::disk::Disk>>,
     ) -> IOResultOr<Arc<Database>> {
         loop {
             tracing::debug!("do_open_async_internal: state.phase={:?}", state.phase);
@@ -1855,6 +1964,7 @@ impl Database {
                         &mut hv_state,
                         state.encryption_key.as_ref(),
                         page_codec.as_ref(),
+                        wants_versioned,
                     );
                     state.header_validation_state = hv_state;
                     let pager = return_if_io!(result);
@@ -1863,6 +1973,25 @@ impl Database {
                         .building_db
                         .take()
                         .expect("building_db must be set in Init phase");
+
+                    let wal_max_frame = db
+                        .shared_wal
+                        .current()
+                        .read()
+                        .last_checksum_and_max_frame()
+                        .1;
+                    state.pager_had_populated_header =
+                        db.db_file.size()? >= 100 || wal_max_frame > 0;
+
+                    // Select and open versioned storage charged to `StorageMemory` BEFORE
+                    // `ReadingHeader` bootstrap (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.1`).
+                    if wants_versioned {
+                        db.versioned_storage_with_disk(
+                            true,
+                            versioned_memory.clone(),
+                            versioned_disk.clone(),
+                        )?;
+                    }
 
                     #[cfg(debug_assertions)]
                     {
@@ -1874,9 +2003,13 @@ impl Database {
                             .enabled
                             .load(Ordering::SeqCst);
                         let mv_store_enabled = db.get_mv_store().is_some();
+                        let versioned_enabled = db.has_versioned.load(Ordering::Acquire);
                         assert!(
-                            db.is_readonly() || wal_enabled || mv_store_enabled,
-                            "Either WAL or MVStore must be enabled"
+                            db.is_readonly()
+                                || wal_enabled
+                                || mv_store_enabled
+                                || versioned_enabled,
+                            "Either WAL, MVStore, or Versioned storage must be enabled"
                         );
                     }
                     let _ = &mut db;
@@ -1923,9 +2056,34 @@ impl Database {
                         .pager
                         .as_ref()
                         .expect("pager must be initialized in Init phase");
-                    let (header_schema_cookie, pg_next_oid) = return_if_io!(pager.with_header(
-                        |header| (header.schema_cookie.get(), header.pg_next_oid.get())
-                    ));
+                    let (header_schema_cookie, pg_next_oid) = if let Some(storage) =
+                        state.db.as_ref().and_then(|db| db.active_versioned())
+                    {
+                        if storage.has_authoritative_header() {
+                            let meta = storage.header_metadata();
+                            (meta.schema_cookie, meta.pg_next_oid)
+                        } else if state.pager_had_populated_header {
+                            // Pre-migration flat root opened alongside its legacy pager file:
+                            // import all 11 cookies atomically and durably into Versioned (`§1.2`).
+                            let imported = return_if_io!(pager.with_header(
+                                crate::storage::versioned::txn_arena::HeaderMetadata::from_database_header
+                            ));
+                            let committed = storage.import_legacy_header(imported)?;
+                            (committed.schema_cookie, committed.pg_next_oid)
+                        } else {
+                            // Detached pre-migration flat root without legacy pager header:
+                            // refuse loudly instead of silently zeroing cookies (`§1.2`).
+                            return Err(LimboError::Corrupt(
+                                "versioned storage: detached pre-migration flat root has no authoritative header metadata; reopen with the legacy database file to migrate".into(),
+                            )
+                            .into());
+                        }
+                    } else {
+                        return_if_io!(pager.with_header(|header| (
+                            header.schema_cookie.get(),
+                            header.pg_next_oid.get()
+                        )))
+                    };
                     if let Some(db) = state.db.as_ref() {
                         db.dialect().load_next_oid(pg_next_oid);
                     }
@@ -1933,12 +2091,6 @@ impl Database {
                         .schema_guard
                         .as_mut()
                         .expect("schema_guard must be acquired in Init phase");
-                    // We logically exclusively own schema via the Opening sentinel in the
-                    // registry which prevents concurrent opens of the same path.
-                    // At this point we already created a connection which cloned the schema
-                    // internally, so we can't use get_mut here.
-                    //
-                    // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
                     let schema = Schema::try_make_mut(guard)?;
                     schema.schema_version = header_schema_cookie;
 
@@ -1954,45 +2106,37 @@ impl Database {
                         .conn
                         .as_ref()
                         .expect("conn must be initialized in Init phase");
-                    let syms = conn.syms.read();
-
-                    let guard = state
-                        .schema_guard
-                        .as_mut()
-                        .expect("schema_guard must be acquired in Init phase");
-                    // while we logically exclusively own schema as we hold DATABASE_MANAGER lock in the top level `open_async` function
-                    // at the moment we already created connection which cloned the schema internally
-                    // so, we can't use get_mut here for now
-                    //
-                    // it's not ideal but correctness is OK - before prepare connection call maybe_update_schema and in case of divergence update schema ref from the db + we always check connection cookie in the VDBE program itself
-                    let schema = Schema::try_make_mut(guard)?;
-
-                    let dialect = conn.dialect();
-                    let result = schema.make_from_btree(
-                        &mut state.make_from_btree_state,
-                        None,
-                        pager,
-                        &syms,
-                        dialect.as_ref(),
-                    );
-
-                    match result {
-                        Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
-                        Ok(IOResult::Done(())) => {
-                            // Release the schema lock
-                            state.schema_guard = None;
-                        }
-                        Err(e) => return Err(e),
-                    }
-
-                    // Amphora (G7 step 2, `AC-NS.2.1`): with the B-trees on the versioned
-                    // storage, `sqlite_schema` is its tree 1, not the pager's page 1, which
-                    // holds none of them: the schema is read from there.
-                    let conn = state.conn.as_ref().ok_or_else(|| {
-                        LimboError::InternalError("open: no connection past Init".into())
-                    })?;
                     if conn.versioned.is_some() {
+                        // Release the schema lock before reading `sqlite_schema` from versioned
+                        // tree 1 directly (zero pager page-1 reads).
+                        state.schema_guard = None;
                         conn.load_versioned_schema()?;
+                    } else {
+                        let syms = conn.syms.read();
+
+                        let guard = state
+                            .schema_guard
+                            .as_mut()
+                            .expect("schema_guard must be acquired in Init phase");
+                        let schema = Schema::try_make_mut(guard)?;
+
+                        let dialect = conn.dialect();
+                        let result = schema.make_from_btree(
+                            &mut state.make_from_btree_state,
+                            None,
+                            pager,
+                            &syms,
+                            dialect.as_ref(),
+                        );
+
+                        match result {
+                            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                            Ok(IOResult::Done(())) => {
+                                // Release the schema lock
+                                state.schema_guard = None;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
 
                     // Load custom types from __turso_internal_types if the table
@@ -2268,6 +2412,7 @@ impl Database {
         st: &mut HeaderValidationState,
         encryption_key: Option<&EncryptionKey>,
         page_codec: Option<&Arc<dyn PageCodec>>,
+        wants_versioned: bool,
     ) -> IOResultOr<Arc<Pager>> {
         loop {
             match st {
@@ -2441,24 +2586,29 @@ impl Database {
                     }
 
                     // Now check the Header Version to see which mode the DB file really is on
-                    // Track if header was modified so we can write it to disk
-                    let header_modified = match read_version {
-                        Version::Legacy => {
-                            if is_readonly {
-                                tracing::warn!(
-                                    "Database {} is opened in readonly mode, cannot convert Legacy mode to WAL. Running in Legacy mode.",
-                                    self.path
-                                );
-                                false
-                            } else {
-                                // Convert Legacy to WAL mode
-                                header_mut.read_version = RawVersion::from(Version::Wal);
-                                header_mut.write_version = RawVersion::from(Version::Wal);
-                                true
+                    // Track if header was modified so we can write it to disk.
+                    // Versioned opens never modify pager page 1 on disk (`§1.1`).
+                    let header_modified = if wants_versioned {
+                        false
+                    } else {
+                        match read_version {
+                            Version::Legacy => {
+                                if is_readonly {
+                                    tracing::warn!(
+                                        "Database {} is opened in readonly mode, cannot convert Legacy mode to WAL. Running in Legacy mode.",
+                                        self.path
+                                    );
+                                    false
+                                } else {
+                                    // Convert Legacy to WAL mode
+                                    header_mut.read_version = RawVersion::from(Version::Wal);
+                                    header_mut.write_version = RawVersion::from(Version::Wal);
+                                    true
+                                }
                             }
+                            Version::Wal | Version::Wal2 => false,
+                            Version::Mvcc => false,
                         }
-                        Version::Wal | Version::Wal2 => false,
-                        Version::Mvcc => false,
                     };
 
                     // In WAL mode, a logical log is always unexpected.
@@ -2896,7 +3046,12 @@ impl Database {
     pub fn connect(self: &Arc<Database>, opts: ConnectOpts) -> Result<Arc<Connection>> {
         let ask = opts.versioned || crate::storage::versioned::switch::asked();
         let made = ask && self.versioned.lock().is_none();
-        self.versioned_storage(ask, opts.memory.clone())?;
+        let storage = self.versioned_storage(ask, opts.memory.clone())?;
+        if made {
+            if let Some(storage) = storage.as_ref() {
+                self.ensure_versioned_header_migrated(storage, None)?;
+            }
+        }
         let conn = self._connect(
             false,
             None,
@@ -2967,7 +3122,12 @@ impl Database {
             None => {
                 let ask = opts.versioned || crate::storage::versioned::switch::asked();
                 let made = ask && self.versioned.lock().is_none();
-                self.versioned_storage(ask, opts.memory.clone())?;
+                let storage = self.versioned_storage(ask, opts.memory.clone())?;
+                if made {
+                    if let Some(storage) = storage.as_ref() {
+                        self.ensure_versioned_header_migrated(storage, None)?;
+                    }
+                }
                 let conn = self._connect(
                     false,
                     None,
@@ -3024,11 +3184,15 @@ impl Database {
             // before reading page 1. This is required for reopening encrypted databases.
             Arc::new(self._init(encryption_key.as_ref(), page_codec.clone())?)
         };
-        let default_cache_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.default_page_cache_size))
-            .unwrap_or_default()
-            .get();
+        let default_cache_size = if let Some(storage) = self.active_versioned() {
+            storage.header_metadata().default_page_cache_size
+        } else {
+            pager
+                .io
+                .block(|| pager.with_header(|header| header.default_page_cache_size))
+                .unwrap_or_default()
+                .get()
+        };
 
         let conn = self.new_connection(
             is_mvcc_bootstrap_connection,
@@ -3253,41 +3417,111 @@ impl Database {
         std::path::Path::new(&format!("{}-versioned", self.path)).is_dir()
     }
 
+    /// Ensures a newly opened versioned storage has an authoritative header, importing a legacy
+    /// pager header when a populated legacy database file is present or refusing a detached
+    /// pre-migration flat root with [`LimboError::Corrupt`].
+    fn ensure_versioned_header_migrated(
+        &self,
+        storage: &crate::storage::versioned::switch::Storage,
+        pager_override: Option<&Pager>,
+    ) -> Result<()> {
+        if storage.has_authoritative_header() {
+            return Ok(());
+        }
+        let wal_frames = self
+            .shared_wal
+            .current()
+            .read()
+            .last_checksum_and_max_frame()
+            .1;
+        let has_legacy_pager = self.db_file.size()? >= 100 || wal_frames > 0;
+        if !has_legacy_pager {
+            return Err(LimboError::Corrupt(
+                "versioned storage: detached pre-migration flat root has no authoritative header metadata; reopen with the legacy database file to migrate".into(),
+            ));
+        }
+        let imported = if let Some(pager) = pager_override {
+            pager.io.block(|| {
+                pager.with_header(
+                    crate::storage::versioned::txn_arena::HeaderMetadata::from_database_header,
+                )
+            })?
+        } else {
+            let pager = self._init(None, None)?;
+            pager.io.block(|| {
+                pager.with_header(
+                    crate::storage::versioned::txn_arena::HeaderMetadata::from_database_header,
+                )
+            })?
+        };
+        let committed = storage.import_legacy_header(imported)?;
+        self.dialect().load_next_oid(committed.pg_next_oid);
+        Ok(())
+    }
+
     /// The versioned storage the connections' B-trees are on: made now if `ask` and not yet made.
     pub(crate) fn versioned_storage(
         &self,
         ask: bool,
         memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
     ) -> Result<Option<Arc<crate::storage::versioned::switch::Storage>>> {
+        self.versioned_storage_with_disk(ask, memory, None)
+    }
+
+    pub(crate) fn versioned_storage_with_disk(
+        &self,
+        ask: bool,
+        memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
+        custom_disk: Option<Arc<dyn crate::storage::versioned::disk::Disk>>,
+    ) -> Result<Option<Arc<crate::storage::versioned::switch::Storage>>> {
         let mut slot = self.versioned.lock();
         if slot.is_none() && ask {
             // An IO whose files live in memory keeps the storage beside the file, so a database
             // reopened on it finds its trees (G7 step 2, `AC-NS.2.1`).
             let memory_io = self.io.is_memory();
-            let mut make =
-                || crate::storage::versioned::switch::open(&self.path, memory_io, memory.clone());
-            let kept = self.io.versioned_beside(&self.path, &mut make)?;
-            *slot = Some(match kept {
-                Some(storage) => storage,
-                None => make()?,
-            });
+            if let Some(disk) = custom_disk {
+                *slot = Some(crate::storage::versioned::switch::open_with_disk(
+                    &self.path,
+                    memory_io,
+                    memory,
+                    Some(disk),
+                )?);
+            } else {
+                let mut make = || {
+                    crate::storage::versioned::switch::open(&self.path, memory_io, memory.clone())
+                };
+                let kept = self.io.versioned_beside(&self.path, &mut make)?;
+                *slot = Some(match kept {
+                    Some(storage) => storage,
+                    None => make()?,
+                });
+            }
             self.has_versioned.store(true, Ordering::Release);
         }
         Ok(slot.clone())
     }
 
+    /// Returns this database's active versioned storage if open.
+    pub fn versioned_storage_handle(
+        &self,
+    ) -> Option<Arc<crate::storage::versioned::switch::Storage>> {
+        self.active_versioned()
+    }
+
     /// Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage of this database attached on
     /// `pager` to a connection on the versioned storage, made now (or recovered from beside its
-    /// file) if the database has none yet. The database was opened on its pager's page 1, which
-    /// holds none of the tables a recovered storage keeps in its `sqlite_schema` (tree 1), so the
-    /// schema is read from there, as [`Self::connect`] reads a main database's.
+    /// file) if the database has none yet.
     pub(crate) fn attached_versioned_storage(
         self: &Arc<Database>,
         pager: Arc<Pager>,
+        memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
     ) -> Result<Option<Arc<crate::storage::versioned::switch::Storage>>> {
         let made = self.versioned.lock().is_none();
-        let storage = self.versioned_storage(true, None)?;
+        let storage = self.versioned_storage(true, memory)?;
         if made {
+            if let Some(storage) = storage.as_ref() {
+                self.ensure_versioned_header_migrated(storage, Some(&pager))?;
+            }
             self._connect(false, Some(pager), None, None, None, StatsRefresh::Deferred)?
                 .load_versioned_schema()?;
         }

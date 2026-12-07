@@ -58,7 +58,9 @@ use super::overflow;
 use super::page::{self, Flags};
 use super::pool::Pool;
 use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
-use super::txn_arena::{BufferedLookup, HeaderMetadata, SavepointMark, TxnArena, WriteKind};
+use super::txn_arena::{
+    BufferedLookup, HeaderDelta, HeaderMetadata, SavepointMark, TxnArena, WriteKind,
+};
 use super::undo_slab::{
     default_segment_bytes, GraveyardIndex, PerHeadCompaction, UndoSlabBank, VersionHandle,
     RECORD_HEADER_BYTES, SEGMENT_HEADER_BYTES, UNDO_FLAG_REMOVED,
@@ -650,6 +652,9 @@ pub struct Clock {
     /// read-validating, catalog/DDL, custom-log, checkpoint (`at_publish`), `follow`, and
     /// `recovered` paths hold all shards exclusive.
     publish_gate: ShardedGate,
+    /// Monotonic count of `publish_gate.write()` acquisitions (cold exclusive path only; read by
+    /// tests proving wait-free `ReadOnlySnap` takes zero exclusive publish locks).
+    publish_gate_writes: CachePadded<AtomicU64>,
     /// Per-thread cache-line-isolated parallel epoch lanes assigning disjoint strictly ascending
     /// timestamps (`epoch_base + 2 + (local_seq << par_lane_shift) + lane_idx`) with zero global
     /// shared cache-line writes per commit (`no-shared-writes`, `T-T1.3.1`).
@@ -2845,6 +2850,20 @@ pub struct Txn {
     /// across [`Clock::renew`] and [`Clock::follow`], which move its snapshot: another's header
     /// commit after it is a lost update its commit refuses.
     header_base: Option<Ts>,
+    /// Per-field header deltas buffered inside this transaction together with the snapshot
+    /// timestamp each delta was staged against (`u16` field bitmask for conflict-free merge of
+    /// independent cookies and O(1) savepoint truncation).
+    header_deltas: SmallVec<[(HeaderDelta, Ts); 2]>,
+    /// Transactional DDL operations (`Made`/`Dropped`/`Ordered`) buffered inside this transaction
+    /// and committed atomically in one compound redo record alongside `sqlite_schema` and header
+    /// updates (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
+    pending_ddl: Vec<PendingDdl>,
+    /// Provisional uncommitted tree IDs created by this transaction and held in
+    /// [`Versioned::provisional`] until commit (discarded on rollback/abort/drop with 0 leaked IDs).
+    provisional_made: Vec<u64>,
+    /// Weak reference to [`Versioned::provisional`] so [`Txn::drop`] always releases provisional
+    /// tree IDs even if dropped without explicit `abort()`.
+    provisional_owner: Option<Weak<ProvisionalTrees>>,
     /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
     /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
@@ -2911,6 +2930,46 @@ pub struct Txn {
     /// Shared page recycler attached only when staging a fresh tree build (zero `Arc` churn on
     /// regular transactions).
     page_free_list: Option<Arc<PageFreeList>>,
+}
+
+/// One transactional DDL operation buffered on [`Txn`] until atomic commit (`§1.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDdl {
+    Made { tree: u64 },
+    Dropped { tree: u64 },
+    Ordered { tree: u64, order: Vec<u8> },
+}
+
+/// Uncommitted transaction-private trees held off [`TreeTable`] until atomic commit so rolled-back
+/// DDL leaks zero tree IDs and never writes eager `log_alone()` records.
+pub(super) struct ProvisionalTrees {
+    trees: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
+    has_any: AtomicBool,
+}
+
+impl ProvisionalTrees {
+    fn new() -> Self {
+        Self {
+            trees: RwLock::new(FxHashMap::default()),
+            has_any: AtomicBool::new(false),
+        }
+    }
+
+    fn discard(&self, owner_txn_id: u64, ids: &[u64]) {
+        if ids.is_empty() || !self.has_any.load(Ordering::Acquire) {
+            return;
+        }
+        let mut map = self.trees.write();
+        for &id in ids {
+            if map
+                .get(&id)
+                .is_some_and(|(owner, _)| *owner == owner_txn_id)
+            {
+                map.remove(&id);
+            }
+        }
+        self.has_any.store(!map.is_empty(), Ordering::Release);
+    }
 }
 
 /// One escrow reservation a transaction holds: its slot, and the delta whose headroom the slot
@@ -4195,6 +4254,8 @@ impl Txn {
         !self.changed.is_empty()
             || !self.redo.is_empty()
             || !self.staged_fresh.is_empty()
+            || !self.header_deltas.is_empty()
+            || !self.pending_ddl.is_empty()
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
@@ -4531,10 +4592,103 @@ impl Txn {
         };
         arena.put_header(lease, meta)?;
         self.pg_next_oid_high_water = floor.max(arena.pg_next_oid_high_water());
+        let snap_start = self.snapshot().start;
         if self.header_base.is_none() {
-            self.header_base = Some(self.snapshot().start);
+            self.header_base = Some(snap_start);
         }
+        self.header_deltas
+            .push((HeaderDelta::from_full(meta), snap_start));
         Ok(())
+    }
+
+    /// Buffers a per-field [`HeaderDelta`] inside this transaction with O(1) savepoint support so
+    /// concurrent independent cookie updates merge cleanly at commit without lost updates.
+    pub fn set_header_delta(&mut self, mut delta: HeaderDelta) {
+        if (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0 {
+            let floor = self.pg_next_oid_high_water.max(delta.values.pg_next_oid);
+            self.pg_next_oid_high_water = floor;
+            delta.values.pg_next_oid = floor;
+            if let Some(arena) = self.arena.as_mut() {
+                arena.seed_pg_next_oid(floor);
+            }
+        }
+        let snap_start = self.snapshot().start;
+        if self.header_base.is_none() && delta.content_mask() != 0 {
+            self.header_base = Some(snap_start);
+        }
+        self.header_deltas.push((delta, snap_start));
+    }
+
+    /// True iff this transaction staged any full or per-field header update.
+    #[inline]
+    #[must_use]
+    pub fn has_header_updates(&self) -> bool {
+        !self.header_deltas.is_empty() || self.latest_header().is_some()
+    }
+
+    /// Per-field header deltas buffered in this transaction in mutation order.
+    #[inline]
+    #[must_use]
+    pub fn header_deltas(&self) -> &[(HeaderDelta, Ts)] {
+        &self.header_deltas
+    }
+
+    /// Effective header combining `committed_base`, any buffered deltas in this transaction, and
+    /// monotonic `pg_next_oid`.
+    #[must_use]
+    pub fn effective_header(&self, committed_base: HeaderMetadata) -> HeaderMetadata {
+        let mut eff = committed_base;
+        for (delta, _) in &self.header_deltas {
+            eff = delta.apply_to(eff);
+        }
+        eff.with_monotonic_oid(self.pg_next_oid_high_water())
+    }
+
+    /// Effective `schema_cookie` combining `committed_cookie` with any uncommitted schema cookie
+    /// delta buffered in this transaction.
+    #[inline]
+    #[must_use]
+    pub fn effective_schema_cookie(&self, committed_cookie: u32) -> u32 {
+        let mut cookie = committed_cookie;
+        for (delta, _) in &self.header_deltas {
+            if (delta.mask & HeaderDelta::BIT_SCHEMA_COOKIE) != 0 {
+                cookie = delta.values.schema_cookie;
+            }
+        }
+        cookie
+    }
+
+    /// True iff this transaction staged any transactional DDL operations (`Made`/`Dropped`/`Ordered`).
+    #[inline]
+    #[must_use]
+    pub fn has_ddl(&self) -> bool {
+        !self.pending_ddl.is_empty()
+    }
+
+    /// Buffered transactional DDL operations in staging order.
+    #[inline]
+    #[must_use]
+    pub fn pending_ddl(&self) -> &[PendingDdl] {
+        &self.pending_ddl
+    }
+
+    /// Provisional uncommitted tree IDs created inside this transaction.
+    #[inline]
+    #[must_use]
+    pub fn provisional_made(&self) -> &[u64] {
+        &self.provisional_made
+    }
+
+    /// Buffers a transactional `Op::Dropped { tree }` inside this transaction (no eager redo).
+    pub fn stage_drop_tree(&mut self, tree: u64) {
+        self.pending_ddl.push(PendingDdl::Dropped { tree });
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+    }
+
+    /// Buffers a transactional `Op::Ordered { tree, order }` inside this transaction (no eager redo).
+    pub fn stage_order_tree(&mut self, tree: u64, order: Vec<u8>) {
+        self.pending_ddl.push(PendingDdl::Ordered { tree, order });
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
     }
 
     /// The snapshot its header write is judged against for a lost update: that of its first
@@ -4698,6 +4852,9 @@ impl Txn {
             rowid_marks,
             escrow_len: self.escrow.len(),
             staged_fresh_len: self.staged_fresh.len(),
+            header_deltas_len: self.header_deltas.len(),
+            pending_ddl_len: self.pending_ddl.len(),
+            provisional_made_len: self.provisional_made.len(),
         }
     }
 
@@ -5119,7 +5276,12 @@ impl Txn {
     /// [`ScratchRecycle::KeepInPlace`] recycling.
     #[inline]
     pub(crate) fn can_recycle_in_place(&self) -> bool {
-        self.arena.is_some() && self.credit_lease.is_some() && self.budget.is_some()
+        self.arena.is_some()
+            && self.credit_lease.is_some()
+            && self.budget.is_some()
+            && self.header_deltas.is_empty()
+            && self.pending_ddl.is_empty()
+            && self.provisional_made.is_empty()
     }
 
     /// Returns `true` when this finalized transaction is ready for [`Clock::rebegin_in_place`].
@@ -5136,6 +5298,9 @@ impl Txn {
         recycle: ScratchRecycle,
         scratch_out: Option<&mut Option<TxnScratch>>,
     ) {
+        self.header_deltas.clear();
+        self.pending_ddl.clear();
+        self.provisional_made.clear();
         if self.escrow.is_empty() {
             self.escrow_state = None;
             if self.escrow.spilled() {
@@ -5653,6 +5818,14 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
+        if !self.provisional_made.is_empty() {
+            if let Some(owner) = self.provisional_owner.as_ref().and_then(Weak::upgrade) {
+                owner.discard(self.id, &self.provisional_made);
+            }
+            self.provisional_made.clear();
+        }
+        self.pending_ddl.clear();
+        self.header_deltas.clear();
         self.discard_staged_fresh_from(0);
         if let Err(error) = self.release_escrow_from(0) {
             tracing::error!(
@@ -5768,6 +5941,9 @@ pub struct Savepoint {
     escrow_len: usize,
     /// Staged fresh tree builds held when this savepoint was taken.
     staged_fresh_len: usize,
+    header_deltas_len: usize,
+    pending_ddl_len: usize,
+    provisional_made_len: usize,
 }
 
 pub(super) fn no_tree(id: u64) -> LimboError {
@@ -5834,6 +6010,7 @@ impl Clock {
             out_first_seq: CachePadded(AtomicU64::new(0)),
             max_out_first_commit_ts: CachePadded(AtomicU64::new(0)),
             publish_gate: ShardedGate::new(),
+            publish_gate_writes: CachePadded(AtomicU64::new(0)),
             par_lanes,
             par_lane_shift,
             epoch_base: CachePadded(AtomicU64::new(0)),
@@ -6138,6 +6315,59 @@ impl Clock {
         self.snap_workers.release_read_snapshot_slot(slot);
     }
 
+    /// Monotonic count of `publish_gate.write()` acquisitions (cold exclusive path only).
+    #[inline]
+    #[must_use]
+    pub fn publish_gate_writes(&self) -> u64 {
+        self.publish_gate_writes.0.load(Ordering::Acquire)
+    }
+
+    /// Writer-side sealed commit timestamp readable wait-free without `publish_gate.write()`.
+    #[inline]
+    #[must_use]
+    pub fn latest_sealed(&self) -> Ts {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    /// Pins a wait-free read-only snapshot at the writer-side sealed watermark (`&self.visible`)
+    /// with ZERO `publish_gate.write()` calls (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.4).
+    /// Returns `Ok(None)` if GC already advanced `gc_floor` past the pinned watermark.
+    #[inline]
+    pub(crate) fn pin_sealed_read_snapshot_slot(
+        &self,
+        hint: Option<usize>,
+    ) -> Result<Option<(usize, Snapshot)>> {
+        let (slot, start) = self
+            .snap_workers
+            .pin_read_snapshot_slot(&self.visible, hint)?;
+        if start < self.gc_floor.load(Ordering::SeqCst) {
+            self.snap_workers.release_read_snapshot_slot(slot);
+            return Ok(None);
+        }
+        Ok(Some((slot, Snapshot { start, own: None })))
+    }
+
+    /// Wait-free sealed read pin ensuring `snap.start >= min_ts` and `snap.start >= gc_floor`,
+    /// retrying a bounded number of times on concurrent GC advance with ZERO `publish_gate.write()`.
+    pub(crate) fn pin_sealed_read_snapshot_at(
+        &self,
+        min_ts: Ts,
+        hint: Option<usize>,
+    ) -> Result<(usize, Snapshot)> {
+        // Retry once per active GC advance (bounded by worker slots; never spins indefinitely).
+        let max_attempts = self.snap_workers.capacity().max(2);
+        for _ in 0..max_attempts {
+            if let Some((slot, snap)) = self.pin_sealed_read_snapshot_slot(hint)? {
+                if snap.start >= min_ts {
+                    return Ok((slot, snap));
+                }
+                self.snap_workers.release_read_snapshot_slot(slot);
+                return Err(LimboError::BusySnapshot);
+            }
+        }
+        Err(LimboError::BusySnapshot)
+    }
+
     /// A read-only snapshot of every commit published now; [`Clock::close`] it.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let _ = self.seal_if_dirty();
@@ -6385,6 +6615,9 @@ impl Clock {
         txn.writing_shard = 0;
         txn.pg_next_oid_high_water = 0;
         txn.header_base = None;
+        txn.header_deltas.clear();
+        txn.pending_ddl.clear();
+        txn.provisional_made.clear();
         txn.charged = txn.redo.charged.saturating_add(txn.changed_cap_charged);
         txn.head_bytes_charged = 0;
         txn.rules = Rules::default();
@@ -6660,6 +6893,10 @@ impl Clock {
             arena,
             pg_next_oid_high_water: 0,
             header_base: None,
+            header_deltas: SmallVec::new(),
+            pending_ddl: Vec::new(),
+            provisional_made: Vec::new(),
+            provisional_owner: None,
             charged,
             head_bytes_charged: 0,
             read_bytes,
@@ -6876,6 +7113,7 @@ impl Clock {
             return self.visible.load(Ordering::Acquire);
         }
         let guard = self.publish_gate.write();
+        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
         self.seal_locked(&guard)
     }
 
@@ -6909,6 +7147,7 @@ impl Clock {
             return Ok((self.visible.load(Ordering::Acquire), None));
         }
         let guard = self.publish_gate.write();
+        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
         let last = self.seal_locked(&guard);
         let reserved = self.seal_in_flight.load(Ordering::Acquire);
         if reserved != 0 {
@@ -6940,6 +7179,7 @@ impl Clock {
     #[inline]
     fn lock_publish_exclusive(&self) -> (ShardedGateWriteGuard<'_>, Ts) {
         let guard = self.publish_gate.write();
+        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
         let last = self.seal_locked(&guard);
         (guard, last)
     }
@@ -6952,6 +7192,7 @@ impl Clock {
         // Drains and seals any in-flight parallel commit whose status was finalized before its
         // timestamp became visible so what `take` found is guaranteed published in `self.visible`.
         let guard = self.publish_gate.write();
+        self.publish_gate_writes.0.fetch_add(1, Ordering::Relaxed);
         let _ = self.seal_locked(&guard);
         drop(guard);
         let has_epq = txn.reading.is_some();
@@ -12355,6 +12596,8 @@ pub struct Versioned {
     /// Cold DDL serializer guarding `make_tree`, `remake_tree`, and `drop_tree` (never taken by
     /// hot reads or DML).
     tree_ddl: Mutex<()>,
+    /// Uncommitted transaction-private trees held off [`TreeTable`] until atomic commit.
+    provisional: Arc<ProvisionalTrees>,
     /// Each dropped tree a snapshot older than its drop may still read, as `(slot id, dropped
     /// at)`: retired once the low watermark reaches its drop. At most one entry per tree id:
     /// [`DropReady::mark`] pushes it for a tree [`Versioned::ready_drop`] found not dropped.
@@ -12466,6 +12709,7 @@ impl Versioned {
             trees: Arc::new(table),
             tree_slots: AtomicUsize::new(trees),
             tree_ddl: Mutex::new(()),
+            provisional: Arc::new(ProvisionalTrees::new()),
             pending_drops: Mutex::new(Vec::new()),
             pending_drop_count: AtomicUsize::new(0),
             pending_replacements: Mutex::new(Vec::new()),
@@ -12558,6 +12802,7 @@ impl Versioned {
             trees: Arc::new(table),
             tree_slots: AtomicUsize::new(roots.len()),
             tree_ddl: Mutex::new(()),
+            provisional: Arc::new(ProvisionalTrees::new()),
             pending_drops: Mutex::new(Vec::new()),
             pending_drop_count: AtomicUsize::new(0),
             pending_replacements: Mutex::new(Vec::new()),
@@ -12721,7 +12966,8 @@ impl Versioned {
     }
 
     /// Tree `id` for a reader on `snap`: there while `snap` began before the tree's drop
-    /// (`AC-NS.2.5`), as every row `snap` reads is.
+    /// (`AC-NS.2.5`), as every row `snap` reads is. Also resolves uncommitted provisional trees
+    /// owned by `snap.own` (zero hot-path overhead when no uncommitted DDL is active).
     #[inline]
     pub fn with_tree_at<R>(
         &self,
@@ -12730,7 +12976,156 @@ impl Versioned {
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
-        self.with_tree_pinned(id, Some(snap.start), &guard, f)
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        if let Some(entry) = self
+            .trees
+            .get(slot_id, &guard)
+            .filter(|e| e.seen_at(Some(snap.start)))
+        {
+            return entry
+                .with_ref_at(Some(snap.start), f)
+                .unwrap_or_else(|| Err(no_tree(id)));
+        }
+        drop(guard);
+        if let Some(owner) = snap.own {
+            if let Some(vt) = self.provisional_tree_arc(id, owner) {
+                return f(&vt);
+            }
+        }
+        Err(no_tree(id))
+    }
+
+    /// Lock-free access to committed tree `id`, falling back to a transaction-private provisional
+    /// tree owned by `owner_txn_id` when uncommitted DDL is active.
+    #[inline]
+    pub fn with_tree_for_txn<R>(
+        &self,
+        id: u64,
+        owner_txn_id: u64,
+        f: impl FnOnce(&VTree) -> Result<R>,
+    ) -> Result<R> {
+        let guard = self.clock.op_workers.enter_reclaim_epoch()?;
+        let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+        if let Some(entry) = self.trees.get(slot_id, &guard).filter(|e| e.seen_at(None)) {
+            return entry
+                .with_ref_at(None, f)
+                .unwrap_or_else(|| Err(no_tree(id)));
+        }
+        drop(guard);
+        if let Some(vt) = self.provisional_tree_arc(id, owner_txn_id) {
+            return f(&vt);
+        }
+        Err(no_tree(id))
+    }
+
+    #[inline]
+    fn provisional_tree_arc(&self, id: u64, owner_txn_id: u64) -> Option<Arc<VTree>> {
+        if !self.provisional.has_any.load(Ordering::Acquire) {
+            return None;
+        }
+        let map = self.provisional.trees.read();
+        map.get(&id)
+            .filter(|(owner, _)| *owner == owner_txn_id)
+            .map(|(_, vt)| Arc::clone(vt))
+    }
+
+    #[inline]
+    fn provisional_tree_any_arc(&self, id: u64) -> Option<Arc<VTree>> {
+        if !self.provisional.has_any.load(Ordering::Acquire) {
+            return None;
+        }
+        let map = self.provisional.trees.read();
+        map.get(&id).map(|(_, vt)| Arc::clone(vt))
+    }
+
+    /// True iff `id` is an uncommitted provisional tree created by `owner_txn_id`.
+    #[inline]
+    pub(crate) fn has_provisional_tree(&self, id: u64, owner_txn_id: u64) -> bool {
+        if !self.provisional.has_any.load(Ordering::Acquire) {
+            return false;
+        }
+        self.provisional
+            .trees
+            .read()
+            .get(&id)
+            .is_some_and(|(owner, _)| *owner == owner_txn_id)
+    }
+
+    /// Allocates an uncommitted provisional tree owned by `txn` without touching [`TreeTable`],
+    /// `tree_slots`, or redo. Rolled-back DDL discards the provisional entry and leaks 0 tree IDs.
+    pub(crate) fn make_provisional_tree(
+        &self,
+        txn: &mut Txn,
+        cmp: super::blink::Comparator,
+        max_slots: usize,
+    ) -> Result<u64> {
+        let _ddl = self.tree_ddl.lock();
+        let committed_slots = self.tree_slots.load(Ordering::Acquire);
+        let mut map = self.provisional.trees.write();
+        let mut next = committed_slots;
+        while next < max_slots {
+            let candidate = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
+            if !map.contains_key(&candidate) {
+                let vt = Arc::new(VTree::new(candidate, Tree::create(&self.pool, cmp)?));
+                map.insert(candidate, (txn.id, vt));
+                self.provisional.has_any.store(true, Ordering::Release);
+                txn.provisional_made.push(candidate);
+                txn.pending_ddl.push(PendingDdl::Made { tree: candidate });
+                txn.provisional_owner = Some(Arc::downgrade(&self.provisional));
+                txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+                return Ok(candidate);
+            }
+            next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        }
+        Err(LimboError::TooBig)
+    }
+
+    /// Marks provisional tree `id` owned by `owner_txn_id` as strictly byte-ordered.
+    pub(crate) fn mark_provisional_tree_byte_order(&self, id: u64, owner_txn_id: u64) {
+        if let Some(vt) = self.provisional_tree_arc(id, owner_txn_id) {
+            vt.tree.mark_byte_order();
+        }
+    }
+
+    /// Releases uncommitted provisional tree IDs owned by `owner_txn_id` (0 leaked tree IDs).
+    pub(crate) fn discard_provisional_trees(&self, owner_txn_id: u64, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let _ddl = self.tree_ddl.lock();
+        self.provisional.discard(owner_txn_id, ids);
+    }
+
+    /// Promotes uncommitted provisional trees owned by `owner_txn_id` into live [`TreeTable`]
+    /// slots atomically under the publish lock on commit.
+    pub(crate) fn promote_provisional_trees(&self, owner_txn_id: u64, ids: &[u64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _ddl = self.tree_ddl.lock();
+        let mut map = self.provisional.trees.write();
+        for &id in ids {
+            let Some((owner, vt)) = map.remove(&id) else {
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: missing provisional tree {id} at commit"
+                )));
+            };
+            if owner != owner_txn_id {
+                map.insert(id, (owner, vt));
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: provisional tree {id} owned by another transaction"
+                )));
+            }
+            let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            self.trees.insert(slot_id, TreeSlotEntry::new(vt))?;
+            let new_slots = usize::try_from(slot_id).map_err(|_| LimboError::IntegerOverflow)?;
+            self.tree_slots.fetch_max(new_slots, Ordering::AcqRel);
+        }
+        self.provisional
+            .has_any
+            .store(!map.is_empty(), Ordering::Release);
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Lock-free access to tree `id` reusing an already-held operation epoch guard, as a snapshot
@@ -12760,10 +13155,13 @@ impl Versioned {
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
-        let Some(entry) = self.trees.get(slot_id, guard) else {
-            return Err(no_tree(id));
-        };
-        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+        if let Some(entry) = self.trees.get(slot_id, guard) {
+            return entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)));
+        }
+        if let Some(vt) = self.provisional_tree_any_arc(id) {
+            return f(&vt);
+        }
+        Err(no_tree(id))
     }
 
     /// Lock-free access to live tree `id` without acquiring an `op_workers` slot: `TreeSlotEntry`
@@ -12776,10 +13174,13 @@ impl Versioned {
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
-        let Some(entry) = self.trees.get_live_unpinned(slot_id) else {
-            return Err(no_tree(id));
-        };
-        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+        if let Some(entry) = self.trees.get_live_unpinned(slot_id) {
+            return entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)));
+        }
+        if let Some(vt) = self.provisional_tree_any_arc(id) {
+            return f(&vt);
+        }
+        Err(no_tree(id))
     }
 
     /// [`Versioned::with_tree_live_unpinned`] as tree `id` is now: refused once it is dropped,
@@ -12791,14 +13192,17 @@ impl Versioned {
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
-        let Some(entry) = self
+        if let Some(entry) = self
             .trees
             .get_live_unpinned(slot_id)
             .filter(|e| e.seen_at(None))
-        else {
-            return Err(no_tree(id));
-        };
-        entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)))
+        {
+            return entry.with_ref(f).unwrap_or_else(|| Err(no_tree(id)));
+        }
+        if let Some(vt) = self.provisional_tree_any_arc(id) {
+            return f(&vt);
+        }
+        Err(no_tree(id))
     }
 
     /// Lock-free access to any initialized tree `id` without acquiring an `op_workers` slot,
@@ -12811,8 +13215,11 @@ impl Versioned {
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Option<Result<R>> {
         let slot_id = id.checked_add(1)?;
-        let entry = self.trees.get_initialized_unpinned(slot_id)?;
-        entry.with_ref(f)
+        if let Some(entry) = self.trees.get_initialized_unpinned(slot_id) {
+            return entry.with_ref(f);
+        }
+        let vt = self.provisional_tree_any_arc(id)?;
+        Some(f(&vt))
     }
 
     /// Invokes `f` on tree `id`'s `VTree` if still present, returning `Ok(())` only if the tree
@@ -12820,11 +13227,22 @@ impl Versioned {
     /// `Err(no_tree(id))` if a non-dropped slot is unexpectedly missing.
     #[inline]
     fn with_tree_or_dropped_unpinned(&self, id: u64, f: impl FnOnce(&VTree)) -> Result<()> {
+        let mut f = Some(f);
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
         if let Some(entry) = self.trees.get_initialized_unpinned(slot_id) {
-            if entry.with_vtree(f) {
+            if entry.with_vtree(|vt| {
+                if let Some(cb) = f.take() {
+                    cb(vt);
+                }
+            }) {
                 return Ok(());
             }
+        }
+        if let Some(vt) = self.provisional_tree_any_arc(id) {
+            if let Some(cb) = f.take() {
+                cb(&vt);
+            }
+            return Ok(());
         }
         match self.trees.state(slot_id) {
             Some(
@@ -12880,7 +13298,8 @@ impl Versioned {
         tree_id: u64,
         after: Option<i64>,
     ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
-        self.with_tree(tree_id, |vt| {
+        let txn_id = txn.id;
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
                 return Ok(RowidTryAlloc::Uninitialized);
@@ -12906,7 +13325,8 @@ impl Versioned {
         seed: Option<i64>,
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
-        self.with_tree(tree_id, |vt| {
+        let txn_id = txn.id;
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if let Some(seen) = after {
                 let bumped = vt.rowid_observe_registered(track.shard, seen);
@@ -12929,7 +13349,8 @@ impl Versioned {
         tree_id: u64,
         count: i64,
     ) -> Result<RowidTryAlloc<i64>> {
-        self.with_tree(tree_id, |vt| {
+        let txn_id = txn.id;
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
                 return Ok(RowidTryAlloc::Uninitialized);
@@ -12953,7 +13374,8 @@ impl Versioned {
         seed: Option<i64>,
         count: i64,
     ) -> Result<Option<i64>> {
-        self.with_tree(tree_id, |vt| {
+        let txn_id = txn.id;
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             vt.rowid_ensure_initialized(seed);
             // Found unseeded, this call seeded the allocator, which a rollback must undo even
@@ -12980,7 +13402,10 @@ impl Versioned {
         tree_id: u64,
         rowid: i64,
     ) -> Result<()> {
-        self.with_tree(tree_id, |vt| self.observe_rowid_on_vtree(txn, vt, rowid))
+        let txn_id = txn.id;
+        self.with_tree_for_txn(tree_id, txn_id, |vt| {
+            self.observe_rowid_on_vtree(txn, vt, rowid)
+        })
     }
 
     /// Like [`Versioned::observe_rowid_for_txn`] using a caller-cached `&VTree` (validated against
@@ -13005,21 +13430,35 @@ impl Versioned {
         let catalog_epoch = self.catalog_epoch();
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        let entry = self.trees.get(slot_id, &guard).ok_or_else(|| no_tree(id))?;
-        let dropped_at = entry.dropped_at.load(Ordering::Acquire);
-        if !tree_seen_at(dropped_at, Some(snap.start)) {
-            return Err(no_tree(id));
+        if let Some(entry) = self.trees.get(slot_id, &guard) {
+            let dropped_at = entry.dropped_at.load(Ordering::Acquire);
+            if !tree_seen_at(dropped_at, Some(snap.start)) {
+                return Err(no_tree(id));
+            }
+            let (vtree, historical) = entry
+                .clone_arc_at(Some(snap.start))
+                .ok_or_else(|| no_tree(id))?;
+            return Ok(HeldTree {
+                id,
+                vtree,
+                catalog_epoch,
+                dropped_at,
+                historical,
+            });
         }
-        let (vtree, historical) = entry
-            .clone_arc_at(Some(snap.start))
-            .ok_or_else(|| no_tree(id))?;
-        Ok(HeldTree {
-            id,
-            vtree,
-            catalog_epoch,
-            dropped_at,
-            historical,
-        })
+        drop(guard);
+        if let Some(owner) = snap.own {
+            if let Some(vtree) = self.provisional_tree_arc(id, owner) {
+                return Ok(HeldTree {
+                    id,
+                    vtree,
+                    catalog_epoch,
+                    dropped_at: TREE_NOT_DROPPED,
+                    historical: false,
+                });
+            }
+        }
+        Err(no_tree(id))
     }
 
     /// Marks tree `id` as strictly lexicographical byte-ordered (e.g. a rowid table tree).
@@ -13064,7 +13503,7 @@ impl Versioned {
     /// `txn` until staged, committed, aborted, or dropped.
     pub fn begin_fresh_tree_build(&self, txn: &mut Txn, id: u64) -> Result<VFreshTreeSession<'_>> {
         txn.check_budget(&self.clock.budget)?;
-        let (cmp, byte_order) = self.with_tree(id, |t| {
+        let (cmp, byte_order) = self.with_tree_for_txn(id, txn.id, |t| {
             t.claim_fresh_builder(&self.pool, txn.id, txn.start)?;
             Ok((t.tree.shared_comparator(), t.tree.is_byte_order()))
         })?;
@@ -13139,6 +13578,17 @@ impl Versioned {
                 .tree
                 .checked_add(1)
                 .ok_or_else(|| no_tree(staged.tree))?;
+            if let Some(old) = self.provisional_tree_arc(staged.tree, txn.id) {
+                if old.fresh_builder.load(Ordering::Acquire) != txn.id
+                    || old.replaced_at.load(Ordering::Acquire) != 0
+                {
+                    return Err(LimboError::WriteWriteConflict);
+                }
+                old.verify_empty_for_fresh_publish(&self.pool, true)?;
+                let new_vt = Arc::new(old.new_from_existing(staged.root_page));
+                prepared.push((staged.tree, slot_id, new_vt));
+                continue;
+            }
             let entry = self
                 .trees
                 .get_live_unpinned(slot_id)
@@ -13433,9 +13883,17 @@ impl Versioned {
             })
     }
 
-    /// Whether a transaction still open has changed a row of tree `id`, or holds an escrow
-    /// reservation on one (§16.6): a drop then waits for it (`AC-NS.2.5`).
+    /// Whether a transaction still open (optionally excluding `ignore_txn_id`) has changed a row
+    /// of tree `id`, or holds an escrow reservation on one (§16.6): a drop waits for it (`AC-NS.2.5`).
     pub fn open_changes(&self, id: u64) -> Result<bool> {
+        self.open_changes_excluding(id, None)
+    }
+
+    pub(crate) fn open_changes_excluding(
+        &self,
+        id: u64,
+        ignore_txn_id: Option<u64>,
+    ) -> Result<bool> {
         if self.escrow_held_on(id)? {
             return Ok(true);
         }
@@ -13446,10 +13904,11 @@ impl Versioned {
             }
             for shard in &t.heads {
                 for head in shard.read().values() {
-                    if matches!(
-                        self.clock.resolve_pinned(head.writer_id(), &guard)?,
-                        Writer::Open(_)
-                    ) {
+                    let writer = head.writer_id();
+                    if ignore_txn_id == Some(writer) {
+                        continue;
+                    }
+                    if matches!(self.clock.resolve_pinned(writer, &guard)?, Writer::Open(_)) {
                         return Ok(true);
                     }
                 }
@@ -13459,6 +13918,9 @@ impl Versioned {
                     continue;
                 }
                 for entry in shard.entries.lock().iter() {
+                    if ignore_txn_id == Some(entry.txn_id) {
+                        continue;
+                    }
                     if matches!(
                         self.clock.resolve_pinned(entry.txn_id, &guard)?,
                         Writer::Open(_)
@@ -13604,7 +14066,7 @@ impl Versioned {
                     }
                     WriteKind::HeaderUpdate => {
                         let meta = HeaderMetadata::decode(val)?.with_monotonic_oid(oid_floor);
-                        let op_len = redo::header_encoded_len();
+                        let op_len = redo::header_op_encoded_len(meta);
                         let cb = self.clock.budget.credit_budget();
                         let mut payer = CreditPayer {
                             lease: &mut txn.credit_lease,
@@ -14451,8 +14913,11 @@ impl Versioned {
                 "versioned storage: escrow reservations commit only under the publish lock".into(),
             ));
         }
-        let has_changes =
-            !txn.changed.is_empty() || txn.holds_escrow() || !txn.staged_fresh.is_empty();
+        let has_changes = !txn.changed.is_empty()
+            || txn.holds_escrow()
+            || !txn.staged_fresh.is_empty()
+            || txn.has_header_updates()
+            || txn.has_ddl();
         let changes_catalog = self.changes_catalog(txn);
 
         // Parallel Lock-Free Epoch Commit Sequencer (`AC-NS.2.1`, `T-T1.3.1`, `no-shared-writes`):
@@ -14465,6 +14930,8 @@ impl Versioned {
         let parallel_eligible = defer_visible
             && txn.overflow.is_none()
             && txn.staged_fresh.is_empty()
+            && !txn.has_header_updates()
+            && !txn.has_ddl()
             && has_changes
             && !changes_catalog
             && reads.is_empty()
@@ -16526,6 +16993,12 @@ impl Versioned {
         let escrow_released = txn.release_escrow_from(0);
         let aborted = self.clock.set_aborted(txn, left);
         let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
+        if !txn.provisional_made.is_empty() {
+            let discarded = std::mem::take(&mut txn.provisional_made);
+            self.discard_provisional_trees(txn.id, &discarded);
+        }
+        txn.pending_ddl.clear();
+        txn.header_deltas.clear();
         let mut scratch = None;
         let out = if matches!(recycle, ScratchRecycle::Extract) {
             Some(&mut scratch)
@@ -16563,6 +17036,9 @@ impl Versioned {
             || sp.rowid_trees_len > txn.rowid_trees.len()
             || sp.escrow_len > txn.escrow.len()
             || sp.staged_fresh_len > txn.staged_fresh.len()
+            || sp.header_deltas_len > txn.header_deltas.len()
+            || sp.pending_ddl_len > txn.pending_ddl.len()
+            || sp.provisional_made_len > txn.provisional_made.len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -16611,7 +17087,16 @@ impl Versioned {
                 }
             }
         }
-        if txn.latest_header().is_none() {
+        txn.header_deltas.truncate(sp.header_deltas_len);
+        if txn.header_deltas.is_empty() && txn.latest_header().is_none() {
+            txn.header_base = None;
+        } else if let Some((_, first_ts)) = txn
+            .header_deltas
+            .iter()
+            .find(|(d, _)| d.content_mask() != 0)
+        {
+            txn.header_base = Some(*first_ts);
+        } else if txn.latest_header().is_none() {
             txn.header_base = None;
         }
         let mut moved_hints: Vec<(usize, InlineStampHint)> = Vec::new();
@@ -16775,6 +17260,14 @@ impl Versioned {
         }
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
         self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
+        txn.pending_ddl.truncate(sp.pending_ddl_len);
+        if sp.provisional_made_len < txn.provisional_made.len() {
+            let discarded: Vec<u64> = txn
+                .provisional_made
+                .drain(sp.provisional_made_len..)
+                .collect();
+            self.discard_provisional_trees(txn.id, &discarded);
+        }
 
         let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
             LimboError::InternalError("versioned storage: transaction charge underflow".into())
@@ -18715,12 +19208,7 @@ mod tests {
     fn a_header_flushed_after_a_savepoint_rollback_keeps_the_oid_high_water() {
         let v = db();
         let mut d = Descender::new();
-        let header = |pg_next_oid| HeaderMetadata {
-            schema_cookie: 1,
-            user_version: 0,
-            application_id: 0,
-            pg_next_oid,
-        };
+        let header = |pg_next_oid| HeaderMetadata::new(1, 0, 0, pg_next_oid);
         let mut txn = v.clock.begin().unwrap();
         txn.set_header(header(100)).unwrap();
         let sp = txn.savepoint();

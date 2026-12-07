@@ -21,6 +21,8 @@ use crate::sync::Mutex;
 use crate::Result;
 #[cfg(unix)]
 use smallvec::SmallVec;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A database's files.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -92,6 +94,22 @@ fn check_lanes(lanes: usize) -> Result<()> {
         return Err(LimboError::InvalidArgument(
             "versioned storage: a redo log needs a lane".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Rejects empty, traversal, or separator-containing namespace entry names (`check-your-boundaries`).
+fn validate_namespace_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(LimboError::InvalidArgument(format!(
+            "versioned storage: invalid namespace entry name {name:?}"
+        )));
     }
     Ok(())
 }
@@ -206,6 +224,66 @@ pub trait Disk: Send + Sync {
     /// executes a full whole-file barrier (and always full `F_FULLFSYNC` on macOS).
     fn write_sync_in_place(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
         self.write_sync(file, offset, data)
+    }
+    /// Creates an immediate child directory named `name` (idempotent if it already exists).
+    fn create_dir(&self, _name: &str) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Opens an existing immediate child directory named `name` as a [`Disk`] with `lanes` lanes.
+    fn open_subdir(&self, _name: &str, _lanes: usize) -> Result<Arc<dyn Disk>> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Creates or replaces an immediate child file named `name` with `data` (unsynced until [`Disk::sync_file`]).
+    fn write_file(&self, _name: &str, _data: &[u8]) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Reads all bytes of an immediate child file named `name`, or `Ok(None)` when absent.
+    fn read_file(&self, _name: &str) -> Result<Option<Vec<u8>>> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Flushes data and metadata for an immediate child file named `name` to durable storage.
+    fn sync_file(&self, _name: &str) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Atomically renames immediate child file `from` to `to` within this directory.
+    fn rename_file(&self, _from: &str, _to: &str) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Removes immediate child file `name` (idempotent if absent).
+    fn remove_file(&self, _name: &str) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Recursively removes immediate child directory `name` (idempotent if absent).
+    fn remove_dir_all(&self, _name: &str) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Lists immediate entry names in this directory in sorted lexicographic order.
+    fn list_entries(&self) -> Result<Vec<String>> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
+    }
+    /// Flushes directory metadata entries (creates, renames, unlinks) to durable storage.
+    fn sync_dir(&self) -> Result<()> {
+        Err(LimboError::InternalError(
+            "versioned storage: disk does not support directory namespace operations".into(),
+        ))
     }
 }
 
@@ -1137,13 +1215,42 @@ fn materialize_existing_preserving_bytes(
     Ok(())
 }
 
+/// Full durability barrier for a Unix file or directory fd (`F_FULLFSYNC` on macOS with
+/// `fsync` fallback only if a filesystem reports `ENOTSUP`/`EINVAL`, `fsync` elsewhere).
+#[cfg(unix)]
+fn sync_unix_fd<Fd: rustix::fd::AsFd>(fd: &Fd) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        loop {
+            match rustix::fs::fcntl_fullfsync(fd) {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e)
+                    if e == rustix::io::Errno::NOTSUP
+                        || e == rustix::io::Errno::OPNOTSUPP
+                        || e == rustix::io::Errno::INVAL =>
+                {
+                    break;
+                }
+                Err(e) => return Err(io("an fsync", e.into())),
+            }
+        }
+    }
+    loop {
+        match rustix::fs::fsync(fd) {
+            Ok(()) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(io("an fsync", e.into())),
+        }
+    }
+}
+
 /// Anchors a database directory to its identity at [`Files::open`] time so lazy `File::Spill`,
 /// `File::Redo`, and Windows `File::Data` read channels never drift across `chdir` (or, on Unix,
 /// across directory renames).
 struct DirAnchor {
     #[cfg(unix)]
     dir_fd: std::os::fd::OwnedFd,
-    #[cfg(not(unix))]
     dir: std::path::PathBuf,
 }
 
@@ -1159,13 +1266,228 @@ impl DirAnchor {
                 Err(e) => return Err(io("a directory", e.into())),
             }
         };
-        Ok(Self { dir_fd })
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        Ok(Self {
+            dir_fd,
+            dir: canonical,
+        })
     }
 
     #[cfg(not(unix))]
     fn open(dir: &std::path::Path) -> Result<Self> {
         let dir = std::fs::canonicalize(dir).map_err(|e| io("a directory", e))?;
         Ok(Self { dir })
+    }
+
+    #[cfg(unix)]
+    fn create_dir(&self, name: &str) -> Result<()> {
+        use rustix::fs::{self, AtFlags, FileType, Mode};
+        let mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
+        loop {
+            match fs::mkdirat(&self.dir_fd, name, mode) {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::EXIST) => {
+                    let stat = loop {
+                        match fs::statat(&self.dir_fd, name, AtFlags::empty()) {
+                            Ok(st) => break st,
+                            Err(rustix::io::Errno::INTR) => continue,
+                            Err(e) => return Err(io("a directory", e.into())),
+                        }
+                    };
+                    if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                        return Ok(());
+                    }
+                    return Err(io(
+                        "a directory",
+                        std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("path {name:?} exists and is not a directory"),
+                        ),
+                    ));
+                }
+                Err(e) => return Err(io("a directory", e.into())),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn create_dir(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if path.is_dir() {
+                    Ok(())
+                } else {
+                    Err(io("a directory", e))
+                }
+            }
+            Err(e) => Err(io("a directory", e)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_file(&self, name: &str, data: &[u8]) -> Result<()> {
+        use rustix::fs::{self, Mode, OFlags};
+        use std::io::Write;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
+        let mode = Mode::RUSR
+            .union(Mode::WUSR)
+            .union(Mode::RGRP)
+            .union(Mode::WGRP)
+            .union(Mode::ROTH)
+            .union(Mode::WOTH);
+        let fd = loop {
+            match fs::openat(&self.dir_fd, name, flags, mode) {
+                Ok(fd) => break fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a write", e.into())),
+            }
+        };
+        let mut f = std::fs::File::from(fd);
+        f.write_all(data).map_err(|e| io("a write", e))
+    }
+
+    #[cfg(not(unix))]
+    fn write_file(&self, name: &str, data: &[u8]) -> Result<()> {
+        std::fs::write(self.dir.join(name), data).map_err(|e| io("a write", e))
+    }
+
+    #[cfg(unix)]
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        use rustix::fs::{self, Mode, OFlags};
+        use std::io::Read;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+        let fd = loop {
+            match fs::openat(&self.dir_fd, name, flags, Mode::empty()) {
+                Ok(fd) => break fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(e) => return Err(io("a read", e.into())),
+            }
+        };
+        let mut f = std::fs::File::from(fd);
+        let mut out = Vec::new();
+        f.read_to_end(&mut out).map_err(|e| io("a read", e))?;
+        Ok(Some(out))
+    }
+
+    #[cfg(not(unix))]
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io("a read", e)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sync_file(&self, name: &str) -> Result<()> {
+        use rustix::fs::{self, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
+        let fd = loop {
+            match fs::openat(&self.dir_fd, name, flags, Mode::empty()) {
+                Ok(fd) => break fd,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("an fsync", e.into())),
+            }
+        };
+        sync_unix_fd(&fd)
+    }
+
+    #[cfg(not(unix))]
+    fn sync_file(&self, name: &str) -> Result<()> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.dir.join(name))
+            .map_err(|e| io("an fsync", e))?;
+        f.sync_all().map_err(|e| io("an fsync", e))
+    }
+
+    #[cfg(unix)]
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        loop {
+            match rustix::fs::renameat(&self.dir_fd, from, &self.dir_fd, to) {
+                Ok(()) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a rename", e.into())),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        std::fs::rename(self.dir.join(from), self.dir.join(to)).map_err(|e| io("a rename", e))
+    }
+
+    #[cfg(unix)]
+    fn remove_file(&self, name: &str) -> Result<()> {
+        use rustix::fs::AtFlags;
+        loop {
+            match rustix::fs::unlinkat(&self.dir_fd, name, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(e) => return Err(io("a remove", e.into())),
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn remove_file(&self, name: &str) -> Result<()> {
+        match std::fs::remove_file(self.dir.join(name)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io("a remove", e)),
+        }
+    }
+
+    fn remove_dir_all(&self, name: &str) -> Result<()> {
+        let path = self.dir.join(name);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io("a remove", e)),
+        }
+    }
+
+    fn list_entries(&self) -> Result<Vec<String>> {
+        let entries = std::fs::read_dir(&self.dir).map_err(|e| io("a directory", e))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| io("a directory", e))?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    #[cfg(unix)]
+    fn sync_dir(&self) -> Result<()> {
+        sync_unix_fd(&self.dir_fd)
+    }
+
+    #[cfg(not(unix))]
+    fn sync_dir(&self) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let handle = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&self.dir)
+        {
+            Ok(h) => h,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(e) => return Err(io("a directory sync", e)),
+        };
+        match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+            Err(e) => Err(io("a directory sync", e)),
+        }
     }
 
     #[cfg(unix)]
@@ -2270,17 +2592,98 @@ impl Disk for Files {
             Ok(())
         })
     }
+
+    fn create_dir(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        self.dir.create_dir(name)
+    }
+
+    fn open_subdir(&self, name: &str, lanes: usize) -> Result<Arc<dyn Disk>> {
+        validate_namespace_name(name)?;
+        let subpath = self.dir.dir.join(name);
+        if !subpath.is_dir() {
+            return Err(io(
+                "a directory",
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("subdirectory {name:?} does not exist"),
+                ),
+            ));
+        }
+        Ok(Arc::new(Files::open(&subpath, lanes)?))
+    }
+
+    fn write_file(&self, name: &str, data: &[u8]) -> Result<()> {
+        validate_namespace_name(name)?;
+        self.dir.write_file(name, data)
+    }
+
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        validate_namespace_name(name)?;
+        self.dir.read_file(name)
+    }
+
+    fn sync_file(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        self.dir.sync_file(name)
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        validate_namespace_name(from)?;
+        validate_namespace_name(to)?;
+        self.dir.rename_file(from, to)
+    }
+
+    fn remove_file(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        self.dir.remove_file(name)
+    }
+
+    fn remove_dir_all(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        self.dir.remove_dir_all(name)
+    }
+
+    fn list_entries(&self) -> Result<Vec<String>> {
+        self.dir.list_entries()
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        self.dir.sync_dir()
+    }
 }
 
 /// Bytes a simulated power cut keeps or loses together.
 #[cfg(test)]
 const SECTOR: usize = io_ring::LOGICAL_SECTOR_BYTES;
 
+#[derive(Clone)]
+struct SimNamespaceFile {
+    data: Vec<u8>,
+    synced: bool,
+}
+
+#[derive(Clone)]
+struct SimNamespaceDir {
+    seed: u64,
+    disk: Option<Arc<Simulated>>,
+}
+
 struct SimState {
     ring: SimulatedIoRing,
     slot: RingSlot,
     file_states: Box<[FileSyncState]>,
     extra_barrier_counts: BarrierCounts,
+    /// Volatile namespace files (reverted to `durable_files` on `power_cut`).
+    pending_files: BTreeMap<String, SimNamespaceFile>,
+    /// Durable namespace files committed by `sync_file` + `sync_dir`.
+    durable_files: BTreeMap<String, Vec<u8>>,
+    /// Volatile child directories (reverted to `durable_dirs` on `power_cut`).
+    pending_dirs: BTreeMap<String, SimNamespaceDir>,
+    /// Durable child directories committed by `sync_dir`.
+    durable_dirs: BTreeMap<String, SimNamespaceDir>,
+    /// Deterministic seed sequence for child simulated directories.
+    next_subdir_seed: u64,
     /// Operations left before the simulated crash (None: never).
     budget: Option<u64>,
     crashed: bool,
@@ -2338,6 +2741,11 @@ impl Simulated {
                 slot: RingSlot::new(bank_idx, initial_bank, max_bank, config.alignment_bytes),
                 file_states: file_states.into_boxed_slice(),
                 extra_barrier_counts: BarrierCounts::new(),
+                pending_files: BTreeMap::new(),
+                durable_files: BTreeMap::new(),
+                pending_dirs: BTreeMap::new(),
+                durable_dirs: BTreeMap::new(),
+                next_subdir_seed: seed.wrapping_add(1),
                 budget: None,
                 crashed: false,
                 done: 0,
@@ -2416,17 +2824,42 @@ impl Simulated {
     /// The power cut: each file back to what was flushed, plus, of each write since, all, none or
     /// a prefix of its sectors (cuts since are kept or not); operations work again.
     pub fn power_cut(&self) -> Result<()> {
-        let mut s = self.state.lock();
-        s.ring.power_cut()?;
-        s.budget = None;
-        s.crashed = false;
-        // Re-opening after a power cut starts every file with `metadata_dirty = true` until a
-        // fresh full metadata barrier succeeds.
-        let state = &mut *s;
-        for (i, fs) in state.file_states.iter_mut().enumerate() {
-            let idx = u16::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
-            let len = state.ring.file_len(idx)?;
-            *fs = FileSyncState::new_opened(len);
+        let children: Vec<Arc<Simulated>> = {
+            let mut s = self.state.lock();
+            s.ring.power_cut()?;
+            s.budget = None;
+            s.crashed = false;
+            // Re-opening after a power cut starts every file with `metadata_dirty = true` until a
+            // fresh full metadata barrier succeeds.
+            let state = &mut *s;
+            for (i, fs) in state.file_states.iter_mut().enumerate() {
+                let idx = u16::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
+                let len = state.ring.file_len(idx)?;
+                *fs = FileSyncState::new_opened(len);
+            }
+            // Revert namespace entries to the last durable directory barrier.
+            state.pending_files = state
+                .durable_files
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        SimNamespaceFile {
+                            data: v.clone(),
+                            synced: true,
+                        },
+                    )
+                })
+                .collect();
+            state.pending_dirs = state.durable_dirs.clone();
+            state
+                .durable_dirs
+                .values()
+                .filter_map(|slot| slot.disk.as_ref().map(Arc::clone))
+                .collect()
+        };
+        for child in children {
+            child.power_cut()?;
         }
         Ok(())
     }
@@ -2820,6 +3253,178 @@ impl Disk for Simulated {
         s.file_state(idx)?.mark_metadata_dirty();
         s.ring.truncate_file(idx, len)?;
         s.file_state(idx)?.record_truncate(len);
+        Ok(())
+    }
+
+    fn create_dir(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        if s.pending_files.contains_key(name) {
+            return Err(io(
+                "a directory",
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("file {name:?} exists at directory path"),
+                ),
+            ));
+        }
+        if !s.pending_dirs.contains_key(name) {
+            let seed = s.next_subdir_seed;
+            s.next_subdir_seed = seed.wrapping_add(1);
+            s.pending_dirs
+                .insert(name.to_owned(), SimNamespaceDir { seed, disk: None });
+        }
+        Ok(())
+    }
+
+    fn open_subdir(&self, name: &str, lanes: usize) -> Result<Arc<dyn Disk>> {
+        validate_namespace_name(name)?;
+        check_lanes(lanes)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        let Some(slot) = s.pending_dirs.get_mut(name) else {
+            return Err(io(
+                "a directory",
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("subdirectory {name:?} does not exist"),
+                ),
+            ));
+        };
+        if let Some(existing) = &slot.disk {
+            return Ok(Arc::clone(existing) as Arc<dyn Disk>);
+        }
+        let child = Arc::new(Simulated::new(slot.seed, lanes)?);
+        let seed = slot.seed;
+        slot.disk = Some(Arc::clone(&child));
+        if let Some(durable_slot) = s.durable_dirs.get_mut(name) {
+            if durable_slot.disk.is_none() && durable_slot.seed == seed {
+                durable_slot.disk = Some(Arc::clone(&child));
+            }
+        }
+        Ok(child)
+    }
+
+    fn write_file(&self, name: &str, data: &[u8]) -> Result<()> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        if s.pending_dirs.contains_key(name) {
+            return Err(io(
+                "a write",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("directory {name:?} exists at file path"),
+                ),
+            ));
+        }
+        s.pending_files.insert(
+            name.to_owned(),
+            SimNamespaceFile {
+                data: data.to_vec(),
+                synced: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        Ok(s.pending_files.get(name).map(|f| f.data.clone()))
+    }
+
+    fn sync_file(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        let data_clone = {
+            let Some(file) = s.pending_files.get_mut(name) else {
+                return Err(io(
+                    "an fsync",
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("file {name:?} does not exist"),
+                    ),
+                ));
+            };
+            file.synced = true;
+            file.data.clone()
+        };
+        if let Some(durable) = s.durable_files.get_mut(name) {
+            *durable = data_clone;
+        }
+        Ok(())
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> Result<()> {
+        validate_namespace_name(from)?;
+        validate_namespace_name(to)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        if s.pending_dirs.contains_key(to) {
+            return Err(io(
+                "a rename",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("destination {to:?} is a directory"),
+                ),
+            ));
+        }
+        let Some(entry) = s.pending_files.remove(from) else {
+            return Err(io(
+                "a rename",
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("source file {from:?} does not exist"),
+                ),
+            ));
+        };
+        s.pending_files.insert(to.to_owned(), entry);
+        Ok(())
+    }
+
+    fn remove_file(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        s.pending_files.remove(name);
+        Ok(())
+    }
+
+    fn remove_dir_all(&self, name: &str) -> Result<()> {
+        validate_namespace_name(name)?;
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        s.pending_dirs.remove(name);
+        Ok(())
+    }
+
+    fn list_entries(&self) -> Result<Vec<String>> {
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        let mut names: Vec<String> = s
+            .pending_files
+            .keys()
+            .chain(s.pending_dirs.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        let mut s = self.state.lock();
+        Self::spend(&mut s)?;
+        let durable_files: BTreeMap<String, Vec<u8>> = s
+            .pending_files
+            .iter()
+            .filter_map(|(k, f)| f.synced.then(|| (k.clone(), f.data.clone())))
+            .collect();
+        s.durable_files = durable_files;
+        s.durable_dirs = s.pending_dirs.clone();
         Ok(())
     }
 }

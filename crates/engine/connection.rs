@@ -3775,9 +3775,14 @@ impl Connection {
     }
 
     /// Amphora (G7 step 2, `AC-NS.2.1`): reads the schema from the versioned storage's
-    /// `sqlite_schema` (its tree 1) and makes it the database's, so every connection made after
-    /// sees the tables a reopened database holds. Its read ends the storage's transaction it began.
+    /// `sqlite_schema` (its tree 1) and loads `pg_next_oid` and `schema_cookie` from
+    /// [`HeaderMetadata`], making the parsed schema the database's so every connection made after
+    /// sees the tables and OID floor a reopened database holds.
     pub(crate) fn load_versioned_schema(self: &Arc<Connection>) -> Result<()> {
+        if let Some(switch) = self.versioned.as_ref() {
+            let meta = switch.header_metadata();
+            self.db.dialect().load_next_oid(meta.pg_next_oid);
+        }
         let read = self.force_reparse_schema_inner(false);
         let ended = self
             .versioned
@@ -3785,8 +3790,47 @@ impl Connection {
             .map_or(Ok(()), |switch| switch.finish(true));
         read?;
         ended?;
+        if let Some(switch) = self.versioned.as_ref() {
+            let cookie = switch.header_metadata().schema_cookie;
+            let _ = self.with_schema_mut(|schema| schema.schema_version = cookie);
+        }
         self.db.replace_schema(self.schema.read().clone());
         Ok(())
+    }
+
+    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned on this connection's
+    /// versioned storage (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.4`).
+    ///
+    /// Acquires zero `publish_gate.write()` locks: general SQL queries run inside `f` share the
+    /// pinned snapshot while writers hold `publish_gate.write()`, and any write attempt returns
+    /// [`LimboError::ReadOnly`].
+    pub fn with_read_only_snap<T>(
+        self: &Arc<Connection>,
+        f: impl FnOnce(&Arc<Connection>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(switch) = self.versioned.as_ref() else {
+            return Err(LimboError::InvalidArgument(
+                "with_read_only_snap requires versioned storage".into(),
+            ));
+        };
+        let _guard = switch.enter_read_only_snap(None)?;
+        f(self)
+    }
+
+    /// Runs `f` with a standalone wait-free sealed read-only snapshot pinned at `>= min_ts`
+    /// with zero `publish_gate.write()` locks.
+    pub fn with_read_only_snap_at<T>(
+        self: &Arc<Connection>,
+        min_ts: crate::storage::versioned::version::Ts,
+        f: impl FnOnce(&Arc<Connection>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(switch) = self.versioned.as_ref() else {
+            return Err(LimboError::InvalidArgument(
+                "with_read_only_snap_at requires versioned storage".into(),
+            ));
+        };
+        let _guard = switch.enter_read_only_snap(Some(min_ts))?;
+        f(self)
     }
 
     /// Amphora: rebuild this writer's schema after importing unresolved-commit page images.
@@ -4379,6 +4423,9 @@ impl Connection {
     }
 
     pub(crate) fn read_current_schema_cookie(&self) -> Result<u32> {
+        if let Some(switch) = self.versioned.as_ref() {
+            return Ok(switch.effective_schema_cookie());
+        }
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
             // Amphora (G7 step 2, `AC-NS.2.1`): before the store's bootstrap publishes the
@@ -4399,6 +4446,9 @@ impl Connection {
     /// while reading page 1. Idempotent across re-entry.
     pub(crate) fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
         use crate::types::IOResult;
+        if let Some(switch) = self.versioned.as_ref() {
+            return Ok(IOResult::Done(switch.effective_schema_cookie()));
+        }
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
             // Amphora (G7 step 2, `AC-NS.2.1`): before the store's bootstrap publishes the
@@ -5436,6 +5486,7 @@ impl Connection {
         main_db_flags: OpenFlags,
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
+        versioned_memory: Option<Arc<dyn crate::storage::versioned::memory::Source>>,
     ) -> Result<(Arc<Database>, Option<EncryptionOpts>)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
@@ -5460,18 +5511,20 @@ impl Connection {
             db_opts = db_opts.with_encryption(true);
         }
         let io = opts.vfs.map(Database::io_for_vfs).unwrap_or(Ok(io))?;
-        let db = Database::open_file_with_flags(
-            io.clone(),
-            &opts.path,
-            flags,
-            db_opts,
-            encryption_opts.clone(),
-            dialect,
-        )?;
+        let mut open_opts = crate::OpenOptions::new(dialect)
+            .flags(flags)
+            .db_opts(db_opts)
+            .encryption(encryption_opts.clone());
+        if let Some(memory) = versioned_memory {
+            open_opts = open_opts.with_versioned_storage().with_memory(memory);
+        }
+        let db = Database::open(io.clone(), &opts.path, open_opts)?;
         if let Some(modeof) = opts.modeof {
             let perms = std::fs::metadata(modeof).map_err(|e| io_error(e, "metadata"))?;
-            std::fs::set_permissions(&opts.path, perms.permissions())
-                .map_err(|e| io_error(e, "set_permissions"))?;
+            if std::path::Path::new(&opts.path).exists() {
+                std::fs::set_permissions(&opts.path, perms.permissions())
+                    .map_err(|e| io_error(e, "set_permissions"))?;
+            }
         }
         Ok((db, encryption_opts))
     }
@@ -5684,6 +5737,9 @@ impl Connection {
     /// Read schema version at current transaction
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn read_schema_version(&self) -> Result<u32> {
+        if let Some(switch) = self.versioned.as_ref() {
+            return Ok(switch.effective_schema_cookie());
+        }
         let pager = self.pager.load();
         pager
             .io
@@ -5702,6 +5758,23 @@ impl Connection {
                 "write_schema_version must be called from within Write transaction".to_string(),
             ));
         };
+        if let Some(switch) = self.versioned.as_ref() {
+            let cookie = switch.effective_schema_cookie();
+            if cookie >= version {
+                return Err(LimboError::InvalidArgument(format!(
+                    "cookie can't go back in time: schema version {version} is not above {cookie}"
+                )));
+            }
+            switch.set_header_delta(
+                crate::storage::versioned::txn_arena::HeaderDelta::schema_cookie(version),
+            )?;
+            self.with_schema_mut(|schema| schema.schema_version = version)?;
+            self.set_tx_state(TransactionState::Write {
+                schema_did_change: true,
+            });
+            self.reparse_schema()?;
+            return Ok(());
+        }
         let pager = self.pager.load();
         pager.io.block(|| {
             pager.with_header_mut(|header| {
@@ -6418,6 +6491,23 @@ impl Connection {
     /// is first created, if it does not already exist when the page_size pragma is issued,
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
     pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
+        if let Some(switch) = self.versioned_for(database_id) {
+            let Some(size) = PageSize::new(size) else {
+                return Ok(());
+            };
+            // On versioned storage, record page_size in `HeaderMetadata` before schema creation
+            // with zero pager page-1 writes (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`).
+            if switch.storage().tree_slot_count() <= 3 && switch.effective_schema_cookie() == 0 {
+                switch.set_header_delta(
+                    crate::storage::versioned::txn_arena::HeaderDelta::page_size(size.get()),
+                )?;
+                if self.get_auto_commit() {
+                    switch.finish(false)?;
+                }
+                self.bump_prepare_context_generation();
+            }
+            return Ok(());
+        }
         if self.get_source_database(database_id).initialized() {
             return Ok(());
         }
@@ -7252,12 +7342,15 @@ impl Connection {
                         self.db.io.clone()
                     };
                     let main_db_flags = self.db.open_flags;
+                    let versioned_memory =
+                        self.versioned.as_ref().map(|s| s.storage().memory_source());
                     let (db, encryption_opts) = Self::from_uri_attached(
                         path,
                         db_opts,
                         main_db_flags,
                         io,
                         self.db.dialect(),
+                        versioned_memory,
                     )?;
                     let attached_is_fresh = !db.initialized();
                     if !is_memory_db {
@@ -7384,9 +7477,12 @@ impl Connection {
                     // versioned storage, the attached database's go on its own (made, or
                     // recovered from beside its file with the schema it holds), before any
                     // statement reads them.
-                    let switch = match self.versioned {
-                        Some(_) => db
-                            .attached_versioned_storage(pager.clone())?
+                    let switch = match self.versioned.as_ref() {
+                        Some(main_switch) => db
+                            .attached_versioned_storage(
+                                pager.clone(),
+                                Some(main_switch.storage().memory_source()),
+                            )?
                             .map(|s| Arc::new(crate::storage::versioned::switch::Switch::new(s))),
                         None => None,
                     };

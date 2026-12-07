@@ -360,11 +360,25 @@ pub fn escrow_add_encoded_len(key_len: usize) -> Result<usize> {
         .ok_or(LimboError::TooBig)
 }
 
-/// Exact encoded byte length of a `Header` op inside `ops_stream` (`13 + 28 = 41` bytes).
+/// Exact encoded byte length of a compact v1 `Header` op inside `ops_stream` (`13 + 28 = 41` bytes).
 #[inline]
 #[must_use]
 pub const fn header_encoded_len() -> usize {
     MIN_OP_BYTES + HeaderMetadata::ENCODED_LEN
+}
+
+/// Exact encoded byte length of a full v2 `Header` op inside `ops_stream` (`13 + 60 = 73` bytes).
+#[inline]
+#[must_use]
+pub const fn header_full_encoded_len() -> usize {
+    MIN_OP_BYTES + HeaderMetadata::FULL_ENCODED_LEN
+}
+
+/// Exact encoded byte length of `meta`'s `Header` op inside `ops_stream`.
+#[inline]
+#[must_use]
+pub const fn header_op_encoded_len(meta: HeaderMetadata) -> usize {
+    MIN_OP_BYTES + meta.encoded_len()
 }
 
 /// Exact encoded byte length of `op` inside `ops_stream`.
@@ -374,7 +388,7 @@ pub fn op_encoded_len(op: &Op) -> Result<usize> {
         Op::Remove { key, .. } => remove_encoded_len(key.len()),
         Op::Made { .. } | Op::Dropped { .. } => Ok(MIN_OP_BYTES),
         Op::Ordered { order, .. } => remove_encoded_len(order.len()),
-        Op::Header(_) => Ok(header_encoded_len()),
+        Op::Header(meta) => Ok(header_op_encoded_len(*meta)),
         Op::EpochSeal { .. } => Ok(EPOCH_SEAL_OP_LEN),
         Op::EscrowAdd { key, .. } => escrow_add_encoded_len(key.len()),
     }
@@ -421,8 +435,26 @@ pub fn encode_escrow_add_into(
     Ok(())
 }
 
-/// Encodes one `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) into a fixed-width
-/// stack byte array (zero heap allocations).
+/// Stack-allocated encoded `Op::Header` bytes (41-byte v1 compact or 73-byte v2 full).
+#[derive(Clone, Copy, Debug)]
+pub enum EncodedHeaderOp {
+    V1([u8; header_encoded_len()]),
+    V2([u8; header_full_encoded_len()]),
+}
+
+impl EncodedHeaderOp {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::V1(b) => b.as_slice(),
+            Self::V2(b) => b.as_slice(),
+        }
+    }
+}
+
+/// Encodes one compact v1 `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) into a
+/// fixed-width stack byte array (zero heap allocations).
 pub fn encode_header_bytes(meta: HeaderMetadata) -> Result<[u8; header_encoded_len()]> {
     let encoded = meta.encode();
     let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
@@ -435,10 +467,37 @@ pub fn encode_header_bytes(meta: HeaderMetadata) -> Result<[u8; header_encoded_l
     Ok(out)
 }
 
-/// Appends one encoded `Header` op (28-byte LE CRC32C record on [`HEADER_META_TREE`]) to `out`.
+/// Encodes one `Header` op into a stack buffer (v1 41B when extended fields are default, else
+/// v2 73B carrying all 12 fields) with zero heap allocations.
+pub fn encode_header_op_compact(meta: HeaderMetadata) -> Result<EncodedHeaderOp> {
+    match meta.encode_compact() {
+        super::txn_arena::EncodedHeader::V1(encoded) => {
+            let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
+            let mut out = [0u8; header_encoded_len()];
+            let mut at = 0usize;
+            write_fixed(&mut out, &mut at, &HEADER_META_TREE.to_le_bytes());
+            write_fixed(&mut out, &mut at, &[KIND_HEADER]);
+            write_fixed(&mut out, &mut at, &len_u32.to_le_bytes());
+            write_fixed(&mut out, &mut at, &encoded);
+            Ok(EncodedHeaderOp::V1(out))
+        }
+        super::txn_arena::EncodedHeader::V2(encoded) => {
+            let len_u32 = u32::try_from(encoded.len()).map_err(|_| LimboError::TooBig)?;
+            let mut out = [0u8; header_full_encoded_len()];
+            let mut at = 0usize;
+            write_fixed(&mut out, &mut at, &HEADER_META_TREE.to_le_bytes());
+            write_fixed(&mut out, &mut at, &[KIND_HEADER]);
+            write_fixed(&mut out, &mut at, &len_u32.to_le_bytes());
+            write_fixed(&mut out, &mut at, &encoded);
+            Ok(EncodedHeaderOp::V2(out))
+        }
+    }
+}
+
+/// Appends one encoded `Header` op (v1 41B compact or v2 73B full on [`HEADER_META_TREE`]) to `out`.
 pub fn encode_header_into(out: &mut Vec<u8>, meta: HeaderMetadata) -> Result<()> {
-    let bytes = encode_header_bytes(meta)?;
-    out.extend_from_slice(&bytes);
+    let encoded = encode_header_op_compact(meta)?;
+    out.extend_from_slice(encoded.as_slice());
     Ok(())
 }
 

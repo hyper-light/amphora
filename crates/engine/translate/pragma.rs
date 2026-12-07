@@ -1004,11 +1004,19 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::Encoding => {
-            let encoding = pager
-                .io
-                .block(|| pager.with_header(|header| header.text_encoding))
-                .unwrap_or_default()
-                .to_string();
+            let encoding = if let Some(switch) = connection.versioned_for(database_id) {
+                match switch.effective_header().text_encoding {
+                    2 => "UTF-16le".to_string(),
+                    3 => "UTF-16be".to_string(),
+                    _ => "UTF-8".to_string(),
+                }
+            } else {
+                pager
+                    .io
+                    .block(|| pager.with_header(|header| header.text_encoding))
+                    .unwrap_or_default()
+                    .to_string()
+            };
             program.emit_string8(encoding, register);
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
@@ -1602,13 +1610,26 @@ fn query_pragma(
             Ok(TransactionMode::None)
         }
         PragmaName::AutoVacuum => {
-            let pager = connection.get_pager_from_database_index(&database_id)?;
-            let auto_vacuum_mode = pager.get_auto_vacuum_mode();
-            let auto_vacuum_mode_i64: i64 = match auto_vacuum_mode {
-                AutoVacuumMode::None => 0,
-                AutoVacuumMode::Full => 1,
-                AutoVacuumMode::Incremental => 2,
-            };
+            let auto_vacuum_mode_i64: i64 =
+                if let Some(switch) = connection.versioned_for(database_id) {
+                    let meta = switch.effective_header();
+                    if meta.largest_root_page_number > 0 {
+                        if meta.incremental_vacuum > 0 {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    let pager = connection.get_pager_from_database_index(&database_id)?;
+                    match pager.get_auto_vacuum_mode() {
+                        AutoVacuumMode::None => 0,
+                        AutoVacuumMode::Full => 1,
+                        AutoVacuumMode::Incremental => 2,
+                    }
+                };
             let register = program.alloc_register();
             program.emit_insn(Insn::Int64 {
                 _p1: 0,
@@ -2045,11 +2066,15 @@ fn update_cache_size(
             .checked_abs()
             .unwrap_or(i64::MAX)
             .saturating_mul(1024);
-        let page_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.page_size))
-            .unwrap_or_default()
-            .get() as i64;
+        let page_size = if let Some(switch) = connection.main_versioned() {
+            i64::from(switch.effective_header().page_size)
+        } else {
+            pager
+                .io
+                .block(|| pager.with_header(|header| header.page_size))
+                .unwrap_or_default()
+                .get() as i64
+        };
         if page_size == 0 {
             turso_soft_unreachable!("Page size cannot be zero");
             return Err(LimboError::InternalError(

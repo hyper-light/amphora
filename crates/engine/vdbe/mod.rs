@@ -2830,26 +2830,33 @@ pub struct PreparedProgram {
 }
 
 /// Whether `insns` write the pager's database header (`PreparedProgram::writes_pager_header`).
+/// Cookies (`SetCookie`) live in versioned `HeaderMetadata` (`§1.2`) and never acquire a pager
+/// write lock on versioned storage.
 pub(crate) fn writes_pager_header(insns: &[(Insn, usize)]) -> bool {
     insns.iter().any(|(insn, _)| {
         matches!(
             insn,
-            Insn::SetCookie { .. } | Insn::JournalMode { .. } | Insn::Vacuum { .. }
+            Insn::JournalMode {
+                new_mode: Some(_),
+                ..
+            } | Insn::Vacuum { .. }
         )
     })
 }
 
 /// Whether `insns` directly touch pager/vtable state outside versioned row/index trees.
+/// Cookie instructions (`ReadCookie`/`SetCookie`) route directly to versioned `HeaderMetadata`.
 pub(crate) fn reads_pager_directly(insns: &[(Insn, usize)]) -> bool {
     insns.iter().any(|(insn, _)| {
         matches!(
             insn,
-            Insn::ReadCookie { .. }
-                | Insn::SetCookie { .. }
-                | Insn::PageCount { .. }
+            Insn::PageCount { .. }
                 | Insn::MaxPgcnt { .. }
                 | Insn::IntegrityCk { .. }
-                | Insn::JournalMode { .. }
+                | Insn::JournalMode {
+                    new_mode: Some(_),
+                    ..
+                }
                 | Insn::Vacuum { .. }
                 | Insn::VacuumInto { .. }
                 | Insn::Checkpoint { .. }
@@ -4395,7 +4402,15 @@ impl Program {
                     .with_all_attached_pagers_with_index(|pagers| {
                         pagers.iter().any(|(_, pager)| pager.holds_read_lock())
                     });
-            if !has_attached_mv_tx && !has_attached_wal_tx {
+            let has_attached_versioned_tx =
+                self.connection.has_non_main_pagers.load(Ordering::Acquire)
+                    && self
+                        .connection
+                        .versioned_attached
+                        .read()
+                        .values()
+                        .any(|switch| !switch.is_idle_clean());
+            if !has_attached_mv_tx && !has_attached_wal_tx && !has_attached_versioned_tx {
                 return Ok(IOResult::Done(()));
             }
         }
@@ -4430,30 +4445,73 @@ impl Program {
             let transaction_finished = self.connection.auto_commit.load(Ordering::SeqCst)
                 && self.connection.get_tx_state() == TransactionState::None;
             if transaction_finished {
-                // Amphora (G7 step 2, `AC-NS.2.1`): the versioned storage's transaction ends
-                // where the pager's does. When stepping with a waker on a single main versioned
-                // database, MVCC commit finishes immediately and durability is handed off to
-                // `Statement` (`StepResult::IO` -> `StepResult::Done` post-`F_FULLFSYNC`).
-                let ended = if !rollback
-                    && async_durable
-                    && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
-                {
-                    if let Some(main) = self.connection.versioned.as_ref() {
-                        match main.finish_with_durability(false, true) {
-                            Ok(Some(ts)) => {
-                                program_state.pending_durable = Some((Arc::clone(main), ts));
-                                Ok(())
+                let main_schema_changed = matches!(
+                    tx_state,
+                    TransactionState::Write {
+                        schema_did_change: true
+                    }
+                );
+                // Amphora (G7 step 2, `AC-NS.2.1`; `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`):
+                // the versioned storage commits rows, transactional DDL, and `HeaderDelta` cookies
+                // atomically in one compound redo record with zero pager writes. When main schema
+                // changed, wrap versioned commit + shared schema publish in `SchemaHeaderWriteGuard`
+                // so lock-free `schema_cookie_packed` advances atomically with `Database::schema`.
+                let ended =
+                    if !rollback && main_schema_changed && self.connection.versioned.is_some() {
+                        let main_res = if let Some(main) = self.connection.versioned.as_ref() {
+                            let _header_guard = main.storage().begin_schema_header_write();
+                            let res = main.finish(false);
+                            if res.is_ok() {
+                                let schema = self.connection.schema.read().clone();
+                                self.connection.db.update_schema_if_newer(schema);
                             }
-                            Ok(None) => Ok(()),
-                            Err(e) => Err(e),
+                            res
+                        } else {
+                            Ok(())
+                        };
+                        if main_res.is_ok() {
+                            self.finish_attached_versioned(false)
+                        } else {
+                            let _ = self.finish_attached_versioned(true);
+                            main_res
+                        }
+                    } else if !rollback
+                        && async_durable
+                        && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
+                    {
+                        if let Some(main) = self.connection.versioned.as_ref() {
+                            match main.finish_with_durability(false, true) {
+                                Ok(Some(ts)) => {
+                                    program_state.pending_durable = Some((Arc::clone(main), ts));
+                                    Ok(())
+                                }
+                                Ok(None) => Ok(()),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Ok(())
                         }
                     } else {
-                        Ok(())
-                    }
-                } else {
-                    self.connection
-                        .each_versioned(|switch| switch.finish(rollback))
-                };
+                        let main_res = self
+                            .connection
+                            .versioned
+                            .as_ref()
+                            .map_or(Ok(()), |switch| switch.finish(rollback));
+                        let attached_res =
+                            self.finish_attached_versioned(rollback || main_res.is_err());
+                        main_res.and(attached_res)
+                    };
+                // Restore connection-local main schema on rollback or refused DDL commit when no
+                // pager rollback ran (versioned DDL never takes a pager write lock).
+                if main_schema_changed
+                    && (rollback || ended.is_err())
+                    && self.connection.main_versioned().is_some()
+                {
+                    let _mutation_guard = self.connection.begin_schema_mutation();
+                    let shared_schema = self.connection.db.schema.lock().clone();
+                    self.connection.replace_main_schema(shared_schema);
+                    self.connection.bump_prepare_context_generation();
+                }
                 // A skipping summary that took this writer's writes holds the newest commit once
                 // it committed, and is stale if it didn't: on the versioned storage the writer's
                 // end is told, not read from the positions. Read-only transactions never write
@@ -4502,6 +4560,48 @@ impl Program {
     /// storage's rows are, so a connection that takes the new schema reads them.
     ///
     /// [`Switch::commit_with`]: crate::storage::versioned::switch::Switch::commit_with
+    /// Finalizes attached versioned databases, publishing or discarding connection-local attached
+    /// schemas atomically under each attached storage's [`SchemaHeaderWriteGuard`].
+    fn finish_attached_versioned(&self, rollback: bool) -> Result<()> {
+        if !self.connection.has_non_main_pagers.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let attached: Vec<(usize, Arc<crate::storage::versioned::switch::Switch>)> = self
+            .connection
+            .versioned_attached
+            .read()
+            .iter()
+            .map(|(&db_id, switch)| (db_id, Arc::clone(switch)))
+            .collect();
+        let mut first_err: Option<LimboError> = None;
+        for (db_id, switch) in attached {
+            let has_local_schema = self
+                .connection
+                .database_schemas()
+                .read()
+                .contains_key(&db_id);
+            let res = if !rollback && has_local_schema {
+                let _header_guard = switch.storage().begin_schema_header_write();
+                let res = switch.finish(false);
+                if res.is_ok() {
+                    self.connection.publish_database_schema(db_id);
+                } else {
+                    self.connection.database_schemas().write().remove(&db_id);
+                }
+                res
+            } else {
+                if rollback && has_local_schema {
+                    self.connection.database_schemas().write().remove(&db_id);
+                }
+                switch.finish(rollback)
+            };
+            if let Err(e) = res {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     fn commit_versioned_with_header(
         &self,
         switch: &crate::storage::versioned::switch::Switch,

@@ -71,9 +71,9 @@ fn next_arena_id() -> u64 {
 }
 
 /// Atomic database header metadata committed inside the single versioned log path
-/// (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.5).
+/// (`docs/CONCURRENCY_DESIGN.md`, Phase 1 Item 1.5; `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.1).
 ///
-/// Flat fixed-width 28-byte little-endian wire layout:
+/// Compact v1 28-byte little-endian layout (used when all 8 extended fields equal SQLite defaults):
 /// - `0..4`:   magic (`b"AHDR"`)
 /// - `4`:      format version (`1`)
 /// - `5..8`:   reserved zero bytes (`[0, 0, 0]`)
@@ -82,23 +82,83 @@ fn next_arena_id() -> u64 {
 /// - `16..20`: `application_id` (`i32` LE)
 /// - `20..24`: `pg_next_oid` (`u32` LE; `0` for SQLite dialect, monotonic high-water for PG)
 /// - `24..28`: CRC32C checksum (`u32` LE) over bytes `0..24`
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// Full v2 60-byte little-endian layout (used whenever any extended SQLite cookie differs from default):
+/// - `0..24`:  same prefix as v1 with format version `2`
+/// - `24..28`: `database_format` (`u32` LE)
+/// - `28..32`: `default_page_cache_size` (`i32` LE)
+/// - `32..36`: `largest_root_page_number` (`u32` LE)
+/// - `36..40`: `text_encoding` (`u32` LE; `1` = UTF-8, `2` = UTF-16le, `3` = UTF-16be)
+/// - `40..44`: `incremental_vacuum` (`u32` LE)
+/// - `44..48`: `version_valid_for` (`u32` LE)
+/// - `48..52`: `free_page_count` (`u32` LE)
+/// - `52..56`: `page_size` (`u32` LE)
+/// - `56..60`: CRC32C checksum (`u32` LE) over bytes `0..56`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderMetadata {
     pub schema_cookie: u32,
     pub user_version: i32,
     pub application_id: i32,
     pub pg_next_oid: u32,
+    pub database_format: u32,
+    pub default_page_cache_size: i32,
+    pub largest_root_page_number: u32,
+    pub text_encoding: u32,
+    pub incremental_vacuum: u32,
+    pub version_valid_for: u32,
+    pub free_page_count: u32,
+    pub page_size: u32,
+}
+
+impl Default for HeaderMetadata {
+    fn default() -> Self {
+        Self::new(0, 0, 0, 0)
+    }
+}
+
+/// Stack-allocated encoded [`HeaderMetadata`] bytes (v1 28-byte compact or v2 60-byte full).
+#[derive(Debug, Clone, Copy)]
+pub enum EncodedHeader {
+    V1([u8; HeaderMetadata::ENCODED_LEN]),
+    V2([u8; HeaderMetadata::FULL_ENCODED_LEN]),
+}
+
+impl EncodedHeader {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::V1(bytes) => bytes.as_slice(),
+            Self::V2(bytes) => bytes.as_slice(),
+        }
+    }
 }
 
 impl HeaderMetadata {
-    /// Exact encoded byte width of one [`HeaderMetadata`] record.
+    /// Exact encoded byte width of one compact v1 [`HeaderMetadata`] record.
     pub const ENCODED_LEN: usize = 28;
-    /// Wire format version tag.
+    /// Exact encoded byte width of one full v2 [`HeaderMetadata`] record carrying all 12 fields.
+    pub const FULL_ENCODED_LEN: usize = 60;
+    /// Compact v1 wire format version tag.
     pub const FORMAT_VERSION: u8 = 1;
+    /// Full v2 wire format version tag carrying all 12 header fields.
+    pub const FULL_FORMAT_VERSION: u8 = 2;
     /// Four-byte record magic (`b"AHDR"`).
     pub const MAGIC: [u8; 4] = *b"AHDR";
 
-    /// Constructs a [`HeaderMetadata`] value from its four database header fields.
+    /// SQLite default schema format number (`DatabaseHeader::default().schema_format`).
+    pub const DEFAULT_DATABASE_FORMAT: u32 = 4;
+    /// SQLite default page cache size (`CacheSize::DEFAULT`).
+    pub const DEFAULT_PAGE_CACHE_SIZE: i32 = -2000;
+    /// SQLite UTF-8 text encoding cookie value (`TextEncoding::Utf8`).
+    pub const DEFAULT_TEXT_ENCODING: u32 = 1;
+    /// SQLite default `version_valid_for` (`DatabaseHeader::default().version_valid_for`).
+    pub const DEFAULT_VERSION_VALID_FOR: u32 = 3_047_000;
+    /// SQLite default page size in bytes (`PageSize::DEFAULT`).
+    pub const DEFAULT_PAGE_SIZE: u32 = 4096;
+
+    /// Constructs a [`HeaderMetadata`] value from its four core fields with SQLite defaults for
+    /// the remaining extended cookies.
     pub const fn new(
         schema_cookie: u32,
         user_version: i32,
@@ -110,10 +170,73 @@ impl HeaderMetadata {
             user_version,
             application_id,
             pg_next_oid,
+            database_format: Self::DEFAULT_DATABASE_FORMAT,
+            default_page_cache_size: Self::DEFAULT_PAGE_CACHE_SIZE,
+            largest_root_page_number: 0,
+            text_encoding: Self::DEFAULT_TEXT_ENCODING,
+            incremental_vacuum: 0,
+            version_valid_for: Self::DEFAULT_VERSION_VALID_FOR,
+            free_page_count: 0,
+            page_size: Self::DEFAULT_PAGE_SIZE,
         }
     }
 
-    /// Encodes this header record into a fixed-width 28-byte little-endian array (zero allocs).
+    /// Imports all 11 SQLite cookies plus `version_valid_for` and `pg_next_oid` from a legacy
+    /// pager page-1 [`crate::storage::sqlite3_ondisk::DatabaseHeader`].
+    pub fn from_database_header(header: &crate::storage::sqlite3_ondisk::DatabaseHeader) -> Self {
+        let text_encoding = match header.text_encoding {
+            crate::storage::sqlite3_ondisk::TextEncoding::Unset
+            | crate::storage::sqlite3_ondisk::TextEncoding::Utf8 => 1,
+            crate::storage::sqlite3_ondisk::TextEncoding::Utf16Le => 2,
+            crate::storage::sqlite3_ondisk::TextEncoding::Utf16Be => 3,
+            _ => 0,
+        };
+        let page_size = header.page_size.get();
+        let page_size = if page_size == 0 {
+            Self::DEFAULT_PAGE_SIZE
+        } else {
+            page_size
+        };
+        Self {
+            schema_cookie: header.schema_cookie.get(),
+            user_version: header.user_version.get(),
+            application_id: header.application_id.get(),
+            pg_next_oid: header.pg_next_oid.get(),
+            database_format: header.schema_format.get(),
+            default_page_cache_size: header.default_page_cache_size.get(),
+            largest_root_page_number: header.vacuum_mode_largest_root_page.get(),
+            text_encoding,
+            incremental_vacuum: header.incremental_vacuum_enabled.get(),
+            version_valid_for: header.version_valid_for.get(),
+            free_page_count: header.freelist_pages.get(),
+            page_size,
+        }
+    }
+
+    /// True iff any extended cookie field differs from SQLite defaults and requires v2 encoding.
+    #[inline]
+    pub const fn uses_extended_fields(&self) -> bool {
+        self.database_format != Self::DEFAULT_DATABASE_FORMAT
+            || self.default_page_cache_size != Self::DEFAULT_PAGE_CACHE_SIZE
+            || self.largest_root_page_number != 0
+            || self.text_encoding != Self::DEFAULT_TEXT_ENCODING
+            || self.incremental_vacuum != 0
+            || self.version_valid_for != Self::DEFAULT_VERSION_VALID_FOR
+            || self.free_page_count != 0
+            || self.page_size != Self::DEFAULT_PAGE_SIZE
+    }
+
+    /// Exact byte width emitted by [`Self::encode_compact`].
+    #[inline]
+    pub const fn encoded_len(&self) -> usize {
+        if self.uses_extended_fields() {
+            Self::FULL_ENCODED_LEN
+        } else {
+            Self::ENCODED_LEN
+        }
+    }
+
+    /// Encodes the four core header fields into a fixed-width 28-byte v1 little-endian array.
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
         let [m0, m1, m2, m3] = Self::MAGIC;
         let [s0, s1, s2, s3] = self.schema_cookie.to_le_bytes();
@@ -179,65 +302,164 @@ impl HeaderMetadata {
         ]
     }
 
-    /// Encodes this header record into the prefix of `dst`, returning [`Self::ENCODED_LEN`].
+    /// Encodes all 12 header fields into a fixed-width 60-byte v2 little-endian array (zero alloc).
+    pub fn encode_full(&self) -> [u8; Self::FULL_ENCODED_LEN] {
+        let mut out = [0u8; Self::FULL_ENCODED_LEN];
+        let mut write4 = |off: usize, src: [u8; 4]| {
+            if let Some(slot) = out.get_mut(off..off.saturating_add(4)) {
+                slot.copy_from_slice(&src);
+            }
+        };
+        write4(0, Self::MAGIC);
+        write4(4, [Self::FULL_FORMAT_VERSION, 0, 0, 0]);
+        write4(8, self.schema_cookie.to_le_bytes());
+        write4(12, self.user_version.to_le_bytes());
+        write4(16, self.application_id.to_le_bytes());
+        write4(20, self.pg_next_oid.to_le_bytes());
+        write4(24, self.database_format.to_le_bytes());
+        write4(28, self.default_page_cache_size.to_le_bytes());
+        write4(32, self.largest_root_page_number.to_le_bytes());
+        write4(36, self.text_encoding.to_le_bytes());
+        write4(40, self.incremental_vacuum.to_le_bytes());
+        write4(44, self.version_valid_for.to_le_bytes());
+        write4(48, self.free_page_count.to_le_bytes());
+        write4(52, self.page_size.to_le_bytes());
+        drop(write4);
+        let crc = out.get(..56).map_or(0, crc32c::crc32c);
+        if let Some(slot) = out.get_mut(56..60) {
+            slot.copy_from_slice(&crc.to_le_bytes());
+        }
+        out
+    }
+
+    /// Encodes compact v1 (28 bytes) when extended fields equal SQLite defaults, else full v2
+    /// (60 bytes), with zero heap allocations.
+    #[inline]
+    pub fn encode_compact(&self) -> EncodedHeader {
+        if self.uses_extended_fields() {
+            EncodedHeader::V2(self.encode_full())
+        } else {
+            EncodedHeader::V1(self.encode())
+        }
+    }
+
+    /// Encodes this header record into the prefix of `dst`, returning bytes written.
     ///
-    /// Returns [`LimboError::InvalidArgument`] if `dst.len() < Self::ENCODED_LEN`.
+    /// Returns [`LimboError::InvalidArgument`] if `dst` is shorter than [`Self::encoded_len`].
     pub fn encode_into(&self, dst: &mut [u8]) -> Result<usize> {
-        let Some(out) = dst.get_mut(..Self::ENCODED_LEN) else {
+        let encoded = self.encode_compact();
+        let bytes = encoded.as_slice();
+        let Some(out) = dst.get_mut(..bytes.len()) else {
             return Err(LimboError::InvalidArgument(format!(
                 "header metadata destination too short: need {} bytes, got {}",
-                Self::ENCODED_LEN,
+                bytes.len(),
                 dst.len()
             )));
         };
-        out.copy_from_slice(&self.encode());
-        Ok(Self::ENCODED_LEN)
+        out.copy_from_slice(bytes);
+        Ok(bytes.len())
     }
 
-    /// Decodes a 28-byte [`HeaderMetadata`] record, rejecting truncated, oversized, bad-magic,
-    /// unknown-version, non-zero-reserved, or checksum-corrupted slices with [`LimboError::Corrupt`].
+    /// Decodes a 28-byte v1 or 60-byte v2 [`HeaderMetadata`] record, rejecting truncated,
+    /// oversized, bad-magic, mismatched-version, non-zero-reserved, or checksum-corrupted slices
+    /// with [`LimboError::Corrupt`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let arr: [u8; Self::ENCODED_LEN] = bytes.try_into().map_err(|_| {
-            LimboError::Corrupt(format!(
-                "header metadata: expected {} bytes, got {}",
+        match bytes.len() {
+            Self::ENCODED_LEN => {
+                let arr: [u8; Self::ENCODED_LEN] = bytes.try_into().map_err(|_| {
+                    LimboError::Corrupt("header metadata: v1 frame length mismatch".to_string())
+                })?;
+                let [m0, m1, m2, m3, version, r0, r1, r2, s0, s1, s2, s3, u0, u1, u2, u3, a0, a1, a2, a3, o0, o1, o2, o3, c0, c1, c2, c3] =
+                    arr;
+                if [m0, m1, m2, m3] != Self::MAGIC {
+                    return Err(LimboError::Corrupt(
+                        "header metadata: invalid magic".to_string(),
+                    ));
+                }
+                if version != Self::FORMAT_VERSION {
+                    return Err(LimboError::Corrupt(format!(
+                        "header metadata: unsupported format version {version}"
+                    )));
+                }
+                if [r0, r1, r2] != [0, 0, 0] {
+                    return Err(LimboError::Corrupt(
+                        "header metadata: non-zero reserved bytes".to_string(),
+                    ));
+                }
+                let payload = [
+                    m0, m1, m2, m3, version, r0, r1, r2, s0, s1, s2, s3, u0, u1, u2, u3, a0, a1,
+                    a2, a3, o0, o1, o2, o3,
+                ];
+                let expected_crc = crc32c::crc32c(&payload);
+                let stored_crc = u32::from_le_bytes([c0, c1, c2, c3]);
+                if expected_crc != stored_crc {
+                    return Err(LimboError::Corrupt(format!(
+                        "header metadata: CRC32C mismatch (expected {expected_crc:#010x}, got {stored_crc:#010x})"
+                    )));
+                }
+                Ok(Self::new(
+                    u32::from_le_bytes([s0, s1, s2, s3]),
+                    i32::from_le_bytes([u0, u1, u2, u3]),
+                    i32::from_le_bytes([a0, a1, a2, a3]),
+                    u32::from_le_bytes([o0, o1, o2, o3]),
+                ))
+            }
+            Self::FULL_ENCODED_LEN => {
+                let read4 = |off: usize| -> Result<[u8; 4]> {
+                    let slice = bytes.get(off..off.saturating_add(4)).ok_or_else(|| {
+                        LimboError::Corrupt("header metadata: truncated v2".into())
+                    })?;
+                    slice
+                        .try_into()
+                        .map_err(|_| LimboError::Corrupt("header metadata: bad v2 slice".into()))
+                };
+                if read4(0)? != Self::MAGIC {
+                    return Err(LimboError::Corrupt(
+                        "header metadata: invalid magic".to_string(),
+                    ));
+                }
+                let [version, r0, r1, r2] = read4(4)?;
+                if version != Self::FULL_FORMAT_VERSION {
+                    return Err(LimboError::Corrupt(format!(
+                        "header metadata: unsupported v2 format version {version}"
+                    )));
+                }
+                if [r0, r1, r2] != [0, 0, 0] {
+                    return Err(LimboError::Corrupt(
+                        "header metadata: non-zero reserved bytes".to_string(),
+                    ));
+                }
+                let payload = bytes
+                    .get(..56)
+                    .ok_or_else(|| LimboError::Corrupt("header metadata: truncated v2".into()))?;
+                let expected_crc = crc32c::crc32c(payload);
+                let stored_crc = u32::from_le_bytes(read4(56)?);
+                if expected_crc != stored_crc {
+                    return Err(LimboError::Corrupt(format!(
+                        "header metadata: CRC32C mismatch (expected {expected_crc:#010x}, got {stored_crc:#010x})"
+                    )));
+                }
+                Ok(Self {
+                    schema_cookie: u32::from_le_bytes(read4(8)?),
+                    user_version: i32::from_le_bytes(read4(12)?),
+                    application_id: i32::from_le_bytes(read4(16)?),
+                    pg_next_oid: u32::from_le_bytes(read4(20)?),
+                    database_format: u32::from_le_bytes(read4(24)?),
+                    default_page_cache_size: i32::from_le_bytes(read4(28)?),
+                    largest_root_page_number: u32::from_le_bytes(read4(32)?),
+                    text_encoding: u32::from_le_bytes(read4(36)?),
+                    incremental_vacuum: u32::from_le_bytes(read4(40)?),
+                    version_valid_for: u32::from_le_bytes(read4(44)?),
+                    free_page_count: u32::from_le_bytes(read4(48)?),
+                    page_size: u32::from_le_bytes(read4(52)?),
+                })
+            }
+            got => Err(LimboError::Corrupt(format!(
+                "header metadata: expected {} or {} bytes, got {got}",
                 Self::ENCODED_LEN,
-                bytes.len()
-            ))
-        })?;
-        let [m0, m1, m2, m3, version, r0, r1, r2, s0, s1, s2, s3, u0, u1, u2, u3, a0, a1, a2, a3, o0, o1, o2, o3, c0, c1, c2, c3] =
-            arr;
-        if [m0, m1, m2, m3] != Self::MAGIC {
-            return Err(LimboError::Corrupt(
-                "header metadata: invalid magic".to_string(),
-            ));
+                Self::FULL_ENCODED_LEN
+            ))),
         }
-        if version != Self::FORMAT_VERSION {
-            return Err(LimboError::Corrupt(format!(
-                "header metadata: unsupported format version {version}"
-            )));
-        }
-        if [r0, r1, r2] != [0, 0, 0] {
-            return Err(LimboError::Corrupt(
-                "header metadata: non-zero reserved bytes".to_string(),
-            ));
-        }
-        let payload = [
-            m0, m1, m2, m3, version, r0, r1, r2, s0, s1, s2, s3, u0, u1, u2, u3, a0, a1, a2, a3,
-            o0, o1, o2, o3,
-        ];
-        let expected_crc = crc32c::crc32c(&payload);
-        let stored_crc = u32::from_le_bytes([c0, c1, c2, c3]);
-        if expected_crc != stored_crc {
-            return Err(LimboError::Corrupt(format!(
-                "header metadata: CRC32C mismatch (expected {expected_crc:#010x}, got {stored_crc:#010x})"
-            )));
-        }
-        Ok(Self {
-            schema_cookie: u32::from_le_bytes([s0, s1, s2, s3]),
-            user_version: i32::from_le_bytes([u0, u1, u2, u3]),
-            application_id: i32::from_le_bytes([a0, a1, a2, a3]),
-            pg_next_oid: u32::from_le_bytes([o0, o1, o2, o3]),
-        })
     }
 
     /// Returns a copy whose `pg_next_oid` is at least `oid_floor` (never regressing).
@@ -251,6 +473,224 @@ impl HeaderMetadata {
     /// Monotonically advances `pg_next_oid` to `max(self.pg_next_oid, next_oid)`.
     pub fn advance_pg_next_oid(&mut self, next_oid: u32) {
         self.pg_next_oid = self.pg_next_oid.max(next_oid);
+    }
+}
+
+/// Per-field header update carrying a `u16` bitmask so concurrent independent cookie updates
+/// (e.g., `PRAGMA user_version=7` vs `PRAGMA application_id=9`) validate and merge per field
+/// without clobbering unrelated fields (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeaderDelta {
+    pub mask: u16,
+    pub values: HeaderMetadata,
+}
+
+impl HeaderDelta {
+    pub const BIT_SCHEMA_COOKIE: u16 = 1 << 0;
+    pub const BIT_USER_VERSION: u16 = 1 << 1;
+    pub const BIT_APPLICATION_ID: u16 = 1 << 2;
+    pub const BIT_PG_NEXT_OID: u16 = 1 << 3;
+    pub const BIT_DATABASE_FORMAT: u16 = 1 << 4;
+    pub const BIT_DEFAULT_PAGE_CACHE_SIZE: u16 = 1 << 5;
+    pub const BIT_LARGEST_ROOT_PAGE_NUMBER: u16 = 1 << 6;
+    pub const BIT_TEXT_ENCODING: u16 = 1 << 7;
+    pub const BIT_INCREMENTAL_VACUUM: u16 = 1 << 8;
+    pub const BIT_VERSION_VALID_FOR: u16 = 1 << 9;
+    pub const BIT_FREE_PAGE_COUNT: u16 = 1 << 10;
+    pub const BIT_PAGE_SIZE: u16 = 1 << 11;
+
+    /// Total number of bit-indexed fields in [`HeaderMetadata`].
+    pub const FIELD_COUNT: usize = 12;
+
+    /// Bitmask covering every non-OID header field (used by whole-header `set_header`).
+    pub const ALL_CONTENT_MASK: u16 = ((1u16 << Self::FIELD_COUNT) - 1) & !Self::BIT_PG_NEXT_OID;
+
+    /// Whole-header delta updating every non-OID field (and `pg_next_oid` when non-zero).
+    #[inline]
+    pub const fn from_full(values: HeaderMetadata) -> Self {
+        let mask = if values.pg_next_oid > 0 {
+            Self::ALL_CONTENT_MASK | Self::BIT_PG_NEXT_OID
+        } else {
+            Self::ALL_CONTENT_MASK
+        };
+        Self { mask, values }
+    }
+
+    #[inline]
+    pub const fn schema_cookie(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.schema_cookie = value;
+        Self {
+            mask: Self::BIT_SCHEMA_COOKIE,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn user_version(value: i32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.user_version = value;
+        Self {
+            mask: Self::BIT_USER_VERSION,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn application_id(value: i32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.application_id = value;
+        Self {
+            mask: Self::BIT_APPLICATION_ID,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn pg_next_oid(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.pg_next_oid = value;
+        Self {
+            mask: Self::BIT_PG_NEXT_OID,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn database_format(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.database_format = value;
+        Self {
+            mask: Self::BIT_DATABASE_FORMAT,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn default_page_cache_size(value: i32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.default_page_cache_size = value;
+        Self {
+            mask: Self::BIT_DEFAULT_PAGE_CACHE_SIZE,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn largest_root_page_number(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.largest_root_page_number = value;
+        Self {
+            mask: Self::BIT_LARGEST_ROOT_PAGE_NUMBER,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn text_encoding(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.text_encoding = value;
+        Self {
+            mask: Self::BIT_TEXT_ENCODING,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn incremental_vacuum(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.incremental_vacuum = value;
+        Self {
+            mask: Self::BIT_INCREMENTAL_VACUUM,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn version_valid_for(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.version_valid_for = value;
+        Self {
+            mask: Self::BIT_VERSION_VALID_FOR,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn free_page_count(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.free_page_count = value;
+        Self {
+            mask: Self::BIT_FREE_PAGE_COUNT,
+            values,
+        }
+    }
+
+    #[inline]
+    pub const fn page_size(value: u32) -> Self {
+        let mut values = HeaderMetadata::new(0, 0, 0, 0);
+        values.page_size = value;
+        Self {
+            mask: Self::BIT_PAGE_SIZE,
+            values,
+        }
+    }
+
+    /// Bitmask of non-OID content fields modified by this delta.
+    #[inline]
+    pub const fn content_mask(self) -> u16 {
+        self.mask & !Self::BIT_PG_NEXT_OID
+    }
+
+    /// Applies only the fields selected by `self.mask` onto `base`, enforcing monotonic
+    /// `pg_next_oid`.
+    pub const fn apply_to(self, mut base: HeaderMetadata) -> HeaderMetadata {
+        if (self.mask & Self::BIT_SCHEMA_COOKIE) != 0 {
+            base.schema_cookie = self.values.schema_cookie;
+        }
+        if (self.mask & Self::BIT_USER_VERSION) != 0 {
+            base.user_version = self.values.user_version;
+        }
+        if (self.mask & Self::BIT_APPLICATION_ID) != 0 {
+            base.application_id = self.values.application_id;
+        }
+        if (self.mask & Self::BIT_PG_NEXT_OID) != 0 && self.values.pg_next_oid > base.pg_next_oid {
+            base.pg_next_oid = self.values.pg_next_oid;
+        }
+        if (self.mask & Self::BIT_DATABASE_FORMAT) != 0 {
+            base.database_format = self.values.database_format;
+        }
+        if (self.mask & Self::BIT_DEFAULT_PAGE_CACHE_SIZE) != 0 {
+            base.default_page_cache_size = self.values.default_page_cache_size;
+        }
+        if (self.mask & Self::BIT_LARGEST_ROOT_PAGE_NUMBER) != 0 {
+            base.largest_root_page_number = self.values.largest_root_page_number;
+        }
+        if (self.mask & Self::BIT_TEXT_ENCODING) != 0 {
+            base.text_encoding = self.values.text_encoding;
+        }
+        if (self.mask & Self::BIT_INCREMENTAL_VACUUM) != 0 {
+            base.incremental_vacuum = self.values.incremental_vacuum;
+        }
+        if (self.mask & Self::BIT_VERSION_VALID_FOR) != 0 {
+            base.version_valid_for = self.values.version_valid_for;
+        }
+        if (self.mask & Self::BIT_FREE_PAGE_COUNT) != 0 {
+            base.free_page_count = self.values.free_page_count;
+        }
+        if (self.mask & Self::BIT_PAGE_SIZE) != 0 {
+            base.page_size = self.values.page_size;
+        }
+        base
+    }
+
+    /// Merges a later delta `newer` on top of `self`.
+    #[inline]
+    pub const fn merge(self, newer: Self) -> Self {
+        Self {
+            mask: self.mask | newer.mask,
+            values: newer.apply_to(self.values),
+        }
     }
 }
 
@@ -728,20 +1168,21 @@ impl<'a> TxnArena<'a> {
     ) -> Result<()> {
         let new_write_idx = self.checked_next_write_index()?;
         let write_pos = self.writes.len();
-        let new_bytes_len = checked_slab_end(self.bytes.len(), 0, HeaderMetadata::ENCODED_LEN)?;
+        let effective_oid = self.pg_next_oid_high_water.max(header.pg_next_oid);
+        let encoded = header.with_monotonic_oid(effective_oid).encode_compact();
+        let encoded_slice = encoded.as_slice();
+        let new_bytes_len = checked_slab_end(self.bytes.len(), 0, encoded_slice.len())?;
         let new_writes_len = self.writes.len().checked_add(1).ok_or(LimboError::TooBig)?;
         let new_runs_len = self.next_branch_runs_len()?;
 
         let meta = WriteMeta::new(WriteKind::HeaderUpdate, self.latest_header_idx)?;
-        let effective_oid = self.pg_next_oid_high_water.max(header.pg_next_oid);
-        let encoded = header.with_monotonic_oid(effective_oid).encode();
 
         let _ =
             self.reserve_write_buffers(credit, new_bytes_len, new_writes_len, new_runs_len, None)?;
 
         let off = u32::try_from(self.bytes.len()).map_err(|_| LimboError::TooBig)?;
-        let val_len = u32::try_from(HeaderMetadata::ENCODED_LEN).map_err(|_| LimboError::TooBig)?;
-        self.bytes.extend_from_slice(&encoded);
+        let val_len = u32::try_from(encoded_slice.len()).map_err(|_| LimboError::TooBig)?;
+        self.bytes.extend_from_slice(encoded_slice);
         self.writes.push(BufferedWrite {
             tree: HEADER_META_TREE,
             off,
