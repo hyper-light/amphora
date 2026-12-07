@@ -54,9 +54,60 @@ listener's connections over several listeners, so hand-off is the only way to us
 This landed in `90d8f90d`; `daemon.rs`'s remaining `spawn_on(shard0, …)` tasks are the peer relay
 and the signal loop, not accept loops.
 
-Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard`
-(`crates/amphora/tests/daemon_lifecycle.rs`), which counts admitted sessions per core through
-`Daemon::ingress`.
+- **Default standalone SQLite engine.** On a fresh standalone folder (no `--peers`, no `raft.log`,
+  and no pre-existing non-versioned `state.db`), `amphora start` defaults to the versioned engine
+  (`Daemon::start_versioned`, `state.db` + `state.db-versioned/`), running each native `Q`
+  connection directly on its `hyper-rt` shard with no store writer thread or worker hop. On a fresh
+  folder, `open_sqlite` creates `state.db-versioned/` and fsyncs the data directory before opening
+  `state.db`, so an interrupted first start always resumes on the versioned engine. Any folder that
+  already holds `state.db-versioned/` stays on the versioned engine; starting `--peers` on an
+  existing standalone versioned folder returns a typed refusal (`DaemonStartError::VersionedRequiresStandalone`:
+  `"the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"`)
+  rather than falling back to the store. Replicated Raft nodes (`--peers`) on a fresh or store
+  folder, existing store folders, and explicit `--sqlite-engine store` on a non-versioned folder
+  open the store (`Daemon::start`). Legacy `Database::open` (including `open_guarded` and
+  `open_backed_up`) and `Database::open_replicated*` share one guard in `Database::owner` that
+  probes both canonical and raw `<path>-versioned` paths via fallible filesystem metadata before
+  taking a lease or mutating the folder, returning `Refusal::Invalid` when versioned storage (or a
+  dangling `-versioned` symlink, or two distinct present `-versioned` directories) is present and
+  `Refusal::Unavailable` on metadata lookup errors such as `EACCES`. Sibling daemon/CLI checks
+  (`open_sqlite`, `SqliteEngine::for_folder`, `Embedded::open`, `cli_backup`) use the same fallible
+  probe so metadata errors never fall back to the store; `cli_backup` shares the canonical-and-raw
+  dual probe (`probe_versioned_paths`) so backing up through a symlink alias routes healthy aliases
+  (canonical-only, raw-only, or same-target `-versioned` directories) to versioned backup (locking
+  and copying the resolved regular database file while checkpointing the selected spelling and
+  canonical versioned directory), emits deduplicated sibling `postgres.db` notices across both raw
+  and resolved parent directories, and fails closed without mutating disk or creating an archive on
+  distinct ambiguous `-versioned` directories, metadata errors, or dangling `-versioned` links.
+- **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
+  store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
+  only when a job arrives with no idle worker available, up to `shard_count`. An idle or
+  wire-serving standalone versioned daemon therefore allocates zero worker threads or stacks.
+  Worker threads wrap each job in `std::panic::catch_unwind` so a panicking job always decrements
+  `busy`, wakes its caller with a closed-channel error, and leaves the worker alive without
+  stranding the pool. An OS thread-spawn failure when zero workers exist returns a typed
+  worker-unavailable refusal carrying the `io::ErrorKind`; when live workers already exist, the
+  growth failure is logged and the job queues onto them.
+
+Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
+`fresh_standalone_amphora_start_defaults_to_versioned_engine`
+(`crates/amphora/tests/daemon_lifecycle.rs`),
+`versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned`,
+`database_open_refuses_versioned_owned_state_db_without_mutation`,
+`database_open_replicated_refuses_versioned_owned_state_db_without_mutation`, and
+`database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without_mutation`
+(`crates/amphora/tests/sqlite_wire_versioned.rs`), `probe_versioned_dir_classifies_states_and_propagates_eacces`
+and `probe_versioned_paths_refuses_distinct_ambiguous_dirs_and_handles_aliases`
+(`crates/amphora/src/database.rs`), and
+`sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces`,
+`cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces`,
+`cli_backup_refuses_distinct_ambiguous_versioned_dirs_without_mutation`,
+`cli_backup_raw_only_symlink_alias_backs_up_and_restores_payload`,
+`cli_backup_dual_parent_sibling_pg_notice_warns_and_deduplicates`,
+`db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`,
+`db_executor_pool_survives_panicking_jobs_without_stranding_pool`, and
+`db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist`
+(`crates/amphora/src/daemon.rs`).
 
 ## 3. A PostgreSQL session reads in 8 KiB and answers once per burst
 

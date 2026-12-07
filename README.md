@@ -14,7 +14,7 @@ Most teams end up duct-taping four systems together: SQLite for local dev, Postg
 
 - **No single-writer wall.** Embedded databases are effortless until concurrency hits `SQLITE_BUSY`. Amphora runs parallel, multi-core reads and writes on a single machine — measured at **53.75M SQL reads/s** and **4.45M durable (`F_FULLFSYNC`) writes/s** — with zero GC pauses and zero hot-path locks.
 - **Speak PostgreSQL 19 or SQLite — use your existing tools.** Connect `psql`, `pgbench`, `psycopg`, `pgx`, SQLAlchemy, Drizzle, or Prisma directly over the PostgreSQL 19.0 wire protocol, or embed Amphora in-process with lightweight SQLite semantics and atomic batches — plus typed compare-and-set `Records` with built-in cryptographic audit proofs.
-- **Start on one file, scale to a cluster without rewriting your app.** Begin with a single file on a laptop (`Database::open` or `amphora start`). When you need high availability, pass `--peers` to replicate with Raft and post-quantum hybrid mTLS 1.3 — no Docker Compose stack, no external coordinator, no required cloud service.
+- **Start on one file, scale to a cluster without rewriting your app.** Begin locally with `Database::open` or standalone `amphora start` (which runs a single Versioned node). When you need high availability, pass `--peers` on a fresh data directory for Raft replication (restarting an existing standalone folder with `--peers` is refused for Versioned storage and fenced for Store storage without an explicit bootstrap source; see [`docs/design/daemon.md`](docs/design/daemon.md)), adding `--cert`, `--key`, and `--roots` for post-quantum hybrid peer mTLS 1.3 — no Docker Compose stack, no external coordinator, no required cloud service.
 - **Built for AI agents and reactive apps from day one.**
   - **Instant `<10 µs` database branches:** Let parallel agents explore competing plans, dry-run migrations, or isolate risky work against live data with zero bytes copied — merge atomically if it succeeds, drop in microseconds if it fails.
   - **Live reactive queries:** Stream incremental SQL view changes in `<1 ms` with zero polling loops and zero external CDC pipeline.
@@ -100,7 +100,7 @@ amphora start --data ./n1 --node 1 --peers 1@127.0.0.1:7401,2@127.0.0.1:7402,3@1
 |---|---|---|
 | **Embedded** | `Database::open(...)` / Python / TS | In-process, zero server threads, multi-core parallel writes, `<5 ms` startup |
 | **Single Server** | `amphora start --data ./db` | Drop-in PG 19 + SQLite + `Records`, `/metrics` + `/healthz`, online `backup`/`restore` |
-| **Replicated Cluster** | `amphora start --node 1 --peers ...` | Raft + Lifeguard + Late Homework, PQ hybrid mTLS 1.3, cross-group Parallel Commits, fenced resharding |
+| **Replicated Cluster** | `amphora start --node 1 --peers ... [--cert ... --key ... --roots ...]` | Raft + Lifeguard + Late Homework, PQ hybrid peer mTLS 1.3 (with `--cert`, `--key`, `--roots`), cross-group Parallel Commits, fenced resharding |
 | **Sovereign Fleet** | [Planet-Scale Design](docs/design/DISTRIBUTED.md) | 5-role disaggregation, built-in LRC/Clay erasure-coded storage, F1 online schema, SPIFFE identity, zero cloud dependency |
 
 ### Supported Platforms

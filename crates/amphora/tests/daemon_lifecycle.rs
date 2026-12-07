@@ -1654,12 +1654,16 @@ fn s11_2_3_graceful_stop_and_abrupt_kill_recovery() {
     }
 
     // Part C: Real binary abrupt kill (`kill -9`) recovery + graceful `SIGTERM` exit 0!
+    // Explicit `--sqlite-engine store` because this leg reopens `state.db` via legacy
+    // `Database::open` (the default standalone `Versioned` path is verified separately below).
     let bin_dir = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
         .args([
             "start",
             "--data",
             bin_dir.path().to_str().unwrap(),
+            "--sqlite-engine",
+            "store",
             "--pg",
             "127.0.0.1:0",
             "--listen",
@@ -3131,4 +3135,71 @@ fn a_pipelined_burst_is_answered_in_order_in_at_most_two_writes() {
     assert_eq!(rows, vec![vec![Some("1".to_owned())]]);
     client.close();
     daemon.shutdown().unwrap();
+}
+
+/// BUG-CP25-2a (T-T1.3.1, docs/design/daemon.md): a fresh standalone `amphora start` with NO
+/// `--sqlite-engine` flag defaults to `Versioned` (`state.db-versioned/`), accepts native local
+/// writes, and recovers every acknowledged write across abrupt kill (`SIGKILL`) and restart.
+#[test]
+fn fresh_standalone_amphora_start_defaults_to_versioned_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("fresh-default");
+    let spawn_default = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_amphora"))
+            .args([
+                "start",
+                "--data",
+                data.to_str().unwrap(),
+                "--pg",
+                "off",
+                "--listen",
+                "127.0.0.1:0",
+                "--metrics",
+                "127.0.0.1:0",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut banner = String::new();
+        stderr.read_line(&mut banner).unwrap();
+        assert!(
+            banner.contains("amphora: serving"),
+            "expected startup banner, got: {banner:?}"
+        );
+        (child, stderr)
+    };
+
+    let (mut child, _stderr) = spawn_default();
+    assert!(
+        data.join("state.db-versioned").is_dir(),
+        "fresh standalone amphora start must create state.db-versioned/ by default"
+    );
+    let sock = data.join("amphora.sock");
+    let mut client = LocalOwnerClient::connect(&sock, Duration::from_secs(10)).unwrap();
+    client
+        .write(vec![
+            st("CREATE TABLE v_crash (id INTEGER PRIMARY KEY)", vec![]),
+            st("INSERT INTO v_crash VALUES (11)", vec![]),
+            st("INSERT INTO v_crash VALUES (22)", vec![]),
+        ])
+        .unwrap();
+    drop(client);
+
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+
+    let (mut restarted, _stderr2) = spawn_default();
+    let mut client2 = LocalOwnerClient::connect(&sock, Duration::from_secs(10)).unwrap();
+    let table = client2
+        .read(st("SELECT id FROM v_crash ORDER BY id", vec![]))
+        .unwrap();
+    assert_eq!(
+        table.rows,
+        vec![vec![Value::Integer(11)], vec![Value::Integer(22)]]
+    );
+    drop(client2);
+    restarted.kill().unwrap();
+    let _ = restarted.wait().unwrap();
 }

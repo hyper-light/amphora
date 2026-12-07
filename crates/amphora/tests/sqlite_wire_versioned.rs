@@ -64,6 +64,13 @@ fn spec(dir: &Path) -> ServerSpec {
     }
 }
 
+fn tcp_only_spec(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        local_owner: None,
+        ..spec(dir)
+    }
+}
+
 fn tcp(daemon: &Daemon<std::sync::Arc<SqliteVersionedDb>>) -> SqlClient {
     SqlClient::connect(
         &daemon.native_addr().unwrap().to_string(),
@@ -495,6 +502,70 @@ fn sqlite_engine_versioned_serves_a_new_folder_and_refuses_a_store_folder() {
         assert_ne!(out.status.code(), Some(0), "{engine}");
         assert!(!store.join("state.db-versioned").exists(), "{engine}");
     }
+}
+
+/// BUG-CP25-2a: fresh standalone `amphora start` without `--sqlite-engine` serves `Versioned`
+/// (`state.db-versioned/` created), while explicit `--sqlite-engine store` on a fresh folder opens
+/// the legacy store (`state.db` without `state.db-versioned/`).
+#[test]
+fn amphora_start_defaults_fresh_standalone_folder_to_versioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_fresh = dir.path().join("default-fresh");
+    let mut child = Command::new(amphora_bin())
+        .arg("start")
+        .arg("--data")
+        .arg(&default_fresh)
+        .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local", "off"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stderr.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(line.contains("amphora: serving"), "{line}");
+    assert!(
+        default_fresh.join("state.db-versioned").is_dir(),
+        "fresh standalone amphora start must default to Versioned"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let explicit_store = dir.path().join("explicit-store");
+    let mut store_child = Command::new(amphora_bin())
+        .arg("start")
+        .arg("--data")
+        .arg(&explicit_store)
+        .args([
+            "--pg",
+            "off",
+            "--listen",
+            "127.0.0.1:0",
+            "--local",
+            "off",
+            "--sqlite-engine",
+            "store",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut store_line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(store_child.stderr.take().unwrap()),
+        &mut store_line,
+    )
+    .unwrap();
+    assert!(store_line.contains("amphora: serving"), "{store_line}");
+    assert!(explicit_store.join("state.db").is_file());
+    assert!(!explicit_store.join("state.db-versioned").exists());
+    store_child.kill().unwrap();
+    store_child.wait().unwrap();
 }
 
 /// SQLite's `WITHOUT ROWID` tables, as speedtest1 makes them, over the versioned engine's wire: do
@@ -2558,4 +2629,501 @@ fn prepared_cache_charges_memory_footprint_refuses_tight_budget_and_refunds_zero
     pipe.close_prepared(id1).unwrap();
     drop(conn);
     wait_sessions_zero(&budget, "after close and disconnect");
+}
+
+/// REV-CP25-FIX-2-R2-CLAUDE P2: `open_sqlite` creates `state.db-versioned/` durably BEFORE
+/// `SqliteVersionedDb::open` can create `state.db`, so `state.db` never exists without
+/// `state.db-versioned/`, and an interrupted-first-start folder always resumes on `Versioned`.
+#[test]
+fn versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Deterministic ordering check: block `state.db-versioned` with a regular file. Because
+    //    `open_sqlite` creates `state.db-versioned/` BEFORE opening `state.db`, startup must fail
+    //    without ever creating `state.db` on disk.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("state.db-versioned"), b"not-a-dir").unwrap();
+    let open_err = Daemon::start_versioned(spec(&blocked));
+    assert!(
+        open_err.is_err(),
+        "non-directory state.db-versioned must refuse startup"
+    );
+    assert!(
+        !blocked.join("state.db").exists(),
+        "state.db must NEVER be created before state.db-versioned/ exists"
+    );
+
+    // 2. Interrupted-first-start resume for both post-marker crash layouts:
+    //    (a) empty `state.db-versioned/`, no `state.db` yet
+    //    (b) empty `state.db-versioned/` plus 0-byte `state.db`
+    for (name, create_empty_state_db, row_id) in [
+        ("crash-before-state-db", false, 41i64),
+        ("crash-after-empty-state-db", true, 42i64),
+    ] {
+        let data = dir.path().join(name);
+        std::fs::create_dir_all(data.join("state.db-versioned")).unwrap();
+        if create_empty_state_db {
+            std::fs::write(data.join("state.db"), b"").unwrap();
+        }
+        let server = Server::start(&amphora_bin(), &data).unwrap();
+        let mut client = server.connect(Transport::Tcp).unwrap();
+        client
+            .write(vec![
+                st("CREATE TABLE resume_check (id INTEGER PRIMARY KEY)", vec![]),
+                st(
+                    "INSERT INTO resume_check VALUES (?1)",
+                    vec![Value::Integer(row_id)],
+                ),
+            ])
+            .unwrap();
+        let rows = client
+            .read(st("SELECT id FROM resume_check", vec![]))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Value::Integer(row_id)]], "{name}");
+        assert!(
+            data.join("state.db-versioned").join("data").is_file(),
+            "{name}: resumed server must run on Versioned storage"
+        );
+        assert!(
+            !data.join("state.db.client").exists(),
+            "{name}: resumed server must not create legacy Store artifacts"
+        );
+    }
+}
+
+/// REV-CP25-FIX-2-R2-CODEX P1: `Database::open` refuses a `Versioned`-owned `state.db` with a
+/// typed `Refusal::Invalid` instead of silently opening a second Store schema or mutating files.
+#[test]
+fn database_open_refuses_versioned_owned_state_db_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("versioned-node");
+    {
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let snapshot = |folder: &Path| -> BTreeMap<String, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let content = if entry.file_type().unwrap().is_dir() {
+                None
+            } else {
+                Some(std::fs::read(&path).unwrap())
+            };
+            entries.insert(entry.file_name().to_string_lossy().into_owned(), content);
+        }
+        entries
+    };
+    let before_root = snapshot(&data);
+    let before_ver = snapshot(&data.join("state.db-versioned"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    let state_db = data.join("state.db");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let err = amphora::database::Database::open(&state_db, until)
+        .err()
+        .expect("Database::open must refuse a Versioned-owned state.db");
+    match &err {
+        Refusal::Invalid { what, why } => {
+            assert!(
+                why.to_lowercase().contains("versioned"),
+                "refusal reason must mention versioned storage: what={what:?} why={why:?}"
+            );
+        }
+        other => panic!("expected Refusal::Invalid for Versioned-owned state.db, got {other:?}"),
+    }
+
+    assert_eq!(
+        snapshot(&data),
+        before_root,
+        "refused Database::open must not mutate any file or create Store sidecars in data folder"
+    );
+    assert_eq!(
+        snapshot(&data.join("state.db-versioned")),
+        before_ver,
+        "refused Database::open must not mutate state.db-versioned/"
+    );
+
+    // Also verify a Versioned-marked folder with no `state.db-wal` yet is refused without creating
+    // `state.db-wal` or `state.db.client`.
+    let no_wal = dir.path().join("versioned-no-wal");
+    std::fs::create_dir_all(no_wal.join("state.db-versioned")).unwrap();
+    let no_wal_db = no_wal.join("state.db");
+    std::fs::write(&no_wal_db, b"").unwrap();
+    let no_wal_err = amphora::database::Database::open(&no_wal_db, until)
+        .err()
+        .expect("Database::open must refuse when state.db-versioned/ exists");
+    assert!(
+        matches!(no_wal_err, Refusal::Invalid { .. }),
+        "expected Refusal::Invalid, got {no_wal_err:?}"
+    );
+    assert!(
+        !no_wal.join("state.db-wal").exists(),
+        "refused Database::open must not create state.db-wal"
+    );
+    assert!(
+        !no_wal.join("state.db.client").exists(),
+        "refused Database::open must not create state.db.client"
+    );
+
+    // Reopen on Versioned and verify committed row is untouched.
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
+}
+
+fn folder_snapshot(folder: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let ft = entry.file_type().unwrap();
+        let content = if ft.is_dir() {
+            None
+        } else if ft.is_symlink() {
+            Some(
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            )
+        } else {
+            Some(std::fs::read(&path).unwrap())
+        };
+        entries.insert(entry.file_name().to_string_lossy().into_owned(), content);
+    }
+    entries
+}
+
+/// REV-CP25-FIX-2-R3-CLAUDE P2: every `Database::open_replicated*` entry point shares the single
+/// `<path>-versioned/` guard in `Database::owner`, returning `Refusal::Invalid` on a daemon-created
+/// versioned folder while leaving the folder byte-unchanged with no `raft.log`, `raft.log.client`,
+/// or `state.db.client`.
+#[test]
+fn database_open_replicated_refuses_versioned_owned_state_db_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("versioned-replicated-guard");
+    {
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let before_root = folder_snapshot(&data);
+    let before_ver = folder_snapshot(&data.join("state.db-versioned"));
+    assert!(!before_root.contains_key("raft.log"));
+    assert!(!before_root.contains_key("raft.log.client"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    let state_db = data.join("state.db");
+    let raft_log = data.join("raft.log");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let config = amphora_api::replication::ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: vec![],
+        bootstrap: None,
+    };
+
+    let check_refused = |name: &str, result: Result<amphora::database::Database, Refusal>| {
+        let err = result
+            .err()
+            .unwrap_or_else(|| panic!("{name} must refuse a Versioned-owned state.db"));
+        match &err {
+            Refusal::Invalid { what, why } => {
+                assert_eq!(what, "database storage", "{name}: unexpected what={what:?}");
+                assert!(
+                    why.to_lowercase().contains("versioned"),
+                    "{name}: refusal reason must mention versioned storage: why={why:?}"
+                );
+            }
+            other => panic!("{name}: expected Refusal::Invalid, got {other:?}"),
+        }
+    };
+
+    check_refused(
+        "open_replicated",
+        amphora::database::Database::open_replicated(&state_db, &raft_log, config.clone(), until),
+    );
+    check_refused(
+        "open_replicated_guarded",
+        amphora::database::Database::open_replicated_guarded(
+            &state_db,
+            &raft_log,
+            config.clone(),
+            amphora::database::Guards::new([7u8; 32], std::sync::Arc::new(())),
+            until,
+        ),
+    );
+    check_refused(
+        "open_replicated_with",
+        amphora::database::Database::open_replicated_with(
+            &state_db,
+            &raft_log,
+            config.clone(),
+            amphora_api::replication::Durability::Persisted,
+            until,
+        ),
+    );
+    check_refused(
+        "open_replicated_with_policy",
+        amphora::database::Database::open_replicated_with_policy(
+            &state_db,
+            &raft_log,
+            config,
+            amphora_api::replication::Durability::Persisted,
+            amphora_api::replication::QuorumPolicy::default(),
+            until,
+        ),
+    );
+
+    assert!(
+        !data.join("raft.log").exists(),
+        "refused open_replicated* must not create raft.log"
+    );
+    assert!(
+        !data.join("raft.log.client").exists(),
+        "refused open_replicated* must not create raft.log.client"
+    );
+    assert!(
+        !data.join("state.db.client").exists(),
+        "refused open_replicated* must not create state.db.client"
+    );
+    assert_eq!(
+        folder_snapshot(&data),
+        before_root,
+        "refused open_replicated* must leave data folder byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&data.join("state.db-versioned")),
+        before_ver,
+        "refused open_replicated* must leave state.db-versioned/ byte-unchanged"
+    );
+
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
+}
+
+/// REV-CP25-FIX-2-R4-CODEX P2: `EACCES` while probing `<path>-versioned` must fail closed across
+/// `Database::open`, `Database::open_replicated*`, `Daemon::start_versioned`, and `amphora sql`
+/// for both canonical and raw path spellings without mutating the data folder or creating Store
+/// sidecars (`raft.log`, `raft.log.client`, `state.db.client`).
+#[cfg(unix)]
+#[test]
+fn database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without_mutation() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("node");
+    let volume = dir.path().join("volume");
+    let payload = volume.join("payload");
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let marker = data.join("state.db-versioned");
+    symlink(&payload, &marker).unwrap();
+
+    {
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let before_root = folder_snapshot(&data);
+    let before_payload = folder_snapshot(&payload);
+    assert!(!before_root.contains_key("raft.log"));
+    assert!(!before_root.contains_key("raft.log.client"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    // Separate folder with a symlinked DB name pointing to a readable plain DB while the raw
+    // `<alias>-versioned` marker hits `EACCES`, covering the raw-path check independently.
+    let raw_dir = dir.path().join("raw-check");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    let target_db = raw_dir.join("target.db");
+    std::fs::write(&target_db, b"").unwrap();
+    let raw_alias_db = raw_dir.join("alias.db");
+    symlink(&target_db, &raw_alias_db).unwrap();
+    symlink(&payload, raw_dir.join("alias.db-versioned")).unwrap();
+    let before_raw = folder_snapshot(&raw_dir);
+
+    let state_db = data.join("state.db");
+    let raft_log = data.join("raft.log");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let config = amphora_api::replication::ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: vec![],
+        bootstrap: None,
+    };
+
+    {
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let meta_err = std::fs::metadata(&marker)
+            .expect_err("chmod 000 on symlink target parent must produce EACCES");
+        assert_eq!(meta_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let check_unavailable =
+            |name: &str, result: Result<amphora::database::Database, Refusal>| {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} must refuse on EACCES metadata error"));
+                assert!(
+                    matches!(err, Refusal::Unavailable(_)),
+                    "{name}: expected Refusal::Unavailable on metadata EACCES, got {err:?}"
+                );
+            };
+
+        check_unavailable(
+            "Database::open",
+            amphora::database::Database::open(&state_db, until),
+        );
+        check_unavailable(
+            "Database::open (raw spelling)",
+            amphora::database::Database::open(&raw_alias_db, until),
+        );
+        check_unavailable(
+            "Database::open_replicated",
+            amphora::database::Database::open_replicated(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_guarded",
+            amphora::database::Database::open_replicated_guarded(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                amphora::database::Guards::new([7u8; 32], std::sync::Arc::new(())),
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_with",
+            amphora::database::Database::open_replicated_with(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                amphora_api::replication::Durability::Persisted,
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_with_policy",
+            amphora::database::Database::open_replicated_with_policy(
+                &state_db,
+                &raft_log,
+                config,
+                amphora_api::replication::Durability::Persisted,
+                amphora_api::replication::QuorumPolicy::default(),
+                until,
+            ),
+        );
+
+        assert!(
+            Daemon::start_versioned(tcp_only_spec(&data)).is_err(),
+            "Daemon::start_versioned must fail closed on EACCES metadata error"
+        );
+
+        let sql_out = Command::new(amphora_bin())
+            .args([
+                "sql",
+                state_db.to_str().unwrap(),
+                "-c",
+                "SELECT id FROM owned",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !sql_out.status.success(),
+            "amphora sql must fail closed on EACCES metadata error"
+        );
+        let sql_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&sql_out.stdout),
+            String::from_utf8_lossy(&sql_out.stderr),
+        );
+        assert!(
+            !sql_text.contains("no such table"),
+            "amphora sql must refuse on storage metadata error, not fall through to legacy Store: {sql_text}"
+        );
+    }
+
+    assert!(!data.join("raft.log").exists());
+    assert!(!data.join("raft.log.client").exists());
+    assert!(!data.join("state.db.client").exists());
+    assert_eq!(
+        folder_snapshot(&data),
+        before_root,
+        "refused opens under EACCES must leave data folder byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&payload),
+        before_payload,
+        "refused opens under EACCES must leave versioned payload byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&raw_dir),
+        before_raw,
+        "refused raw-spelling open under EACCES must leave folder byte-unchanged"
+    );
+
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
 }

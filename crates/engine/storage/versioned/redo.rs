@@ -1666,10 +1666,13 @@ impl ParityHalves {
     }
 }
 
+/// Double-buffer epoch parity count (`0` and `1`) per [`AppendStripe`].
+const EPOCH_PARITIES: usize = 2;
+
 /// Cache-line-isolated double-buffered append stripe on a [`Lane`] eliminating cross-core mutex
 /// contention and tail-copy memmoves between concurrent writers and `amphora-vflush`.
 struct AppendStripe {
-    buckets: [ParityBucket; 2],
+    buckets: [ParityBucket; EPOCH_PARITIES],
 }
 
 impl AppendStripe {
@@ -2642,13 +2645,14 @@ impl Adaptive {
 /// switched-from turn holding only later records (a checkpoint refused after its switch) is
 /// passed over, so a seal pass ends on the active turn instead of draining nothing forever.
 fn turn_to_flush(lane: &Lane, current_turn: usize, ceiling: u64) -> Option<usize> {
+    let stripes = lane.stripes.get()?;
     let other = 1usize.saturating_sub(current_turn);
     let flagged = |b: &ParityBucket, t: usize| {
         b.has_pending
             .get(t)
             .is_some_and(|f| f.load(Ordering::Acquire))
     };
-    let buckets = || lane.stripes.iter().flat_map(|s| s.buckets.iter());
+    let buckets = || stripes.iter().flat_map(|s| s.buckets.iter());
     if !buckets().any(|b| flagged(b, other) || flagged(b, current_turn)) {
         return None;
     }
@@ -2672,11 +2676,12 @@ struct LaneEnds {
     sealed_through: u64,
 }
 
-/// A 128-byte-aligned redo lane with cache-line-sharded append stripes (preventing false sharing
-/// across both lane atomics and concurrent writers, `docs/design/engine.md §16.2, §16.4`).
+/// A 128-byte-aligned redo lane with lazily initialized cache-line-sharded append stripes
+/// (preventing false sharing across both lane atomics and concurrent writers without eager idle
+/// memory allocation, `docs/design/engine.md §16.2, §16.4`).
 #[repr(align(128))]
 struct Lane {
-    stripes: Box<[AppendStripe]>,
+    stripes: OnceLock<Box<[AppendStripe]>>,
     ends: Mutex<LaneEnds>,
     durable: AtomicU64,
     /// Held by [`Redo::cut`] across its truncation of the retired turn's file, taken after
@@ -2686,6 +2691,19 @@ struct Lane {
     /// `owed_cut[turn]`: a cut has emptied `turn`'s offsets and is still truncating its file; a
     /// flush writes nothing to that turn until `cutting` is free ([`Redo::await_cut`]).
     owed_cut: [AtomicBool; 2],
+}
+
+impl Lane {
+    #[inline]
+    fn stripes(&self) -> &[AppendStripe] {
+        self.stripes.get().map_or(&[], Box::as_ref)
+    }
+
+    #[inline]
+    fn stripes_or_init(&self, stripe_count: usize) -> &[AppendStripe] {
+        self.stripes
+            .get_or_init(|| (0..stripe_count).map(|_| AppendStripe::new()).collect())
+    }
 }
 
 /// Verified stack-framed `MAGIC_V2` append capability ([`Redo::ready_framed`],
@@ -2909,6 +2927,7 @@ impl Drop for SyncPool {
 /// The redo log over a disk's lanes (`docs/design/engine.md §16.2`).
 pub struct Redo {
     lanes: Vec<Lane>,
+    stripe_count: usize,
     /// The turn appends go to; switched by a checkpoint, under the clock's publish lock as appends.
     turn: CachePadded<AtomicUsize>,
     /// Active double-buffer parity (`0` or `1`) flipped exclusively under `publish_gate.write()`
@@ -3016,24 +3035,21 @@ impl Redo {
         Ok(Self {
             lanes: ends
                 .into_iter()
-                .map(|e| {
-                    let stripes: Box<[AppendStripe]> =
-                        (0..stripe_count).map(|_| AppendStripe::new()).collect();
-                    Lane {
-                        stripes,
-                        ends: Mutex::new(LaneEnds {
-                            offsets: e,
-                            scratch: Vec::new(),
-                            merge_entries: Vec::new(),
-                            reusable_stripes: Vec::with_capacity(stripe_count),
-                            sealed_through: 0,
-                        }),
-                        durable: AtomicU64::new(redo_durable),
-                        cutting: Mutex::new(()),
-                        owed_cut: [AtomicBool::new(false), AtomicBool::new(false)],
-                    }
+                .map(|e| Lane {
+                    stripes: OnceLock::new(),
+                    ends: Mutex::new(LaneEnds {
+                        offsets: e,
+                        scratch: Vec::new(),
+                        merge_entries: Vec::new(),
+                        reusable_stripes: Vec::new(),
+                        sealed_through: 0,
+                    }),
+                    durable: AtomicU64::new(redo_durable),
+                    cutting: Mutex::new(()),
+                    owed_cut: [AtomicBool::new(false), AtomicBool::new(false)],
                 })
                 .collect(),
+            stripe_count,
             turn: CachePadded(AtomicUsize::new(turn)),
             epoch_parity: CachePadded(AtomicUsize::new(0)),
             halves: [
@@ -3122,6 +3138,15 @@ impl Redo {
     /// Total lane slot capacity allocated for this redo log.
     pub fn lane_count(&self) -> usize {
         self.lanes.len()
+    }
+
+    /// Number of lanes whose append-stripe arrays have been initialized by at least one write.
+    #[cfg(test)]
+    fn allocated_stripe_lanes(&self) -> usize {
+        self.lanes
+            .iter()
+            .filter(|lane| lane.stripes.get().is_some())
+            .count()
     }
 
     /// Current active routing width for commit-timestamp lane routing (`1..=lane_count()`).
@@ -3399,7 +3424,7 @@ impl Redo {
     fn parity_buckets(&self, parity: usize) -> impl Iterator<Item = &ParityBucket> {
         self.lanes
             .iter()
-            .flat_map(|lane| lane.stripes.iter())
+            .flat_map(|lane| lane.stripes().iter())
             .filter_map(move |stripe| stripe.buckets.get(parity & 1))
     }
 
@@ -3472,6 +3497,7 @@ impl Redo {
         let n = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let logged = self.logged.get(turn).ok_or_else(missing)?;
         let target = self.get(lane.0)?;
+        let stripes = target.stripes_or_init(self.stripe_count);
         let stripe_idx = {
             static NEXT_REDO_STRIPE: AtomicUsize = AtomicUsize::new(0);
             std::thread_local! {
@@ -3487,14 +3513,14 @@ impl Redo {
                     id
                 }
             });
-            let stripe_len = target.stripes.len();
+            let stripe_len = stripes.len();
             if stripe_len.is_power_of_two() {
                 dense & stripe_len.saturating_sub(1)
             } else {
                 dense.checked_rem(stripe_len).unwrap_or(0)
             }
         };
-        let stripe = target.stripes.get(stripe_idx).ok_or_else(missing)?;
+        let stripe = stripes.get(stripe_idx).ok_or_else(missing)?;
         let bucket = stripe.buckets.get(parity & 1).ok_or_else(missing)?;
         let fold_delta = {
             let mut p = bucket.pending.lock();
@@ -3620,7 +3646,7 @@ impl Redo {
             .get(turn)
             .map_or(0, |n| n.load(Ordering::Acquire));
         for lane in &self.lanes {
-            for stripe in &lane.stripes {
+            for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     if let Some(u) = bucket.unreported_logged.get(turn) {
                         total = total.saturating_add(u.load(Ordering::Acquire));
@@ -3637,7 +3663,7 @@ impl Redo {
         if lane.durable.load(Ordering::Acquire) >= ts {
             return true;
         }
-        lane.stripes.iter().all(|s| {
+        lane.stripes().iter().all(|s| {
             s.buckets
                 .iter()
                 .all(|b| b.dirty_since_ts.load(Ordering::Acquire) > ts)
@@ -3988,7 +4014,7 @@ impl Redo {
                     lane.durable.fetch_max(d, Ordering::AcqRel);
                 }
                 let d = lane.durable.load(Ordering::Acquire);
-                for stripe in &lane.stripes {
+                for stripe in lane.stripes() {
                     for bucket in &stripe.buckets {
                         if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
                             let mut p = bucket.pending.lock();
@@ -4037,7 +4063,7 @@ impl Redo {
             let parity_order = [closed_parity, closed_parity ^ 1];
 
             for parity in parity_order {
-                for stripe in &lane.stripes {
+                for stripe in lane.stripes() {
                     let Some(bucket) = stripe.buckets.get(parity) else {
                         continue;
                     };
@@ -4213,7 +4239,7 @@ impl Redo {
                     } else {
                         st.clear_keep_cap();
                     }
-                    if ends.reusable_stripes.len() < lane.stripes.len() {
+                    if ends.reusable_stripes.len() < self.stripe_count {
                         ends.reusable_stripes.push(st);
                     }
                 }
@@ -4352,7 +4378,7 @@ impl Redo {
                 ticket.complete(records);
             }
             let d = lane.durable.load(Ordering::Acquire).max(through_t);
-            for stripe in &lane.stripes {
+            for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
                         let mut p = bucket.pending.lock();
@@ -4387,12 +4413,13 @@ impl Redo {
         // Each parity bucket of a stripe holds back its own bytes.
         let buckets = self
             .lanes
-            .iter()
-            .flat_map(|lane| lane.stripes.iter())
-            .map(|stripe| stripe.buckets.len())
-            .sum::<usize>()
+            .len()
+            .saturating_mul(self.stripe_count)
+            .saturating_mul(EPOCH_PARITIES)
             .max(1);
-        let per_bucket = checkpoint_threshold / u64::try_from(buckets).unwrap_or(u64::MAX);
+        let per_bucket = checkpoint_threshold
+            .checked_div(u64::try_from(buckets).unwrap_or(u64::MAX))
+            .unwrap_or(0);
         self.fold_bytes.store(per_bucket.max(1), Ordering::Relaxed);
     }
 
@@ -4421,7 +4448,7 @@ impl Redo {
             .load(Ordering::Acquire)
             .min(min_inflight.saturating_sub(1));
         for lane in &self.lanes {
-            for stripe in &lane.stripes {
+            for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     let ds = bucket.dirty_since_ts.load(Ordering::Acquire);
                     if ds <= prefix {
@@ -4488,7 +4515,7 @@ impl Redo {
         let other = 1usize.saturating_sub(turn);
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
-            for stripe in &lane.stripes {
+            for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     if let Some(unrep) = bucket.unreported_logged.get(turn) {
                         unrep.store(0, Ordering::Release);
@@ -4522,7 +4549,7 @@ impl Redo {
             }
             ends.scratch = Vec::new();
             let d = lane.durable.load(Ordering::Acquire).max(covered);
-            for stripe in &lane.stripes {
+            for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     let has_other = bucket
                         .has_pending
@@ -5297,7 +5324,7 @@ mod tests {
             .map(|i| {
                 let ends = redo.lanes[i].ends.lock();
                 let stripes: Vec<_> = redo.lanes[i]
-                    .stripes
+                    .stripes()
                     .iter()
                     .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
                     .collect();
@@ -5337,13 +5364,13 @@ mod tests {
         redo.append(LaneId(0), 4, &ops(4)).unwrap();
         let _l0_ends = redo.lanes[0].ends.lock();
         let _l0_stripes: Vec<_> = redo.lanes[0]
-            .stripes
+            .stripes()
             .iter()
             .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
         let _l2_ends = redo.lanes[2].ends.lock();
         let _l2_stripes: Vec<_> = redo.lanes[2]
-            .stripes
+            .stripes()
             .iter()
             .flat_map(|s| s.buckets.iter().map(|b| b.pending.lock()))
             .collect();
@@ -5490,7 +5517,7 @@ mod tests {
         // Hold EVERY stripe mutex on the active parity `p1`: flushing the closed epoch + seal at
         // `ts = 4` MUST NEVER touch `p1`'s mutexes (zero writer contention / zero tail copy).
         let active_locks: Vec<_> = redo.lanes[0]
-            .stripes
+            .stripes()
             .iter()
             .map(|s| s.buckets[p1].pending.lock())
             .collect();
@@ -5880,5 +5907,114 @@ mod tests {
         let replay = merge(read(&*disk).unwrap(), 2, 9).unwrap();
         assert_eq!(replay.newest, 9);
         assert!(replay.records.is_empty());
+    }
+
+    /// Do: open a fresh 8-lane `Redo` log and call `bound_logged_lag` before any write
+    /// (`BUG-CP25-3a`).
+    /// Expect: zero stripes and zero `reusable_stripes` capacity allocated on idle lanes, while
+    /// `fold_bytes` still divides by the full configured bucket count (`lanes * stripes * 2`).
+    #[test]
+    fn cp25_3a_lazy_reusable_stripes_and_bound_logged_lag_before_init() {
+        let redo = Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap();
+        assert_eq!(redo.allocated_stripe_lanes(), 0);
+        for lane in &redo.lanes {
+            assert_eq!(
+                lane.ends.lock().reusable_stripes.capacity(),
+                0,
+                "idle lane must not pre-allocate reusable_stripes capacity"
+            );
+        }
+        let threshold = 1_000_000u64;
+        redo.bound_logged_lag(threshold);
+        assert_eq!(
+            redo.allocated_stripe_lanes(),
+            0,
+            "bound_logged_lag must not allocate lane stripes"
+        );
+        let expected_buckets = (8 * contention_shard_count() * 2).max(1) as u64;
+        assert_eq!(
+            redo.fold_bytes.load(Ordering::Relaxed),
+            (threshold / expected_buckets).max(1)
+        );
+    }
+
+    /// Do: open a fresh 8-lane `Redo`, run idle durable/logged/sync_all/switch/cut, write one
+    /// lane, then race 16 threads on a `Barrier` into a previously uninitialized lane and replay
+    /// from disk (`BUG-CP25-3a`, `REV-CP25-FIX-2-CLAUDE` P5).
+    /// Expect: zero stripe arrays allocated during idle ops, exactly 1 lane allocated after
+    /// single-lane write or 16-thread concurrent first-write race, and all 16 commits replay.
+    #[test]
+    fn cp25_3a_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_race() {
+        {
+            let disk = Simulated::new(41, 8).unwrap();
+            let redo = Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap();
+            assert_eq!(redo.allocated_stripe_lanes(), 0);
+            assert_eq!(redo.durable(), 0);
+            assert_eq!(redo.logged(), 0);
+            redo.sync_all(&disk, 0).unwrap();
+            let switched = redo.switch(0).unwrap();
+            redo.cut(&disk, switched, 0).unwrap();
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                0,
+                "idle durable/logged/sync/switch/cut must not allocate lane stripes"
+            );
+
+            let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+            redo.append(lanes[3], 1, &ops(1)).unwrap();
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "writing lane 3 must initialize only lane 3"
+            );
+            redo.sync(&disk, lanes[3], 1).unwrap();
+            assert_eq!(redo.durable(), 1);
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "flushing lane 3 must leave all other 7 idle lanes unallocated"
+            );
+        }
+
+        {
+            const THREADS: usize = 16;
+            let disk = std::sync::Arc::new(Simulated::new(43, 8).unwrap());
+            let redo = std::sync::Arc::new(Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap());
+            assert_eq!(redo.allocated_stripe_lanes(), 0);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+            let target_lane = lanes[4];
+            let handles: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let redo = redo.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let ts = u64::try_from(i + 1).unwrap();
+                        let tag = u8::try_from(i + 1).unwrap();
+                        barrier.wait();
+                        redo.append(target_lane, ts, &ops(tag)).unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "16 concurrent first writers to lane 4 must initialize only lane 4"
+            );
+            redo.sync_all(&*disk, u64::try_from(THREADS).unwrap())
+                .unwrap();
+            assert_eq!(redo.durable(), u64::try_from(THREADS).unwrap());
+            assert_eq!(redo.allocated_stripe_lanes(), 1);
+
+            let replay = merge(read(&*disk).unwrap(), 8, 0).unwrap();
+            assert_eq!(replay.newest, u64::try_from(THREADS).unwrap());
+            let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+            let want_ts: Vec<u64> = (1..=u64::try_from(THREADS).unwrap()).collect();
+            assert_eq!(got_ts, want_ts);
+        }
     }
 }

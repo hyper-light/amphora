@@ -18,7 +18,7 @@
 //!
 //! `cargo run --release -p amphora --example sqlite_official_runner -- --amphora-bin <amphora>
 //! --data <empty folder> --transport tcp|uds|embedded --suite kvtest|threadtest3|speedtest1
-//! [--seed 20261204]
+//! [--sqlite-engine versioned|store] [--seed 20261204]
 //! [--kv-count N --kv-blob-bytes N --kv-ops N] [--threads N --thread-ops N --thread-rows N]
 //! [--script <speedtest1 statements, NUL-separated>]`
 #![cfg_attr(
@@ -51,7 +51,8 @@ use amphora_engine_parser::parser::Parser;
 use anyhow::{Context as _, anyhow, bail, ensure};
 use sha2::{Digest as _, Sha256};
 use wire::{
-    Client, Server, SplitMix64, Transport, json_string, keyset, rows_per_answer, statement,
+    Client, Server, SplitMix64, SqliteEngine, Transport, json_string, keyset, rows_per_answer,
+    statement,
 };
 
 /// kvtest's blob: this pattern repeated to its length (workload_runner.py's `payload_unit`).
@@ -198,6 +199,7 @@ struct KvTimes {
 
 fn kv_json(
     transport: &str,
+    engine: &str,
     kv: &Kv,
     plan: &KvPlan,
     times: &KvTimes,
@@ -205,7 +207,7 @@ fn kv_json(
     state: Sha256,
 ) -> String {
     format!(
-        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"transport\":\"{transport}\",\
+        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"engine\":\"{engine}\",\"transport\":\"{transport}\",\
          \"count\":{},\"blob_bytes\":{},\"read_ops\":{},\"durable_update_ops\":{},\
          \"load_ms\":{:.3},\"rand_read_ms\":{:.3},\"rand_read_ops_per_sec\":{:.2},\
          \"durable_upd_ms\":{:.3},\"durable_upd_ops_per_sec\":{:.2},\"read_digest\":\"{}\",\
@@ -362,6 +364,7 @@ fn kvtest_embedded(data: &Path, kv: &Kv) -> anyhow::Result<String> {
     );
     Ok(kv_json(
         "embedded",
+        SqliteEngine::Versioned.name(),
         kv,
         &plan,
         &KvTimes {
@@ -447,6 +450,7 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
     );
     Ok(kv_json(
         transport.name(),
+        server.engine().name(),
         kv,
         &plan,
         &KvTimes { load, read, update },
@@ -575,10 +579,11 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
     );
     let ops = usize::try_from(reads.saturating_add(writes)).context("op count")?;
     Ok(format!(
-        "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"transport\":\"{}\",\
+        "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"engine\":\"{}\",\"transport\":\"{}\",\
          \"threads\":{},\"ops_per_thread\":{},\"initial_rows\":{},\"reads\":{reads},\
          \"writes\":{writes},\"retries\":0,\"elapsed_s\":{:.4},\"ops_per_sec\":{:.2},\
          \"post_count\":{},\"post_sum\":{},\"state_digest\":\"{}\",\"errors\":0}}",
+        server.engine().name(),
         transport.name(),
         tt3.threads,
         tt3.ops,
@@ -795,10 +800,11 @@ fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::R
         );
     }
     Ok(format!(
-        "{{\"suite\":\"speedtest1_sql_replay\",\"target\":\"amphora\",\"transport\":\"{}\",\
+        "{{\"suite\":\"speedtest1_sql_replay\",\"target\":\"amphora\",\"engine\":\"{}\",\"transport\":\"{}\",\
          \"statements\":{},\"statements_ok\":{},\"statements_failed\":{},\
          \"statements_rolled_back\":{},\"split_transactions\":{},\"total_ms\":{:.3},\
          \"failed_statements\":[{failed}],\"errors\":[{kinds}]}}",
+        server.engine().name(),
         transport.name(),
         statements.len(),
         out.ok,
@@ -816,7 +822,47 @@ enum Suite {
     Speedtest1(PathBuf),
 }
 
-fn run(args: &[String]) -> anyhow::Result<String> {
+enum RunnerError {
+    Usage(anyhow::Error),
+    Runtime(anyhow::Error),
+}
+
+impl RunnerError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Usage(_) => ExitCode::from(2),
+            Self::Runtime(_) => ExitCode::from(1),
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Usage(err) | Self::Runtime(err) => err,
+        }
+    }
+}
+
+enum RunnerTarget {
+    EmbeddedKv {
+        data: PathBuf,
+        kv: Kv,
+    },
+    Wire {
+        amphora_bin: PathBuf,
+        data: PathBuf,
+        transport: Transport,
+        engine: SqliteEngine,
+        workload: WireWorkload,
+    },
+}
+
+enum WireWorkload {
+    Kvtest(Kv),
+    Threadtest3(Tt3),
+    Speedtest1(PathBuf),
+}
+
+fn parse_runner_args(args: &[String]) -> anyhow::Result<RunnerTarget> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -828,6 +874,7 @@ fn run(args: &[String]) -> anyhow::Result<String> {
                     | "--data"
                     | "--transport"
                     | "--suite"
+                    | "--sqlite-engine"
                     | "--seed"
                     | "--kv-count"
                     | "--kv-blob-bytes"
@@ -851,6 +898,12 @@ fn run(args: &[String]) -> anyhow::Result<String> {
             .copied()
             .ok_or_else(|| anyhow!("{name} is required"))
     };
+    let engine = SqliteEngine::parse(
+        flags
+            .get("--sqlite-engine")
+            .copied()
+            .unwrap_or(SqliteEngine::Versioned.name()),
+    )?;
     let seed: u64 = flags
         .get("--seed")
         .copied()
@@ -872,27 +925,70 @@ fn run(args: &[String]) -> anyhow::Result<String> {
         })
     };
     if get("--transport")? == "embedded" {
+        ensure!(
+            engine == SqliteEngine::Versioned,
+            "--transport embedded runs versioned storage only; --sqlite-engine {} is unsupported",
+            engine.name()
+        );
         return match suite {
-            Suite::Kvtest => kvtest_embedded(Path::new(get("--data")?), &kv()?),
+            Suite::Kvtest => Ok(RunnerTarget::EmbeddedKv {
+                data: PathBuf::from(get("--data")?),
+                kv: kv()?,
+            }),
             other => bail!("--transport embedded runs kvtest only; {other:?} runs over tcp or uds"),
         };
     }
     let transport = Transport::parse(get("--transport")?)?;
-    let server = Server::start(Path::new(get("--amphora-bin")?), Path::new(get("--data")?))?;
-    match suite {
-        Suite::Kvtest => kvtest(&server, transport, &kv()?),
-        Suite::Threadtest3 => threadtest3(
-            &server,
+    let amphora_bin = PathBuf::from(get("--amphora-bin")?);
+    let data = PathBuf::from(get("--data")?);
+    let workload = match suite {
+        Suite::Kvtest => WireWorkload::Kvtest(kv()?),
+        Suite::Threadtest3 => WireWorkload::Threadtest3(Tt3 {
+            threads: get("--threads")?.parse().context("--threads")?,
+            ops: get("--thread-ops")?.parse().context("--thread-ops")?,
+            rows: get("--thread-rows")?.parse().context("--thread-rows")?,
+            seed,
+        }),
+        Suite::Speedtest1(script) => WireWorkload::Speedtest1(script),
+    };
+    Ok(RunnerTarget::Wire {
+        amphora_bin,
+        data,
+        transport,
+        engine,
+        workload,
+    })
+}
+
+fn execute_runner(args: &[String]) -> Result<String, RunnerError> {
+    let target = parse_runner_args(args).map_err(RunnerError::Usage)?;
+    match target {
+        RunnerTarget::EmbeddedKv { data, kv } => {
+            kvtest_embedded(&data, &kv).map_err(RunnerError::Runtime)
+        }
+        RunnerTarget::Wire {
+            amphora_bin,
+            data,
             transport,
-            &Tt3 {
-                threads: get("--threads")?.parse().context("--threads")?,
-                ops: get("--thread-ops")?.parse().context("--thread-ops")?,
-                rows: get("--thread-rows")?.parse().context("--thread-rows")?,
-                seed,
-            },
-        ),
-        Suite::Speedtest1(script) => speedtest1(&server, transport, &script),
+            engine,
+            workload,
+        } => {
+            let server =
+                Server::start_with(&amphora_bin, &data, engine, transport == Transport::Uds)
+                    .map_err(RunnerError::Runtime)?;
+            let outcome = match workload {
+                WireWorkload::Kvtest(kv) => kvtest(&server, transport, &kv),
+                WireWorkload::Threadtest3(tt3) => threadtest3(&server, transport, &tt3),
+                WireWorkload::Speedtest1(script) => speedtest1(&server, transport, &script),
+            };
+            outcome.map_err(RunnerError::Runtime)
+        }
     }
+}
+
+#[cfg(test)]
+fn run(args: &[String]) -> anyhow::Result<String> {
+    execute_runner(args).map_err(RunnerError::into_anyhow)
 }
 
 pub fn main() -> ExitCode {
@@ -901,16 +997,18 @@ pub fn main() -> ExitCode {
         .map(|a| a.into_string().ok())
         .collect();
     let outcome = args
-        .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| run(&args));
+        .ok_or_else(|| RunnerError::Usage(anyhow!("an argument that isn't Unicode")))
+        .and_then(|args| execute_runner(&args));
     match outcome {
         Ok(line) => {
             let _ = writeln!(std::io::stdout().lock(), "{line}");
             ExitCode::SUCCESS
         }
-        Err(why) => {
+        Err(err) => {
+            let code = err.exit_code();
+            let why = err.into_anyhow();
             let _ = writeln!(std::io::stderr().lock(), "sqlite_official_runner: {why:#}");
-            ExitCode::from(1)
+            code
         }
     }
 }
@@ -968,6 +1066,220 @@ mod tests {
         }
         for sql in ["SELEC 1;", "-- only a comment", "SELECT 1; SELECT 2;"] {
             assert!(control(sql).is_err(), "{sql:?}");
+        }
+    }
+
+    /// BUG-CP25-2a / REV-CP25-FIX-2-CLAUDE P4/P5: `parse_args` stores `--sqlite-engine` directly
+    /// on `Config` (defaulting to `versioned`, preserving explicit `store`, and rejecting unknown
+    /// values), and JSONL lines record the active `"engine"` for run provenance.
+    #[test]
+    fn sqlite_engine_defaults_to_versioned_and_validates_explicit_values() {
+        let mk = |extra: &[&str]| {
+            let mut a = vec!["--amphora-bin", "a", "--data", "d", "--ops", "1"];
+            a.extend_from_slice(extra);
+            a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            wire::parse_args(&mk(&[])).unwrap().engine,
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            wire::parse_args(&mk(&["--sqlite-engine", "versioned"]))
+                .unwrap()
+                .engine,
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            wire::parse_args(&mk(&["--sqlite-engine", "store"]))
+                .unwrap()
+                .engine,
+            SqliteEngine::Store
+        );
+        assert!(wire::parse_args(&mk(&["--sqlite-engine", "bogus"])).is_err());
+
+        let ledger = wire::Ledger::default();
+        assert!(
+            wire::verify_json("live", SqliteEngine::Versioned, &ledger, &[])
+                .contains("\"engine\":\"versioned\"")
+        );
+        assert!(
+            wire::verify_json("live", SqliteEngine::Store, &ledger, &[])
+                .contains("\"engine\":\"store\"")
+        );
+    }
+
+    /// BUG-CP25-2b: OS `AF_UNIX` `sun_path` capacity is derived dynamically from `socket2` with
+    /// zero hardcoded magic numbers, and `Server::start_with` refuses over-long UDS paths before
+    /// spawning while naming both actual byte length and the OS limit.
+    #[test]
+    fn uds_sun_path_limit_is_derived_from_os_and_checked_before_spawn() {
+        let limit = wire::max_local_socket_path_bytes();
+        assert!(limit > 0);
+        let fits = "a".repeat(limit);
+        let too_long = "a".repeat(limit + 1);
+        assert!(socket2::SockAddr::unix(Path::new(&fits)).is_ok());
+        assert!(socket2::SockAddr::unix(Path::new(&too_long)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let pad_len = limit.saturating_add(16);
+        let deep = dir.path().join("x".repeat(pad_len));
+        let err = Server::start_with(
+            Path::new("nonexistent-amphora"),
+            &deep,
+            SqliteEngine::Versioned,
+            true,
+        )
+        .err()
+        .expect("over-long UDS path must be refused before spawn");
+        let msg = format!("{err:#}");
+        let expected_actual = deep
+            .join("amphora.sock")
+            .as_os_str()
+            .as_encoded_bytes()
+            .len();
+        assert!(
+            msg.contains(&expected_actual.to_string()) && msg.contains(&limit.to_string()),
+            "error must report actual ({expected_actual}) and OS limit ({limit}): {msg}"
+        );
+    }
+
+    /// BUG-CP25-2b / REV-CP25-FIX-2-CLAUDE P4: `read_log_tail` echoes startup logs in full when
+    /// within one stdlib `BufReader` buffer, bounds oversized logs to `log_tail_byte_cap()` on a
+    /// complete line boundary, and returns empty string if the file does not exist.
+    #[test]
+    fn read_log_tail_returns_bounded_trailing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(wire::read_log_tail(&dir.path().join("missing.log")), "");
+
+        let small_log = dir.path().join("small.log");
+        let small: String = (1..=5).map(|i| format!("line-{i:02}\n")).collect();
+        std::fs::write(&small_log, &small).unwrap();
+        assert_eq!(wire::read_log_tail(&small_log), small.trim_end());
+
+        let cap = wire::log_tail_byte_cap();
+        let big_log = dir.path().join("big.log");
+        let mut big = String::new();
+        let mut i = 1usize;
+        while big.len() <= cap * 2 {
+            let _ = writeln!(big, "startup-log-line-{i:05}");
+            i += 1;
+        }
+        let last_line = format!("startup-log-line-{:05}", i - 1);
+        std::fs::write(&big_log, &big).unwrap();
+        let tail = wire::read_log_tail(&big_log);
+        assert!(tail.len() <= cap, "tail {} > cap {cap}", tail.len());
+        let lines: Vec<&str> = tail.lines().collect();
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.starts_with("startup-log-line-")),
+            "truncated tail must align to a full line boundary: {:?}",
+            lines.first()
+        );
+        assert_eq!(lines.last().copied(), Some(last_line.as_str()));
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P4 (`embedded_engine.py`): `--transport embedded` validates
+    /// `--sqlite-engine` before creating any files/dirs, rejecting unknown engines and `store`
+    /// while accepting `versioned` (and default omitted flag).
+    #[test]
+    fn embedded_transport_validates_sqlite_engine_before_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_engine in ["store", "bogus"] {
+            let data = dir.path().join(bad_engine);
+            let args: Vec<String> = [
+                "--transport",
+                "embedded",
+                "--data",
+                data.to_str().unwrap(),
+                "--suite",
+                "kvtest",
+                "--sqlite-engine",
+                bad_engine,
+                "--kv-count",
+                "4",
+                "--kv-blob-bytes",
+                "8",
+                "--kv-ops",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let err = execute_runner(&args).err().unwrap_or_else(|| {
+                panic!("embedded transport must reject --sqlite-engine {bad_engine}")
+            });
+            assert_eq!(
+                err.exit_code(),
+                ExitCode::from(2),
+                "rejected --sqlite-engine {bad_engine} must exit with code 2"
+            );
+            assert!(
+                !data.exists(),
+                "rejected --sqlite-engine {bad_engine} must not create {}",
+                data.display()
+            );
+        }
+
+        let ok_data = dir.path().join("versioned");
+        let ok_args: Vec<String> = [
+            "--transport",
+            "embedded",
+            "--data",
+            ok_data.to_str().unwrap(),
+            "--suite",
+            "kvtest",
+            "--sqlite-engine",
+            "versioned",
+            "--kv-count",
+            "4",
+            "--kv-blob-bytes",
+            "8",
+            "--kv-ops",
+            "2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let line = run(&ok_args).unwrap();
+        assert!(line.contains("\"engine\":\"versioned\""), "{line}");
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P4 (`log_tail_boundary.py`): `read_log_tail` checks the byte
+    /// immediately preceding the retained `cap` window so a complete line landing exactly at the
+    /// `cap` boundary is preserved rather than discarded, while a genuinely partial first line is
+    /// still trimmed to the next newline.
+    #[test]
+    fn read_log_tail_preserves_complete_line_on_exact_cap_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = wire::log_tail_byte_cap();
+        let detail = "startup: cannot open the selected database";
+        let trailer = "driver context: ";
+        let mut suffix = format!("{detail}\n{trailer}");
+        let pad = cap - suffix.len() - 1;
+        suffix.extend(std::iter::repeat_n('x', pad));
+        suffix.push('\n');
+        assert_eq!(suffix.len(), cap);
+
+        for (name, prefix, expect_detail) in [
+            ("fits", "", true),
+            ("aligned-lf", "boot\n", true),
+            ("aligned-crlf", "boot\r\n", true),
+            ("mid-line-cut", "boot-partial-", false),
+        ] {
+            let log = dir.path().join(format!("{name}.log"));
+            std::fs::write(&log, format!("{prefix}{suffix}")).unwrap();
+            let tail = wire::read_log_tail(&log);
+            assert!(tail.len() <= cap, "{name}: tail {} > cap {cap}", tail.len());
+            assert_eq!(
+                tail.contains(detail),
+                expect_detail,
+                "{name}: detail presence mismatch in tail={tail:?}"
+            );
+            assert!(
+                tail.contains(trailer),
+                "{name}: trailer line must always be preserved"
+            );
         }
     }
 }

@@ -12,8 +12,10 @@
 //!   [`Database`] (Records, embedded `Database::open`, Raft replication). [`Daemon::start_versioned`]
 //!   opens a standalone node's on the versioned engine ([`SqliteVersionedDb`], `state.db` +
 //!   `state.db-versioned/`), one [`Session`] per `Q` connection on the shard that accepted it.
-//!   `amphora start` serves the store unless asked `--sqlite-engine versioned` (for a new folder)
-//!   or the folder's `state.db` is already on the versioned storage.
+//!   `amphora start` defaults fresh standalone folders to the versioned engine (`--sqlite-engine
+//!   versioned`) and reopens any folder already holding `state.db-versioned/` on it; replicated
+//!   Raft clusters (`--peers`) and existing store folders (`raft.log`, or `state.db` without
+//!   `state.db-versioned/`) use the store (`--sqlite-engine store` selects the store explicitly).
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
 //!   committer + coalescer stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
@@ -31,6 +33,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::SocketAddr;
 #[cfg(feature = "cli")]
 use std::net::ToSocketAddrs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -56,7 +59,11 @@ use hyper_tls::server::WebPkiClientVerifier;
 use hyper_tls::{RootCertStore, ServerConfig, ServerConnection};
 use sha2::Sha256;
 
-use crate::database::{AnswerMax, Database};
+use crate::database::{
+    AnswerMax, Database, VersionedDirState, probe_versioned_dir, versioned_dir_of,
+};
+#[cfg(feature = "cli")]
+use crate::database::{VersionedPathProbe, probe_versioned_paths, resolved_path};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
     InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
@@ -568,10 +575,41 @@ impl SessionGate {
 
 type DbJob = Box<dyn FnOnce() + Send>;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum PoolRefused {
+    #[error(transparent)]
+    Admission(#[from] Refused),
+    #[error("database worker thread unavailable ({kind})")]
+    WorkerUnavailable { kind: std::io::ErrorKind },
+}
+
+impl From<PoolRefused> for Refusal {
+    fn from(value: PoolRefused) -> Self {
+        match value {
+            PoolRefused::Admission(refused) => Self::from(refused),
+            PoolRefused::WorkerUnavailable { kind } => {
+                Self::Unavailable(format!("database worker thread unavailable ({kind})"))
+            }
+        }
+    }
+}
+
+fn spawn_db_worker(
+    spawn_idx: usize,
+    shared: Arc<(Mutex<DbPoolQueue>, Condvar)>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("amphora-db-worker-{spawn_idx}"))
+        .spawn(move || db_worker_loop(&shared))
+}
+
 struct DbPoolQueue {
     jobs: VecDeque<DbJob>,
     closed: bool,
     capacity: usize,
+    busy: usize,
+    spawned: usize,
+    max_workers: usize,
 }
 
 struct DbExecutorPool {
@@ -580,50 +618,131 @@ struct DbExecutorPool {
 }
 
 impl DbExecutorPool {
-    fn start(workers: usize, queue_capacity: usize) -> anyhow::Result<Arc<Self>> {
-        let count = workers.max(1);
+    /// Creates an on-demand bounded database worker pool (`0` OS threads at startup, spawning up
+    /// to `workers.max(1)` only when a job arrives with no idle worker available). Standalone
+    /// versioned nodes serve `Q` and PostgreSQL wire directly on their `hyper-rt` shards, so idle
+    /// and wire-serving standalone daemons allocate zero worker threads or stacks.
+    fn new(workers: usize, queue_capacity: usize) -> Arc<Self> {
+        let max_workers = workers.max(1);
         let queue = Arc::new((
             Mutex::new(DbPoolQueue {
                 jobs: VecDeque::new(),
                 closed: false,
-                capacity: queue_capacity.max(count),
+                capacity: queue_capacity.max(max_workers),
+                busy: 0,
+                spawned: 0,
+                max_workers,
             }),
             Condvar::new(),
         ));
-        let mut handles = Vec::with_capacity(count);
-        for idx in 0..count {
-            let shared = Arc::clone(&queue);
-            let handle = std::thread::Builder::new()
-                .name(format!("amphora-db-worker-{idx}"))
-                .spawn(move || db_worker_loop(&shared))
-                .with_context(|| format!("spawning amphora-db-worker-{idx}"))?;
-            handles.push(handle);
-        }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             queue,
-            workers: Mutex::new(handles),
-        }))
+            workers: Mutex::new(Vec::new()),
+        })
     }
 
-    fn run_async<T, F>(&self, work: F) -> Result<OneshotReceiver<T>, Refused>
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawned
+    }
+
+    fn run_async<T, F>(&self, work: F) -> Result<OneshotReceiver<T>, PoolRefused>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let (tx, rx) = oneshot::<T>().map_err(|_| Refused::Full { limit: 0 })?;
+        self.run_async_with(work, spawn_db_worker)
+    }
+
+    fn run_async_with<T, F, S>(&self, work: F, spawn: S) -> Result<OneshotReceiver<T>, PoolRefused>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        S: FnOnce(usize, Arc<(Mutex<DbPoolQueue>, Condvar)>) -> std::io::Result<JoinHandle<()>>,
+    {
+        let (tx, rx) =
+            oneshot::<T>().map_err(|_| PoolRefused::Admission(Refused::Full { limit: 0 }))?;
         let job: DbJob = Box::new(move || {
             let result = work();
             let _ = tx.send(result);
         });
         let (lock, cv) = &*self.queue;
+        {
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return Err(PoolRefused::Admission(Refused::ShuttingDown));
+            }
+            if guard.jobs.len() >= guard.capacity {
+                return Err(PoolRefused::Admission(Refused::Full {
+                    limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
+                }));
+            }
+            let available = guard.spawned.saturating_sub(guard.busy);
+            if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
+                guard.jobs.push_back(job);
+                cv.notify_one();
+                return Ok(rx);
+            }
+        }
+        // Slow path: acquire `workers` before `queue` (matching `stop_and_join` lock order) so
+        // shutdown cannot race with spawning a worker thread.
+        let mut handles = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawn_idx = {
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return Err(PoolRefused::Admission(Refused::ShuttingDown));
+            }
+            if guard.jobs.len() >= guard.capacity {
+                return Err(PoolRefused::Admission(Refused::Full {
+                    limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
+                }));
+            }
+            let available = guard.spawned.saturating_sub(guard.busy);
+            if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
+                guard.jobs.push_back(job);
+                cv.notify_one();
+                return Ok(rx);
+            }
+            guard.spawned
+        };
+        let spawned = spawn(spawn_idx, Arc::clone(&self.queue));
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.closed {
-            return Err(Refused::ShuttingDown);
+        match spawned {
+            Ok(handle) => {
+                handles.push(handle);
+                guard.spawned = guard.spawned.saturating_add(1);
+            }
+            Err(err) if guard.spawned == 0 => {
+                tracing::error!(
+                    target: TARGET,
+                    event = "db_worker_spawn_failed",
+                    spawned = 0usize,
+                    error_kind = ?err.kind(),
+                    error = %err,
+                    "failed to spawn initial database worker thread"
+                );
+                return Err(PoolRefused::WorkerUnavailable { kind: err.kind() });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "db_worker_spawn_failed",
+                    spawned = guard.spawned,
+                    max_workers = guard.max_workers,
+                    error_kind = ?err.kind(),
+                    error = %err,
+                    "failed to grow database worker pool; queuing on existing workers"
+                );
+            }
         }
         if guard.jobs.len() >= guard.capacity {
-            return Err(Refused::Full {
+            return Err(PoolRefused::Admission(Refused::Full {
                 limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
-            });
+            }));
         }
         guard.jobs.push_back(job);
         cv.notify_one();
@@ -631,14 +750,14 @@ impl DbExecutorPool {
     }
 
     fn stop_and_join(&self) {
-        {
-            let (lock, cv) = &*self.queue;
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.closed = true;
-            cv.notify_all();
-        }
         let handles: Vec<JoinHandle<()>> = {
             let mut list = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            {
+                let (lock, cv) = &*self.queue;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.closed = true;
+                cv.notify_all();
+            }
             std::mem::take(&mut *list)
         };
         for handle in handles {
@@ -655,11 +774,16 @@ impl Drop for DbExecutorPool {
 
 fn db_worker_loop(shared: &(Mutex<DbPoolQueue>, Condvar)) {
     let (lock, cv) = shared;
+    let mut ran_job = false;
     loop {
         let job = {
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if ran_job {
+                guard.busy = guard.busy.saturating_sub(1);
+            }
             loop {
                 if let Some(job) = guard.jobs.pop_front() {
+                    guard.busy = guard.busy.saturating_add(1);
                     break Some(job);
                 }
                 if guard.closed {
@@ -669,7 +793,16 @@ fn db_worker_loop(shared: &(Mutex<DbPoolQueue>, Condvar)) {
             }
         };
         match job {
-            Some(run) => run(),
+            Some(run) => {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                    tracing::error!(
+                        target: TARGET,
+                        event = "db_worker_job_panicked",
+                        "database worker job panicked; worker remains alive"
+                    );
+                }
+                ran_job = true;
+            }
             None => return,
         }
     }
@@ -1951,17 +2084,26 @@ fn count_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result
     let mut statement = conn
         .prepare(sql)
         .map_err(|e| anyhow!("refused read: {e}"))?;
-    let mut first = None;
+    let mut first: Option<anyhow::Result<i64>> = None;
     step_until(&mut statement, "read", until, |statement| {
-        if first.is_none() {
-            first = statement.row().and_then(|row| {
-                row.get_values()
-                    .next()
-                    .and_then(amphora_engine::Value::as_int)
-            });
-        }
+        let cell = statement.row().and_then(|row| row.get_values().next());
+        let parsed = match cell {
+            Some(value) => match value.as_int() {
+                Some(n) => Ok(n),
+                None => Err(anyhow!(
+                    "refused read: first column of first row is {:?}, expected integer",
+                    value.value_type()
+                )),
+            },
+            None => Err(anyhow!("refused read: first row has no columns")),
+        };
+        first = Some(parsed);
+        ControlFlow::Break(())
     })?;
-    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
+    match first {
+        Some(result) => result,
+        None => bail!("refused read: the query returned no rows"),
+    }
 }
 
 /// `sql`'s statements run as one transaction on a connection of their own, each stopped at
@@ -1993,7 +2135,12 @@ fn run_each(
         let Some(mut statement) = statement.map_err(|e| anyhow!("refused write: {e}"))? else {
             continue;
         };
-        step_until(&mut statement, "write", until, |_| {})?;
+        step_until(
+            &mut statement,
+            "write",
+            until,
+            |_| ControlFlow::Continue(()),
+        )?;
     }
     ensure!(
         Instant::now() < until,
@@ -2002,13 +2149,14 @@ fn run_each(
     Ok(())
 }
 
-/// Steps `statement` to its end, stopped at `until` to the nanosecond, `row` given each row it
-/// yields: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes `until`.
+/// Steps `statement` until `Done` or `row` returns [`ControlFlow::Break`], stopped at `until` to
+/// the nanosecond: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes
+/// `until`.
 fn step_until(
     statement: &mut amphora_engine::Statement,
     verb: &str,
     until: Instant,
-    mut row: impl FnMut(&amphora_engine::Statement),
+    mut row: impl FnMut(&amphora_engine::Statement) -> ControlFlow<()>,
 ) -> anyhow::Result<()> {
     let left = until
         .checked_duration_since(Instant::now())
@@ -2020,7 +2168,11 @@ fn step_until(
             .step()
             .map_err(|e| anyhow!("refused {verb}: {e}"))?
         {
-            amphora_engine::StepResult::Row => row(statement),
+            amphora_engine::StepResult::Row => {
+                if row(statement).is_break() {
+                    return Ok(());
+                }
+            }
             amphora_engine::StepResult::Done => return Ok(()),
             amphora_engine::StepResult::IO
             | amphora_engine::StepResult::Yield
@@ -2420,6 +2572,34 @@ fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<
     })
 }
 
+/// Flushes directory entries to durable storage on Unix; Windows NTFS journals directory metadata
+/// and rejects unprivileged `FlushFileBuffers` on directories.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("syncing directory {}", dir.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn versioned_dir_present(dir: &Path) -> anyhow::Result<bool> {
+    match probe_versioned_dir(dir)
+        .with_context(|| format!("checking versioned storage {}", dir.display()))?
+    {
+        VersionedDirState::Present => Ok(true),
+        VersionedDirState::Absent => Ok(false),
+        VersionedDirState::DanglingSymlink => {
+            bail!("versioned storage {} is a dangling symlink", dir.display())
+        }
+    }
+}
+
 /// Opens a standalone node's `state.db` on the versioned engine in the SQLite dialect.
 fn open_sqlite(
     spec: &ServerSpec,
@@ -2430,6 +2610,24 @@ fn open_sqlite(
         DaemonStartError::VersionedRequiresStandalone
     );
     let state_db = spec.data_dir.join("state.db");
+    let versioned_dir = versioned_dir_of(&state_db);
+    if !versioned_dir_present(&versioned_dir)? {
+        let raft_log = spec.data_dir.join("raft.log");
+        let has_state_db = state_db
+            .try_exists()
+            .with_context(|| format!("checking {}", state_db.display()))?;
+        let has_raft_log = raft_log
+            .try_exists()
+            .with_context(|| format!("checking {}", raft_log.display()))?;
+        ensure!(
+            !has_state_db && !has_raft_log,
+            "{} holds the store's state; versioned storage serves only a new folder or one already on versioned storage",
+            spec.data_dir.display()
+        );
+        std::fs::create_dir_all(&versioned_dir)
+            .with_context(|| format!("creating {}", versioned_dir.display()))?;
+        sync_dir(&spec.data_dir)?;
+    }
     let db = Arc::new(
         SqliteVersionedDb::open(&state_db, spec.memory())
             .with_context(|| format!("opening database {}", state_db.display()))?,
@@ -2589,7 +2787,7 @@ impl<S> Daemon<S> {
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
 
-        let pool = DbExecutorPool::start(shard_count, session_limit.saturating_mul(4))?;
+        let pool = DbExecutorPool::new(shard_count, session_limit.saturating_mul(4));
         let mut mock_nonce = [0u8; 32];
         getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
@@ -3349,21 +3547,22 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         };
     }
 
-    match SqliteEngine::for_folder(flag_value(rest, "--sqlite-engine")?, &data_dir)? {
+    let is_replicated = matches!(spec.cluster, ClusterMode::Replicated { .. });
+    match SqliteEngine::for_folder(
+        flag_value(rest, "--sqlite-engine")?,
+        &data_dir,
+        is_replicated,
+    )? {
         SqliteEngine::Store => serve_until_stopping(Daemon::start(spec)?, ready),
         SqliteEngine::Versioned => serve_until_stopping(Daemon::start_versioned(spec)?, ready),
     }
 }
 
-/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine store|versioned`,
-/// default `store`). A folder whose `state.db` is already on the versioned storage
-/// (`state.db-versioned/`) is served on it whatever is asked, and one holding the store's state (a
-/// Raft log, or a `state.db` with no versioned storage beside it) is never opened versioned: a file
-/// is read by the engine that wrote it.
-///
-/// The store stays the default because the versioned engine, measured over the wire (SQLITE-W2),
-/// answers a contended row's writers one flush apart: `tpcb` at scale 1 fell from 1,300-2,900 to
-/// about 195 transactions/s at 8-64 clients, every writer updating the one branch row.
+/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine versioned|store`,
+/// default `versioned` for fresh standalone folders). A folder whose `state.db` is already on the
+/// versioned storage (`state.db-versioned/`) is served on it whatever is asked; a replicated Raft
+/// node or a folder holding the store's state (a `raft.log`, or a `state.db` with no versioned
+/// storage beside it) uses the store so a file is always read by the engine that wrote it.
 #[cfg(feature = "cli")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqliteEngine {
@@ -3373,19 +3572,32 @@ enum SqliteEngine {
 
 #[cfg(feature = "cli")]
 impl SqliteEngine {
-    fn for_folder(asked: Option<&str>, data_dir: &Path) -> anyhow::Result<Self> {
+    fn for_folder(
+        asked: Option<&str>,
+        data_dir: &Path,
+        is_replicated: bool,
+    ) -> anyhow::Result<Self> {
         let state_db = data_dir.join("state.db");
-        let versioned = PathBuf::from(format!("{}-versioned", state_db.display())).is_dir();
-        let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
+        let raft_log = data_dir.join("raft.log");
+        let versioned = versioned_dir_present(&versioned_dir_of(&state_db))?;
+        let has_raft_log = raft_log
+            .try_exists()
+            .with_context(|| format!("checking {}", raft_log.display()))?;
+        let has_state_db = state_db
+            .try_exists()
+            .with_context(|| format!("checking {}", state_db.display()))?;
+        let store = has_raft_log || (has_state_db && !versioned);
         match asked {
             None | Some("store") if versioned => Ok(Self::Versioned),
-            None | Some("store") => Ok(Self::Store),
+            None if is_replicated || store => Ok(Self::Store),
+            None => Ok(Self::Versioned),
+            Some("store") => Ok(Self::Store),
             Some("versioned") if store => bail!(
                 "{} holds the store's state; --sqlite-engine versioned serves only a new folder or one already on the versioned storage",
                 data_dir.display()
             ),
             Some("versioned") => Ok(Self::Versioned),
-            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected store or versioned"),
+            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected versioned or store"),
         }
     }
 }
@@ -3926,13 +4138,22 @@ impl Embedded {
             ));
         }
         let target_path = Path::new(target);
-        let db_path = if target_path.is_dir() {
+        let target_is_dir = match std::fs::metadata(target_path) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(
+                    anyhow::Error::new(err).context(format!("checking {}", target_path.display()))
+                );
+            }
+        };
+        let db_path = if target_is_dir {
             target_path.join("state.db")
         } else {
             target_path.to_path_buf()
         };
-        let versioned = PathBuf::from(format!("{}-versioned", db_path.display()));
-        if !versioned.is_dir() {
+        let versioned = versioned_dir_of(&db_path);
+        if !versioned_dir_present(&versioned)? {
             return Ok(Self::Records(
                 Database::open(&db_path, until)
                     .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?,
@@ -4154,17 +4375,7 @@ mod pg_backup {
     }
 
     fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            File::open(dir)
-                .and_then(|d| d.sync_all())
-                .with_context(|| format!("syncing directory {}", dir.display()))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = dir;
-            Ok(())
-        }
+        super::sync_dir(dir)
     }
 
     fn encode_hex(bytes: &[u8]) -> String {
@@ -4734,19 +4945,24 @@ mod pg_backup {
     }
 
     pub(super) fn backup(
-        db_path: &Path,
+        file_db: &Path,
+        checkpoint_db: &Path,
         versioned_dir: &Path,
         archive_path: &Path,
     ) -> anyhow::Result<String> {
-        let db_meta = fs::symlink_metadata(db_path)
-            .with_context(|| format!("stat source database {}", db_path.display()))?;
+        let db_meta = fs::symlink_metadata(file_db)
+            .with_context(|| format!("stat source database {}", file_db.display()))?;
         ensure!(
             db_meta.file_type().is_file(),
             "source database {} is not a regular file",
-            db_path.display()
+            file_db.display()
         );
-        let ver_meta = fs::symlink_metadata(versioned_dir)
-            .with_context(|| format!("stat versioned directory {}", versioned_dir.display()))?;
+        let canonical_versioned = fs::canonicalize(versioned_dir).with_context(|| {
+            format!("resolving versioned directory {}", versioned_dir.display())
+        })?;
+        let ver_meta = fs::symlink_metadata(&canonical_versioned).with_context(|| {
+            format!("stat versioned directory {}", canonical_versioned.display())
+        })?;
         ensure!(
             ver_meta.file_type().is_dir(),
             "versioned storage {} is not a directory",
@@ -4755,20 +4971,20 @@ mod pg_backup {
 
         // 1. Replay pending redo, verify PG dialect, and checkpoint cleanly while respecting
         // the engine's exclusive file lock (refuses live running daemons immediately).
-        open_and_checkpoint_pg(db_path)?;
+        open_and_checkpoint_pg(checkpoint_db)?;
 
-        // 2. Hold the OS-compatible exclusive lock on `db_path` across the entire file copy,
-        // reading `db_path` directly through the locked handle (5-target safe, including Windows
+        // 2. Hold the OS-compatible exclusive lock on `file_db` across the entire file copy,
+        // reading `file_db` directly through the locked handle (5-target safe, including Windows
         // mandatory byte-range locks and Unix POSIX F_SETLK per-inode close semantics).
         let mut db_file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(db_path)
-            .with_context(|| format!("opening {} for locked backup", db_path.display()))?;
-        lock_db_file_exclusive(&db_file, db_path)?;
+            .open(file_db)
+            .with_context(|| format!("opening {} for locked backup", file_db.display()))?;
+        lock_db_file_exclusive(&db_file, file_db)?;
         db_file
             .seek(SeekFrom::Start(0))
-            .with_context(|| format!("seeking {}", db_path.display()))?;
+            .with_context(|| format!("seeking {}", file_db.display()))?;
 
         // 3. Prepare archive dir and stage all files + SHA-256 checksums before atomic commit.
         prepare_archive_dir(archive_path)?;
@@ -4797,27 +5013,35 @@ mod pg_backup {
                 sha256: main_sha,
             });
 
-            let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-            if let Ok(wal_meta) = fs::symlink_metadata(&wal_path)
-                && wal_meta.file_type().is_file()
-                && wal_meta.len() > 0
-            {
-                let (wal_bytes, wal_sha) =
-                    copy_and_hash_regular_file(&wal_path, &stage_dir.join(WAL_DB_NAME))?;
-                total_bytes = total_bytes
-                    .checked_add(wal_bytes)
-                    .ok_or_else(|| anyhow!("backup byte total overflow"))?;
-                entries.push(Entry {
-                    role: Role::Wal,
-                    name: WAL_DB_NAME.to_owned(),
-                    bytes: wal_bytes,
-                    sha256: wal_sha,
-                });
+            let wal_path = PathBuf::from(format!("{}-wal", checkpoint_db.display()));
+            match fs::metadata(&wal_path) {
+                Ok(wal_meta) if wal_meta.is_file() && wal_meta.len() > 0 => {
+                    let canonical_wal = fs::canonicalize(&wal_path)
+                        .with_context(|| format!("resolving WAL {}", wal_path.display()))?;
+                    let (wal_bytes, wal_sha) =
+                        copy_and_hash_regular_file(&canonical_wal, &stage_dir.join(WAL_DB_NAME))?;
+                    total_bytes = total_bytes
+                        .checked_add(wal_bytes)
+                        .ok_or_else(|| anyhow!("backup byte total overflow"))?;
+                    entries.push(Entry {
+                        role: Role::Wal,
+                        name: WAL_DB_NAME.to_owned(),
+                        bytes: wal_bytes,
+                        sha256: wal_sha,
+                    });
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(
+                        anyhow::Error::new(err).context(format!("stat WAL {}", wal_path.display()))
+                    );
+                }
             }
 
             let mut versioned_names = BTreeSet::new();
-            for entry in fs::read_dir(versioned_dir)
-                .with_context(|| format!("listing {}", versioned_dir.display()))?
+            for entry in fs::read_dir(&canonical_versioned)
+                .with_context(|| format!("listing {}", canonical_versioned.display()))?
             {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str()
@@ -4828,7 +5052,7 @@ mod pg_backup {
             }
             for name in versioned_names {
                 let (bytes, sha256) = copy_and_hash_regular_file(
-                    &versioned_dir.join(&name),
+                    &canonical_versioned.join(&name),
                     &stage_versioned.join(&name),
                 )?;
                 total_bytes = total_bytes
@@ -4908,7 +5132,7 @@ mod pg_backup {
         let _ = dest_path
             .to_str()
             .ok_or_else(|| anyhow!("non-UTF-8 restore destination path {}", dest_path.display()))?;
-        let dest_versioned = PathBuf::from(format!("{}-versioned", dest_path.display()));
+        let dest_versioned = super::versioned_dir_of(dest_path);
         let dest_wal = PathBuf::from(format!("{}-wal", dest_path.display()));
 
         // Pre-flight destination checks before touching disk.
@@ -4923,20 +5147,27 @@ mod pg_backup {
             dest_wal.display()
         );
         let mut remove_empty_dest_versioned = false;
-        if let Ok(meta) = fs::symlink_metadata(&dest_versioned) {
-            ensure!(
-                meta.file_type().is_dir(),
-                "{} exists and is not a directory",
-                dest_versioned.display()
-            );
-            let mut iter = fs::read_dir(&dest_versioned)
-                .with_context(|| format!("reading {}", dest_versioned.display()))?;
-            ensure!(
-                iter.next().is_none(),
-                "{} already exists and is non-empty: restore requires an absent or empty versioned directory",
-                dest_versioned.display()
-            );
-            remove_empty_dest_versioned = true;
+        match fs::symlink_metadata(&dest_versioned) {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_dir(),
+                    "{} exists and is not a directory",
+                    dest_versioned.display()
+                );
+                let mut iter = fs::read_dir(&dest_versioned)
+                    .with_context(|| format!("reading {}", dest_versioned.display()))?;
+                ensure!(
+                    iter.next().is_none(),
+                    "{} already exists and is non-empty: restore requires an absent or empty versioned directory",
+                    dest_versioned.display()
+                );
+                remove_empty_dest_versioned = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("checking {}", dest_versioned.display())));
+            }
         }
 
         // Read, bound, and validate manifest before staging any destination files.
@@ -5001,7 +5232,7 @@ mod pg_backup {
         let stage_dir = dest_parent.join(format!(".amphora-restore-{nonce}"));
         let stage_db = stage_dir.join("restored.db");
         let stage_wal = stage_dir.join("restored.db-wal");
-        let stage_versioned = stage_dir.join("restored.db-versioned");
+        let stage_versioned = super::versioned_dir_of(&stage_db);
 
         let outcome = (|| -> anyhow::Result<u64> {
             fs::create_dir_all(&stage_versioned)
@@ -5127,15 +5358,116 @@ mod pg_backup {
 }
 
 #[cfg(feature = "cli")]
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a == b
+}
+
+#[cfg(feature = "cli")]
+fn append_sibling_pg_notice(out: &mut String, raw_db_path: &Path, resolved_db_path: &Path) {
+    let raw_parent = pg_backup::parent_dir(raw_db_path);
+    let resolved_parent = pg_backup::parent_dir(resolved_db_path);
+    let mut parents = vec![raw_parent];
+    if !paths_refer_to_same_file(raw_parent, resolved_parent) {
+        parents.push(resolved_parent);
+    }
+    let mut noticed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for parent in parents {
+        let sibling_pg = parent.join("postgres.db");
+        if paths_refer_to_same_file(raw_db_path, &sibling_pg)
+            || paths_refer_to_same_file(resolved_db_path, &sibling_pg)
+        {
+            continue;
+        }
+        let sibling_pg_versioned = versioned_dir_of(&sibling_pg);
+        if noticed.iter().any(|(prev_pg, prev_ver)| {
+            paths_refer_to_same_file(prev_pg, &sibling_pg)
+                || paths_refer_to_same_file(prev_ver, &sibling_pg_versioned)
+        }) {
+            continue;
+        }
+        match probe_versioned_dir(&sibling_pg_versioned) {
+            Ok(VersionedDirState::Present) => {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
+                    "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
+                    raw_db_path.display(),
+                    sibling_pg.display(),
+                    sibling_pg.display(),
+                );
+                noticed.push((sibling_pg, sibling_pg_versioned));
+            }
+            Ok(VersionedDirState::Absent) => {}
+            Ok(VersionedDirState::DanglingSymlink) => {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
+                    "note: sibling PostgreSQL storage {} is a dangling symlink; verify whether {} must be backed up separately",
+                    sibling_pg_versioned.display(),
+                    sibling_pg.display(),
+                );
+                noticed.push((sibling_pg, sibling_pg_versioned));
+            }
+            Err(err) => {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
+                    "note: could not inspect sibling PostgreSQL storage {} ({err}); verify whether {} must be backed up separately",
+                    sibling_pg_versioned.display(),
+                    sibling_pg.display(),
+                );
+                noticed.push((sibling_pg, sibling_pg_versioned));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
 fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let [db_arg, archive_arg] = rest else {
         bail!("usage: amphora backup DB ARCHIVE_DIR");
     };
     let db_path = Path::new(db_arg);
     let archive_path = Path::new(archive_arg);
-    let versioned_dir = PathBuf::from(format!("{}-versioned", db_path.display()));
-    if versioned_dir.is_dir() {
-        return pg_backup::backup(db_path, &versioned_dir, archive_path);
+    let resolved = resolved_path(db_path)
+        .with_context(|| format!("resolving database path {}", db_path.display()))?;
+    match probe_versioned_paths(&resolved, db_path) {
+        VersionedPathProbe::Present {
+            db_path: checkpoint_db,
+            versioned_dir,
+        } => {
+            let mut out =
+                pg_backup::backup(&resolved, &checkpoint_db, &versioned_dir, archive_path)?;
+            append_sibling_pg_notice(&mut out, db_path, &resolved);
+            return Ok(out);
+        }
+        VersionedPathProbe::Ambiguous {
+            canonical_dir,
+            raw_dir,
+        } => {
+            bail!(
+                "ambiguous versioned storage for {}: both {} and {} exist as distinct directories; pass an unambiguous database path or remove the stale -versioned directory before backing up",
+                db_path.display(),
+                canonical_dir.display(),
+                raw_dir.display(),
+            );
+        }
+        VersionedPathProbe::DanglingSymlink { versioned_dir } => {
+            bail!(
+                "versioned storage {} is a dangling symlink",
+                versioned_dir.display()
+            );
+        }
+        VersionedPathProbe::Error { versioned_dir, err } => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "checking versioned storage {}",
+                versioned_dir.display()
+            )));
+        }
+        VersionedPathProbe::Absent => {}
     }
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
@@ -5184,18 +5516,7 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         "backup complete: archive={} through_second={second}\n",
         archive_path.display()
     );
-    let sibling_pg = pg_backup::parent_dir(db_path).join("postgres.db");
-    let sibling_pg_versioned = PathBuf::from(format!("{}-versioned", sibling_pg.display()));
-    if sibling_pg_versioned.is_dir() {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            out,
-            "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
-            db_path.display(),
-            sibling_pg.display(),
-            sibling_pg.display(),
-        );
-    }
+    append_sibling_pg_notice(&mut out, db_path, &resolved);
     Ok(out)
 }
 
@@ -5296,5 +5617,831 @@ mod control_tests {
             "{refused:#}"
         );
         assert_eq!(count_on(&db, "SELECT count(*) FROM big", far).unwrap(), 0);
+    }
+
+    /// BUG-CP25-2a: fresh standalone `amphora start` defaults to `Versioned`; replicated clusters,
+    /// legacy `raft.log`/`state.db` folders, and explicit `--sqlite-engine store` select `Store`;
+    /// existing `state.db-versioned/` folders stay `Versioned`; requesting `versioned` on a store
+    /// folder or passing an unknown engine name is refused.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sqlite_engine_defaults_fresh_standalone_to_versioned_and_preserves_store_and_replicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        assert_eq!(
+            SqliteEngine::for_folder(None, &fresh, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("versioned"), &fresh, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("store"), &fresh, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(None, &fresh, true).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("bogus"), &fresh, false).is_err());
+
+        let versioned = dir.path().join("versioned");
+        std::fs::create_dir_all(versioned.join("state.db-versioned")).unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &versioned, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("store"), &versioned, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+
+        let legacy_db = dir.path().join("legacy-db");
+        std::fs::create_dir_all(&legacy_db).unwrap();
+        std::fs::write(legacy_db.join("state.db"), b"").unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &legacy_db, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_db, false).is_err());
+
+        let legacy_raft = dir.path().join("legacy-raft");
+        std::fs::create_dir_all(&legacy_raft).unwrap();
+        std::fs::write(legacy_raft.join("raft.log"), b"").unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &legacy_raft, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_raft, false).is_err());
+    }
+
+    /// BUG-CP25-3a: `DbExecutorPool::new` spawns zero OS worker threads at startup, grows lazily
+    /// only when concurrent jobs exceed idle workers up to `max_workers`, and refuses work with
+    /// `Refused::ShuttingDown` after `stop_and_join`.
+    #[test]
+    fn db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand() {
+        let pool = DbExecutorPool::new(2, 16);
+        assert_eq!(pool.spawned_workers(), 0);
+
+        let mut rt = LocalRuntime::new(&runtime_config(1, 16).unwrap()).unwrap();
+        let mut rx0 = pool.run_async(|| 42u32).unwrap();
+        assert_eq!(rx0.blocking_recv().unwrap(), 42);
+        assert_eq!(pool.spawned_workers(), 1);
+
+        // Two concurrently blocked jobs prove a second worker spawns on demand while staying
+        // capped at `max_workers == 2` even when extra jobs queue behind them.
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let release = Arc::new(std::sync::Barrier::new(3));
+        let mut rxs = Vec::new();
+        for _ in 0..2 {
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            rxs.push(
+                pool.run_async(move || {
+                    e.wait();
+                    r.wait();
+                    1u32
+                })
+                .unwrap(),
+            );
+        }
+        entered.wait();
+        for _ in 0..2 {
+            rxs.push(pool.run_async(|| 1u32).unwrap());
+        }
+        let spawned_during_burst = pool.spawned_workers();
+        release.wait();
+        assert_eq!(spawned_during_burst, 2);
+
+        let sum: u32 = rt
+            .block_on(async move {
+                let mut total = 0u32;
+                for rx in rxs {
+                    total += rx.await.unwrap();
+                }
+                total
+            })
+            .unwrap();
+        assert_eq!(sum, 4);
+        assert_eq!(pool.spawned_workers(), 2);
+
+        pool.stop_and_join();
+        assert!(matches!(
+            pool.run_async(|| 0u32),
+            Err(PoolRefused::Admission(Refused::ShuttingDown))
+        ));
+    }
+
+    /// REV-CP25-FIX-2-R2-CLAUDE P4: OS thread-spawn failure returns a typed
+    /// `PoolRefused::WorkerUnavailable` carrying the `io::ErrorKind` when `spawned == 0` (never
+    /// `Refused::Full { limit: 0 }`), and falls back cleanly to queuing on existing workers when
+    /// `spawned > 0`.
+    #[test]
+    fn db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist() {
+        let pool = DbExecutorPool::new(2, 8);
+        let initial_err = pool
+            .run_async_with(
+                || 1u32,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "EAGAIN",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            initial_err,
+            PoolRefused::WorkerUnavailable {
+                kind: std::io::ErrorKind::WouldBlock
+            }
+        );
+        assert_eq!(pool.spawned_workers(), 0);
+        let api_refusal = Refusal::from(initial_err);
+        assert!(
+            matches!(api_refusal, Refusal::Unavailable(ref msg) if msg.contains("would block")),
+            "expected Unavailable carrying OS error kind, got {api_refusal:?}"
+        );
+
+        // With 1 live worker busy, a failed attempt to grow to 2 workers queues cleanly and
+        // completes once worker 0 becomes idle.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let e = Arc::clone(&entered);
+        let r = Arc::clone(&release);
+        let mut rx1 = pool
+            .run_async(move || {
+                e.wait();
+                r.wait();
+                10u32
+            })
+            .unwrap();
+        entered.wait();
+        let mut rx2 = pool
+            .run_async_with(
+                || 20u32,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "ENOMEM",
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(pool.spawned_workers(), 1);
+        release.wait();
+        assert_eq!(rx1.blocking_recv().unwrap(), 10);
+        assert_eq!(rx2.blocking_recv().unwrap(), 20);
+        assert_eq!(pool.spawned_workers(), 1);
+        pool.stop_and_join();
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P3: `count_on` evaluates strictly the first row and propagates
+    /// non-integer / `NULL` conversion errors instead of skipping to a later row.
+    #[test]
+    fn count_on_evaluates_strictly_first_row_and_propagates_non_integer_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteVersionedDb::open(&dir.path().join("count.db"), crate::memory::process())
+            .unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+
+        assert_eq!(count_on(&db, "SELECT 1", far).unwrap(), 1);
+        assert_eq!(
+            count_on(&db, "SELECT 5 UNION ALL SELECT 77", far).unwrap(),
+            5
+        );
+        assert!(
+            count_on(&db, "SELECT NULL", far).is_err(),
+            "NULL first row must fail"
+        );
+        assert!(
+            count_on(&db, "SELECT NULL UNION ALL SELECT 77", far).is_err(),
+            "NULL first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 'abc' UNION ALL SELECT 77", far).is_err(),
+            "text first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 1.5 UNION ALL SELECT 77", far).is_err(),
+            "float first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 1 WHERE 0", far).is_err(),
+            "zero rows must fail"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R2-CLAUDE P4: a panicking job in `DbExecutorPool` catches the unwind,
+    /// decrements `busy`, wakes its caller with a closed channel error, and keeps the worker alive
+    /// for subsequent jobs.
+    #[test]
+    fn db_executor_pool_survives_panicking_jobs_without_stranding_pool() {
+        let pool = DbExecutorPool::new(1, 8);
+        let recv_with_guard = |mut rx: OneshotReceiver<u32>, label: &str| {
+            let (tx, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(rx.blocking_recv());
+            });
+            done.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{label}: timed out waiting for worker pool"))
+        };
+
+        let rx1 = pool
+            .run_async(|| -> u32 { panic!("intentional panic 1") })
+            .unwrap();
+        assert!(
+            recv_with_guard(rx1, "panicking job 1").is_err(),
+            "panicking job 1 must return closed receiver error"
+        );
+
+        let rx2 = pool
+            .run_async(|| -> u32 { panic!("intentional panic 2") })
+            .unwrap();
+        assert!(
+            recv_with_guard(rx2, "panicking job 2").is_err(),
+            "panicking job 2 must still be executed and fail cleanly"
+        );
+
+        let rx3 = pool.run_async(|| 99u32).unwrap();
+        assert_eq!(
+            recv_with_guard(rx3, "healthy job after panics").unwrap(),
+            99
+        );
+        assert_eq!(pool.spawned_workers(), 1);
+        pool.stop_and_join();
+        assert_eq!(
+            pool.queue
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .busy,
+            0
+        );
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P2: backing up a Versioned `state.db` beside sibling
+    /// `postgres.db-versioned/` emits the sibling `postgres.db` notice, while backing up
+    /// `postgres.db` itself (or a `state.db` with no sibling `postgres.db-versioned/`) does not.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cli_backup_versioned_state_db_emits_sibling_postgres_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        {
+            let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
+            let far = Instant::now() + Duration::from_secs(60);
+            exec_on(
+                &db,
+                "CREATE TABLE r (id INTEGER PRIMARY KEY); INSERT INTO r VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        let pg_db = data.join("postgres.db");
+        {
+            let budget = crate::memory::process();
+            let pg = PgRuntime::open(&pg_db, &budget, 4, false).unwrap();
+            drop(pg);
+        }
+        assert!(data.join("state.db-versioned").is_dir());
+        assert!(data.join("postgres.db-versioned").is_dir());
+
+        let state_archive = dir.path().join("state-archive");
+        let out = cli_backup(&[
+            state_db.to_string_lossy().into_owned(),
+            state_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            out.contains("backup complete:") && out.contains("postgres.db"),
+            "Versioned state.db backup beside postgres.db-versioned must emit sibling notice: {out:?}"
+        );
+
+        let pg_archive = dir.path().join("pg-archive");
+        let pg_out = cli_backup(&[
+            pg_db.to_string_lossy().into_owned(),
+            pg_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            pg_out.contains("backup complete: kind=versioned-pg"),
+            "postgres.db backup must preserve versioned-pg summary: {pg_out:?}"
+        );
+        assert!(
+            !pg_out.contains("sibling versioned PostgreSQL database"),
+            "postgres.db backup must not warn about itself as a sibling: {pg_out:?}"
+        );
+
+        let solo_dir = dir.path().join("solo");
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        let solo_db = solo_dir.join("state.db");
+        drop(SqliteVersionedDb::open(&solo_db, crate::memory::process()).unwrap());
+        let solo_archive = dir.path().join("solo-archive");
+        let solo_out = cli_backup(&[
+            solo_db.to_string_lossy().into_owned(),
+            solo_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            !solo_out.contains("postgres.db"),
+            "state.db backup without sibling postgres.db-versioned must not emit notice: {solo_out:?}"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R4-CODEX P2: sibling `versioned_dir_of` metadata checks in `daemon.rs`
+    /// (`SqliteEngine::for_folder`, `cli_backup`) fail closed on `EACCES` instead of falling back
+    /// to legacy `Store`.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        let volume = dir.path().join("volume");
+        let payload = volume.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        let marker = versioned_dir_of(&state_db);
+        symlink(&payload, &marker).unwrap();
+        drop(SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap());
+
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(
+            SqliteEngine::for_folder(None, &data, false).is_err(),
+            "SqliteEngine::for_folder standalone must fail closed on EACCES"
+        );
+        assert!(
+            SqliteEngine::for_folder(None, &data, true).is_err(),
+            "SqliteEngine::for_folder replicated must fail closed on EACCES"
+        );
+        let archive = dir.path().join("archive");
+        assert!(
+            cli_backup(&[
+                state_db.to_string_lossy().into_owned(),
+                archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup must fail closed on EACCES instead of opening Store"
+        );
+        assert!(
+            !archive.exists(),
+            "failed cli_backup under EACCES must not create archive directory"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R5: `cli_backup` through a symlink alias probes both canonical and raw
+    /// `<path>-versioned` paths, routing healthy aliases to Versioned backup and failing closed
+    /// without mutating disk or creating an archive on `EACCES` or a dangling `-versioned` link.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        let far = Instant::now() + Duration::from_secs(60);
+        {
+            let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
+            exec_on(
+                &db,
+                "CREATE TABLE catalog (id INTEGER PRIMARY KEY); INSERT INTO catalog VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        let alias_db = data.join("current.db");
+        symlink("state.db", &alias_db).unwrap();
+
+        let healthy_archive = dir.path().join("healthy-archive");
+        let out = cli_backup(&[
+            alias_db.to_string_lossy().into_owned(),
+            healthy_archive.to_string_lossy().into_owned(),
+        ])
+        .expect("cli_backup through healthy symlink alias must use Versioned backup");
+        assert!(
+            out.contains("backup complete: kind=versioned-pg"),
+            "expected versioned backup summary, got: {out:?}"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "healthy symlink alias backup must not create a Store WAL sidecar"
+        );
+
+        let restored_db = dir.path().join("restored.db");
+        cli_restore(&[
+            healthy_archive.to_string_lossy().into_owned(),
+            restored_db.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let restored = SqliteVersionedDb::open(&restored_db, crate::memory::process()).unwrap();
+        assert_eq!(
+            count_on(&restored, "SELECT id FROM catalog", far).unwrap(),
+            17
+        );
+        drop(restored);
+
+        // Dangling raw `<alias>-versioned` fails closed even while canonical `-versioned` is healthy.
+        let alias_marker = versioned_dir_of(&alias_db);
+        symlink(dir.path().join("missing-target"), &alias_marker).unwrap();
+        let dangling_archive = dir.path().join("dangling-archive");
+        assert!(
+            cli_backup(&[
+                alias_db.to_string_lossy().into_owned(),
+                dangling_archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup must fail closed when raw <alias>-versioned is a dangling symlink"
+        );
+        assert!(
+            !dangling_archive.exists(),
+            "dangling raw marker must not create an archive directory"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "dangling raw marker must not create a Store WAL sidecar"
+        );
+        std::fs::remove_file(&alias_marker).unwrap();
+
+        // EACCES on canonical `state.db-versioned` fails closed through the symlink alias.
+        let volume = dir.path().join("volume");
+        std::fs::create_dir_all(&volume).unwrap();
+        let state_marker = versioned_dir_of(&state_db);
+        let payload = volume.join("payload");
+        std::fs::rename(&state_marker, &payload).unwrap();
+        symlink(&payload, &state_marker).unwrap();
+
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state_marker).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "test fixture requires non-root EACCES enforcement"
+        );
+
+        let snapshot_dir =
+            |dir_path: &Path| -> std::collections::BTreeMap<std::ffi::OsString, u64> {
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let len = std::fs::symlink_metadata(entry.path()).unwrap().len();
+                        (entry.file_name(), len)
+                    })
+                    .collect()
+            };
+        let before_eacces = snapshot_dir(&data);
+        let offline_archive = dir.path().join("offline-archive");
+        assert!(
+            cli_backup(&[
+                alias_db.to_string_lossy().into_owned(),
+                offline_archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup through symlink alias must fail closed on canonical EACCES"
+        );
+        assert!(
+            !offline_archive.exists(),
+            "failed cli_backup under EACCES must not create archive directory"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "failed cli_backup under EACCES must not create alias WAL sidecar"
+        );
+        assert_eq!(
+            snapshot_dir(&data),
+            before_eacces,
+            "failed cli_backup under EACCES must not mutate source directory"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R6 P2: `cli_backup` refuses distinct ambiguous canonical/raw `-versioned`
+    /// directories without mutating disk or creating an archive, while allowing two spellings that
+    /// resolve to the same physical `-versioned` directory.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn cli_backup_refuses_distinct_ambiguous_versioned_dirs_without_mutation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let disk = dir.path().join("disk");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+
+        let visible = node.join("state.db");
+        let physical = disk.join("data.db");
+        let raw_marker = versioned_dir_of(&visible);
+        let canonical_marker = versioned_dir_of(&physical);
+        let far = Instant::now() + Duration::from_secs(60);
+
+        {
+            let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
+            exec_on(
+                &db,
+                "CREATE TABLE catalog (id INTEGER PRIMARY KEY); INSERT INTO catalog VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        std::fs::rename(&visible, &physical).unwrap();
+        symlink(&physical, &visible).unwrap();
+
+        // 1. Stale-copy relocation: copy raw `-versioned` to canonical, then commit row 29 via raw.
+        std::fs::create_dir_all(&canonical_marker).unwrap();
+        for entry in std::fs::read_dir(&raw_marker).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), canonical_marker.join(entry.file_name())).unwrap();
+            }
+        }
+        {
+            let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
+            exec_on(&db, "INSERT INTO catalog VALUES (29);", far).unwrap();
+        }
+
+        let snapshot_dir =
+            |dir_path: &Path| -> std::collections::BTreeMap<std::ffi::OsString, u64> {
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let len = std::fs::symlink_metadata(entry.path()).unwrap().len();
+                        (entry.file_name(), len)
+                    })
+                    .collect()
+            };
+        let node_before = snapshot_dir(&node);
+        let disk_before = snapshot_dir(&disk);
+        let stale_archive = dir.path().join("stale-archive");
+        assert!(
+            cli_backup(&[
+                visible.to_string_lossy().into_owned(),
+                stale_archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup must refuse stale-copy ambiguous -versioned directories"
+        );
+        assert!(
+            !stale_archive.exists(),
+            "refused ambiguous backup must not create archive directory"
+        );
+        assert_eq!(
+            snapshot_dir(&node),
+            node_before,
+            "refused ambiguous backup must not mutate raw node directory"
+        );
+        assert_eq!(
+            snapshot_dir(&disk),
+            disk_before,
+            "refused ambiguous backup must not mutate canonical disk directory"
+        );
+
+        // 2. Replace canonical `-versioned` with a symlink to the same raw `-versioned` dir:
+        //    now both spellings resolve to the exact same directory and backup/restore succeeds.
+        std::fs::remove_dir_all(&canonical_marker).unwrap();
+        symlink(&raw_marker, &canonical_marker).unwrap();
+
+        let same_archive = dir.path().join("same-archive");
+        let out = cli_backup(&[
+            visible.to_string_lossy().into_owned(),
+            same_archive.to_string_lossy().into_owned(),
+        ])
+        .expect("cli_backup must succeed when canonical and raw -versioned point to the same dir");
+        assert!(
+            out.contains("backup complete: kind=versioned-pg"),
+            "expected versioned backup summary, got: {out:?}"
+        );
+
+        let restored_db = dir.path().join("restored-same.db");
+        cli_restore(&[
+            same_archive.to_string_lossy().into_owned(),
+            restored_db.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let restored = SqliteVersionedDb::open(&restored_db, crate::memory::process()).unwrap();
+        assert_eq!(
+            count_on(&restored, "SELECT SUM(id) FROM catalog", far).unwrap(),
+            17 + 29
+        );
+    }
+
+    /// REV-CP25-FIX-2-R6 P3 #1: `cli_backup` supports a readable symlink alias whose only
+    /// `-versioned` directory sits beside the raw alias spelling, restoring committed rows cleanly.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn cli_backup_raw_only_symlink_alias_backs_up_and_restores_payload() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let disk = dir.path().join("disk");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+
+        let visible = node.join("state.db");
+        let physical = disk.join("data.db");
+        let far = Instant::now() + Duration::from_secs(60);
+
+        {
+            let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
+            exec_on(
+                &db,
+                "CREATE TABLE catalog (id INTEGER PRIMARY KEY); INSERT INTO catalog VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        std::fs::rename(&visible, &physical).unwrap();
+        symlink(&physical, &visible).unwrap();
+        assert!(versioned_dir_of(&visible).is_dir());
+        assert!(!versioned_dir_of(&physical).exists());
+
+        // Commit a second row through the symlink alias to verify checkpointing flushes raw storage.
+        {
+            let db = SqliteVersionedDb::open(&visible, crate::memory::process()).unwrap();
+            exec_on(&db, "INSERT INTO catalog VALUES (29);", far).unwrap();
+        }
+
+        let archive = dir.path().join("raw-only-archive");
+        let out = cli_backup(&[
+            visible.to_string_lossy().into_owned(),
+            archive.to_string_lossy().into_owned(),
+        ])
+        .expect("cli_backup must support raw-only symlink alias");
+        assert!(
+            out.contains("backup complete: kind=versioned-pg"),
+            "expected versioned backup summary, got: {out:?}"
+        );
+        assert!(
+            !versioned_dir_of(&physical).exists(),
+            "raw-only backup must not create a canonical -versioned directory"
+        );
+
+        let restored_db = dir.path().join("restored-raw-only.db");
+        cli_restore(&[
+            archive.to_string_lossy().into_owned(),
+            restored_db.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let restored = SqliteVersionedDb::open(&restored_db, crate::memory::process()).unwrap();
+        assert_eq!(
+            count_on(&restored, "SELECT SUM(id) FROM catalog", far).unwrap(),
+            17 + 29
+        );
+    }
+
+    /// REV-CP25-FIX-2-R6 P3 #2: `append_sibling_pg_notice` inspects both raw and resolved parent
+    /// directories, warns when `postgres.db` remains in the original node folder after SQLite
+    /// relocation, deduplicates aliases pointing to the same `postgres.db`, and still warns on
+    /// two distinct `postgres.db` siblings without ever warning about itself.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn cli_backup_dual_parent_sibling_pg_notice_warns_and_deduplicates() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let node = root.join("node");
+        let disk = root.join("disk");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+
+        let state_db = node.join("state.db");
+        let node_pg = node.join("postgres.db");
+        let far = Instant::now() + Duration::from_secs(60);
+        {
+            let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
+            exec_on(
+                &db,
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY); INSERT INTO accounts VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        {
+            let budget = crate::memory::process();
+            drop(PgRuntime::open(&node_pg, &budget, 4, false).unwrap());
+        }
+
+        // Relocate state.db and its sidecars to disk/ and symlink from node/.
+        for name in [
+            "state.db",
+            "state.db-versioned",
+            "state.db-wal",
+            "state.db-wal2",
+        ] {
+            let src = node.join(name);
+            if src.exists() {
+                let dst = disk.join(name);
+                std::fs::rename(&src, &dst).unwrap();
+                symlink(&dst, &src).unwrap();
+            }
+        }
+
+        // 1. Relocated SQLite still warns about node/postgres.db left behind.
+        let archive1 = dir.path().join("archive-relocated");
+        let out1 = cli_backup(&[
+            state_db.to_string_lossy().into_owned(),
+            archive1.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            out1.matches("sibling versioned PostgreSQL database")
+                .count(),
+            1,
+            "expected exactly one sibling postgres.db notice: {out1:?}"
+        );
+        assert!(
+            out1.contains(&node_pg.to_string_lossy().into_owned()),
+            "expected notice to name node/postgres.db: {out1:?}"
+        );
+
+        // 2. Aliasing disk/postgres.db -> node/postgres.db deduplicates to a single notice.
+        let disk_pg = disk.join("postgres.db");
+        let disk_pg_ver = versioned_dir_of(&disk_pg);
+        symlink(&node_pg, &disk_pg).unwrap();
+        symlink(versioned_dir_of(&node_pg), &disk_pg_ver).unwrap();
+
+        let archive2 = dir.path().join("archive-dedup");
+        let out2 = cli_backup(&[
+            state_db.to_string_lossy().into_owned(),
+            archive2.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            out2.matches("sibling versioned PostgreSQL database")
+                .count(),
+            1,
+            "aliased sibling postgres.db across raw and resolved parents must deduplicate: {out2:?}"
+        );
+
+        // 3. Two distinct postgres.db databases (one in node/, one in disk/) emit two notices.
+        std::fs::remove_file(&disk_pg).unwrap();
+        std::fs::remove_file(&disk_pg_ver).unwrap();
+        {
+            let budget = crate::memory::process();
+            drop(PgRuntime::open(&disk_pg, &budget, 4, false).unwrap());
+        }
+
+        let archive3 = dir.path().join("archive-two-distinct");
+        let out3 = cli_backup(&[
+            state_db.to_string_lossy().into_owned(),
+            archive3.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            out3.matches("sibling versioned PostgreSQL database")
+                .count(),
+            2,
+            "two distinct sibling postgres.db files must emit two notices: {out3:?}"
+        );
+        assert!(out3.contains(&node_pg.to_string_lossy().into_owned()));
+        assert!(out3.contains(&disk_pg.to_string_lossy().into_owned()));
+
+        // 4. Backing up an alias to node/postgres.db placed inside disk/ does not warn about
+        //    node/postgres.db (itself), while still warning about the distinct disk/postgres.db.
+        let pg_alias_in_disk = disk.join("pg-alias.db");
+        symlink(&node_pg, &pg_alias_in_disk).unwrap();
+        let archive4 = dir.path().join("archive-pg-alias");
+        let out4 = cli_backup(&[
+            pg_alias_in_disk.to_string_lossy().into_owned(),
+            archive4.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            out4.matches("sibling versioned PostgreSQL database")
+                .count(),
+            1,
+            "backing up pg alias must exclude itself and only warn about distinct sibling: {out4:?}"
+        );
+        assert!(out4.contains(&disk_pg.to_string_lossy().into_owned()));
+        assert!(!out4.contains(&format!(
+            "sibling versioned PostgreSQL database {}",
+            node_pg.display()
+        )));
     }
 }

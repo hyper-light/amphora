@@ -24,7 +24,8 @@ use amphora::database::AnswerBytes as _;
 use amphora::serve::Table;
 use amphora_api::Value;
 use wire::{
-    Client, Config, Mismatch, RunSpec, Scale, Server, Stop, Transport, Workload, statement,
+    Client, Config, Mismatch, RunSpec, Scale, Server, SqliteEngine, Stop, Transport, Workload,
+    statement,
 };
 
 const OPS: u64 = 20;
@@ -58,6 +59,7 @@ fn every_workload_over_tcp_and_uds_keeps_every_acknowledged_write_across_a_kill(
     let config = Config {
         amphora_bin: amphora_bin(),
         data: data.clone(),
+        engine: SqliteEngine::Versioned,
         clients: clients.to_vec(),
         scale: Scale::new(1).unwrap(),
         stop: Stop::Ops(OPS),
@@ -86,7 +88,15 @@ fn every_workload_over_tcp_and_uds_keeps_every_acknowledged_write_across_a_kill(
     assert!(report.passed());
 
     let text = String::from_utf8(jsonl).unwrap();
+    assert!(
+        data.join("state.db-versioned").is_dir(),
+        "default amphora start must serve Versioned (state.db-versioned/)"
+    );
     assert_eq!(text.lines().count(), report.runs.len() + 2);
+    assert!(
+        text.lines().all(|l| l.contains("\"engine\":\"versioned\"")),
+        "every JSONL line must carry run-provenance engine field: {text}"
+    );
     let checks: Vec<&str> = text
         .lines()
         .filter(|l| l.contains("\"bench\":\"sqlite_wire_verify\""))

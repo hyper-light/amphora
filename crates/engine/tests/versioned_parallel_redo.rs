@@ -851,3 +851,112 @@ fn w4_c2a_prefix_power_cut_and_eight_writer_concurrent_stress() {
         );
     }
 }
+
+/// Do: open a fresh 8-lane `Redo` log, run idle read/flush/switch/cut operations, write to one
+/// lane, then race 16 threads on a `Barrier` into a previously uninitialized lane and replay from
+/// disk; also run a 16-writer cold-open `Database` power-cut reopen (`BUG-CP25-3a`, `T-T1.3.1`).
+/// Expect: cold-open idle flush/cut/switch succeeds, untouched lanes hold zero records on disk,
+/// and concurrent first-write initialization loses zero commits across exact checksum/prefix
+/// replay and power-cut recovery (internal lane-allocation counts are verified in `redo::tests`).
+#[test]
+fn cp25_3a_redo_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_race() {
+    // Part A: cold-open idle durable, logged, sync, switch, cut, then single-lane write and sync.
+    {
+        let disk = Simulated::new(41, 8).unwrap();
+        let redo = Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap();
+        assert_eq!(redo.durable(), 0);
+        assert_eq!(redo.logged(), 0);
+        redo.sync_all(&disk, 0).unwrap();
+        let switched = redo.switch(0).unwrap();
+        redo.cut(&disk, switched, 0).unwrap();
+
+        let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+        push_ops(&redo, lanes[3], 1, &[put_op(b"solo", b"v1")]).unwrap();
+        redo.sync(&disk, lanes[3], 1).unwrap();
+        assert_eq!(redo.durable(), 1);
+        assert_eq!(held_timestamps(&disk, 3, 1), vec![1]);
+    }
+
+    // Part B: 16 threads racing on first write to the exact same previously uninitialized lane.
+    {
+        const THREADS: usize = 16;
+        let disk = Arc::new(Simulated::new(43, 8).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap());
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+        let target_lane = lanes[4];
+        let handles: Vec<_> = (0..THREADS)
+            .map(|i| {
+                let redo = redo.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let ts = u64::try_from(i + 1).unwrap();
+                    let key = format!("race-k-{i:02}").into_bytes();
+                    let val = format!("race-v-{i:02}").into_bytes();
+                    barrier.wait();
+                    push_ops(&redo, target_lane, ts, &[put_op(&key, &val)]).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        redo.sync_all(&*disk, u64::try_from(THREADS).unwrap())
+            .unwrap();
+        assert_eq!(redo.durable(), u64::try_from(THREADS).unwrap());
+
+        let replay = redo::merge(redo::read(&*disk).unwrap(), 8, 0).unwrap();
+        assert_eq!(replay.newest, u64::try_from(THREADS).unwrap());
+        let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+        let want_ts: Vec<u64> = (1..=u64::try_from(THREADS).unwrap()).collect();
+        assert_eq!(got_ts, want_ts);
+        assert_eq!(held_timestamps(&*disk, 4, 0), want_ts);
+        for other in (0..8).filter(|&l| l != 4) {
+            assert!(
+                held_timestamps(&*disk, other, 0).is_empty(),
+                "untouched lane {other} must hold zero records"
+            );
+        }
+    }
+
+    // Part C: 16 concurrent writers racing on a cold-open 8-lane Database + power-cut reopen.
+    {
+        const THREADS: usize = 16;
+        const ROWS_PER_THREAD: usize = 16;
+        let disk = Arc::new(Simulated::new(47, 8).unwrap());
+        let db = Arc::new(Database::open(disk.clone(), 256, 1, cmp).unwrap());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let acked = Arc::new(Mutex::new(BTreeMap::<Vec<u8>, Vec<u8>>::new()));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let db = db.clone();
+                let barrier = barrier.clone();
+                let acked = acked.clone();
+                std::thread::spawn(move || {
+                    let mut d = Descender::new();
+                    barrier.wait();
+                    for r in 0..ROWS_PER_THREAD {
+                        let key = format!("db-t{t:02}-r{r:02}").into_bytes();
+                        let val = format!("val-{t:02}-{r:02}").into_bytes();
+                        let mut tx = db.begin().unwrap();
+                        db.put(&mut d, &mut tx, 0, &key, &val).unwrap();
+                        let (ts, _) = db.commit_routed(tx, &mut d, true).unwrap();
+                        assert!(db.durable() >= ts);
+                        acked.lock().unwrap().insert(key, val);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let expected_total = u64::try_from(THREADS * ROWS_PER_THREAD).unwrap();
+        assert_eq!(db.durable(), expected_total);
+        drop(db);
+        disk.power_cut().unwrap();
+        let reopened = Database::open(disk, 256, 1, cmp).unwrap();
+        assert_eq!(reopened.durable(), expected_total);
+        assert_eq!(read_all_rows(&reopened, 0), *acked.lock().unwrap());
+    }
+}
