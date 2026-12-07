@@ -291,9 +291,10 @@ pub struct Session {
     open: Option<Open>,
     /// What runs its statements: none refuses each with `0A000`.
     statements: Option<Box<dyn Statements>>,
-    /// The last step began while the session skipped to Sync: it ran nothing, and the
-    /// ErrorResponse that began the skip answered its cycle, so what it wrote (the ReadyForQuery of
-    /// the Sync that ends the skip) waits on no commit ([`Session::fence`]).
+    /// The last step began while the session skipped to Sync, or resumed a wait
+    /// [`Session::refuse_held`] had ended: it ran nothing, and the ErrorResponse that refused the
+    /// cycle answered it, so what it wrote (the ReadyForQuery of the Sync that ends the skip, or
+    /// nothing) waits on no commit ([`Session::fence`]).
     skipped: bool,
 }
 
@@ -1419,7 +1420,6 @@ impl Session {
 
     /// Goes on with the Query or the Execute a row-lock wait stopped.
     pub fn resume(&mut self, out: &mut Vec<u8>) -> Result<Step, PgError> {
-        self.skipped = false;
         let phase = std::mem::replace(&mut self.phase, Phase::Closed);
         let Phase::Ready {
             startup,
@@ -1427,12 +1427,15 @@ impl Session {
             activity: Activity::Waiting(origin),
         } = phase
         else {
+            // [`Session::refuse_held`] already ended the wait and answered its cycle.
+            self.skipped = true;
             self.phase = phase;
             return Ok(Step {
                 consumed: 0,
                 next: Next::Continue,
             });
         };
+        self.skipped = false;
         let flow = match &mut self.statements {
             Some(statements) => statements.resume(out)?,
             None => Flow::Done,
@@ -1498,7 +1501,10 @@ impl Session {
     /// Sync is still to come, are refused so, and the messages up to that Sync are skipped, so a
     /// client that sent Flush reads the ErrorResponse. A COPY FROM STDIN whose CopyInResponse is
     /// dropped ends: a Query's with ReadyForQuery, an Execute's skipping to the Sync
-    /// (`protocol.sgml`, "COPY Operations").
+    /// (`protocol.sgml`, "COPY Operations"). So does a statement a row-lock wait stopped, a Sync's
+    /// as a Query's and a Flush's as an Execute's, here rather than when it is resumed, so its
+    /// cycle is refused once; one stopped inside the block the last ReadyForQuery held reported
+    /// is that block's statement, so its refusal, not that cycle's, ends it.
     pub fn refuse_held(&mut self, out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
         let held = std::mem::take(out);
         let mut frames = Vec::new();
@@ -1519,6 +1525,19 @@ impl Session {
         let unsynced = last_ready.map_or(!frames.is_empty(), |last| {
             last.saturating_add(1) < frames.len()
         });
+        let ends_in_block = !unsynced
+            && last_ready
+                .and_then(|last| frames.get(last))
+                .and_then(|m| m.last())
+                == Some(&b'T');
+        let waiting_in_block = ends_in_block
+            && matches!(
+                self.phase,
+                Phase::Ready {
+                    activity: Activity::Waiting(_),
+                    ..
+                }
+            );
         let mut cycle_start = out.len();
         let mut dropped = false;
         for (index, message) in frames.iter().enumerate() {
@@ -1539,7 +1558,7 @@ impl Session {
                 out.truncate(cycle_start);
             }
             let held_status = message.last().copied().unwrap_or(b'I');
-            let status = if Some(index) == last_ready && !unsynced && held_status == b'T' {
+            let status = if Some(index) == last_ready && ends_in_block && !waiting_in_block {
                 self.refuse_statement(error, out)?;
                 self.tx_status()
             } else {
@@ -1553,24 +1572,30 @@ impl Session {
             dropped = false;
             cycle_start = out.len();
         }
-        if unsynced || last_ready.is_none() {
+        if unsynced || last_ready.is_none() || waiting_in_block {
             if !dropped {
                 out.truncate(cycle_start);
             }
             self.refuse_statement(error, out)?;
-            let copy_query = match &mut self.phase {
+            let ends_cycle = match &mut self.phase {
                 Phase::Ready {
                     skip_to_sync,
                     activity,
                     ..
-                } => match activity {
-                    Activity::CopyIn { extended } => {
-                        let query = !*extended;
+                } => match *activity {
+                    Activity::CopyIn { extended: true }
+                    | Activity::Waiting(Origin::Execute | Origin::Flush) => {
                         *activity = Activity::Idle;
-                        *skip_to_sync = !query;
-                        query
+                        *skip_to_sync = true;
+                        false
                     }
-                    Activity::Idle | Activity::Waiting(_) | Activity::Committing(_) => {
+                    Activity::CopyIn { extended: false }
+                    | Activity::Waiting(Origin::Query | Origin::Sync) => {
+                        *activity = Activity::Idle;
+                        *skip_to_sync = false;
+                        true
+                    }
+                    Activity::Idle | Activity::Committing(_) => {
                         *skip_to_sync |= unsynced;
                         false
                     }
@@ -1580,7 +1605,7 @@ impl Session {
                 | Phase::SaslFinal { .. }
                 | Phase::Closed => false,
             };
-            if copy_query {
+            if ends_cycle {
                 ready_for_query(out, self.tx_status())?;
             }
         }

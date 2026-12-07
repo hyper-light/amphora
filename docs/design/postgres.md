@@ -1160,11 +1160,18 @@ the BindComplete, rows and CommandComplete an Execute wrote before the Sync that
 every answer after it stay in the output until the commit is durable, so no answer leaves before one
 asked earlier, and none acknowledges (BindComplete, CommandComplete, rows, ReadyForQuery) or refuses
 on the strength of a commit that a crash could still lose. When the session has read all it was
-sent (`Next::Need`, or a Flush), the listener writes what may leave and waits once, on the
-storage's flusher (`Statements::poll_durable`, through `Storage::register_durable_waker`, which
-wakes the flusher if it sleeps), for the first fence; one flush makes every commit of the pipeline
-durable, and its answers leave in one write. Durability is learned only from `poll_durable`, never
-assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll_durable`,
+sent (`Next::Need`, or a Flush), when its output reaches `PQ_SEND_BUFFER_SIZE`, when its client
+closes its side, and before a statement waits for a row another open transaction holds
+(`Next::Wait`, section 8), the listener writes what may leave and waits once, on the storage's
+flusher (`Statements::poll_durable`, through `Storage::register_durable_waker`, which wakes the
+flusher if it sleeps), for the first fence (`listener.rs`, `send`); one flush makes every commit of
+the pipeline durable, and its answers leave in one write. A row lock is held for as long as its
+holder likes while a flush already asked for ends on its own, so what was answered before a
+statement that waits leaves while the holder is still open. Before a statement waits for its own
+off-thread commit (`Next::WaitCommit`, the off-thread path under Scope, which ends without the
+client), nothing leaves, so a burst of autocommit writes leaves in at most two writes
+(docs/design/daemon.md, "One write per burst"). Durability is learned only from `poll_durable`,
+never assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll_durable`,
 `bind_execute` or `copy`, so a wrapper such as the daemon's `ObservedStatements` (`amphora start
 --pg`) forwards each or does not compile, and the daemon holds a session's in-flight place
 (`Lifecycle`) until the session is idle and no commit its answers depend on still waits on the
@@ -1199,7 +1206,12 @@ Sync]`, `[Parse, Bind, Describe, Sync]`) or a Flush sent it (a Parse and Flush),
 answers its first message, the ParseComplete, CloseComplete or description held dropped with the
 rest (`[Parse, Sync]` is answered ErrorResponse, ReadyForQuery), so no message is answered twice. A COPY FROM STDIN whose CopyInResponse was held ends with the
 refusal: a Query's then answers ReadyForQuery, an Execute's skips to its Sync, and the session
-leaves COPY either way (`protocol.sgml`, "COPY Operations"). That Sync is answered
+leaves COPY either way (`protocol.sgml`, "COPY Operations"). So does a statement a row-lock wait
+stopped when answers of its cycle were held, or when it began inside the transaction block the last
+held ReadyForQuery reported: a Query's or a Sync's then answers ReadyForQuery, an Execute's or a
+Flush's skips to its Sync, and the wait ends there, so its cycle is refused once and never resumed
+to answer nothing; inside the block, that cycle is refused as the others are and the statement's
+own refusal fails the block. That Sync is answered
 ReadyForQuery alone, as 19 answers the Sync that ends `ignore_till_sync` (REL_19_0 `postgres.c:440-443`,
 `:4839`, `:5054-5065`): a step begun while the session skips to Sync (a skipped message, the input
 running out, the Sync that ends the skip) runs nothing, and unless it commits it waits on no commit
@@ -1225,13 +1237,25 @@ it and sent by Flush refused with no row and skipped to its Sync; no `T` after a
 Sync, with and without Describes; a Parse and Flush; a pipelined Query's COPY FROM STDIN, the
 session answering the next Query) and `session.rs`
 `a_refusal_of_held_answers_answers_each_message_once`. `listener.rs`
-`a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle`, and `tests/daemon_lifecycle.rs`
+`a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle`, `tests/postgres_listener.rs`
+`t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open` (an UPDATE
+pipelined before one that waits on another session's open transaction is answered before that
+transaction commits), `t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once`,
+`t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once` and
+`t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush`
+(a statement waiting on a row lock behind a commit the disk refuses answered by one ErrorResponse
+while the holder is open, a Query's with ReadyForQuery, an Execute's at its Flush and then skipped
+to its Sync), and `tests/daemon_lifecycle.rs`
 `an_acknowledged_pg_commit_survives_an_abrupt_kill_of_the_daemon` (`amphora start --pg`: a Query's
-and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`).
+and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`) and
+`a_pipelined_burst_is_answered_in_order_in_at_most_two_writes` (64 prepared INSERTs sent in one
+write over TLS, answered in order in at most two).
 
 **What would falsify it.** An acknowledgement read by a client for a commit absent after a crash
-(the reopen tests); a pipeline whose commits take one flush each (the flush count above); or an
-answer that leaves before one asked earlier (the in-order assertions).
+(the reopen tests); a pipeline whose commits take one flush each (the flush count above); an
+answer that leaves before one asked earlier (the in-order assertions); an answer written before a
+row-lock wait that the client reads only once the lock's holder ends; or a statement waiting on a
+row lock behind a commit the disk refuses that is answered twice or never (T-PG.14.3).
 
 ## 13. A prepared point SELECT answers from the engine's borrow of its row
 

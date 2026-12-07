@@ -23,13 +23,14 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use amphora::memory::{Budget, Reading, Readings, Use};
 use amphora::postgres::execute::Database;
 use amphora::postgres::listener::{Listener, StoredRoles};
 use amphora::postgres::scram;
 use hmac::{Hmac, Mac};
-use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
+use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::tcp::{Ipv4Addr, TcpListener, TcpStream};
 use sha2::{Digest, Sha256};
 
@@ -700,6 +701,56 @@ fn t_pg_14_3_a_waiting_session_holds_no_other_and_is_answered_when_its_holder_co
     });
 }
 
+/// T-PG.14.3: over sockets, a write sent in one burst with a statement that then waits for a row
+/// another session's open transaction changed is answered while that transaction is still open,
+/// once its own commit is durable, and the statement that waited is answered when the holder
+/// commits (REV-W4-A1-R2-GEMINI attack1). Were the first answer held behind the wait, this test
+/// would read nothing until a commit it never sends.
+#[test]
+fn t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut holder = Client::connect(addr).await;
+        holder.log_in().await;
+        let mut waiter = Client::connect(addr).await;
+        waiter.log_in().await;
+        for sql in [
+            "create table t(a int not null, b int)",
+            "insert into t(a, b) values (1, 10)",
+            "insert into t(a, b) values (2, 20)",
+            "begin",
+            "update t set b = b + 1 where a = 2",
+        ] {
+            let answer = holder.query(sql).await;
+            assert_eq!(answer[0].0, b'C', "{sql}: {answer:?}");
+        }
+        let mut burst = Vec::new();
+        for sql in [
+            "update t set b = b + 1 where a = 1",
+            "update t set b = b + 100 where a = 2",
+        ] {
+            let mut body = sql.as_bytes().to_vec();
+            body.push(0);
+            burst.extend_from_slice(&frontend(b'Q', &body));
+        }
+        waiter.send(&burst).await;
+        assert_eq!(
+            waiter.recv().await,
+            Some((b'C', b"UPDATE 1\0".to_vec())),
+            "the write before the wait is answered while the holder is open"
+        );
+        assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
+        let answer = holder.query("commit").await;
+        assert_eq!(answer[0], (b'C', b"COMMIT\0".to_vec()));
+        assert_eq!(waiter.recv().await, Some((b'C', b"UPDATE 1\0".to_vec())));
+        assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
+        let answer = holder.query("select b from t where a = 1").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x0211".to_vec()));
+        let answer = holder.query("select b from t where a = 2").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x03121".to_vec()));
+    });
+}
+
 /// T-PG.15.3: over sockets, the two deadlines end a wait by themselves: of two sessions that wait for
 /// each other, the one whose `deadlock_timeout` passes is refused `40P01` and the other, whose own
 /// is far off, is answered; and a wait longer than its `lock_timeout` is refused `55P03`.
@@ -899,5 +950,744 @@ fn t_pg_10_3_prepared_statements_are_charged_to_the_budget() {
         for tag in *b"31Z" {
             assert_eq!(client.recv().await.unwrap().0, tag);
         }
+    });
+}
+
+/// A listener on a database of `dir`'s whose sessions are charged to `budget`.
+fn listener_charged_to(dir: &tempfile::TempDir, budget: &Arc<Budget>, max: usize) -> Listener {
+    listener_in(dir.path(), budget, max)
+}
+
+/// A listener on a database in `dir` whose sessions are charged to `budget`.
+fn listener_in(dir: &std::path::Path, budget: &Arc<Budget>, max: usize) -> Listener {
+    let path = dir.join("postgres.db");
+    Listener::new(
+        stored_roles(),
+        Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap(),
+        Arc::clone(budget),
+        max,
+    )
+    .unwrap()
+}
+
+/// Waits until the sessions hold exactly `bytes`: the fact a server on other threads reaches.
+fn until_held(budget: &Budget, bytes: u64) {
+    let guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while budget.held(Use::Sessions) != bytes {
+        assert!(
+            std::time::Instant::now() < guard,
+            "the sessions hold {} bytes, not {bytes}",
+            budget.held(Use::Sessions)
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Waits until the sessions hold something below one receive buffer (8192 bytes): one session
+/// admitted and waiting with no frame begun. What they hold then.
+fn until_one_waits(budget: &Budget, before: u64) -> u64 {
+    let guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let held = budget.held(Use::Sessions);
+        if held > before && held - before < 8192 {
+            return held - before;
+        }
+        assert!(std::time::Instant::now() < guard, "no session was admitted");
+        std::thread::yield_now();
+    }
+}
+
+/// T-PG.2.2, AC-T1.1.1 (docs/design/daemon.md section 1): `amphora postgres` serves on every shard
+/// of one runtime, and `max_connections` holds for the process, not for a shard. Do: serve on 4
+/// shards with `max_connections` 16, log 16 clients in in turn, each answering `select 1`, then
+/// send a 17th's startup packet. Expect: the 16 are open on more than one shard, and the 17th,
+/// whichever shard has it, is refused 53300.
+#[test]
+fn t_pg_2_2_all_core_sessions_spread_over_shards_and_max_connections_holds_for_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Runtime::start(&RuntimeConfig {
+        shards: 4,
+        ..config()
+    })
+    .unwrap();
+    let serving = Rc::new(
+        Arc::new(listener(&dir, u64::MAX, 16))
+            .serve_all(&server, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 64)
+            .unwrap(),
+    );
+    let addr = serving.local_addr();
+    let seen = Rc::clone(&serving);
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async move {
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            let mut client = Client::connect(addr).await;
+            client.log_in().await;
+            assert_eq!(refused_with(&client.query("select 1").await), None);
+            clients.push(client);
+        }
+        let open = seen.open();
+        assert!(
+            open.iter().filter(|(_, n)| *n > 0).count() > 1,
+            "16 sessions open on one shard: {open:?}"
+        );
+        let mut past = Client::connect(addr).await;
+        past.send(&startup_packet()).await;
+        let (tag, body) = past.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53300".to_owned())));
+        assert_eq!(past.recv().await, None);
+        drop(clients);
+    })
+    .unwrap();
+    drop(serving);
+    server.shutdown().unwrap();
+}
+
+/// T-PG.2.2 (docs/design/daemon.md section 1): a connection takes its place among
+/// `max_connections` when it is accepted, before it authenticates, on whichever shard it is
+/// handed to, as a PostgreSQL backend does. Do: serve on 4 shards with `max_connections` 2; open
+/// two connections that send nothing; send a third's startup packet; close one of the two; log a
+/// fourth in. Expect: the third is refused 53300; the fourth logs in once the closed one's place
+/// is given back.
+#[test]
+fn t_pg_2_2_connections_yet_to_authenticate_hold_their_places_on_every_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(u64::MAX)));
+    let server = Runtime::start(&RuntimeConfig {
+        shards: 4,
+        ..config()
+    })
+    .unwrap();
+    let serving = Arc::new(listener_charged_to(&dir, &budget, 2))
+        .serve_all(&server, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 64)
+        .unwrap();
+    let addr = serving.local_addr();
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async move {
+        let first = Client::connect(addr).await;
+        let one = until_one_waits(&budget, 0);
+        let second = Client::connect(addr).await;
+        until_held(&budget, 2 * one);
+        let mut third = Client::connect(addr).await;
+        third.send(&startup_packet()).await;
+        let (tag, body) = third.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53300".to_owned())));
+        assert_eq!(third.recv().await, None);
+        drop(first);
+        until_held(&budget, one);
+        let mut fourth = Client::connect(addr).await;
+        fourth.log_in().await;
+        assert_eq!(refused_with(&fourth.query("select 1").await), None);
+        drop((second, fourth));
+    })
+    .unwrap();
+    drop(serving);
+    server.shutdown().unwrap();
+}
+
+/// AC-MB.1.2, T-PG.2.3 (docs/design/daemon.md section 3; REV-W4-A1-GEMINI P3 #5): a session
+/// waiting for its client holds no receive buffer, however large its last burst or frame was. Do:
+/// log in and answer `select 1`, note what the sessions hold, then three times run a 64-query burst
+/// sent in one write and a 12 KiB statement. Expect: what they hold after `select 1` is less than
+/// one receive buffer (8192 bytes), and idle after each round they hold exactly that again.
+#[test]
+fn t_pg_2_3_a_warmed_session_holds_no_receive_room_once_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(1 << 26)));
+    let listener = listener_charged_to(&dir, &budget, 4);
+    run(listener, move |addr| async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        assert_eq!(refused_with(&client.query("select 1").await), None);
+        let alone = budget.held(Use::Sessions);
+        assert!(alone < 8192, "an idle session holds {alone} bytes");
+        let burst: Vec<u8> = (0..64)
+            .flat_map(|_| frontend(b'Q', b"select 1\0"))
+            .collect();
+        let large = format!("select '{}'", "x".repeat(12 * 1024));
+        for round in 0..3 {
+            client.send(&burst).await;
+            for _ in 0..64 {
+                loop {
+                    let (tag, _) = client.recv().await.unwrap();
+                    assert_ne!(tag, b'E', "round {round}");
+                    if tag == b'Z' {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(refused_with(&client.query(&large).await), None);
+            let idle = budget.held(Use::Sessions);
+            assert_eq!(
+                idle, alone,
+                "round {round}: idle held {idle}, alone {alone}"
+            );
+        }
+    });
+}
+
+/// A budget whose limit the test moves while sessions run.
+struct Movable(Arc<std::sync::atomic::AtomicU64>);
+
+impl Readings for Movable {
+    fn read(&self) -> Reading {
+        Reading {
+            limit: Some(self.0.load(std::sync::atomic::Ordering::Acquire)),
+            resident: None,
+        }
+    }
+}
+
+/// T-PG.2.3, AC-MB.1.2 (REV-W4-A1-GEMINI P1 #4: a frame split across reads asked for twice its
+/// room). Do: serve on another runtime; log in, answer `select 1` and let the session go idle;
+/// leave the sessions 12 KiB more than they hold; send the 5-byte header of a 14-byte `select 1`,
+/// wait until the session has taken its read's charge, then send the other 9 bytes. Expect: the
+/// query answered, no 53200, and the session idle again holding what it held before.
+#[test]
+fn t_pg_2_3_a_query_split_across_reads_is_answered_within_one_receive_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let budget = Budget::new(Box::new(Movable(Arc::clone(&limit))));
+    let server = Runtime::start(&RuntimeConfig {
+        shards: 2,
+        ..config()
+    })
+    .unwrap();
+    let serving = Arc::new(listener_charged_to(&dir, &budget, 4))
+        .serve_all(&server, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 16)
+        .unwrap();
+    let addr = serving.local_addr();
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        assert_eq!(refused_with(&client.query("select 1").await), None);
+        let alone = until_one_waits(&budget, 0);
+        limit.store(alone + 12 * 1024, std::sync::atomic::Ordering::Release);
+        let query = frontend(b'Q', b"select 1\0");
+        assert_eq!(query.len(), 14);
+        client.send(&query[..5]).await;
+        until_held(&budget, alone + 8192);
+        client.send(&query[5..]).await;
+        let mut answer = Vec::new();
+        loop {
+            let message = client.recv().await.unwrap();
+            let ended = message.0 == b'Z';
+            answer.push(message);
+            if ended {
+                break;
+            }
+        }
+        assert_eq!(refused_with(&answer), None, "{answer:?}");
+        until_held(&budget, alone);
+    })
+    .unwrap();
+    drop(serving);
+    server.shutdown().unwrap();
+}
+
+/// AC-T1.1.1, T-PG.2.3 (REV-W4-A1-GEMINI P1 #3; CLAUDE.md section 3): a client that sends a
+/// statement and closes its side still reads the answer. Do: log in, send an INSERT and shut the
+/// write side at once; read to the end. Expect: CommandComplete `INSERT 0 1` and ReadyForQuery,
+/// then the server's close; another session reads the row.
+#[test]
+fn t_pg_2_3_a_client_that_closes_its_side_after_a_statement_reads_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut setup = Client::connect(addr).await;
+        setup.log_in().await;
+        assert_eq!(
+            refused_with(&setup.query("create table hc(v int not null)").await),
+            None
+        );
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        client
+            .send(&frontend(b'Q', b"insert into hc(v) values (7)\0"))
+            .await;
+        client
+            .stream
+            .shutdown(hyper_rt::tcp::Shutdown::Write)
+            .unwrap();
+        assert_eq!(client.recv().await, Some((b'C', b"INSERT 0 1\0".to_vec())));
+        assert_eq!(client.recv().await, Some((b'Z', b"I".to_vec())));
+        assert_eq!(client.recv().await, None);
+        let answer = setup.query("select v from hc").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x017".to_vec()));
+    });
+}
+
+/// T-PG.14.3, T-PG.2.3 (REV-W4-A1-GEMINI P2): a statement that waits for a row lock does not hold
+/// back the answers of the statements pipelined before it. Do: one session holds row 2 in an open
+/// transaction; another, whose `lock_timeout` (30 s) only guards the test from hanging, sends a
+/// `select` of row 1 and an `update` of row 2 in one write. Expect: the select's answer, through
+/// its ReadyForQuery, before the holder ends; then, once it commits, `UPDATE 1`.
+#[test]
+fn t_pg_14_3_a_statement_waiting_for_a_lock_does_not_hold_back_earlier_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = Client::connect(addr).await;
+            client.log_in().await;
+            clients.push(client);
+        }
+        let [holder, waiter] = clients.as_mut_slice() else {
+            panic!("two clients");
+        };
+        for sql in [
+            "create table lk(a int not null, b int)",
+            "insert into lk(a, b) values (1, 10)",
+            "insert into lk(a, b) values (2, 20)",
+            "begin",
+            "update lk set b = 21 where a = 2",
+        ] {
+            let answer = holder.query(sql).await;
+            assert_eq!(answer[0].0, b'C', "{sql}: {answer:?}");
+        }
+        assert_eq!(
+            refused_with(&waiter.query("set lock_timeout = '30s'").await),
+            None
+        );
+        let mut pipeline = frontend(b'Q', b"select b from lk where a = 1\0");
+        pipeline.extend(frontend(b'Q', b"update lk set b = 99 where a = 2\0"));
+        waiter.send(&pipeline).await;
+        assert_eq!(waiter.recv().await.unwrap().0, b'T');
+        for expected in [
+            (b'D', b"\x00\x01\x00\x00\x00\x0210".to_vec()),
+            (b'C', b"SELECT 1\0".to_vec()),
+            (b'Z', b"I".to_vec()),
+        ] {
+            assert_eq!(
+                waiter.recv().await,
+                Some(expected),
+                "before the holder ends"
+            );
+        }
+        let answer = holder.query("commit").await;
+        assert_eq!(answer[0], (b'C', b"COMMIT\0".to_vec()));
+        assert_eq!(waiter.recv().await, Some((b'C', b"UPDATE 1\0".to_vec())));
+        assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
+    });
+}
+
+/// The environment variable naming the directory a child of this binary runs a refusing-disk
+/// test in.
+#[cfg(unix)]
+const REFUSING_DISK: &str = "AMPHORA_TEST_REFUSING_DISK";
+
+/// Runs `refused` in a child of this test binary with SIGXFSZ ignored, so a write past the file
+/// size limit `refused` lowers fails `EFBIG` rather than killing it (POSIX `setrlimit`); the test
+/// passes when the child's does.
+#[cfg(unix)]
+fn on_a_refusing_disk(name: &str, refused: fn(&std::path::Path)) {
+    if let Some(dir) = std::env::var_os(REFUSING_DISK) {
+        refused(std::path::Path::new(&dir));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("trap '' XFSZ; exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(REFUSING_DISK, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    let stderr = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+/// Lowers the file size limit to nothing, so every write to a file fails `EFBIG`; the limit it
+/// replaced.
+#[cfg(unix)]
+fn refuse_every_write() -> rustix::process::Rlimit {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let open = getrlimit(Resource::Fsize);
+    setrlimit(
+        Resource::Fsize,
+        Rlimit {
+            current: Some(0),
+            maximum: open.maximum,
+        },
+    )
+    .unwrap();
+    open
+}
+
+/// Bind of prepared statement `name` to the unnamed portal, Execute and Sync.
+fn bind_execute_sync(name: &str) -> Vec<u8> {
+    let mut bind = vec![0];
+    bind.extend_from_slice(name.as_bytes());
+    bind.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+    let mut unit = frontend(b'B', &bind);
+    unit.extend(frontend(b'E', &[0, 0, 0, 0, 0]));
+    unit.extend(frontend(b'S', b""));
+    unit
+}
+
+/// AC-T1.1.1, T-PG.10.1, T-PG.2.3 (REV-W4-A1-GEMINI P0): a frame refused 53200 never sends an
+/// answer that waits on a commit before that commit is durable. Do: under a 64 KiB budget, prepare
+/// an UPDATE; on a disk that refuses every write, send in one write its Bind/Execute/Sync and the
+/// header of a 128 KiB Query. Expect: BindComplete, the commit refused 58030 (never `UPDATE 1`)
+/// and ReadyForQuery, then FATAL 53200 and the close.
+#[cfg(unix)]
+#[test]
+fn t_pg_2_3_a_frame_refused_53200_never_acknowledges_a_commit_before_it_is_durable() {
+    on_a_refusing_disk(
+        "t_pg_2_3_a_frame_refused_53200_never_acknowledges_a_commit_before_it_is_durable",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(1 << 16)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let mut client = Client::connect(addr).await;
+                client.log_in().await;
+                for sql in [
+                    "create table t(id int not null, v int)",
+                    "insert into t(id, v) values (1, 10)",
+                ] {
+                    assert_eq!(refused_with(&client.query(sql).await), None, "{sql}");
+                }
+                let mut prepare = frontend(b'P', b"u1\0update t set v = 99 where id = 1\0\0\0");
+                prepare.extend(frontend(b'S', b""));
+                client.send(&prepare).await;
+                assert_eq!(client.recv().await.unwrap().0, b'1');
+                assert_eq!(client.recv().await.unwrap().0, b'Z');
+                let open = refuse_every_write();
+                let mut burst = bind_execute_sync("u1");
+                burst.push(b'Q');
+                burst.extend_from_slice(&(1u32 << 17).to_be_bytes());
+                client.send(&burst).await;
+                let mut answers = Vec::new();
+                while let Some(message) = client.recv().await {
+                    answers.push(message);
+                }
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                let tags: Vec<u8> = answers.iter().map(|(tag, _)| *tag).collect();
+                assert_eq!(tags, b"2EZE".to_vec(), "{answers:?}");
+                assert!(fields(&answers[1].1).contains(&(b'C', "58030".to_owned())));
+                assert!(fields(&answers[3].1).contains(&(b'C', "53200".to_owned())));
+            });
+        },
+    );
+}
+
+/// AC-T1.1.1, T-PG.10.1 (REV-W4-A1-GEMINI P1 #2): answers that wait on no commit leave intact
+/// when a commit pipelined after them is refused by the disk, even once a failed flush is known.
+/// Do: a first session prepares an UPDATE, a second prepares another; on a disk that refuses every
+/// write, run the first's, so the flush failure is already recorded; then the second sends in one
+/// write a `set` (session state alone, so its answer waits on no commit) and its UPDATE's
+/// Bind/Execute/Sync. Expect: the first refused 58030; the second's `SET` answered by
+/// CommandComplete `SET` and ReadyForQuery, never by an ErrorResponse; then BindComplete, its
+/// commit refused 58030 and ReadyForQuery.
+#[cfg(unix)]
+#[test]
+fn t_pg_10_1_answers_before_a_commit_the_disk_refuses_leave_intact() {
+    on_a_refusing_disk(
+        "t_pg_10_1_answers_before_a_commit_the_disk_refuses_leave_intact",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let mut clients = Vec::new();
+                for _ in 0..2 {
+                    let mut client = Client::connect(addr).await;
+                    client.log_in().await;
+                    clients.push(client);
+                }
+                let [first, second] = clients.as_mut_slice() else {
+                    panic!("two clients");
+                };
+                for sql in [
+                    "create table ff(id int not null, v int)",
+                    "insert into ff(id, v) values (1, 100)",
+                    "insert into ff(id, v) values (2, 200)",
+                ] {
+                    assert_eq!(refused_with(&first.query(sql).await), None, "{sql}");
+                }
+                for (client, parse) in [
+                    (
+                        &mut *first,
+                        &b"u\0update ff set v = 222 where id = 2\0\0\0"[..],
+                    ),
+                    (
+                        &mut *second,
+                        &b"u\0update ff set v = 111 where id = 1\0\0\0"[..],
+                    ),
+                ] {
+                    let mut prepare = frontend(b'P', parse);
+                    prepare.extend(frontend(b'S', b""));
+                    client.send(&prepare).await;
+                    for tag in *b"1Z" {
+                        assert_eq!(client.recv().await.unwrap().0, tag);
+                    }
+                }
+                let open = refuse_every_write();
+                first.send(&bind_execute_sync("u")).await;
+                let mut primed = Vec::new();
+                for _ in 0..3 {
+                    primed.push(first.recv().await.unwrap());
+                }
+                assert_eq!(primed[1].0, b'E', "{primed:?}");
+                assert!(fields(&primed[1].1).contains(&(b'C', "58030".to_owned())));
+                let mut pipeline = frontend(b'Q', b"set lock_timeout = '1s'\0");
+                pipeline.extend(bind_execute_sync("u"));
+                second.send(&pipeline).await;
+                let mut answers = Vec::new();
+                while answers.iter().filter(|(tag, _)| *tag == b'Z').count() < 2 {
+                    answers.push(second.recv().await.unwrap());
+                }
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                let set = answers.iter().position(|(tag, _)| *tag == b'Z').unwrap();
+                assert!(
+                    answers[..set].contains(&(b'C', b"SET\0".to_vec())),
+                    "{answers:?}"
+                );
+                assert!(
+                    answers[..set].iter().all(|(tag, _)| *tag != b'E'),
+                    "{answers:?}"
+                );
+                let tags: Vec<u8> = answers[set..].iter().map(|(tag, _)| *tag).collect();
+                assert_eq!(tags, b"Z2EZ".to_vec(), "{answers:?}");
+                assert!(fields(&answers[set + 2].1).contains(&(b'C', "58030".to_owned())));
+            });
+        },
+    );
+}
+
+/// A holder with row 2 of `lk(a, b)` locked in its open transaction, and a waiter whose
+/// `lock_timeout` (30 s) only guards the test from hanging.
+#[cfg(unix)]
+async fn row_two_held(addr: SocketAddr) -> (Client, Client) {
+    let mut holder = Client::connect(addr).await;
+    holder.log_in().await;
+    for sql in [
+        "create table lk(a int not null, b int)",
+        "insert into lk(a, b) values (1, 10)",
+        "insert into lk(a, b) values (2, 20)",
+        "begin",
+        "update lk set b = 21 where a = 2",
+    ] {
+        assert_eq!(refused_with(&holder.query(sql).await), None, "{sql}");
+    }
+    let mut waiter = Client::connect(addr).await;
+    waiter.log_in().await;
+    assert_eq!(
+        refused_with(&waiter.query("set lock_timeout = '30s'").await),
+        None
+    );
+    (holder, waiter)
+}
+
+/// The answers to the next `cycles` cycles `client` reads, each through its ReadyForQuery.
+#[cfg(unix)]
+async fn answered_cycles(client: &mut Client, cycles: usize) -> Vec<Vec<(u8, Vec<u8>)>> {
+    let mut answered = Vec::new();
+    for _ in 0..cycles {
+        let mut cycle = Vec::new();
+        while let Some(message) = client.recv().await {
+            let ready = message.0 == b'Z';
+            cycle.push(message);
+            if ready {
+                break;
+            }
+        }
+        answered.push(cycle);
+    }
+    answered
+}
+
+/// The ErrorResponses in `cycle`, each by its SQLSTATE.
+#[cfg(unix)]
+fn refusals(cycle: &[(u8, Vec<u8>)]) -> Vec<String> {
+    cycle
+        .iter()
+        .filter(|(tag, _)| *tag == b'E')
+        .filter_map(|(_, body)| {
+            fields(body)
+                .into_iter()
+                .find(|(field, _)| *field == b'C')
+                .map(|(_, value)| value)
+        })
+        .collect()
+}
+
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R3-GEMINI P2): a Query whose statement waits for a
+/// row lock, refused because the disk refused a commit answered before it, is answered once. Do:
+/// a holder keeps row 2 locked; on a disk that refuses every write, a waiter sends in one write an
+/// UPDATE of row 1, `select 1; update` of row 2, and `select 42`. Expect, while the holder is
+/// open: the first two Queries each answered by exactly one ErrorResponse 58030 and ReadyForQuery
+/// `I`, the third answered, and no `UPDATE 1`.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once() {
+    on_a_refusing_disk(
+        "t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let open = refuse_every_write();
+                let mut burst = frontend(b'Q', b"update lk set b = 11 where a = 1\0");
+                burst.extend(frontend(
+                    b'Q',
+                    b"select 1; update lk set b = 99 where a = 2\0",
+                ));
+                burst.extend(frontend(b'Q', b"select 42\0"));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 3).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                for cycle in &cycles[..2] {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', b"I".to_vec())), "{cycles:?}");
+                    assert!(cycle.iter().all(|(tag, _)| *tag != b'C'), "{cycles:?}");
+                }
+                assert!(refusals(&cycles[2]).len() <= 1, "{cycles:?}");
+                assert!(
+                    cycles[2].iter().any(|(tag, _)| matches!(*tag, b'C' | b'E')),
+                    "{cycles:?}"
+                );
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R3-GEMINI P2): an Execute that waits for a row lock,
+/// refused because the disk refused a commit answered before it, is answered once and skips to its
+/// Sync. Do: a holder keeps row 2 locked; the waiter prepares an UPDATE of row 1 and one of row 2;
+/// on a disk that refuses every write, it sends in one write Bind/Execute/Sync of the first, then
+/// Bind/Execute of the second, a Parse and a Sync. Expect, while the holder is open: the first
+/// cycle BindComplete, one ErrorResponse 58030 and ReadyForQuery `I`; the second one
+/// ErrorResponse 58030 and ReadyForQuery `I`, its Parse skipped; and no `UPDATE 1`.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once() {
+    on_a_refusing_disk(
+        "t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let mut prepare = frontend(b'P', b"u1\0update lk set b = 11 where a = 1\0\0\0");
+                prepare.extend(frontend(
+                    b'P',
+                    b"u2\0update lk set b = 99 where a = 2\0\0\0",
+                ));
+                prepare.extend(frontend(b'S', b""));
+                waiter.send(&prepare).await;
+                for tag in *b"11Z" {
+                    assert_eq!(waiter.recv().await.unwrap().0, tag);
+                }
+                let open = refuse_every_write();
+                let mut burst = bind_execute_sync("u1");
+                let mut waits = bind_execute_sync("u2");
+                waits.truncate(waits.len() - 5);
+                burst.extend(waits);
+                burst.extend(frontend(b'P', b"s3\0select 1\0\0\0"));
+                burst.extend(frontend(b'S', b""));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 2).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                let tags: Vec<Vec<u8>> = cycles
+                    .iter()
+                    .map(|cycle| cycle.iter().map(|(tag, _)| *tag).collect())
+                    .collect();
+                assert_eq!(tags, [b"2EZ".to_vec(), b"EZ".to_vec()], "{cycles:?}");
+                for cycle in &cycles {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', b"I".to_vec())), "{cycles:?}");
+                }
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R4-GEMINI P2): an Execute that waits for a row lock
+/// inside a transaction block, refused because the disk refused a commit answered before the
+/// block began, is answered at its Flush and skips to its Sync. Do: a holder keeps row 2 locked;
+/// the waiter prepares an UPDATE of row 2; on a disk that refuses every write, it sends in one
+/// write an UPDATE of row 1, `begin`, Bind of the prepared UPDATE to portal `p` and Sync, then
+/// Execute of `p` and Flush; once answered, a Sync. Expect, while the holder is open: the three
+/// cycles each answered by one ErrorResponse 58030, with ReadyForQuery `I`, `E` and `E`; the
+/// Execute by one ErrorResponse 58030; the Sync by ReadyForQuery `E` alone.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush()
+ {
+    on_a_refusing_disk(
+        "t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let mut prepare = frontend(b'P', b"u2\0update lk set b = 99 where a = 2\0\0\0");
+                prepare.extend(frontend(b'S', b""));
+                waiter.send(&prepare).await;
+                for tag in *b"1Z" {
+                    assert_eq!(waiter.recv().await.unwrap().0, tag);
+                }
+                let open = refuse_every_write();
+                let mut burst = frontend(b'Q', b"update lk set b = 11 where a = 1\0");
+                burst.extend(frontend(b'Q', b"begin\0"));
+                burst.extend(frontend(b'B', b"p\0u2\0\0\0\0\0\0\0"));
+                burst.extend(frontend(b'S', b""));
+                burst.extend(frontend(b'E', b"p\0\0\0\0\0"));
+                burst.extend(frontend(b'H', b""));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 3).await;
+                let execute = waiter.recv().await.unwrap();
+                waiter.send(&frontend(b'S', b"")).await;
+                let sync = answered_cycles(&mut waiter, 1).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                for (cycle, status) in cycles.iter().zip([b"I", b"E", b"E"]) {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.len(), 2, "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', status.to_vec())), "{cycles:?}");
+                }
+                assert_eq!(
+                    refusals(std::slice::from_ref(&execute)),
+                    ["58030"],
+                    "{execute:?}"
+                );
+                assert_eq!(sync, [vec![(b'Z', b"E".to_vec())]], "{sync:?}");
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
+/// AC-MB.1.1, AC-MB.1.2, T-PG.2.3: a session refused 53200 gives back all it held. Do: under a
+/// 64 KiB budget, log one session in and let it wait; log a second in and send the header of a
+/// 128 KiB Query. Expect: the second is refused 53200 and closed, and the sessions then hold exactly
+/// what the first held alone.
+#[test]
+fn t_pg_2_3_a_frame_refused_53200_leaves_nothing_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(1 << 16)));
+    let listener = listener_charged_to(&dir, &budget, 4);
+    run(listener, move |addr| async move {
+        let mut first = Client::connect(addr).await;
+        first.log_in().await;
+        assert_eq!(refused_with(&first.query("select 1").await), None);
+        let alone = budget.held(Use::Sessions);
+        let mut second = Client::connect(addr).await;
+        second.log_in().await;
+        let mut header = vec![b'Q'];
+        header.extend_from_slice(&(1u32 << 17).to_be_bytes());
+        second.send(&header).await;
+        let (tag, body) = second.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53200".to_owned())));
+        assert_eq!(second.recv().await, None);
+        assert_eq!(budget.held(Use::Sessions), alone);
+        assert_eq!(refused_with(&first.query("select 1").await), None);
     });
 }

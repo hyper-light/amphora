@@ -1,0 +1,146 @@
+# Serving on every core: PostgreSQL, the local owner socket, and the PostgreSQL receive loop
+
+Amphora serves clients from one `hyper-rt` runtime with a shard per core. This note records how
+`amphora postgres` and `amphora start` place connections on those shards, and how a PostgreSQL
+session reads and answers a pipelined burst. Code: `crates/amphora/src/postgres/listener.rs`,
+`crates/amphora/src/daemon.rs`, `crates/amphora/src/sqlite_wire/server.rs`.
+
+## 1. `amphora postgres` serves on every shard
+
+`amphora postgres --listen <addr> --roles <file> --database <file> [--cert <pem> --key <pem>]
+[--max-connections <n>]` keeps its flags, its `ready(addr)` callback and its TLS. What changed is
+where its sessions run:
+
+- **Runtime.** `listen` starts one `hyper_rt::runtime::Runtime` with
+  `std::thread::available_parallelism()` shards (clamped to `hyper_rt::registry::MAX_SHARDS`),
+  built by `daemon::runtime_config`, the function the daemon uses, from the process's one
+  hardware calibration. It used to run a single-shard `LocalRuntime` (`config.shards = 1`), so
+  every session shared one core.
+- **Accept.** `Listener::serve_all` calls `hyper_rt::tcp::serve`, as the daemon does: on Linux a
+  `SO_REUSEPORT` listener per shard, on macOS and Windows one acceptor handing each connection to
+  the shard with the fewest open (`vendor/hyper-raft/crates/hyper-rt/src/tcp/serve.rs`, module doc).
+  A session runs on the shard it was handed to.
+- **Admission.** `--max-connections` is one `AtomicUsize` in the shared `Listener`, taken with a
+  compare-and-swap at accept and given back when the session ends, so the limit holds for the
+  process, not for a shard. A connection takes its place before it authenticates, as a
+  PostgreSQL backend counts against `max_connections` from its start; one past the limit, or one
+  the memory budget cannot hold, is refused `53300` after its startup packet. At most
+  `2 × max_connections` connections are open at once (`ConnectionBudget`): the live sessions and
+  as many refused ones answering. One past that is closed when it is accepted.
+- **Stop.** The main thread waits on `lifecycle::Lifecycle::wait_for_shutdown`, woken by the
+  daemon's signal loop: `SIGTERM`/`SIGINT` (and Windows console events) stop the runtime and the
+  command exits 0; `SIGHUP` reloads `--cert`/`--key` (`PgTls::reload`). The signals are taken and
+  their loop started before `ready(addr)` runs, as `amphora start` does, so a supervisor that
+  signals on the ready line stops or reloads the listener rather than killing it. An accept loop
+  that stops on a descriptor error does not end the command: `hyper_rt::tcp::Serving::ended`
+  records which shard's loop ended and why, and neither `amphora postgres` nor `amphora start`
+  reads it yet, so such a stop leaves the process running unlogged, without accepting.
+- **Embedding.** `Listener::serve(Rc<Self>, TcpListener)` stays for callers that own their
+  runtime and socket (the PostgreSQL integration tests). It runs the same per-connection session
+  and admission (`Listener::run`); only the accept source differs.
+
+Falsified by: a run where `--max-connections n` admits more than `n` sessions across shards
+(`t_pg_2_2_all_core_sessions_spread_over_shards_and_max_connections_holds_for_the_process`), or
+where connections yet to authenticate do not hold their places
+(`t_pg_2_2_connections_yet_to_authenticate_hold_their_places_on_every_shard`), both in
+`crates/amphora/tests/postgres_listener.rs`.
+
+## 2. The local owner socket serves on every shard
+
+`amphora start` binds its local owner socket with `sqlite_wire::server::spawn_local_listener`,
+which calls `hyper_rt::local::serve`: one acceptor hands each local connection to the shard with
+the fewest open, as TCP's hand-off does on macOS and Windows. No OS spreads one `AF_UNIX`
+listener's connections over several listeners, so hand-off is the only way to use every core.
+This landed in `90d8f90d`; `daemon.rs`'s remaining `spawn_on(shard0, …)` tasks are the peer relay
+and the signal loop, not accept loops.
+
+Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard`
+(`crates/amphora/tests/daemon_lifecycle.rs`), which counts admitted sessions per core through
+`Daemon::ingress`.
+
+## 3. A PostgreSQL session reads in 8 KiB and answers once per burst
+
+`drive_pg_session` (shared by `amphora postgres` and `amphora start`) keeps a session's received
+bytes in an `Inbox`: `buf[head..tail]` holds what was read and not yet stepped.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Step
+  Step --> Step: a whole frame in buf[head..tail], head += its length
+  Step --> Read: Need(total) - a buffer of max(total, 8 KiB), charged before it grows
+  Read --> Step: try_read gave bytes, tail += n (no write)
+  Read --> Send: try_read would block
+  Send --> Park: one write of what the fences allow; idle buffers and their charge given back
+  Park --> Read: socket readable
+  Step --> Send: out reached PQ_SEND_BUFFER_SIZE
+  Step --> Send: Wait - every answer before the lock wait leaves, each once durable
+  Send --> Park: Wait - the session then waits on the lock
+  Step --> Park: WaitCommit - nothing leaves; the burst's one write comes after
+  Park --> Step: the lock or the commit it waited on ended
+  Read --> Send: the client closed its side - every answer leaves, then the close
+```
+
+- **Read size.** The buffer is `max(frame, PQ_RECV_BUFFER_SIZE)` bytes long (8192 bytes, or the
+  whole frame when one is larger), and a read takes the room past the unread bytes: PostgreSQL's
+  own receive buffer (REL_19_0 `src/backend/libpq/pqcomm.c`, `#define PQ_RECV_BUFFER_SIZE 8192`,
+  read with `secure_read(..., PQ_RECV_BUFFER_SIZE - PqRecvLength)`). Frames a client sent together
+  are stepped from one read, and a frame split across reads never asks for more room than itself
+  or one 8 KiB read (a 14-byte Query split 5 + 9 bytes holds 8192 bytes, not 16384).
+- **No per-frame copies.** Stepping a frame moves `head`. The unread bytes move to the front only
+  when the room past `tail` is shorter than PostgreSQL's read would be (`max(frame, 8192)` less
+  the unread bytes), as `pq_recvbuf` left-justifies them, and `head = tail = 0` whenever they
+  meet. The buffer is zero-filled only when it grows (`Vec::resize` over bytes it never held); a
+  read writes into bytes already initialized, so no `unsafe` is needed.
+- **Growth and charge.** A buffer that must grow grows to the frame it reads, and its new length
+  is charged to `Use::Sessions` before it grows. A buffer that keeps its length keeps its charge,
+  so a burst takes one charge, not one a frame. A frame the budget cannot hold is refused `53200`
+  before it is read; the plaintext a TLS handshake's last record carried is charged the same way
+  before it is kept. The refusal leaves after every answer written before it, each once the
+  commit it waits on is durable, so a refusal never acknowledges a commit early (AC-T1.1.1).
+- **One write per burst.** Answers go out when the next read would block: the session is about to
+  wait for its client, so everything it was sent has been answered. They also go out when `out`
+  reaches `PQ_SEND_BUFFER_SIZE` (8192 bytes, the same file), on an explicit `Flush`, at close, and
+  when the client closes its side (each once durable, then this side's close). A non-pipelined
+  client (P=1) is answered at once, because its next read would block. Before a statement waits
+  for a row lock (`Wait`), which may end only once its client or another acts, every answer
+  before it leaves (`send`), each once the commit it waits on is durable: that flush was asked for
+  already and ends on its own, so a pipelined client reads the answers before the statement
+  while it waits, and its own earlier writes are acknowledged before the lock's holder ends. A
+  flush that fails refuses the answers held on it; a waiting statement whose own answers were
+  among them is refused with them and waits no more. Before a statement waits for its own in-flight commit (`WaitCommit`), which ends without
+  the client, nothing leaves, so a burst of autocommit writes still leaves in at most two writes
+  (a 64-`INSERT` burst: `daemon_lifecycle`). Before it writes, `send_ready` lifts every fence
+  that holds back an answer and whose commit is already durable, read with one atomic load (`Session::durable`), so the
+  flusher is never asked to wake anyone for it and the answers of many committed statements leave
+  in one write. Answers still waiting on a commit stay behind it, and only they are refused if
+  its flush fails, after what may leave has left (docs/design/postgres.md section 12).
+- **Idle holds nothing.** A session about to wait (for its client, a row lock or a commit) with no
+  frame begun gives its receive buffer back (`Vec::new()`) and drops its receive charge; with every
+  answer sent it gives back its send buffer and its TLS record buffer too, so an idle session holds
+  only its session bytes (AC-MB.1.2). The cost is one allocation, one 8 KiB zero-fill and one
+  budget charge each time an idle session wakes.
+
+Evidence: before this change a session read toward each frame in a window about twice its largest
+frame, flushed before every read, zero-filled the window on every read and moved the unread bytes
+to the front after every frame (`git show facea4ce:crates/amphora/src/postgres/listener.rs`,
+`PgTransport::fill`, `read_window`, `input.drain`). A profile of shard wall time at c=32 P=64
+taken before the change (its notes are outside this repository) measured flush and write at
+10.3%, fill and read at 3.7% and the front moves at 6.5%, at load average 14–17, so those shares
+are provisional (CLAUDE.md §7) until a quiet-host run is recorded in `bench/`.
+
+Falsified by: `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes`
+(`crates/amphora/tests/daemon_lifecycle.rs`, which counts the server's TLS records),
+`t_pg_2_3_a_warmed_session_holds_no_receive_room_once_idle`,
+`t_pg_2_3_a_frame_refused_53200_leaves_nothing_held`,
+`t_pg_2_3_a_query_split_across_reads_is_answered_within_one_receive_buffer`,
+`t_pg_2_3_a_frame_refused_53200_never_acknowledges_a_commit_before_it_is_durable`,
+`t_pg_10_1_answers_before_a_commit_the_disk_refuses_leave_intact`,
+`t_pg_2_3_a_client_that_closes_its_side_after_a_statement_reads_its_answer`,
+`t_pg_14_3_a_statement_waiting_for_a_lock_does_not_hold_back_earlier_answers`,
+`t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open`,
+`t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once`,
+`t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once` and
+`t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush`
+(`crates/amphora/tests/postgres_listener.rs`; the last three: a statement stopped on a row-lock
+wait is refused with the held answers a refused commit drops, as a COPY FROM STDIN is, and answered
+once).

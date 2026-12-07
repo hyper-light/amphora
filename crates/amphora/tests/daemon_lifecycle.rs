@@ -88,7 +88,57 @@ fn base_spec(data_dir: &Path) -> ServerSpec {
 
 enum PgWireStream {
     Plain(StdTcpStream),
-    Tls(Box<StreamOwned<ClientConnection, StdTcpStream, ClientConfig>>),
+    Tls(Box<StreamOwned<ClientConnection, Counted, ClientConfig>>),
+}
+
+/// A TLS client's socket that counts the records it reads (RFC 8446 section 5.1: a 5-byte header
+/// whose last two bytes are the length of what follows): one for each write of a server whose
+/// writes are each under one record's 16 KiB of plaintext.
+struct Counted {
+    sock: StdTcpStream,
+    header: Vec<u8>,
+    body: usize,
+    records: usize,
+}
+
+impl Counted {
+    fn new(sock: StdTcpStream) -> Self {
+        Self {
+            sock,
+            header: Vec::with_capacity(5),
+            body: 0,
+            records: 0,
+        }
+    }
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.sock.read(buf)?;
+        for &byte in &buf[..n] {
+            if self.body > 0 {
+                self.body -= 1;
+                continue;
+            }
+            self.header.push(byte);
+            if self.header.len() == 5 {
+                self.body = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                self.records += 1;
+                self.header.clear();
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 impl Read for PgWireStream {
@@ -243,7 +293,7 @@ impl PgClient {
         let mut cfg = pg_tls_client_config(ca_pem, alpn);
         let server_name = ServerName::try_from("127.0.0.1".to_owned()).unwrap();
         let conn = ClientConnection::new(&mut cfg, server_name).unwrap();
-        let mut tls = StreamOwned::new(conn, cfg, tcp);
+        let mut tls = StreamOwned::new(conn, cfg, Counted::new(tcp));
         while tls.conn.is_handshaking() {
             tls.conn
                 .complete_io(&mut tls.sock, &mut tls.config)
@@ -264,6 +314,14 @@ impl PgClient {
     fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).unwrap();
         self.stream.flush().unwrap();
+    }
+
+    /// The TLS records the server has sent so far.
+    fn records(&self) -> usize {
+        match &self.stream {
+            PgWireStream::Plain(_) => 0,
+            PgWireStream::Tls(tls) => tls.sock.records,
+        }
     }
 
     fn recv(&mut self) -> Option<(u8, Vec<u8>)> {
@@ -2941,4 +2999,136 @@ fn versioned_pg_backup_and_restore_roundtrip_integrity_and_state_db_notice() {
         "rerun restore stderr: {}",
         String::from_utf8_lossy(&rerun_rst.stderr)
     );
+}
+
+/// AC-T1.1.1 (docs/design/daemon.md section 2): `amphora start` serves its local owner socket on
+/// every shard, as it serves TCP. Do: start a daemon on 4 cores, open 8 local-owner connections in
+/// turn, each answering a read before the next opens. Expect: all 8 sessions are admitted, and on
+/// more than one core.
+#[test]
+fn local_owner_sessions_are_served_on_more_than_one_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = base_spec(dir.path());
+    spec.pg_listen = None;
+    spec.native_listen = None;
+    spec.metrics_listen = None;
+    spec.cores = Some(4);
+    let daemon = Daemon::start(spec).unwrap();
+    let sock = daemon.local_path().unwrap().to_path_buf();
+    daemon
+        .database()
+        .call(until(), AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE spread (id INTEGER PRIMARY KEY);
+                 INSERT INTO spread VALUES (1);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let mut client = LocalOwnerClient::connect(&sock, Duration::from_secs(10)).unwrap();
+        let read = client.read(st("SELECT id FROM spread", vec![])).unwrap();
+        assert_eq!(read.rows, vec![vec![Value::Integer(1)]]);
+        clients.push(client);
+    }
+    let active: Vec<u32> = daemon
+        .ingress()
+        .iter()
+        .map(|core| core.active_sessions())
+        .collect();
+    assert_eq!(
+        active.iter().sum::<u32>(),
+        8,
+        "sessions by core: {active:?}"
+    );
+    assert!(
+        active.iter().filter(|n| **n > 0).count() > 1,
+        "every local session ran on one core: {active:?}"
+    );
+    drop(clients);
+    daemon.shutdown().unwrap();
+}
+
+/// AC-T1.1.1, T-PG.10.1 (docs/design/daemon.md section 3): a pipelined burst is answered in at most
+/// two writes, in order, each answer after its commit is durable. Do: over TLS, send 64 Bind,
+/// Execute and Sync triples of a prepared INSERT in one write. Expect: 64 BindComplete,
+/// `INSERT 0 1` and ReadyForQuery answers in order, carried by at most 2 TLS records (one a server
+/// write), and all 64 rows there after.
+#[test]
+fn a_pipelined_burst_is_answered_in_order_in_at_most_two_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = TestCa::new();
+    let (mut paths, _) = ca.issue(dir.path(), "pg");
+    paths.roots = None;
+    let mut spec = base_spec(dir.path());
+    spec.native_listen = None;
+    spec.metrics_listen = None;
+    spec.local_owner = None;
+    spec.tls = Some(paths);
+    spec.pg_tls_mode = PgTlsMode::Require;
+    let daemon = Daemon::start(spec).unwrap();
+    let addr = daemon.pg_addr().unwrap();
+    let mut client = PgClient::connect_ssl_request(addr, &ca.ca_pem);
+    client.log_in();
+    let created = client.query("CREATE TABLE burst (v int not null)");
+    assert!(
+        created.iter().all(|(tag, _)| *tag != b'E'),
+        "{:?}",
+        created
+            .iter()
+            .filter(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| pg_error_fields(body))
+            .collect::<Vec<_>>()
+    );
+    let mut parse = b"ins\0INSERT INTO burst (v) VALUES ($1)\0".to_vec();
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut prepare = pg_frontend(b'P', &parse);
+    prepare.extend(pg_frontend(b'S', b""));
+    client.send(&prepare);
+    let (tag, body) = client.recv().unwrap();
+    assert_eq!(tag, b'1', "{:?}", pg_error_fields(&body));
+    assert_eq!(client.recv().unwrap().0, b'Z');
+
+    let mut burst = Vec::new();
+    for v in 0..64u32 {
+        let value = v.to_string();
+        let mut bind = b"\0ins\0".to_vec();
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        bind.extend_from_slice(&1i16.to_be_bytes());
+        bind.extend_from_slice(&i32::try_from(value.len()).unwrap().to_be_bytes());
+        bind.extend_from_slice(value.as_bytes());
+        bind.extend_from_slice(&0i16.to_be_bytes());
+        burst.extend(pg_frontend(b'B', &bind));
+        let mut execute = b"\0".to_vec();
+        execute.extend_from_slice(&0i32.to_be_bytes());
+        burst.extend(pg_frontend(b'E', &execute));
+        burst.extend(pg_frontend(b'S', b""));
+    }
+    let before = client.records();
+    client.send(&burst);
+    for v in 0..64 {
+        assert_eq!(client.recv().unwrap().0, b'2', "BindComplete of insert {v}");
+        assert_eq!(
+            client.recv().unwrap(),
+            (b'C', b"INSERT 0 1\0".to_vec()),
+            "CommandComplete of insert {v}"
+        );
+        assert_eq!(
+            client.recv().unwrap().0,
+            b'Z',
+            "ReadyForQuery of insert {v}"
+        );
+    }
+    let writes = client.records() - before;
+    assert!(
+        writes <= 2,
+        "a 64-statement burst took {writes} server writes"
+    );
+    let (_, rows) = client.query_rows("SELECT count(*) FROM burst");
+    assert_eq!(rows, vec![vec![Some("64".to_owned())]]);
+    let (_, rows) = client.query_rows("SELECT count(*) FROM burst WHERE v = 63");
+    assert_eq!(rows, vec![vec![Some("1".to_owned())]]);
+    client.close();
+    daemon.shutdown().unwrap();
 }

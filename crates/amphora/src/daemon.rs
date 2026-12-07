@@ -171,7 +171,13 @@ fn process_calibration() -> anyhow::Result<&'static Calibration> {
     }
 }
 
-fn build_runtime_config(shards: usize, tasks_per_shard: usize) -> anyhow::Result<RuntimeConfig> {
+/// The runtime configuration of `shards` shards (clamped to hyper-rt's `MAX_SHARDS`), each with
+/// room for `tasks_per_shard` tasks, from the process's one hardware calibration: the daemon's,
+/// and `amphora postgres`'s.
+pub(crate) fn runtime_config(
+    shards: usize,
+    tasks_per_shard: usize,
+) -> anyhow::Result<RuntimeConfig> {
     let calibration = process_calibration()?;
     let constants = calibration
         .constants(&Policy {
@@ -2579,7 +2585,7 @@ impl<S> Daemon<S> {
             (None, None)
         };
 
-        let rt_config = build_runtime_config(shard_count, tasks_per_shard)?;
+        let rt_config = runtime_config(shard_count, tasks_per_shard)?;
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
 
@@ -2977,7 +2983,7 @@ impl LocalOwnerClient {
     /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version,
     /// within `deadline`, which also bounds each exchange after.
     pub fn connect(path: &Path, deadline: Duration) -> anyhow::Result<Self> {
-        let cfg = build_runtime_config(1, 16)?;
+        let cfg = runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local client runtime: {e}"))?;
         let stream = open_local(&mut runtime, path, deadline)?;
@@ -3013,7 +3019,7 @@ impl LocalOwnerClient {
             !command_line.contains(['\n', '\r']),
             "control request is one line"
         );
-        let cfg = build_runtime_config(1, 16)?;
+        let cfg = runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local control runtime: {e}"))?;
         let target = path.to_path_buf();
