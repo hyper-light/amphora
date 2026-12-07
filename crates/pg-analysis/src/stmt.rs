@@ -87,14 +87,19 @@ pub(crate) struct SelectCore {
     pub limit: Option<ExprId>,
     pub has_aggregates: bool,
     pub query_id: usize,
+    /// Indices into `Exprs::ctes` declared directly by this SELECT block's own `WITH` clause.
+    pub local_ctes: Vec<usize>,
 }
 
 /// One non-recursive `WITH` CTE (`CommonTableExpr`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Cte {
     pub name: String,
+    pub explicit_aliases: Vec<String>,
     pub columns: Vec<crate::Column>,
     pub query: SelectCore,
+    /// Minimum outer range-table index referenced inside this CTE's body (transitively), if any.
+    pub min_outer_table: Option<usize>,
 }
 
 /// SubLink flavor supported by analysis and lowering.
@@ -324,7 +329,7 @@ impl JoinWalk {
 /// Result delivered from a popped child `Frame` back to its parent `Frame`.
 enum FrameOutput {
     Expr(ExprId),
-    WithDone,
+    WithDone(Vec<usize>),
     Select {
         core: SelectCore,
         locking: Option<Locking>,
@@ -344,7 +349,7 @@ struct WithFrame {
     ctes: Vec<NodeId>,
     idx: usize,
     pending: Option<PendingCte>,
-    saved_scopes: Option<Vec<Scope>>,
+    declared_ctes: Vec<usize>,
 }
 
 /// Pending `SubLink` waiting for its child `SelectFrame` to complete.
@@ -381,6 +386,7 @@ struct SelectFrame {
     phase: SelectPhase,
     allow_locking: bool,
     has_cte_scope: bool,
+    local_ctes: Vec<usize>,
     query_id: usize,
     tables_start: usize,
     joins_start: usize,
@@ -418,7 +424,7 @@ impl Analysis<'_> {
         });
         match self.run_frames(frame)? {
             FrameOutput::Expr(id) => Ok(id),
-            FrameOutput::Select { .. } | FrameOutput::WithDone => {
+            FrameOutput::Select { .. } | FrameOutput::WithDone(_) => {
                 Err(Error::internal("expression frame returned non-expression"))
             }
         }
@@ -452,7 +458,9 @@ impl Analysis<'_> {
         })
     }
 
-    /// Validate a `WithClause`, push a fresh lexical CTE scope, and build a `WithFrame`.
+    /// Validate a `WithClause`, check duplicate CTE names across the clause before analyzing any
+    /// body (`transformWithClause`, REL_19_0 `parse_cte.c:125-140`), push a fresh lexical CTE
+    /// scope, and build a `WithFrame`.
     fn begin_with_clause(&mut self, with_id: NodeId) -> Result<Box<WithFrame>, Error> {
         let Node::WithClause {
             ctes,
@@ -465,12 +473,29 @@ impl Analysis<'_> {
         if *recursive {
             return Err(Error::unsupported("WITH RECURSIVE").at(*location));
         }
+        let mut seen_names: Vec<&str> = Vec::with_capacity(ctes.len());
+        for &cte_id in ctes {
+            let Node::CommonTableExpr {
+                ctename, location, ..
+            } = self.tree.get(cte_id)?
+            else {
+                return Err(Error::unsupported("this CTE"));
+            };
+            if seen_names.contains(&ctename.as_str()) {
+                return Err(Error::new(
+                    sqlstate::DUPLICATE_ALIAS,
+                    format!("WITH query name \"{ctename}\" specified more than once"),
+                )
+                .at(*location));
+            }
+            seen_names.push(ctename.as_str());
+        }
         self.cte_scopes.push(Vec::new());
         Ok(Box::new(WithFrame {
             ctes: ctes.clone(),
             idx: 0,
             pending: None,
-            saved_scopes: None,
+            declared_ctes: Vec::with_capacity(ctes.len()),
         }))
     }
 
@@ -482,7 +507,7 @@ impl Analysis<'_> {
         };
         let wf = self.begin_with_clause(with_id)?;
         match self.run_frames(Frame::With(wf))? {
-            FrameOutput::WithDone => Ok(()),
+            FrameOutput::WithDone(_) => Ok(()),
             _ => Err(Error::internal("WITH frame returned unexpected output")),
         }
     }
@@ -542,6 +567,7 @@ impl Analysis<'_> {
             phase,
             allow_locking,
             has_cte_scope: false,
+            local_ctes: Vec::new(),
             query_id,
             tables_start: self.tables.len(),
             joins_start: self.joins.len(),
@@ -646,12 +672,15 @@ impl Analysis<'_> {
                 }
                 Frame::With(wf) => {
                     if let Some(output) = delivered.take() {
-                        let FrameOutput::Select { core, .. } = output else {
+                        let FrameOutput::Select {
+                            core,
+                            min_outer_table,
+                            ..
+                        } = output
+                        else {
                             return Err(Error::internal("CTE SELECT frame returned non-SELECT"));
                         };
-                        if let Some(saved) = wf.saved_scopes.take() {
-                            self.scopes = saved;
-                        }
+                        self.scopes.pop();
                         let Some(pending) = wf.pending.take() else {
                             return Err(Error::internal("CTE completion missing pending metadata"));
                         };
@@ -687,9 +716,12 @@ impl Analysis<'_> {
                         let cte_idx = self.exprs.ctes.len();
                         self.exprs.ctes.push(Cte {
                             name: pending.name.clone(),
+                            explicit_aliases: pending.aliases,
                             columns,
                             query: core,
+                            min_outer_table,
                         });
+                        wf.declared_ctes.push(cte_idx);
                         if let Some(scope) = self.cte_scopes.last_mut() {
                             scope.push((pending.name, cte_idx));
                         }
@@ -712,17 +744,6 @@ impl Analysis<'_> {
                             )
                             .at(*location));
                         }
-                        if self
-                            .cte_scopes
-                            .last()
-                            .is_some_and(|scope| scope.iter().any(|(n, _)| n == ctename))
-                        {
-                            return Err(Error::new(
-                                sqlstate::DUPLICATE_ALIAS,
-                                format!("WITH query name \"{ctename}\" specified more than once"),
-                            )
-                            .at(*location));
-                        }
                         let Some(query_id) = *ctequery else {
                             return Err(Error::unsupported("an empty CTE").at(*location));
                         };
@@ -733,13 +754,14 @@ impl Analysis<'_> {
                         let cte_name = ctename.clone();
                         let cte_loc = *location;
                         let cte_qid = self.alloc_query_id();
-                        wf.saved_scopes = Some(std::mem::replace(
-                            &mut self.scopes,
-                            vec![Scope {
-                                query_id: cte_qid,
-                                ..Scope::default()
-                            }],
-                        ));
+                        let parent_place = self.scopes.last().and_then(|s| s.place_in_parent);
+                        self.scopes.push(Scope {
+                            visible: Vec::new(),
+                            lateral: false,
+                            query_id: cte_qid,
+                            place_in_parent: parent_place,
+                            has_aggregates: false,
+                        });
                         wf.pending = Some(PendingCte {
                             name: cte_name,
                             aliases,
@@ -749,14 +771,16 @@ impl Analysis<'_> {
                         frames.push(frame);
                         frames.push(Frame::Select(child));
                     } else {
-                        delivered = Some(FrameOutput::WithDone);
+                        delivered =
+                            Some(FrameOutput::WithDone(std::mem::take(&mut wf.declared_ctes)));
                     }
                 }
                 Frame::Select(sf) => {
                     if let Some(child_out) = delivered.take() {
                         match child_out {
                             FrameOutput::Expr(expr_id) => self.receive_select_expr(sf, expr_id)?,
-                            FrameOutput::WithDone => {
+                            FrameOutput::WithDone(ctes) => {
+                                sf.local_ctes = ctes;
                                 sf.tables_start = self.tables.len();
                                 sf.joins_start = self.joins.len();
                                 sf.phase = SelectPhase::From;
@@ -1127,6 +1151,7 @@ impl Analysis<'_> {
                     limit: sf.limit,
                     has_aggregates,
                     query_id: sf.query_id,
+                    local_ctes: std::mem::take(&mut sf.local_ctes),
                 };
                 Ok(SelectStep::Done(FrameOutput::Select {
                     core,
@@ -1623,7 +1648,21 @@ impl Analysis<'_> {
                 roots.push(*on);
             }
         }
-        for table in self.tables.get(sf.tables_start..).unwrap_or_default() {
+        for (offset, table) in self
+            .tables
+            .get(sf.tables_start..)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let t_idx = sf.tables_start.saturating_add(offset);
+            if let Some((_, cte_idx)) = self.exprs.cte_refs.iter().find(|(t, _)| *t == t_idx)
+                && let Some(cte) = self.exprs.ctes.get(*cte_idx)
+                && let Some(outer) = cte.min_outer_table
+                && outer < sf.tables_start
+            {
+                min_outer = Some(min_outer.map_or(outer, |cur| cur.min(outer)));
+            }
             if let Some(series) = &table.series {
                 roots.push(series.start);
                 roots.push(series.stop);

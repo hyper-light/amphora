@@ -400,7 +400,8 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   `ALTER TABLE ... ALTER COLUMN ... NOT NULL`, raising `23502` if existing rows contain NULLs) creates a unique index
   named `<table>_pkey`, refused as 19's on a duplicate (`23505`), a second key (`42P16`), a missing table (`42P01`) or
   column (`42703`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
-  checking table (`42P01`), system catalogs (`42501`), columns (`42703`), duplicate relations (`42P07`, or NOTICE /
+  checking table (`42P01`), system catalogs (`42501`), PG 19 `INDEX_MAX_KEYS` (`32`, raising `54011` before column
+  validation or creation), columns (`42703`), duplicate relations (`42P07`, or NOTICE /
   `IF NOT EXISTS` no-op when `IF NOT EXISTS`) across both `Relations::index_in_namespace` and table-local lookup,
   auto-suffixing anonymous index names (`<table>_<cols>_idx1`, ...) on collision, disambiguating repeated columns (`k`,
   `k1`, ...) and truncating `(table, joined_cols)` per PG 19 `ChooseIndexName`/`makeObjectName` to 63 bytes while
@@ -459,34 +460,44 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
 - Projection, filtering, grouping, CTEs, subqueries, expressions, types and DML (W4-B4a2):
   - `SELECT *` and `SELECT t.*` (`A_Star`, `42601` with no FROM, `42P01` for missing alias), `SELECT DISTINCT`
     (`42P10` when `ORDER BY` is not in the select list, with structural `SubLink` equality comparing range-table
-    aliases and target names; `DISTINCT ON` refuses `0A000`), and `HAVING` (aggregates allowed, `HAVING` without
-    `GROUP BY`/aggregates lowered as single-group aggregate, `42803` grouping check over targets, `HAVING`, correlated
-    subqueries, and outer-referenced aggregates including nested aggregates and `GROUP BY` sublinks). Outer-owned
-    aggregates inside `SubLink`s are lifted iteratively into a derived table (`__pg_lagg`) for uncorrelated blocks or
-    per-aggregate correlated scalar subqueries for correlated ungrouped blocks (refusing grouped correlated lifted
-    blocks `0A000`).
+    aliases, target names, and local `WITH` CTE declarations and bindings; `DISTINCT ON` refuses `0A000`), and `HAVING`
+    (aggregates allowed, `HAVING` without `GROUP BY`/aggregates lowered as single-group aggregate, `42803` grouping
+    check over targets, `HAVING`, correlated subqueries, and outer-referenced aggregates including nested aggregates
+    and `GROUP BY` sublinks). Outer-owned aggregates inside `SubLink`s are lifted iteratively into a derived table
+    (`__pg_lagg`) for uncorrelated blocks or pre-evaluated in `WHERE` before `HAVING` and projection conditionals
+    (`CASE`/`COALESCE`) for correlated ungrouped blocks while preserving empty-group semantics (refusing grouped
+    correlated lifted blocks `0A000`).
   - `CASE WHEN ... THEN ... ELSE ... END` (searched & simple, `42804` type unification with `ELSE`-first precedence
     matching `parse_expr.c:1740`, PG 19 `FigureColnameInternal` weak/strong output naming including scalar subqueries,
-    constant-branch pruning, and left-to-right surviving-branch constant folding), `COALESCE(...)` (`42804`,
-    constant-argument pruning and left-to-right surviving-argument folding), `BETWEEN` / `NOT BETWEEN` /
-    `[NOT] BETWEEN SYMMETRIC`, `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`, PG 19 post-`%` wildcard scanning
-    and `22025` trailing-escape checks when text is exhausted after post-`%` wildcards, unconstrained `bpchar`
-    per-branch padding preserved through `CASE`/`COALESCE`/`NULLIF`, CTEs, scalar subqueries, grouped/ungrouped
+    constant-branch pruning, and left-to-right surviving-branch constant folding including under `LIMIT 0`),
+    `COALESCE(...)` (`42804`, constant-argument pruning and left-to-right surviving-argument folding), `BETWEEN` /
+    `NOT BETWEEN` / `[NOT] BETWEEN SYMMETRIC`, `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`, PG 19 post-`%`
+    wildcard scanning and `22025` trailing-escape checks when text is exhausted after post-`%` wildcards, unconstrained
+    `bpchar` per-branch padding preserved through `CASE`/`COALESCE`/`NULLIF`, CTEs, scalar subqueries, grouped/ungrouped
     `DISTINCT`, and `ORDER BY` while equality/grouping/ordering/`COUNT(DISTINCT)` remain blank-insensitive via
-    `rtrim1`), `IN (list)` / `NOT IN (list)` (3VL NULL semantics with PG 19 short-circuiting and `select_common_type`
-    over LHS + constant RHS entries before lowering `ScalarArrayOp` or coerced comparisons), `NULL`, `IS NULL` /
-    `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM` (bare untyped `NULL` lowered as `NullTest` so
-    untyped `$1 IS DISTINCT FROM NULL` raises `42P18`), `rpad` up to PG 19 `MaxAllocSize`, and `NULLIF`.
+    `rtrim1`), `IN (list)` / `NOT IN (list)` (PG 19 `transformAExprIn`: when `> 1` non-Var RHS items share a common
+    array type, folds and places their `ScalarArrayOpExpr` first ahead of Var RHS items in source order, so constant
+    RHS errors raise at plan time before DML mutations and `>= 2` constants short-circuit runtime RHS errors; `<= 1`
+    non-Var item preserves source order), strict-NULL constant simplification (folding constant children left-to-right
+    before simplifying strict ops/functions with a known `NULL` argument to typed `NULL`), left-to-right boolean
+    operand folding before `AND`/`OR` constant short-circuiting, enclosing-expression folding before surviving
+    `SubLink` planning, `NULL`, `IS NULL` / `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`
+    (bare untyped `NULL` lowered as `NullTest` so untyped `$1 IS DISTINCT FROM NULL` raises `42P18`), `rpad` up to
+    PG 19 `MaxAllocSize`, and `NULLIF`.
   - Non-recursive `WITH` CTEs (`CommonTableExpr`, column aliases, chained and lexically scoped nested `WITH` inside CTE
-    bodies and `SubLink`s with inner shadowing, `42712` duplicate name within one `WITH` clause, `42P10` too many
-    aliases, collision-free internal names `__pg_cte_<i>`/`__pg_series`/`__pg_tgt`/`__pg_snap`/`__pg_lagg`, pruned
-    reachability omitting dead CTEs and `LIMIT 0` / dead-branch `generate_series` with runtime-deferred zero-step
-    `22023`, CTE column origin propagation; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink`
-    subqueries (`EXISTS` with `simplify_EXISTS_query` dropping targets and `GROUP BY` unless the `EXISTS` query or an
-    ancestor owns an unrewritten aggregate, `x IN (SELECT ...)`, and scalar `(SELECT ...)` preserving `ORDER BY` and
-    row-1/row-2 target evaluation error ordering before `21000` cardinality violation including correlated
-    `SELECT DISTINCT`, `42601` on wrong column count, and `FigureColname` target-name propagation), analyzed and lowered
-    on explicit heap stacks with zero Rust call-stack recursion.
+    bodies and `SubLink`s with inner shadowing and outer-scope visibility emitting correlated nested CTEs in local
+    `WITH` clauses, upfront `42712` duplicate name check across the `WITH` clause before body analysis, `42P10` too
+    many aliases, collision-free internal names `__pg_cte_<i>`/`__pg_series`/`__pg_tgt`/`__pg_snap`/`__pg_lagg`,
+    single-reference CTE column-demand propagation eliding unused outputs while preserving full evaluation for
+    multiply-referenced or `DISTINCT` CTEs, pruned reachability omitting dead CTEs and unpulled `LIMIT 0` /
+    `WHERE false` / `LEFT JOIN ... ON false` `generate_series` while still running plan-time constant folding on
+    surviving `LIMIT 0` subqueries, demanded CTE outputs, and `JOIN ON` predicates and deferring live zero-step
+    `22023` to execution, CTE column origin propagation; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and
+    `SubLink` subqueries (`EXISTS` with `simplify_EXISTS_query` dropping targets and `GROUP BY` unless the `EXISTS`
+    query or an ancestor owns an unrewritten aggregate, `x IN (SELECT ...)`, and scalar `(SELECT ...)` preserving
+    `ORDER BY` and row-1/row-2 target evaluation error ordering before `21000` cardinality violation including correlated
+    `SELECT DISTINCT`, `42601` on wrong column count, and `FigureColname` target-name propagation), analyzed, planned,
+    and lowered on explicit heap stacks with zero Rust call-stack recursion.
   - `BOOL` and `VARCHAR`/`VARCHAR(n)` columns (with `22001` overflow check and trailing-space trimming on assignment,
     plus text and binary wire codecs). `FLOAT4`, `FLOAT8`, `NUMERIC`/`DECIMAL`, and `DATE` parse and resolve through
     `pg_catalog` but refuse `0A000` when stored or returned because `crates/engine/dialect/postgres.rs` (`to_engine`/
@@ -512,12 +523,16 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
     (`portal.rs:1627`, though `pg-analysis` analyzes and lowers parameterized `FOR UPDATE`), and subqueries inside
     `UPDATE`/`FOR UPDATE`'s `WHERE` clause (`RowRecheck`). Checked by `t_pg_9_2_olap2_lowering_and_sqlstates`,
     `t_pg_9_2_w4_b4a2_fix1_pg19_differential_regressions`, `t_pg_9_2_w4_b4a2_fix2_pg19_differential_regressions`,
-    `t_pg_9_2_w4_b4a2_fix3_r3_regressions`, `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack`,
-    `t_pg_9_2_deep_lifted_aggs_and_nested_with_take_no_stack` (`crates/pg-analysis/src/lower.rs`),
-    `t_pg_9_3_index_namespace_and_long_generated_names`, `t_pg_9_3_w4_b4a2_fix3_index_naming_and_pkey_guard`
-    (`crates/pg-analysis/src/utility.rs`), `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire`,
-    `olap2_fix1_pg19_differential_regressions_over_wire`, `olap2_fix2_pg19_differential_regressions_over_wire`, and
-    `olap2_fix3_r3_pg19_differential_regressions_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
+    `t_pg_9_2_w4_b4a2_fix3_r3_regressions`, `t_pg_9_2_w4_b4a2_fix4_r4_regressions`,
+    `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack`,
+    `t_pg_9_2_deep_lifted_aggs_and_nested_with_take_no_stack`,
+    `t_pg_9_2_deep_r4_planner_and_cte_equality_take_no_stack` (`crates/pg-analysis/src/lower.rs`),
+    `t_pg_9_3_index_namespace_and_long_generated_names`, `t_pg_9_3_w4_b4a2_fix3_index_naming_and_pkey_guard`,
+    `t_pg_9_3_w4_b4a2_fix4_index_max_keys` (`crates/pg-analysis/src/utility.rs`),
+    `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire`,
+    `olap2_fix1_pg19_differential_regressions_over_wire`, `olap2_fix2_pg19_differential_regressions_over_wire`,
+    `olap2_fix3_r3_pg19_differential_regressions_over_wire`, and
+    `olap2_fix4_r4_pg19_differential_regressions_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
 - A LATERAL subquery is a SELECT of expressions alone, which the writer puts in its columns' place, as 19's planner does
   (`pull_up_simple_subquery`). One of more, and one under an outer join, refuse `0A000`.
 - The aggregates are those the engine computes into a value of 19's result type that section 5 stores: `count(*)` and

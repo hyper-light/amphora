@@ -465,6 +465,15 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
     if s.index_params.is_empty() {
         return Err(Error::unsupported("an index with no columns"));
     }
+    // REL_19_0 `src/include/pg_config_manual.h:79` (`INDEX_MAX_KEYS`) and
+    // `src/backend/commands/indexcmds.c:691` (`DefineIndex`).
+    const INDEX_MAX_KEYS: usize = 32;
+    if s.index_params.len() > INDEX_MAX_KEYS {
+        return Err(Error::new(
+            sqlstate::TOO_MANY_COLUMNS,
+            format!("cannot use more than {INDEX_MAX_KEYS} columns in an index"),
+        ));
+    }
     let columns = session.relations.columns(oid);
     let mut key_names: Vec<&str> = Vec::with_capacity(s.index_params.len());
     let mut key_sql: Vec<String> = Vec::with_capacity(s.index_params.len());
@@ -1935,5 +1944,80 @@ mod tests {
         let expected_utf8 = format!("a{}_b{}_idx", "é".repeat(14), "é".repeat(14));
         assert_eq!(expected_utf8.len(), 63);
         assert!(utf8_out.sql[0].contains(&format!("\"{expected_utf8}\"")));
+    }
+
+    /// W4-B4a2-FIX-4 (`T-PG.9.3`): PG 19 `INDEX_MAX_KEYS` (32) enforcement raises `54011`
+    /// (`too_many_columns`) before per-column validation and after table lookup (`42P01`).
+    #[test]
+    fn t_pg_9_3_w4_b4a2_fix4_index_max_keys() {
+        struct DimRel;
+        impl Relations for DimRel {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+                if ns == 2200 && name == "dim" {
+                    Some(22001)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                (oid == 22001).then(|| (2200, "dim".to_owned()))
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                if oid == 22001 {
+                    vec![Column {
+                        name: "k".to_owned(),
+                        type_oid: type_oid::INT4,
+                        typmod: -1,
+                        not_null: false,
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let run = |sql: &str| -> Result<Option<Utility>, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| DimRel.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &DimRel,
+                time_zone: &zone,
+                now: None,
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            utility(&tree, stmts[0], &session)
+        };
+        let cols32 = vec!["k"; 32].join(",");
+        let cols33 = vec!["k"; 33].join(",");
+        let bad33 = vec!["missing"; 33].join(",");
+        assert!(run(&format!("CREATE INDEX keys32 ON dim({cols32})")).is_ok());
+        assert_eq!(
+            run(&format!("CREATE INDEX keys33 ON dim({cols33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::TOO_MANY_COLUMNS
+        );
+        assert_eq!(
+            run(&format!("CREATE INDEX bad33 ON dim({bad33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::TOO_MANY_COLUMNS
+        );
+        assert_eq!(
+            run(&format!("CREATE INDEX dup33 ON nonexistent({cols33})"))
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::UNDEFINED_TABLE
+        );
     }
 }

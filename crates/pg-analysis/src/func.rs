@@ -1351,7 +1351,7 @@ pub fn call(
 }
 
 /// A value under a binary-compatible type's name: an int4 and an oid are the same 32 bits.
-fn relabel(value: Value, target: u32) -> Value {
+pub(crate) fn relabel(value: Value, target: u32) -> Value {
     match value {
         Value::Int4(i) if matches!(target, type_oid::OID | type_oid::REGCLASS) => {
             Value::Oid(i.cast_unsigned())

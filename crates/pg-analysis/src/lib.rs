@@ -81,6 +81,7 @@ pub mod sqlstate {
     pub const ARRAY_SUBSCRIPT_ERROR: &str = "2202E";
     pub const INVALID_ROW_COUNT_IN_LIMIT_CLAUSE: &str = "2201W";
     pub const PROGRAM_LIMIT_EXCEEDED: &str = "54000";
+    pub const TOO_MANY_COLUMNS: &str = "54011";
     pub const AMBIGUOUS_COLUMN: &str = "42702";
     pub const DUPLICATE_ALIAS: &str = "42712";
     pub const GROUPING_ERROR: &str = "42803";
