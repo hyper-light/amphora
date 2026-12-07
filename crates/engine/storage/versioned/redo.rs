@@ -78,6 +78,47 @@ const ESCROW_ADD_TAIL: usize = size_of::<u16>() + size_of::<i64>();
 
 /// System tree ID reserved exclusively for [`Op::EpochSeal`] prefix-fence records (`T-T1.3.1`).
 pub const EPOCH_SEAL_TREE: u64 = u64::MAX;
+/// System tree ID reserved exclusively for compact [`super::blink::FreshTreeBuilder`] page-image
+/// records carried atomically inside a `MAGIC_V2` commit record (`L4`).
+pub const BULK_PAGE_TREE: u64 = u64::MAX - 2;
+/// System tree ID reserved exclusively for commit-bound [`PublishRoot`] records publishing a
+/// freshly built B-link tree atomically (`L4`).
+pub const PUBLISH_ROOT_TREE: u64 = u64::MAX - 3;
+
+/// Key width for [`BULK_PAGE_TREE`] ops: `target_tree` (`u64` LE), `rel_page` (`u64` LE),
+/// `head_len` (`u16` LE), and `tail_start` (`u16` LE).
+const BULK_PAGE_KEY_LEN: usize = 2 * size_of::<u64>() + 2 * size_of::<u16>();
+/// Key width for [`PUBLISH_ROOT_TREE`] ops: `target_tree` (`u64` LE), `root_rel_page` (`u64` LE),
+/// `page_count` (`u64` LE), `key_count` (`u64` LE), and `height` (`u8`).
+const PUBLISH_ROOT_KEY_LEN: usize = 4 * size_of::<u64>() + size_of::<u8>();
+
+/// Whether `tree` is a reserved redo system tree ID (never a user B-link tree).
+/// Note: [`HEADER_META_TREE`] (`0`) is distinguished solely by `KIND_HEADER`, not by tree ID.
+#[inline]
+#[must_use]
+pub const fn is_system_tree(tree: u64) -> bool {
+    tree == EPOCH_SEAL_TREE || tree == BULK_PAGE_TREE || tree == PUBLISH_ROOT_TREE
+}
+
+/// Borrowed view of one validated compact fresh-tree page record ([`BULK_PAGE_TREE`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BulkPageRef<'a> {
+    pub tree: u64,
+    pub rel_page: u64,
+    pub head_len: u16,
+    pub tail_start: u16,
+    pub data: &'a [u8],
+}
+
+/// Validated commit-bound fresh-tree root publication record ([`PUBLISH_ROOT_TREE`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PublishRoot {
+    pub tree: u64,
+    pub root_rel_page: u64,
+    pub page_count: u64,
+    pub height: u8,
+    pub key_count: u64,
+}
 /// Byte width of an [`Op::EpochSeal`]'s key: `from_ts`, then [`EpochMembers`]'s `floor`,
 /// `split_ts`, `below` (`count`, `digest`) and `above` (`count`, `digest`), each a `u64` LE.
 const EPOCH_SEAL_KEY_LEN: usize = 7 * size_of::<u64>();
@@ -401,6 +442,133 @@ pub fn encode_header_into(out: &mut Vec<u8>, meta: HeaderMetadata) -> Result<()>
     Ok(())
 }
 
+/// Exact encoded byte length of one [`BULK_PAGE_TREE`] op inside `ops_stream`.
+pub fn bulk_page_encoded_len(data_len: usize) -> Result<usize> {
+    put_encoded_len(BULK_PAGE_KEY_LEN, data_len)
+}
+
+/// Exact encoded byte length of one [`PUBLISH_ROOT_TREE`] op inside `ops_stream`.
+#[inline]
+#[must_use]
+pub const fn publish_root_encoded_len() -> usize {
+    MIN_OP_BYTES + PUBLISH_ROOT_KEY_LEN + size_of::<u32>()
+}
+
+/// Appends one compact [`BULK_PAGE_TREE`] page-image op directly to `out`.
+pub fn encode_bulk_page_into(
+    out: &mut Vec<u8>,
+    tree: u64,
+    rel_page: u64,
+    head_len: u16,
+    tail_start: u16,
+    data: &[u8],
+) -> Result<()> {
+    if is_system_tree(tree) {
+        return Err(LimboError::InvalidArgument(
+            "versioned storage: bulk page targets a system tree".into(),
+        ));
+    }
+    let head = usize::from(head_len);
+    let tail = usize::from(tail_start);
+    let expected = tail
+        .checked_sub(head)
+        .and_then(|_| PAGE_SIZE.checked_sub(tail))
+        .and_then(|t| head.checked_add(t))
+        .ok_or_else(|| corrupt("bulk page compact bounds invalid"))?;
+    if data.len() != expected {
+        return Err(corrupt("bulk page compact data length mismatch"));
+    }
+    let mut key = [0u8; BULK_PAGE_KEY_LEN];
+    let mut at = 0usize;
+    write_fixed(&mut key, &mut at, &tree.to_le_bytes());
+    write_fixed(&mut key, &mut at, &rel_page.to_le_bytes());
+    write_fixed(&mut key, &mut at, &head_len.to_le_bytes());
+    write_fixed(&mut key, &mut at, &tail_start.to_le_bytes());
+    encode_put_into(out, BULK_PAGE_TREE, &key, data)
+}
+
+/// Appends one [`PUBLISH_ROOT_TREE`] op directly to `out`.
+pub fn encode_publish_root_into(out: &mut Vec<u8>, publish: PublishRoot) -> Result<()> {
+    if is_system_tree(publish.tree)
+        || publish.page_count == 0
+        || publish.root_rel_page >= publish.page_count
+        || publish.height == 0
+        || usize::from(publish.height) > super::blink::MAX_LEVELS
+    {
+        return Err(corrupt("publish root metadata out of bounds"));
+    }
+    let mut key = [0u8; PUBLISH_ROOT_KEY_LEN];
+    let mut at = 0usize;
+    write_fixed(&mut key, &mut at, &publish.tree.to_le_bytes());
+    write_fixed(&mut key, &mut at, &publish.root_rel_page.to_le_bytes());
+    write_fixed(&mut key, &mut at, &publish.page_count.to_le_bytes());
+    write_fixed(&mut key, &mut at, &publish.key_count.to_le_bytes());
+    write_fixed(&mut key, &mut at, &[publish.height]);
+    encode_put_into(out, PUBLISH_ROOT_TREE, &key, &[])
+}
+
+/// Validates and decodes one [`BULK_PAGE_TREE`] payload fail-closed at the redo boundary.
+pub fn decode_bulk_page<'a>(key: &[u8], value: &'a [u8]) -> Result<BulkPageRef<'a>> {
+    let bad = || corrupt("malformed bulk page redo record");
+    if key.len() != BULK_PAGE_KEY_LEN {
+        return Err(bad());
+    }
+    let mut r = Reader { rest: key };
+    let tree = r.u64().ok_or_else(bad)?;
+    let rel_page = r.u64().ok_or_else(bad)?;
+    let head_len = r.u16().ok_or_else(bad)?;
+    let tail_start = r.u16().ok_or_else(bad)?;
+    if is_system_tree(tree) {
+        return Err(bad());
+    }
+    let head = usize::from(head_len);
+    let tail = usize::from(tail_start);
+    let expected = tail
+        .checked_sub(head)
+        .and_then(|_| PAGE_SIZE.checked_sub(tail))
+        .and_then(|t| head.checked_add(t))
+        .ok_or_else(bad)?;
+    if value.len() != expected {
+        return Err(bad());
+    }
+    Ok(BulkPageRef {
+        tree,
+        rel_page,
+        head_len,
+        tail_start,
+        data: value,
+    })
+}
+
+/// Validates and decodes one [`PUBLISH_ROOT_TREE`] payload fail-closed at the redo boundary.
+pub fn decode_publish_root(key: &[u8], value: &[u8]) -> Result<PublishRoot> {
+    let bad = || corrupt("malformed publish root redo record");
+    if key.len() != PUBLISH_ROOT_KEY_LEN || !value.is_empty() {
+        return Err(bad());
+    }
+    let mut r = Reader { rest: key };
+    let tree = r.u64().ok_or_else(bad)?;
+    let root_rel_page = r.u64().ok_or_else(bad)?;
+    let page_count = r.u64().ok_or_else(bad)?;
+    let key_count = r.u64().ok_or_else(bad)?;
+    let height = r.u8().ok_or_else(bad)?;
+    if is_system_tree(tree)
+        || page_count == 0
+        || root_rel_page >= page_count
+        || height == 0
+        || usize::from(height) > super::blink::MAX_LEVELS
+    {
+        return Err(bad());
+    }
+    Ok(PublishRoot {
+        tree,
+        root_rel_page,
+        page_count,
+        height,
+        key_count,
+    })
+}
+
 /// Appends one encoded [`Op`] directly to `out` (validates lengths before mutating `out`).
 pub fn encode_op_into(out: &mut Vec<u8>, op: &Op) -> Result<()> {
     match op {
@@ -595,12 +763,25 @@ fn decode_one_op<'a>(r: &mut Reader<'a>) -> Result<OpRef<'a>> {
         KIND_PUT => {
             let vlen = r.u32_usize().ok_or_else(bad)?;
             let value = r.take(vlen).ok_or_else(bad)?;
+            if tree == BULK_PAGE_TREE {
+                let _ = decode_bulk_page(key, value)?;
+            } else if tree == PUBLISH_ROOT_TREE {
+                let _ = decode_publish_root(key, value)?;
+            }
             Ok(OpRef::Put { tree, key, value })
         }
-        KIND_REMOVE => Ok(OpRef::Remove { tree, key }),
-        KIND_MADE if key.is_empty() => Ok(OpRef::Made { tree }),
-        KIND_DROPPED if key.is_empty() => Ok(OpRef::Dropped { tree }),
-        KIND_ORDERED => Ok(OpRef::Ordered { tree, order: key }),
+        KIND_REMOVE if tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
+            Ok(OpRef::Remove { tree, key })
+        }
+        KIND_MADE if key.is_empty() && tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
+            Ok(OpRef::Made { tree })
+        }
+        KIND_DROPPED if key.is_empty() && tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
+            Ok(OpRef::Dropped { tree })
+        }
+        KIND_ORDERED if tree != BULK_PAGE_TREE && tree != PUBLISH_ROOT_TREE => {
+            Ok(OpRef::Ordered { tree, order: key })
+        }
         KIND_HEADER if tree == HEADER_META_TREE => Ok(OpRef::Header(HeaderMetadata::decode(key)?)),
         KIND_EPOCH_SEAL if tree == EPOCH_SEAL_TREE && key.len() == EPOCH_SEAL_KEY_LEN => {
             let mut fields = Reader { rest: key };

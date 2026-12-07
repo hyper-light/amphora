@@ -140,6 +140,10 @@ pub(crate) enum RoutedProbeOutcome {
 /// Orders keys: a tree's comparison.
 pub type Comparator = Box<dyn Fn(&[u8], &[u8]) -> Order + Send + Sync>;
 
+/// Shared immutable comparator handle kept inside [`Tree`] so atomic fresh-tree replacement
+/// clones the comparator once at root publish without hot-path `Arc` churn.
+pub(super) type SharedComparator = std::sync::Arc<dyn Fn(&[u8], &[u8]) -> Order + Send + Sync>;
+
 static NEXT_TREE_UID: AtomicU64 = AtomicU64::new(1);
 
 fn next_tree_uid() -> u64 {
@@ -168,7 +172,7 @@ pub struct Tree {
     /// inner-page split, or root growth, allowing [`Descender`] to validate cached flat inner
     /// routing tables with a single `Acquire` load.
     inner_epoch: AtomicU64,
-    cmp: Comparator,
+    cmp: SharedComparator,
     /// True once resolved as a pure lexicographical byte-order tree (e.g. rowid table trees),
     /// enabling inline seqlock binary search without dynamic comparator dispatch or per-step
     /// seqlock fences (`Pool::try_read_optimistic` validates once at the end of the probe).
@@ -2391,7 +2395,7 @@ impl Tree {
             uid: next_tree_uid(),
             root: AtomicU64::new(root),
             inner_epoch: AtomicU64::new(0),
-            cmp,
+            cmp: std::sync::Arc::from(cmp),
             byte_order: AtomicBool::new(false),
             #[cfg(test)]
             pause: crate::sync::Mutex::new(None),
@@ -2404,11 +2408,29 @@ impl Tree {
             uid: next_tree_uid(),
             root: AtomicU64::new(root),
             inner_epoch: AtomicU64::new(0),
-            cmp,
+            cmp: std::sync::Arc::from(cmp),
             byte_order: AtomicBool::new(false),
             #[cfg(test)]
             pause: crate::sync::Mutex::new(None),
         }
+    }
+
+    /// Creates a new [`Tree`] handle sharing this tree's comparator and byte-order mode,
+    /// anchored at freshly constructed `root` with a distinct `uid` so descender caches refresh.
+    pub(super) fn with_new_root(&self, root: u64) -> Self {
+        Self {
+            uid: next_tree_uid(),
+            root: AtomicU64::new(root),
+            inner_epoch: AtomicU64::new(0),
+            cmp: std::sync::Arc::clone(&self.cmp),
+            byte_order: AtomicBool::new(self.is_byte_order()),
+            #[cfg(test)]
+            pause: crate::sync::Mutex::new(None),
+        }
+    }
+
+    pub(super) fn shared_comparator(&self) -> SharedComparator {
+        std::sync::Arc::clone(&self.cmp)
     }
 
     /// Marks this tree as strictly lexicographical byte-ordered (e.g. a rowid table tree).
@@ -5466,6 +5488,946 @@ struct Split {
     level: u8,
     /// The page taken to become the new root when `left` was the root ([`Tree::reserve_root`]).
     root: Option<u64>,
+}
+
+/// Page allocation and reclamation seam for [`FreshTreeBuilder`], letting transactional layers
+/// recycle aborted/unreachable pages without leaking pool page numbers.
+pub trait FreshPageAllocator {
+    fn alloc_page(&self, pool: &Pool) -> Result<u64>;
+    fn reclaim_pages(&self, pages: &[u64]);
+}
+
+/// Memory budget metering seam for [`FreshTreeBuilder`], charging every `O(log N)` open level
+/// page buffer, previous-key buffer, and allocated-page tracking capacity before allocation.
+pub trait FreshMemoryMeter {
+    fn take(&self, what: &'static str, bytes: u64) -> Result<()>;
+    fn give(&self, bytes: u64);
+}
+
+/// Structural metadata produced by [`FreshTreeBuilder::finish`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshTreeBuilt {
+    pub root_page: u64,
+    pub height: u8,
+    pub key_count: u64,
+    pub allocated_pages: Vec<u64>,
+    pub root_index: usize,
+    /// Exact budget bytes still charged for `allocated_pages.capacity()` (transferred to the
+    /// owning transaction when metered, `0` when unmetered).
+    pub allocated_cap_charged: u64,
+}
+
+/// Structural verification summary returned by [`Tree::verify_structure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeStructureStats {
+    pub root_page: u64,
+    pub height: u8,
+    pub leaf_pages: u64,
+    pub inner_pages: u64,
+    pub key_count: u64,
+}
+
+struct OpenLevel {
+    page_no: u64,
+    buf: Box<[u8; page::PAGE_SIZE]>,
+    count: usize,
+}
+
+const FRESH_LEVEL_WHAT: &str = "fresh tree builder level page";
+const FRESH_KEY_WHAT: &str = "fresh tree builder previous key";
+const FRESH_PAGES_WHAT: &str = "fresh tree builder page list";
+
+/// Unified bottom-up B-link tree builder accepting strictly ascending `(key, value)` pairs for
+/// both lexicographical byte-order trees and custom-comparator index trees (`L4`).
+///
+/// Keeps strictly one open page buffer per active tree level (`O(log N)` memory bounded by
+/// [`MAX_LEVELS`]), derives leaf/inner fill directly from [`page::PAGE_SIZE`] and cell/header
+/// geometry with zero picked constants, sets exact Lehman–Yao `high_key` and `right` links on
+/// every closed page, and reclaims every allocated page plus refunds every budget byte on error
+/// or drop before [`FreshTreeBuilder::finish`].
+pub struct FreshTreeBuilder<'a> {
+    pool: &'a Pool,
+    cmp: SharedComparator,
+    byte_order: bool,
+    allocator: Option<&'a dyn FreshPageAllocator>,
+    meter: Option<&'a dyn FreshMemoryMeter>,
+    levels: smallvec::SmallVec<[OpenLevel; MAX_LEVELS]>,
+    allocated_pages: Vec<u64>,
+    allocated_cap_charged: u64,
+    level_bufs_charged: u64,
+    prev_key: Vec<u8>,
+    prev_key_cap_charged: u64,
+    has_prev_key: bool,
+    key_count: u64,
+    finished: bool,
+}
+
+#[inline]
+fn read_page_u16(p: &[u8], at: usize) -> Result<u16> {
+    let end = at.checked_add(2).ok_or(LimboError::IntegerOverflow)?;
+    let bytes: [u8; 2] = p
+        .get(at..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt_page("header u16 past page"))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_page_u64(p: &[u8], at: usize) -> Result<u64> {
+    let end = at.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+    let bytes: [u8; 8] = p
+        .get(at..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt_page("header u64 past page"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+fn write_page_u64(p: &mut [u8], at: usize, val: u64) -> Result<()> {
+    let end = at.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+    let slot = p
+        .get_mut(at..end)
+        .ok_or_else(|| corrupt_page("header u64 past page"))?;
+    slot.copy_from_slice(&val.to_le_bytes());
+    Ok(())
+}
+
+/// Exact contiguous free bytes on a freshly packed page between its slot array and cell area.
+#[inline]
+fn packed_free_bytes(p: &[u8], count: usize) -> Result<usize> {
+    let content = usize::from(read_page_u16(p, 4)?);
+    let slot_end = count
+        .checked_mul(PAGE_SLOT)
+        .and_then(|n| n.checked_add(PAGE_HEADER))
+        .ok_or(LimboError::IntegerOverflow)?;
+    Ok(content.saturating_sub(slot_end))
+}
+
+fn alloc_boxed_page() -> Result<Box<[u8; page::PAGE_SIZE]>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(page::PAGE_SIZE)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    v.resize(page::PAGE_SIZE, 0u8);
+    let boxed = v.into_boxed_slice();
+    Box::<[u8; page::PAGE_SIZE]>::try_from(boxed)
+        .map_err(|_| LimboError::InternalError("fresh tree builder page allocation size".into()))
+}
+
+impl<'a> FreshTreeBuilder<'a> {
+    /// Starts a standalone bottom-up build allocating directly from `pool`.
+    pub fn new(pool: &'a Pool, cmp: Comparator, byte_order: bool) -> Result<Self> {
+        Self::with_hooks(pool, std::sync::Arc::from(cmp), byte_order, None, None)
+    }
+
+    /// Starts a bottom-up build using `pool`, shared comparator, optional page recycler, and
+    /// optional memory meter.
+    pub(super) fn with_hooks(
+        pool: &'a Pool,
+        cmp: SharedComparator,
+        byte_order: bool,
+        allocator: Option<&'a dyn FreshPageAllocator>,
+        meter: Option<&'a dyn FreshMemoryMeter>,
+    ) -> Result<Self> {
+        let mut builder = Self {
+            pool,
+            cmp,
+            byte_order,
+            allocator,
+            meter,
+            levels: smallvec::SmallVec::new(),
+            allocated_pages: Vec::new(),
+            allocated_cap_charged: 0,
+            level_bufs_charged: 0,
+            prev_key: Vec::new(),
+            prev_key_cap_charged: 0,
+            has_prev_key: false,
+            key_count: 0,
+            finished: false,
+        };
+        let leaf_no = builder.alloc_page()?;
+        let mut buf = builder.alloc_level_buf()?;
+        page::init(&mut *buf, Kind::Leaf, 0)?;
+        builder.levels.push(OpenLevel {
+            page_no: leaf_no,
+            buf,
+            count: 0,
+        });
+        Ok(builder)
+    }
+
+    #[inline]
+    pub fn key_count(&self) -> u64 {
+        self.key_count
+    }
+
+    #[inline]
+    pub fn allocated_page_count(&self) -> usize {
+        self.allocated_pages.len()
+    }
+
+    #[inline]
+    fn cmp_keys(&self, a: &[u8], b: &[u8]) -> Order {
+        if self.byte_order {
+            a.cmp(b)
+        } else {
+            (self.cmp)(a, b)
+        }
+    }
+
+    fn take_budget(&self, what: &'static str, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(meter) = self.meter {
+            meter.take(what, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn give_budget(&self, bytes: u64) {
+        if bytes > 0 {
+            if let Some(meter) = self.meter {
+                meter.give(bytes);
+            }
+        }
+    }
+
+    fn alloc_level_buf(&mut self) -> Result<Box<[u8; page::PAGE_SIZE]>> {
+        let bytes = u64::try_from(page::PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
+        self.take_budget(FRESH_LEVEL_WHAT, bytes)?;
+        match alloc_boxed_page() {
+            Ok(buf) => {
+                self.level_bufs_charged = self
+                    .level_bufs_charged
+                    .checked_add(bytes)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                Ok(buf)
+            }
+            Err(err) => {
+                self.give_budget(bytes);
+                Err(err)
+            }
+        }
+    }
+
+    fn ensure_alloc_pages_cap(&mut self) -> Result<()> {
+        if self.allocated_pages.len() < self.allocated_pages.capacity() {
+            return Ok(());
+        }
+        let next_cap = if self.allocated_pages.capacity() == 0 {
+            4usize
+        } else {
+            self.allocated_pages
+                .capacity()
+                .checked_mul(2)
+                .ok_or(LimboError::IntegerOverflow)?
+        };
+        let want_bytes = u64::try_from(
+            next_cap
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let delta = want_bytes.saturating_sub(self.allocated_cap_charged);
+        self.take_budget(FRESH_PAGES_WHAT, delta)?;
+        let extra = next_cap.saturating_sub(self.allocated_pages.len());
+        if self.allocated_pages.try_reserve(extra).is_err() {
+            self.give_budget(delta);
+            return Err(LimboError::OutOfMemory);
+        }
+        let actual_bytes = u64::try_from(
+            self.allocated_pages
+                .capacity()
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let new_charged = self.allocated_cap_charged.saturating_add(delta);
+        if actual_bytes > new_charged {
+            let extra_bytes = actual_bytes.saturating_sub(new_charged);
+            if let Err(err) = self.take_budget(FRESH_PAGES_WHAT, extra_bytes) {
+                self.allocated_cap_charged = new_charged;
+                return Err(err);
+            }
+            self.allocated_cap_charged = actual_bytes;
+        } else {
+            let surplus = new_charged.saturating_sub(actual_bytes);
+            self.give_budget(surplus);
+            self.allocated_cap_charged = actual_bytes;
+        }
+        Ok(())
+    }
+
+    fn ensure_prev_key_cap(&mut self, needed: usize) -> Result<()> {
+        if needed <= self.prev_key.capacity() {
+            return Ok(());
+        }
+        let want_bytes = u64::try_from(needed).map_err(|_| LimboError::IntegerOverflow)?;
+        let delta = want_bytes.saturating_sub(self.prev_key_cap_charged);
+        self.take_budget(FRESH_KEY_WHAT, delta)?;
+        let extra = needed.saturating_sub(self.prev_key.len());
+        if self.prev_key.try_reserve(extra).is_err() {
+            self.give_budget(delta);
+            return Err(LimboError::OutOfMemory);
+        }
+        let actual_bytes =
+            u64::try_from(self.prev_key.capacity()).map_err(|_| LimboError::IntegerOverflow)?;
+        let new_charged = self.prev_key_cap_charged.saturating_add(delta);
+        if actual_bytes > new_charged {
+            let extra_bytes = actual_bytes.saturating_sub(new_charged);
+            if let Err(err) = self.take_budget(FRESH_KEY_WHAT, extra_bytes) {
+                self.prev_key_cap_charged = new_charged;
+                return Err(err);
+            }
+            self.prev_key_cap_charged = actual_bytes;
+        } else {
+            let surplus = new_charged.saturating_sub(actual_bytes);
+            self.give_budget(surplus);
+            self.prev_key_cap_charged = actual_bytes;
+        }
+        Ok(())
+    }
+
+    fn record_prev_key(&mut self, key: &[u8]) {
+        self.prev_key.clear();
+        self.prev_key.extend_from_slice(key);
+        self.has_prev_key = true;
+    }
+
+    fn alloc_page(&mut self) -> Result<u64> {
+        self.ensure_alloc_pages_cap()?;
+        let page_no = match self.allocator {
+            Some(alloc) => alloc.alloc_page(self.pool)?,
+            None => self.pool.allocate()?,
+        };
+        self.allocated_pages.push(page_no);
+        Ok(page_no)
+    }
+
+    fn flush_page(&self, page_no: u64, buf: &[u8; page::PAGE_SIZE]) -> Result<()> {
+        let mut w = self.pool.write(page_no)?;
+        w.copy_from_slice(buf);
+        Ok(())
+    }
+
+    /// Appends one `(key, value)` pair to the tree in strictly ascending order.
+    ///
+    /// Returns:
+    /// - `Err(LimboError::Constraint(_))` if `key` equals the previous key (duplicate).
+    /// - `Err(LimboError::InvalidArgument(_))` if `key` orders below the previous key.
+    /// - `Err(LimboError::TooBig)` if `(key, value)` exceeds [`page::MAX_CELL`] or tree height
+    ///   exceeds [`MAX_LEVELS`].
+    /// - `Err(LimboError::MemoryBudget(_))` / `Err(LimboError::DatabaseFull)` on budget or pool
+    ///   exhaustion.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.finished {
+            return Err(LimboError::InvalidArgument(
+                "fresh tree builder already finished".into(),
+            ));
+        }
+        Tree::check_row(key, value)?;
+        if self.has_prev_key {
+            match self.cmp_keys(&self.prev_key, key) {
+                Order::Less => {}
+                Order::Equal => {
+                    return Err(LimboError::Constraint(
+                        "UNIQUE constraint failed: duplicate key in fresh tree build".into(),
+                    ));
+                }
+                Order::Greater => {
+                    return Err(LimboError::InvalidArgument(
+                        "fresh tree build requires strictly ascending keys".into(),
+                    ));
+                }
+            }
+        }
+        // Reserve `prev_key` growth before mutating leaf state so a budget refusal leaves all
+        // builder state untouched; copy `key` into `prev_key` only after insertion succeeds.
+        self.ensure_prev_key_cap(key.len())?;
+
+        let inserted = {
+            let leaf = self.levels.first_mut().ok_or_else(|| {
+                LimboError::InternalError("fresh tree builder missing leaf".into())
+            })?;
+            if page::insert(&mut *leaf.buf, leaf.count, key, Tail::Value(value))? {
+                leaf.count = leaf
+                    .count
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            self.record_prev_key(key);
+            self.key_count = self
+                .key_count
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            return Ok(());
+        }
+
+        // Current leaf is full: allocate its right sibling, close it with exact Lehman–Yao
+        // `high_key` and `right` link, flush to `pool`, and propagate the separator upward.
+        let next_leaf_no = self.alloc_page()?;
+        let bound_need = key
+            .len()
+            .checked_add(2)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let (old_leaf_no, sep): (u64, smallvec::SmallVec<[u8; page::MAX_CELL]>) = {
+            let leaf = self.levels.first_mut().ok_or_else(|| {
+                LimboError::InternalError("fresh tree builder missing leaf".into())
+            })?;
+            let old_no = leaf.page_no;
+            let free = packed_free_bytes(&*leaf.buf, leaf.count)?;
+            if free >= bound_need {
+                page::set_high(&mut *leaf.buf, Some(key))?;
+                page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
+                let mut w = self.pool.write(old_no)?;
+                w.copy_from_slice(&*leaf.buf);
+                drop(w);
+                page::init(&mut *leaf.buf, Kind::Leaf, 0)?;
+                if !page::insert(&mut *leaf.buf, 0, key, Tail::Value(value))? {
+                    return Err(corrupt_page("fresh leaf without room for first cell"));
+                }
+                leaf.page_no = next_leaf_no;
+                leaf.count = 1;
+                (old_no, smallvec::SmallVec::from_slice(key))
+            } else {
+                // `MAX_CELL <= (PAGE_SIZE - HEADER) / 4 - SLOT`, so a full leaf holds >= 3 cells
+                // and ejecting its last cell frees `2 + |k| + 2 + |v| + SLOT >= (2 + |k|) + 4`,
+                // mathematically guaranteeing room for `high_key = last_key` after compaction.
+                let last_idx = leaf
+                    .count
+                    .checked_sub(1)
+                    .filter(|&i| i >= 1)
+                    .ok_or_else(|| corrupt_page("fresh leaf ejection with fewer than two cells"))?;
+                let last_key: smallvec::SmallVec<[u8; page::MAX_CELL]> =
+                    smallvec::SmallVec::from_slice(page::key(&*leaf.buf, last_idx)?);
+                let last_val: smallvec::SmallVec<[u8; page::MAX_CELL]> =
+                    smallvec::SmallVec::from_slice(page::value(&*leaf.buf, last_idx)?);
+                page::remove(&mut *leaf.buf, last_idx)?;
+                page::set_high(&mut *leaf.buf, Some(&last_key))?;
+                page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
+                let mut w = self.pool.write(old_no)?;
+                w.copy_from_slice(&*leaf.buf);
+                drop(w);
+                page::init(&mut *leaf.buf, Kind::Leaf, 0)?;
+                if !page::insert(&mut *leaf.buf, 0, &last_key, Tail::Value(&last_val))? {
+                    return Err(corrupt_page("fresh leaf without room for ejected cell"));
+                }
+                if !page::insert(&mut *leaf.buf, 1, key, Tail::Value(value))? {
+                    return Err(corrupt_page("fresh leaf without room for second cell"));
+                }
+                leaf.page_no = next_leaf_no;
+                leaf.count = 2;
+                (old_no, last_key)
+            }
+        };
+
+        self.push_inner_iterative(1, old_leaf_no, &sep, next_leaf_no)?;
+        self.record_prev_key(key);
+        self.key_count = self
+            .key_count
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        Ok(())
+    }
+
+    /// Iteratively inserts `(sep, right_child)` into open inner pages starting at `start_level`
+    /// (`CLAUDE.md §11`: flat loop bounded by [`MAX_LEVELS`], zero runtime recursion).
+    fn push_inner_iterative(
+        &mut self,
+        start_level: usize,
+        left_child: u64,
+        sep: &[u8],
+        right_child: u64,
+    ) -> Result<()> {
+        let mut cur_left = left_child;
+        let mut cur_right = right_child;
+        let mut cur_sep: smallvec::SmallVec<[u8; page::MAX_CELL]> =
+            smallvec::SmallVec::from_slice(sep);
+
+        for lvl in start_level..MAX_LEVELS {
+            let lvl_u8 = u8::try_from(lvl).map_err(|_| too_tall())?;
+            if lvl == self.levels.len() {
+                let inner_no = self.alloc_page()?;
+                let mut buf = self.alloc_level_buf()?;
+                page::init(&mut *buf, Kind::Inner, cur_left)?;
+                page::set_level(&mut *buf, lvl_u8)?;
+                if !page::insert(&mut *buf, 0, &cur_sep, Tail::Child(cur_right))? {
+                    return Err(corrupt_page("fresh inner root without room for first cell"));
+                }
+                self.levels.push(OpenLevel {
+                    page_no: inner_no,
+                    buf,
+                    count: 1,
+                });
+                return Ok(());
+            }
+
+            let fitted = {
+                let inner = self
+                    .levels
+                    .get_mut(lvl)
+                    .ok_or_else(|| LimboError::InternalError("fresh inner level missing".into()))?;
+                if page::insert(
+                    &mut *inner.buf,
+                    inner.count,
+                    &cur_sep,
+                    Tail::Child(cur_right),
+                )? {
+                    inner.count = inner
+                        .count
+                        .checked_add(1)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fitted {
+                return Ok(());
+            }
+
+            // Full inner page (`count >= 3`): eject its last cell `(last_key, last_child)` so
+            // `last_key` becomes both `I.high_key` (guaranteed `>= 10` bytes spare) and the
+            // separator propagated to `lvl + 1`, while `I_next` starts with `first = last_child`
+            // and cell `0 = (cur_sep, cur_right)` (`count == 1`, zero empty inner pages).
+            let next_inner_no = self.alloc_page()?;
+            let (old_inner_no, promoted_sep) = {
+                let inner = self
+                    .levels
+                    .get_mut(lvl)
+                    .ok_or_else(|| LimboError::InternalError("fresh inner level missing".into()))?;
+                let old_no = inner.page_no;
+                let last_idx = inner
+                    .count
+                    .checked_sub(1)
+                    .filter(|&i| i >= 1)
+                    .ok_or_else(|| corrupt_page("fresh inner split with fewer than two cells"))?;
+                let last_key: smallvec::SmallVec<[u8; page::MAX_CELL]> =
+                    smallvec::SmallVec::from_slice(page::key(&*inner.buf, last_idx)?);
+                let last_child = page::child(&*inner.buf, last_idx)?;
+                page::remove(&mut *inner.buf, last_idx)?;
+                page::set_high(&mut *inner.buf, Some(&last_key))?;
+                page::set_right(&mut *inner.buf, Some(next_inner_no))?;
+                let mut w = self.pool.write(old_no)?;
+                w.copy_from_slice(&*inner.buf);
+                drop(w);
+                page::init(&mut *inner.buf, Kind::Inner, last_child)?;
+                page::set_level(&mut *inner.buf, lvl_u8)?;
+                if !page::insert(&mut *inner.buf, 0, &cur_sep, Tail::Child(cur_right))? {
+                    return Err(corrupt_page(
+                        "fresh inner sibling without room for first cell",
+                    ));
+                }
+                inner.page_no = next_inner_no;
+                inner.count = 1;
+                (old_no, last_key)
+            };
+            cur_left = old_inner_no;
+            cur_right = next_inner_no;
+            cur_sep = promoted_sep;
+        }
+        Err(too_tall())
+    }
+
+    /// Flushes all open rightmost level pages (`0..height`) to the buffer pool and returns the
+    /// finalized tree root, height, key count, and allocated page list.
+    pub fn finish(mut self) -> Result<FreshTreeBuilt> {
+        if self.finished {
+            return Err(LimboError::InvalidArgument(
+                "fresh tree builder already finished".into(),
+            ));
+        }
+        for lvl in &self.levels {
+            self.flush_page(lvl.page_no, &lvl.buf)?;
+        }
+        let root_page = self
+            .levels
+            .last()
+            .ok_or_else(|| LimboError::InternalError("fresh tree builder has no root".into()))?
+            .page_no;
+        let height = u8::try_from(self.levels.len()).map_err(|_| too_tall())?;
+        let root_index = self
+            .allocated_pages
+            .iter()
+            .position(|&p| p == root_page)
+            .ok_or_else(|| {
+                LimboError::InternalError("fresh tree root missing from allocated pages".into())
+            })?;
+        // Free staging level buffers and `prev_key` before refunding their charges; transfer
+        // `allocated_pages` and its exact budget charge to the caller.
+        self.levels.clear();
+        let level_bytes = std::mem::take(&mut self.level_bufs_charged);
+        self.give_budget(level_bytes);
+        self.prev_key = Vec::new();
+        let key_bytes = std::mem::take(&mut self.prev_key_cap_charged);
+        self.give_budget(key_bytes);
+
+        self.finished = true;
+        let allocated_pages = std::mem::take(&mut self.allocated_pages);
+        let allocated_cap_charged = std::mem::take(&mut self.allocated_cap_charged);
+        Ok(FreshTreeBuilt {
+            root_page,
+            height,
+            key_count: self.key_count,
+            allocated_pages,
+            root_index,
+            allocated_cap_charged,
+        })
+    }
+}
+
+impl Drop for FreshTreeBuilder<'_> {
+    fn drop(&mut self) {
+        self.levels.clear();
+        let level_bytes = std::mem::take(&mut self.level_bufs_charged);
+        self.give_budget(level_bytes);
+
+        self.prev_key = Vec::new();
+        let key_bytes = std::mem::take(&mut self.prev_key_cap_charged);
+        self.give_budget(key_bytes);
+
+        if !self.finished && !self.allocated_pages.is_empty() {
+            if let Some(allocator) = self.allocator {
+                allocator.reclaim_pages(&self.allocated_pages);
+            }
+        }
+        self.allocated_pages = Vec::new();
+        let alloc_bytes = std::mem::take(&mut self.allocated_cap_charged);
+        self.give_budget(alloc_bytes);
+    }
+}
+
+/// Relocates internal page links of a freshly built page to 1-based relative page indices
+/// (`rel_idx + 1`, with `0` meaning `None`) and strips its zero free-space middle gap into
+/// `(head_len, tail_start)` + compact `out_data` for redo logging.
+pub(super) fn encode_fresh_page_compact(
+    page_bytes: &[u8],
+    page_to_rel: &[(u64, u64)],
+    out_data: &mut Vec<u8>,
+) -> Result<(u16, u16)> {
+    if page_bytes.len() != page::PAGE_SIZE {
+        return Err(corrupt_page("fresh page image wrong length"));
+    }
+    let mut copy = [0u8; page::PAGE_SIZE];
+    copy.copy_from_slice(page_bytes);
+
+    let map_ptr = |pool_page: u64| -> Result<u64> {
+        let idx = page_to_rel
+            .binary_search_by_key(&pool_page, |&(p, _)| p)
+            .map_err(|_| corrupt_page("fresh page link outside built page set"))?;
+        let rel = page_to_rel
+            .get(idx)
+            .map(|&(_, r)| r)
+            .ok_or_else(|| corrupt_page("fresh page link outside built page set"))?;
+        rel.checked_add(1).ok_or(LimboError::IntegerOverflow)
+    };
+
+    if let Some(right) = page::right(&copy)? {
+        write_page_u64(&mut copy, 8, map_ptr(right)?)?;
+    }
+    let count = page::count(&copy)?;
+    if page::kind(&copy)? == Kind::Inner {
+        let first = page::first(&copy)?;
+        write_page_u64(&mut copy, 16, map_ptr(first)?)?;
+        for i in 0..count {
+            let slot_off = i
+                .checked_mul(PAGE_SLOT)
+                .and_then(|n| n.checked_add(PAGE_HEADER))
+                .ok_or(LimboError::IntegerOverflow)?;
+            let cell_at = usize::from(read_page_u16(&copy, slot_off)?);
+            let klen = usize::from(read_page_u16(&copy, cell_at)? & KEY_LEN_MASK);
+            let child_off = cell_at
+                .checked_add(2)
+                .and_then(|n| n.checked_add(klen))
+                .ok_or(LimboError::IntegerOverflow)?;
+            let child = read_page_u64(&copy, child_off)?;
+            write_page_u64(&mut copy, child_off, map_ptr(child)?)?;
+        }
+    }
+
+    let head_len = count
+        .checked_mul(PAGE_SLOT)
+        .and_then(|n| n.checked_add(PAGE_HEADER))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let tail_start = usize::from(read_page_u16(&copy, 4)?);
+    let can_strip = head_len <= tail_start
+        && tail_start <= page::PAGE_SIZE
+        && copy
+            .get(head_len..tail_start)
+            .is_some_and(|gap| gap.iter().all(|&b| b == 0));
+
+    out_data.clear();
+    if can_strip {
+        let head_slice = copy
+            .get(..head_len)
+            .ok_or_else(|| corrupt_page("fresh page head past page"))?;
+        let tail_slice = copy
+            .get(tail_start..)
+            .ok_or_else(|| corrupt_page("fresh page tail past page"))?;
+        let total = head_slice
+            .len()
+            .checked_add(tail_slice.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        if out_data.capacity() < total {
+            out_data
+                .try_reserve(total.saturating_sub(out_data.len()))
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        out_data.extend_from_slice(head_slice);
+        out_data.extend_from_slice(tail_slice);
+        Ok((
+            u16::try_from(head_len).map_err(|_| LimboError::IntegerOverflow)?,
+            u16::try_from(tail_start).map_err(|_| LimboError::IntegerOverflow)?,
+        ))
+    } else {
+        if out_data.capacity() < page::PAGE_SIZE {
+            out_data
+                .try_reserve(page::PAGE_SIZE.saturating_sub(out_data.len()))
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        out_data.extend_from_slice(&copy);
+        let full = u16::try_from(page::PAGE_SIZE).map_err(|_| LimboError::IntegerOverflow)?;
+        Ok((full, full))
+    }
+}
+
+/// Reconstructs a compact fresh page image into `dst` (`PAGE_SIZE` bytes), structurally validates
+/// its header/cells fail-closed, and relocates all 1-based relative page links into `rel_to_pool`.
+pub(super) fn decode_and_relocate_fresh_page(
+    head_len: u16,
+    tail_start: u16,
+    data: &[u8],
+    rel_to_pool: &[u64],
+    dst: &mut [u8],
+) -> Result<()> {
+    if dst.len() != page::PAGE_SIZE {
+        return Err(corrupt_page("fresh page destination wrong length"));
+    }
+    let head_len = usize::from(head_len);
+    let tail_start = usize::from(tail_start);
+    if head_len > tail_start || tail_start > page::PAGE_SIZE {
+        return Err(corrupt_page("fresh page compact bounds invalid"));
+    }
+    let tail_len = page::PAGE_SIZE
+        .checked_sub(tail_start)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let expected_len = head_len
+        .checked_add(tail_len)
+        .ok_or(LimboError::IntegerOverflow)?;
+    if data.len() != expected_len {
+        return Err(corrupt_page("fresh page compact data length mismatch"));
+    }
+
+    dst.fill(0);
+    let head_src = data
+        .get(..head_len)
+        .ok_or_else(|| corrupt_page("fresh page head truncated"))?;
+    let tail_src = data
+        .get(head_len..)
+        .ok_or_else(|| corrupt_page("fresh page tail truncated"))?;
+    dst.get_mut(..head_len)
+        .ok_or_else(|| corrupt_page("fresh page head out of bounds"))?
+        .copy_from_slice(head_src);
+    dst.get_mut(tail_start..)
+        .ok_or_else(|| corrupt_page("fresh page tail out of bounds"))?
+        .copy_from_slice(tail_src);
+
+    let resolve_rel = |rel_1based: u64| -> Result<u64> {
+        let idx_u64 = rel_1based
+            .checked_sub(1)
+            .ok_or_else(|| corrupt_page("fresh page link is zero"))?;
+        let idx =
+            usize::try_from(idx_u64).map_err(|_| corrupt_page("fresh page link index overflow"))?;
+        rel_to_pool
+            .get(idx)
+            .copied()
+            .ok_or_else(|| corrupt_page("fresh page link past page_count"))
+    };
+
+    let kind = page::kind(dst)?;
+    let level = page::level(dst)?;
+    match kind {
+        Kind::Leaf if level == 0 => {}
+        Kind::Inner if level > 0 && usize::from(level) < MAX_LEVELS => {}
+        _ => return Err(corrupt_page("fresh page kind/level mismatch")),
+    }
+    let _ = page::high(dst)?;
+    let count = page::count(dst)?;
+
+    if let Some(rel_right) = page::right(dst)? {
+        write_page_u64(dst, 8, resolve_rel(rel_right)?)?;
+    }
+    match kind {
+        Kind::Leaf => {
+            for i in 0..count {
+                let _ = page::key(dst, i)?;
+                let _ = page::value(dst, i)?;
+            }
+        }
+        Kind::Inner => {
+            let rel_first = page::first(dst)?;
+            write_page_u64(dst, 16, resolve_rel(rel_first)?)?;
+            for i in 0..count {
+                let slot_off = i
+                    .checked_mul(PAGE_SLOT)
+                    .and_then(|n| n.checked_add(PAGE_HEADER))
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let cell_at = usize::from(read_page_u16(dst, slot_off)?);
+                let klen = usize::from(read_page_u16(dst, cell_at)? & KEY_LEN_MASK);
+                let child_off = cell_at
+                    .checked_add(2)
+                    .and_then(|n| n.checked_add(klen))
+                    .ok_or(LimboError::IntegerOverflow)?;
+                let rel_child = read_page_u64(dst, child_off)?;
+                write_page_u64(dst, child_off, resolve_rel(rel_child)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Tree {
+    /// Iteratively verifies all B-link structural invariants (`CLAUDE.md §11`: level-by-level
+    /// breadth-first walk, zero recursion): level numbers, page kinds, non-empty inner pages,
+    /// strictly ascending keys under [`Tree::compare`], exact parent-to-child fence bounds, and
+    /// exact left-to-right `high_key` / `right` sibling chains across every level.
+    pub fn verify_structure(&self, pool: &Pool) -> Result<TreeStructureStats> {
+        let cmp = self.compare();
+        let root_page = self.root();
+        let root_r = pool.read(root_page)?;
+        let root_level = page::level(&root_r)?;
+        if usize::from(root_level) >= MAX_LEVELS {
+            return Err(too_tall());
+        }
+        let expected_root_kind = if root_level == 0 {
+            Kind::Leaf
+        } else {
+            Kind::Inner
+        };
+        if page::kind(&root_r)? != expected_root_kind {
+            return Err(corrupt_page("root kind does not match level"));
+        }
+        if page::right(&root_r)?.is_some() || page::high(&root_r)?.is_some() {
+            return Err(corrupt_page("root must have no right sibling or high key"));
+        }
+        drop(root_r);
+
+        type LevelNode = (u64, Option<Vec<u8>>, Option<Vec<u8>>);
+        let height = root_level.checked_add(1).ok_or_else(too_tall)?;
+        let mut cur_level: Vec<LevelNode> = vec![(root_page, None, None)];
+        let mut leaf_pages = 0u64;
+        let mut inner_pages = 0u64;
+        let mut key_count = 0u64;
+        let mut global_prev_leaf_key: Option<Vec<u8>> = None;
+
+        for step in 0..usize::from(height) {
+            let expected_lvl = root_level
+                .checked_sub(u8::try_from(step).map_err(|_| too_tall())?)
+                .ok_or_else(too_tall)?;
+            let expected_kind = if expected_lvl == 0 {
+                Kind::Leaf
+            } else {
+                Kind::Inner
+            };
+            let mut next_level: Vec<LevelNode> = Vec::new();
+            let mut seen_pages: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+
+            for (idx, (page_no, low_fence, high_fence)) in cur_level.iter().enumerate() {
+                if !seen_pages.insert(*page_no) {
+                    return Err(corrupt_page("cycle or duplicate page in B-link level"));
+                }
+                let r = pool.read(*page_no)?;
+                if page::kind(&r)? != expected_kind || page::level(&r)? != expected_lvl {
+                    return Err(corrupt_page("page kind/level mismatch during verification"));
+                }
+                let expected_right = cur_level.get(idx.saturating_add(1)).map(|(p, _, _)| *p);
+                if page::right(&r)? != expected_right {
+                    return Err(corrupt_page(
+                        "page right sibling disagrees with parent order",
+                    ));
+                }
+                let actual_high = page::high(&r)?;
+                if actual_high != high_fence.as_deref() {
+                    return Err(corrupt_page(
+                        "page high_key disagrees with parent separator",
+                    ));
+                }
+                let count = page::count(&r)?;
+                let mut prev_in_page: Option<Vec<u8>> = None;
+                for i in 0..count {
+                    let k = page::key(&r, i)?;
+                    if let Some(prev) = prev_in_page.as_deref() {
+                        if cmp(prev, k) != Order::Less {
+                            return Err(corrupt_page("non-ascending keys inside page"));
+                        }
+                    }
+                    if let Some(low) = low_fence.as_deref() {
+                        if cmp(k, low) == Order::Less {
+                            return Err(corrupt_page("key below page low fence"));
+                        }
+                    }
+                    if let Some(high) = actual_high {
+                        if cmp(k, high) != Order::Less {
+                            return Err(corrupt_page("key at or above page high_key"));
+                        }
+                    }
+                    prev_in_page = Some(k.to_vec());
+                }
+
+                if expected_lvl == 0 {
+                    leaf_pages = leaf_pages
+                        .checked_add(1)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    for i in 0..count {
+                        let k = page::key(&r, i)?;
+                        if let Some(prev) = global_prev_leaf_key.as_deref() {
+                            if cmp(prev, k) != Order::Less {
+                                return Err(corrupt_page("leaf keys not globally ascending"));
+                            }
+                        }
+                        global_prev_leaf_key = Some(k.to_vec());
+                        key_count = key_count
+                            .checked_add(1)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                    }
+                } else {
+                    if count == 0 {
+                        return Err(corrupt_page("inner page has zero separator cells"));
+                    }
+                    inner_pages = inner_pages
+                        .checked_add(1)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let first_child = page::first(&r)?;
+                    let first_high = page::key(&r, 0)?.to_vec();
+                    next_level.push((first_child, low_fence.clone(), Some(first_high)));
+                    for i in 0..count {
+                        let child_no = page::child(&r, i)?;
+                        let child_low = Some(page::key(&r, i)?.to_vec());
+                        let child_high = if i.saturating_add(1) < count {
+                            Some(page::key(&r, i.saturating_add(1))?.to_vec())
+                        } else {
+                            high_fence.clone()
+                        };
+                        next_level.push((child_no, child_low, child_high));
+                    }
+                }
+            }
+            cur_level = next_level;
+        }
+
+        Ok(TreeStructureStats {
+            root_page,
+            height,
+            leaf_pages,
+            inner_pages,
+            key_count,
+        })
+    }
 }
 
 #[cfg(test)]
