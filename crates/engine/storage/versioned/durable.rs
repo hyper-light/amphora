@@ -2716,13 +2716,32 @@ impl Database {
         col_idx: u16,
         domain: IntDomain,
     ) -> Result<Option<EscrowSlotId>> {
+        self.register_escrow_column_if(d, tree, key, col_idx, domain, || true)
+    }
+
+    /// Like [`Database::register_escrow_column`], evaluating `allow` atomically under
+    /// `EscrowState::keys.write()` before claiming a slot or publishing the row.
+    pub(crate) fn register_escrow_column_if(
+        &self,
+        d: &mut Descender,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+        domain: IntDomain,
+        allow: impl FnOnce() -> bool,
+    ) -> Result<Option<EscrowSlotId>> {
         let tree = self.user_tree(tree)?;
         let _alone = self.gate.write();
         if self.has_column_feed_locked(tree) {
             return Err(escrow_not_columnar());
         }
         let others = match self.v.inspect_escrow_column(tree, key, col_idx, domain)? {
-            ExistingEscrow::Registered(existing) => return Ok(Some(existing)),
+            ExistingEscrow::Registered(existing) => {
+                if !allow() {
+                    return Ok(None);
+                }
+                return Ok(Some(existing));
+            }
             ExistingEscrow::Unregistered(others) => others,
         };
         // The gate held exclusive keeps every commit out, so `visible` stays at `snap.start`
@@ -2774,8 +2793,17 @@ impl Database {
                 "versioned storage: row of tree {tree} leaves insufficient inline room for escrow column {col_idx}"
             )));
         }
-        self.v
-            .register_escrow_column_at(tree, key, col_idx, domain, Some(value), snap_start)
+        self.v.register_escrow_column_at_if(
+            super::version::EscrowColSpec {
+                tree,
+                key,
+                col_idx,
+                domain,
+            },
+            Some(value),
+            snap_start,
+            allow,
+        )
     }
 
     /// Quiesces active escrow columns on row `(tree, key)` under `self.gate.write()`:

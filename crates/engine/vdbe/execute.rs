@@ -1429,11 +1429,13 @@ pub fn op_open_read(
     // `AC-NS.2.1`).
     if *db == crate::MAIN_DB_ID {
         if let Some(switch) = program.connection.main_versioned() {
-            let for_write = !program.is_readonly();
+            let intent = if program.is_readonly() {
+                crate::storage::versioned::switch::CursorIntent::ReadOnly
+            } else {
+                crate::storage::versioned::switch::CursorIntent::ReadInWriteStmt
+            };
             let opening = program.opening();
-            if try_reuse_versioned_cursor(
-                state, *cursor_id, switch, *root_page, for_write, opening,
-            )? {
+            if try_reuse_versioned_cursor(state, *cursor_id, switch, *root_page, intent, opening)? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
@@ -1444,7 +1446,7 @@ pub fn op_open_read(
                 cursor_type,
                 *root_page,
                 &pager,
-                for_write,
+                intent,
             )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
@@ -1452,9 +1454,13 @@ pub fn op_open_read(
             }
         }
     } else if let Some(switch) = program.connection.versioned_for(*db) {
-        let for_write = !program.is_readonly();
+        let intent = if program.is_readonly() {
+            crate::storage::versioned::switch::CursorIntent::ReadOnly
+        } else {
+            crate::storage::versioned::switch::CursorIntent::ReadInWriteStmt
+        };
         let opening = program.opening();
-        if try_reuse_versioned_cursor(state, *cursor_id, &switch, *root_page, for_write, opening)? {
+        if try_reuse_versioned_cursor(state, *cursor_id, &switch, *root_page, intent, opening)? {
             state.pc += 1;
             return Ok(InsnFunctionStepResult::Step);
         }
@@ -1465,7 +1471,7 @@ pub fn op_open_read(
             cursor_type,
             *root_page,
             &pager,
-            for_write,
+            intent,
         )? {
             replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
             state.pc += 1;
@@ -16601,7 +16607,7 @@ fn try_reuse_versioned_cursor(
     cursor_id: usize,
     switch: &crate::storage::versioned::switch::Switch,
     root_page: i64,
-    for_write: bool,
+    intent: crate::storage::versioned::switch::CursorIntent,
     opening: crate::storage::versioned::switch::Opening,
 ) -> Result<bool> {
     if let Some(mut kept) = state
@@ -16613,7 +16619,7 @@ fn try_reuse_versioned_cursor(
             if let Some(vcursor) = (cursor.as_mut() as &mut dyn Any)
                 .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>(
             ) {
-                switch.try_rebind_cursor(vcursor, root_page, for_write, opening)?
+                switch.try_rebind_cursor(vcursor, root_page, intent, opening)?
             } else {
                 false
             }
@@ -16637,17 +16643,13 @@ fn versioned_cursor(
     cursor_type: &CursorType,
     root_page: i64,
     pager: &Arc<Pager>,
-    for_write: bool,
+    intent: crate::storage::versioned::switch::CursorIntent,
 ) -> Result<Option<Cursor>> {
     let conn = &program.connection;
     let cursor = match cursor_type {
-        CursorType::BTreeTable(table) if table.has_rowid => switch.cursor_with_access(
-            root_page,
-            None,
-            pager.clone(),
-            for_write,
-            program.opening(),
-        )?,
+        CursorType::BTreeTable(table) if table.has_rowid => {
+            switch.cursor_with_access(root_page, None, pager.clone(), intent, program.opening())?
+        }
         // A WITHOUT ROWID table is keyed by its primary key's record, as the pager's cursor keys it.
         CursorType::BTreeTable(table) => switch.cursor_with_access_lazy(
             root_page,
@@ -16662,7 +16664,7 @@ fn versioned_cursor(
                 .clone())
             }),
             pager.clone(),
-            for_write,
+            intent,
             program.opening(),
         )?,
         CursorType::BTreeIndex(index) => switch.cursor_with_access_lazy(
@@ -16707,7 +16709,7 @@ fn versioned_cursor(
                 )))
             }),
             pager.clone(),
-            for_write,
+            intent,
             program.opening(),
         )?,
         _ => return Ok(None),
@@ -16815,14 +16817,26 @@ pub fn op_open_write(
         if *db == crate::MAIN_DB_ID {
             if let Some(switch) = program.connection.main_versioned() {
                 let opening = program.opening();
-                if try_reuse_versioned_cursor(state, *cursor_id, switch, root_page, true, opening)?
-                {
+                if try_reuse_versioned_cursor(
+                    state,
+                    *cursor_id,
+                    switch,
+                    root_page,
+                    crate::storage::versioned::switch::CursorIntent::WriteTree,
+                    opening,
+                )? {
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
                 }
-                if let Some(cursor) =
-                    versioned_cursor(program, *db, switch, cursor_type, root_page, &pager, true)?
-                {
+                if let Some(cursor) = versioned_cursor(
+                    program,
+                    *db,
+                    switch,
+                    cursor_type,
+                    root_page,
+                    &pager,
+                    crate::storage::versioned::switch::CursorIntent::WriteTree,
+                )? {
                     replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                     state.pc += 1;
                     return Ok(InsnFunctionStepResult::Step);
@@ -16830,13 +16844,26 @@ pub fn op_open_write(
             }
         } else if let Some(switch) = program.connection.versioned_for(*db) {
             let opening = program.opening();
-            if try_reuse_versioned_cursor(state, *cursor_id, &switch, root_page, true, opening)? {
+            if try_reuse_versioned_cursor(
+                state,
+                *cursor_id,
+                &switch,
+                root_page,
+                crate::storage::versioned::switch::CursorIntent::WriteTree,
+                opening,
+            )? {
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);
             }
-            if let Some(cursor) =
-                versioned_cursor(program, *db, &switch, cursor_type, root_page, &pager, true)?
-            {
+            if let Some(cursor) = versioned_cursor(
+                program,
+                *db,
+                &switch,
+                cursor_type,
+                root_page,
+                &pager,
+                crate::storage::versioned::switch::CursorIntent::WriteTree,
+            )? {
                 replace_cursor(&mut state.cursors, *cursor_id, cursor)?;
                 state.pc += 1;
                 return Ok(InsnFunctionStepResult::Step);

@@ -1581,28 +1581,38 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
   duplicated shadow map on `Storage`). When a `CommutativeDeltaUpdate` encounters real write
   contention (`WriteWriteConflict` or PostgreSQL `RowTaken`), `Switch` lazily enables `EscrowTable`
   with hardware/OS-page-derived capacity (`lanes * (os_page_bytes / size_of::<EscrowSlot>())`,
-  halving on `MemoryBudget`) and attempts `Database::register_escrow_column` under a Dekker-ordered
-  `Storage::escrow_transition` mutex (skipped only when THIS target tree has a kept `COLUMNAR` feed
-  via `Database::has_column_feed(tree)` or an active general-write pin in `general_write_pins`). If
-  the conflicting writer already committed, registration succeeds immediately and autocommit /
-  `READ COMMITTED` statements execute `Versioned::escrow_add` without aborting; if the conflicting
-  writer is still open, a bounded `PendingEscrowPromotion` is queued and drained in `Switch::end`
-  immediately after the holder finishes. `Storage::escrow_direct_hits()` increments strictly on
-  committed escrow reservations inside `Switch::end` (never on refused commits or rollbacks).
-  Recording `Storage::escrow_registered_at` in `has_undurable_read_floor` and requiring
+  halving on `MemoryBudget`) and attempts `Database::register_escrow_column_if` under a
+  `Storage::escrow_transition` mutex plus an atomic Dekker check inside `EscrowState::keys.write()`
+  (`SeqCst` `active_rows` vs `general_write_pins`, skipped only when THIS target tree has a kept
+  `COLUMNAR` feed via `Database::has_column_feed(tree)` or an active general-write pin in
+  `general_write_pins`, so no slot is ever published while pinned). If the conflicting writer
+  already committed, registration succeeds immediately and autocommit / `READ COMMITTED` statements
+  execute `Versioned::escrow_add` without aborting; if the conflicting writer is still open, a
+  bounded `PendingEscrowPromotion` is queued and drained in `Switch::end` immediately after the
+  holder finishes. `Storage::escrow_direct_hits()` increments strictly on committed escrow
+  reservations inside `Switch::end` (never on refused commits or rollbacks). Recording
+  `Storage::escrow_registered_at` in `has_undurable_read_floor` and requiring
   `txn.start >= registered_at` before admitting `escrow_add` guarantees that every transaction
   holding an escrow reservation has `txn.start >= history.floor`, while snapshots predating
   registration read exact pre-registration MVCC versions from the B-link tree.
 - **Seamless SQL quiescing and re-promotion (`Switch::quiesce_escrow_row_for_write`,
-  `Switch::prepare_general_write_tree`).** Before any non-commutative general write (`PointUpdate`,
-  `PointDelete`, VDBE write cursors for `UPDATE`/`DELETE`/`RETURNING`/`FOR UPDATE`/`WHERE id IN
-  (...)`/`CREATE INDEX`/`ALTER TABLE`, `Switch::clear`, or `Database::keep_columns` building a
-  `COLUMNAR` copy on that tree), `Switch` pins the tree against concurrent re-promotion until the
-  transaction ends and quiesces the active escrow row/tree via `Database::quiesce_escrow_{row,tree}`
-  (§16.6). If an escrow holder still has an open reservation, the general writer receives a clean
-  retryable `WriteWriteConflict` (never `InvalidArgument`); once quiesced, the general write
-  succeeds normally, pre-quiesce readers keep exact snapshot isolation via `EscrowTree::quiesced`,
-  and renewed delta contention re-promotes the row automatically.
+  `Switch::prepare_general_write_tree`, `CursorIntent`).** Cursor opens distinguish
+  `CursorIntent::ReadOnly` (read-only statements), `CursorIntent::ReadInWriteStmt` (`OpenRead`
+  cursors inside write statements such as `INSERT INTO dst SELECT ... FROM src`, scalar subqueries,
+  or `CREATE INDEX` table scans, which join the write transaction's snapshot and read through the
+  escrow overlay without pinning or quiescing the read-only source tree), and
+  `CursorIntent::WriteTree` (`OpenWrite` cursors for `UPDATE`/`DELETE`/`RETURNING`/`FOR UPDATE`/
+  `WHERE id IN (...)`/`ALTER TABLE` rewrites, `Switch::clear`, or zone-map scans). Before any
+  non-commutative general write (`PointUpdate`, `PointDelete`, `CursorIntent::WriteTree`,
+  `Switch::clear`, or `Database::keep_columns` building a `COLUMNAR` copy on that tree), `Switch`
+  pins the tree against concurrent re-promotion until the transaction ends and quiesces the active
+  escrow row/tree via `Database::quiesce_escrow_{row,tree}` (§16.6). If an escrow holder still has
+  an open reservation, the general writer receives a clean retryable `WriteWriteConflict` (never
+  `InvalidArgument`), and self-conflicting escrow holders mark `EscrowTree::quiesce_pending`
+  directly on the tree's registry entry (bounded by `EscrowTable::capacity()` with zero separate
+  queue and zero silent drops) to drain immediately in `Switch::end`; once quiesced, the general
+  write succeeds normally, pre-quiesce readers keep exact snapshot isolation via
+  `EscrowTree::quiesced`, and renewed delta contention re-promotes the row automatically.
 - **Snapshot-exact escrow read overlay across both fast and VDBE paths.** Because `VersionedCursor`
   reads cells holding pre-registration values (`§16.6`), `PointSelect`
   (`Switch::escrow_overrides_for_row`) and VDBE scans/aggregates/transfers

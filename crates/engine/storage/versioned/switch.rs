@@ -130,17 +130,39 @@ pub struct Storage {
     pending_escrow_flag: AtomicBool,
     /// Bounded pending hot-row escrow promotions (`len <= escrow_capacity`).
     pending_escrow: Mutex<Vec<PendingEscrowPromotion>>,
-    /// Lock-free flag indicating trees queued for deferred quiescing after a self-conflicting
-    /// escrow-holding transaction rolls back in [`Switch::end`].
-    pending_quiesce_flag: AtomicBool,
-    /// Bounded pending tree quiesces drained after rollback in [`Switch::end`].
-    pending_quiesce: Mutex<Vec<u64>>,
     /// Derived escrow slot capacity once lazily initialized (`0` until enabled).
     escrow_capacity: AtomicUsize,
     /// Monotonic highest published timestamp at which an escrow slot was registered (`0` if none):
     /// forces `FULL` readers/transactions to snapshot at `visible` until durability reaches it so
     /// every transaction opening after registration has `txn.start >= registered_at`.
     escrow_registered_at: AtomicU64,
+}
+
+/// Access intent for opening or rebinding a [`VersionedCursor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorIntent {
+    /// Read-only cursor in a read-only statement: eligible for zero-`Txn` durable snapshots and
+    /// never pins or quiesces escrow on the target tree.
+    ReadOnly,
+    /// Read-only cursor in a write statement (e.g., `INSERT INTO dst SELECT ... FROM src`): joins
+    /// the write transaction's snapshot so own writes and uncommitted escrow deltas are visible,
+    /// without pinning or quiescing escrow on the read-only source tree.
+    ReadInWriteStmt,
+    /// Write or row-locking cursor (`OpenWrite`, `ClearBtree`, zone-map scan): joins the write
+    /// transaction and pins/quiesces active escrow on the target tree before access.
+    WriteTree,
+}
+
+impl CursorIntent {
+    #[inline]
+    fn opens_write_txn(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    #[inline]
+    fn mutates_tree(self) -> bool {
+        matches!(self, Self::WriteTree)
+    }
 }
 
 /// One contended hot commutative column queued for lazy escrow registration once the open writer
@@ -268,8 +290,6 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         general_write_pins: RwLock::new(FxHashMap::default()),
         pending_escrow_flag: AtomicBool::new(false),
         pending_escrow: Mutex::new(Vec::new()),
-        pending_quiesce_flag: AtomicBool::new(false),
-        pending_quiesce: Mutex::new(Vec::new()),
         escrow_capacity: AtomicUsize::new(0),
         escrow_registered_at: AtomicU64::new(0),
     }))
@@ -423,13 +443,13 @@ impl Storage {
 
     fn pin_general_write_tree(&self, tree: u64) {
         if let Some(pin) = self.general_write_pins.read().get(&tree) {
-            pin.fetch_add(1, Ordering::AcqRel);
+            pin.fetch_add(1, Ordering::SeqCst);
             return;
         }
         let mut pins = self.general_write_pins.write();
         pins.entry(tree)
             .or_insert_with(|| AtomicUsize::new(0))
-            .fetch_add(1, Ordering::AcqRel);
+            .fetch_add(1, Ordering::SeqCst);
     }
 
     fn unpin_general_write_tree(&self, tree: u64) {
@@ -454,20 +474,7 @@ impl Storage {
         self.general_write_pins
             .read()
             .get(&tree)
-            .is_some_and(|pin| pin.load(Ordering::Acquire) > 0)
-    }
-
-    fn queue_pending_quiesce(&self, tree: u64) {
-        let cap = self
-            .escrow_capacity
-            .load(Ordering::Acquire)
-            .max(self.derived_escrow_capacity());
-        let mut pending = self.pending_quiesce.lock();
-        if pending.len() >= cap || pending.contains(&tree) {
-            return;
-        }
-        pending.push(tree);
-        self.pending_quiesce_flag.store(true, Ordering::Release);
+            .is_some_and(|pin| pin.load(Ordering::SeqCst) > 0)
     }
 
     fn prune_retired_escrow(&self, dropped: &[u64]) {
@@ -475,12 +482,6 @@ impl Storage {
             let mut pending = self.pending_escrow.lock();
             pending.retain(|p| !dropped.contains(&p.tree));
             self.pending_escrow_flag
-                .store(!pending.is_empty(), Ordering::Release);
-        }
-        if !dropped.is_empty() && self.pending_quiesce_flag.load(Ordering::Acquire) {
-            let mut pending = self.pending_quiesce.lock();
-            pending.retain(|t| !dropped.contains(t));
-            self.pending_quiesce_flag
                 .store(!pending.is_empty(), Ordering::Release);
         }
         if !dropped.is_empty() {
@@ -2570,7 +2571,7 @@ impl Switch {
         &self,
         cursor: &mut VersionedCursor,
         root_page: i64,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<bool> {
         let tree = tree_of(root_page)?;
@@ -2578,12 +2579,12 @@ impl Switch {
         if !cursor.can_reuse_for(&self.db, tree, catalog_epoch) {
             return Ok(false);
         }
-        if for_write {
+        if intent.mutates_tree() {
             self.prepare_general_write_tree(tree)?;
         }
         let access = {
             let mut state = self.state.lock();
-            self.access_for_open(&mut state, for_write, opening)?
+            self.access_for_open(&mut state, intent.opens_write_txn(), opening)?
         };
         cursor.rebind(access)?;
         Ok(true)
@@ -4246,26 +4247,33 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
-        self.cursor_with_access(root_page, index, pager, true, Opening::InTransaction)
+        self.cursor_with_access(
+            root_page,
+            index,
+            pager,
+            CursorIntent::WriteTree,
+            Opening::InTransaction,
+        )
     }
 
-    /// [`Switch::cursor`], passing whether the statement may write (`for_write`) and how it stands
-    /// to its transaction ([`Opening`]): clean read-only autocommit `FULL` statements
-    /// use `Access::Read(Snapshot)` with zero `Txn` allocation, zero per-row locks, and zero
-    /// flushes, whereas write and explicit-transaction statements open a full `SharedTxn`.
+    /// [`Switch::cursor`], passing the cursor's [`CursorIntent`] and how it stands to its
+    /// transaction ([`Opening`]): clean read-only autocommit `FULL` statements use
+    /// `Access::Read(Snapshot)` with zero `Txn` allocation, read-only cursors in write statements
+    /// join the write `SharedTxn` without quiescing escrow on their source tree, and write cursors
+    /// pin and quiesce active escrow on the target tree before opening.
     pub fn cursor_with_access(
         &self,
         root_page: i64,
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
         self.cursor_with_access_lazy(
             root_page,
             index.map(|info| move || Ok(Some(info))),
             pager,
-            for_write,
+            intent,
             opening,
         )
     }
@@ -4279,13 +4287,14 @@ impl Switch {
         root_page: i64,
         make_index: Option<impl FnOnce() -> Result<Option<Arc<IndexInfo>>>>,
         pager: Arc<Pager>,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
-        if for_write {
+        if intent.mutates_tree() {
             self.prepare_general_write_tree(tree)?;
         }
+        let for_write = intent.opens_write_txn();
         let (order, access) = {
             let mut state = self.state.lock();
             let catalog_epoch = self.db.v.catalog_epoch();
@@ -5031,7 +5040,7 @@ impl Switch {
         }
         let dropping = self.drop_now(gone);
         self.storage.unpin_general_write_trees(&pinned_write_trees);
-        if self.storage.pending_quiesce_flag.load(Ordering::Acquire) {
+        if self.db.v.has_pending_escrow_quiesces() {
             self.drain_pending_escrow_quiesces();
         }
         ended?;
@@ -5224,7 +5233,7 @@ impl Switch {
             Err(err) => {
                 self.unpin_newly_pinned_write_tree(tree, newly_pinned);
                 if matches!(err, LimboError::WriteWriteConflict) && self.own_txn_holds_escrow() {
-                    self.storage.queue_pending_quiesce(tree);
+                    self.db.v.request_escrow_tree_quiesce(tree);
                 }
                 Err(err)
             }
@@ -5262,7 +5271,7 @@ impl Switch {
             Ok(_) => Ok(()),
             Err(err) => {
                 if matches!(err, LimboError::WriteWriteConflict) && own_holds_escrow {
-                    self.storage.queue_pending_quiesce(tree);
+                    self.db.v.request_escrow_tree_quiesce(tree);
                 }
                 Err(err)
             }
@@ -5303,18 +5312,12 @@ impl Switch {
         let registered = {
             let mut d = self.d.lock();
             self.db
-                .register_escrow_column(&mut d, tree, &rowid8, col_idx, domain)
+                .register_escrow_column_if(&mut d, tree, &rowid8, col_idx, domain, || {
+                    !self.storage.is_general_write_pinned(tree)
+                })
         };
         match registered {
             Ok(Some(_)) => {
-                // Dekker re-check: if a concurrent general write cursor pinned `tree` right before
-                // registration published `active_rows`, immediately quiesce so the cursor never
-                // observes an active escrow slot.
-                if self.storage.is_general_write_pinned(tree) {
-                    let mut d = self.d.lock();
-                    let _ = self.db.quiesce_escrow_row(&mut d, tree, &rowid8);
-                    return Ok(EscrowRegOutcome::Declined);
-                }
                 let reg_at = self
                     .db
                     .v
@@ -5335,13 +5338,7 @@ impl Switch {
     }
 
     fn drain_pending_escrow_quiesces(&self) {
-        let drained = {
-            let mut pending = self.storage.pending_quiesce.lock();
-            self.storage
-                .pending_quiesce_flag
-                .store(false, Ordering::Release);
-            std::mem::take(&mut *pending)
-        };
+        let drained = self.db.v.take_pending_escrow_quiesce_trees();
         if drained.is_empty() {
             return;
         }
@@ -5351,13 +5348,10 @@ impl Switch {
             }
             let _trans = self.storage.escrow_transition.lock();
             let mut d = self.d.lock();
-            if matches!(
-                self.db.quiesce_escrow_tree(&mut d, tree),
-                Err(LimboError::WriteWriteConflict)
-            ) {
+            if self.db.quiesce_escrow_tree(&mut d, tree).is_err() {
                 drop(d);
                 drop(_trans);
-                self.storage.queue_pending_quiesce(tree);
+                self.db.v.request_escrow_tree_quiesce(tree);
             }
         }
     }
@@ -6122,10 +6116,11 @@ impl Switch {
                         let own_holds_escrow = txn.holds_escrow();
                         drop(d);
                         drop(guard);
-                        let _ = self.pin_general_write_tree_for_txn(table_tree);
+                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
                         if let Err(err) =
                             self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
                         {
+                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
                             self.rollback_direct_write_after_error(
                                 &prep,
                                 opts.in_txn,
@@ -6395,10 +6390,11 @@ impl Switch {
                         let own_holds_escrow = txn.holds_escrow();
                         drop(d);
                         drop(guard);
-                        let _ = self.pin_general_write_tree_for_txn(table_tree);
+                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
                         if let Err(err) =
                             self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
                         {
+                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
                             self.rollback_direct_write_after_error(
                                 &prep,
                                 in_txn,
@@ -10065,5 +10061,125 @@ mod tests {
             Some(1500),
             "2-hop batch lookup must see evacuated aid 150 identically to VDBE oracle"
         );
+    }
+
+    /// W3-2-FIX-R3 (`P4`, §16.8): `Database::register_escrow_column_if` and
+    /// `Switch::try_register_escrow_slot` decline atomically under `state.keys.write()` when the
+    /// tree is pinned for general writes, claiming zero slots, exposing zero active rows, and
+    /// leaving zero budget leaks so no third session can grab a reservation on a declined slot.
+    #[test]
+    fn register_escrow_column_if_declines_atomically_when_pinned() {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
+        let root = conn
+            .schema
+            .borrow()
+            .get_btree_table("acct")
+            .unwrap()
+            .root_page;
+        let tree = super::tree_of(root).unwrap();
+        let sw = conn.main_versioned().unwrap();
+        sw.storage.ensure_escrow_enabled().unwrap();
+        let budget_before = sw.db.v.budget_held();
+
+        let key1 = super::rowid_key(1);
+        let mut d = super::Descender::new();
+        let res = sw
+            .db
+            .register_escrow_column_if(&mut d, tree, &key1, 1, super::IntDomain::Int8, || false)
+            .unwrap();
+        assert_eq!(res, None, "declined allow() must return Ok(None)");
+        assert!(!sw.db.v.tree_has_active_escrow(tree));
+        assert!(!sw.db.v.has_escrow());
+        assert_eq!(sw.db.v.budget_held(), budget_before);
+
+        // Pin `tree` as a concurrent general writer would, then run `try_register_escrow_slot`.
+        assert!(sw.pin_general_write_tree_for_txn(tree));
+        let outcome = sw
+            .try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+            .unwrap();
+        assert_eq!(outcome, super::EscrowRegOutcome::Declined);
+        assert!(!sw.db.v.tree_has_active_escrow(tree));
+        assert!(!sw.db.v.has_escrow());
+        sw.unpin_newly_pinned_write_tree(tree, true);
+
+        // Once unpinned, registration succeeds cleanly.
+        let outcome = sw
+            .try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+            .unwrap();
+        assert_eq!(outcome, super::EscrowRegOutcome::Registered);
+        assert!(sw.db.v.tree_has_active_escrow(tree));
+    }
+
+    /// W3-2-FIX-R3 (`P5`, `CLAUDE.md §2–3`): deferred quiescing lives on `EscrowTree` itself
+    /// (`quiesce_pending`), so every active escrowed tree up to 100% of `EscrowTable::capacity()`
+    /// is retained with zero separate queue and zero silent drops, and cleared automatically when
+    /// a tree quiesces or drops.
+    #[test]
+    fn escrow_tree_pending_quiesce_flag_bounded_by_active_trees_with_zero_drops() {
+        let disk: Arc<dyn super::super::disk::Disk> =
+            Arc::new(super::super::disk::Simulated::new(931, 1).unwrap());
+        let cmp = || -> super::super::blink::Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+        let db = super::super::durable::Database::open(disk, 64, 1, cmp).unwrap();
+        let mut d = super::Descender::new();
+        let cap = 4usize;
+        db.v.enable_escrow(cap).unwrap();
+
+        let mut trees = Vec::new();
+        for i in 0..cap {
+            let tree = db.make_tree(&mut d, cmp()).unwrap();
+            let mut tx = db.begin().unwrap();
+            let rec = crate::types::ImmutableRecord::from_values(
+                &[
+                    crate::Value::from_i64(1),
+                    crate::Value::from_i64(100 + i as i64),
+                ],
+                2,
+            );
+            db.put(&mut d, &mut tx, tree, b"k", rec.get_payload())
+                .unwrap();
+            db.commit(tx, &mut d, db.lane(), true).unwrap();
+            db.register_escrow_column(&mut d, tree, b"k", 1, super::IntDomain::Int8)
+                .unwrap()
+                .unwrap();
+            trees.push(tree);
+        }
+
+        // Request deferred quiesce on ALL `cap` active trees plus an unregistered tree id.
+        for &tree in &trees {
+            db.v.request_escrow_tree_quiesce(tree);
+            // Idempotent re-request must not double-count.
+            db.v.request_escrow_tree_quiesce(tree);
+        }
+        db.v.request_escrow_tree_quiesce(999_999);
+        assert!(db.v.has_pending_escrow_quiesces());
+
+        let mut drained = db.v.take_pending_escrow_quiesce_trees();
+        drained.sort_unstable();
+        let mut expected = trees.clone();
+        expected.sort_unstable();
+        assert_eq!(
+            drained, expected,
+            "every active escrowed tree up to full capacity must drain with zero drops"
+        );
+        assert!(!db.v.has_pending_escrow_quiesces());
+
+        // Marking pending then quiescing or dropping clears the pending flag automatically.
+        db.v.request_escrow_tree_quiesce(trees[0]);
+        assert!(db.v.has_pending_escrow_quiesces());
+        assert!(db.quiesce_escrow_row(&mut d, trees[0], b"k").unwrap());
+        assert!(!db.v.has_pending_escrow_quiesces());
+
+        db.v.request_escrow_tree_quiesce(trees[1]);
+        assert!(db.v.has_pending_escrow_quiesces());
+        db.drop_tree(&mut d, trees[1]).unwrap();
+        assert!(!db.v.has_pending_escrow_quiesces());
     }
 }

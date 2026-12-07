@@ -11452,6 +11452,8 @@ struct EscrowState {
     active_rows: AtomicUsize,
     /// Number of quiesced rows retained for pre-quiesce open snapshots until `lwm >= quiesced_at`.
     quiesced_rows: AtomicUsize,
+    /// Number of trees in `keys` with `quiesce_pending == true` (updated under `keys.write()`).
+    pending_quiesce_trees: AtomicUsize,
 }
 
 impl Drop for EscrowState {
@@ -11475,6 +11477,14 @@ pub(crate) enum ExistingEscrow {
     /// Column `col_idx` is not yet registered; carries any other registered `(col_idx, domain)`
     /// columns on the same row so durable registration can bound total inline record growth.
     Unregistered(SmallVec<[(u16, IntDomain); 1]>),
+}
+
+/// Target column metadata for registering an active escrow slot (`Versioned::register_escrow_column_at_if`).
+pub(crate) struct EscrowColSpec<'a> {
+    pub(crate) tree: u64,
+    pub(crate) key: &'a [u8],
+    pub(crate) col_idx: u16,
+    pub(crate) domain: IntDomain,
 }
 
 /// One active registered escrow column on a row, anchored at its registration timestamp `reg_at`.
@@ -11519,6 +11529,10 @@ struct EscrowTree {
     rows: FxHashMap<Vec<u8>, ActiveEscrowRow>,
     quiesced: FxHashMap<Vec<u8>, QuiescedColumns>,
     dropped_at: Option<Ts>,
+    /// Marked when an escrow-holding transaction self-conflicts trying to quiesce this tree;
+    /// drained in `Switch::end` right after the reservation releases. Bounded by
+    /// `EscrowTable::capacity()` by construction with zero separate queue and zero silent drops.
+    quiesce_pending: bool,
 }
 
 /// The bytes an active registry row charges: its map entry, its key's `key_len` bytes, and its
@@ -12373,6 +12387,10 @@ impl Versioned {
                 state.table.slot(col.slot_id)?.retire();
             }
         }
+        if escrowed.quiesce_pending {
+            escrowed.quiesce_pending = false;
+            state.pending_quiesce_trees.fetch_sub(1, Ordering::AcqRel);
+        }
         if escrowed.dropped_at.is_none() {
             escrowed.dropped_at = Some(at);
             state.dropped_trees.fetch_add(1, Ordering::AcqRel);
@@ -12398,6 +12416,7 @@ impl Versioned {
         let mut trees = 0usize;
         let mut dropped_active = 0usize;
         let mut dropped_quiesced = 0usize;
+        let mut dropped_pending = 0usize;
         for escrowed in by_tree.values().filter(|escrowed| forgotten(escrowed)) {
             freed = freed
                 .checked_add(escrow_tree_bytes(escrowed)?)
@@ -12409,6 +12428,11 @@ impl Versioned {
             dropped_quiesced = dropped_quiesced
                 .checked_add(escrowed.quiesced.len())
                 .ok_or(LimboError::IntegerOverflow)?;
+            if escrowed.quiesce_pending {
+                dropped_pending = dropped_pending
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+            }
         }
         by_tree.retain(|_, escrowed| !forgotten(escrowed));
         state.dropped_trees.fetch_sub(trees, Ordering::AcqRel);
@@ -12421,6 +12445,11 @@ impl Versioned {
             state
                 .quiesced_rows
                 .fetch_sub(dropped_quiesced, Ordering::AcqRel);
+        }
+        if dropped_pending > 0 {
+            state
+                .pending_quiesce_trees
+                .fetch_sub(dropped_pending, Ordering::AcqRel);
         }
         drop(by_tree);
         if freed > 0 {
@@ -16109,6 +16138,7 @@ impl Versioned {
             dropped_trees: AtomicUsize::new(0),
             active_rows: AtomicUsize::new(0),
             quiesced_rows: AtomicUsize::new(0),
+            pending_quiesce_trees: AtomicUsize::new(0),
         });
         // A losing state gives its table charge back as it drops.
         drop(self.escrow.set(state));
@@ -16159,7 +16189,7 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return false;
         };
-        if state.active_rows.load(Ordering::Acquire) == 0 {
+        if state.active_rows.load(Ordering::SeqCst) == 0 {
             return false;
         }
         state
@@ -16176,7 +16206,7 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return false;
         };
-        if state.active_rows.load(Ordering::Acquire) == 0 {
+        if state.active_rows.load(Ordering::SeqCst) == 0 {
             return false;
         }
         state
@@ -16184,6 +16214,61 @@ impl Versioned {
             .read()
             .get(&tree)
             .is_some_and(|t| t.dropped_at.is_none() && t.rows.contains_key(key))
+    }
+
+    /// Marks `tree` for deferred quiescing once its active escrow holder finishes. Stored directly
+    /// on [`EscrowTree::quiesce_pending`] so it is bounded by `EscrowTable::capacity()` with zero
+    /// separate queue and zero silent drops; a no-op if `tree` has no active un-dropped escrow rows.
+    pub fn request_escrow_tree_quiesce(&self, tree: u64) {
+        let Some(state) = self.escrow.get() else {
+            return;
+        };
+        if state.active_rows.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut by_tree = state.keys.write();
+        let Some(escrowed) = by_tree.get_mut(&tree) else {
+            return;
+        };
+        if escrowed.dropped_at.is_some() || escrowed.rows.is_empty() {
+            return;
+        }
+        if !escrowed.quiesce_pending {
+            escrowed.quiesce_pending = true;
+            state.pending_quiesce_trees.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Lock-free check of whether any active escrowed tree has a deferred quiesce pending.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_escrow_quiesces(&self) -> bool {
+        self.escrow
+            .get()
+            .is_some_and(|s| s.pending_quiesce_trees.load(Ordering::Acquire) > 0)
+    }
+
+    /// Clears all pending quiesce flags and returns every tree that still has active un-dropped
+    /// escrow rows.
+    pub fn take_pending_escrow_quiesce_trees(&self) -> Vec<u64> {
+        let Some(state) = self.escrow.get() else {
+            return Vec::new();
+        };
+        if state.pending_quiesce_trees.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut by_tree = state.keys.write();
+        let mut out = Vec::new();
+        for (&tree, escrowed) in by_tree.iter_mut() {
+            if escrowed.quiesce_pending {
+                escrowed.quiesce_pending = false;
+                if escrowed.dropped_at.is_none() && !escrowed.rows.is_empty() {
+                    out.push(tree);
+                }
+            }
+        }
+        state.pending_quiesce_trees.store(0, Ordering::Release);
+        out
     }
 
     /// Returns the registration timestamp `reg_at` of active escrow column `(tree, key, col_idx)`.
@@ -16270,10 +16355,51 @@ impl Versioned {
         stored: Option<i64>,
         seeded_at: Ts,
     ) -> Result<Option<EscrowSlotId>> {
+        self.register_escrow_column_at_if(
+            EscrowColSpec {
+                tree,
+                key,
+                col_idx,
+                domain,
+            },
+            stored,
+            seeded_at,
+            || true,
+        )
+    }
+
+    /// Like [`Versioned::register_escrow_column_at`], evaluating `allow` under `state.keys.write()`
+    /// after `SeqCst`-incrementing `active_rows` and before claiming a slot or inserting into
+    /// `rows`. When `allow()` returns `false`, rolls back `active_rows` before releasing
+    /// `state.keys.write()` so no concurrent `escrow_add` can ever observe a declined registration.
+    pub(crate) fn register_escrow_column_at_if(
+        &self,
+        spec: EscrowColSpec<'_>,
+        stored: Option<i64>,
+        seeded_at: Ts,
+        allow: impl FnOnce() -> bool,
+    ) -> Result<Option<EscrowSlotId>> {
+        let EscrowColSpec {
+            tree,
+            key,
+            col_idx,
+            domain,
+        } = spec;
         let state = self.escrow.get().ok_or_else(escrow_not_enabled)?;
         let Some(initial) = stored else {
             return Ok(None);
         };
+        struct ActiveRowRollback<'a> {
+            active_rows: &'a AtomicUsize,
+            armed: bool,
+        }
+        impl Drop for ActiveRowRollback<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.active_rows.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        }
         let mut by_tree = state.keys.write();
         if by_tree
             .get(&tree)
@@ -16291,7 +16417,25 @@ impl Versioned {
                     "versioned storage: escrow column {col_idx} of tree {tree} is already registered with a different domain"
                 )));
             }
+            if !allow() {
+                return Ok(None);
+            }
             return Ok(Some(existing));
+        }
+        let mut active_guard = if columns.is_none() {
+            state.active_rows.fetch_add(1, Ordering::SeqCst);
+            ActiveRowRollback {
+                active_rows: &state.active_rows,
+                armed: true,
+            }
+        } else {
+            ActiveRowRollback {
+                active_rows: &state.active_rows,
+                armed: false,
+            }
+        };
+        if !allow() {
+            return Ok(None);
         }
         // A row's columns grow one at a time to exactly the entries they hold, so the bytes
         // charged before the push are the bytes its buffer holds after it.
@@ -16361,7 +16505,7 @@ impl Versioned {
                         quiescing: false,
                     },
                 );
-                state.active_rows.fetch_add(1, Ordering::AcqRel);
+                active_guard.armed = false;
             }
         }
         state.charged_bytes.fetch_add(entry_bytes, Ordering::AcqRel);
@@ -16662,9 +16806,13 @@ impl Versioned {
                             slot.retire();
                         }
                     }
-                    state.active_rows.fetch_sub(1, Ordering::AcqRel);
+                    state.active_rows.fetch_sub(1, Ordering::SeqCst);
                     if let Ok(rb) = escrow_row_bytes(key.len(), removed.columns.capacity()) {
                         freed_bytes = freed_bytes.saturating_add(rb);
+                    }
+                    if escrowed.rows.is_empty() && escrowed.quiesce_pending {
+                        escrowed.quiesce_pending = false;
+                        state.pending_quiesce_trees.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
                 if let Some((key_buf, mut merged, charged, shrink_refund)) = prepped_quiesced.take()

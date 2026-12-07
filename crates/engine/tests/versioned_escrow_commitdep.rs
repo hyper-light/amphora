@@ -2686,3 +2686,318 @@ fn quiesce_escrow_row_preserves_snapshots_recovery_and_reclaims_budget() {
     );
     reopened.v.clock.close(snap.start);
 }
+
+mod read_ref_in_write_stmt {
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Barrier};
+
+    use amphora_engine::{
+        ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
+        PostgresDialect, SqliteDialect, Statement, StepResult, Value,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Dialect {
+        Sqlite,
+        Postgres,
+    }
+
+    const DIALECTS: [Dialect; 2] = [Dialect::Sqlite, Dialect::Postgres];
+
+    fn connect(db: &Arc<Database>) -> Arc<Connection> {
+        db.connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap()
+    }
+
+    fn open_acct_and_cp(d: Dialect, dir: &tempfile::TempDir) -> (Arc<Database>, Arc<Connection>) {
+        let path = dir.path().join("escrow_read_ref.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = match d {
+            Dialect::Sqlite => OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+            Dialect::Postgres => OpenOptions::new(Arc::new(PostgresDialect::new())),
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let conn = connect(&db);
+        let pk = match d {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        conn.execute(format!(
+            "CREATE TABLE acct (id {pk}, bal INT NOT NULL, note TEXT)"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100, 'a'), (2, 100, 'b')")
+            .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE cp (id {pk}, bal INT NOT NULL, note TEXT)"
+        ))
+        .unwrap();
+        warm(&conn);
+        (db, conn)
+    }
+
+    fn warm(conn: &Arc<Connection>) {
+        let mut s = conn.prepare("SELECT COUNT(*) FROM acct").unwrap();
+        let _ = s.run_collect_rows().unwrap();
+    }
+
+    fn run_dml(stmt: &mut Statement) -> Result<(), LimboError> {
+        loop {
+            match stmt.step() {
+                Ok(StepResult::Done) => return Ok(()),
+                Ok(StepResult::Row) => {}
+                Ok(StepResult::IO) | Ok(StepResult::Yield) | Ok(StepResult::Sleep { .. }) => {
+                    stmt._io().step()?;
+                }
+                Ok(StepResult::Interrupt) => return Err(LimboError::Interrupt),
+                Ok(StepResult::Busy) => return Err(LimboError::Busy),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn exec(conn: &Arc<Connection>, sql: &str) -> Result<(), LimboError> {
+        let mut s = conn.prepare(sql)?;
+        run_dml(&mut s)
+    }
+
+    fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+        let mut s = conn.prepare(sql).unwrap();
+        s.run_collect_rows().unwrap()
+    }
+
+    fn query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+        let r = rows(conn, sql);
+        assert_eq!(r.len(), 1, "expected 1 row for `{sql}`, got {r:?}");
+        r[0][0]
+            .as_int()
+            .unwrap_or_else(|| panic!("expected int for `{sql}`, got {:?}", r[0][0]))
+    }
+
+    fn hits(conn: &Arc<Connection>) -> u64 {
+        conn.versioned_storage().unwrap().escrow_direct_hits()
+    }
+
+    fn promote_row_1(db: &Arc<Database>) {
+        let b = Arc::new(Barrier::new(2));
+        let (db1, db2) = (Arc::clone(db), Arc::clone(db));
+        let (b1, b2) = (Arc::clone(&b), Arc::clone(&b));
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let p2 = NonZeroUsize::new(2).unwrap();
+        let t1 = std::thread::spawn(move || {
+            let c = connect(&db1);
+            warm(&c);
+            c.execute("BEGIN").unwrap();
+            let mut s = c
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s.bind_at(p1, Value::from_i64(1)).unwrap();
+            s.bind_at(p2, Value::from_i64(1)).unwrap();
+            run_dml(&mut s).unwrap();
+            b1.wait();
+            b1.wait();
+            c.execute("COMMIT").unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            let c = connect(&db2);
+            warm(&c);
+            b2.wait();
+            let mut s = c
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s.bind_at(p1, Value::from_i64(1)).unwrap();
+            s.bind_at(p2, Value::from_i64(1)).unwrap();
+            let _ = run_dml(&mut s);
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): write statements that only READ an escrowed table (`INSERT INTO
+    /// cp SELECT ... FROM acct`, scalar subquery in `VALUES`) must succeed without
+    /// `WriteWriteConflict` while another session holds an uncommitted escrow delta on `acct`,
+    /// match the non-promoted oracle, and leave `acct` hot in escrow (`escrow_direct_hits` climbs).
+    #[test]
+    fn write_stmt_reading_escrowed_table_not_refused_by_other_escrow_holder() {
+        let stmts = [
+            "INSERT INTO cp SELECT * FROM acct WHERE id = 2",
+            "INSERT INTO cp SELECT id + 10, bal, note FROM acct WHERE id = 1",
+            "INSERT INTO cp VALUES (20, (SELECT bal FROM acct WHERE id = 2), 'z')",
+        ];
+        for d in DIALECTS {
+            for sql in stmts {
+                // Oracle: no promotion; holder A keeps an ordinary uncommitted update on row 1.
+                let odir = tempfile::tempdir().unwrap();
+                let (odb, oconn) = open_acct_and_cp(d, &odir);
+                let oa = connect(&odb);
+                warm(&oa);
+                exec(&oa, "BEGIN").unwrap();
+                exec(&oa, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let ores = exec(&oconn, sql);
+                exec(&oa, "COMMIT").unwrap();
+                assert!(ores.is_ok(), "{d:?} oracle `{sql}` failed: {ores:?}");
+                let ocp = rows(&oconn, "SELECT id, bal, note FROM cp ORDER BY id");
+
+                // Subject: row 1 promoted; holder A keeps an uncommitted escrow delta on row 1.
+                let dir = tempfile::tempdir().unwrap();
+                let (db, conn) = open_acct_and_cp(d, &dir);
+                promote_row_1(&db);
+                // Baseline balance after promote_row_1 is 101 (t1 committed +1).
+                let bal_before_holder = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let a = connect(&db);
+                warm(&a);
+                let h0 = hits(&conn);
+                exec(&a, "BEGIN").unwrap();
+                exec(&a, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let sres = exec(&conn, sql);
+                let holder_commit = exec(&a, "COMMIT");
+                let h1 = hits(&conn);
+                assert!(
+                    sres.is_ok(),
+                    "{d:?} `{sql}` must not fail while another txn holds escrow delta: {sres:?}"
+                );
+                assert!(
+                    holder_commit.is_ok(),
+                    "{d:?} holder commit failed after `{sql}`: {holder_commit:?}"
+                );
+                assert!(
+                    h1 > h0,
+                    "{d:?} holder escrow delta must commit through escrow ({h0}->{h1})"
+                );
+                let scp = rows(&conn, "SELECT id, bal, note FROM cp ORDER BY id");
+                assert_eq!(scp.len(), ocp.len(), "{d:?} `{sql}` row count mismatch");
+                if sql.contains("WHERE id = 1") {
+                    assert_eq!(
+                        query_i64(&conn, "SELECT bal FROM cp WHERE id = 11"),
+                        bal_before_holder,
+                        "{d:?} `{sql}` must observe committed pre-holder balance"
+                    );
+                } else {
+                    assert_eq!(scp, ocp, "{d:?} `{sql}` copied row must match oracle");
+                }
+                // Confirm row 1 stayed hot in escrow after the read-only write statement.
+                exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let h2 = hits(&conn);
+                assert!(
+                    h2 > h1,
+                    "{d:?} `{sql}` must not quiesce acct row 1 (hits {h1}->{h2})"
+                );
+            }
+        }
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): `BEGIN; UPDATE acct SET bal = bal + 1 WHERE id = 1; INSERT INTO
+    /// cp SELECT * FROM acct WHERE id = 1; COMMIT` must succeed on first try on a promoted row,
+    /// observe its own uncommitted escrow delta in `cp`, and keep serving through escrow across
+    /// repeated promotions in both SQLite and PostgreSQL.
+    #[test]
+    fn delta_then_audit_insert_select_in_same_txn_commits_and_keeps_escrow_hot() {
+        for d in DIALECTS {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = open_acct_and_cp(d, &dir);
+            let mut prev_hits = hits(&conn);
+            for attempt in 0..3i64 {
+                promote_row_1(&db);
+                let bal_before = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                exec(&conn, "BEGIN").unwrap();
+                exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let cp_id = 100 * (attempt + 1);
+                let ins = exec(
+                    &conn,
+                    &format!(
+                        "INSERT INTO cp SELECT id + {cp_id}, bal, note FROM acct WHERE id = 1"
+                    ),
+                );
+                assert!(
+                    ins.is_ok(),
+                    "{d:?} attempt {attempt}: INSERT..SELECT reading own escrow delta failed: {ins:?}"
+                );
+                let commit = exec(&conn, "COMMIT");
+                assert!(
+                    commit.is_ok(),
+                    "{d:?} attempt {attempt}: COMMIT failed: {commit:?}"
+                );
+                let now_hits = hits(&conn);
+                assert!(
+                    now_hits > prev_hits,
+                    "{d:?} attempt {attempt}: escrow_direct_hits must keep climbing ({prev_hits}->{now_hits})"
+                );
+                prev_hits = now_hits;
+                assert_eq!(
+                    query_i64(&conn, &format!("SELECT bal FROM cp WHERE id = {}", cp_id + 1)),
+                    bal_before + 1,
+                    "{d:?} attempt {attempt}: audit row in cp must see own uncommitted escrow delta"
+                );
+                assert_eq!(
+                    query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                    bal_before + 1
+                );
+            }
+        }
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): read-only references to an escrowed table inside write
+    /// statements (`INSERT INTO cp SELECT ... FROM acct`) must leave the hot row active in escrow
+    /// so subsequent deltas continue hitting escrow, while copying exact overlaid balances, and
+    /// `CREATE INDEX` on an escrowed column remains consistent on subsequent updates.
+    #[test]
+    fn read_only_reference_in_write_statement_keeps_escrow_and_overlays_exact_value() {
+        for d in DIALECTS {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = open_acct_and_cp(d, &dir);
+            promote_row_1(&db);
+
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h1 = hits(&conn);
+            assert!(h1 >= 1, "{d:?}: initial delta must hit escrow");
+
+            exec(&conn, "INSERT INTO cp SELECT * FROM acct WHERE id = 2").unwrap();
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h2 = hits(&conn);
+            assert!(
+                h2 > h1,
+                "{d:?}: INSERT..SELECT reading row 2 must not quiesce row 1 (hits {h1}->{h2})"
+            );
+
+            exec(
+                &conn,
+                "INSERT INTO cp SELECT id + 10, bal, note FROM acct WHERE id = 1",
+            )
+            .unwrap();
+            let live_bal = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM cp WHERE id = 11"),
+                live_bal,
+                "{d:?}: INSERT..SELECT must copy overlaid escrowed balance"
+            );
+
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h3 = hits(&conn);
+            assert!(
+                h3 > h2,
+                "{d:?}: INSERT..SELECT reading row 1 must not quiesce row 1 (hits {h2}->{h3})"
+            );
+
+            // Secondary index on the escrowed column must see the overlaid balance and stay
+            // consistent on subsequent updates (which fall back to VDBE OpenWrite and quiesce).
+            exec(&conn, "CREATE INDEX acct_bal_idx ON acct(bal)").unwrap();
+            let expected_after_idx = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1") + 5;
+            exec(&conn, "UPDATE acct SET bal = bal + 5 WHERE id = 1").unwrap();
+            assert_eq!(
+                query_i64(
+                    &conn,
+                    &format!("SELECT bal FROM acct WHERE bal = {expected_after_idx}")
+                ),
+                expected_after_idx,
+                "{d:?}: secondary index built over escrowed column must stay consistent"
+            );
+            assert_eq!(
+                rows(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok")]],
+                "{d:?}: integrity_check must pass after CREATE INDEX + UPDATE on escrowed table"
+            );
+        }
+    }
+}
