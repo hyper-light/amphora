@@ -12,8 +12,10 @@
 //!   [`Database`] (Records, embedded `Database::open`, Raft replication). [`Daemon::start_versioned`]
 //!   opens a standalone node's on the versioned engine ([`SqliteVersionedDb`], `state.db` +
 //!   `state.db-versioned/`), one [`Session`] per `Q` connection on the shard that accepted it.
-//!   `amphora start` serves the store unless asked `--sqlite-engine versioned` (for a new folder)
-//!   or the folder's `state.db` is already on the versioned storage.
+//!   `amphora start` defaults fresh standalone folders to the versioned engine (`--sqlite-engine
+//!   versioned`) and reopens any folder already holding `state.db-versioned/` on it; replicated
+//!   Raft clusters (`--peers`) and existing store folders (`raft.log`, or `state.db` without
+//!   `state.db-versioned/`) use the store (`--sqlite-engine store` selects the store explicitly).
 //! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
 //!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
 //!   committer + coalescer stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
@@ -572,6 +574,9 @@ struct DbPoolQueue {
     jobs: VecDeque<DbJob>,
     closed: bool,
     capacity: usize,
+    busy: usize,
+    spawned: usize,
+    max_workers: usize,
 }
 
 struct DbExecutorPool {
@@ -580,29 +585,36 @@ struct DbExecutorPool {
 }
 
 impl DbExecutorPool {
-    fn start(workers: usize, queue_capacity: usize) -> anyhow::Result<Arc<Self>> {
-        let count = workers.max(1);
+    /// Creates an on-demand bounded database worker pool (`0` OS threads at startup, spawning up
+    /// to `workers.max(1)` only when a job arrives with no idle worker available). Standalone
+    /// versioned nodes serve `Q` and PostgreSQL wire directly on their `hyper-rt` shards, so idle
+    /// and wire-serving standalone daemons allocate zero worker threads or stacks.
+    fn new(workers: usize, queue_capacity: usize) -> Arc<Self> {
+        let max_workers = workers.max(1);
         let queue = Arc::new((
             Mutex::new(DbPoolQueue {
                 jobs: VecDeque::new(),
                 closed: false,
-                capacity: queue_capacity.max(count),
+                capacity: queue_capacity.max(max_workers),
+                busy: 0,
+                spawned: 0,
+                max_workers,
             }),
             Condvar::new(),
         ));
-        let mut handles = Vec::with_capacity(count);
-        for idx in 0..count {
-            let shared = Arc::clone(&queue);
-            let handle = std::thread::Builder::new()
-                .name(format!("amphora-db-worker-{idx}"))
-                .spawn(move || db_worker_loop(&shared))
-                .with_context(|| format!("spawning amphora-db-worker-{idx}"))?;
-            handles.push(handle);
-        }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             queue,
-            workers: Mutex::new(handles),
-        }))
+            workers: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[cfg(test)]
+    fn spawned_workers(&self) -> usize {
+        self.queue
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spawned
     }
 
     fn run_async<T, F>(&self, work: F) -> Result<OneshotReceiver<T>, Refused>
@@ -616,9 +628,65 @@ impl DbExecutorPool {
             let _ = tx.send(result);
         });
         let (lock, cv) = &*self.queue;
+        {
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return Err(Refused::ShuttingDown);
+            }
+            if guard.jobs.len() >= guard.capacity {
+                return Err(Refused::Full {
+                    limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
+                });
+            }
+            let available = guard.spawned.saturating_sub(guard.busy);
+            if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
+                guard.jobs.push_back(job);
+                cv.notify_one();
+                return Ok(rx);
+            }
+        }
+        // Slow path: acquire `workers` before `queue` (matching `stop_and_join` lock order) so
+        // shutdown cannot race with spawning a worker thread.
+        let mut handles = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let spawn_idx = {
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.closed {
+                return Err(Refused::ShuttingDown);
+            }
+            if guard.jobs.len() >= guard.capacity {
+                return Err(Refused::Full {
+                    limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
+                });
+            }
+            let available = guard.spawned.saturating_sub(guard.busy);
+            if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
+                guard.jobs.push_back(job);
+                cv.notify_one();
+                return Ok(rx);
+            }
+            guard.spawned
+        };
+        let shared = Arc::clone(&self.queue);
+        let spawned = std::thread::Builder::new()
+            .name(format!("amphora-db-worker-{spawn_idx}"))
+            .spawn(move || db_worker_loop(&shared));
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.closed {
+            drop(guard);
+            if let Ok(handle) = spawned {
+                let _ = handle.join();
+            }
             return Err(Refused::ShuttingDown);
+        }
+        match spawned {
+            Ok(handle) => {
+                handles.push(handle);
+                guard.spawned = guard.spawned.saturating_add(1);
+            }
+            Err(_) if guard.spawned == 0 => {
+                return Err(Refused::Full { limit: 0 });
+            }
+            Err(_) => {}
         }
         if guard.jobs.len() >= guard.capacity {
             return Err(Refused::Full {
@@ -631,14 +699,14 @@ impl DbExecutorPool {
     }
 
     fn stop_and_join(&self) {
-        {
-            let (lock, cv) = &*self.queue;
-            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.closed = true;
-            cv.notify_all();
-        }
         let handles: Vec<JoinHandle<()>> = {
             let mut list = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            {
+                let (lock, cv) = &*self.queue;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.closed = true;
+                cv.notify_all();
+            }
             std::mem::take(&mut *list)
         };
         for handle in handles {
@@ -655,11 +723,16 @@ impl Drop for DbExecutorPool {
 
 fn db_worker_loop(shared: &(Mutex<DbPoolQueue>, Condvar)) {
     let (lock, cv) = shared;
+    let mut ran_job = false;
     loop {
         let job = {
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            if ran_job {
+                guard.busy = guard.busy.saturating_sub(1);
+            }
             loop {
                 if let Some(job) = guard.jobs.pop_front() {
+                    guard.busy = guard.busy.saturating_add(1);
                     break Some(job);
                 }
                 if guard.closed {
@@ -669,7 +742,10 @@ fn db_worker_loop(shared: &(Mutex<DbPoolQueue>, Condvar)) {
             }
         };
         match job {
-            Some(run) => run(),
+            Some(run) => {
+                run();
+                ran_job = true;
+            }
             None => return,
         }
     }
@@ -2589,7 +2665,7 @@ impl<S> Daemon<S> {
         let runtime = Runtime::start(&rt_config)
             .map_err(|e| anyhow!("starting hyper-rt daemon runtime: {e}"))?;
 
-        let pool = DbExecutorPool::start(shard_count, session_limit.saturating_mul(4))?;
+        let pool = DbExecutorPool::new(shard_count, session_limit.saturating_mul(4));
         let mut mock_nonce = [0u8; 32];
         getrandom::fill(&mut mock_nonce).map_err(|e| anyhow!("mock nonce: {e}"))?;
         let ctx = Arc::new(DaemonContext {
@@ -3349,21 +3425,22 @@ fn cli_start(rest: &[String], ready: impl FnOnce(&str)) -> anyhow::Result<String
         };
     }
 
-    match SqliteEngine::for_folder(flag_value(rest, "--sqlite-engine")?, &data_dir)? {
+    let is_replicated = matches!(spec.cluster, ClusterMode::Replicated { .. });
+    match SqliteEngine::for_folder(
+        flag_value(rest, "--sqlite-engine")?,
+        &data_dir,
+        is_replicated,
+    )? {
         SqliteEngine::Store => serve_until_stopping(Daemon::start(spec)?, ready),
         SqliteEngine::Versioned => serve_until_stopping(Daemon::start_versioned(spec)?, ready),
     }
 }
 
-/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine store|versioned`,
-/// default `store`). A folder whose `state.db` is already on the versioned storage
-/// (`state.db-versioned/`) is served on it whatever is asked, and one holding the store's state (a
-/// Raft log, or a `state.db` with no versioned storage beside it) is never opened versioned: a file
-/// is read by the engine that wrote it.
-///
-/// The store stays the default because the versioned engine, measured over the wire (SQLITE-W2),
-/// answers a contended row's writers one flush apart: `tpcb` at scale 1 fell from 1,300-2,900 to
-/// about 195 transactions/s at 8-64 clients, every writer updating the one branch row.
+/// The engine `amphora start` serves `<data>/state.db` on (`--sqlite-engine versioned|store`,
+/// default `versioned` for fresh standalone folders). A folder whose `state.db` is already on the
+/// versioned storage (`state.db-versioned/`) is served on it whatever is asked; a replicated Raft
+/// node or a folder holding the store's state (a `raft.log`, or a `state.db` with no versioned
+/// storage beside it) uses the store so a file is always read by the engine that wrote it.
 #[cfg(feature = "cli")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqliteEngine {
@@ -3373,19 +3450,25 @@ enum SqliteEngine {
 
 #[cfg(feature = "cli")]
 impl SqliteEngine {
-    fn for_folder(asked: Option<&str>, data_dir: &Path) -> anyhow::Result<Self> {
+    fn for_folder(
+        asked: Option<&str>,
+        data_dir: &Path,
+        is_replicated: bool,
+    ) -> anyhow::Result<Self> {
         let state_db = data_dir.join("state.db");
         let versioned = PathBuf::from(format!("{}-versioned", state_db.display())).is_dir();
         let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
         match asked {
             None | Some("store") if versioned => Ok(Self::Versioned),
-            None | Some("store") => Ok(Self::Store),
+            None if is_replicated || store => Ok(Self::Store),
+            None => Ok(Self::Versioned),
+            Some("store") => Ok(Self::Store),
             Some("versioned") if store => bail!(
                 "{} holds the store's state; --sqlite-engine versioned serves only a new folder or one already on the versioned storage",
                 data_dir.display()
             ),
             Some("versioned") => Ok(Self::Versioned),
-            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected store or versioned"),
+            Some(other) => bail!("unknown --sqlite-engine {other:?}: expected versioned or store"),
         }
     }
 }
@@ -5296,5 +5379,119 @@ mod control_tests {
             "{refused:#}"
         );
         assert_eq!(count_on(&db, "SELECT count(*) FROM big", far).unwrap(), 0);
+    }
+
+    /// BUG-CP25-2a: fresh standalone `amphora start` defaults to `Versioned`; replicated clusters,
+    /// legacy `raft.log`/`state.db` folders, and explicit `--sqlite-engine store` select `Store`;
+    /// existing `state.db-versioned/` folders stay `Versioned`; requesting `versioned` on a store
+    /// folder or passing an unknown engine name is refused.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sqlite_engine_defaults_fresh_standalone_to_versioned_and_preserves_store_and_replicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh");
+        assert_eq!(
+            SqliteEngine::for_folder(None, &fresh, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("versioned"), &fresh, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("store"), &fresh, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(None, &fresh, true).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("bogus"), &fresh, false).is_err());
+
+        let versioned = dir.path().join("versioned");
+        std::fs::create_dir_all(versioned.join("state.db-versioned")).unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &versioned, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            SqliteEngine::for_folder(Some("store"), &versioned, false).unwrap(),
+            SqliteEngine::Versioned
+        );
+
+        let legacy_db = dir.path().join("legacy-db");
+        std::fs::create_dir_all(&legacy_db).unwrap();
+        std::fs::write(legacy_db.join("state.db"), b"").unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &legacy_db, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_db, false).is_err());
+
+        let legacy_raft = dir.path().join("legacy-raft");
+        std::fs::create_dir_all(&legacy_raft).unwrap();
+        std::fs::write(legacy_raft.join("raft.log"), b"").unwrap();
+        assert_eq!(
+            SqliteEngine::for_folder(None, &legacy_raft, false).unwrap(),
+            SqliteEngine::Store
+        );
+        assert!(SqliteEngine::for_folder(Some("versioned"), &legacy_raft, false).is_err());
+    }
+
+    /// BUG-CP25-3a: `DbExecutorPool::new` spawns zero OS worker threads at startup, grows lazily
+    /// only when concurrent jobs exceed idle workers up to `max_workers`, and refuses work with
+    /// `Refused::ShuttingDown` after `stop_and_join`.
+    #[test]
+    fn db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand() {
+        let pool = DbExecutorPool::new(2, 16);
+        assert_eq!(pool.spawned_workers(), 0);
+
+        let mut rt = LocalRuntime::new(&runtime_config(1, 16).unwrap()).unwrap();
+        let mut rx0 = pool.run_async(|| 42u32).unwrap();
+        assert_eq!(rx0.blocking_recv().unwrap(), 42);
+        assert_eq!(pool.spawned_workers(), 1);
+
+        // Two concurrently blocked jobs prove a second worker spawns on demand while staying
+        // capped at `max_workers == 2` even when extra jobs queue behind them.
+        let entered = Arc::new(std::sync::Barrier::new(3));
+        let release = Arc::new(std::sync::Barrier::new(3));
+        let mut rxs = Vec::new();
+        for _ in 0..2 {
+            let e = Arc::clone(&entered);
+            let r = Arc::clone(&release);
+            rxs.push(
+                pool.run_async(move || {
+                    e.wait();
+                    r.wait();
+                    1u32
+                })
+                .unwrap(),
+            );
+        }
+        entered.wait();
+        for _ in 0..2 {
+            rxs.push(pool.run_async(|| 1u32).unwrap());
+        }
+        let spawned_during_burst = pool.spawned_workers();
+        release.wait();
+        assert_eq!(spawned_during_burst, 2);
+
+        let sum: u32 = rt
+            .block_on(async move {
+                let mut total = 0u32;
+                for rx in rxs {
+                    total += rx.await.unwrap();
+                }
+                total
+            })
+            .unwrap();
+        assert_eq!(sum, 4);
+        assert_eq!(pool.spawned_workers(), 2);
+
+        pool.stop_and_join();
+        assert!(matches!(
+            pool.run_async(|| 0u32),
+            Err(Refused::ShuttingDown)
+        ));
     }
 }

@@ -497,6 +497,70 @@ fn sqlite_engine_versioned_serves_a_new_folder_and_refuses_a_store_folder() {
     }
 }
 
+/// BUG-CP25-2a: fresh standalone `amphora start` without `--sqlite-engine` serves `Versioned`
+/// (`state.db-versioned/` created), while explicit `--sqlite-engine store` on a fresh folder opens
+/// the legacy store (`state.db` without `state.db-versioned/`).
+#[test]
+fn amphora_start_defaults_fresh_standalone_folder_to_versioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_fresh = dir.path().join("default-fresh");
+    let mut child = Command::new(amphora_bin())
+        .arg("start")
+        .arg("--data")
+        .arg(&default_fresh)
+        .args(["--pg", "off", "--listen", "127.0.0.1:0", "--local", "off"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stderr.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(line.contains("amphora: serving"), "{line}");
+    assert!(
+        default_fresh.join("state.db-versioned").is_dir(),
+        "fresh standalone amphora start must default to Versioned"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let explicit_store = dir.path().join("explicit-store");
+    let mut store_child = Command::new(amphora_bin())
+        .arg("start")
+        .arg("--data")
+        .arg(&explicit_store)
+        .args([
+            "--pg",
+            "off",
+            "--listen",
+            "127.0.0.1:0",
+            "--local",
+            "off",
+            "--sqlite-engine",
+            "store",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut store_line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(store_child.stderr.take().unwrap()),
+        &mut store_line,
+    )
+    .unwrap();
+    assert!(store_line.contains("amphora: serving"), "{store_line}");
+    assert!(explicit_store.join("state.db").is_file());
+    assert!(!explicit_store.join("state.db-versioned").exists());
+    store_child.kill().unwrap();
+    store_child.wait().unwrap();
+}
+
 /// SQLite's `WITHOUT ROWID` tables, as speedtest1 makes them, over the versioned engine's wire: do
 /// create one, write two rows and read them back by key; expect the rows in key order, as on the
 /// store's engine.

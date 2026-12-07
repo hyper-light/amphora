@@ -199,6 +199,7 @@ struct KvTimes {
 
 fn kv_json(
     transport: &str,
+    engine: &str,
     kv: &Kv,
     plan: &KvPlan,
     times: &KvTimes,
@@ -206,7 +207,7 @@ fn kv_json(
     state: Sha256,
 ) -> String {
     format!(
-        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"transport\":\"{transport}\",\
+        "{{\"suite\":\"kvtest_equiv\",\"target\":\"amphora\",\"engine\":\"{engine}\",\"transport\":\"{transport}\",\
          \"count\":{},\"blob_bytes\":{},\"read_ops\":{},\"durable_update_ops\":{},\
          \"load_ms\":{:.3},\"rand_read_ms\":{:.3},\"rand_read_ops_per_sec\":{:.2},\
          \"durable_upd_ms\":{:.3},\"durable_upd_ops_per_sec\":{:.2},\"read_digest\":\"{}\",\
@@ -363,6 +364,7 @@ fn kvtest_embedded(data: &Path, kv: &Kv) -> anyhow::Result<String> {
     );
     Ok(kv_json(
         "embedded",
+        SqliteEngine::Versioned.name(),
         kv,
         &plan,
         &KvTimes {
@@ -448,6 +450,7 @@ fn kvtest(server: &Server, transport: Transport, kv: &Kv) -> anyhow::Result<Stri
     );
     Ok(kv_json(
         transport.name(),
+        server.engine().name(),
         kv,
         &plan,
         &KvTimes { load, read, update },
@@ -576,10 +579,11 @@ fn threadtest3(server: &Server, transport: Transport, tt3: &Tt3) -> anyhow::Resu
     );
     let ops = usize::try_from(reads.saturating_add(writes)).context("op count")?;
     Ok(format!(
-        "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"transport\":\"{}\",\
+        "{{\"suite\":\"threadtest3_equiv\",\"target\":\"amphora\",\"engine\":\"{}\",\"transport\":\"{}\",\
          \"threads\":{},\"ops_per_thread\":{},\"initial_rows\":{},\"reads\":{reads},\
          \"writes\":{writes},\"retries\":0,\"elapsed_s\":{:.4},\"ops_per_sec\":{:.2},\
          \"post_count\":{},\"post_sum\":{},\"state_digest\":\"{}\",\"errors\":0}}",
+        server.engine().name(),
         transport.name(),
         tt3.threads,
         tt3.ops,
@@ -796,10 +800,11 @@ fn speedtest1(server: &Server, transport: Transport, script: &Path) -> anyhow::R
         );
     }
     Ok(format!(
-        "{{\"suite\":\"speedtest1_sql_replay\",\"target\":\"amphora\",\"transport\":\"{}\",\
+        "{{\"suite\":\"speedtest1_sql_replay\",\"target\":\"amphora\",\"engine\":\"{}\",\"transport\":\"{}\",\
          \"statements\":{},\"statements_ok\":{},\"statements_failed\":{},\
          \"statements_rolled_back\":{},\"split_transactions\":{},\"total_ms\":{:.3},\
          \"failed_statements\":[{failed}],\"errors\":[{kinds}]}}",
+        server.engine().name(),
         transport.name(),
         statements.len(),
         out.ok,
@@ -984,8 +989,9 @@ mod tests {
         }
     }
 
-    /// BUG-CP25-2a: CLI parsing defaults to `--sqlite-engine versioned`, accepts explicit
-    /// `versioned` or `store`, and rejects unknown engine names.
+    /// BUG-CP25-2a / REV-CP25-FIX-2-CLAUDE P4/P5: `parse_args` stores `--sqlite-engine` directly
+    /// on `Config` (defaulting to `versioned`, preserving explicit `store`, and rejecting unknown
+    /// values), and JSONL lines record the active `"engine"` for run provenance.
     #[test]
     fn sqlite_engine_defaults_to_versioned_and_validates_explicit_values() {
         let mk = |extra: &[&str]| {
@@ -993,14 +999,33 @@ mod tests {
             a.extend_from_slice(extra);
             a.into_iter().map(str::to_owned).collect::<Vec<_>>()
         };
-        let (_, default_engine) = wire::parse_cli_args(&mk(&[])).unwrap();
-        assert_eq!(default_engine, SqliteEngine::Versioned);
-        let (_, explicit_versioned) =
-            wire::parse_cli_args(&mk(&["--sqlite-engine", "versioned"])).unwrap();
-        assert_eq!(explicit_versioned, SqliteEngine::Versioned);
-        let (_, explicit_store) = wire::parse_cli_args(&mk(&["--sqlite-engine", "store"])).unwrap();
-        assert_eq!(explicit_store, SqliteEngine::Store);
-        assert!(wire::parse_cli_args(&mk(&["--sqlite-engine", "bogus"])).is_err());
+        assert_eq!(
+            wire::parse_args(&mk(&[])).unwrap().engine,
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            wire::parse_args(&mk(&["--sqlite-engine", "versioned"]))
+                .unwrap()
+                .engine,
+            SqliteEngine::Versioned
+        );
+        assert_eq!(
+            wire::parse_args(&mk(&["--sqlite-engine", "store"]))
+                .unwrap()
+                .engine,
+            SqliteEngine::Store
+        );
+        assert!(wire::parse_args(&mk(&["--sqlite-engine", "bogus"])).is_err());
+
+        let ledger = wire::Ledger::default();
+        assert!(
+            wire::verify_json("live", SqliteEngine::Versioned, &ledger, &[])
+                .contains("\"engine\":\"versioned\"")
+        );
+        assert!(
+            wire::verify_json("live", SqliteEngine::Store, &ledger, &[])
+                .contains("\"engine\":\"store\"")
+        );
     }
 
     /// BUG-CP25-2b: OS `AF_UNIX` `sun_path` capacity is derived dynamically from `socket2` with
@@ -1038,20 +1063,39 @@ mod tests {
         );
     }
 
-    /// BUG-CP25-2b: `read_log_tail` returns the trailing lines of `server.log` bounded to the
-    /// diagnostic line window and returns empty string if the file does not exist.
+    /// BUG-CP25-2b / REV-CP25-FIX-2-CLAUDE P4: `read_log_tail` echoes startup logs in full when
+    /// within one stdlib `BufReader` buffer, bounds oversized logs to `log_tail_byte_cap()` on a
+    /// complete line boundary, and returns empty string if the file does not exist.
     #[test]
     fn read_log_tail_returns_bounded_trailing_lines() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(wire::read_log_tail(&dir.path().join("missing.log")), "");
 
-        let log = dir.path().join("server.log");
-        let content: String = (1..=40).map(|i| format!("line-{i:02}\n")).collect();
-        std::fs::write(&log, content).unwrap();
-        let tail = wire::read_log_tail(&log);
+        let small_log = dir.path().join("small.log");
+        let small: String = (1..=5).map(|i| format!("line-{i:02}\n")).collect();
+        std::fs::write(&small_log, &small).unwrap();
+        assert_eq!(wire::read_log_tail(&small_log), small.trim_end());
+
+        let cap = wire::log_tail_byte_cap();
+        let big_log = dir.path().join("big.log");
+        let mut big = String::new();
+        let mut i = 1usize;
+        while big.len() <= cap * 2 {
+            let _ = writeln!(big, "startup-log-line-{i:05}");
+            i += 1;
+        }
+        let last_line = format!("startup-log-line-{:05}", i - 1);
+        std::fs::write(&big_log, &big).unwrap();
+        let tail = wire::read_log_tail(&big_log);
+        assert!(tail.len() <= cap, "tail {} > cap {cap}", tail.len());
         let lines: Vec<&str> = tail.lines().collect();
-        assert_eq!(lines.len(), 24);
-        assert_eq!(lines.first().copied(), Some("line-17"));
-        assert_eq!(lines.last().copied(), Some("line-40"));
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.starts_with("startup-log-line-")),
+            "truncated tail must align to a full line boundary: {:?}",
+            lines.first()
+        );
+        assert_eq!(lines.last().copied(), Some(last_line.as_str()));
     }
 }

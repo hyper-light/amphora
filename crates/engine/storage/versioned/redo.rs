@@ -3141,7 +3141,8 @@ impl Redo {
     }
 
     /// Number of lanes whose append-stripe arrays have been initialized by at least one write.
-    pub fn allocated_stripe_lanes(&self) -> usize {
+    #[cfg(test)]
+    fn allocated_stripe_lanes(&self) -> usize {
         self.lanes
             .iter()
             .filter(|lane| lane.stripes.get().is_some())
@@ -5935,5 +5936,85 @@ mod tests {
             redo.fold_bytes.load(Ordering::Relaxed),
             (threshold / expected_buckets).max(1)
         );
+    }
+
+    /// Do: open a fresh 8-lane `Redo`, run idle durable/logged/sync_all/switch/cut, write one
+    /// lane, then race 16 threads on a `Barrier` into a previously uninitialized lane and replay
+    /// from disk (`BUG-CP25-3a`, `REV-CP25-FIX-2-CLAUDE` P5).
+    /// Expect: zero stripe arrays allocated during idle ops, exactly 1 lane allocated after
+    /// single-lane write or 16-thread concurrent first-write race, and all 16 commits replay.
+    #[test]
+    fn cp25_3a_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_race() {
+        {
+            let disk = Simulated::new(41, 8).unwrap();
+            let redo = Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap();
+            assert_eq!(redo.allocated_stripe_lanes(), 0);
+            assert_eq!(redo.durable(), 0);
+            assert_eq!(redo.logged(), 0);
+            redo.sync_all(&disk, 0).unwrap();
+            let switched = redo.switch(0).unwrap();
+            redo.cut(&disk, switched, 0).unwrap();
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                0,
+                "idle durable/logged/sync/switch/cut must not allocate lane stripes"
+            );
+
+            let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+            redo.append(lanes[3], 1, &ops(1)).unwrap();
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "writing lane 3 must initialize only lane 3"
+            );
+            redo.sync(&disk, lanes[3], 1).unwrap();
+            assert_eq!(redo.durable(), 1);
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "flushing lane 3 must leave all other 7 idle lanes unallocated"
+            );
+        }
+
+        {
+            const THREADS: usize = 16;
+            let disk = std::sync::Arc::new(Simulated::new(43, 8).unwrap());
+            let redo = std::sync::Arc::new(Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap());
+            assert_eq!(redo.allocated_stripe_lanes(), 0);
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+            let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
+            let target_lane = lanes[4];
+            let handles: Vec<_> = (0..THREADS)
+                .map(|i| {
+                    let redo = redo.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let ts = u64::try_from(i + 1).unwrap();
+                        let tag = u8::try_from(i + 1).unwrap();
+                        barrier.wait();
+                        redo.append(target_lane, ts, &ops(tag)).unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                redo.allocated_stripe_lanes(),
+                1,
+                "16 concurrent first writers to lane 4 must initialize only lane 4"
+            );
+            redo.sync_all(&*disk, u64::try_from(THREADS).unwrap())
+                .unwrap();
+            assert_eq!(redo.durable(), u64::try_from(THREADS).unwrap());
+            assert_eq!(redo.allocated_stripe_lanes(), 1);
+
+            let replay = merge(read(&*disk).unwrap(), 8, 0).unwrap();
+            assert_eq!(replay.newest, u64::try_from(THREADS).unwrap());
+            let got_ts: Vec<u64> = replay.records.iter().map(|r| r.ts).collect();
+            let want_ts: Vec<u64> = (1..=u64::try_from(THREADS).unwrap()).collect();
+            assert_eq!(got_ts, want_ts);
+        }
     }
 }

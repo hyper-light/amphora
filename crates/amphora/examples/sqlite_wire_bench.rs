@@ -15,7 +15,7 @@
 //! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v4]
 //! [--pipeline 1] [--sqlite-engine versioned|store] [--seed 1]`
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, BufReader, Read, Seek as _, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -420,9 +420,12 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Standard VT100/POSIX terminal height (`LINES=24`, IEEE Std 1003.1): bounds diagnostic
-/// `server.log` excerpts echoed on startup failure.
-const LOG_TAIL_LINES: usize = 24;
+/// Diagnostic byte budget for echoing a failed server's stderr log: one standard library I/O
+/// buffer (`std::io::BufReader`'s default capacity), so normal startup errors echo in full while
+/// runaway logs stay bounded in bytes rather than an arbitrary line count.
+pub fn log_tail_byte_cap() -> usize {
+    BufReader::new(std::io::empty()).capacity().max(1)
+}
 
 /// Maximum byte length of a local (`AF_UNIX`) socket path on this OS, derived directly from the
 /// OS's `sockaddr_un.sun_path` capacity via [`socket2::SockAddr::unix`].
@@ -445,39 +448,36 @@ pub fn max_local_socket_path_bytes() -> usize {
     lo
 }
 
-/// Reads the trailing diagnostic lines of `log` (bounded to [`amphora_api::VALUE_MAX`] bytes and
-/// [`LOG_TAIL_LINES`] lines) so child startup errors are immediately visible.
+/// Reads the trailing diagnostic bytes of `log` within [`log_tail_byte_cap`], advancing to the
+/// next full line boundary when the file was truncated from the front.
 pub fn read_log_tail(log: &Path) -> String {
     let Ok(mut file) = std::fs::File::open(log) else {
         return String::new();
     };
-    let max_bytes = u64::try_from(amphora_api::VALUE_MAX).unwrap_or(u64::MAX);
+    let cap = log_tail_byte_cap();
+    let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+    let mut truncated = false;
     if let Ok(meta) = file.metadata() {
         let len = meta.len();
-        if len > max_bytes {
-            let _ = file.seek(SeekFrom::Start(len.saturating_sub(max_bytes)));
+        if len > cap_u64 {
+            truncated = file
+                .seek(SeekFrom::Start(len.saturating_sub(cap_u64)))
+                .is_ok();
         }
     }
     let mut raw = Vec::new();
-    if file.take(max_bytes).read_to_end(&mut raw).is_err() {
+    if file.take(cap_u64).read_to_end(&mut raw).is_err() {
         return String::new();
     }
     let text = String::from_utf8_lossy(&raw);
-    let mut tail = VecDeque::with_capacity(LOG_TAIL_LINES);
-    for line in text.lines() {
-        if tail.len() == LOG_TAIL_LINES {
-            tail.pop_front();
-        }
-        tail.push_back(line);
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if truncated
+        && let Some((_, rest)) = trimmed.split_once('\n')
+        && !rest.is_empty()
+    {
+        return rest.to_owned();
     }
-    let mut out = String::new();
-    for (idx, line) in tail.into_iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    out
+    trimmed.to_owned()
 }
 
 /// A spawned `amphora start`, killed when dropped. Started with the PostgreSQL listener off, the
@@ -587,10 +587,6 @@ impl Server {
         engine: SqliteEngine,
         local_socket: bool,
     ) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(data)
-            .with_context(|| format!("creating the data folder {}", data.display()))?;
-        // The client waits on a request as long as the server's own default deadline does.
-        let deadline = ServerSpec::local(data.to_path_buf()).deadline;
         let local = if local_socket {
             let local_path = data.join("amphora.sock");
             if socket2::SockAddr::unix(&local_path).is_err() {
@@ -606,10 +602,18 @@ impl Server {
         } else {
             None
         };
+        std::fs::create_dir_all(data)
+            .with_context(|| format!("creating the data folder {}", data.display()))?;
+        // The client waits on a request as long as the server's own default deadline does.
+        let deadline = ServerSpec::local(data.to_path_buf()).deadline;
         let mut cmd = Command::new(bin);
-        cmd.arg("start").arg("--data").arg(data).args([
-            "--sqlite-engine",
-            engine.name(),
+        cmd.arg("start").arg("--data").arg(data);
+        // Exercise `amphora start`'s real default (`versioned`) without passing `--sqlite-engine`;
+        // pass the flag only when explicitly requesting `store` for A/B comparisons.
+        if engine == SqliteEngine::Store {
+            cmd.args(["--sqlite-engine", engine.name()]);
+        }
+        cmd.args([
             "--pg",
             "off",
             "--listen",
@@ -674,6 +678,18 @@ impl Server {
         let (Some(native), Some(metrics)) = (native, metrics) else {
             bail!("the server's ready line names no native listener or metrics endpoint: {line}");
         };
+        let actual = if data.join("state.db-versioned").is_dir() {
+            SqliteEngine::Versioned
+        } else {
+            SqliteEngine::Store
+        };
+        ensure!(
+            actual == engine,
+            "requested engine {}, but {} served {}",
+            engine.name(),
+            bin.display(),
+            actual.name()
+        );
         let mut secret =
             std::fs::read(data.join("secret")).context("reading the server's cluster secret")?;
         while secret.last().is_some_and(u8::is_ascii_whitespace) {
@@ -683,13 +699,17 @@ impl Server {
             child,
             bin: bin.to_path_buf(),
             data: data.to_path_buf(),
-            engine,
+            engine: actual,
             native,
             metrics,
             local,
             keys: Keys::plain(secret),
             deadline,
         })
+    }
+
+    pub fn engine(&self) -> SqliteEngine {
+        self.engine
     }
 
     pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
@@ -1156,6 +1176,7 @@ pub struct RunSpec {
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
+    pub engine: SqliteEngine,
     pub spec: RunSpec,
     pub ops: u64,
     pub errors: u64,
@@ -1574,6 +1595,7 @@ pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
     })?;
     let (began, outcomes) = outcomes;
     let mut result = RunResult {
+        engine: server.engine(),
         spec,
         ops: 0,
         errors: 0,
@@ -1605,6 +1627,7 @@ pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
 pub struct Config {
     pub amphora_bin: PathBuf,
     pub data: PathBuf,
+    pub engine: SqliteEngine,
     pub clients: Vec<usize>,
     pub scale: Scale,
     pub stop: Stop,
@@ -1625,10 +1648,6 @@ fn list<T>(text: &str, parse: impl Fn(&str) -> anyhow::Result<T>) -> anyhow::Res
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
-    parse_cli_args(args).map(|(config, _)| config)
-}
-
-pub fn parse_cli_args(args: &[String]) -> anyhow::Result<(Config, SqliteEngine)> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -1704,47 +1723,46 @@ pub fn parse_cli_args(args: &[String]) -> anyhow::Result<(Config, SqliteEngine)>
             Ok(n)
         },
     )?;
-    Ok((
-        Config {
-            amphora_bin: PathBuf::from(required("--amphora-bin")?),
-            data: PathBuf::from(required("--data")?),
-            clients,
-            scale: Scale::new(
-                flags
-                    .get("--scale")
-                    .copied()
-                    .unwrap_or("1")
-                    .parse()
-                    .context("--scale")?,
-            )?,
-            stop,
-            transports: list(
-                flags.get("--transport").copied().unwrap_or("tcp,uds"),
-                Transport::parse,
-            )?,
-            workloads: list(
-                flags
-                    .get("--workloads")
-                    .copied()
-                    .unwrap_or("select_only,simple_update,tpcb"),
-                Workload::parse,
-            )?,
-            pipeline,
-            seed: flags
-                .get("--seed")
+    Ok(Config {
+        amphora_bin: PathBuf::from(required("--amphora-bin")?),
+        data: PathBuf::from(required("--data")?),
+        engine,
+        clients,
+        scale: Scale::new(
+            flags
+                .get("--scale")
                 .copied()
                 .unwrap_or("1")
                 .parse()
-                .context("--seed")?,
-        },
-        engine,
-    ))
+                .context("--scale")?,
+        )?,
+        stop,
+        transports: list(
+            flags.get("--transport").copied().unwrap_or("tcp,uds"),
+            Transport::parse,
+        )?,
+        workloads: list(
+            flags
+                .get("--workloads")
+                .copied()
+                .unwrap_or("select_only,simple_update,tpcb"),
+            Workload::parse,
+        )?,
+        pipeline,
+        seed: flags
+            .get("--seed")
+            .copied()
+            .unwrap_or("1")
+            .parse()
+            .context("--seed")?,
+    })
 }
 
 /// The ledger checked against the database while the server ran, and again after it was killed
 /// and restarted on its files.
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub engine: SqliteEngine,
     pub runs: Vec<RunResult>,
     pub ledger: Ledger,
     pub live: Vec<Mismatch>,
@@ -1787,10 +1805,11 @@ pub fn json_string(text: &str) -> String {
 pub fn run_json(r: &RunResult) -> String {
     let us = |ns: u64| ns as f64 / 1_000.0;
     format!(
-        "{{\"bench\":\"sqlite_wire\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v4\",\
+        "{{\"bench\":\"sqlite_wire\",\"engine\":\"{}\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v4\",\
          \"pipeline\":{},\"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
          \"per_second\":{:.1},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\
          \"max_us\":{:.1},\"acked_writes\":{},\"read_sum\":{},\"server_rss_bytes\":{}}}",
+        r.engine.name(),
         r.spec.workload.name(),
         r.spec.transport.name(),
         r.spec.pipeline,
@@ -1812,11 +1831,17 @@ pub fn run_json(r: &RunResult) -> String {
     )
 }
 
-pub fn verify_json(phase: &str, ledger: &Ledger, mismatches: &[Mismatch]) -> String {
+pub fn verify_json(
+    phase: &str,
+    engine: SqliteEngine,
+    ledger: &Ledger,
+    mismatches: &[Mismatch],
+) -> String {
     format!(
-        "{{\"bench\":\"sqlite_wire_verify\",\"phase\":\"{phase}\",\"acked_writes\":{},\
+        "{{\"bench\":\"sqlite_wire_verify\",\"engine\":\"{}\",\"phase\":\"{phase}\",\"acked_writes\":{},\
          \"uncertain_writes\":{},\"history_rows\":{},\"accounts_moved\":{},\"mismatches\":{},\
          \"ok\":{}}}",
+        engine.name(),
         ledger.acked_writes,
         ledger.uncertain,
         ledger.history_rows,
@@ -1828,14 +1853,15 @@ pub fn verify_json(phase: &str, ledger: &Ledger, mismatches: &[Mismatch]) -> Str
 
 pub fn markdown(report: &Report) -> String {
     let mut out = String::from(
-        "| workload | transport | clients | ops | errors | per second | p50 µs | p95 µs | p99 µs | p99.9 µs | max µs | server RSS MiB |\n\
-         |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+        "| workload | engine | transport | clients | ops | errors | per second | p50 µs | p95 µs | p99 µs | p99.9 µs | max µs | server RSS MiB |\n\
+         |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
     );
     for r in &report.runs {
         let us = |ns: u64| ns as f64 / 1_000.0;
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
+            "| {} | {} | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |\n",
             r.spec.workload.name(),
+            r.engine.name(),
             r.spec.transport.name(),
             r.spec.clients,
             r.ops,
@@ -1850,8 +1876,9 @@ pub fn markdown(report: &Report) -> String {
         ));
     }
     out.push_str(&format!(
-        "\nacknowledged writes {}, history rows {}, uncertain {}; live check: {} mismatches; \
+        "\nengine {}, acknowledged writes {}, history rows {}, uncertain {}; live check: {} mismatches; \
          after kill and restart: {} mismatches\n",
+        report.engine.name(),
         report.ledger.acked_writes,
         report.ledger.history_rows,
         report.ledger.uncertain,
@@ -1868,21 +1895,14 @@ pub fn markdown(report: &Report) -> String {
 /// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
 /// to `jsonl` as it ends.
 pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
-    run_with_engine(config, SqliteEngine::Versioned, jsonl)
-}
-
-pub fn run_with_engine(
-    config: &Config,
-    engine: SqliteEngine,
-    jsonl: &mut impl Write,
-) -> anyhow::Result<Report> {
     let admin_transport = config
         .transports
         .first()
         .copied()
         .ok_or_else(|| anyhow!("no transport to run"))?;
     let need_local = config.transports.contains(&Transport::Uds);
-    let server = Server::start_with(&config.amphora_bin, &config.data, engine, need_local)?;
+    let server = Server::start_with(&config.amphora_bin, &config.data, config.engine, need_local)?;
+    let engine = server.engine();
     init(&mut server.connect(admin_transport)?, config.scale)?;
     let mut ledger = Ledger::default();
     let mut runs = Vec::new();
@@ -1908,16 +1928,17 @@ pub fn run_with_engine(
         }
     }
     let live = verify(&mut server.connect(admin_transport)?, &ledger, config.scale)?;
-    writeln!(jsonl, "{}", verify_json("live", &ledger, &live))?;
+    writeln!(jsonl, "{}", verify_json("live", engine, &ledger, &live))?;
     let server = server.kill_and_restart()?;
     let after_restart = verify(&mut server.connect(admin_transport)?, &ledger, config.scale)?;
     writeln!(
         jsonl,
         "{}",
-        verify_json("after_kill_restart", &ledger, &after_restart)
+        verify_json("after_kill_restart", engine, &ledger, &after_restart)
     )?;
     drop(server);
     Ok(Report {
+        engine,
         runs,
         ledger,
         live,
@@ -1932,10 +1953,8 @@ pub fn main() -> ExitCode {
         .collect();
     let outcome = args
         .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| parse_cli_args(&args))
-        .and_then(|(config, engine)| {
-            run_with_engine(&config, engine, &mut std::io::stdout().lock())
-        });
+        .and_then(|args| parse_args(&args))
+        .and_then(|config| run(&config, &mut std::io::stdout().lock()));
     let mut stderr = std::io::stderr().lock();
     match outcome {
         Ok(report) => {

@@ -855,45 +855,26 @@ fn w4_c2a_prefix_power_cut_and_eight_writer_concurrent_stress() {
 /// Do: open a fresh 8-lane `Redo` log, run idle read/flush/switch/cut operations, write to one
 /// lane, then race 16 threads on a `Barrier` into a previously uninitialized lane and replay from
 /// disk; also run a 16-writer cold-open `Database` power-cut reopen (`BUG-CP25-3a`, `T-T1.3.1`).
-/// Expect: zero stripe arrays allocated at open or during idle flush/cut/switch, only written
-/// lanes allocate stripes, concurrent first-write initialization loses zero commits and passes
-/// exact checksum/prefix replay and power-cut recovery.
+/// Expect: cold-open idle flush/cut/switch succeeds, untouched lanes hold zero records on disk,
+/// and concurrent first-write initialization loses zero commits across exact checksum/prefix
+/// replay and power-cut recovery (internal lane-allocation counts are verified in `redo::tests`).
 #[test]
 fn cp25_3a_redo_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_race() {
-    // Part A: zero eager allocation on idle lanes across open, durable, logged, sync, switch, cut.
+    // Part A: cold-open idle durable, logged, sync, switch, cut, then single-lane write and sync.
     {
         let disk = Simulated::new(41, 8).unwrap();
         let redo = Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap();
-        assert_eq!(
-            redo.allocated_stripe_lanes(),
-            0,
-            "fresh Redo must allocate zero stripe arrays before the first write"
-        );
         assert_eq!(redo.durable(), 0);
         assert_eq!(redo.logged(), 0);
         redo.sync_all(&disk, 0).unwrap();
         let switched = redo.switch(0).unwrap();
         redo.cut(&disk, switched, 0).unwrap();
-        assert_eq!(
-            redo.allocated_stripe_lanes(),
-            0,
-            "idle durable/logged/sync/switch/cut must not allocate lane stripes"
-        );
 
         let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
         push_ops(&redo, lanes[3], 1, &[put_op(b"solo", b"v1")]).unwrap();
-        assert_eq!(
-            redo.allocated_stripe_lanes(),
-            1,
-            "writing lane 3 must initialize only lane 3"
-        );
         redo.sync(&disk, lanes[3], 1).unwrap();
         assert_eq!(redo.durable(), 1);
-        assert_eq!(
-            redo.allocated_stripe_lanes(),
-            1,
-            "flushing lane 3 must leave all other 7 idle lanes unallocated"
-        );
+        assert_eq!(held_timestamps(&disk, 3, 1), vec![1]);
     }
 
     // Part B: 16 threads racing on first write to the exact same previously uninitialized lane.
@@ -901,7 +882,6 @@ fn cp25_3a_redo_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_rac
         const THREADS: usize = 16;
         let disk = Arc::new(Simulated::new(43, 8).unwrap());
         let redo = Arc::new(Redo::new(vec![[0, 0]; 8], 0, 0, 0).unwrap());
-        assert_eq!(redo.allocated_stripe_lanes(), 0);
 
         let barrier = Arc::new(Barrier::new(THREADS));
         let lanes: Vec<LaneId> = (0..8).map(|_| redo.lane()).collect();
@@ -922,15 +902,9 @@ fn cp25_3a_redo_lazy_stripes_zero_idle_allocation_and_concurrent_first_write_rac
         for h in handles {
             h.join().unwrap();
         }
-        assert_eq!(
-            redo.allocated_stripe_lanes(),
-            1,
-            "16 concurrent first writers to lane 4 must initialize only lane 4"
-        );
         redo.sync_all(&*disk, u64::try_from(THREADS).unwrap())
             .unwrap();
         assert_eq!(redo.durable(), u64::try_from(THREADS).unwrap());
-        assert_eq!(redo.allocated_stripe_lanes(), 1);
 
         let replay = redo::merge(redo::read(&*disk).unwrap(), 8, 0).unwrap();
         assert_eq!(replay.newest, u64::try_from(THREADS).unwrap());
