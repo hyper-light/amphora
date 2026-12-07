@@ -66,13 +66,30 @@ fn chunk_len(capacity: usize, shift: u32, chunk: usize) -> usize {
         .min(1usize.checked_shl(shift).unwrap_or(usize::MAX))
 }
 
+/// The power-of-two fanout of a two-level chunk directory (`isqrt(chunks)` rounded up to a power of
+/// two): keeps both the root directory and each leaf group `O(sqrt(chunks))` so a million-slot slab
+/// dirties a few hundred bytes at startup instead of tens of kilobytes.
+fn dir_shift(total_chunks: usize) -> u32 {
+    let fanout = total_chunks
+        .isqrt()
+        .max(1)
+        .checked_next_power_of_two()
+        .unwrap_or(1);
+    fanout.trailing_zeros()
+}
+
+/// One leaf directory group of lazy slab chunks.
+type SlabGroup<T> = Box<[OnceCell<Box<[T]>>]>;
+
 /// A table of at most `capacity` values, grown a chunk at a time as its slots are first used, every chunk
 /// below the highest grown one grown too. Index `i` is in chunk `i >> shift`, at `i & mask`; the chunk
-/// directory is sized once, at the build, two words a chunk, and a grown chunk never moves or shrinks, so a
-/// reference into it lives as long as the table.
+/// directory is two-level (`O(sqrt(chunks))` root, leaf groups grown lazily), and a grown chunk never
+/// moves or shrinks, so a reference into it lives as long as the table.
 pub(crate) struct Slab<T> {
-    chunks: Box<[OnceCell<Box<[T]>>]>,
+    groups: Box<[OnceCell<SlabGroup<T>>]>,
+    total_chunks: usize,
     shift: u32,
+    dir_shift: u32,
     capacity: usize,
     /// Chunks grown: `0..grown`.
     grown: Cell<usize>,
@@ -92,12 +109,28 @@ impl<T> Slab<T> {
     /// A table of at most `capacity` values in chunks of one base page of `page_bytes`; nothing grown.
     pub(crate) fn new(capacity: usize, page_bytes: usize) -> Self {
         let shift = chunk_shift(page_bytes, std::mem::size_of::<T>());
+        Self::with_shift(capacity, shift)
+    }
+
+    /// A table of at most `capacity` values in power-of-two chunks of `chunk_slots` (floored to a power
+    /// of two, at least one); nothing grown.
+    pub(crate) fn with_chunk_slots(capacity: usize, chunk_slots: usize) -> Self {
+        let shift = chunk_slots.max(1).ilog2();
+        Self::with_shift(capacity, shift)
+    }
+
+    fn with_shift(capacity: usize, shift: u32) -> Self {
         let chunk = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
+        let total_chunks = capacity.div_ceil(chunk);
+        let dir = dir_shift(total_chunks);
+        let group_chunks = 1usize.checked_shl(dir).unwrap_or(usize::MAX);
         Self {
-            chunks: (0..capacity.div_ceil(chunk))
+            groups: (0..total_chunks.div_ceil(group_chunks))
                 .map(|_| OnceCell::new())
                 .collect(),
+            total_chunks,
             shift,
+            dir_shift: dir,
             capacity,
             grown: Cell::new(0),
         }
@@ -112,9 +145,13 @@ impl<T> Slab<T> {
             .map_or(usize::BITS.saturating_sub(1), usize::ilog2);
         let chunk = OnceCell::new();
         let _ = chunk.set(values);
+        let group = OnceCell::new();
+        let _ = group.set(Box::new([chunk]) as Box<[OnceCell<Box<[T]>>]>);
         Self {
-            chunks: Box::new([chunk]),
+            groups: Box::new([group]),
+            total_chunks: 1,
             shift,
+            dir_shift: 0,
             capacity,
             grown: Cell::new(1),
         }
@@ -139,11 +176,21 @@ impl<T> Slab<T> {
         self.chunk_slots().wrapping_sub(1)
     }
 
+    fn dir_mask(&self) -> usize {
+        1usize
+            .checked_shl(self.dir_shift)
+            .unwrap_or(1)
+            .wrapping_sub(1)
+    }
+
     /// The value at `index`, if its chunk is grown.
     #[inline]
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
-        self.chunks
-            .get(index.checked_shr(self.shift)?)?
+        let chunk = index.checked_shr(self.shift)?;
+        self.groups
+            .get(chunk.checked_shr(self.dir_shift)?)?
+            .get()?
+            .get(chunk & self.dir_mask())?
             .get()?
             .get(index & self.mask())
     }
@@ -152,8 +199,12 @@ impl<T> Slab<T> {
     #[inline]
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let mask = self.mask();
-        self.chunks
-            .get_mut(index.checked_shr(self.shift)?)?
+        let dir_mask = self.dir_mask();
+        let chunk = index.checked_shr(self.shift)?;
+        self.groups
+            .get_mut(chunk.checked_shr(self.dir_shift)?)?
+            .get_mut()?
+            .get_mut(chunk & dir_mask)?
             .get_mut()?
             .get_mut(index & mask)
     }
@@ -169,8 +220,20 @@ impl<T> Slab<T> {
             return Err(refused());
         }
         let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
+        let dir_mask = self.dir_mask();
         for chunk in self.grown.get()..=target {
-            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
+            let group_index = chunk.checked_shr(self.dir_shift).unwrap_or(usize::MAX);
+            let group_cell = self.groups.get(group_index).ok_or_else(refused)?;
+            let group = match group_cell.get() {
+                Some(group) => group,
+                None => {
+                    let len = chunk_len(self.total_chunks, self.dir_shift, group_index);
+                    let built = try_chunk(len, OnceCell::new)?;
+                    let _ = group_cell.set(built);
+                    group_cell.get().ok_or_else(refused)?
+                }
+            };
+            let cell = group.get(chunk & dir_mask).ok_or_else(refused)?;
             if cell.get().is_none() {
                 let _ = cell.set(try_chunk(
                     chunk_len(self.capacity, self.shift, chunk),
@@ -179,21 +242,25 @@ impl<T> Slab<T> {
             }
             self.grown.set(chunk.saturating_add(1));
         }
-        self.chunks
-            .get(target)
-            .and_then(OnceCell::get)
-            .and_then(|values| values.get(index & self.mask()))
-            .ok_or_else(refused)
+        self.get(index).ok_or_else(refused)
     }
 
     /// The grown values with their indices, in index order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
         let shift = self.shift;
-        self.chunks
+        let dir_shift = self.dir_shift;
+        let grown = self.grown.get();
+        self.groups
             .iter()
-            .take(self.grown.get())
             .enumerate()
-            .filter_map(|(chunk, values)| Some((chunk, values.get()?)))
+            .filter_map(|(group_index, group)| Some((group_index, group.get()?)))
+            .flat_map(move |(group_index, group)| {
+                let group_base = group_index.checked_shl(dir_shift).unwrap_or(usize::MAX);
+                group.iter().enumerate().filter_map(move |(sub, values)| {
+                    let chunk = group_base.saturating_add(sub);
+                    (chunk < grown).then(|| Some((chunk, values.get()?)))?
+                })
+            })
             .flat_map(move |(chunk, values)| {
                 let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
                 values
@@ -206,12 +273,22 @@ impl<T> Slab<T> {
     /// The grown values with their indices, in index order.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
         let shift = self.shift;
+        let dir_shift = self.dir_shift;
         let grown = self.grown.get();
-        self.chunks
+        self.groups
             .iter_mut()
-            .take(grown)
             .enumerate()
-            .filter_map(|(chunk, values)| Some((chunk, values.get_mut()?)))
+            .filter_map(|(group_index, group)| Some((group_index, group.get_mut()?)))
+            .flat_map(move |(group_index, group)| {
+                let group_base = group_index.checked_shl(dir_shift).unwrap_or(usize::MAX);
+                group
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(move |(sub, values)| {
+                        let chunk = group_base.saturating_add(sub);
+                        (chunk < grown).then(|| Some((chunk, values.get_mut()?)))?
+                    })
+            })
             .flat_map(move |(chunk, values)| {
                 let start = chunk.checked_shl(shift).unwrap_or(usize::MAX);
                 values
@@ -255,6 +332,11 @@ impl<T> SlotTable<T> {
     /// The slots it may hand out.
     pub(crate) fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+
+    /// Slots a single chunk holds.
+    pub(crate) fn chunk_slots(&self) -> usize {
+        self.slots.chunk_slots()
     }
 
     /// Slots handed out and not given back.
@@ -367,13 +449,25 @@ impl<T> SlotTable<T> {
 /// A chunk grown and not yet adopted, or none.
 type StagedChunk<T> = Cell<Option<Box<[T]>>>;
 
+/// One leaf directory group of staged chunks.
+type StageGroup<T> = Box<[StagedChunk<T>]>;
+
+/// An empty leaf directory group grown for the loop's [`Slab`] and not yet moved into it.
+type StagedGroup<T> = Cell<Option<SlabGroup<T>>>;
+
 /// Chunks of a table the shard's loop owns, grown by the desk as it hands out the first slot each holds and
 /// moved into the loop's [`Slab`] at the loop's next look ([`Stage::adopt_into`]): the growth happens where a
 /// refusal can be returned to the task asking, and the loop never asks the allocator for a slot. Its
-/// chunks are the loop's table's, the same values in a base page.
+/// chunks are the loop's table's, the same values in a base page, organized in the same two-level directory
+/// so idle startup stays `O(sqrt(chunks))` and adoption stays allocation-free.
 pub(crate) struct Stage<T> {
-    chunks: Box<[StagedChunk<T>]>,
+    groups: Box<[OnceCell<StageGroup<T>>]>,
+    /// Empty companion leaf groups allocated on the desk when a group is first touched, moved into the
+    /// loop's [`Slab`] on adoption so `adopt_into` never calls the allocator.
+    slab_groups: Box<[StagedGroup<T>]>,
+    total_chunks: usize,
     shift: u32,
+    dir_shift: u32,
     capacity: usize,
     /// Chunks grown: `0..grown`, each with every chunk below it.
     grown: Cell<usize>,
@@ -397,11 +491,16 @@ impl<T> Stage<T> {
     pub(crate) fn new(capacity: usize, page_bytes: usize, make: fn() -> T) -> Self {
         let shift = chunk_shift(page_bytes, std::mem::size_of::<T>());
         let chunk = 1usize.checked_shl(shift).unwrap_or(usize::MAX);
+        let total_chunks = capacity.div_ceil(chunk);
+        let dir = dir_shift(total_chunks);
+        let group_chunks = 1usize.checked_shl(dir).unwrap_or(usize::MAX);
+        let root_len = total_chunks.div_ceil(group_chunks);
         Self {
-            chunks: (0..capacity.div_ceil(chunk))
-                .map(|_| Cell::new(None))
-                .collect(),
+            groups: (0..root_len).map(|_| OnceCell::new()).collect(),
+            slab_groups: (0..root_len).map(|_| Cell::new(None)).collect(),
+            total_chunks,
             shift,
+            dir_shift: dir,
             capacity,
             grown: Cell::new(0),
             adopted: Cell::new(0),
@@ -409,12 +508,26 @@ impl<T> Stage<T> {
         }
     }
 
+    /// Slots a single chunk holds.
+    pub(crate) fn chunk_slots(&self) -> usize {
+        1usize.checked_shl(self.shift).unwrap_or(usize::MAX)
+    }
+
+    fn dir_mask(&self) -> usize {
+        1usize
+            .checked_shl(self.dir_shift)
+            .unwrap_or(1)
+            .wrapping_sub(1)
+    }
+
     /// The table the loop owns with this stage's chunks: those grown so far, and the later ones as it adopts
     /// them ([`Stage::adopt_into`]). A stage has one table.
     pub(crate) fn table(&self) -> Slab<T> {
         let mut table = Slab {
-            chunks: (0..self.chunks.len()).map(|_| OnceCell::new()).collect(),
+            groups: (0..self.groups.len()).map(|_| OnceCell::new()).collect(),
+            total_chunks: self.total_chunks,
             shift: self.shift,
+            dir_shift: self.dir_shift,
             capacity: self.capacity,
             grown: Cell::new(0),
         };
@@ -433,8 +546,24 @@ impl<T> Stage<T> {
             return Err(refused());
         }
         let target = index.checked_shr(self.shift).unwrap_or(usize::MAX);
+        let dir_mask = self.dir_mask();
         for chunk in self.grown.get()..=target {
-            let cell = self.chunks.get(chunk).ok_or_else(refused)?;
+            let group_index = chunk.checked_shr(self.dir_shift).unwrap_or(usize::MAX);
+            let group_cell = self.groups.get(group_index).ok_or_else(refused)?;
+            let group = match group_cell.get() {
+                Some(group) => group,
+                None => {
+                    let len = chunk_len(self.total_chunks, self.dir_shift, group_index);
+                    let slab_group = try_chunk(len, OnceCell::new)?;
+                    let staged_group = try_chunk(len, || Cell::new(None))?;
+                    if let Some(slot) = self.slab_groups.get(group_index) {
+                        slot.set(Some(slab_group));
+                    }
+                    let _ = group_cell.set(staged_group);
+                    group_cell.get().ok_or_else(refused)?
+                }
+            };
+            let cell = group.get(chunk & dir_mask).ok_or_else(refused)?;
             cell.set(Some(try_chunk(
                 chunk_len(self.capacity, self.shift, chunk),
                 self.make,
@@ -445,22 +574,37 @@ impl<T> Stage<T> {
     }
 
     /// Moves every chunk grown since the last look into `table`, which [`Stage::table`] made: two loads when
-    /// none was, and one move a chunk when some were.
+    /// none was, and one move a chunk when some were, with zero allocations.
     #[inline]
     pub(crate) fn adopt_into(&self, table: &mut Slab<T>) {
         let (adopted, grown) = (self.adopted.get(), self.grown.get());
         if adopted >= grown {
             return;
         }
-        for (staged, owned) in self
-            .chunks
-            .iter()
-            .zip(table.chunks.iter_mut())
-            .take(grown)
-            .skip(adopted)
-        {
-            if let Some(values) = staged.take() {
-                let _ = owned.set(values);
+        let dir_mask = self.dir_mask();
+        for chunk in adopted..grown {
+            let group_index = chunk.checked_shr(self.dir_shift).unwrap_or(usize::MAX);
+            if let (Some(staged_group), Some(dst_group)) = (
+                self.slab_groups.get(group_index),
+                table.groups.get(group_index),
+            ) && dst_group.get().is_none()
+                && let Some(group) = staged_group.take()
+            {
+                let _ = dst_group.set(group);
+            }
+            if let (Some(src), Some(dst)) = (
+                self.groups
+                    .get(group_index)
+                    .and_then(OnceCell::get)
+                    .and_then(|g| g.get(chunk & dir_mask)),
+                table
+                    .groups
+                    .get(group_index)
+                    .and_then(OnceCell::get)
+                    .and_then(|g| g.get(chunk & dir_mask)),
+            ) && let Some(values) = src.take()
+            {
+                let _ = dst.set(values);
             }
         }
         self.adopted.set(grown);
@@ -469,18 +613,15 @@ impl<T> Stage<T> {
 }
 
 /// Room in `deque` for at least `at_least` values, at most `bound`: its room doubled when it runs out, from
-/// a base page of `page_bytes` of values. The step a desk's ring grows by when a fresh slot raises what it
-/// may hold; `n` fresh slots move the ring `log2(n)` times.
+/// `step` values. The step a desk's ring grows by when a fresh slot raises what it may hold; `n` fresh slots
+/// move the ring `log2(n)` times.
 pub(crate) fn reserve_ring<T>(
     deque: &mut VecDeque<T>,
     at_least: usize,
     bound: usize,
-    page_bytes: usize,
+    step: usize,
 ) -> Result<(), RtError> {
-    let step = 1usize
-        .checked_shl(chunk_shift(page_bytes, std::mem::size_of::<T>()))
-        .unwrap_or(1);
-    grow_room(deque.capacity(), at_least, step, bound).map_or(Ok(()), |want| {
+    grow_room(deque.capacity(), at_least, step.max(1), bound).map_or(Ok(()), |want| {
         deque
             .try_reserve_exact(want.saturating_sub(deque.len()))
             .map_err(|_| refused_room::<T>(want))
@@ -503,7 +644,7 @@ pub(crate) struct CellRing<T: Copy> {
     /// ring out of its cell and back.
     len: Cell<usize>,
     bound: usize,
-    page_bytes: usize,
+    step: usize,
 }
 
 impl<T: Copy> std::fmt::Debug for CellRing<T> {
@@ -516,14 +657,23 @@ impl<T: Copy> std::fmt::Debug for CellRing<T> {
 }
 
 impl<T: Copy> CellRing<T> {
-    /// A ring that holds at most `bound` values, with no room yet: [`CellRing::reserve`] grows it a base
-    /// page of `page_bytes` at a time.
+    /// A ring that holds at most `bound` values, with no room yet: [`CellRing::reserve`] grows it from one
+    /// base page of `page_bytes` of values.
     pub(crate) fn new(bound: usize, page_bytes: usize) -> Self {
+        let step = 1usize
+            .checked_shl(chunk_shift(page_bytes, std::mem::size_of::<T>()))
+            .unwrap_or(1);
+        Self::with_step(bound, step)
+    }
+
+    /// A ring that holds at most `bound` values, with no room yet: [`CellRing::reserve`] grows it from
+    /// `step` values (the owning slot table's chunk), doubling up to `bound`.
+    pub(crate) fn with_step(bound: usize, step: usize) -> Self {
         Self {
             values: Cell::new(VecDeque::new()),
             len: Cell::new(0),
             bound,
-            page_bytes,
+            step: step.max(1),
         }
     }
 
@@ -547,7 +697,7 @@ impl<T: Copy> CellRing<T> {
     /// Room for at least `at_least` values (at most the bound): `Mem` when the allocator refuses it.
     pub(crate) fn reserve(&self, at_least: usize) -> Result<(), RtError> {
         let mut values = self.values.take();
-        let reserved = reserve_ring(&mut values, at_least, self.bound, self.page_bytes);
+        let reserved = reserve_ring(&mut values, at_least, self.bound, self.step);
         self.values.set(values);
         reserved
     }

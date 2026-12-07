@@ -36,11 +36,14 @@ mod imp {
     use super::Shutdown;
     use crate::driver::refused;
     use crate::error::RtError;
+    use crate::interests::{Readiness, SocketRegistration};
     use crate::netsys::{Family, Io};
 
     /// A non-blocking, close-on-exec TCP socket owned here (closed on drop, by `OwnedFd`).
     #[derive(Debug)]
     pub(crate) struct Stream {
+        /// Queues persistent driver deregistration when this stream drops or moves via `into_owned`.
+        registration: SocketRegistration,
         fd: OwnedFd,
     }
 
@@ -48,6 +51,11 @@ mod imp {
     pub(crate) type OwnedStream = OwnedFd;
 
     impl Stream {
+        fn wrap(fd: OwnedFd) -> Self {
+            let registration = SocketRegistration::new(fd.as_raw_fd());
+            Self { registration, fd }
+        }
+
         /// The readiness handle a `crate::readiness` future registers (the raw fd).
         pub(crate) fn raw_id(&self) -> i32 {
             self.fd.as_raw_fd()
@@ -56,6 +64,25 @@ mod imp {
         /// The OS handle, for a query the seam does not make (`crate::localsys`'s peer identity).
         pub(crate) fn raw_handle(&self) -> i32 {
             self.fd.as_raw_fd()
+        }
+
+        /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN`.
+        pub(crate) fn note_eagain(&self, direction: Readiness) {
+            self.registration.note_eagain(direction);
+        }
+
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
+        /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
+        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+            crate::readiness::Target::Socket {
+                raw: self.raw_id(),
+                generation: self.registration.generation(),
+                clear_epoch: self.registration.prepare_target(direction),
+            }
         }
     }
 
@@ -88,7 +115,7 @@ mod imp {
             rustix::net::sockopt::set_ipv6_v6only(&fd, true)
                 .map_err(|e| refused("setsockopt(IPV6_V6ONLY)", e))?;
         }
-        Ok(Stream { fd })
+        Ok(Stream::wrap(fd))
     }
 
     /// Adopts a stream socket the caller owns (accepted elsewhere, or inherited), making it non-blocking.
@@ -99,10 +126,11 @@ mod imp {
             return Err(refused("adopt(SO_TYPE)", Errno::PROTOTYPE));
         }
         prepare(&fd)?;
-        Ok(Stream { fd })
+        Ok(Stream::wrap(fd))
     }
 
     pub(crate) fn into_owned(stream: Stream) -> OwnedStream {
+        drop(stream.registration);
         stream.fd
     }
 
@@ -127,7 +155,7 @@ mod imp {
         match rustix::net::accept(&stream.fd) {
             Ok(fd) => {
                 prepare(&fd)?;
-                Ok(Io::Ready(Stream { fd }))
+                Ok(Io::Ready(Stream::wrap(fd)))
             }
             // A connection that died in the queue, and the errors accept(2) on Linux says to treat as
             // EAGAIN (a pending network error of the new socket, or a firewall's refusal): one client's
@@ -474,6 +502,7 @@ mod imp {
 
     use super::Shutdown;
     use crate::error::RtError;
+    use crate::interests::{Readiness, SocketRegistration};
     use crate::netsys::winsock::{
         ensure_started, from_sockaddr, int_option, last, length, set_int, set_nonblocking, sockaddr,
     };
@@ -482,11 +511,13 @@ mod imp {
     /// A non-blocking Winsock TCP socket owned here (closed on drop).
     #[derive(Debug)]
     pub(crate) struct Stream {
+        registration: SocketRegistration,
         socket: SOCKET,
     }
 
     impl Drop for Stream {
         fn drop(&mut self) {
+            self.registration.deregister();
             // SAFETY: our socket, created by `socket()` or `accept()`; closed exactly once here.
             unsafe { closesocket(self.socket) };
         }
@@ -496,6 +527,15 @@ mod imp {
     pub(crate) type OwnedStream = std::os::windows::io::OwnedSocket;
 
     impl Stream {
+        fn wrap(socket: SOCKET) -> Self {
+            let low = u32::try_from(socket).unwrap_or(u32::MAX);
+            let raw = i32::from_ne_bytes(low.to_ne_bytes());
+            Self {
+                registration: SocketRegistration::new(raw),
+                socket,
+            }
+        }
+
         /// The readiness handle (see `crate::netsys`'s Windows `raw_id`).
         pub(crate) fn raw_id(&self) -> i32 {
             let low = u32::try_from(self.socket).unwrap_or(u32::MAX);
@@ -505,6 +545,25 @@ mod imp {
         /// The OS handle, for a query the seam does not make (`crate::localsys`'s peer identity).
         pub(crate) fn raw_handle(&self) -> SOCKET {
             self.socket
+        }
+
+        /// Records that a non-blocking syscall in `direction` returned `WouldBlock`.
+        pub(crate) fn note_eagain(&self, direction: Readiness) {
+            self.registration.note_eagain(direction);
+        }
+
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
+        /// Builds a generation-tagged readiness target for `direction`.
+        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+            crate::readiness::Target::Socket {
+                raw: self.raw_id(),
+                generation: self.registration.generation(),
+                clear_epoch: self.registration.prepare_target(direction),
+            }
         }
     }
 
@@ -544,7 +603,7 @@ mod imp {
         if raw == INVALID_SOCKET {
             return Err(last("socket(STREAM)"));
         }
-        let stream = Stream { socket: raw };
+        let stream = Stream::wrap(raw);
         set_nonblocking(stream.socket)?;
         if family == Family::V6 {
             set_int(
@@ -566,7 +625,7 @@ mod imp {
                 code: None,
             });
         };
-        let stream = Stream { socket: raw };
+        let stream = Stream::wrap(raw);
         let kind = int_option(stream.socket, SOL_SOCKET, SO_TYPE, "getsockopt(SO_TYPE)")?;
         if kind != SOCK_STREAM {
             return Err(RtError::DriverRefused {
@@ -579,6 +638,7 @@ mod imp {
     }
 
     pub(crate) fn into_owned(stream: Stream) -> OwnedStream {
+        stream.registration.deregister();
         let stream = std::mem::ManuallyDrop::new(stream);
         let raw = RawSocket::try_from(stream.socket).unwrap_or(RawSocket::MAX);
         // SAFETY: `raw` is this seam's open socket, whose drop is suppressed above, so the `OwnedSocket`
@@ -626,7 +686,7 @@ mod imp {
             }
             return classify("accept");
         }
-        let accepted = Stream { socket: raw };
+        let accepted = Stream::wrap(raw);
         set_nonblocking(accepted.socket)?;
         Ok(Io::Ready(accepted))
     }

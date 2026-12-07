@@ -11,8 +11,11 @@ use rustix::event::epoll::{self, CreateFlags, EventData, EventFlags};
 use rustix::io::Errno;
 
 use crate::driver::{Completion, Driver, DriverKind, Kick, nanos_since, refused};
+#[cfg(test)]
+use crate::epoll_state::EdgeStats;
+use crate::epoll_state::{ArmAction, EdgeTable};
 use crate::error::RtError;
-use crate::interests::Readiness;
+use crate::interests::{HANDLE_TAG, Readiness, is_socket_tag, socket_gen_of};
 
 /// Creates the kick eventfd both Linux drivers wake on; the registry owns it until every shard driver has
 /// retired.
@@ -55,6 +58,13 @@ struct KernelTimespec {
     tv_nsec: i64,
 }
 
+/// Persistent edge-triggered flags registered once per crate-owned socket (`EPOLLIN | EPOLLOUT |
+/// EPOLLRDHUP | EPOLLET`), avoiding per-await `epoll_ctl(EPOLL_CTL_MOD)` syscalls.
+const PERSISTENT_FLAGS: EventFlags = EventFlags::IN
+    .union(EventFlags::OUT)
+    .union(EventFlags::RDHUP)
+    .union(EventFlags::ET);
+
 /// The driver.
 pub struct EpollDriver {
     epfd: OwnedFd,
@@ -63,6 +73,7 @@ pub struct EpollDriver {
     epoch: u64,
     events: Vec<epoll::Event>,
     nops: Vec<u64>,
+    edges: EdgeTable,
     precise: Precise,
     /// The timer slack the shard's thread had before [`Driver::set_timer_slack_ns`] set its own,
     /// restored when the driver goes (the thread may outlive the shard: `block_on`).
@@ -106,9 +117,16 @@ impl EpollDriver {
             epoch: crate::machine::clock::shard_clock_ns(),
             events,
             nops: Vec::new(),
+            edges: EdgeTable::new(),
             precise,
             slack_before: None,
         })
+    }
+
+    /// Statistics of the persistent `EPOLLET` edge table (for observability and verification tests).
+    #[cfg(test)]
+    pub(crate) fn edge_stats(&self) -> EdgeStats {
+        self.edges.stats()
     }
 
     /// The precise wait this kernel allows: `epoll_pwait2` where a zero-timeout call is taken (an
@@ -225,6 +243,9 @@ impl Driver for EpollDriver {
             }));
             timeout_ns = Some(0);
         }
+        if self.edges.drain_pending(out) {
+            timeout_ns = Some(0);
+        }
         if let Err((e, call)) = self.collect(timeout_ns)? {
             return match e {
                 Errno::INTR => Ok(()),
@@ -236,9 +257,10 @@ impl Driver for EpollDriver {
         for ev in &self.events {
             // The event record is packed: copy the fields out before touching them.
             let (data, flags) = (ev.data, ev.flags);
-            if data.u64() == KICK_TAG {
+            let raw_data = data.u64();
+            if raw_data == KICK_TAG {
                 kicked = true;
-            } else if data.u64() == TIMER_TAG {
+            } else if raw_data == TIMER_TAG {
                 // The timeout passed: the shard's clock tells which timers are due.
                 if let Precise::Timerfd { armed, .. } = &mut self.precise {
                     *armed = false;
@@ -254,10 +276,18 @@ impl Driver for EpollDriver {
                 if broken || flags.contains(EventFlags::OUT) {
                     fired = fired.union(Readiness::WRITE);
                 }
-                out.push(Completion {
-                    user_data: data.u64(),
-                    result: fired.bits(),
-                });
+                if raw_data & HANDLE_TAG == 0 {
+                    // Persistent generation-tagged EPOLLET socket token (bit 63 clear).
+                    if let Some(completion) = self.edges.on_kernel_event(raw_data, fired) {
+                        out.push(completion);
+                    }
+                } else {
+                    // External one-shot Target::Os descriptor (bit 63 set).
+                    out.push(Completion {
+                        user_data: raw_data,
+                        result: fired.bits(),
+                    });
+                }
             }
         }
         if kicked {
@@ -272,6 +302,9 @@ impl Driver for EpollDriver {
     }
 
     fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
+        if is_socket_tag(tag) && socket_gen_of(tag) != 0 {
+            return self.arm_persistent(raw, want, tag);
+        }
         let mut flags = EventFlags::ONESHOT;
         if want.contains(Readiness::READ) {
             flags |= EventFlags::IN;
@@ -282,8 +315,37 @@ impl Driver for EpollDriver {
         self.arm_flags(raw, tag, flags)
     }
 
+    fn disarm(&mut self, raw: i32) {
+        self.edges.disarm(raw);
+    }
+
+    fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
+        if is_socket_tag(tag) && socket_gen_of(tag) != 0 {
+            self.edges.clear_readiness(raw, direction, tag);
+        }
+    }
+
+    fn deregister(&mut self, raw: i32, tag: u64) {
+        if is_socket_tag(tag)
+            && socket_gen_of(tag) != 0
+            && self.edges.deregister(raw, tag)
+            && raw >= 0
+        {
+            // SAFETY: `raw` is a descriptor number passed solely to `epoll_ctl(DEL)`. If the fd was
+            // already closed before this queued deregister ran, the kernel auto-removed it and returns
+            // ENOENT/EBADF, which we ignore.
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+            let _ = epoll::delete(&self.epfd, fd);
+        }
+    }
+
+    fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
+        self.edges.reserve_handles(handles);
+        Ok(())
+    }
+
     fn has_pending(&self) -> bool {
-        !self.nops.is_empty()
+        !self.nops.is_empty() || self.edges.has_pending()
     }
 
     /// The calling thread's timer slack (prctl(2) `PR_SET_TIMERSLACK`), which the kernel adds to
@@ -300,6 +362,50 @@ impl Driver for EpollDriver {
 }
 
 impl EpollDriver {
+    /// Registers a crate-owned socket once with persistent `EPOLLET | EPOLLRDHUP` + generation-tagged
+    /// `epoll_event.data`, serving subsequent awaits in user space with zero `epoll_ctl` syscalls.
+    fn arm_persistent(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
+        if raw < 0 {
+            return Err(refused("epoll_ctl(ADD)", Errno::BADF));
+        }
+        match self.edges.arm(raw, want, tag)? {
+            ArmAction::None => Ok(()),
+            ArmAction::Add { data } => {
+                // SAFETY: `raw` is a live socket owned by the caller for this registration; the borrow
+                // is used solely for this `epoll_ctl` call and not retained.
+                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+                let ev_data = EventData::new_u64(data);
+                let res = match epoll::add(&self.epfd, fd, ev_data, PERSISTENT_FLAGS) {
+                    Ok(()) => Ok(()),
+                    Err(Errno::EXIST) => epoll::modify(&self.epfd, fd, ev_data, PERSISTENT_FLAGS)
+                        .map_err(|e| refused("epoll_ctl(MOD)", e)),
+                    Err(e) => Err(refused("epoll_ctl(ADD)", e)),
+                };
+                if res.is_err() {
+                    self.edges.rollback_add(raw, data);
+                }
+                res
+            }
+            ArmAction::Replace { data } => {
+                // SAFETY: `raw` is a live socket owned by the caller for this registration; the borrow
+                // is used solely for these `epoll_ctl` calls and not retained.
+                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+                let _ = epoll::delete(&self.epfd, fd);
+                let ev_data = EventData::new_u64(data);
+                let res = match epoll::add(&self.epfd, fd, ev_data, PERSISTENT_FLAGS) {
+                    Ok(()) => Ok(()),
+                    Err(Errno::EXIST) => epoll::modify(&self.epfd, fd, ev_data, PERSISTENT_FLAGS)
+                        .map_err(|e| refused("epoll_ctl(MOD)", e)),
+                    Err(e) => Err(refused("epoll_ctl(ADD)", e)),
+                };
+                if res.is_err() {
+                    self.edges.rollback_add(raw, data);
+                }
+                res
+            }
+        }
+    }
+
     /// Arms one-shot `flags` interest on `raw` under the waker word `user_data`: `EPOLL_CTL_ADD` for a
     /// descriptor this epoll instance has not seen, and `EPOLL_CTL_MOD` for one it has — a one-shot
     /// registration is *disabled* after it fires, not removed, so the descriptor stays in the interest
@@ -512,6 +618,83 @@ mod tests {
                 ));
             }
         }
+        drop(registration);
+    }
+
+    /// Persistent `EPOLLET` registers a socket once and re-arms across 32 `EAGAIN` rounds with zero
+    /// additional `epoll_ctl` syscalls, then cleans up cleanly on deregister and handles fd reuse.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn persistent_epollet_rearms_without_mod_and_handles_fd_reuse() {
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+        let efd = prepare_eventfd().unwrap();
+        let registration =
+            crate::registry::register(2, 1, crate::runtime::register_kick(Some(efd))).unwrap();
+        let kick = crate::registry::with_entry(registration.shard(), |e| e.kick).unwrap();
+        let Kick::Eventfd(kick_fd) = kick else {
+            panic!("linux kick is an eventfd");
+        };
+        let mut driver = EpollDriver::with_eventfd(kick_fd).unwrap();
+        driver.reserve_handles(64).unwrap();
+
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let raw_a = a.as_raw_fd();
+        let tag_a = crate::interests::socket_tag_of_gen(raw_a, 1);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16];
+
+        for round in 0..32u8 {
+            driver.clear_readiness(raw_a, Readiness::READ, tag_a);
+            driver.arm(raw_a, Readiness::READ, tag_a).unwrap();
+            let _ = rustix::io::write(&b, &[round]).unwrap();
+            out.clear();
+            driver.wait(Some(NANOS_PER_SECOND), &mut out).unwrap();
+            assert!(
+                out.iter().any(|c| c.user_data == tag_a
+                    && Readiness::from_bits(c.result).contains(Readiness::READ)),
+                "round {round}: expected READ completion, got {out:?}"
+            );
+            assert_eq!(rustix::io::read(&a, &mut buf).unwrap(), 1);
+            assert_eq!(buf[0], round);
+            assert_eq!(rustix::io::read(&a, &mut buf), Err(Errno::AGAIN));
+        }
+
+        let stats = driver.edge_stats();
+        assert_eq!(stats.adds, 1, "only one persistent EPOLL_CTL_ADD");
+        assert_eq!(stats.replaces, 0);
+        assert_eq!(stats.dels, 0);
+
+        // Close without deregistering (simulating off-shard drop), then open a new socketpair reusing
+        // the descriptor number with a higher generation.
+        drop(a);
+        drop(b);
+        let (c, d) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let raw_c = c.as_raw_fd();
+        let tag_c = crate::interests::socket_tag_of_gen(raw_c, 2);
+        driver.arm(raw_c, Readiness::READ, tag_c).unwrap();
+        let _ = rustix::io::write(&d, b"ok").unwrap();
+        out.clear();
+        driver.wait(Some(NANOS_PER_SECOND), &mut out).unwrap();
+        assert!(
+            out.iter().any(|c| c.user_data == tag_c
+                && Readiness::from_bits(c.result).contains(Readiness::READ)),
+            "reused fd must deliver new generation tag: {out:?}"
+        );
+        driver.deregister(raw_c, tag_c);
+        assert_eq!(driver.edge_stats().dels, 1);
         drop(registration);
     }
 }

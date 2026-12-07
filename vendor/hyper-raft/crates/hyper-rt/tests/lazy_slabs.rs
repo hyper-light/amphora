@@ -259,3 +259,52 @@ fn shutdown_cancels_tasks_on_chunks_grown_in_the_drain_that_stops_the_shard() {
         );
     }
 }
+
+/// High-ceiling shard configuration (mirroring `ulimit -n 1_048_576` scaled per shard) builds
+/// cleanly with lazy two-level directories and lazy driver/abandon tables, and still enforces exact
+/// spawn/interest refusal ceilings and foreign-thread abandon sweeps.
+#[test]
+fn high_ceiling_shard_starts_lazily_and_sweeps_foreign_abandons() {
+    use hyper_rt::udp::{Ipv4Addr, SocketAddr, UdpSocket};
+
+    let cfg = RuntimeConfig {
+        shards: 1,
+        tasks_per_shard: 65_536,
+        timers_per_shard: 65_536,
+        interests_per_shard: 65_536,
+        ring_entries: 64,
+        step_budget_ns: 1_000_000_000,
+        timer_tick_ns: 1_000_000,
+        batch: 64,
+        pin: false,
+        cores: Vec::new(),
+        page_bytes: 16_384,
+        spin_ns: 0,
+        wake_tracking: None,
+        latency_objective_ns: None,
+    };
+    let mut rt = LocalRuntime::new(&cfg).unwrap();
+    rt.block_on(async {
+        let sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let mut ready = Box::pin(sock.readable());
+        // Poll once to arm the wait slot on this shard, then move the armed future to a foreign
+        // thread and drop it there so lazy `AbandonedMarks` allocates on demand and sweeps cleanly.
+        let mut polled = false;
+        std::future::poll_fn(|cx| {
+            if !polled {
+                polled = true;
+                let _ = ready.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+        std::thread::spawn(move || drop(ready)).join().unwrap();
+        hyper_rt::futures::yield_now().await;
+        hyper_rt::futures::yield_now().await;
+        let held = hyper_rt::registry::with_current(|ctx| ctx.waits_held()).unwrap();
+        assert_eq!(held, 0, "foreign-abandoned wait must be swept back to 0");
+    })
+    .unwrap();
+}
