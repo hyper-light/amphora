@@ -504,10 +504,10 @@ fn varchar(source: &str, typmod: i32, explicit: bool) -> Result<Value, Error> {
 }
 
 /// `rpad` (REL_19_0 `src/backend/utils/adt/oracle_compat.c:rpad`): pads or truncates `source` to
-/// `length` characters using repeating `fill`. Bounded by PostgreSQL's `MaxAttrSize` (10 MiB,
-/// `src/include/access/htup_details.h`).
+/// `length` characters using repeating `fill`. Bounded by PostgreSQL's `MaxAllocSize`
+/// (`src/include/utils/memutils.h`).
 fn rpad(source: &str, length: i32, fill: &str) -> Result<Value, Error> {
-    const MAX_ATTR_SIZE: usize = 10_485_760;
+    const PG_MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
     let Ok(target) = usize::try_from(length) else {
         return Ok(Value::Text(String::new()));
     };
@@ -521,15 +521,40 @@ fn rpad(source: &str, length: i32, fill: &str) -> Result<Value, Error> {
     if fill.is_empty() {
         return Ok(Value::Text(source.to_owned()));
     }
-    if target > MAX_ATTR_SIZE {
+    let needed = target.saturating_sub(src_len);
+    let fill_chars = fill.chars().count();
+    let Some(full_cycles) = needed.checked_div(fill_chars) else {
+        return Ok(Value::Text(source.to_owned()));
+    };
+    let rem_chars = needed.checked_rem(fill_chars).unwrap_or(0);
+    let rem_bytes = fill
+        .chars()
+        .take(rem_chars)
+        .map(char::len_utf8)
+        .fold(0usize, usize::saturating_add);
+    let Some(total_bytes) = full_cycles
+        .checked_mul(fill.len())
+        .and_then(|b| b.checked_add(rem_bytes))
+        .and_then(|b| b.checked_add(source.len()))
+        .filter(|&b| b <= PG_MAX_ALLOC_SIZE)
+    else {
         return Err(Error::new(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            format!("rpad length {target} exceeds maximum attribute size {MAX_ATTR_SIZE}"),
+            format!("rpad result exceeds maximum allocation size {PG_MAX_ALLOC_SIZE}"),
+        ));
+    };
+    let mut out = String::new();
+    if out.try_reserve_exact(total_bytes).is_err() {
+        return Err(Error::new(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            format!("rpad result exceeds available memory ({total_bytes} bytes)"),
         ));
     }
-    let needed = target.saturating_sub(src_len);
-    let mut out = String::from(source);
-    out.extend(fill.chars().cycle().take(needed));
+    out.push_str(source);
+    for _ in 0..full_cycles {
+        out.push_str(fill);
+    }
+    out.extend(fill.chars().take(rem_chars));
     Ok(Value::Text(out))
 }
 
@@ -552,9 +577,32 @@ fn like_match(input: &str, pattern: &str, case_insensitive: bool) -> Result<bool
     while let Some(&tc) = text_chars.get(ti) {
         if let Some(&pc) = pat_chars.get(pi) {
             if pc == '%' {
+                // REL_19_0 `like_match.c`: consume consecutive `%`/`_` wildcards and check a
+                // following trailing escape before testing whether text remains.
+                while let Some(&wc) = pat_chars.get(pi) {
+                    if wc == '%' {
+                        pi = pi.saturating_add(1);
+                    } else if wc == '_' {
+                        if ti >= text_chars.len() {
+                            return Ok(false);
+                        }
+                        ti = ti.saturating_add(1);
+                        pi = pi.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if pi >= pat_chars.len() {
+                    return Ok(true);
+                }
+                if pat_chars.get(pi) == Some(&'\\') && pi.saturating_add(1) >= pat_chars.len() {
+                    return Err(Error::new(
+                        sqlstate::INVALID_ESCAPE_SEQUENCE,
+                        "LIKE pattern must not end with escape character".to_owned(),
+                    ));
+                }
                 star_pi = Some(pi);
                 star_ti = ti;
-                pi = pi.saturating_add(1);
                 continue;
             }
             if pc == '_' {
@@ -584,7 +632,7 @@ fn like_match(input: &str, pattern: &str, case_insensitive: bool) -> Result<bool
         if let Some(sp) = star_pi {
             star_ti = star_ti.saturating_add(1);
             ti = star_ti;
-            pi = sp.saturating_add(1);
+            pi = sp;
         } else {
             return Ok(false);
         }

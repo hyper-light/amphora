@@ -86,6 +86,7 @@ pub(crate) struct SelectCore {
     pub sort: Vec<Sort>,
     pub limit: Option<ExprId>,
     pub has_aggregates: bool,
+    pub query_id: usize,
 }
 
 /// One non-recursive `WITH` CTE (`CommonTableExpr`).
@@ -422,6 +423,7 @@ impl Analysis<'_> {
         self.exprs.distinct = core.distinct;
         self.exprs.having = core.having;
         self.exprs.has_aggregates = core.has_aggregates;
+        self.exprs.top_query_id = core.query_id;
         Ok(Analyzed {
             command: Command::Select,
             from: core.from,
@@ -1038,6 +1040,7 @@ impl Analysis<'_> {
                     sort: std::mem::take(&mut sf.sort),
                     limit: sf.limit,
                     has_aggregates,
+                    query_id: sf.query_id,
                 };
                 Ok(SelectStep::Done(FrameOutput::Select {
                     core,
@@ -1868,17 +1871,35 @@ impl Analysis<'_> {
         if let Some(at) = found {
             if place == Place::GroupBy
                 && let Some(target) = targets.get(at)
-                && let Some(aggregate) = self.exprs.first(
-                    target.expr,
-                    |e| matches!(e.kind, ExprKind::Agg { .. }),
-                    |_, _| Ok(false),
-                )?
             {
-                return Err(Error::new(
-                    sqlstate::GROUPING_ERROR,
-                    "aggregate functions are not allowed in GROUP BY".to_owned(),
-                )
-                .at(self.exprs.get(aggregate)?.location));
+                let cur_qid = self.scopes.last().map_or(0, |s| s.query_id);
+                let mut stack = vec![target.expr];
+                while let Some(id) = stack.pop() {
+                    let e = self.exprs.get(id)?;
+                    match &e.kind {
+                        ExprKind::Agg { .. } if self.exprs.agg_owner(id) == Some(cur_qid) => {
+                            return Err(Error::new(
+                                sqlstate::GROUPING_ERROR,
+                                "aggregate functions are not allowed in GROUP BY".to_owned(),
+                            )
+                            .at(e.location));
+                        }
+                        ExprKind::Func { function, args, .. }
+                            if crate::expr::is_sublink_proc(function) =>
+                        {
+                            if let Some(&lhs) = args.get(1) {
+                                stack.push(lhs);
+                            }
+                            let idx = self.exprs.sublink_index_of(args)?;
+                            let sub_roots =
+                                self.exprs.subquery_roots(idx, &self.tables, &self.joins)?;
+                            stack.extend(sub_roots.into_iter().rev());
+                        }
+                        _ => {
+                            stack.extend(self.exprs.below(id)?.into_iter().rev());
+                        }
+                    }
+                }
             }
             return Ok(Some(at));
         }
@@ -2054,46 +2075,8 @@ impl Analysis<'_> {
                             stack.push((lhs, in_subquery));
                         }
                         let idx = self.exprs.sublink_index_of(args)?;
-                        let subq = self
-                            .exprs
-                            .subqueries
-                            .get(idx)
-                            .ok_or_else(|| Error::internal("SubQuery missing"))?;
-                        let mut sub_roots: Vec<ExprId> =
-                            subq.query.targets.iter().map(|t| t.expr).collect();
-                        sub_roots.extend(subq.query.filter);
-                        sub_roots.extend(subq.query.having);
-                        sub_roots.extend(subq.query.limit);
-                        if let Some(from_root) = subq.query.from {
-                            let mut jstack = vec![from_root];
-                            while let Some(jid) = jstack.pop() {
-                                let join = self
-                                    .joins
-                                    .get(jid)
-                                    .ok_or_else(|| Error::internal("join missing"))?;
-                                match *join {
-                                    Join::Table(t_idx) => {
-                                        if let Some(tbl) = self.tables.get(t_idx) {
-                                            if let Some(series) = &tbl.series {
-                                                sub_roots.push(series.start);
-                                                sub_roots.push(series.stop);
-                                                sub_roots.extend(series.step);
-                                            }
-                                            if let Some(outputs) = &tbl.outputs {
-                                                sub_roots.extend(outputs.iter().copied());
-                                            }
-                                        }
-                                    }
-                                    Join::Of {
-                                        left, right, on, ..
-                                    } => {
-                                        sub_roots.extend(on);
-                                        jstack.push(right);
-                                        jstack.push(left);
-                                    }
-                                }
-                            }
-                        }
+                        let sub_roots =
+                            self.exprs.subquery_roots(idx, &self.tables, &self.joins)?;
                         for child in sub_roots.into_iter().rev() {
                             stack.push((child, true));
                         }
@@ -2120,48 +2103,63 @@ impl Analysis<'_> {
         }
     }
 
-    /// `FigureColname` (parse_target.c:1705): a column reference's, call's, CASE's, COALESCE's,
-    /// NULLIF's, SubLink's, or CURRENT_TIMESTAMP's name, else the type of the outermost cast, else
-    /// `?column?`.
+    /// `FigureColname` / `FigureColnameInternal` (REL_19_0 `parse_target.c:1705`): derives output
+    /// column name with PG's name-strength rules (`0` none, `1` weak cast/`case`, `2` strong
+    /// column/function/subquery) iteratively with zero recursion.
     fn column_name(&self, root: NodeId, analyzed: Option<ExprId>) -> Result<String, Error> {
+        enum NameWrap {
+            Cast(Option<String>),
+            Case,
+        }
         let mut id = root;
-        let mut cast = None;
-        loop {
-            let name = match self.tree.get(id)? {
+        let mut wrappers: Vec<NameWrap> = Vec::new();
+        let (mut strength, mut name) = loop {
+            match self.tree.get(id)? {
                 Node::TypeCast {
                     arg: Some(arg),
                     type_name: Some(type_name),
                     ..
                 } => {
-                    if cast.is_none()
-                        && let Node::TypeName { names, .. } = self.tree.get(*type_name)?
-                    {
-                        cast = self.strings(names)?.pop();
-                    }
+                    let cast_name = match self.tree.get(*type_name)? {
+                        Node::TypeName { names, .. } => self.strings(names)?.pop(),
+                        _ => None,
+                    };
+                    wrappers.push(NameWrap::Cast(cast_name));
                     id = *arg;
-                    continue;
                 }
+                Node::CaseExpr {
+                    defresult: Some(def),
+                    ..
+                } => {
+                    wrappers.push(NameWrap::Case);
+                    id = *def;
+                }
+                Node::CaseExpr {
+                    defresult: None, ..
+                } => break (1u8, Some("case".to_owned())),
                 Node::ColumnRef { fields, .. } => {
                     let is_star = fields
                         .last()
                         .and_then(|f| self.tree.get(*f).ok())
                         .is_some_and(|n| matches!(n, Node::AStar));
                     if is_star {
-                        None
-                    } else {
-                        self.strings(fields)?.pop()
+                        break (0u8, None);
                     }
+                    let col = self.strings(fields)?.pop();
+                    break (if col.is_some() { 2 } else { 0 }, col);
                 }
-                Node::FuncCall(f) => self.strings(&f.funcname)?.pop(),
-                Node::CoalesceExpr { .. } => Some("coalesce".to_owned()),
-                Node::CaseExpr { .. } => Some("case".to_owned()),
+                Node::FuncCall(f) => {
+                    let func = self.strings(&f.funcname)?.pop();
+                    break (if func.is_some() { 2 } else { 0 }, func);
+                }
+                Node::CoalesceExpr { .. } => break (2u8, Some("coalesce".to_owned())),
                 Node::AExpr {
                     kind: AExprKind::NullIf,
                     ..
-                } => Some("nullif".to_owned()),
+                } => break (2u8, Some("nullif".to_owned())),
                 Node::SubLink {
                     sub_link_type: 0, ..
-                } => Some("exists".to_owned()),
+                } => break (2u8, Some("exists".to_owned())),
                 Node::SubLink {
                     sub_link_type: 4,
                     subselect: Some(sub_id),
@@ -2172,8 +2170,9 @@ impl Analysis<'_> {
                         && let Node::ResTarget { name, val, .. } = self.tree.get(first_target)?
                     {
                         if let Some(explicit) = name {
-                            Some(explicit.clone())
-                        } else if let Some(val_id) = val {
+                            break (2u8, Some(explicit.clone()));
+                        }
+                        if let Some(val_id) = val {
                             let is_star = matches!(
                                 self.tree.get(*val_id)?,
                                 Node::ColumnRef { fields, .. }
@@ -2183,23 +2182,35 @@ impl Analysis<'_> {
                                         .is_some_and(|n| matches!(n, Node::AStar))
                             );
                             if is_star {
-                                self.sublink_first_target_name(analyzed)
-                            } else {
-                                id = *val_id;
-                                continue;
+                                let n = self.sublink_first_target_name(analyzed);
+                                break (if n.is_some() { 2 } else { 0 }, n);
                             }
-                        } else {
-                            None
+                            id = *val_id;
+                            continue;
                         }
-                    } else {
-                        None
                     }
+                    break (0u8, None);
                 }
-                Node::SqlValueFunction { op: 3, .. } => Some("current_timestamp".to_owned()),
-                _ => None,
-            };
-            return Ok(name.or(cast).unwrap_or_else(|| "?column?".to_owned()));
+                Node::SqlValueFunction { op: 3, .. } => {
+                    break (2u8, Some("current_timestamp".to_owned()));
+                }
+                _ => break (0u8, None),
+            }
+        };
+        while let Some(wrap) = wrappers.pop() {
+            match wrap {
+                NameWrap::Cast(Some(tname)) if strength <= 1 => {
+                    name = Some(tname);
+                    strength = 1;
+                }
+                NameWrap::Case if strength <= 1 => {
+                    name = Some("case".to_owned());
+                    strength = 1;
+                }
+                _ => {}
+            }
         }
+        Ok(name.unwrap_or_else(|| "?column?".to_owned()))
     }
 
     fn sublink_first_target_name(&self, analyzed: Option<ExprId>) -> Option<String> {

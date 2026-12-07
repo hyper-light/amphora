@@ -182,6 +182,11 @@ pub trait Relations {
     fn index(&self, _relation: u32, _name: &str) -> bool {
         false
     }
+    /// Whether any relation in `namespace` owns an index of that name (PostgreSQL shares one
+    /// relation namespace across tables and indexes).
+    fn index_in_namespace(&self, _namespace: u32, _name: &str) -> bool {
+        false
+    }
     /// A relation's primary key's columns, as `attnum`s: none where it has none.
     fn primary_key(&self, _relation: u32) -> Vec<usize> {
         Vec::new()

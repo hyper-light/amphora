@@ -227,6 +227,8 @@ pub struct Exprs {
     pub(crate) having: Option<ExprId>,
     /// Whether the top-level SELECT owns any aggregate function call.
     pub(crate) has_aggregates: bool,
+    /// `query_id` of the top-level SELECT (0 for non-SELECT commands).
+    pub(crate) top_query_id: usize,
     /// Range-table index of an INSERT, UPDATE, or DELETE's target table.
     pub(crate) result_relation: Option<usize>,
     /// Maps each `ExprKind::Agg` expression to the `query_id` of the `SelectFrame` that owns it.
@@ -499,7 +501,17 @@ impl Exprs {
                                 .iter()
                                 .find(|(t, _)| *t == tb)
                                 .map(|(_, c)| *c);
-                            if t_a.oid != t_b.oid || cte_a != cte_b {
+                            if t_a.oid != t_b.oid
+                                || cte_a != cte_b
+                                || t_a.refname != t_b.refname
+                                || t_a.aliased != t_b.aliased
+                                || t_a.columns.len() != t_b.columns.len()
+                                || t_a
+                                    .columns
+                                    .iter()
+                                    .zip(&t_b.columns)
+                                    .any(|(ca, cb)| ca.name != cb.name)
+                            {
                                 return Ok(false);
                             }
                             match (&t_a.series, &t_b.series) {
@@ -555,24 +567,29 @@ impl Exprs {
             }
             _ => return Ok(false),
         }
-        let non_junk_a: Vec<ExprId> = sa
+        let non_junk_a: Vec<(&str, ExprId)> = sa
             .query
             .targets
             .iter()
             .filter(|t| !t.junk)
-            .map(|t| t.expr)
+            .map(|t| (t.name.as_str(), t.expr))
             .collect();
-        let non_junk_b: Vec<ExprId> = sb
+        let non_junk_b: Vec<(&str, ExprId)> = sb
             .query
             .targets
             .iter()
             .filter(|t| !t.junk)
-            .map(|t| t.expr)
+            .map(|t| (t.name.as_str(), t.expr))
             .collect();
         if non_junk_a.len() != non_junk_b.len() {
             return Ok(false);
         }
-        pairs.extend(non_junk_a.into_iter().zip(non_junk_b));
+        for ((na, ea), (nb, eb)) in non_junk_a.into_iter().zip(non_junk_b) {
+            if na != nb {
+                return Ok(false);
+            }
+            pairs.push((ea, eb));
+        }
         for (opt_a, opt_b) in [
             (sa.query.filter, sb.query.filter),
             (sa.query.having, sb.query.having),
@@ -619,6 +636,54 @@ impl Exprs {
             pairs.push((ta.expr, tb.expr));
         }
         Ok(true)
+    }
+
+    /// Direct expression roots inside `subqueries[idx]` (targets, WHERE, HAVING, LIMIT, JOIN ON,
+    /// series bounds, and one-row subquery outputs), gathered iteratively with zero recursion.
+    pub(crate) fn subquery_roots(
+        &self,
+        idx: usize,
+        tables: &[Table],
+        joins: &[crate::stmt::Join],
+    ) -> Result<Vec<ExprId>, Error> {
+        let subq = self
+            .subqueries
+            .get(idx)
+            .ok_or_else(|| Error::internal("SubQuery missing"))?;
+        let mut roots: Vec<ExprId> = subq.query.targets.iter().map(|t| t.expr).collect();
+        roots.extend(subq.query.filter);
+        roots.extend(subq.query.having);
+        roots.extend(subq.query.limit);
+        if let Some(from_root) = subq.query.from {
+            let mut jstack = vec![from_root];
+            while let Some(jid) = jstack.pop() {
+                let join = joins
+                    .get(jid)
+                    .ok_or_else(|| Error::internal("join missing"))?;
+                match *join {
+                    crate::stmt::Join::Table(t_idx) => {
+                        if let Some(tbl) = tables.get(t_idx) {
+                            if let Some(series) = &tbl.series {
+                                roots.push(series.start);
+                                roots.push(series.stop);
+                                roots.extend(series.step);
+                            }
+                            if let Some(outputs) = &tbl.outputs {
+                                roots.extend(outputs.iter().copied());
+                            }
+                        }
+                    }
+                    crate::stmt::Join::Of {
+                        left, right, on, ..
+                    } => {
+                        roots.extend(on);
+                        jstack.push(right);
+                        jstack.push(left);
+                    }
+                }
+            }
+        }
+        Ok(roots)
     }
 
     /// What an expression is made of, in order.
@@ -1873,51 +1938,67 @@ impl Analysis<'_> {
         distinct: bool,
         location: i32,
     ) -> Result<ExprId, Error> {
-        let any = |_: ExprId, _: &Expr| Ok(false);
-        for arg in &args {
-            let nested = |e: &Expr| matches!(e.kind, ExprKind::Agg { .. });
-            if let Some(inner) = self.exprs.first(*arg, nested, any)? {
-                return Err(Error::new(
-                    sqlstate::GROUPING_ERROR,
-                    "aggregate function calls cannot be nested".to_owned(),
-                )
-                .at(self.exprs.get(inner)?.location));
-            }
-        }
-        // Determine which query level owns this aggregate (PG `check_agg_arguments`): the
-        // innermost scope containing any referenced variable in `args`, or the current scope
-        // when `args` contain no variables (e.g. `count(*)`, `sum(1)`).
+        // Walk `args` iteratively, descending into nested `SubLink` query roots to compute
+        // `max_var_scope` and reject nested aggregates at or below this aggregate's owning level
+        // (`check_agg_arguments`, REL_19_0 `parse_agg.c:470`).
         let last_scope = self.scopes.len().saturating_sub(1);
         let mut max_var_scope: Option<usize> = None;
-        for arg in &args {
-            let _ = self.exprs.first(
-                *arg,
-                |e| {
-                    let var_table = match &e.kind {
-                        ExprKind::Var { table, .. } => Some(*table),
-                        ExprKind::Func { function, args, .. } if is_sublink_proc(function) => self
-                            .exprs
-                            .sublink_index_of(args)
-                            .ok()
-                            .and_then(|idx| self.exprs.subqueries.get(idx))
-                            .and_then(|sq| sq.min_outer_table),
-                        _ => None,
-                    };
-                    if let Some(table) = var_table
-                        && let Some(scope_idx) = self
-                            .scopes
-                            .iter()
-                            .rposition(|s| s.visible.iter().any(|v| v.table == table))
+        let mut max_active_agg: Option<(usize, i32)> = None;
+        let mut stack: Vec<ExprId> = args.iter().copied().rev().collect();
+        while let Some(id) = stack.pop() {
+            let e = self.exprs.get(id)?;
+            match &e.kind {
+                ExprKind::Agg { .. } => {
+                    if let Some(qid) = self.exprs.agg_owner(id)
+                        && let Some(agg_scope) = self.scopes.iter().position(|s| s.query_id == qid)
+                    {
+                        max_active_agg = Some(match max_active_agg {
+                            Some((cur_scope, cur_loc)) if cur_scope >= agg_scope => {
+                                (cur_scope, cur_loc)
+                            }
+                            _ => (agg_scope, e.location),
+                        });
+                        continue;
+                    }
+                    stack.extend(self.exprs.below(id)?.into_iter().rev());
+                }
+                ExprKind::Var { table, .. } => {
+                    if let Some(scope_idx) = self
+                        .scopes
+                        .iter()
+                        .rposition(|s| s.visible.iter().any(|v| v.table == *table))
                     {
                         max_var_scope =
                             Some(max_var_scope.map_or(scope_idx, |cur| cur.max(scope_idx)));
                     }
-                    false
-                },
-                any,
-            )?;
+                }
+                ExprKind::Func {
+                    function: func,
+                    args: sub_args,
+                    ..
+                } if is_sublink_proc(func) => {
+                    if let Some(&lhs) = sub_args.get(1) {
+                        stack.push(lhs);
+                    }
+                    let idx = self.exprs.sublink_index_of(sub_args)?;
+                    let sub_roots = self.exprs.subquery_roots(idx, &self.tables, &self.joins)?;
+                    stack.extend(sub_roots.into_iter().rev());
+                }
+                _ => {
+                    stack.extend(self.exprs.below(id)?.into_iter().rev());
+                }
+            }
         }
         let target_scope = max_var_scope.unwrap_or(last_scope);
+        if let Some((agg_scope, agg_loc)) = max_active_agg
+            && agg_scope >= target_scope
+        {
+            return Err(Error::new(
+                sqlstate::GROUPING_ERROR,
+                "aggregate function calls cannot be nested".to_owned(),
+            )
+            .at(agg_loc));
+        }
         let lifted = target_scope < last_scope;
         let effective_place = if lifted {
             self.scopes
@@ -2377,9 +2458,10 @@ impl Analysis<'_> {
         )
     }
 
-    /// `transformAExprIn` (REL_19_0 parse_expr.c:1126): uses `ScalarArrayOpExpr` (index-seekable
-    /// `IN (?1, ?2)` in `lower.rs`) when LHS is a table column and RHS items are constants with a
-    /// common array type, otherwise expands to `Or` of `=` / `And` of `<>` with exact 3VL NULLs.
+    /// `transformAExprIn` (REL_19_0 parse_expr.c:1126): resolves a common type across `left` and
+    /// constant right-hand items (`select_common_type`) before choosing either `ScalarArrayOpExpr`
+    /// (index-seekable `IN (?1, ?2)` in `lower.rs`) or an `Or` of `=` / `And` of `<>` with exact
+    /// 3VL NULLs.
     fn make_in_list(
         &mut self,
         op_name: &Name,
@@ -2388,56 +2470,79 @@ impl Analysis<'_> {
         location: i32,
     ) -> Result<ExprId, Error> {
         let use_or = op_name.name != "<>";
-        if self.can_use_scalar_array_in(left, rhs)? {
-            let mut all_types = Vec::with_capacity(rhs.len().saturating_add(1));
+        let constant = self.exprs.constant();
+        let mut nonvars = Vec::new();
+        let mut vars = Vec::new();
+        for &r in rhs {
+            if constant.get(r.index()) == Some(&true) {
+                nonvars.push(r);
+            } else {
+                vars.push(r);
+            }
+        }
+        let mut common_nonvars: Option<(u32, Vec<ExprId>)> = None;
+        if !nonvars.is_empty() {
+            let mut all_types = Vec::with_capacity(nonvars.len().saturating_add(1));
             all_types.push(self.type_of(left)?);
-            for &r in rhs {
+            for &r in &nonvars {
                 all_types.push(self.type_of(r)?);
             }
             if let Some(common) = coerce::common_type(&all_types) {
-                let arr_oid = type_by_oid(common).map_or(0, |t| t.array);
-                if arr_oid != 0
-                    && rhs.iter().all(|&r| {
-                        self.type_of(r).is_ok_and(|t| {
-                            t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
-                        })
+                let left_type = self.type_of(left)?;
+                let left_ok = left_type == common
+                    || coerce::can_coerce(&[left_type], &[common], Context::Implicit);
+                let rhs_ok = nonvars.iter().all(|&r| {
+                    self.type_of(r).is_ok_and(|t| {
+                        t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
                     })
-                {
-                    let mut elems = Vec::with_capacity(rhs.len());
-                    let mut coerced_ok = true;
-                    for &r in rhs {
-                        match self.coerce_to_common_type(r, common, "IN") {
-                            Ok(c) => elems.push(c),
-                            Err(_) => {
-                                coerced_ok = false;
-                                break;
+                });
+                if left_ok && rhs_ok {
+                    let mut elems = Vec::with_capacity(nonvars.len());
+                    for &r in &nonvars {
+                        elems.push(self.coerce_to_common_type(r, common, "IN")?);
+                    }
+                    if vars.is_empty() && self.can_use_scalar_array_in(left, rhs)? {
+                        let arr_oid = type_by_oid(common).map_or(0, |t| t.array);
+                        if arr_oid != 0 && common != type_oid::BPCHAR {
+                            let arr = self.exprs.push(
+                                ExprKind::Array {
+                                    elements: elems.clone(),
+                                },
+                                arr_oid,
+                                -1,
+                                location,
+                            )?;
+                            let cmp_name = Name {
+                                schema: op_name.schema.clone(),
+                                name: op_name.name.clone(),
+                            };
+                            if let Ok(sao) =
+                                self.scalar_array_op(&cmp_name, use_or, left, arr, location)
+                            {
+                                return Ok(sao);
                             }
                         }
                     }
-                    if coerced_ok {
-                        let arr = self.exprs.push(
-                            ExprKind::Array { elements: elems },
-                            arr_oid,
-                            -1,
-                            location,
-                        )?;
-                        let cmp_name = Name {
-                            schema: op_name.schema.clone(),
-                            name: op_name.name.clone(),
-                        };
-                        if let Ok(sao) =
-                            self.scalar_array_op(&cmp_name, use_or, left, arr, location)
-                        {
-                            return Ok(sao);
-                        }
-                    }
+                    common_nonvars = Some((common, elems));
                 }
             }
         }
         let mut parts = Vec::with_capacity(rhs.len());
-        for &item in rhs {
-            let cmp = self.make_op(op_name, Some(left), item, location)?;
-            parts.push(self.coerce_to_boolean(cmp, "IN")?);
+        if let Some((common, coerced_nonvars)) = common_nonvars {
+            let coerced_left = self.coerce_to_common_type(left, common, "IN")?;
+            for item in coerced_nonvars {
+                let cmp = self.make_op(op_name, Some(coerced_left), item, location)?;
+                parts.push(self.coerce_to_boolean(cmp, "IN")?);
+            }
+            for item in vars {
+                let cmp = self.make_op(op_name, Some(left), item, location)?;
+                parts.push(self.coerce_to_boolean(cmp, "IN")?);
+            }
+        } else {
+            for &item in rhs {
+                let cmp = self.make_op(op_name, Some(left), item, location)?;
+                parts.push(self.coerce_to_boolean(cmp, "IN")?);
+            }
         }
         if parts.len() == 1 {
             return parts
@@ -2527,6 +2632,32 @@ impl Analysis<'_> {
         right: ExprId,
         location: i32,
     ) -> Result<ExprId, Error> {
+        let is_untyped_null = |id: ExprId| -> Result<bool, Error> {
+            let e = self.exprs.get(id)?;
+            Ok(e.type_oid == type_oid::UNKNOWN && matches!(e.kind, ExprKind::Const(None)))
+        };
+        if is_untyped_null(right)? {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: left,
+                    not: !not_distinct,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
+        if is_untyped_null(left)? {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: right,
+                    not: !not_distinct,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
         let eq = self.make_op(op_name, Some(left), right, location)?;
         let eq = self.coerce_to_boolean(eq, "IS DISTINCT FROM")?;
         let l_null = self.exprs.push(
