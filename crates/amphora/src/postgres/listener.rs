@@ -1001,11 +1001,12 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             }
             // The end of the transaction it waits for wakes this task (docs/design/postgres.md
             // section 8); nothing it held is another's, so its other sessions go on meanwhile.
-            // What was answered before the statement that waits leaves first ([`send_ready`]).
+            // What was answered before the statement that waits leaves first, each answer once the
+            // commit it waits on is durable ([`send`]): a lock is held for as long as its holder
+            // likes, a flush already asked for ends on its own.
             Next::Wait => {
                 if let Some(conn) = transport.as_mut() {
-                    if let Err(ended) = send_ready(conn, &mut out, &mut fences, &mut session).await
-                    {
+                    if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
                         return ended;
                     }
                     park(&mut inbox, &mut held, &mut out, conn);
@@ -1017,16 +1018,9 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             }
             // An in-flight durable commit runs off `LocalRuntime` and wakes this task via its
             // `Waker`; `lock_timeout` and `deadlock_timeout` never apply here. It ends without the
-            // client, so answers held behind earlier commits wait for the burst's one write; only
-            // answers that wait on no commit leave first.
+            // client, so what was answered before it waits for the burst's one write.
             Next::WaitCommit => {
                 if let Some(conn) = transport.as_mut() {
-                    if fences.ready(out.len()) > 0
-                        && let Err(ended) =
-                            send_ready(conn, &mut out, &mut fences, &mut session).await
-                    {
-                        return ended;
-                    }
                     park(&mut inbox, &mut held, &mut out, conn);
                 }
                 commit_done(&mut session).await;

@@ -701,6 +701,54 @@ fn t_pg_14_3_a_waiting_session_holds_no_other_and_is_answered_when_its_holder_co
     });
 }
 
+/// T-PG.14.3: over sockets, a write sent in one burst with a statement that then waits for a row
+/// another session's open transaction changed is answered while that transaction is still open,
+/// once its own commit is durable, and the statement that waited is answered when the holder
+/// commits (REV-W4-A1-R2-GEMINI attack1). Were the first answer held behind the wait, this test
+/// would read nothing until a commit it never sends.
+#[test]
+fn t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    run(listener(&dir, u64::MAX, 4), |addr| async move {
+        let mut holder = Client::connect(addr).await;
+        holder.log_in().await;
+        let mut waiter = Client::connect(addr).await;
+        waiter.log_in().await;
+        for sql in [
+            "create table t(a int not null, b int)",
+            "insert into t(a, b) values (1, 10), (2, 20)",
+            "begin",
+            "update t set b = b + 1 where a = 2",
+        ] {
+            let answer = holder.query(sql).await;
+            assert_eq!(answer[0].0, b'C', "{sql}: {answer:?}");
+        }
+        let mut burst = Vec::new();
+        for sql in [
+            "update t set b = b + 1 where a = 1",
+            "update t set b = b + 100 where a = 2",
+        ] {
+            let mut body = sql.as_bytes().to_vec();
+            body.push(0);
+            burst.extend_from_slice(&frontend(b'Q', &body));
+        }
+        waiter.send(&burst).await;
+        assert_eq!(
+            waiter.recv().await,
+            Some((b'C', b"UPDATE 1\0".to_vec())),
+            "the write before the wait is answered while the holder is open"
+        );
+        assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
+        let answer = holder.query("commit").await;
+        assert_eq!(answer[0], (b'C', b"COMMIT\0".to_vec()));
+        assert_eq!(waiter.recv().await, Some((b'C', b"UPDATE 1\0".to_vec())));
+        assert_eq!(waiter.recv().await, Some((b'Z', b"I".to_vec())));
+        let answer = holder.query("select b from t order by a").await;
+        assert_eq!(answer[1], (b'D', b"\x00\x01\x00\x00\x00\x0211".to_vec()));
+        assert_eq!(answer[2], (b'D', b"\x00\x01\x00\x00\x00\x03121".to_vec()));
+    });
+}
+
 /// T-PG.15.3: over sockets, the two deadlines end a wait by themselves: of two sessions that wait for
 /// each other, the one whose `deadlock_timeout` passes is refused `40P01` and the other, whose own
 /// is far off, is answered; and a wait longer than its `lock_timeout` is refused `55P03`.

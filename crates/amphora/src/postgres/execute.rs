@@ -2773,6 +2773,15 @@ impl Executor {
     /// Answers with `error`, and ends what it ends: the transaction, at once
     /// (`AbortCurrentTransaction`), and the block but for END.
     pub(super) fn refused(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+        // A statement stopped on a lock and refused before it resumed waits no more, and
+        // [`Statements::resume`] finds nothing to go on with.
+        if let Some(Stopped { running, .. }) = self.stopped.take() {
+            self.stop_waiting();
+            self.wait_refused = None;
+            if let Some(running) = running {
+                self.undo(running)?;
+            }
+        }
         self.fused = None;
         self.copying = None;
         match self.block {

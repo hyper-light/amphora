@@ -73,7 +73,9 @@ stateDiagram-v2
   Send --> Park: one write of what the fences allow; idle buffers and their charge given back
   Park --> Read: socket readable
   Step --> Send: out reached PQ_SEND_BUFFER_SIZE
-  Step --> Park: Wait / WaitCommit - what may leave without a commit leaves first
+  Step --> Send: Wait - every answer before the lock wait leaves, each once durable
+  Send --> Park: Wait - the session then waits on the lock
+  Step --> Park: WaitCommit - nothing leaves; the burst's one write comes after
   Park --> Step: the lock or the commit it waited on ended
   Read --> Send: the client closed its side - every answer leaves, then the close
 ```
@@ -100,12 +102,15 @@ stateDiagram-v2
   reaches `PQ_SEND_BUFFER_SIZE` (8192 bytes, the same file), on an explicit `Flush`, at close, and
   when the client closes its side (each once durable, then this side's close). A non-pipelined
   client (P=1) is answered at once, because its next read would block. Before a statement waits
-  for a row lock (`Wait`), which may end only once its client acts, what may leave without
-  waiting on a commit leaves (`send_ready`), so a pipelined client reads the answers before it
-  while the statement waits. Before it waits for its own in-flight commit (`WaitCommit`), which
-  ends without the client, only answers that wait on no commit leave, so a burst of commits still
-  leaves in one write. Before it writes, `send_ready` lifts every fence that holds back an answer and
-  whose commit is already durable, read with one atomic load (`Session::durable`), so the
+  for a row lock (`Wait`), which may end only once its client or another acts, every answer
+  before it leaves (`send`), each once the commit it waits on is durable: that flush was asked for
+  already and ends on its own, so a pipelined client reads the answers before the statement
+  while it waits, and its own earlier writes are acknowledged before the lock's holder ends. A
+  flush that fails refuses the answers held on it; a waiting statement whose own answers were
+  among them is refused with them and waits no more. Before a statement waits for its own in-flight commit (`WaitCommit`), which ends without
+  the client, nothing leaves, so a burst of autocommit writes still leaves in at most two writes
+  (a 64-`INSERT` burst: `daemon_lifecycle`). Before it writes, `send_ready` lifts every fence
+  that holds back an answer and whose commit is already durable, read with one atomic load (`Session::durable`), so the
   flusher is never asked to wake anyone for it and the answers of many committed statements leave
   in one write. Answers still waiting on a commit stay behind it, and only they are refused if
   its flush fails, after what may leave has left (docs/design/postgres.md section 12).

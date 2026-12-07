@@ -1570,6 +1570,9 @@ impl Session {
                         *skip_to_sync = !query;
                         query
                     }
+                    // A Query stopped on a lock ends with its ReadyForQuery when it is resumed
+                    // ([`Statements::refuse`] ended its wait), and skips nothing after it.
+                    Activity::Waiting(Origin::Query) => false,
                     Activity::Idle | Activity::Waiting(_) | Activity::Committing(_) => {
                         *skip_to_sync |= unsynced;
                         false
