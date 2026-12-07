@@ -865,12 +865,17 @@ fn late(slot: Arc<OnceLock<KeyOrder>>) -> Comparator {
     })
 }
 
+#[inline]
 pub(crate) fn tree_of(root_page: i64) -> Result<u64> {
-    u64::try_from(root_page).map_err(|_| {
-        LimboError::InternalError(format!(
-            "versioned storage: no tree at root page {root_page}"
-        ))
-    })
+    u64::try_from(root_page).map_err(|_| no_tree_at(root_page))
+}
+
+#[cold]
+#[inline(never)]
+fn no_tree_at(root_page: i64) -> LimboError {
+    LimboError::InternalError(format!(
+        "versioned storage: no tree at root page {root_page}"
+    ))
 }
 
 /// A session's isolation level on this storage, as PostgreSQL names them
@@ -1135,6 +1140,11 @@ enum OwnPin {
 pub enum Opening {
     /// Inside an explicit transaction, whose snapshot every one of its statements shares.
     InTransaction,
+    /// Inside an explicit transaction, by one of its write statements (its statement savepoint,
+    /// or a direct write): as [`Opening::InTransaction`], except that a READ COMMITTED
+    /// transaction it opens reads at the snapshot [`Switch::renew`] gives each later statement,
+    /// every durable commit when no undurable read floor holds it past `durable_published`.
+    InTransactionWrite,
     /// Its own (autocommit) transaction: a write's snapshot takes every commit published as it
     /// begins, the connection's own deferred ones among them, so all its reads see that one
     /// snapshot.
@@ -1150,10 +1160,15 @@ impl Opening {
     /// How a write that reads before it writes opens: in the explicit transaction, or its own.
     fn write(in_txn: bool) -> Self {
         if in_txn {
-            Self::InTransaction
+            Self::InTransactionWrite
         } else {
             Self::Autocommit
         }
+    }
+
+    /// Whether the statement runs inside an explicit transaction.
+    fn in_transaction(self) -> bool {
+        matches!(self, Self::InTransaction | Self::InTransactionWrite)
     }
 }
 
@@ -2299,8 +2314,10 @@ impl Switch {
         let durable_ts = self.db.durable_published();
         // An explicit SERIALIZABLE transaction can write after it reads, so it never reads older
         // than a snapshot an SSI read served without a transaction ([`Storage::ssi_fast_read_floor`]).
-        let serializable_txn = opening == Opening::InTransaction && state.is_ssi();
-        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write)
+        let serializable_txn = opening.in_transaction() && state.is_ssi();
+        let statement_snapshot = opening == Opening::InTransactionWrite
+            && state.level.is_some_and(Level::statement_snapshots);
+        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write && !statement_snapshot)
             || (serializable_txn
                 && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
         let lift_checked = serializable_txn && !needs_latest;
@@ -2556,7 +2573,7 @@ impl Switch {
             ActiveTx::None => {}
         }
         if !for_write
-            && opening != Opening::InTransaction
+            && !opening.in_transaction()
             && state.failed.is_none()
             && state.statements.is_empty()
             && state.named.is_empty()
@@ -2640,13 +2657,6 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let table_tree = match route {
-            PointLookupRoute::Rowid { table_root }
-            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
-                Ok(t) => t,
-                Err(_) => return Ok(FastRowidOutcome::Fallback),
-            },
-        };
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
@@ -2682,14 +2692,15 @@ impl Switch {
         // A DDL committing between the first cookie check and the pin is in `snap`; the cookie
         // read again after the pin catches it, so the plan never decodes a record it was not
         // compiled for.
+        // At `FULL` the mode is not `OFF`, so `needs_latest_snapshot(start, false)` is its floor.
         let safe = self.storage.schema_cookie_matches(schema_cookie)
-            && !(durable_read && self.needs_latest_snapshot(snap.start, false))
+            && !(durable_read && self.has_undurable_read_floor(snap.start))
             && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
         if !safe {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let outcome = if !self.storage.tree_has_escrow(table_tree) {
+        let outcome = if !self.db.v.has_escrow() || !self.route_has_escrow(route) {
             let (outcome, _) = self.read_point_on_route_with_rowid(
                 route,
                 key,
@@ -2716,6 +2727,16 @@ impl Switch {
         }
         self.read_at(snap.start);
         Ok(outcome)
+    }
+
+    /// Whether the table `route` reads holds escrow rows its reads lay over the record. A route
+    /// with no tree is read by [`Switch::read_point_on_route_with_rowid`], which falls back.
+    #[cold]
+    #[inline(never)]
+    fn route_has_escrow(&self, route: PointLookupRoute) -> bool {
+        let (PointLookupRoute::Rowid { table_root }
+        | PointLookupRoute::UniqueIntIndex { table_root, .. }) = route;
+        tree_of(table_root).is_ok_and(|tree| self.storage.tree_has_escrow(tree))
     }
 
     /// [`Switch::read_rowid_point_fast`]'s read in a tree holding escrow slots: the row copied
@@ -4557,7 +4578,7 @@ impl Switch {
     /// journal), so the statement can be undone alone (`AC-NS.2.3`'s savepoints).
     pub fn begin_statement(&self) -> Result<()> {
         let mut state = self.state.lock();
-        let shared = self.txn_locked(&mut state, true, Opening::InTransaction)?;
+        let shared = self.txn_locked(&mut state, true, Opening::InTransactionWrite)?;
         let sp = shared
             .lock()
             .as_ref()
@@ -5460,7 +5481,7 @@ impl Switch {
         schema_cookie: u32,
         opening: Opening,
     ) -> Result<Option<PreparedDirectWrite>> {
-        let in_txn = opening == Opening::InTransaction;
+        let in_txn = opening.in_transaction();
         // Mirror `vdbe/execute.rs` autocommit write fast path: capture `published()` BEFORE
         // validating the cached schema cookie so a prior DDL on this connection does not leave a
         // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
@@ -5483,11 +5504,7 @@ impl Switch {
                 let is_rc = state.level.is_some_and(Level::statement_snapshots);
                 match &state.tx {
                     ActiveTx::Txn(t) => (t.clone(), false, is_rc),
-                    ActiveTx::None => (
-                        self.txn_locked(&mut state, true, Opening::InTransaction)?,
-                        true,
-                        is_rc,
-                    ),
+                    ActiveTx::None => (self.txn_locked(&mut state, true, opening)?, true, is_rc),
                     ActiveTx::ReadOnlySnap { .. } => return Ok(None),
                 }
             } else {
@@ -9306,6 +9323,93 @@ mod tests {
 
     fn text(s: &str) -> String {
         format!("{:?}", crate::Value::build_text(s.to_owned()))
+    }
+
+    /// AC-NS.2.1, T-T1.3.1 (CP25-FIX-1-S3, narrow D2): w commits row 2 at deferred sync, unsynced;
+    /// r, READ COMMITTED at deferred sync, runs an explicit transaction as the PostgreSQL
+    /// executor runs it (its snapshot renewed before each statement). Do: (a) BEGIN, an UPDATE
+    /// of row 3 and an INSERT of row 4 as the first two statements, a read of both; expect none
+    /// to wait on a flush. (b) An UPDATE of row 2 on its own value; expect it to build on w's
+    /// version and depend on w's commit, and COMMIT on its own.
+    #[test]
+    fn cp25_s3_read_committed_first_write_statement_uses_durable_snapshot_when_clean() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        r.set_isolation(super::Level::ReadCommitted);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: w's commit is unsynced"
+        );
+        let run = |sql: &str| {
+            r.renew_snapshot().unwrap();
+            r.prepare(sql).unwrap().run_collect_rows().unwrap()
+        };
+        let rows = |vs: &[&str]| {
+            vs.iter()
+                .map(|v| vec![crate::Value::build_text((*v).to_owned())])
+                .collect::<Vec<_>>()
+        };
+        let waits =
+            || r.last_dependency_ts().max(r.last_read_snapshot_ts()) > storage.durable_published();
+
+        r.execute("BEGIN").unwrap();
+        run("UPDATE t SET v = 'r' WHERE id = 3");
+        assert!(!waits(), "(a) a clean first write waits on no flush");
+        run("INSERT INTO t VALUES (4, 'n')");
+        assert!(!waits(), "(a) a clean second write waits on no flush");
+        assert_eq!(
+            run("SELECT v FROM t WHERE id IN (3, 4) ORDER BY id"),
+            rows(&["r", "n"])
+        );
+        assert!(!waits(), "(a) reading its own writes waits on no flush");
+        run("UPDATE t SET v = v || '+r' WHERE id = 2");
+        assert!(
+            r.last_dependency_ts() >= other,
+            "(b) a write that meets w's unsynced version follows it and waits for its commit"
+        );
+        assert_eq!(run("SELECT v FROM t WHERE id = 2"), rows(&["w+r"]));
+        r.execute("COMMIT").unwrap();
+        let own = r.last_versioned_commit_ts();
+        assert!(
+            own > other && r.last_dependency_ts() >= own,
+            "(b) COMMIT's answer waits for its own commit"
+        );
+    }
+
+    /// AC-NS.2.1, T-T1.3.1 (CP25-FIX-1-S3, narrow D2 leaves reads alone): w commits row 2 at
+    /// deferred sync, unsynced; r, READ COMMITTED at deferred sync, BEGINs and reads row 2 through
+    /// a cursor (a range, not a point plan) as its first statement. Expect what 2268a303 answers
+    /// before the write opening changed: the durable value, its answer waiting on no flush.
+    #[test]
+    fn cp25_s3_read_committed_transaction_opened_by_a_cursor_read_keeps_its_snapshot() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        r.set_isolation(super::Level::ReadCommitted);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: w's commit is unsynced"
+        );
+        r.execute("BEGIN").unwrap();
+        r.renew_snapshot().unwrap();
+        let got = r
+            .prepare("SELECT v FROM t WHERE id >= 2 AND id <= 2")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(got, vec![vec![crate::Value::build_text("b".to_owned())]]);
+        assert!(
+            r.last_dependency_ts().max(r.last_read_snapshot_ts()) <= storage.durable_published(),
+            "the read's answer waits on no flush"
+        );
+        r.execute("COMMIT").unwrap();
     }
 
     /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #1): commit at `OFF`, then at deferred sync, then begin a

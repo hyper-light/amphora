@@ -1005,13 +1005,10 @@ impl Statement {
         }
     }
 
-    /// Transaction mode under which a fast point lookup may execute without the VDBE.
+    /// Transaction mode under which a fast point lookup may execute without the VDBE, for a
+    /// statement whose caller found it has a [`crate::translate::direct::PointSelectPlan`].
     #[inline]
     fn fast_point_tx_mode(&mut self) -> Option<FastPointTxMode> {
-        let _plan = self
-            .program
-            .direct_plan()
-            .and_then(crate::translate::direct::DirectPlan::as_point_select)?;
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
             || self.is_blob_handle
@@ -1087,12 +1084,13 @@ impl Statement {
     fn fast_point_eligibility(&mut self) -> Option<(FastPointTxMode, i64)> {
         use crate::translate::direct::{DirectPlan, IntOperand};
 
-        let tx_mode = self.fast_point_tx_mode()?;
-        let plan = self
+        let key = self
             .program
             .direct_plan()
-            .and_then(DirectPlan::as_point_select)?;
-        let key = match plan.key {
+            .and_then(DirectPlan::as_point_select)?
+            .key;
+        let tx_mode = self.fast_point_tx_mode()?;
+        let key = match key {
             IntOperand::Const(v) => v,
             IntOperand::Param(index) => match self.state.get_parameter_ref(index) {
                 Some(Value::Numeric(crate::numeric::Numeric::Integer(v))) => *v,
@@ -1240,6 +1238,9 @@ impl Statement {
             || self.analyze_refresh.is_some()
             || self.counted_as_active_root
         {
+            return Ok(None);
+        }
+        if !matches!(self.program.direct_plan(), Some(DirectPlan::PointSelect(_))) {
             return Ok(None);
         }
         let Some(tx_mode) = self.fast_point_tx_mode() else {
