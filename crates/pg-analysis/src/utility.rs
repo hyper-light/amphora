@@ -727,6 +727,7 @@ fn vacuum(
     session: &Session<'_>,
 ) -> Result<Utility, Error> {
     let mut analyze = !vacuumcmd;
+    let tag = if vacuumcmd { "VACUUM" } else { "ANALYZE" };
     for option in options {
         match tree.get(*option)? {
             Node::DefElem {
@@ -736,10 +737,9 @@ fn vacuum(
                 defaction: 0,
                 ..
             } if vacuumcmd && defname == "analyze" => analyze = true,
-            _ => return Err(Error::unsupported("this VACUUM option")),
+            _ => return Err(Error::unsupported(&format!("this {tag} option"))),
         }
     }
-    let tag = if vacuumcmd { "VACUUM" } else { "ANALYZE" };
     if rels.is_empty() {
         if !analyze {
             return Err(Error::unsupported("VACUUM of every table"));
@@ -760,10 +760,10 @@ fn vacuum(
             va_cols,
         } = tree.get(*rel)?
         else {
-            return Err(Error::unsupported("this VACUUM"));
+            return Err(Error::unsupported(&format!("this {tag}")));
         };
         if !va_cols.is_empty() {
-            return Err(Error::unsupported("VACUUM of a list of columns"));
+            return Err(Error::unsupported(&format!("{tag} of a list of columns")));
         }
         let table = table_name(tree, *relation)?;
         let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
@@ -1315,6 +1315,19 @@ mod tests {
         ] {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(state), "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "analyze t (a)",
+                "ANALYZE of a list of columns is not supported yet",
+            ),
+            (
+                "vacuum analyze t (a)",
+                "VACUUM of a list of columns is not supported yet",
+            ),
+        ] {
+            let refused = lowered(sql).map(|_| ()).map_err(|e| e.message);
+            assert_eq!(refused, Err(message.to_owned()), "{sql}");
         }
     }
 }

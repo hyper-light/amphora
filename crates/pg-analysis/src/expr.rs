@@ -1428,13 +1428,23 @@ impl Analysis<'_> {
     }
 
     /// `transformArrayExpr` (parse_expr.c) of one dimension: of `typed`'s array type and type modifier, each
-    /// element cast to its element type; else of the array of the elements' common type.
+    /// element cast to its element type; else of the array of the elements' common type. An element of
+    /// an array type other than `int2vector` and `oidvector` makes 19's array multidimensional
+    /// (`multidims`, REL_19_0 parse_expr.c:2077), which is refused: none is built here.
     fn array(
         &mut self,
         elements: Vec<ExprId>,
         typed: Option<(u32, i32)>,
         location: i32,
     ) -> Result<ExprId, Error> {
+        for e in &elements {
+            let input = self.exprs.get(*e)?.type_oid;
+            if coerce::element_type(input) != 0
+                && !matches!(input, type_oid::INT2VECTOR | type_oid::OIDVECTOR)
+            {
+                return Err(Error::unsupported("a multidimensional ARRAY").at(location));
+            }
+        }
         let (array, element, typmod) = match typed {
             Some((array, typmod)) => (
                 array,

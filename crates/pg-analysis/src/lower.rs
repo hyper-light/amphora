@@ -753,7 +753,8 @@ impl Writer<'_> {
         right: ExprId,
         location: i32,
     ) -> Result<Vec<Piece>, Error> {
-        let Some(op) = comparison(function.src).filter(|_| self.plain(left)) else {
+        let column = self.table_column(left)?;
+        let Some(op) = comparison(function.src).filter(|_| column) else {
             return Err(Error::unsupported(&format!(
                 "op ANY/ALL (array) of function {} over this expression",
                 function.name
@@ -861,6 +862,24 @@ impl Writer<'_> {
             }
             Err(_) => false,
         }
+    }
+
+    /// Whether an expression is a table's own column, or one cast between `text` and `varchar`: what
+    /// section 5 stores, read with no error to raise, so `scalar_array_op` may leave it out where the
+    /// array alone decides. A subquery's column is its expression, which `ExecEvalScalarArrayOp`
+    /// computes, and its errors raises, before it looks at the array.
+    fn table_column(&self, id: ExprId) -> Result<bool, Error> {
+        let mut expr = self.query.exprs.get(id)?;
+        if let ExprKind::Relabel { arg, .. } = expr.kind {
+            let from = self.query.exprs.get(arg)?;
+            if text(expr.type_oid) && text(from.type_oid) {
+                expr = from;
+            }
+        }
+        Ok(match expr.kind {
+            ExprKind::Var { table, attnum } => self.output(table, attnum)?.is_none(),
+            _ => false,
+        })
     }
 
     fn call(&self, function: &'static Proc, args: &[ExprId]) -> Result<Vec<Piece>, Error> {
@@ -993,30 +1012,38 @@ mod tests {
         fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
             match (namespace, name) {
                 (2200, "pgbench_accounts") => Some(16384),
+                (2200, "notes") => Some(16385),
                 _ => None,
             }
         }
 
         fn name(&self, oid: u32) -> Option<(u32, String)> {
-            (oid == 16384).then(|| (2200, "pgbench_accounts".to_owned()))
+            match oid {
+                16384 => Some((2200, "pgbench_accounts".to_owned())),
+                16385 => Some((2200, "notes".to_owned())),
+                _ => None,
+            }
         }
 
         fn namespace_name(&self, oid: u32) -> Option<String> {
             (oid == 2200).then(|| "public".to_owned())
         }
 
-        fn columns(&self, _oid: u32) -> Vec<Column> {
-            [
-                ("aid", type_oid::INT4, -1),
-                ("abalance", type_oid::INT4, -1),
-            ]
-            .map(|(name, type_oid, typmod)| Column {
-                name: name.to_owned(),
-                type_oid,
-                typmod,
-                not_null: name == "aid",
-            })
-            .to_vec()
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            let columns: &[(&str, u32)] = if oid == 16385 {
+                &[("id", type_oid::INT4), ("vc", type_oid::VARCHAR)]
+            } else {
+                &[("aid", type_oid::INT4), ("abalance", type_oid::INT4)]
+            };
+            columns
+                .iter()
+                .map(|(name, type_oid)| Column {
+                    name: (*name).to_owned(),
+                    type_oid: *type_oid,
+                    typmod: -1,
+                    not_null: matches!(*name, "aid" | "id"),
+                })
+                .collect()
         }
     }
 
@@ -1324,16 +1351,79 @@ mod tests {
         assert_eq!(literal.binds, [int4(5), int4(7)]);
     }
 
+    /// T-PG.9.2: a `varchar` column, stored as `text` is (section 5), is a column `= ANY` compares
+    /// through texteq's cast to `text`: the engine's IN over its distinct elements.
+    #[test]
+    fn t_pg_9_2_any_over_a_varchar_column_is_an_in_list() {
+        let text = |s: &str| Some(Value::Text(s.to_owned()));
+        let array = Value::Array(crate::array::Array {
+            element: type_oid::TEXT,
+            dimensions: vec![crate::array::Dimension {
+                lower: 1,
+                length: 3,
+            }],
+            elements: vec![text("b"), text("a"), text("b")],
+        });
+        let (got, _) = bound("SELECT id FROM notes WHERE vc = ANY($1)", &[Some(array)]).unwrap();
+        assert_eq!(
+            got.sql,
+            "SELECT \"id\" FROM \"notes\" WHERE (\"vc\" IN (?1, ?2))"
+        );
+        let values: Vec<Option<Value>> = got.binds.into_iter().map(|(_, v)| v).collect();
+        assert_eq!(values, [text("a"), text("b")]);
+    }
+
     /// T-PG.9.2: what make_scalar_array_op and transformArrayExpr refuse, they refuse with 19's
     /// SQLSTATE; what the engine can't compute over a column is refused 0A000, never answered wrongly.
+    /// An ARRAY of any array-typed element is 19's multidimensional array (parse_expr.c:2077), and a
+    /// subquery's column on the left is an expression 19 computes, and raises the errors of, even
+    /// where the array alone decides: both refuse 0A000.
     #[test]
     fn t_pg_9_2_any_all_and_array_refusals() {
+        let lateral = |array: &str| {
+            format!(
+                "SELECT o.n = ANY({array}) FROM pgbench_accounts CROSS JOIN LATERAL (SELECT pgbench_accounts.aid / 0) AS o(n)"
+            )
+        };
+        for (array, params) in [
+            ("'{}'::int4[]", vec![]),
+            ("'{NULL}'::int4[]", vec![]),
+            ("$1", vec![None]),
+        ] {
+            let sql = lateral(array);
+            let refused = bound(&sql, &params).map(|_| ()).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
+        }
         for (sql, state) in [
             ("SELECT 1 = ANY(1)", sqlstate::WRONG_OBJECT_TYPE),
             ("SELECT 1 + ANY('{1}'::int4[])", sqlstate::WRONG_OBJECT_TYPE),
             ("SELECT ARRAY[]", sqlstate::INDETERMINATE_DATATYPE),
             ("SELECT ARRAY[1, 'a'::text]", sqlstate::DATATYPE_MISMATCH),
             ("SELECT ARRAY[ARRAY[1]]", sqlstate::FEATURE_NOT_SUPPORTED),
+            (
+                "SELECT ARRAY['{1,2}'::int4[]]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT '1' = ANY(ARRAY['{1,2}'::int4[]]::text[])",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[current_schemas(true)]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY['{1,2}'::int4[], '{3,4}'::int4[]]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[ARRAY[1,2]::int4[]]::int4[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[$1::int4[]]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
             (
                 "SELECT aid FROM pgbench_accounts WHERE aid + 1 = ANY('{1}')",
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -1395,6 +1485,22 @@ mod tests {
             (
                 "SELECT aid, sum(abalance) FROM pgbench_accounts",
                 sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT avg(sum(aid)) FROM pgbench_accounts",
+                sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT aid, avg(aid) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT sum(avg(aid)) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT avg(aid) FROM pgbench_accounts WHERE avg(aid) > 1",
+                sqlstate::FEATURE_NOT_SUPPORTED,
             ),
             ("SELECT max(true)", sqlstate::UNDEFINED_FUNCTION),
         ] {
