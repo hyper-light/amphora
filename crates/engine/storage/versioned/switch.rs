@@ -10924,6 +10924,8 @@ mod tests {
         sw.db.v.escrow_add(&mut t, tree, &key1, 1, delta).unwrap();
         sw.db.commit(t, &mut d, sw.db.lane(), true).unwrap();
 
+        let _global = super::super::memory::test_global_memory_lock();
+        super::super::memory::reclaim_idle_credits();
         source.fail.store(true, Ordering::Release);
         sw.db.v.request_escrow_tree_quiesce(tree);
         let err = sw.drain_pending_escrow_quiesces().unwrap_err();
