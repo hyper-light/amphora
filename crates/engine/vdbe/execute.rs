@@ -703,7 +703,8 @@ pub fn op_checkpoint(
         return Ok(InsnFunctionStepResult::Step);
     }
     let pager = program.get_pager_from_database_index(database)?;
-    if !pager.has_wal() {
+    let versioned_switch = program.connection.versioned_for(*database);
+    if !pager.has_wal() && versioned_switch.is_none() {
         set_not_in_wal_result(state, *dest);
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
@@ -721,6 +722,23 @@ pub fn op_checkpoint(
             .connection
             .begin_explicit_checkpoint(pager.clone(), true)?;
         state.explicit_checkpoint_guard = Some(guard);
+    }
+    if program.connection.is_readonly(*database) {
+        // Match SQLite's `sqlite3WalCheckpoint` (`SQLITE_READONLY` -> `[1, -1, -1]`) without
+        // touching pager WAL, MVCC, or versioned storage even when no pager WAL file exists.
+        if let Some(reg) = state.registers.get_mut(*dest) {
+            reg.set_int(1);
+        }
+        if let Some(reg) = state.registers.get_mut(dest.saturating_add(1)) {
+            reg.set_int(-1);
+        }
+        if let Some(reg) = state.registers.get_mut(dest.saturating_add(2)) {
+            reg.set_int(-1);
+        }
+        state.explicit_checkpoint_guard = None;
+        state.checkpoint_blocked = false;
+        state.pc = state.pc.saturating_add(1);
+        return Ok(InsnFunctionStepResult::Step);
     }
 
     // In autocommit mode, this statement can still hold an implicit read tx.
@@ -771,14 +789,23 @@ pub fn op_checkpoint(
         // Amphora (W3C-2c, `AC-NS.2.1`): checkpoint the versioned storage only after the MVCC
         // checkpoint finishes unskipped, while `explicit_checkpoint_guard` is held, and never for
         // a read-only database: the storage opens its files to write whatever the database's flags.
-        if !ckpt_sm.was_skipped() && !program.connection.is_readonly(*database) {
-            if let Some(switch) = program.connection.versioned_for(*database) {
-                switch.storage().checkpoint(*checkpoint_mode)?;
+        let mut busy = 0i64;
+        if !ckpt_sm.was_skipped() {
+            if let Some(switch) = versioned_switch.as_ref() {
+                match switch.storage().checkpoint(*checkpoint_mode) {
+                    Ok(()) => {}
+                    Err(LimboError::Busy) => {
+                        busy = 1;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
         // https://sqlite.org/pragma.html#pragma_wal_checkpoint
         // 1st col: 1 (checkpoint SQLITE_BUSY) or 0 (not busy).
-        state.registers[*dest].set_int(0);
+        if let Some(reg) = state.registers.get_mut(*dest) {
+            reg.set_int(busy);
+        }
         // 2nd col: # modified pages written to wal file
         state.registers[*dest + 1].set_int(wal_max_frame as i64);
         // 3rd col: # pages moved to db after checkpoint
@@ -791,41 +818,62 @@ pub fn op_checkpoint(
     let passive = CheckpointMode::Passive {
         upper_bound_inclusive: None,
     };
-    let (busy, counted) = loop {
-        let mode = if state.checkpoint_blocked {
-            passive
-        } else {
-            *checkpoint_mode
-        };
-        match pager.checkpoint(mode, sync_mode, true) {
-            Ok(IOResult::Done(result)) if !state.checkpoint_blocked => {
-                break (0, Some((result.wal_max_frame, result.wal_total_backfilled)));
-            }
-            // "the checkpoint operation proceeds from that point in the same way as
-            // SQLITE_CHECKPOINT_PASSIVE [...]. SQLITE_BUSY is returned in this case"
-            // (sqlite.org/c3ref/wal_checkpoint_v2.html).
-            Ok(IOResult::Done(_)) => {
-                break (1, pager.wal.as_ref().map(|wal| wal.frames_and_copied()));
-            }
-            Ok(IOResult::IO(io)) => return Ok(state.suspend_on_io(io)),
-            Err(err) => {
-                tracing::debug!("PRAGMA wal_checkpoint failed: {err:?}");
-                pager.cleanup_after_checkpoint_failure();
-                if state.checkpoint_blocked || mode == passive || !matches!(*err, LimboError::Busy)
-                {
-                    break (1, None);
+    if !matches!(*checkpoint_mode, CheckpointMode::Passive { .. })
+        && versioned_switch
+            .as_ref()
+            .is_some_and(|switch| switch.storage().has_open_writers())
+    {
+        state.checkpoint_blocked = true;
+    }
+    let (mut busy, counted) = if pager.has_wal() {
+        loop {
+            let mode = if state.checkpoint_blocked {
+                passive
+            } else {
+                *checkpoint_mode
+            };
+            match pager.checkpoint(mode, sync_mode, true) {
+                Ok(IOResult::Done(result)) if !state.checkpoint_blocked => {
+                    break (0, Some((result.wal_max_frame, result.wal_total_backfilled)));
                 }
-                state.checkpoint_blocked = true;
+                // "the checkpoint operation proceeds from that point in the same way as
+                // SQLITE_CHECKPOINT_PASSIVE [...]. SQLITE_BUSY is returned in this case"
+                // (sqlite.org/c3ref/wal_checkpoint_v2.html).
+                Ok(IOResult::Done(_)) => {
+                    break (1, pager.wal.as_ref().map(|wal| wal.frames_and_copied()));
+                }
+                Ok(IOResult::IO(io)) => return Ok(state.suspend_on_io(io)),
+                Err(err) => {
+                    tracing::debug!("PRAGMA wal_checkpoint failed: {err:?}");
+                    pager.cleanup_after_checkpoint_failure();
+                    if state.checkpoint_blocked
+                        || mode == passive
+                        || !matches!(*err, LimboError::Busy)
+                    {
+                        break (1, None);
+                    }
+                    state.checkpoint_blocked = true;
+                }
             }
         }
+    } else if state.checkpoint_blocked {
+        (1, None)
+    } else {
+        (0, Some((0, 0)))
     };
     // Amphora (W3C-2c, `AC-NS.2.1`): checkpoint the versioned storage only once the pager's
     // checkpoint finishes unblocked (`busy == 0`), while `explicit_checkpoint_guard` is held, and
     // never for a read-only database: the storage opens its files to write whatever the database's
     // flags.
-    if busy == 0 && !program.connection.is_readonly(*database) {
-        if let Some(switch) = program.connection.versioned_for(*database) {
-            switch.storage().checkpoint(*checkpoint_mode)?;
+    if busy == 0 {
+        if let Some(switch) = versioned_switch.as_ref() {
+            match switch.storage().checkpoint(*checkpoint_mode) {
+                Ok(()) => {}
+                Err(LimboError::Busy) => {
+                    busy = 1;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
     }
     let count = |frames: u64| i64::try_from(frames).unwrap_or(i64::MAX);
@@ -18904,8 +18952,10 @@ pub fn op_read_cookie(
             Cookie::FreePageCount => i64::from(header.free_page_count),
             Cookie::PgNextOid => i64::from(header.pg_next_oid),
         };
-        state.registers[*dest].set_int(cookie_value);
-        state.pc += 1;
+        if let Some(reg) = state.registers.get_mut(*dest) {
+            reg.set_int(cookie_value);
+        }
+        state.pc = state.pc.saturating_add(1);
         return Ok(InsnFunctionStepResult::Step);
     }
     let pager = program.get_pager_from_database_index(db)?;
@@ -19021,7 +19071,7 @@ pub fn op_set_cookie(
             }
         };
         switch.set_header_delta(delta)?;
-        state.pc += 1;
+        state.pc = state.pc.saturating_add(1);
         return Ok(InsnFunctionStepResult::Step);
     }
     let pager = program.get_pager_from_database_index(db)?;
@@ -23521,8 +23571,10 @@ fn op_journal_mode_inner(
             .as_ref()
             .is_some_and(|m| m.as_str().eq_ignore_ascii_case("mvcc"));
         if !wants_mvcc {
-            state.registers[*dest].set_text(Text::new("wal"))?;
-            state.pc += 1;
+            if let Some(reg) = state.registers.get_mut(*dest) {
+                reg.set_text(Text::new("wal"))?;
+            }
+            state.pc = state.pc.saturating_add(1);
             return Ok(InsnFunctionStepResult::Step);
         }
     }

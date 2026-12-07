@@ -2114,10 +2114,11 @@ impl Database {
                     } else {
                         let syms = conn.syms.read();
 
-                        let guard = state
-                            .schema_guard
-                            .as_mut()
-                            .expect("schema_guard must be acquired in Init phase");
+                        let guard = state.schema_guard.as_mut().ok_or_else(|| {
+                            LimboError::InternalError(
+                                "schema_guard must be acquired in Init phase".into(),
+                            )
+                        })?;
                         let schema = Schema::try_make_mut(guard)?;
 
                         let dialect = conn.dialect();

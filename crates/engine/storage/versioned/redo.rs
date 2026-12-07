@@ -378,7 +378,7 @@ pub const fn header_full_encoded_len() -> usize {
 #[inline]
 #[must_use]
 pub const fn header_op_encoded_len(meta: HeaderMetadata) -> usize {
-    MIN_OP_BYTES + meta.encoded_len()
+    MIN_OP_BYTES.saturating_add(meta.encoded_len())
 }
 
 /// Exact encoded byte length of `op` inside `ops_stream`.

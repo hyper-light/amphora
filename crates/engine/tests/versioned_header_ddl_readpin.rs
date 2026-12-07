@@ -183,7 +183,7 @@ fn open_options_versioned_bootstrap_all_11_cookies_attach_and_detached_reopen() 
         let db = Database::open(
             io,
             main_path.to_str().unwrap(),
-            OpenOptions::new(pg_dialect.clone())
+            OpenOptions::new(pg_dialect)
                 .db_opts(
                     DatabaseOpts::new()
                         .with_attach(true)

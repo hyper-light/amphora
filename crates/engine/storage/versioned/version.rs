@@ -696,6 +696,10 @@ pub struct Clock {
     /// Cache-line-sharded per-tree open writer counts (`no-shared-writes`, `AC-NS.2.1`): each
     /// writer updates only its thread's own shard, avoiding global lock contention across cores.
     writing_shards: Box<[WritingShard]>,
+    /// Cache-line-sharded open write-transaction counts (`no-shared-writes`): incremented once
+    /// when a transaction stages its first write (row mutation, header delta, DDL, or escrow) and
+    /// decremented on commit, abort, or drop.
+    open_writers: Arc<[CachePadded<AtomicUsize>]>,
     /// Rare waiter registry for [`Clock::when_unwritten`] / [`Clock::give_up`], guarded by a
     /// Dekker fence on `writing_idle_waiters` so steady-state commits touch zero shared locks.
     writing_idle: Mutex<WritingIdle>,
@@ -2552,6 +2556,7 @@ pub(crate) enum ScratchRecycle {
 pub struct TxnScratch {
     budget: Option<Arc<BudgetInner>>,
     snap_workers: Option<Arc<WorkerTable>>,
+    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
     statuses: Option<Arc<TxnStatusTable>>,
     /// Unused leased transaction ID block `[tx_next, tx_end)` within one active `StatusSlab`.
     tx_next: u64,
@@ -2590,6 +2595,7 @@ pub struct TxnScratch {
 struct TxnScratchParts {
     budget: Option<Arc<BudgetInner>>,
     snap_workers: Option<Arc<WorkerTable>>,
+    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
     statuses: Option<Arc<TxnStatusTable>>,
     tx_next: u64,
     tx_end: u64,
@@ -2624,6 +2630,7 @@ impl TxnScratch {
         Self {
             budget: Some(Arc::clone(&budget.inner)),
             snap_workers: None,
+            open_writers: None,
             statuses: None,
             tx_next: 0,
             tx_end: 0,
@@ -2654,6 +2661,7 @@ impl TxnScratch {
     fn into_parts(mut self) -> TxnScratchParts {
         let budget = self.budget.take();
         let snap_workers = self.snap_workers.take();
+        let open_writers = self.open_writers.take();
         let statuses = self.statuses.take();
         let tx_next = std::mem::take(&mut self.tx_next);
         let tx_end = std::mem::take(&mut self.tx_end);
@@ -2675,6 +2683,7 @@ impl TxnScratch {
         TxnScratchParts {
             budget,
             snap_workers,
+            open_writers,
             statuses,
             tx_next,
             tx_end,
@@ -2789,6 +2798,8 @@ pub struct Txn {
     /// Dedicated slot index inside `Clock::snap_workers` holding this transaction's watermark.
     snap_slot: usize,
     snap_workers: Option<Arc<WorkerTable>>,
+    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
+    open_writer_shard: Option<usize>,
     statuses: Option<Arc<TxnStatusTable>>,
     /// Remaining unused leased transaction IDs `[tx_next, tx_end)` within one active `StatusSlab`,
     /// carried across [`TxnScratch`] reuse so each writer thread owns a dedicated L1-local slab.
@@ -4598,6 +4609,7 @@ impl Txn {
         }
         self.header_deltas
             .push((HeaderDelta::from_full(meta), snap_start));
+        self.mark_writing();
         Ok(())
     }
 
@@ -4617,6 +4629,7 @@ impl Txn {
             self.header_base = Some(snap_start);
         }
         self.header_deltas.push((delta, snap_start));
+        self.mark_writing();
     }
 
     /// True iff this transaction staged any full or per-field header update.
@@ -4679,16 +4692,46 @@ impl Txn {
         &self.provisional_made
     }
 
+    /// Records this transaction as an active writer once in its thread-local `Clock::open_writers`
+    /// shard so explicit blocking checkpoints observe uncommitted writes without shared contention.
+    #[inline]
+    pub(super) fn mark_writing(&mut self) {
+        if self.open_writer_shard.is_some() {
+            return;
+        }
+        if let Some(ref shards) = self.open_writers {
+            let idx = thread_stripe_index(shards.len());
+            if let Some(shard) = shards.get(idx) {
+                shard.fetch_add(1, Ordering::AcqRel);
+                self.open_writer_shard = Some(idx);
+            }
+        }
+    }
+
+    /// Releases this transaction's active-writer count in `Clock::open_writers`, if held.
+    #[inline]
+    pub(super) fn clear_writing(&mut self) {
+        if let Some(idx) = self.open_writer_shard.take() {
+            if let Some(ref shards) = self.open_writers {
+                if let Some(shard) = shards.get(idx) {
+                    shard.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
     /// Buffers a transactional `Op::Dropped { tree }` inside this transaction (no eager redo).
     pub fn stage_drop_tree(&mut self, tree: u64) {
         self.pending_ddl.push(PendingDdl::Dropped { tree });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.mark_writing();
     }
 
     /// Buffers a transactional `Op::Ordered { tree, order }` inside this transaction (no eager redo).
     pub fn stage_order_tree(&mut self, tree: u64, order: Vec<u8>) {
         self.pending_ddl.push(PendingDdl::Ordered { tree, order });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.mark_writing();
     }
 
     /// The snapshot its header write is judged against for a lost update: that of its first
@@ -5707,6 +5750,7 @@ impl Txn {
             };
 
             let snap_workers = self.snap_workers.take();
+            let open_writers = self.open_writers.take();
             let statuses = self.statuses.take();
             let tx_next = std::mem::take(&mut self.tx_next);
             let tx_end = std::mem::take(&mut self.tx_end);
@@ -5729,6 +5773,7 @@ impl Txn {
             *out = Some(TxnScratch {
                 budget: Some(budget),
                 snap_workers,
+                open_writers,
                 statuses,
                 tx_next,
                 tx_end,
@@ -5904,6 +5949,7 @@ impl Drop for Txn {
                 self.rowid_trees.clear();
             }
         }
+        self.clear_writing();
         if !self.slot_released {
             if let Some(ref snap_workers) = self.snap_workers {
                 snap_workers.release_txn_slot(self.snap_slot);
@@ -5995,6 +6041,9 @@ impl Clock {
         let writing_shards: Box<[WritingShard]> = (0..contention_shard_count())
             .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
             .collect();
+        let open_writers: Arc<[CachePadded<AtomicUsize>]> = (0..contention_shard_count())
+            .map(|_| CachePadded(AtomicUsize::new(0)))
+            .collect();
         let par_lane_count = contention_shard_count();
         let par_lanes: Box<[ParEpochLane]> =
             (0..par_lane_count).map(|_| ParEpochLane::new()).collect();
@@ -6035,6 +6084,7 @@ impl Clock {
                 max_workers,
             )),
             writing_shards,
+            open_writers,
             writing_idle: Mutex::new(WritingIdle::default()),
             writing_idle_waiters: AtomicUsize::new(0),
             waits: Mutex::new(Waits::default()),
@@ -6593,6 +6643,14 @@ impl Clock {
         {
             txn.snap_workers = Some(Arc::clone(&self.snap_workers));
         }
+        txn.clear_writing();
+        if !txn
+            .open_writers
+            .as_ref()
+            .is_some_and(|w| Arc::ptr_eq(w, &self.open_writers))
+        {
+            txn.open_writers = Some(Arc::clone(&self.open_writers));
+        }
 
         txn.id = TX | n;
         txn.start = start;
@@ -6745,6 +6803,7 @@ impl Clock {
         let (
             parts_budget,
             parts_snap_workers,
+            parts_open_writers,
             parts_statuses,
             credit_lease,
             arena,
@@ -6788,9 +6847,13 @@ impl Clock {
                 let reused_workers = parts
                     .snap_workers
                     .filter(|w| Arc::ptr_eq(w, &self.snap_workers));
+                let reused_open_writers = parts
+                    .open_writers
+                    .filter(|w| Arc::ptr_eq(w, &self.open_writers));
                 (
                     parts.budget,
                     reused_workers,
+                    reused_open_writers,
                     reused_statuses,
                     parts.lease,
                     parts.arena,
@@ -6819,6 +6882,7 @@ impl Clock {
                 tx_next = 0;
                 tx_end = 0;
                 (
+                    None,
                     None,
                     None,
                     None,
@@ -6865,6 +6929,10 @@ impl Clock {
             snap_workers: Some(
                 parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers)),
             ),
+            open_writers: Some(
+                parts_open_writers.unwrap_or_else(|| Arc::clone(&self.open_writers)),
+            ),
+            open_writer_shard: None,
             statuses: Some(parts_statuses.unwrap_or_else(|| Arc::clone(&self.statuses))),
             tx_next,
             tx_end,
@@ -7488,6 +7556,7 @@ impl Clock {
             self.snap_workers.release_txn_slot(txn.snap_slot);
             txn.slot_released = true;
         }
+        txn.clear_writing();
         // After its commit is published: one who finds it no longer writing finds its commit.
         if !txn.trees.is_empty() {
             if let Some(shard) = self.writing_shards.get(txn.writing_shard) {
@@ -7563,7 +7632,17 @@ impl Clock {
         })?;
         shard.lock().entry(tree).or_default().add_writer(thread)?;
         txn.trees.push(tree);
+        txn.mark_writing();
         Ok(())
+    }
+
+    /// True iff at least one open transaction holds uncommitted writes (row mutations, header
+    /// updates, staged DDL, or escrow reservations).
+    #[must_use]
+    pub fn has_open_writers(&self) -> bool {
+        self.open_writers
+            .iter()
+            .any(|shard| shard.load(Ordering::Acquire) > 0)
     }
 
     /// Removes idle writer tracking state for a dropped tree so `writing_shards` stays bounded by
@@ -12631,6 +12710,7 @@ pub struct Versioned {
 /// Compact commit validation metadata shared by zero-copy fast combiner and custom commits.
 #[derive(Clone, Copy)]
 struct ValidateMeta {
+    txn_id: u64,
     eff_validation: Validation,
     start: Ts,
     has_changes: bool,
@@ -13065,14 +13145,15 @@ impl Versioned {
         let mut next = committed_slots;
         while next < max_slots {
             let candidate = u64::try_from(next).map_err(|_| LimboError::IntegerOverflow)?;
-            if !map.contains_key(&candidate) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(candidate) {
                 let vt = Arc::new(VTree::new(candidate, Tree::create(&self.pool, cmp)?));
-                map.insert(candidate, (txn.id, vt));
+                slot.insert((txn.id, vt));
                 self.provisional.has_any.store(true, Ordering::Release);
                 txn.provisional_made.push(candidate);
                 txn.pending_ddl.push(PendingDdl::Made { tree: candidate });
                 txn.provisional_owner = Some(Arc::downgrade(&self.provisional));
                 txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+                txn.mark_writing();
                 return Ok(candidate);
             }
             next = next.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
@@ -14250,6 +14331,7 @@ impl Versioned {
             return Err(LimboError::SchemaConflict);
         }
         let vmeta = ValidateMeta {
+            txn_id,
             eff_validation,
             start,
             has_changes,
@@ -16303,6 +16385,9 @@ impl Versioned {
         let abort_on_any = matches!(vmeta.eff_validation, Validation::Precision);
         let mut min_out: Option<Ts> = None;
         for (tree, key) in &reads.points {
+            if self.has_provisional_tree(*tree, vmeta.txn_id) {
+                continue;
+            }
             let hit = self.with_tree_pinned(*tree, Some(vmeta.start), guard, |t| {
                 let mut found: Option<Ts> = None;
                 let mut had_head = false;
@@ -16364,6 +16449,9 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
+            if self.has_provisional_tree(s.tree, vmeta.txn_id) {
+                continue;
+            }
             let hit = self.with_tree_pinned(s.tree, Some(vmeta.start), guard, |t| {
                 let cmp = t.tree.compare();
                 let mut found: Option<Ts> = None;
@@ -16521,6 +16609,9 @@ impl Versioned {
             Ok(newest > txn.start)
         };
         for (tree, key) in &reads.points {
+            if txn.provisional_made().contains(tree) {
+                continue;
+            }
             if self.tree_published_after(*tree, txn.start) {
                 return Err(LimboError::SerializationFailure);
             }
@@ -16567,6 +16658,9 @@ impl Versioned {
             }
         }
         for s in &reads.spans {
+            if txn.provisional_made().contains(&s.tree) {
+                continue;
+            }
             if self.tree_published_after(s.tree, txn.start) {
                 return Err(LimboError::SerializationFailure);
             }
@@ -18691,6 +18785,7 @@ impl Versioned {
             delta: held,
         });
         txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+        txn.mark_writing();
         Ok(EscrowAddOutcome::Applied)
     }
 

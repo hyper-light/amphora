@@ -3421,7 +3421,8 @@ impl Disk for Simulated {
         let durable_files: BTreeMap<String, Vec<u8>> = s
             .pending_files
             .iter()
-            .filter_map(|(k, f)| f.synced.then(|| (k.clone(), f.data.clone())))
+            .filter(|(_, f)| f.synced)
+            .map(|(k, f)| (k.clone(), f.data.clone()))
             .collect();
         s.durable_files = durable_files;
         s.durable_dirs = s.pending_dirs.clone();

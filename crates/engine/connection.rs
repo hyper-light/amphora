@@ -6026,6 +6026,15 @@ impl Connection {
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
+        let main_versioned = self.versioned_for(MAIN_DB_ID);
+        if self.mv_store().is_none()
+            && !matches!(mode, CheckpointMode::Passive { .. })
+            && main_versioned
+                .as_ref()
+                .is_some_and(|switch| switch.storage().has_open_writers())
+        {
+            return Err(LimboError::Busy);
+        }
         let (result, effective_mode, skipped) = if let Some(mv_store) = self.mv_store().as_ref() {
             let effective_mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
                 assert!(
@@ -6067,19 +6076,28 @@ impl Connection {
             };
             (result, effective_mode, ckpt_sm.was_skipped())
         } else {
-            (
-                self.pager
-                    .load()
-                    .blocking_checkpoint(mode, self.get_sync_mode())?,
-                mode,
-                false,
-            )
+            let pager = self.pager.load();
+            if pager.has_wal() {
+                (
+                    pager.blocking_checkpoint(mode, self.get_sync_mode())?,
+                    mode,
+                    false,
+                )
+            } else if main_versioned.is_some() {
+                (CheckpointResult::default(), mode, false)
+            } else {
+                (
+                    pager.blocking_checkpoint(mode, self.get_sync_mode())?,
+                    mode,
+                    false,
+                )
+            }
         };
         // Amphora (W3C-2c, `AC-NS.2.1`): the main database's pages on the versioned storage, once
         // the pager or MVCC checkpoint ended unskipped, so what that refuses or skips leaves the
         // storage as it was.
         if !skipped {
-            if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
+            if let Some(switch) = main_versioned {
                 switch.storage().checkpoint(effective_mode)?;
             }
         }

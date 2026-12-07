@@ -802,15 +802,26 @@ impl Storage {
         }
     }
 
+    /// True iff any open transaction currently holds uncommitted writes in this versioned storage.
+    #[must_use]
+    pub fn has_open_writers(&self) -> bool {
+        self.db.v.clock.has_open_writers()
+    }
+
     /// The checkpoint `PRAGMA wal_checkpoint` and [`crate::Connection::checkpoint`] ask of the
     /// versioned storage (W3C-2c, `AC-NS.2.1`): every page written since the last made durable in
     /// the data file and the redo log before it cut ([`VDatabase::checkpoint`], a no-op when
-    /// nothing has been logged or dirtied since the last checkpoint). A `RESTART` or `TRUNCATE`
-    /// one, which SQLite's log starts over from, still lets go of every clean page buffer no one
-    /// latches: CLOCK's two passes, the first clearing each page's reference bit and the second
-    /// letting go of the pages no one used since ([`super::pool::Pool::reclaim`]), each read in
-    /// again from the data file when next asked for.
+    /// nothing has been logged or dirtied since the last checkpoint). Blocking modes (`FULL`,
+    /// `RESTART`, `TRUNCATE`) return [`LimboError::Busy`] while another transaction holds
+    /// uncommitted writes, leaving the redo log and page buffers untouched. A `RESTART` or
+    /// `TRUNCATE` one, which SQLite's log starts over from, still lets go of every clean page
+    /// buffer no one latches: CLOCK's two passes, the first clearing each page's reference bit
+    /// and the second letting go of the pages no one used since ([`super::pool::Pool::reclaim`]),
+    /// each read in again from the data file when next asked for.
     pub fn checkpoint(&self, mode: crate::CheckpointMode) -> Result<()> {
+        if !matches!(mode, crate::CheckpointMode::Passive { .. }) && self.has_open_writers() {
+            return Err(LimboError::Busy);
+        }
         self.db.checkpoint()?;
         if matches!(
             mode,
@@ -2107,7 +2118,11 @@ impl Switch {
             return Err(error);
         }
         let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-        let hint = (raw_hint != usize::MAX).then_some(raw_hint);
+        let hint = if raw_hint != usize::MAX {
+            Some(raw_hint)
+        } else {
+            None
+        };
         let (slot, snap) = self
             .db
             .v
