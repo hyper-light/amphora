@@ -839,14 +839,21 @@ impl AtomicConnectionMetrics {
         }
     }
 
-    /// Records `runs` completed fast-path rowid point lookups, `found` (at most `runs`) of them
-    /// hits, in at most two atomic adds.
+    /// Records `runs` completed fast-path rowid point lookups, clamping `found` to `runs`.
     #[inline]
     pub fn record_fast_rowid_points(&self, runs: u64, found: u64) {
-        if found != 0 {
-            self.fast_point_hits.fetch_add(found, Ordering::Relaxed);
+        if runs == 0 {
+            return;
         }
-        let misses = runs.saturating_sub(found);
+        let hits = found.min(runs);
+        if hits != 0 {
+            self.fast_point_hits.fetch_add(hits, Ordering::Relaxed);
+            if self.max_rows_read_per_statement.load(Ordering::Relaxed) == 0 {
+                self.max_rows_read_per_statement
+                    .fetch_max(1, Ordering::Relaxed);
+            }
+        }
+        let misses = runs.saturating_sub(hits);
         if misses != 0 {
             self.fast_point_misses.fetch_add(misses, Ordering::Relaxed);
         }
@@ -9626,6 +9633,47 @@ mod tests {
         assert_eq!(m.read().max_rows_read_per_statement, 0);
         m.record_fast_rowid_point(true);
         assert_eq!(m.read().max_rows_read_per_statement, 1);
+    }
+
+    /// REV-CP25-FIX-1 P4 + Codex `u64::MAX` wrap (`AC-NS.2.1`): `record_fast_rowid_points` is a
+    /// no-op for `runs == 0`, clamps `found` to `runs`, and preserves
+    /// `max_rows_read_per_statement == 1` even if `fast_point_hits` wraps past `u64::MAX` to `0`.
+    #[test]
+    fn fast_point_batch_guards_zero_runs_clamps_hits_and_survives_u64_wrap() {
+        let m = AtomicConnectionMetrics::new();
+
+        // runs == 0, found == 1 must be a complete no-op.
+        m.record_fast_rowid_points(0, 1);
+        let r = m.read();
+        assert_eq!(r.total_statements, 0);
+        assert_eq!(r.aggregate.rows_read, 0);
+        assert_eq!(r.aggregate.btree_seeks, 0);
+        assert_eq!(r.aggregate.btree_table_seeks, 0);
+        assert_eq!(r.max_rows_read_per_statement, 0);
+
+        // found > runs must clamp hits to runs with zero misses.
+        m.record_fast_rowid_points(3, 9);
+        let r = m.read();
+        assert_eq!(r.total_statements, 3);
+        assert_eq!(r.aggregate.rows_read, 3);
+        assert_eq!(r.aggregate.btree_seeks, 3);
+        assert_eq!(r.aggregate.btree_table_seeks, 3);
+        assert_eq!(r.max_rows_read_per_statement, 1);
+
+        // u64::MAX hits + 1 more hit wraps fast_point_hits to 0, yet max_rows_read_per_statement
+        // must remain 1.
+        m.reset();
+        m.record_fast_rowid_points(u64::MAX, u64::MAX);
+        m.record_fast_rowid_point(true);
+        let r = m.read();
+        assert_eq!(r.max_rows_read_per_statement, 1);
+
+        // Reverse order: 1 hit + u64::MAX hits wraps fast_point_hits to 0 and keeps max == 1.
+        m.reset();
+        m.record_fast_rowid_point(true);
+        m.record_fast_rowid_points(u64::MAX, u64::MAX);
+        let r = m.read();
+        assert_eq!(r.max_rows_read_per_statement, 1);
     }
 
     fn open_connection_with_opts(path: &std::path::Path, opts: DatabaseOpts) -> Arc<Connection> {

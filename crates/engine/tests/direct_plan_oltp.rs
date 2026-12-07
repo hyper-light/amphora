@@ -2021,3 +2021,105 @@ fn cp25_3b_analyzed_small_tables_keep_their_direct_point_plans() {
         );
     }
 }
+
+/// REV-CP25-FIX-1 P1 (`AC-NS.2.1`): when the optimizer plans a partial-index scan (`INDEXED BY`
+/// or optimizer-chosen covering partial-index scan) and consumes the partial-index `WHERE`
+/// predicate, `DirectPlan` must NOT drop that predicate by routing straight to the table/PK
+/// B-tree; direct output must equal the VDBE oracle on both SQLite and PostgreSQL.
+#[test]
+fn cp25_s5_partial_index_scan_never_drops_where_predicate_direct_vs_vdbe() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = dialect.open(&dir);
+        let int_pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        conn.execute(format!(
+            "CREATE TABLE t_idx (id {int_pk}, active INT NOT NULL, v TEXT)"
+        ))
+        .unwrap();
+        conn.execute("CREATE INDEX idx_active ON t_idx(v) WHERE active = 1")
+            .unwrap();
+        conn.execute("INSERT INTO t_idx VALUES (1, 0, 'inactive'), (2, 1, 'active')")
+            .unwrap();
+
+        let opt_ddl = match dialect {
+            Dialect::Sqlite => {
+                "CREATE TABLE t_opt (id INTEGER PRIMARY KEY, k INT NOT NULL UNIQUE, active INT NOT NULL, f2 INT NOT NULL, f3 INT NOT NULL, v TEXT) STRICT"
+            }
+            Dialect::Postgres => {
+                "CREATE TABLE t_opt (id INT PRIMARY KEY, k INT NOT NULL UNIQUE, active INT NOT NULL, f2 INT NOT NULL, f3 INT NOT NULL, v TEXT)"
+            }
+        };
+        conn.execute(opt_ddl).unwrap();
+        conn.execute(
+            "CREATE INDEX idx_opt_active ON t_opt(v, k, active, f2, f3) WHERE active = 1 AND f2 = 1 AND f3 = 1",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO t_opt VALUES (1, 1, 0, 0, 0, 'inact_1'), (2, 2, 1, 1, 1, 'act_2')",
+        )
+        .unwrap();
+        warm_cookie(&conn, "t_idx");
+
+        let assert_direct_matches_vdbe = |sql: &str,
+                                          expected_index: &str,
+                                          expect_empty: bool,
+                                          label: &str| {
+            let plan = query_all_debug(&conn, &format!("EXPLAIN QUERY PLAN {sql}"));
+            assert!(
+                    plan.iter()
+                        .flatten()
+                        .any(|step| step.contains("SCAN") && step.contains(expected_index)),
+                    "{dialect:?} {label}: non-vacuity, expected partial-index SCAN `{expected_index}`, got {plan:?}"
+                );
+            let direct_rows = query_all_debug(&conn, sql);
+            let vdbe_rows = {
+                let _vdbe = ForceVdbeGuard::new(&conn);
+                query_all_debug(&conn, sql)
+            };
+            assert_eq!(
+                direct_rows, vdbe_rows,
+                "{dialect:?} {label}: direct output diverged from VDBE oracle"
+            );
+            if expect_empty {
+                assert!(
+                        direct_rows.is_empty(),
+                        "{dialect:?} {label}: row failing partial predicate must not be returned: {direct_rows:?}"
+                    );
+            } else {
+                assert_eq!(
+                    direct_rows.len(),
+                    1,
+                    "{dialect:?} {label}: matching row must be returned: {direct_rows:?}"
+                );
+            }
+        };
+
+        assert_direct_matches_vdbe(
+            "SELECT id, v FROM t_idx INDEXED BY idx_active WHERE id = 1 AND active = 1",
+            "idx_active",
+            true,
+            "indexed_by_miss",
+        );
+        assert_direct_matches_vdbe(
+            "SELECT id, v FROM t_idx INDEXED BY idx_active WHERE id = 2 AND active = 1",
+            "idx_active",
+            false,
+            "indexed_by_hit",
+        );
+        assert_direct_matches_vdbe(
+            "SELECT k, v FROM t_opt WHERE id = 1 AND active = 1 AND f2 = 1 AND f3 = 1",
+            "idx_opt_active",
+            true,
+            "optimizer_chosen_miss",
+        );
+        assert_direct_matches_vdbe(
+            "SELECT k, v FROM t_opt WHERE id = 2 AND active = 1 AND f2 = 1 AND f3 = 1",
+            "idx_opt_active",
+            false,
+            "optimizer_chosen_hit",
+        );
+    }
+}

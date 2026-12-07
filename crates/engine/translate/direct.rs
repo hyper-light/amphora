@@ -1161,7 +1161,7 @@ fn extract_point_route(
         Operation::Search(Search::Seek {
             index: Some(idx),
             seek_def,
-        }) if bt.index_is_unique_int_be8(idx) && idx.root_page > 0 => {
+        }) if idx.is_public() && bt.index_is_unique_int_be8(idx) && idx.root_page > 0 => {
             let key = extract_unique_int_seek_key(seek_def)?;
             let idx_col_pos = idx.columns.first()?.pos_in_table;
             Some(unique_int_point_route(
@@ -1172,7 +1172,7 @@ fn extract_point_route(
                 unconsumed,
             ))
         }
-        Operation::Scan(Scan::BTreeTable { .. }) => {
+        Operation::Scan(Scan::BTreeTable { index: None, .. }) => {
             let residual = unconsumed.checked_sub(1)?;
             let mut pinned = None;
             for term in where_clause.iter().filter(|term| !term.consumed) {
@@ -1192,6 +1192,7 @@ fn extract_point_route(
                             s.get_indices(&bt.name)
                                 .find(|idx| {
                                     idx.root_page > 0
+                                        && idx.is_public()
                                         && bt.index_is_unique_int_be8(idx)
                                         && idx
                                             .columns
