@@ -3987,3 +3987,140 @@ fn ac_ns_2_1_total_changes_counts_trigger_steps_as_sqlite_does() {
         );
     }
 }
+
+/// T-T1.3.1 (REV-S1A-PERF-FIX-GEMINI P1): under `SyncMode::Full`, a PostgreSQL `22003` integer
+/// overflow refusal from direct delta update, direct point update, or VDBE update reveals the
+/// conflicting peer row; that peer commit must be durable before the error returns so a power cut
+/// right after cannot lose it.
+#[test]
+fn t_t1_3_1_pg_direct_write_overflow_refusal_is_durable_before_returning_error() {
+    let cases = [
+        (
+            "pg-delta-int4-overflow",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT)",
+            "INSERT INTO items VALUES (55, 2147483647)",
+            "UPDATE items SET qty = qty + 1 WHERE id = 55",
+            vec![(55i64, 2_147_483_647i64)],
+        ),
+        (
+            "pg-delta-int8-overflow",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, qty BIGINT)",
+            "INSERT INTO items VALUES (55, 9223372036854775807)",
+            "UPDATE items SET qty = qty + 1 WHERE id = 55",
+            vec![(55i64, i64::MAX)],
+        ),
+        (
+            "pg-point-update-int4-cast",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT)",
+            "INSERT INTO items VALUES (55, 2147483647)",
+            "UPDATE items SET qty = 2147483648 WHERE id = 55",
+            vec![(55i64, 2_147_483_647i64)],
+        ),
+    ];
+
+    for (label, ddl, seed_sql, refuse_sql, expected_rows) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let live_dir = dir.path().join("live");
+        let cut_dir = dir.path().join("cut");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let db = open_dialect_db(&live_dir.join("t.db"), true);
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute(ddl).unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+
+        w.set_versioned_deferred_sync(true);
+        w.execute(seed_sql).unwrap();
+        let committed = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < committed,
+            "{label}: non-vacuity: peer insert starts undurable"
+        );
+
+        let err = r
+            .execute(refuse_sql)
+            .expect_err("PG integer overflow must refuse");
+        assert!(
+            matches!(
+                err,
+                LimboError::Postgres {
+                    sqlstate: "22003",
+                    ..
+                }
+            ),
+            "{label}: expected PG 22003 overflow, got {err:?}"
+        );
+        let durable_at_refusal = storage.durable_published();
+        assert!(
+            durable_at_refusal >= committed,
+            "{label}: refusal exposed undurable commit {committed} (durable={durable_at_refusal})"
+        );
+
+        crash_copy(&live_dir, &cut_dir);
+        let cut_db = open_dialect_db(&cut_dir.join("t.db"), true);
+        let cut_conn = cut_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(
+            int_pairs(&cut_conn, "SELECT id, qty FROM items ORDER BY id"),
+            expected_rows,
+            "{label}: power cut lost row revealed by PG overflow refusal"
+        );
+    }
+
+    // Pure `SyncMode::Full` peer stepped with a waker yielding `StepResult::IO` before flush:
+    // sibling `SyncMode::Full` direct delta overflow must still settle the open snapshot.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_dialect_db(&dir.path().join("pure_full.db"), true);
+        let w = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let r = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        w.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INT)")
+            .unwrap();
+        let storage = w.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+
+        let mut first = w
+            .prepare("INSERT INTO items VALUES (55, 2147483647)")
+            .unwrap();
+        let step = first.step_with_waker(Waker::noop()).unwrap();
+        assert!(
+            matches!(step, StepResult::IO),
+            "pure FULL insert must pause on IO before F_FULLFSYNC: {step:?}"
+        );
+        let committed = w.last_versioned_commit_ts();
+        let err = r
+            .execute("UPDATE items SET qty = qty + 1 WHERE id = 55")
+            .expect_err("INT4 overflow must refuse");
+        assert!(
+            matches!(
+                err,
+                LimboError::Postgres {
+                    sqlstate: "22003",
+                    ..
+                }
+            ),
+            "pure-full: expected PG 22003 overflow, got {err:?}"
+        );
+        let durable_at_refusal = storage.durable_published();
+        assert!(
+            durable_at_refusal >= committed,
+            "pure-full: refusal exposed undurable commit {committed} (durable={durable_at_refusal})"
+        );
+        while matches!(
+            first.step_with_waker(Waker::noop()).unwrap(),
+            StepResult::IO
+        ) {
+            std::thread::yield_now();
+        }
+    }
+}

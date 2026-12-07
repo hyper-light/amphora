@@ -1744,3 +1744,102 @@ fn rev6_exact_capacity_churn_never_refuses_a_free_slot() {
     drop(held);
     assert!(workers.acquire().is_ok());
 }
+
+#[test]
+fn worker_table_set_slot_writing_gen_and_has_active_writers() {
+    let workers = WorkerTable::new(4).unwrap();
+    let visible = AtomicU64::new(1);
+    assert!(!workers.has_active_writers());
+
+    let (s0, _) = workers.pin_txn_snapshot(&visible).unwrap();
+    let (s1, _) = workers.pin_txn_snapshot(&visible).unwrap();
+    assert!(!workers.has_active_writers());
+
+    workers.set_slot_writing_gen(s0, 1);
+    assert!(workers.has_active_writers());
+    assert_eq!(workers.slot(s0).unwrap().writing_gen(), 1);
+    assert_eq!(workers.slot(s1).unwrap().writing_gen(), 0);
+
+    workers.set_slot_writing_gen(s1, 1);
+    assert!(workers.has_active_writers());
+
+    workers.set_slot_writing_gen(s0, 0);
+    assert!(
+        workers.has_active_writers(),
+        "s1 still holds non-zero writing_gen"
+    );
+
+    // Releasing s1 clears its `writing_gen` atomically before returning the slot to the pool.
+    workers.release_txn_slot(s1);
+    assert!(!workers.has_active_writers());
+    assert_eq!(workers.slot(s1).unwrap().writing_gen(), 0);
+
+    workers.release_txn_slot(s0);
+    // Out-of-bounds slot index is a safe no-op.
+    workers.set_slot_writing_gen(999_999, 1);
+    assert!(!workers.has_active_writers());
+
+    // Concurrent toggle stress across all 4 slots.
+    let start = Barrier::new(5);
+    let finished_writers = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            let (workers, visible, start, finished_writers) =
+                (&workers, &visible, &start, &finished_writers);
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..5_000 {
+                    let (slot, _) = workers.pin_txn_snapshot(visible).unwrap();
+                    workers.set_slot_writing_gen(slot, 1);
+                    workers.set_slot_writing_gen(slot, 0);
+                    workers.set_slot_writing_gen(slot, 1);
+                    workers.release_txn_slot(slot);
+                }
+                finished_writers.fetch_add(1, Ordering::Release);
+            });
+        }
+        let (workers, start, finished_writers) = (&workers, &start, &finished_writers);
+        scope.spawn(move || {
+            start.wait();
+            let mut polls = 0usize;
+            while finished_writers.load(Ordering::Acquire) < 4 {
+                let _ = workers.has_active_writers();
+                polls = polls.saturating_add(1);
+                if polls.is_multiple_of(64) {
+                    thread::yield_now();
+                }
+            }
+        });
+    });
+    assert!(!workers.has_active_writers());
+}
+
+#[test]
+fn epoch_guard_owned_drop_clears_writing_gen() {
+    let workers = WorkerTable::new(4).unwrap();
+    let visible = AtomicU64::new(1);
+    assert!(!workers.has_active_writers());
+
+    let slot_idx = {
+        let mut guard = workers.enter_reclaim_epoch().unwrap();
+        let idx = guard.slot_index();
+        guard.set_writing_gen(1);
+        assert!(workers.has_active_writers());
+        assert_eq!(workers.gc_snapshot(&visible).active_writers, 1);
+        idx
+    };
+
+    assert!(
+        !workers.has_active_writers(),
+        "dropping an owned EpochGuard must clear writing_gen before releasing the slot"
+    );
+    let gc = workers.gc_snapshot(&visible);
+    assert_eq!(gc.active_writers, 0);
+    assert_eq!(gc.active_workers, 0);
+    assert_eq!(workers.slot(slot_idx).unwrap().writing_gen(), 0);
+
+    // Re-acquiring a slot after owned EpochGuard drop sees a clean zero writing_gen.
+    let reused = workers.enter_reclaim_epoch().unwrap();
+    assert_eq!(reused.writing_gen(), 0);
+    assert!(!workers.has_active_writers());
+}

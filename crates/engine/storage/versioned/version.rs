@@ -696,10 +696,6 @@ pub struct Clock {
     /// Cache-line-sharded per-tree open writer counts (`no-shared-writes`, `AC-NS.2.1`): each
     /// writer updates only its thread's own shard, avoiding global lock contention across cores.
     writing_shards: Box<[WritingShard]>,
-    /// Cache-line-sharded open write-transaction counts (`no-shared-writes`): incremented once
-    /// when a transaction stages its first write (row mutation, header delta, DDL, or escrow) and
-    /// decremented on commit, abort, or drop.
-    open_writers: Arc<[CachePadded<AtomicUsize>]>,
     /// Rare waiter registry for [`Clock::when_unwritten`] / [`Clock::give_up`], guarded by a
     /// Dekker fence on `writing_idle_waiters` so steady-state commits touch zero shared locks.
     writing_idle: Mutex<WritingIdle>,
@@ -2556,7 +2552,6 @@ pub(crate) enum ScratchRecycle {
 pub struct TxnScratch {
     budget: Option<Arc<BudgetInner>>,
     snap_workers: Option<Arc<WorkerTable>>,
-    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
     statuses: Option<Arc<TxnStatusTable>>,
     /// Unused leased transaction ID block `[tx_next, tx_end)` within one active `StatusSlab`.
     tx_next: u64,
@@ -2595,7 +2590,6 @@ pub struct TxnScratch {
 struct TxnScratchParts {
     budget: Option<Arc<BudgetInner>>,
     snap_workers: Option<Arc<WorkerTable>>,
-    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
     statuses: Option<Arc<TxnStatusTable>>,
     tx_next: u64,
     tx_end: u64,
@@ -2630,7 +2624,6 @@ impl TxnScratch {
         Self {
             budget: Some(Arc::clone(&budget.inner)),
             snap_workers: None,
-            open_writers: None,
             statuses: None,
             tx_next: 0,
             tx_end: 0,
@@ -2661,7 +2654,6 @@ impl TxnScratch {
     fn into_parts(mut self) -> TxnScratchParts {
         let budget = self.budget.take();
         let snap_workers = self.snap_workers.take();
-        let open_writers = self.open_writers.take();
         let statuses = self.statuses.take();
         let tx_next = std::mem::take(&mut self.tx_next);
         let tx_end = std::mem::take(&mut self.tx_end);
@@ -2683,7 +2675,6 @@ impl TxnScratch {
         TxnScratchParts {
             budget,
             snap_workers,
-            open_writers,
             statuses,
             tx_next,
             tx_end,
@@ -2798,8 +2789,6 @@ pub struct Txn {
     /// Dedicated slot index inside `Clock::snap_workers` holding this transaction's watermark.
     snap_slot: usize,
     snap_workers: Option<Arc<WorkerTable>>,
-    open_writers: Option<Arc<[CachePadded<AtomicUsize>]>>,
-    open_writer_shard: Option<usize>,
     statuses: Option<Arc<TxnStatusTable>>,
     /// Remaining unused leased transaction IDs `[tx_next, tx_end)` within one active `StatusSlab`,
     /// carried across [`TxnScratch`] reuse so each writer thread owns a dedicated L1-local slab.
@@ -2807,6 +2796,9 @@ pub struct Txn {
     tx_end: u64,
     finalized: bool,
     slot_released: bool,
+    /// True once this transaction has published `writing_gen = 1` into its L1-exclusive
+    /// `WorkerSlot` (`snap_workers.set_slot_writing_gen(snap_slot, 1)`).
+    is_writing: bool,
     /// `Some` only for the cold overflow path when all [`status_max_slabs`] slabs are pinned;
     /// `None` in steady state (zero `Arc` cloning or dropping).
     overflow: Option<Arc<OverflowStates>>,
@@ -2861,20 +2853,9 @@ pub struct Txn {
     /// across [`Clock::renew`] and [`Clock::follow`], which move its snapshot: another's header
     /// commit after it is a lost update its commit refuses.
     header_base: Option<Ts>,
-    /// Per-field header deltas buffered inside this transaction together with the snapshot
-    /// timestamp each delta was staged against (`u16` field bitmask for conflict-free merge of
-    /// independent cookies and O(1) savepoint truncation).
-    header_deltas: SmallVec<[(HeaderDelta, Ts); 2]>,
-    /// Transactional DDL operations (`Made`/`Dropped`/`Ordered`) buffered inside this transaction
-    /// and committed atomically in one compound redo record alongside `sqlite_schema` and header
-    /// updates (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
-    pending_ddl: Vec<PendingDdl>,
-    /// Provisional uncommitted tree IDs created by this transaction and held in
-    /// [`Versioned::provisional`] until commit (discarded on rollback/abort/drop with 0 leaked IDs).
-    provisional_made: Vec<u64>,
-    /// Weak reference to [`Versioned::provisional`] so [`Txn::drop`] always releases provisional
-    /// tree IDs even if dropped without explicit `abort()`.
-    provisional_owner: Option<Weak<ProvisionalTrees>>,
+    /// Cold DDL and header-delta state allocated lazily only on header/DDL transactions (`None`
+    /// for steady-state OLTP DML, keeping `Txn` compact in L1 cache).
+    cold_ddl: Option<Box<TxnDdlState>>,
     /// Canonical transaction ledger (`docs/design/engine.md §16.1, §16.4`):
     /// `charged == redo.charged + changed_cap_charged + sum(changed[i].1.capacity())`.
     charged: u64,
@@ -2941,6 +2922,15 @@ pub struct Txn {
     /// Shared page recycler attached only when staging a fresh tree build (zero `Arc` churn on
     /// regular transactions).
     page_free_list: Option<Arc<PageFreeList>>,
+}
+
+/// Cold DDL and header-delta buffers boxed lazily behind [`Txn::cold_ddl`].
+#[derive(Default)]
+struct TxnDdlState {
+    header_deltas: SmallVec<[(HeaderDelta, Ts); 2]>,
+    pending_ddl: Vec<PendingDdl>,
+    provisional_made: Vec<u64>,
+    provisional_owner: Option<Weak<ProvisionalTrees>>,
 }
 
 /// One transactional DDL operation buffered on [`Txn`] until atomic commit (`§1.2`).
@@ -4294,8 +4284,10 @@ impl Txn {
         !self.changed.is_empty()
             || !self.redo.is_empty()
             || !self.staged_fresh.is_empty()
-            || !self.header_deltas.is_empty()
-            || !self.pending_ddl.is_empty()
+            || self
+                .cold_ddl
+                .as_deref()
+                .is_some_and(|d| !d.header_deltas.is_empty() || !d.pending_ddl.is_empty())
             || self.arena.as_ref().is_some_and(|a| !a.writes().is_empty())
     }
 
@@ -4303,7 +4295,12 @@ impl Txn {
     /// staged DDL, provisional trees, or escrow reservations.
     #[inline]
     pub(super) fn has_uncommitted_mutations(&self) -> bool {
-        self.wrote() || !self.escrow.is_empty() || !self.provisional_made.is_empty()
+        self.wrote()
+            || !self.escrow.is_empty()
+            || self
+                .cold_ddl
+                .as_deref()
+                .is_some_and(|d| !d.provisional_made.is_empty())
     }
 
     #[inline]
@@ -4644,7 +4641,8 @@ impl Txn {
         if self.header_base.is_none() {
             self.header_base = Some(snap_start);
         }
-        self.header_deltas
+        self.cold_ddl_mut()
+            .header_deltas
             .push((HeaderDelta::from_full(meta), snap_start));
         self.mark_writing();
         Ok(())
@@ -4665,22 +4663,33 @@ impl Txn {
         if self.header_base.is_none() && delta.content_mask() != 0 {
             self.header_base = Some(snap_start);
         }
-        self.header_deltas.push((delta, snap_start));
+        self.cold_ddl_mut().header_deltas.push((delta, snap_start));
         self.mark_writing();
+    }
+
+    #[inline]
+    fn cold_ddl_mut(&mut self) -> &mut TxnDdlState {
+        self.cold_ddl
+            .get_or_insert_with(|| Box::new(TxnDdlState::default()))
     }
 
     /// True iff this transaction staged any full or per-field header update.
     #[inline]
     #[must_use]
     pub fn has_header_updates(&self) -> bool {
-        !self.header_deltas.is_empty() || self.latest_header().is_some()
+        self.cold_ddl
+            .as_deref()
+            .is_some_and(|d| !d.header_deltas.is_empty())
+            || self.latest_header().is_some()
     }
 
     /// Per-field header deltas buffered in this transaction in mutation order.
     #[inline]
     #[must_use]
     pub fn header_deltas(&self) -> &[(HeaderDelta, Ts)] {
-        &self.header_deltas
+        self.cold_ddl
+            .as_deref()
+            .map_or(&[], |d| d.header_deltas.as_slice())
     }
 
     /// Effective header combining `committed_base`, any buffered deltas in this transaction, and
@@ -4688,7 +4697,7 @@ impl Txn {
     #[must_use]
     pub fn effective_header(&self, committed_base: HeaderMetadata) -> HeaderMetadata {
         let mut eff = committed_base;
-        for (delta, _) in &self.header_deltas {
+        for (delta, _) in self.header_deltas() {
             eff = delta.apply_to(eff);
         }
         eff.with_monotonic_oid(self.pg_next_oid_high_water())
@@ -4700,7 +4709,7 @@ impl Txn {
     #[must_use]
     pub fn effective_schema_cookie(&self, committed_cookie: u32) -> u32 {
         let mut cookie = committed_cookie;
-        for (delta, _) in &self.header_deltas {
+        for (delta, _) in self.header_deltas() {
             if (delta.mask & HeaderDelta::BIT_SCHEMA_COOKIE) != 0 {
                 cookie = delta.values.schema_cookie;
             }
@@ -4712,61 +4721,70 @@ impl Txn {
     #[inline]
     #[must_use]
     pub fn has_ddl(&self) -> bool {
-        !self.pending_ddl.is_empty()
+        self.cold_ddl
+            .as_deref()
+            .is_some_and(|d| !d.pending_ddl.is_empty())
     }
 
     /// Buffered transactional DDL operations in staging order.
     #[inline]
     #[must_use]
     pub fn pending_ddl(&self) -> &[PendingDdl] {
-        &self.pending_ddl
+        self.cold_ddl
+            .as_deref()
+            .map_or(&[], |d| d.pending_ddl.as_slice())
     }
 
     /// Provisional uncommitted tree IDs created inside this transaction.
     #[inline]
     #[must_use]
     pub fn provisional_made(&self) -> &[u64] {
-        &self.provisional_made
+        self.cold_ddl
+            .as_deref()
+            .map_or(&[], |d| d.provisional_made.as_slice())
     }
 
-    /// Records this transaction as an active writer once in its thread-local `Clock::open_writers`
-    /// shard so explicit blocking checkpoints observe uncommitted writes without shared contention.
+    /// Records this transaction as an active writer once on its L1-exclusive `WorkerSlot` so
+    /// blocking checkpoints and `DurableFlusher` observe active writers with zero RMWs.
     #[inline]
     pub(super) fn mark_writing(&mut self) {
-        if self.open_writer_shard.is_some() {
+        if self.is_writing || self.slot_released {
             return;
         }
-        if let Some(ref shards) = self.open_writers {
-            let idx = thread_stripe_index(shards.len());
-            if let Some(shard) = shards.get(idx) {
-                shard.fetch_add(1, Ordering::AcqRel);
-                self.open_writer_shard = Some(idx);
-            }
+        if let Some(ref snap_workers) = self.snap_workers {
+            snap_workers.set_slot_writing_gen(self.snap_slot, 1);
+            self.is_writing = true;
         }
     }
 
-    /// Releases this transaction's active-writer count in `Clock::open_writers`, if held.
+    /// Clears this transaction's active-writer marker on its `WorkerSlot`, if still held.
     #[inline]
     pub(super) fn clear_writing(&mut self) {
-        if let Some(idx) = self.open_writer_shard.take() {
-            if let Some(ref shards) = self.open_writers {
-                if let Some(shard) = shards.get(idx) {
-                    shard.fetch_sub(1, Ordering::AcqRel);
-                }
+        if !self.is_writing {
+            return;
+        }
+        self.is_writing = false;
+        if !self.slot_released {
+            if let Some(ref snap_workers) = self.snap_workers {
+                snap_workers.set_slot_writing_gen(self.snap_slot, 0);
             }
         }
     }
 
     /// Buffers a transactional `Op::Dropped { tree }` inside this transaction (no eager redo).
     pub fn stage_drop_tree(&mut self, tree: u64) {
-        self.pending_ddl.push(PendingDdl::Dropped { tree });
+        self.cold_ddl_mut()
+            .pending_ddl
+            .push(PendingDdl::Dropped { tree });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.mark_writing();
     }
 
     /// Buffers a transactional `Op::Ordered { tree, order }` inside this transaction (no eager redo).
     pub fn stage_order_tree(&mut self, tree: u64, order: Vec<u8>) {
-        self.pending_ddl.push(PendingDdl::Ordered { tree, order });
+        self.cold_ddl_mut()
+            .pending_ddl
+            .push(PendingDdl::Ordered { tree, order });
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.mark_writing();
     }
@@ -4934,9 +4952,9 @@ impl Txn {
             rowid_marks,
             escrow_len: self.escrow.len(),
             staged_fresh_len: self.staged_fresh.len(),
-            header_deltas_len: self.header_deltas.len(),
-            pending_ddl_len: self.pending_ddl.len(),
-            provisional_made_len: self.provisional_made.len(),
+            header_deltas_len: self.header_deltas().len(),
+            pending_ddl_len: self.pending_ddl().len(),
+            provisional_made_len: self.provisional_made().len(),
         }
     }
 
@@ -5361,9 +5379,11 @@ impl Txn {
         self.arena.is_some()
             && self.credit_lease.is_some()
             && self.budget.is_some()
-            && self.header_deltas.is_empty()
-            && self.pending_ddl.is_empty()
-            && self.provisional_made.is_empty()
+            && self.cold_ddl.as_deref().is_none_or(|d| {
+                d.header_deltas.is_empty()
+                    && d.pending_ddl.is_empty()
+                    && d.provisional_made.is_empty()
+            })
     }
 
     /// Returns `true` when this finalized transaction is ready for [`Clock::rebegin_in_place`].
@@ -5380,9 +5400,7 @@ impl Txn {
         recycle: ScratchRecycle,
         scratch_out: Option<&mut Option<TxnScratch>>,
     ) {
-        self.header_deltas.clear();
-        self.pending_ddl.clear();
-        self.provisional_made.clear();
+        self.cold_ddl = None;
         if self.escrow.is_empty() {
             self.escrow_state = None;
             if self.escrow.spilled() {
@@ -5789,7 +5807,6 @@ impl Txn {
             };
 
             let snap_workers = self.snap_workers.take();
-            let open_writers = self.open_writers.take();
             let statuses = self.statuses.take();
             let tx_next = std::mem::take(&mut self.tx_next);
             let tx_end = std::mem::take(&mut self.tx_end);
@@ -5812,7 +5829,6 @@ impl Txn {
             *out = Some(TxnScratch {
                 budget: Some(budget),
                 snap_workers,
-                open_writers,
                 statuses,
                 tx_next,
                 tx_end,
@@ -5902,14 +5918,14 @@ impl Txn {
 
 impl Drop for Txn {
     fn drop(&mut self) {
-        if !self.provisional_made.is_empty() {
-            if let Some(owner) = self.provisional_owner.as_ref().and_then(Weak::upgrade) {
-                owner.discard(self.id, &self.provisional_made);
+        if let Some(mut ddl) = self.cold_ddl.take() {
+            if !ddl.provisional_made.is_empty() {
+                if let Some(owner) = ddl.provisional_owner.as_ref().and_then(Weak::upgrade) {
+                    owner.discard(self.id, &ddl.provisional_made);
+                }
+                ddl.provisional_made.clear();
             }
-            self.provisional_made.clear();
         }
-        self.pending_ddl.clear();
-        self.header_deltas.clear();
         self.discard_staged_fresh_from(0);
         if let Err(error) = self.release_escrow_from(0) {
             tracing::error!(
@@ -6080,9 +6096,6 @@ impl Clock {
         let writing_shards: Box<[WritingShard]> = (0..contention_shard_count())
             .map(|_| CachePadded(Mutex::new(FxHashMap::default())))
             .collect();
-        let open_writers: Arc<[CachePadded<AtomicUsize>]> = (0..contention_shard_count())
-            .map(|_| CachePadded(AtomicUsize::new(0)))
-            .collect();
         let par_lane_count = contention_shard_count();
         let par_lanes: Box<[ParEpochLane]> =
             (0..par_lane_count).map(|_| ParEpochLane::new()).collect();
@@ -6123,7 +6136,6 @@ impl Clock {
                 max_workers,
             )),
             writing_shards,
-            open_writers,
             writing_idle: Mutex::new(WritingIdle::default()),
             writing_idle_waiters: AtomicUsize::new(0),
             waits: Mutex::new(Waits::default()),
@@ -6682,14 +6694,7 @@ impl Clock {
         {
             txn.snap_workers = Some(Arc::clone(&self.snap_workers));
         }
-        txn.clear_writing();
-        if !txn
-            .open_writers
-            .as_ref()
-            .is_some_and(|w| Arc::ptr_eq(w, &self.open_writers))
-        {
-            txn.open_writers = Some(Arc::clone(&self.open_writers));
-        }
+        debug_assert!(!txn.is_writing);
 
         txn.id = TX | n;
         txn.start = start;
@@ -6702,6 +6707,7 @@ impl Clock {
         txn.tx_end = tx_end;
         txn.finalized = false;
         txn.slot_released = false;
+        txn.is_writing = false;
         txn.overflow = overflow;
         txn.started_at = if self.hot_keys.get().is_some() {
             Some(Instant::now())
@@ -6712,9 +6718,7 @@ impl Clock {
         txn.writing_shard = 0;
         txn.pg_next_oid_high_water = 0;
         txn.header_base = None;
-        txn.header_deltas.clear();
-        txn.pending_ddl.clear();
-        txn.provisional_made.clear();
+        txn.cold_ddl = None;
         txn.charged = txn.redo.charged.saturating_add(txn.changed_cap_charged);
         txn.head_bytes_charged = 0;
         txn.rules = Rules::default();
@@ -6842,7 +6846,6 @@ impl Clock {
         let (
             parts_budget,
             parts_snap_workers,
-            parts_open_writers,
             parts_statuses,
             credit_lease,
             arena,
@@ -6886,13 +6889,9 @@ impl Clock {
                 let reused_workers = parts
                     .snap_workers
                     .filter(|w| Arc::ptr_eq(w, &self.snap_workers));
-                let reused_open_writers = parts
-                    .open_writers
-                    .filter(|w| Arc::ptr_eq(w, &self.open_writers));
                 (
                     parts.budget,
                     reused_workers,
-                    reused_open_writers,
                     reused_statuses,
                     parts.lease,
                     parts.arena,
@@ -6921,7 +6920,6 @@ impl Clock {
                 tx_next = 0;
                 tx_end = 0;
                 (
-                    None,
                     None,
                     None,
                     None,
@@ -6968,15 +6966,12 @@ impl Clock {
             snap_workers: Some(
                 parts_snap_workers.unwrap_or_else(|| Arc::clone(&self.snap_workers)),
             ),
-            open_writers: Some(
-                parts_open_writers.unwrap_or_else(|| Arc::clone(&self.open_writers)),
-            ),
-            open_writer_shard: None,
             statuses: Some(parts_statuses.unwrap_or_else(|| Arc::clone(&self.statuses))),
             tx_next,
             tx_end,
             finalized: false,
             slot_released: false,
+            is_writing: false,
             overflow,
             changed,
             changed_cap_charged,
@@ -7000,10 +6995,7 @@ impl Clock {
             arena,
             pg_next_oid_high_water: 0,
             header_base: None,
-            header_deltas: SmallVec::new(),
-            pending_ddl: Vec::new(),
-            provisional_made: Vec::new(),
-            provisional_owner: None,
+            cold_ddl: None,
             charged,
             head_bytes_charged: 0,
             read_bytes,
@@ -7594,8 +7586,10 @@ impl Clock {
         if !txn.slot_released {
             self.snap_workers.release_txn_slot(txn.snap_slot);
             txn.slot_released = true;
+            txn.is_writing = false;
+        } else {
+            txn.clear_writing();
         }
-        txn.clear_writing();
         // After its commit is published: one who finds it no longer writing finds its commit.
         if !txn.trees.is_empty() {
             if let Some(shard) = self.writing_shards.get(txn.writing_shard) {
@@ -7680,9 +7674,7 @@ impl Clock {
     /// updates, staged DDL, or escrow reservations).
     #[must_use]
     pub fn has_open_writers(&self) -> bool {
-        self.open_writers
-            .iter()
-            .any(|shard| shard.load(Ordering::Acquire) > 0)
+        self.snap_workers.has_active_writers()
     }
 
     /// Removes idle writer tracking state for a dropped tree so `writing_shards` stays bounded by
@@ -10499,6 +10491,9 @@ impl VTree {
                 if pruned_bytes > 0 {
                     txn.release_credit(pruned_bytes);
                 }
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
                 return Err(e);
             }
         }
@@ -10508,6 +10503,9 @@ impl VTree {
             Err(e) => {
                 txn.head_bytes_charged = txn.head_bytes_charged.saturating_sub(head_bytes);
                 txn.release_credit(head_bytes);
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
                 return Err(e);
             }
         };
@@ -10530,6 +10528,22 @@ impl VTree {
     /// `txn` saw it before: borrowed from the leaf, or owned when a dropped writer's version
     /// covers it there and its undo record keeps it.
     fn take<'c>(
+        &self,
+        clock: &Clock,
+        txn: &mut Txn,
+        row: (&[u8], Option<Cell<'c>>, Option<bool>),
+        shard: &HeadShard,
+        heads: &mut FxHashMap<ReadKey, Head>,
+    ) -> Result<Option<Cow<'c, [u8]>>> {
+        let res = self.take_inner(clock, txn, row, shard, heads);
+        if res.is_err() && !txn.has_uncommitted_mutations() {
+            txn.clear_writing();
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn take_inner<'c>(
         &self,
         clock: &Clock,
         txn: &mut Txn,
@@ -13190,9 +13204,10 @@ impl Versioned {
                 let vt = Arc::new(VTree::new(candidate, Tree::create(&self.pool, cmp)?));
                 slot.insert((txn.id, vt));
                 self.provisional.has_any.store(true, Ordering::Release);
-                txn.provisional_made.push(candidate);
-                txn.pending_ddl.push(PendingDdl::Made { tree: candidate });
-                txn.provisional_owner = Some(Arc::downgrade(&self.provisional));
+                let ddl = txn.cold_ddl_mut();
+                ddl.provisional_made.push(candidate);
+                ddl.pending_ddl.push(PendingDdl::Made { tree: candidate });
+                ddl.provisional_owner = Some(Arc::downgrade(&self.provisional));
                 txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
                 txn.mark_writing();
                 return Ok(candidate);
@@ -13442,7 +13457,7 @@ impl Versioned {
         after: Option<i64>,
     ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
         let txn_id = txn.id;
-        let is_provisional = txn.provisional_made.contains(&tree_id);
+        let is_provisional = txn.provisional_made().contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             let needs_provisional_seed = if vt.rowid_is_initialized() {
@@ -13505,7 +13520,7 @@ impl Versioned {
         count: i64,
     ) -> Result<RowidTryAlloc<i64>> {
         let txn_id = txn.id;
-        let is_provisional = txn.provisional_made.contains(&tree_id);
+        let is_provisional = txn.provisional_made().contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
@@ -17207,12 +17222,12 @@ impl Versioned {
         let escrow_released = txn.release_escrow_from(0);
         let aborted = self.clock.set_aborted(txn, left);
         let rowid_rewound = self.rewind_and_leave_rowid_trees(&mut txn.rowid_trees);
-        if !txn.provisional_made.is_empty() {
-            let discarded = std::mem::take(&mut txn.provisional_made);
-            self.discard_provisional_trees(txn.id, &discarded);
+        if let Some(mut ddl) = txn.cold_ddl.take() {
+            if !ddl.provisional_made.is_empty() {
+                let discarded = std::mem::take(&mut ddl.provisional_made);
+                self.discard_provisional_trees(txn.id, &discarded);
+            }
         }
-        txn.pending_ddl.clear();
-        txn.header_deltas.clear();
         let mut scratch = None;
         let out = if matches!(recycle, ScratchRecycle::Extract) {
             Some(&mut scratch)
@@ -17250,9 +17265,9 @@ impl Versioned {
             || sp.rowid_trees_len > txn.rowid_trees.len()
             || sp.escrow_len > txn.escrow.len()
             || sp.staged_fresh_len > txn.staged_fresh.len()
-            || sp.header_deltas_len > txn.header_deltas.len()
-            || sp.pending_ddl_len > txn.pending_ddl.len()
-            || sp.provisional_made_len > txn.provisional_made.len()
+            || sp.header_deltas_len > txn.header_deltas().len()
+            || sp.pending_ddl_len > txn.pending_ddl().len()
+            || sp.provisional_made_len > txn.provisional_made().len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -17301,11 +17316,13 @@ impl Versioned {
                 }
             }
         }
-        txn.header_deltas.truncate(sp.header_deltas_len);
-        if txn.header_deltas.is_empty() && txn.latest_header().is_none() {
+        if let Some(ddl) = txn.cold_ddl.as_deref_mut() {
+            ddl.header_deltas.truncate(sp.header_deltas_len);
+        }
+        if txn.header_deltas().is_empty() && txn.latest_header().is_none() {
             txn.header_base = None;
         } else if let Some((_, first_ts)) = txn
-            .header_deltas
+            .header_deltas()
             .iter()
             .find(|(d, _)| d.content_mask() != 0)
         {
@@ -17474,12 +17491,29 @@ impl Versioned {
         }
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
         self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
-        txn.pending_ddl.truncate(sp.pending_ddl_len);
-        if sp.provisional_made_len < txn.provisional_made.len() {
-            let discarded: Vec<u64> = txn
-                .provisional_made
-                .drain(sp.provisional_made_len..)
-                .collect();
+        let discarded_provisional: Option<Vec<u64>> = if let Some(ddl) = txn.cold_ddl.as_deref_mut()
+        {
+            ddl.pending_ddl.truncate(sp.pending_ddl_len);
+            let discarded = if sp.provisional_made_len < ddl.provisional_made.len() {
+                Some(
+                    ddl.provisional_made
+                        .drain(sp.provisional_made_len..)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            if ddl.header_deltas.is_empty()
+                && ddl.pending_ddl.is_empty()
+                && ddl.provisional_made.is_empty()
+            {
+                txn.cold_ddl = None;
+            }
+            discarded
+        } else {
+            None
+        };
+        if let Some(discarded) = discarded_provisional {
             self.discard_provisional_trees(txn.id, &discarded);
         }
 
@@ -24605,5 +24639,133 @@ mod kept_write_sets {
         }
         let mut d = Descender::new();
         v.abort(txn, &mut d).unwrap();
+    }
+
+    /// S1a perf fix: boxing cold DDL/header buffers keeps `Txn::cold_ddl` `None` across pure DML,
+    /// shrinks `size_of::<Txn>()` by >100 bytes, tracks active writers wait-free on `WorkerSlot::writing_gen`,
+    /// and preserves full DDL/header/provisional-tree commit, savepoint-rollback, abort, and drop parity.
+    #[test]
+    fn s1a_perf_fix_txn_cold_ddl_layout_writing_gen_and_ddl_parity() {
+        let txn_bytes = size_of::<Txn>();
+        let cold_ddl_bytes = size_of::<TxnDdlState>();
+        assert!(
+            cold_ddl_bytes >= 160,
+            "TxnDdlState ({cold_ddl_bytes} B) must hold the cold DDL/header buffers"
+        );
+        // Tight regression guard: pre-boxing `Txn` was 1,720 B; boxing `TxnDdlState` (192 B -> 8 B)
+        // and replacing `open_writers`/`open_writer_shard` with `is_writing` shrinks `Txn` to 1,512 B.
+        assert!(
+            txn_bytes <= 1536,
+            "Txn grew past boxed-DDL ceiling: {txn_bytes} B (TxnDdlState={cold_ddl_bytes} B)"
+        );
+
+        let v = Versioned::new(64, 1, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        let tree0 = v.tree(0).unwrap();
+        let mut d = Descender::new();
+
+        // 1. Pure DML transaction keeps `cold_ddl == None` and toggles `WorkerSlot::writing_gen`.
+        assert!(!v.clock.has_open_writers());
+        let mut txn = v.clock.begin().unwrap();
+        assert!(txn.cold_ddl.is_none());
+        assert!(!txn.is_writing);
+        assert!(!v.clock.has_open_writers());
+
+        let sp0 = txn.savepoint();
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut txn, b"k1", b"v1")
+            .unwrap();
+        assert!(txn.cold_ddl.is_none());
+        assert!(txn.is_writing);
+        assert!(v.clock.has_open_writers());
+        assert_eq!(
+            v.clock
+                .snap_workers
+                .slot(txn.snap_slot)
+                .map(super::super::epoch_slots::WorkerSlot::writing_gen),
+            Some(1)
+        );
+
+        // Rolling back to empty clears `writing_gen` while keeping `cold_ddl == None`.
+        v.rollback_to(&mut txn, sp0, &mut d).unwrap();
+        assert!(txn.cold_ddl.is_none());
+        assert!(!txn.is_writing);
+        assert!(!v.clock.has_open_writers());
+
+        // Re-writing marks active again; committing clears `writing_gen` and releases the slot.
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut txn, b"k1", b"v2")
+            .unwrap();
+        assert!(txn.cold_ddl.is_none());
+        assert!(v.clock.has_open_writers());
+        v.commit(txn, &mut d).unwrap();
+        assert!(!v.clock.has_open_writers());
+
+        // 2. Savepoint rollback of header delta + provisional DDL frees `cold_ddl` back to `None`
+        //    and cleans up provisional trees cleanly.
+        let mut ddl_txn = v.clock.begin().unwrap();
+        assert!(ddl_txn.cold_ddl.is_none());
+        let sp_ddl = ddl_txn.savepoint();
+        ddl_txn.set_header_delta(HeaderDelta::user_version(42));
+        let prov_id = v
+            .make_provisional_tree(&mut ddl_txn, Box::new(|a: &[u8], b: &[u8]| a.cmp(b)), 64)
+            .unwrap();
+        ddl_txn.stage_order_tree(prov_id, vec![1, 2, 3]);
+        assert!(ddl_txn.cold_ddl.is_some());
+        assert!(ddl_txn.has_header_updates());
+        assert!(ddl_txn.has_ddl());
+        assert_eq!(ddl_txn.provisional_made(), &[prov_id]);
+        assert!(v.clock.has_open_writers());
+
+        v.rollback_to(&mut ddl_txn, sp_ddl, &mut d).unwrap();
+        assert!(
+            ddl_txn.cold_ddl.is_none(),
+            "savepoint rollback emptying DDL/header buffers must release cold_ddl box"
+        );
+        assert!(!ddl_txn.has_header_updates());
+        assert!(!ddl_txn.has_ddl());
+        assert!(ddl_txn.provisional_made().is_empty());
+        assert!(!v.clock.has_open_writers());
+        v.abort(ddl_txn, &mut d).unwrap();
+        assert!(!v.clock.has_open_writers());
+
+        // 3. Dropping a transaction with an uncommitted provisional tree without explicit `abort()`
+        //    discards the provisional tree via `provisional_owner` and clears `has_open_writers()`.
+        let prov_dropped_id = {
+            let mut drop_txn = v.clock.begin().unwrap();
+            let id = v
+                .make_provisional_tree(&mut drop_txn, Box::new(|a: &[u8], b: &[u8]| a.cmp(b)), 64)
+                .unwrap();
+            assert!(drop_txn.cold_ddl.is_some());
+            assert!(v.clock.has_open_writers());
+            id
+        };
+        assert!(!v.clock.has_open_writers());
+        // The dropped provisional tree ID must be immediately reusable by the next transaction.
+        let mut reuse_txn = v.clock.begin().unwrap();
+        let reused_id = v
+            .make_provisional_tree(&mut reuse_txn, Box::new(|a: &[u8], b: &[u8]| a.cmp(b)), 64)
+            .unwrap();
+        assert_eq!(reused_id, prov_dropped_id);
+        v.abort(reuse_txn, &mut d).unwrap();
+        assert!(!v.clock.has_open_writers());
+
+        // 4. A fresh transaction refused with `RowTaken` before recording any mutation must not
+        //    leave `writing_gen` set on its worker slot.
+        let mut holder = v.clock.begin().unwrap();
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut holder, b"rk", b"v1")
+            .unwrap();
+        let mut contender = v.clock.begin().unwrap();
+        let refused = tree0.put(&v.pool, &mut d, &v.clock, &mut contender, b"rk", b"v2");
+        assert!(refused.is_err(), "contender must fail with RowTaken");
+        v.abort(holder, &mut d).unwrap();
+        assert!(!contender.wrote());
+        assert!(!contender.is_writing);
+        assert!(
+            !v.clock.has_open_writers(),
+            "RowTaken on a fresh Txn must not leave writing_gen set"
+        );
+        v.abort(contender, &mut d).unwrap();
+        assert!(!v.clock.has_open_writers());
     }
 }

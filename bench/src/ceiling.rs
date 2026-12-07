@@ -620,7 +620,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("sync schema: {e}"))?;
     drop(setup);
 
-    let flushes_before = storage.durable_flusher_stats().flushes;
+    let stats_before = storage.durable_flusher_stats();
     let redo_before = storage.log_counters();
 
     let stop = Arc::new(Stop::default());
@@ -672,7 +672,14 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
             let mut local_checksum = 0u64;
             let mut local_max_pending = 0u64;
             let mut pending: VecDeque<PendingAck> = VecDeque::new();
-            let mut window = ack_window(storage.durable_flusher_stats());
+            let delta_stats = |now: DurableFlusherStats| DurableFlusherStats {
+                flushes: now.flushes.saturating_sub(stats_before.flushes),
+                flush_us: now.flush_us.saturating_sub(stats_before.flush_us),
+                commits_flushed: now
+                    .commits_flushed
+                    .saturating_sub(stats_before.commits_flushed),
+            };
+            let mut window = ack_window(delta_stats(storage.durable_flusher_stats()));
             let mut hist = Hist::new();
             let sample_mask = 63u64;
             let mut submitted_count = 0u64;
@@ -750,7 +757,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
                     local_max_pending = qlen;
                 }
                 if pending.len() >= window {
-                    window = ack_window(storage.durable_flusher_stats());
+                    window = ack_window(delta_stats(storage.durable_flusher_stats()));
                 }
                 if let Some(oldest) = pending.front().filter(|_| pending.len() >= window) {
                     let oldest = oldest.commit_ts;
@@ -829,7 +836,7 @@ fn run_point_writes(opts: &Opts) -> anyhow::Result<()> {
     }
 
     let flushes_after = storage.durable_flusher_stats().flushes;
-    let flush_count = flushes_after.saturating_sub(flushes_before);
+    let flush_count = flushes_after.saturating_sub(stats_before.flushes);
     let redo_after = storage.log_counters();
     let redo_flushes = redo_after.flushes.saturating_sub(redo_before.flushes);
     let redo_records = redo_after.records.saturating_sub(redo_before.records);

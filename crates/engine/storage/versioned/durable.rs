@@ -1581,6 +1581,14 @@ impl DurableFlusher {
             };
             let errored = self.has_error.load(Ordering::Acquire);
             if !errored && self.owes_flush(&db) {
+                // On a speculative non-waiter kick (e.g. pipelined deferred writes before their
+                // ack window fills), yield one scheduler quantum so an active writer publishing
+                // its next commit can coalesce into this flush without pinning the pipeline to
+                // 1 commit/flush. Bounded to a single yield (zero sleeps, zero retry count, zero
+                // WorkerTable scan on the flusher hot path, and bypassed whenever a waiter exists).
+                if !self.has_waiters() {
+                    std::thread::yield_now();
+                }
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
                 let records_before = db.redo.counters().records;
@@ -4458,9 +4466,9 @@ impl Database {
         self.commit_inner_opt(txn, d, None, durable, true, Some(with))
     }
 
-    /// [`Database::commit_with_routed_returning_scratch`] with an optional pager-header `with`
-    /// callback: passing `None` lets normal row commits coalesce through the built-in flat
-    /// combiner inside [`Versioned::commit_logged_inner`].
+    /// [`Database::commit_with_routed_returning_scratch`] with an optional pre-publish `with`
+    /// hook: passing `None` lets normal row commits coalesce through the built-in flat combiner
+    /// inside [`Versioned::commit_logged_inner`].
     pub(crate) fn commit_opt_with_routed_returning_scratch(
         &self,
         mut txn: Txn,

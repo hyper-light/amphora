@@ -417,19 +417,12 @@ pub struct Pool {
     disk: Option<Arc<dyn Disk>>,
     /// Pages handed out: page numbers `1..=allocated`.
     allocated: CachePadded<AtomicU64>,
-    /// Highest `allocated` already persisted in a checkpoint or open header: tail rewind of
-    /// discarded uncommitted pages never shrinks `allocated` below this floor.
-    checkpoint_allocated: AtomicU64,
-    /// Reclaimed page numbers from discarded uncommitted provisional trees awaiting reuse.
-    free_pages: Mutex<Vec<u64>>,
-    /// Lock-free mirror of `free_pages.len()` so steady-state `Pool::allocate` avoids locking.
-    free_page_count: AtomicUsize,
-    /// Uncommitted pages discarded while a checkpoint `copy_owed` pass was active (`copying != 0`),
-    /// drained once `copy_owed` clears `copying`.
-    deferred_free_pages: Mutex<Vec<u64>>,
+    /// Lock-free mirror of `free_pages.len()` padded onto its own cache line so steady-state
+    /// `Pool::allocate` avoids both locking and false sharing with `allocated` / `epoch`.
+    free_page_count: CachePadded<AtomicUsize>,
     /// The epoch writes fall in now: moved on only by a checkpoint's pause, when no page is
-    /// written.
-    epoch: AtomicU64,
+    /// written; isolated onto its own cache line so hot reads never false-share with mutated atomics.
+    epoch: CachePadded<AtomicU64>,
     /// The epoch a checkpoint is copying (0: none).
     copying: AtomicU64,
     /// The first epoch whose writes no checkpoint has put in the data file yet: a checkpoint
@@ -437,6 +430,14 @@ pub struct Pool {
     /// pages reached the file leaves them to the next ([`Pool::copy_owed`]). Moved on by
     /// [`Pool::settle`].
     settled: AtomicU64,
+    /// Highest `allocated` already persisted in a checkpoint or open header: tail rewind of
+    /// discarded uncommitted pages never shrinks `allocated` below this floor.
+    checkpoint_allocated: AtomicU64,
+    /// Reclaimed page numbers from discarded uncommitted provisional trees awaiting reuse.
+    free_pages: Mutex<Vec<u64>>,
+    /// Uncommitted pages discarded while a checkpoint `copy_owed` pass was active (`copying != 0`),
+    /// drained once `copy_owed` clears `copying`.
+    deferred_free_pages: Mutex<Vec<u64>>,
     /// The newest epoch in which any page was allocated or written (0: none since open).
     dirty_epoch: CachePadded<AtomicU64>,
     /// The pages' bytes at the pause of the checkpoint copying now, kept by the first write after
@@ -1232,13 +1233,13 @@ impl Pool {
             slots: Slots::new(),
             disk,
             allocated: CachePadded(AtomicU64::new(0)),
-            checkpoint_allocated: AtomicU64::new(0),
-            free_pages: Mutex::new(Vec::new()),
-            free_page_count: AtomicUsize::new(0),
-            deferred_free_pages: Mutex::new(Vec::new()),
-            epoch: AtomicU64::new(1),
+            free_page_count: CachePadded(AtomicUsize::new(0)),
+            epoch: CachePadded(AtomicU64::new(1)),
             copying: AtomicU64::new(0),
             settled: AtomicU64::new(1),
+            checkpoint_allocated: AtomicU64::new(0),
+            free_pages: Mutex::new(Vec::new()),
+            deferred_free_pages: Mutex::new(Vec::new()),
             dirty_epoch: CachePadded(AtomicU64::new(0)),
             kept,
             kept_mask,
@@ -1383,7 +1384,9 @@ impl Pool {
     /// holds a page; each failed exchange means another caller took a page, so the loop ends
     /// within the capacity.
     pub fn allocate(&self) -> Result<u64> {
-        if self.free_page_count.load(Ordering::Acquire) > 0 {
+        // Advisory Relaxed zero check avoids an Acquire barrier on every steady-state allocation;
+        // the `free_pages` mutex on the non-zero path supplies full Acquire/Release synchronization.
+        if self.free_page_count.load(Ordering::Relaxed) != 0 {
             let popped = {
                 let mut free = self.free_pages.lock();
                 let page = free.pop();

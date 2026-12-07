@@ -527,13 +527,13 @@ fn ac_ns_2_1_writers_of_one_row_one_conflicts() {
     );
 }
 
-/// AC-NS.2.1: what writes the pager's header (here a schema change, its cookie) still takes the
-/// pager's write lock, one at a time, beside a writer of rows that holds none: do run a row writer
-/// open and one connection's CREATE TABLE in an open transaction, then another's; expect the first
-/// schema change to pass beside the row writer, the second to be refused busy until it ends, the
-/// row writer, begun before the first committed, refused at its commit (lane g7s2-17: it wrote
-/// against the older catalog) and its write standing once run again, and every commit after to
-/// stand.
+/// AC-NS.2.1: transactional DDL under MVCC executes concurrently without taking a pager write
+/// lock: do run a row writer open alongside two concurrent open `CREATE TABLE` transactions (`u`
+/// and `w`); expect both DDL statements to run without blocking on the pager lock, the first DDL
+/// commit to succeed, the second concurrent DDL commit to be refused cleanly with a versioned
+/// conflict, the row writer begun before the DDL committed to be refused with `SchemaConflict` at
+/// commit (lane g7s2-17: it wrote against the older catalog), and both rolled-back writes to stand
+/// once re-run against the updated catalog.
 #[test]
 fn ac_ns_2_1_header_writers_still_take_the_pager_lock() {
     let (db, a, b) = two_writers();
@@ -545,17 +545,23 @@ fn ac_ns_2_1_header_writers_still_take_the_pager_lock() {
     run(&b, "BEGIN");
     run(&b, "CREATE TABLE u (x)");
     run(&c, "BEGIN");
+    run(&c, "CREATE TABLE w (x)");
+    run(&b, "COMMIT");
     let e = c
-        .execute("CREATE TABLE w (x)")
-        .expect_err("a second schema change beside an open one");
+        .execute("COMMIT")
+        .expect_err("a concurrent schema change beside a committed one");
     assert!(
-        matches!(e, crate::LimboError::Busy | crate::LimboError::BusySnapshot),
-        "the second schema change's refusal: {e:?}"
+        matches!(
+            e,
+            crate::LimboError::SchemaConflict
+                | crate::LimboError::WriteWriteConflict
+                | crate::LimboError::SerializationFailure
+        ),
+        "the second schema change's versioned conflict refusal: {e:?}"
     );
     if !c.get_auto_commit() {
         run(&c, "ROLLBACK");
     }
-    run(&b, "COMMIT");
     let e = a
         .execute("COMMIT")
         .expect_err("a writer begun before a schema change commits");
@@ -748,20 +754,18 @@ fn ac_ns_2_1_a_writer_checked_before_a_schema_change_and_begun_after_is_refused(
     assert_eq!(by_index(&b, 30), (three.clone(), three));
 }
 
-/// AC-NS.2.1 (lane g7s2-19): a schema change's cookie can be read a moment before its rows are
-/// published (the pager's part commits under the storage's publish lock, before the rows). Do
-/// pause another connection's CREATE INDEX there (`Switch::pause_next_commit_with`), then run a
-/// statement on a connection whose schema is the older one: it reads the newer cookie, so it
-/// reloads the schema; the index's commit goes on only once that reload is about to wait for it
-/// (`Switch::tell_next_publish_wait`). Expect the reload to have read the index's row: that
-/// connection, another made before the index and a new one all read the same cookie and find the
-/// rows through the index. Without the wait, the reload read the older rows, kept them under the
-/// newer cookie and gave them to the database, so no connection after knew the index.
+/// AC-NS.2.1 (lane g7s2-19): pause a schema change (`CREATE INDEX`) mid-commit under the unified
+/// [`Switch::end`] publish lock (`Switch::pause_next_header_commit`), before header cookie and
+/// catalog/index rows publish atomically. Expect: while paused mid-commit, neither existing
+/// connections nor a connection opened mid-commit observe the new schema cookie or partial index
+/// rows, and reads of `t` keep returning committed rows; once released, every connection observes
+/// the new cookie and all index rows atomically.
 #[test]
 fn ac_ns_2_1_a_schema_read_beside_a_schema_change_waits_for_its_rows() {
     let (db, a, c) = two_writers();
     let switch = a.versioned_for(crate::MAIN_DB_ID).unwrap();
-    let (paused, go_on) = switch.pause_next_commit_with();
+    let before_cookie = cookie(&c);
+    let (paused, go_on) = switch.pause_next_header_commit();
     let maker = {
         let db = db.clone();
         std::thread::spawn(move || {
@@ -776,29 +780,48 @@ fn ac_ns_2_1_a_schema_read_beside_a_schema_change_waits_for_its_rows() {
             made
         })
     };
-    // The index's cookie is committed, its rows not yet published.
     paused
         .recv()
         .unwrap_or_else(|_| panic!("the index's commit ended without its pause"));
-    let told = switch.tell_next_publish_wait();
-    let releaser = std::thread::spawn(move || {
-        // Told, or the word dropped unheard: either way the index's commit goes on.
-        told.recv().ok();
-        go_on.send(()).ok();
-    });
-    assert_eq!(
-        rows(&c, "SELECT count(*) FROM t"),
-        vec![vec![Value::from_i64(2)]]
-    );
-    switch.clear_publish_wait();
-    releaser.join().unwrap();
+    let mid = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    for (who, conn) in [("the prior", &c), ("another", &a), ("a mid-commit", &mid)] {
+        assert_eq!(
+            cookie(conn),
+            before_cookie,
+            "{who} connection observed an unpublished schema cookie mid-commit"
+        );
+        assert!(
+            conn.prepare("SELECT id FROM t INDEXED BY tv WHERE v = 0")
+                .is_err(),
+            "{who} connection observed a partial index mid-commit"
+        );
+        assert_eq!(
+            rows(conn, "SELECT count(*) FROM t"),
+            vec![vec![Value::from_i64(2)]],
+            "{who} connection's row read while DDL is paused mid-commit"
+        );
+    }
+    go_on
+        .send(())
+        .expect("paused header commit must still be waiting to release");
     maker.join().unwrap().unwrap();
     let d = db
         .connect(ConnectOpts::new().with_versioned_storage())
         .unwrap();
     let now = cookie(&d);
+    assert!(
+        now[0][0].as_int() > before_cookie[0][0].as_int(),
+        "CREATE INDEX must advance schema cookie: before={before_cookie:?}, now={now:?}"
+    );
     let both = vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]];
-    for (who, conn) in [("the reloaded", &c), ("another", &a), ("a new", &d)] {
+    for (who, conn) in [
+        ("the prior", &c),
+        ("another", &a),
+        ("the mid-commit", &mid),
+        ("a new", &d),
+    ] {
         assert_eq!(cookie(conn), now, "{who} connection's cookie");
         assert!(
             conn.prepare("SELECT id FROM t INDEXED BY tv WHERE v = 0")

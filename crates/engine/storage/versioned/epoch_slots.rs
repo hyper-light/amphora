@@ -1068,6 +1068,32 @@ impl WorkerTable {
         self.buckets.get(b)?.get()?.get(offset)
     }
 
+    /// Wait-free update of slot `slot_index`'s `writing_gen` word (`0` = not writing).
+    #[inline]
+    pub fn set_slot_writing_gen(&self, slot_index: usize, generation: u64) {
+        if let Some(slot) = self.slot(slot_index) {
+            slot.writing_gen.store(generation, Ordering::Release);
+        }
+    }
+
+    /// Lock-free scan returning `true` iff any initialized worker slot currently holds a non-zero
+    /// `writing_gen`.
+    #[inline]
+    #[must_use]
+    pub fn has_active_writers(&self) -> bool {
+        for cell in self.buckets.iter().take(self.bucket_count) {
+            let Some(slice) = cell.get() else {
+                continue;
+            };
+            for slot in slice.iter() {
+                if slot.writing_gen.load(Ordering::Acquire) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Computes a race-free GC watermark across all workers against a monotonically non-decreasing
     /// `visible` commit clock.
     ///
@@ -1524,6 +1550,7 @@ impl Drop for EpochGuard<'_> {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             if self.owns_slot {
+                slot.writing_gen.store(0, Ordering::Release);
                 slot.release_slot();
             }
         }

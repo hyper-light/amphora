@@ -146,14 +146,10 @@ pub struct Storage {
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
     build_pause: Mutex<Option<BuildPause>>,
-    /// A test's pause of the next commit with the pager's part ([`Switch::pause_next_commit_with`]):
+    /// A test's pause of the next header/schema commit ([`Switch::pause_next_header_commit`]):
     /// told when it paused, and what lets it go on.
     #[cfg(test)]
     commit_pause: Mutex<Option<CommitPause>>,
-    /// A test's word of the next schema read's wait for the commits it may have seen
-    /// ([`Switch::tell_next_publish_wait`]).
-    #[cfg(test)]
-    publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// A test's pause of the next fast rowid point read ([`Switch::pause_next_fast_read`]): told
     /// when it paused, and what lets it go on.
     #[cfg(test)]
@@ -352,8 +348,6 @@ pub fn open_with_disk(
         build_pause: Mutex::new(None),
         #[cfg(test)]
         commit_pause: Mutex::new(None),
-        #[cfg(test)]
-        publish_wait: Mutex::new(None),
         #[cfg(test)]
         fast_read_pause: Mutex::new(None),
         #[cfg(test)]
@@ -2402,18 +2396,15 @@ impl Switch {
         if self.is_read_only_snap_pinned() {
             return;
         }
-        #[cfg(test)]
-        self.told_publish_wait();
         let published = self.db.v.clock.at_publish(|ts| ts);
         self.reparse_at.fetch_max(published, Ordering::Release);
     }
 
-    /// A test's pause of the next commit with the pager's part ([`Switch::commit_with`]), once
-    /// that part committed and before the storage publishes its rows, under the publish lock (lane
-    /// g7s2-19, `AC-NS.2.1`): a receiver told when it has paused, and a sender that lets it go on
-    /// (or is dropped).
+    /// A test's pause of the next header/schema commit inside the unified [`Switch::end`] path,
+    /// under the publish lock before the storage publishes its rows (`AC-NS.2.1`): returns a
+    /// receiver told when it has paused, and a sender that lets it go on (or is dropped).
     #[cfg(test)]
-    pub(crate) fn pause_next_commit_with(
+    pub(crate) fn pause_next_header_commit(
         &self,
     ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (entered, entered_rx) = std::sync::mpsc::channel();
@@ -2426,40 +2417,6 @@ impl Switch {
     #[cfg(test)]
     pub(crate) fn clear_commit_pause(&self) {
         *self.storage.commit_pause.lock() = None;
-    }
-
-    /// The commit's pager part has committed: paused here if a test asked
-    /// ([`Switch::pause_next_commit_with`]).
-    #[cfg(test)]
-    fn committed_with(&self) {
-        let pause = self.storage.commit_pause.lock().take();
-        if let Some((entered, release)) = pause {
-            entered.send(()).ok();
-            release.recv().ok();
-        }
-    }
-
-    /// A receiver told when the next schema read on this storage is about to wait for the commits
-    /// it may have seen ([`Switch::await_published`], lane g7s2-19, `AC-NS.2.1`).
-    #[cfg(test)]
-    pub(crate) fn tell_next_publish_wait(&self) -> std::sync::mpsc::Receiver<()> {
-        let (tell, told) = std::sync::mpsc::channel();
-        *self.storage.publish_wait.lock() = Some(tell);
-        told
-    }
-
-    /// Drops a word no schema read took: its test hears no read waited.
-    #[cfg(test)]
-    pub(crate) fn clear_publish_wait(&self) {
-        *self.storage.publish_wait.lock() = None;
-    }
-
-    #[cfg(test)]
-    fn told_publish_wait(&self) {
-        let tell = self.storage.publish_wait.lock().take();
-        if let Some(tell) = tell {
-            tell.send(()).ok();
-        }
     }
 
     /// Keeps a rollback's failure that no caller could be given: the connection's next
@@ -5322,43 +5279,20 @@ impl Switch {
         rollback: bool,
         async_durable: bool,
     ) -> Result<Option<Ts>> {
-        self.end(rollback, async_durable, None::<fn() -> Result<()>>)
+        self.end(rollback, async_durable)
     }
 
-    /// Commits the connection's transaction with `with` (the pager's commit of its header, the
-    /// schema cookie among it), atomically (lane g7s2-18, `AC-NS.2.1`): `with` runs once the
-    /// storage's verdict is in and before its commit is published, so a refusal (a conflict, a
-    /// `SchemaConflict`) refuses before `with` runs and leaves the pager's transaction to roll
-    /// back, and a failure of `with` rolls the storage's back. With no transaction open here,
-    /// `with` alone runs.
-    pub fn commit_with(&self, with: impl FnOnce() -> Result<()>) -> Result<()> {
-        let _ = self.end(
-            false,
-            false,
-            Some(|| {
-                with()?;
-                #[cfg(test)]
-                self.committed_with();
-                Ok(())
-            }),
-        )?;
-        Ok(())
-    }
-
-    /// [`Switch::finish`], [`Switch::finish_with_durability`], and [`Switch::commit_with`]: `with`
-    /// runs only on a commit. A commit with no `with` (the pager wrote nothing) of a transaction
-    /// that wrote nothing ends it without a timestamp, a redo record or the publish lock (AUDIT
-    /// 2.4, [`Database::end_unwritten`](super::durable::Database::end_unwritten)): what it saw is
-    /// durable before it returns, as a commit is, unless [`Switch::set_durable`] made it not.
-    fn end(
-        &self,
-        rollback: bool,
-        async_durable: bool,
-        with: Option<impl FnOnce() -> Result<()>>,
-    ) -> Result<Option<Ts>> {
+    /// Unified commit/rollback path for [`Switch::finish`] and [`Switch::finish_with_durability`].
+    /// Every `SyncMode::Full` commit runs through [`CommitDurability::GroupFlusher`]. A commit of
+    /// a transaction that wrote nothing ends it without a timestamp, a redo record or the publish
+    /// lock (AUDIT 2.4, [`Database::end_unwritten`](super::durable::Database::end_unwritten)):
+    /// what it saw is durable before it returns, as a commit is, unless [`Switch::set_durable`]
+    /// made it not.
+    fn end(&self, rollback: bool, async_durable: bool) -> Result<Option<Ts>> {
         let mode = self.sync_mode();
         let durable = mode == SyncMode::Full;
         let mut pending_durable_ts: Option<Ts> = None;
+        let mut committed_header_delta = false;
         let mut in_place_done: Option<Result<()>> = None;
         let (
             made,
@@ -5391,7 +5325,7 @@ impl Switch {
                 && state.staged_recorded_orders.is_empty()
                 && state.statements.is_empty()
                 && state.named.is_empty();
-            if clean_meta && with.is_none() {
+            if clean_meta {
                 if let ActiveTx::ReadOnlySnap {
                     slot,
                     ssi_seq_before,
@@ -5456,19 +5390,10 @@ impl Switch {
                                                     );
                                                 }
                                                 self.committed(ts);
-                                                match durability {
-                                                super::durable::CommitDurability::GroupFlusher => {
-                                                    self.owes.fetch_max(ts, Ordering::Release);
+                                                self.owes.fetch_max(ts, Ordering::Release);
+                                                if mode == SyncMode::Full {
                                                     pending_durable_ts = Some(ts);
                                                 }
-                                                super::durable::CommitDurability::SyncInline => {
-                                                    self.clear_owed_through(ts);
-                                                }
-                                                super::durable::CommitDurability::Unflushed
-                                                | super::durable::CommitDurability::Deferred => {
-                                                    self.owes.fetch_max(ts, Ordering::Release);
-                                                }
-                                            }
                                                 in_place_done = Some(Ok(()));
                                                 true
                                             }
@@ -5568,7 +5493,7 @@ impl Switch {
         };
         let mut returned_scratch: Option<TxnScratch> = None;
         let mut shared = shared;
-        if in_place_done.is_none() && !rollback && with.is_none() {
+        if in_place_done.is_none() && !rollback {
             if let Some(mut s) = shared.take() {
                 let ran_in_place = if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut)
                 {
@@ -5598,18 +5523,9 @@ impl Switch {
                                         );
                                     }
                                     self.committed(ts);
-                                    match durability {
-                                        super::durable::CommitDurability::GroupFlusher => {
-                                            self.owes.fetch_max(ts, Ordering::Release);
-                                            pending_durable_ts = Some(ts);
-                                        }
-                                        super::durable::CommitDurability::SyncInline => {
-                                            self.clear_owed_through(ts);
-                                        }
-                                        super::durable::CommitDurability::Unflushed
-                                        | super::durable::CommitDurability::Deferred => {
-                                            self.owes.fetch_max(ts, Ordering::Release);
-                                        }
+                                    self.owes.fetch_max(ts, Ordering::Release);
+                                    if mode == SyncMode::Full {
+                                        pending_durable_ts = Some(ts);
                                     }
                                     in_place_done = Some(Ok(()));
                                     true
@@ -5669,7 +5585,7 @@ impl Switch {
                         }
                     } else {
                         let seen_ts = txn.max_seen_ts();
-                        let unwritten = if with.is_some() || txn.wrote() {
+                        let unwritten = if txn.wrote() {
                             Ok((Some(txn), None))
                         } else {
                             self.db.end_unwritten_durable_if(txn, durable)
@@ -5677,20 +5593,36 @@ impl Switch {
                         match unwritten {
                             Ok((Some(txn), _)) => {
                                 let escrow_deltas = txn.escrow_reservation_count();
+                                let has_header_updates = txn.has_header_updates();
                                 let durability = match mode {
-                                    SyncMode::Full if with.is_none() => {
+                                    SyncMode::Full => {
                                         super::durable::CommitDurability::GroupFlusher
                                     }
-                                    SyncMode::Full => super::durable::CommitDurability::SyncInline,
                                     SyncMode::Deferred => {
                                         super::durable::CommitDurability::Deferred
                                     }
                                     SyncMode::Off => super::durable::CommitDurability::Unflushed,
                                 };
+                                #[cfg(test)]
+                                let pause_hook = if has_header_updates {
+                                    self.storage.commit_pause.lock().take().map(
+                                        |(entered, release)| {
+                                            move || {
+                                                entered.send(()).ok();
+                                                release.recv().ok();
+                                                Ok(())
+                                            }
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                                #[cfg(not(test))]
+                                let pause_hook = None::<fn() -> Result<()>>;
                                 let mut d = self.d.lock();
                                 self.db
                                     .commit_opt_with_routed_returning_scratch(
-                                        txn, &mut d, durability, with,
+                                        txn, &mut d, durability, pause_hook,
                                     )
                                     .map(|(ts, _, scratch)| {
                                         if escrow_deltas > 0 {
@@ -5699,20 +5631,12 @@ impl Switch {
                                                 Ordering::Relaxed,
                                             );
                                         }
+                                        committed_header_delta = has_header_updates;
                                         returned_scratch = scratch;
                                         self.committed(ts);
-                                        match durability {
-                                            super::durable::CommitDurability::GroupFlusher => {
-                                                self.owes.fetch_max(ts, Ordering::Release);
-                                                pending_durable_ts = Some(ts);
-                                            }
-                                            super::durable::CommitDurability::SyncInline => {
-                                                self.clear_owed_through(ts);
-                                            }
-                                            super::durable::CommitDurability::Unflushed
-                                            | super::durable::CommitDurability::Deferred => {
-                                                self.owes.fetch_max(ts, Ordering::Release);
-                                            }
+                                        self.owes.fetch_max(ts, Ordering::Release);
+                                        if mode == SyncMode::Full {
+                                            pending_durable_ts = Some(ts);
                                         }
                                     })
                             }
@@ -5736,10 +5660,10 @@ impl Switch {
                         if self.db.v.clock.out_first_seq() != seq_before {
                             Err(LimboError::SerializationFailure)
                         } else {
-                            with.map_or(Ok(()), |with| with())
+                            Ok(())
                         }
                     } else {
-                        with.map_or(Ok(()), |with| with())
+                        Ok(())
                     }
                 }
             }
@@ -5766,7 +5690,9 @@ impl Switch {
             drop(provisional_orders);
             drop(staged_recorded_orders);
         } else {
-            self.storage.sync_schema_cookie_from_db();
+            if committed_header_delta {
+                self.storage.sync_schema_cookie_from_db();
+            }
             if !provisional_orders.is_empty() {
                 let mut orders = self.storage.orders.write();
                 for (tree, slot) in provisional_orders {
@@ -6245,6 +6171,25 @@ impl Switch {
         Ok(())
     }
 
+    /// At `FULL`, a constraint, raise, or dialect/arithmetic refusal from a direct write exposes
+    /// what its open snapshot observed; settle that snapshot durably before rolling back the
+    /// transaction (`T-T1.3.1`, mirroring `Program::abort`'s `settle_shown_snapshot`).
+    #[inline]
+    fn settle_direct_refusal(&self, err: &LimboError) -> Option<LimboError> {
+        if matches!(
+            err,
+            LimboError::Constraint(_)
+                | LimboError::ForeignKeyConstraint(_)
+                | LimboError::Raise(..)
+                | LimboError::Postgres { .. }
+                | LimboError::IntegerOverflow
+        ) {
+            self.settle_open_snapshot().err()
+        } else {
+            None
+        }
+    }
+
     fn rollback_direct_write_after_error(
         &self,
         prep: &PreparedDirectWrite,
@@ -6583,35 +6528,8 @@ impl Switch {
                                     Ok(escrow_bamboo::RecordIntColumn::Int {
                                         value: cur, ..
                                     }) => {
-                                        let outcome_opt =
-                                            i128::from(cur).checked_add(i128::from(delta.delta));
-                                        let Some(outcome) = outcome_opt else {
-                                            drop(d);
-                                            drop(guard);
-                                            if plan.is_postgres {
-                                                let err = plan.overflow_error();
-                                                self.rollback_direct_write_after_error(
-                                                    &prep,
-                                                    in_txn,
-                                                    false,
-                                                    "execute_direct_delta_update_overflow",
-                                                );
-                                                return Err(err);
-                                            }
-                                            self.rollback_direct_write_for_fallback(&prep)?;
-                                            return Ok(DirectWriteOutcome::Fallback);
-                                        };
-                                        if delta.where_min.is_some_and(|m| outcome < i128::from(m))
-                                            || delta
-                                                .where_max
-                                                .is_some_and(|m| outcome > i128::from(m))
-                                        {
-                                            DeltaStepResult::Done(0)
-                                        } else {
-                                            let (least, greatest) = plan.domain.range();
-                                            if outcome < i128::from(least)
-                                                || outcome > i128::from(greatest)
-                                            {
+                                        match i128::from(cur).checked_add(i128::from(delta.delta)) {
+                                            None => {
                                                 if plan.is_postgres {
                                                     DeltaStepResult::Error {
                                                         err: plan.overflow_error(),
@@ -6620,72 +6538,97 @@ impl Switch {
                                                 } else {
                                                     DeltaStepResult::Fallback
                                                 }
-                                            } else if delta
-                                                .min_bound
-                                                .is_some_and(|m| outcome < i128::from(m))
-                                                || delta
-                                                    .max_bound
-                                                    .is_some_and(|m| outcome > i128::from(m))
-                                            {
-                                                DeltaStepResult::Error {
-                                                    err: plan.check_violation_error(),
-                                                    rollback_whole_txn: false,
-                                                }
-                                            } else {
-                                                match i64::try_from(outcome)
-                                                    .map_err(|_| ())
-                                                    .and_then(|new_val| {
-                                                        escrow_bamboo::patch_record_int_column(
-                                                            &row_bytes,
-                                                            plan.target_col_idx,
-                                                            |_| Ok(new_val),
-                                                        )
+                                            }
+                                            Some(outcome) => {
+                                                if delta
+                                                    .where_min
+                                                    .is_some_and(|m| outcome < i128::from(m))
+                                                    || delta
+                                                        .where_max
+                                                        .is_some_and(|m| outcome > i128::from(m))
+                                                {
+                                                    DeltaStepResult::Done(0)
+                                                } else {
+                                                    let (least, greatest) = plan.domain.range();
+                                                    if outcome < i128::from(least)
+                                                        || outcome > i128::from(greatest)
+                                                    {
+                                                        if plan.is_postgres {
+                                                            DeltaStepResult::Error {
+                                                                err: plan.overflow_error(),
+                                                                rollback_whole_txn: false,
+                                                            }
+                                                        } else {
+                                                            DeltaStepResult::Fallback
+                                                        }
+                                                    } else if delta
+                                                        .min_bound
+                                                        .is_some_and(|m| outcome < i128::from(m))
+                                                        || delta.max_bound.is_some_and(|m| {
+                                                            outcome > i128::from(m)
+                                                        })
+                                                    {
+                                                        DeltaStepResult::Error {
+                                                            err: plan.check_violation_error(),
+                                                            rollback_whole_txn: false,
+                                                        }
+                                                    } else {
+                                                        match i64::try_from(outcome)
                                                         .map_err(|_| ())
-                                                    }) {
-                                                    Err(()) => DeltaStepResult::Fallback,
-                                                    Ok(patched) => {
-                                                        match self.db.put(
-                                                            &mut d,
-                                                            txn,
-                                                            table_tree,
-                                                            &rowid8,
-                                                            &patched,
-                                                        ) {
-                                                            Ok(_) => DeltaStepResult::Done(1),
-                                                            Err(
-                                                                err @ (LimboError::WriteWriteConflict
-                                                                | LimboError::RowTaken(_)),
-                                                            ) => DeltaStepResult::Contended {
+                                                        .and_then(|new_val| {
+                                                            escrow_bamboo::patch_record_int_column(
+                                                                &row_bytes,
+                                                                plan.target_col_idx,
+                                                                |_| Ok(new_val),
+                                                            )
+                                                            .map_err(|_| ())
+                                                        }) {
+                                                        Err(()) => DeltaStepResult::Fallback,
+                                                        Ok(patched) => {
+                                                            match self.db.put(
+                                                                &mut d,
+                                                                txn,
                                                                 table_tree,
-                                                                rowid,
-                                                                err,
-                                                            },
-                                                            Err(LimboError::InvalidArgument(_))
-                                                                if self
-                                                                    .db
-                                                                    .v
-                                                                    .escrow_column_for(
-                                                                        table_tree,
-                                                                        &rowid8,
-                                                                        plan.target_col_idx,
-                                                                    )
-                                                                    .is_some() =>
-                                                            {
-                                                                DeltaStepResult::Contended {
+                                                                &rowid8,
+                                                                &patched,
+                                                            ) {
+                                                                Ok(_) => DeltaStepResult::Done(1),
+                                                                Err(
+                                                                    err @ (LimboError::WriteWriteConflict
+                                                                    | LimboError::RowTaken(_)),
+                                                                ) => DeltaStepResult::Contended {
                                                                     table_tree,
                                                                     rowid,
-                                                                    err: LimboError::WriteWriteConflict,
-                                                                }
-                                                            }
-                                                            Err(err) => DeltaStepResult::Error {
-                                                                rollback_whole_txn: matches!(
                                                                     err,
-                                                                    LimboError::SchemaConflict
-                                                                        | LimboError::SerializationFailure
-                                                                ),
-                                                                err,
-                                                            },
+                                                                },
+                                                                Err(LimboError::InvalidArgument(_))
+                                                                    if self
+                                                                        .db
+                                                                        .v
+                                                                        .escrow_column_for(
+                                                                            table_tree,
+                                                                            &rowid8,
+                                                                            plan.target_col_idx,
+                                                                        )
+                                                                        .is_some() =>
+                                                                {
+                                                                    DeltaStepResult::Contended {
+                                                                        table_tree,
+                                                                        rowid,
+                                                                        err: LimboError::WriteWriteConflict,
+                                                                    }
+                                                                }
+                                                                Err(err) => DeltaStepResult::Error {
+                                                                    rollback_whole_txn: matches!(
+                                                                        err,
+                                                                        LimboError::SchemaConflict
+                                                                            | LimboError::SerializationFailure
+                                                                    ),
+                                                                    err,
+                                                                },
+                                                            }
                                                         }
+                                                    }
                                                     }
                                                 }
                                             }
@@ -6718,13 +6661,14 @@ impl Switch {
                 err,
                 rollback_whole_txn,
             } => {
+                let settle_err = self.settle_direct_refusal(&err);
                 self.rollback_direct_write_after_error(
                     &prep,
                     in_txn,
                     rollback_whole_txn,
                     "execute_direct_delta_update_err",
                 );
-                Err(err)
+                Err(settle_err.unwrap_or(err))
             }
             DeltaStepResult::Contended {
                 table_tree,
@@ -6769,13 +6713,14 @@ impl Switch {
                                 return Ok(DirectWriteOutcome::Fallback);
                             }
                             Err(e) => {
+                                let settle_err = self.settle_direct_refusal(&e);
                                 self.rollback_direct_write_after_error(
                                     &fresh,
                                     false,
                                     true,
                                     "execute_direct_delta_update_promoted_retry",
                                 );
-                                return Err(e);
+                                return Err(settle_err.unwrap_or(e));
                             }
                         }
                     }
@@ -6813,6 +6758,7 @@ impl Switch {
                             return Ok(DirectWriteOutcome::Fallback);
                         }
                         Err(e) => {
+                            let settle_err = self.settle_direct_refusal(&e);
                             self.rollback_direct_write_after_error(
                                 &prep,
                                 true,
@@ -6824,7 +6770,7 @@ impl Switch {
                                 ),
                                 "execute_direct_delta_update_rc_retry",
                             );
-                            return Err(e);
+                            return Err(settle_err.unwrap_or(e));
                         }
                     }
                 }
@@ -7805,13 +7751,14 @@ impl Switch {
                 err,
                 rollback_whole_txn,
             } => {
+                let settle_err = self.settle_direct_refusal(&err);
                 self.rollback_direct_write_after_error(
                     &prep,
                     in_txn,
                     rollback_whole_txn,
                     "finalize_simple_write",
                 );
-                Err(err)
+                Err(settle_err.unwrap_or(err))
             }
         }
     }
