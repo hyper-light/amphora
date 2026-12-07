@@ -12166,7 +12166,7 @@ mod tests {
                 bar.wait();
                 let mut i = 0u32;
                 while !done_flag.load(Ordering::Acquire) {
-                    if i % 2 == 0 {
+                    if i.is_multiple_of(2) {
                         let _guard = st.begin_schema_header_write();
                         std::thread::yield_now();
                     } else {
