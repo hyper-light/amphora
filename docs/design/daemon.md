@@ -67,8 +67,12 @@ and the signal loop, not accept loops.
   folder, existing store folders, and explicit `--sqlite-engine store` on a non-versioned folder
   open the store (`Daemon::start`). Legacy `Database::open` (including `open_guarded` and
   `open_backed_up`) and `Database::open_replicated*` share one guard in `Database::owner` that
-  refuses any path whose sibling `<path>-versioned/` directory exists with a typed
-  `Refusal::Invalid` before taking a lease or mutating the folder.
+  probes both canonical and raw `<path>-versioned` paths via fallible filesystem metadata before
+  taking a lease or mutating the folder, returning `Refusal::Invalid` when versioned storage (or a
+  dangling `-versioned` symlink) is present and `Refusal::Unavailable` on metadata lookup errors
+  such as `EACCES`. Sibling daemon/CLI checks (`open_sqlite`, `SqliteEngine::for_folder`,
+  `Embedded::open`, `cli_backup`) use the same fallible probe so metadata errors never fall back
+  to the store.
 - **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
   store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
@@ -83,9 +87,12 @@ Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
 `fresh_standalone_amphora_start_defaults_to_versioned_engine`
 (`crates/amphora/tests/daemon_lifecycle.rs`),
 `versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned`,
-`database_open_refuses_versioned_owned_state_db_without_mutation`, and
-`database_open_replicated_refuses_versioned_owned_state_db_without_mutation`
-(`crates/amphora/tests/sqlite_wire_versioned.rs`), and
+`database_open_refuses_versioned_owned_state_db_without_mutation`,
+`database_open_replicated_refuses_versioned_owned_state_db_without_mutation`, and
+`database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without_mutation`
+(`crates/amphora/tests/sqlite_wire_versioned.rs`), `probe_versioned_dir_classifies_states_and_propagates_eacces`
+(`crates/amphora/src/database.rs`), and
+`sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces`,
 `db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`,
 `db_executor_pool_survives_panicking_jobs_without_stranding_pool`, and
 `db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist`

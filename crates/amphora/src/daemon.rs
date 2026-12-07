@@ -59,7 +59,9 @@ use hyper_tls::server::WebPkiClientVerifier;
 use hyper_tls::{RootCertStore, ServerConfig, ServerConnection};
 use sha2::Sha256;
 
-use crate::database::{AnswerMax, Database, versioned_dir_of};
+use crate::database::{
+    AnswerMax, Database, VersionedDirState, probe_versioned_dir, versioned_dir_of,
+};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
     InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
@@ -2584,6 +2586,18 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     }
 }
 
+fn versioned_dir_present(dir: &Path) -> anyhow::Result<bool> {
+    match probe_versioned_dir(dir)
+        .with_context(|| format!("checking versioned storage {}", dir.display()))?
+    {
+        VersionedDirState::Present => Ok(true),
+        VersionedDirState::Absent => Ok(false),
+        VersionedDirState::DanglingSymlink => {
+            bail!("versioned storage {} is a dangling symlink", dir.display())
+        }
+    }
+}
+
 /// Opens a standalone node's `state.db` on the versioned engine in the SQLite dialect.
 fn open_sqlite(
     spec: &ServerSpec,
@@ -2595,9 +2609,16 @@ fn open_sqlite(
     );
     let state_db = spec.data_dir.join("state.db");
     let versioned_dir = versioned_dir_of(&state_db);
-    if !versioned_dir.is_dir() {
+    if !versioned_dir_present(&versioned_dir)? {
+        let raft_log = spec.data_dir.join("raft.log");
+        let has_state_db = state_db
+            .try_exists()
+            .with_context(|| format!("checking {}", state_db.display()))?;
+        let has_raft_log = raft_log
+            .try_exists()
+            .with_context(|| format!("checking {}", raft_log.display()))?;
         ensure!(
-            !state_db.exists() && !spec.data_dir.join("raft.log").exists(),
+            !has_state_db && !has_raft_log,
             "{} holds the store's state; versioned storage serves only a new folder or one already on versioned storage",
             spec.data_dir.display()
         );
@@ -3555,8 +3576,15 @@ impl SqliteEngine {
         is_replicated: bool,
     ) -> anyhow::Result<Self> {
         let state_db = data_dir.join("state.db");
-        let versioned = versioned_dir_of(&state_db).is_dir();
-        let store = data_dir.join("raft.log").exists() || (state_db.exists() && !versioned);
+        let raft_log = data_dir.join("raft.log");
+        let versioned = versioned_dir_present(&versioned_dir_of(&state_db))?;
+        let has_raft_log = raft_log
+            .try_exists()
+            .with_context(|| format!("checking {}", raft_log.display()))?;
+        let has_state_db = state_db
+            .try_exists()
+            .with_context(|| format!("checking {}", state_db.display()))?;
+        let store = has_raft_log || (has_state_db && !versioned);
         match asked {
             None | Some("store") if versioned => Ok(Self::Versioned),
             None if is_replicated || store => Ok(Self::Store),
@@ -4108,13 +4136,22 @@ impl Embedded {
             ));
         }
         let target_path = Path::new(target);
-        let db_path = if target_path.is_dir() {
+        let target_is_dir = match std::fs::metadata(target_path) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(
+                    anyhow::Error::new(err).context(format!("checking {}", target_path.display()))
+                );
+            }
+        };
+        let db_path = if target_is_dir {
             target_path.join("state.db")
         } else {
             target_path.to_path_buf()
         };
         let versioned = versioned_dir_of(&db_path);
-        if !versioned.is_dir() {
+        if !versioned_dir_present(&versioned)? {
             return Ok(Self::Records(
                 Database::open(&db_path, until)
                     .map_err(|e| anyhow!("opening {}: {e:?}", db_path.display()))?,
@@ -5095,20 +5132,27 @@ mod pg_backup {
             dest_wal.display()
         );
         let mut remove_empty_dest_versioned = false;
-        if let Ok(meta) = fs::symlink_metadata(&dest_versioned) {
-            ensure!(
-                meta.file_type().is_dir(),
-                "{} exists and is not a directory",
-                dest_versioned.display()
-            );
-            let mut iter = fs::read_dir(&dest_versioned)
-                .with_context(|| format!("reading {}", dest_versioned.display()))?;
-            ensure!(
-                iter.next().is_none(),
-                "{} already exists and is non-empty: restore requires an absent or empty versioned directory",
-                dest_versioned.display()
-            );
-            remove_empty_dest_versioned = true;
+        match fs::symlink_metadata(&dest_versioned) {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_dir(),
+                    "{} exists and is not a directory",
+                    dest_versioned.display()
+                );
+                let mut iter = fs::read_dir(&dest_versioned)
+                    .with_context(|| format!("reading {}", dest_versioned.display()))?;
+                ensure!(
+                    iter.next().is_none(),
+                    "{} already exists and is non-empty: restore requires an absent or empty versioned directory",
+                    dest_versioned.display()
+                );
+                remove_empty_dest_versioned = true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::Error::new(err)
+                    .context(format!("checking {}", dest_versioned.display())));
+            }
         }
 
         // Read, bound, and validate manifest before staging any destination files.
@@ -5313,15 +5357,36 @@ fn append_sibling_pg_notice(out: &mut String, db_path: &Path) {
         return;
     }
     let sibling_pg_versioned = versioned_dir_of(&sibling_pg);
-    if sibling_pg_versioned.is_dir() {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            out,
-            "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
-            db_path.display(),
-            sibling_pg.display(),
-            sibling_pg.display(),
-        );
+    match probe_versioned_dir(&sibling_pg_versioned) {
+        Ok(VersionedDirState::Present) => {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
+                db_path.display(),
+                sibling_pg.display(),
+                sibling_pg.display(),
+            );
+        }
+        Ok(VersionedDirState::Absent) => {}
+        Ok(VersionedDirState::DanglingSymlink) => {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "note: sibling PostgreSQL storage {} is a dangling symlink; verify whether {} must be backed up separately",
+                sibling_pg_versioned.display(),
+                sibling_pg.display(),
+            );
+        }
+        Err(err) => {
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                out,
+                "note: could not inspect sibling PostgreSQL storage {} ({err}); verify whether {} must be backed up separately",
+                sibling_pg_versioned.display(),
+                sibling_pg.display(),
+            );
+        }
     }
 }
 
@@ -5333,7 +5398,7 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let db_path = Path::new(db_arg);
     let archive_path = Path::new(archive_arg);
     let versioned_dir = versioned_dir_of(db_path);
-    if versioned_dir.is_dir() {
+    if versioned_dir_present(&versioned_dir)? {
         let mut out = pg_backup::backup(db_path, &versioned_dir, archive_path)?;
         append_sibling_pg_notice(&mut out, db_path);
         return Ok(out);
@@ -5818,6 +5883,58 @@ mod control_tests {
         assert!(
             !solo_out.contains("postgres.db"),
             "state.db backup without sibling postgres.db-versioned must not emit notice: {solo_out:?}"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R4-CODEX P2: sibling `versioned_dir_of` metadata checks in `daemon.rs`
+    /// (`SqliteEngine::for_folder`, `cli_backup`) fail closed on `EACCES` instead of falling back
+    /// to legacy `Store`.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        let volume = dir.path().join("volume");
+        let payload = volume.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        let marker = versioned_dir_of(&state_db);
+        symlink(&payload, &marker).unwrap();
+        drop(SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap());
+
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        assert!(
+            SqliteEngine::for_folder(None, &data, false).is_err(),
+            "SqliteEngine::for_folder standalone must fail closed on EACCES"
+        );
+        assert!(
+            SqliteEngine::for_folder(None, &data, true).is_err(),
+            "SqliteEngine::for_folder replicated must fail closed on EACCES"
+        );
+        let archive = dir.path().join("archive");
+        assert!(
+            cli_backup(&[
+                state_db.to_string_lossy().into_owned(),
+                archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup must fail closed on EACCES instead of opening Store"
+        );
+        assert!(
+            !archive.exists(),
+            "failed cli_backup under EACCES must not create archive directory"
         );
     }
 }

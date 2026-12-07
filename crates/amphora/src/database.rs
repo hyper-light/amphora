@@ -1713,6 +1713,34 @@ pub(crate) fn versioned_dir_of(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VersionedDirState {
+    Absent,
+    Present,
+    DanglingSymlink,
+}
+
+/// Checks whether a `<path>-versioned` directory exists without collapsing metadata errors such as
+/// `EACCES` into absence.
+pub(crate) fn probe_versioned_dir(dir: &Path) -> std::io::Result<VersionedDirState> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(VersionedDirState::Present),
+        Ok(_) => Ok(VersionedDirState::Absent),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() => Ok(VersionedDirState::DanglingSymlink),
+                Ok(meta) if meta.is_dir() => Ok(VersionedDirState::Present),
+                Ok(_) => Ok(VersionedDirState::Absent),
+                Err(lerr) if lerr.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(VersionedDirState::Absent)
+                }
+                Err(lerr) => Err(lerr),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 impl Database {
     fn open_owned(
         path: &Path,
@@ -1750,25 +1778,50 @@ impl Database {
         };
         let resolved_versioned = versioned_dir_of(&path);
         let raw_versioned = versioned_dir_of(raw_path);
-        if resolved_versioned.is_dir() || raw_versioned.is_dir() {
-            let dir = if resolved_versioned.is_dir() {
-                resolved_versioned
-            } else {
-                raw_versioned
-            };
-            let entry = if replica.is_some() {
-                "Database::open_replicated"
-            } else {
-                "Database::open"
-            };
-            return Err(Refusal::Invalid {
-                what: "database storage".to_owned(),
-                why: format!(
-                    "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
-                    path.display(),
-                    dir.display(),
-                ),
-            });
+        let candidates: [&Path; 2] = [resolved_versioned.as_path(), raw_versioned.as_path()];
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            if idx == 1 && raw_versioned == resolved_versioned {
+                break;
+            }
+            match probe_versioned_dir(candidate) {
+                Ok(VersionedDirState::Absent) => {}
+                Ok(VersionedDirState::Present) => {
+                    let entry = if replica.is_some() {
+                        "Database::open_replicated"
+                    } else {
+                        "Database::open"
+                    };
+                    return Err(Refusal::Invalid {
+                        what: "database storage".to_owned(),
+                        why: format!(
+                            "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
+                            path.display(),
+                            candidate.display(),
+                        ),
+                    });
+                }
+                Ok(VersionedDirState::DanglingSymlink) => {
+                    let entry = if replica.is_some() {
+                        "Database::open_replicated"
+                    } else {
+                        "Database::open"
+                    };
+                    return Err(Refusal::Invalid {
+                        what: "database storage".to_owned(),
+                        why: format!(
+                            "{} is a dangling symlink; {entry} refuses to open {} as legacy Store storage",
+                            candidate.display(),
+                            path.display(),
+                        ),
+                    });
+                }
+                Err(err) => {
+                    return Err(Refusal::Unavailable(format!(
+                        "checking versioned storage {}: {err}",
+                        candidate.display(),
+                    )));
+                }
+            }
         }
         let mut pause = None;
         let mut waited: Option<Instant> = None;
@@ -5926,6 +5979,70 @@ mod records_reads {
                 b'd', b'b', 0xff, b'-', b'v', b'e', b'r', b's', b'i', b'o', b'n', b'e', b'd',
             ];
             assert_eq!(versioned_dir_of(&raw).as_os_str().as_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn probe_versioned_dir_classifies_states_and_propagates_eacces() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("missing.db-versioned");
+        assert_eq!(
+            probe_versioned_dir(&absent).unwrap(),
+            VersionedDirState::Absent
+        );
+
+        let regular = dir.path().join("file.db-versioned");
+        std::fs::write(&regular, b"not-a-dir").unwrap();
+        assert_eq!(
+            probe_versioned_dir(&regular).unwrap(),
+            VersionedDirState::Absent
+        );
+
+        let present = dir.path().join("real.db-versioned");
+        std::fs::create_dir(&present).unwrap();
+        assert_eq!(
+            probe_versioned_dir(&present).unwrap(),
+            VersionedDirState::Present
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            struct RestoreMode(PathBuf, u32);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+                }
+            }
+
+            let link_to_dir = dir.path().join("linked.db-versioned");
+            symlink(&present, &link_to_dir).unwrap();
+            assert_eq!(
+                probe_versioned_dir(&link_to_dir).unwrap(),
+                VersionedDirState::Present
+            );
+
+            let dangling = dir.path().join("dangling.db-versioned");
+            symlink(dir.path().join("no-such-target"), &dangling).unwrap();
+            assert_eq!(
+                probe_versioned_dir(&dangling).unwrap(),
+                VersionedDirState::DanglingSymlink
+            );
+
+            let volume = dir.path().join("volume");
+            let payload = volume.join("payload");
+            std::fs::create_dir_all(&payload).unwrap();
+            let gated = dir.path().join("gated.db-versioned");
+            symlink(&payload, &gated).unwrap();
+
+            let _restore = RestoreMode(volume.clone(), 0o700);
+            std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = probe_versioned_dir(&gated).expect_err(
+                "probe_versioned_dir must propagate EACCES instead of returning Absent",
+            );
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         }
     }
 }

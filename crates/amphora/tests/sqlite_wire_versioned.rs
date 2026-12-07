@@ -64,6 +64,13 @@ fn spec(dir: &Path) -> ServerSpec {
     }
 }
 
+fn tcp_only_spec(dir: &Path) -> ServerSpec {
+    ServerSpec {
+        local_owner: None,
+        ..spec(dir)
+    }
+}
+
 fn tcp(daemon: &Daemon<std::sync::Arc<SqliteVersionedDb>>) -> SqlClient {
     SqlClient::connect(
         &daemon.native_addr().unwrap().to_string(),
@@ -2693,7 +2700,7 @@ fn database_open_refuses_versioned_owned_state_db_without_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("versioned-node");
     {
-        let daemon = Daemon::start_versioned(spec(&data)).unwrap();
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
         let mut client = tcp(&daemon);
         client
             .write(vec![
@@ -2772,7 +2779,7 @@ fn database_open_refuses_versioned_owned_state_db_without_mutation() {
     );
 
     // Reopen on Versioned and verify committed row is untouched.
-    let reopened = Daemon::start_versioned(spec(&data)).unwrap();
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
     let mut client = tcp(&reopened);
     let rows = client
         .read(st("SELECT id FROM owned", vec![]))
@@ -2788,8 +2795,17 @@ fn folder_snapshot(folder: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     for entry in std::fs::read_dir(folder).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
-        let content = if entry.file_type().unwrap().is_dir() {
+        let ft = entry.file_type().unwrap();
+        let content = if ft.is_dir() {
             None
+        } else if ft.is_symlink() {
+            Some(
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec(),
+            )
         } else {
             Some(std::fs::read(&path).unwrap())
         };
@@ -2807,7 +2823,7 @@ fn database_open_replicated_refuses_versioned_owned_state_db_without_mutation() 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("versioned-replicated-guard");
     {
-        let daemon = Daemon::start_versioned(spec(&data)).unwrap();
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
         let mut client = tcp(&daemon);
         client
             .write(vec![
@@ -2910,7 +2926,198 @@ fn database_open_replicated_refuses_versioned_owned_state_db_without_mutation() 
         "refused open_replicated* must leave state.db-versioned/ byte-unchanged"
     );
 
-    let reopened = Daemon::start_versioned(spec(&data)).unwrap();
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
+}
+
+/// REV-CP25-FIX-2-R4-CODEX P2: `EACCES` while probing `<path>-versioned` must fail closed across
+/// `Database::open`, `Database::open_replicated*`, `Daemon::start_versioned`, and `amphora sql`
+/// for both canonical and raw path spellings without mutating the data folder or creating Store
+/// sidecars (`raft.log`, `raft.log.client`, `state.db.client`).
+#[cfg(unix)]
+#[test]
+fn database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without_mutation() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("node");
+    let volume = dir.path().join("volume");
+    let payload = volume.join("payload");
+    std::fs::create_dir_all(&payload).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let marker = data.join("state.db-versioned");
+    symlink(&payload, &marker).unwrap();
+
+    {
+        let daemon = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let before_root = folder_snapshot(&data);
+    let before_payload = folder_snapshot(&payload);
+    assert!(!before_root.contains_key("raft.log"));
+    assert!(!before_root.contains_key("raft.log.client"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    // Separate folder with a symlinked DB name pointing to a readable plain DB while the raw
+    // `<alias>-versioned` marker hits `EACCES`, covering the raw-path check independently.
+    let raw_dir = dir.path().join("raw-check");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    let target_db = raw_dir.join("target.db");
+    std::fs::write(&target_db, b"").unwrap();
+    let raw_alias_db = raw_dir.join("alias.db");
+    symlink(&target_db, &raw_alias_db).unwrap();
+    symlink(&payload, raw_dir.join("alias.db-versioned")).unwrap();
+    let before_raw = folder_snapshot(&raw_dir);
+
+    let state_db = data.join("state.db");
+    let raft_log = data.join("raft.log");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let config = amphora_api::replication::ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: vec![],
+        bootstrap: None,
+    };
+
+    {
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let meta_err = std::fs::metadata(&marker)
+            .expect_err("chmod 000 on symlink target parent must produce EACCES");
+        assert_eq!(meta_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let check_unavailable =
+            |name: &str, result: Result<amphora::database::Database, Refusal>| {
+                let err = result
+                    .err()
+                    .unwrap_or_else(|| panic!("{name} must refuse on EACCES metadata error"));
+                assert!(
+                    matches!(err, Refusal::Unavailable(_)),
+                    "{name}: expected Refusal::Unavailable on metadata EACCES, got {err:?}"
+                );
+            };
+
+        check_unavailable(
+            "Database::open",
+            amphora::database::Database::open(&state_db, until),
+        );
+        check_unavailable(
+            "Database::open (raw spelling)",
+            amphora::database::Database::open(&raw_alias_db, until),
+        );
+        check_unavailable(
+            "Database::open_replicated",
+            amphora::database::Database::open_replicated(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_guarded",
+            amphora::database::Database::open_replicated_guarded(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                amphora::database::Guards::new([7u8; 32], std::sync::Arc::new(())),
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_with",
+            amphora::database::Database::open_replicated_with(
+                &state_db,
+                &raft_log,
+                config.clone(),
+                amphora_api::replication::Durability::Persisted,
+                until,
+            ),
+        );
+        check_unavailable(
+            "Database::open_replicated_with_policy",
+            amphora::database::Database::open_replicated_with_policy(
+                &state_db,
+                &raft_log,
+                config,
+                amphora_api::replication::Durability::Persisted,
+                amphora_api::replication::QuorumPolicy::default(),
+                until,
+            ),
+        );
+
+        assert!(
+            Daemon::start_versioned(tcp_only_spec(&data)).is_err(),
+            "Daemon::start_versioned must fail closed on EACCES metadata error"
+        );
+
+        let sql_out = Command::new(amphora_bin())
+            .args([
+                "sql",
+                state_db.to_str().unwrap(),
+                "-c",
+                "SELECT id FROM owned",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !sql_out.status.success(),
+            "amphora sql must fail closed on EACCES metadata error"
+        );
+        let sql_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&sql_out.stdout),
+            String::from_utf8_lossy(&sql_out.stderr),
+        );
+        assert!(
+            !sql_text.contains("no such table"),
+            "amphora sql must refuse on storage metadata error, not fall through to legacy Store: {sql_text}"
+        );
+    }
+
+    assert!(!data.join("raft.log").exists());
+    assert!(!data.join("raft.log.client").exists());
+    assert!(!data.join("state.db.client").exists());
+    assert_eq!(
+        folder_snapshot(&data),
+        before_root,
+        "refused opens under EACCES must leave data folder byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&payload),
+        before_payload,
+        "refused opens under EACCES must leave versioned payload byte-unchanged"
+    );
+    assert_eq!(
+        folder_snapshot(&raw_dir),
+        before_raw,
+        "refused raw-spelling open under EACCES must leave folder byte-unchanged"
+    );
+
+    let reopened = Daemon::start_versioned(tcp_only_spec(&data)).unwrap();
     let mut client = tcp(&reopened);
     let rows = client
         .read(st("SELECT id FROM owned", vec![]))
