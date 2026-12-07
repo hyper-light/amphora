@@ -1641,13 +1641,22 @@ impl Switch {
         self.set_sync_mode(mode);
     }
 
-    /// Whether a snapshot must take every commit published now rather than the durable ones: a
-    /// write's, any at `OFF`, and a read with an undurable floor. A clean read at `FULL` or deferred
-    /// sync reads durable commits, as [`Switch::begin_read_burst`] does, so its answer waits on no
-    /// flush of another session's unacknowledged commit (T-T1.3.1).
+    /// Whether a non-statement-snapshot opening must take every commit published now rather than
+    /// `durable_ts`: any write, any mode outside `FULL` (`Deferred` or `OFF`), or a read with an
+    /// undurable floor (T-T1.3.1).
     #[inline]
-    fn needs_latest_snapshot(&self, durable_ts: Ts, for_write: bool) -> bool {
-        for_write || self.sync_mode() == SyncMode::Off || self.has_undurable_read_floor(durable_ts)
+    fn needs_latest_snapshot(&self, mode: SyncMode, durable_ts: Ts, for_write: bool) -> bool {
+        for_write || mode != SyncMode::Full || self.has_undurable_read_floor(durable_ts)
+    }
+
+    /// Whether an explicit `READ COMMITTED` / `READ UNCOMMITTED` statement-snapshot opening or
+    /// renewal must take every commit published now rather than `durable_ts`: at `OFF` or when an
+    /// undurable read floor holds. Clean statement-snapshot openings at `FULL` or `Deferred` read
+    /// `durable_ts` so their answers wait on no flush of another session's unacknowledged commit
+    /// (T-T1.3.1).
+    #[inline]
+    fn needs_latest_statement_snapshot(&self, mode: SyncMode, durable_ts: Ts) -> bool {
+        mode == SyncMode::Off || self.has_undurable_read_floor(durable_ts)
     }
 
     /// Whether a read at `durable_ts` would miss what this connection or the database must show:
@@ -1838,7 +1847,7 @@ impl Switch {
                 return Ok(());
             };
             let needs_latest = renewal == Renewal::Schema
-                || self.needs_latest_snapshot(durable_ts, false)
+                || self.needs_latest_statement_snapshot(mode, durable_ts)
                 || txn.max_seen_ts() > durable_ts;
             if needs_latest {
                 self.db.v.clock.renew(txn)?;
@@ -2259,9 +2268,13 @@ impl Switch {
 
     /// The connection's transaction, begun if none is open (reusing a spare `SharedTxn` shell
     /// when available to avoid per-statement `Arc<Mutex<_>>` heap allocations). Write statements
-    /// (`for_write == true`) always begin at `visible`, sealed first unless the statement is an
-    /// [`Opening::AutocommitBlindWrite`]; clean read-only `FULL` statements begin at
-    /// `durable_visible` whenever no external undurable state or schema change exists. At `FULL`,
+    /// (`for_write == true`) begin at `visible` (sealed first unless [`Opening::AutocommitBlindWrite`]),
+    /// except clean explicit `READ COMMITTED` / `READ UNCOMMITTED` first-write openings
+    /// ([`Opening::InTransactionWrite`]); clean read-only `FULL` statements and clean explicit
+    /// `Level::statement_snapshots` openings at `FULL` or `Deferred` begin at `durable_visible`
+    /// whenever no undurable read floor holds. Non-statement-snapshot `Deferred` openings
+    /// (including SQLite default `level: None`, plain `BEGIN`, `REPEATABLE READ`, and autocommit
+    /// reads) begin at `visible`. At `FULL`,
     /// reads settle their full snapshot start ([`Switch::settle_read_unlocked`]) while writes
     /// settle only externally owed commits ([`Switch::settle_snapshot`]) so concurrent group-commit
     /// writers pipeline freely: an autocommit write's own `F_FULLFSYNC` covers its snapshot before
@@ -2319,11 +2332,15 @@ impl Switch {
         // An explicit SERIALIZABLE transaction can write after it reads, so it never reads older
         // than a snapshot an SSI read served without a transaction ([`Storage::ssi_fast_read_floor`]).
         let serializable_txn = opening.in_transaction() && state.is_ssi();
-        let statement_snapshot = opening == Opening::InTransactionWrite
-            && state.level.is_some_and(Level::statement_snapshots);
-        let needs_latest = self.needs_latest_snapshot(durable_ts, for_write && !statement_snapshot)
-            || (serializable_txn
-                && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
+        let statement_snapshot = opening.in_transaction()
+            && state.level.is_some_and(Level::statement_snapshots)
+            && (!for_write || opening == Opening::InTransactionWrite);
+        let needs_latest = if statement_snapshot {
+            self.needs_latest_statement_snapshot(mode, durable_ts)
+        } else {
+            self.needs_latest_snapshot(mode, durable_ts, for_write)
+        } || (serializable_txn
+            && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
         let lift_checked = serializable_txn && !needs_latest;
         let header_at = self.header_at.load(Ordering::Acquire);
 
@@ -2541,7 +2558,7 @@ impl Switch {
             return Ok(None);
         };
         self.last_snap_slot.store(slot, Ordering::Relaxed);
-        let safe = !self.needs_latest_snapshot(snap.start, false)
+        let safe = !self.needs_latest_snapshot(self.sync_mode(), snap.start, false)
             && (!is_ssi
                 || (self.db.v.clock.max_out_first_commit_ts() <= snap.start
                     && self.db.v.clock.has_no_older_open_txn(snap.start)));
@@ -2696,7 +2713,7 @@ impl Switch {
         // A DDL committing between the first cookie check and the pin is in `snap`; the cookie
         // read again after the pin catches it, so the plan never decodes a record it was not
         // compiled for.
-        // At `FULL` the mode is not `OFF`, so `needs_latest_snapshot(start, false)` is its floor.
+        // At `FULL`, `needs_latest_snapshot(Full, start, false)` reduces to its floor.
         let safe = self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read && self.has_undurable_read_floor(snap.start))
             && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
@@ -3219,7 +3236,7 @@ impl Switch {
         let guard = LeasedUnpinGuard(&self.db.v.clock, slot);
 
         let safe = self.storage.schema_cookie_matches(schema_cookie)
-            && !(durable_read && self.needs_latest_snapshot(snap.start, false))
+            && !(durable_read && self.needs_latest_snapshot(self.sync_mode(), snap.start, false))
             && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
         if !safe || !self.ensure_route_trees(route, &snap, cache) {
             return Ok(BatchPointOutcome::Fallback);
@@ -9969,6 +9986,160 @@ mod tests {
             "a read past its own owed commit shows w's commit and waits for it"
         );
         r.execute("COMMIT").unwrap();
+    }
+
+    /// T-T1.3.1, AC-NS.2.1, AC-T1.1.1 (BUGBASH-DEFERRED-WIRE-FIX): deferred durable-snapshot
+    /// pinning is scoped strictly to clean explicit `Level::statement_snapshots` (`READ COMMITTED`)
+    /// openings and renewals. With durable value `100` and a held deferred update to `200`, clean
+    /// deferred readers observe:
+    /// - SQLite default autocommit scan (`level: None`): `200`, `snap == held_ts`, `dep == held_ts`;
+    /// - plain `BEGIN` first scan (`level: None`): `200`, `snap == held_ts`, `dep == held_ts`;
+    /// - `REPEATABLE READ` first scan: `200`, `snap == held_ts`, `dep == held_ts`;
+    /// - `READ COMMITTED` autocommit scan: `200`, `snap == held_ts`, `dep == held_ts`;
+    /// - clean explicit `READ COMMITTED` read-only (`InTransaction`) and first-write
+    ///   (`InTransactionWrite`): `100`, `snap == durable_ts`, `dep == 0`;
+    /// - an external `SyncMode::Off` commit to `300`: observed with `dep == off_ts` even by clean
+    ///   explicit `READ COMMITTED`.
+    #[test]
+    fn deferred_durable_pin_scoped_to_statement_snapshots() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let connect = || {
+            db.connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap()
+        };
+        let setup = connect();
+        setup
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO t (id, v) VALUES (1, 100), (2, 100)")
+            .unwrap();
+        let storage = setup.versioned_storage().unwrap();
+        storage.sync_through(storage.newest()).unwrap();
+        let durable_ts = storage.durable_published();
+
+        let make_reader = |level: Option<super::Level>| {
+            let conn = connect();
+            conn.set_versioned_deferred_sync(true);
+            if let Some(lvl) = level {
+                conn.set_isolation(lvl);
+            }
+            // Prepare while durable so schema loading does not disturb the held-commit check.
+            let scan = conn
+                .prepare("SELECT v FROM t WHERE id >= 1 AND id <= 1")
+                .unwrap();
+            assert_eq!(conn.last_dependency_ts(), 0);
+            (conn, scan)
+        };
+        let run_scan = |stmt: &mut crate::Statement| -> i64 {
+            stmt.reset().unwrap();
+            let before = stmt.metrics().insn_executed;
+            let rows = stmt.run_collect_rows().unwrap();
+            assert!(
+                stmt.metrics().insn_executed > before,
+                "non-vacuity: range scan executes on VDBE"
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].len(), 1);
+            match rows[0][0] {
+                crate::Value::Numeric(crate::Numeric::Integer(v)) => v,
+                ref other => panic!("expected integer value, got {other:?}"),
+            }
+        };
+
+        let (r_auto_none, mut s_auto_none) = make_reader(None);
+        let (r_begin_none, mut s_begin_none) = make_reader(None);
+        let (r_rr, mut s_rr) = make_reader(Some(super::Level::RepeatableRead));
+        let (r_rc_auto, mut s_rc_auto) = make_reader(Some(super::Level::ReadCommitted));
+        let (r_rc_ro, mut s_rc_ro) = make_reader(Some(super::Level::ReadCommitted));
+        let (r_rc_wr, mut s_rc_wr) = make_reader(Some(super::Level::ReadCommitted));
+        let (r_off_none, mut s_off_none) = make_reader(None);
+        let (r_off_rc, mut s_off_rc) = make_reader(Some(super::Level::ReadCommitted));
+
+        let writer = connect();
+        writer.set_versioned_deferred_sync(true);
+        writer.execute("UPDATE t SET v = 200 WHERE id = 1").unwrap();
+        let held_ts = writer.last_versioned_commit_ts();
+        assert!(
+            held_ts > durable_ts && storage.durable_published() == durable_ts,
+            "non-vacuity: held deferred commit {held_ts} sits past durable {durable_ts}"
+        );
+
+        // 1. SQLite default autocommit scan (level: None).
+        assert_eq!(run_scan(&mut s_auto_none), 200);
+        assert_eq!(r_auto_none.last_read_snapshot_ts(), held_ts);
+        assert_eq!(r_auto_none.last_dependency_ts(), held_ts);
+
+        // 2. Plain BEGIN first scan (level: None).
+        r_begin_none.execute("BEGIN").unwrap();
+        assert_eq!(run_scan(&mut s_begin_none), 200);
+        assert_eq!(r_begin_none.last_read_snapshot_ts(), held_ts);
+        assert_eq!(r_begin_none.last_dependency_ts(), held_ts);
+        r_begin_none.execute("COMMIT").unwrap();
+
+        // 3. REPEATABLE READ first scan.
+        r_rr.execute("BEGIN").unwrap();
+        assert_eq!(run_scan(&mut s_rr), 200);
+        assert_eq!(r_rr.last_read_snapshot_ts(), held_ts);
+        assert_eq!(r_rr.last_dependency_ts(), held_ts);
+        r_rr.execute("COMMIT").unwrap();
+
+        // 4. Autocommit READ COMMITTED scan matches direct point / own_snapshot (latest).
+        assert_eq!(run_scan(&mut s_rc_auto), 200);
+        assert_eq!(r_rc_auto.last_read_snapshot_ts(), held_ts);
+        assert_eq!(r_rc_auto.last_dependency_ts(), held_ts);
+
+        // 5. Clean explicit READ COMMITTED read-only (Opening::InTransaction).
+        r_rc_ro.execute("BEGIN").unwrap();
+        r_rc_ro.renew_snapshot().unwrap();
+        assert_eq!(run_scan(&mut s_rc_ro), 100);
+        assert_eq!(r_rc_ro.last_read_snapshot_ts(), durable_ts);
+        assert_eq!(r_rc_ro.last_dependency_ts(), 0);
+        r_rc_ro.execute("COMMIT").unwrap();
+
+        // 6. Clean explicit READ COMMITTED first-write (Opening::InTransactionWrite).
+        r_rc_wr.execute("BEGIN").unwrap();
+        r_rc_wr.renew_snapshot().unwrap();
+        r_rc_wr
+            .execute("UPDATE t SET v = 150 WHERE id = 2")
+            .unwrap();
+        assert_eq!(r_rc_wr.last_read_snapshot_ts(), durable_ts);
+        assert_eq!(r_rc_wr.last_dependency_ts(), 0);
+        r_rc_wr.renew_snapshot().unwrap();
+        assert_eq!(run_scan(&mut s_rc_wr), 100);
+        assert_eq!(r_rc_wr.last_read_snapshot_ts(), durable_ts);
+        assert_eq!(r_rc_wr.last_dependency_ts(), 0);
+        r_rc_wr.execute("ROLLBACK").unwrap();
+
+        assert_eq!(
+            storage.durable_published(),
+            durable_ts,
+            "non-vacuity: none of the deferred reads forced a flush"
+        );
+
+        // 7. External SyncMode::Off commit raises the undurable floor for all readers.
+        let writer_off = connect();
+        writer_off.set_sync_mode(crate::SyncMode::Off);
+        writer_off
+            .execute("UPDATE t SET v = 300 WHERE id = 1")
+            .unwrap();
+        let off_ts = writer_off.last_versioned_commit_ts();
+        assert!(
+            off_ts > held_ts && storage.durable_published() == durable_ts,
+            "non-vacuity: OFF commit {off_ts} is still unflushed"
+        );
+
+        assert_eq!(run_scan(&mut s_off_none), 300);
+        assert_eq!(r_off_none.last_read_snapshot_ts(), off_ts);
+        assert_eq!(r_off_none.last_dependency_ts(), off_ts);
+
+        r_off_rc.execute("BEGIN").unwrap();
+        r_off_rc.renew_snapshot().unwrap();
+        assert_eq!(run_scan(&mut s_off_rc), 300);
+        assert_eq!(r_off_rc.last_read_snapshot_ts(), off_ts);
+        assert_eq!(r_off_rc.last_dependency_ts(), off_ts);
+        r_off_rc.execute("COMMIT").unwrap();
     }
 
     /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #2, Fekete et al. read-only anomaly): T3 sets x = 1 at
