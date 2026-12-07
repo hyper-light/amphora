@@ -1749,6 +1749,10 @@ pub(crate) enum VersionedPathProbe {
         db_path: PathBuf,
         versioned_dir: PathBuf,
     },
+    Ambiguous {
+        canonical_dir: PathBuf,
+        raw_dir: PathBuf,
+    },
     DanglingSymlink {
         versioned_dir: PathBuf,
     },
@@ -1759,39 +1763,116 @@ pub(crate) enum VersionedPathProbe {
 }
 
 /// Probes both canonical (`resolved`) and raw (`raw`) `<path>-versioned` sibling directories.
-/// Fails closed if either spelling hits a metadata lookup error or dangling symlink; otherwise
-/// returns the first present `(db_path, versioned_dir)` pair, preferring `resolved`.
+/// Fails closed on any metadata lookup error, dangling symlink, or two distinct present
+/// `-versioned` directories; otherwise returns the present `(db_path, versioned_dir)` pair.
 pub(crate) fn probe_versioned_paths(resolved: &Path, raw: &Path) -> VersionedPathProbe {
     let resolved_versioned = versioned_dir_of(resolved);
     let raw_versioned = versioned_dir_of(raw);
-    let same = raw_versioned == resolved_versioned;
-    let mut present: Option<(PathBuf, PathBuf)> = None;
-    let candidates: [(&Path, PathBuf); 2] = [(resolved, resolved_versioned), (raw, raw_versioned)];
-    for (idx, (db_path, versioned_dir)) in candidates.into_iter().enumerate() {
-        if idx == 1 && same {
-            break;
+    let resolved_present = match probe_versioned_dir(&resolved_versioned) {
+        Ok(VersionedDirState::Absent) => false,
+        Ok(VersionedDirState::Present) => true,
+        Ok(VersionedDirState::DanglingSymlink) => {
+            return VersionedPathProbe::DanglingSymlink {
+                versioned_dir: resolved_versioned,
+            };
         }
-        match probe_versioned_dir(&versioned_dir) {
-            Ok(VersionedDirState::Absent) => {}
-            Ok(VersionedDirState::Present) => {
-                if present.is_none() {
-                    present = Some((db_path.to_path_buf(), versioned_dir));
+        Err(err) => {
+            return VersionedPathProbe::Error {
+                versioned_dir: resolved_versioned,
+                err,
+            };
+        }
+    };
+    if raw_versioned == resolved_versioned {
+        return if resolved_present {
+            VersionedPathProbe::Present {
+                db_path: resolved.to_path_buf(),
+                versioned_dir: resolved_versioned,
+            }
+        } else {
+            VersionedPathProbe::Absent
+        };
+    }
+    let raw_present = match probe_versioned_dir(&raw_versioned) {
+        Ok(VersionedDirState::Absent) => false,
+        Ok(VersionedDirState::Present) => true,
+        Ok(VersionedDirState::DanglingSymlink) => {
+            return VersionedPathProbe::DanglingSymlink {
+                versioned_dir: raw_versioned,
+            };
+        }
+        Err(err) => {
+            return VersionedPathProbe::Error {
+                versioned_dir: raw_versioned,
+                err,
+            };
+        }
+    };
+    match (resolved_present, raw_present) {
+        (false, false) => VersionedPathProbe::Absent,
+        (true, false) => VersionedPathProbe::Present {
+            db_path: resolved.to_path_buf(),
+            versioned_dir: resolved_versioned,
+        },
+        (false, true) => VersionedPathProbe::Present {
+            db_path: raw.to_path_buf(),
+            versioned_dir: raw_versioned,
+        },
+        (true, true) => {
+            let canonical_resolved = match std::fs::canonicalize(&resolved_versioned) {
+                Ok(path) => path,
+                Err(err) => {
+                    return VersionedPathProbe::Error {
+                        versioned_dir: resolved_versioned,
+                        err,
+                    };
+                }
+            };
+            let canonical_raw = match std::fs::canonicalize(&raw_versioned) {
+                Ok(path) => path,
+                Err(err) => {
+                    return VersionedPathProbe::Error {
+                        versioned_dir: raw_versioned,
+                        err,
+                    };
+                }
+            };
+            if canonical_resolved != canonical_raw {
+                return VersionedPathProbe::Ambiguous {
+                    canonical_dir: resolved_versioned,
+                    raw_dir: raw_versioned,
+                };
+            }
+            let resolved_is_symlink = match std::fs::symlink_metadata(&resolved_versioned) {
+                Ok(meta) => meta.file_type().is_symlink(),
+                Err(err) => {
+                    return VersionedPathProbe::Error {
+                        versioned_dir: resolved_versioned,
+                        err,
+                    };
+                }
+            };
+            let raw_is_symlink = match std::fs::symlink_metadata(&raw_versioned) {
+                Ok(meta) => meta.file_type().is_symlink(),
+                Err(err) => {
+                    return VersionedPathProbe::Error {
+                        versioned_dir: raw_versioned,
+                        err,
+                    };
+                }
+            };
+            if resolved_is_symlink && !raw_is_symlink {
+                VersionedPathProbe::Present {
+                    db_path: raw.to_path_buf(),
+                    versioned_dir: raw_versioned,
+                }
+            } else {
+                VersionedPathProbe::Present {
+                    db_path: resolved.to_path_buf(),
+                    versioned_dir: resolved_versioned,
                 }
             }
-            Ok(VersionedDirState::DanglingSymlink) => {
-                return VersionedPathProbe::DanglingSymlink { versioned_dir };
-            }
-            Err(err) => {
-                return VersionedPathProbe::Error { versioned_dir, err };
-            }
         }
-    }
-    match present {
-        Some((db_path, versioned_dir)) => VersionedPathProbe::Present {
-            db_path,
-            versioned_dir,
-        },
-        None => VersionedPathProbe::Absent,
     }
 }
 
@@ -1847,6 +1928,25 @@ impl Database {
                         "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
                         db_path.display(),
                         versioned_dir.display(),
+                    ),
+                });
+            }
+            VersionedPathProbe::Ambiguous {
+                canonical_dir,
+                raw_dir,
+            } => {
+                let entry = if replica.is_some() {
+                    "Database::open_replicated"
+                } else {
+                    "Database::open"
+                };
+                return Err(Refusal::Invalid {
+                    what: "database storage".to_owned(),
+                    why: format!(
+                        "{} resolves to two distinct versioned storage directories ({} and {}); {entry} refuses to open an ambiguous database layout",
+                        raw_path.display(),
+                        canonical_dir.display(),
+                        raw_dir.display(),
                     ),
                 });
             }
@@ -6092,6 +6192,115 @@ mod records_reads {
                 "probe_versioned_dir must propagate EACCES instead of returning Absent",
             );
             assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_versioned_paths_refuses_distinct_ambiguous_dirs_and_handles_aliases() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let disk = dir.path().join("disk");
+        std::fs::create_dir_all(&node).unwrap();
+        std::fs::create_dir_all(&disk).unwrap();
+
+        let visible = node.join("state.db");
+        let physical = disk.join("data.db");
+        std::fs::write(&physical, b"").unwrap();
+        symlink(&physical, &visible).unwrap();
+        let resolved = resolved_path(&visible).unwrap();
+        let raw_ver = versioned_dir_of(&visible);
+        let canonical_ver = versioned_dir_of(&resolved);
+
+        // 1. Raw-only present selects raw spelling.
+        std::fs::create_dir(&raw_ver).unwrap();
+        match probe_versioned_paths(&resolved, &visible) {
+            VersionedPathProbe::Present {
+                db_path,
+                versioned_dir,
+            } => {
+                assert_eq!(db_path, visible);
+                assert_eq!(versioned_dir, raw_ver);
+            }
+            other => panic!("expected raw-only Present, got {other:?}"),
+        }
+
+        // 2. Canonical symlink pointing to same raw directory is Present (not Ambiguous).
+        symlink(&raw_ver, &canonical_ver).unwrap();
+        match probe_versioned_paths(&resolved, &visible) {
+            VersionedPathProbe::Present {
+                db_path,
+                versioned_dir,
+            } => {
+                assert_eq!(db_path, visible);
+                assert_eq!(versioned_dir, raw_ver);
+            }
+            other => panic!("expected same-target Present, got {other:?}"),
+        }
+        std::fs::remove_file(&canonical_ver).unwrap();
+
+        // 3. Distinct present directories return Ambiguous and Database::open refuses Invalid.
+        std::fs::create_dir(&canonical_ver).unwrap();
+        match probe_versioned_paths(&resolved, &visible) {
+            VersionedPathProbe::Ambiguous {
+                canonical_dir,
+                raw_dir,
+            } => {
+                assert_eq!(canonical_dir, canonical_ver);
+                assert_eq!(raw_dir, raw_ver);
+            }
+            other => panic!("expected Ambiguous for distinct -versioned dirs, got {other:?}"),
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        let err = Database::open(&visible, until)
+            .err()
+            .expect("Database::open must refuse distinct ambiguous -versioned dirs");
+        assert!(
+            matches!(err, Refusal::Invalid { ref what, ref why } if what == "database storage" && why.contains("distinct versioned storage")),
+            "Database::open must refuse distinct ambiguous -versioned dirs with Invalid, got: {err:?}"
+        );
+        let log_path = dir.path().join("raft.log");
+        let cfg = api::replication::ReplicaConfig {
+            node_id: 1,
+            voters: vec![1],
+            learners: Vec::new(),
+            bootstrap: None,
+        };
+        let repl_err = Database::open_replicated(&visible, &log_path, cfg, until)
+            .err()
+            .expect("Database::open_replicated must refuse distinct ambiguous -versioned dirs");
+        assert!(
+            matches!(repl_err, Refusal::Invalid { ref what, ref why } if what == "database storage" && why.contains("distinct versioned storage")),
+            "Database::open_replicated must refuse distinct ambiguous -versioned dirs, got: {repl_err:?}"
+        );
+        assert!(
+            !log_path.exists(),
+            "refused open_replicated must not create raft.log"
+        );
+
+        // 4. EACCES on raw -versioned while canonical is present fails closed with Error.
+        std::fs::remove_dir(&raw_ver).unwrap();
+        let volume = dir.path().join("volume");
+        let payload = volume.join("payload");
+        std::fs::create_dir_all(&payload).unwrap();
+        symlink(&payload, &raw_ver).unwrap();
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+        match probe_versioned_paths(&resolved, &visible) {
+            VersionedPathProbe::Error { versioned_dir, err } => {
+                assert_eq!(versioned_dir, raw_ver);
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("expected Error on raw EACCES, got {other:?}"),
         }
     }
 }

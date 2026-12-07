@@ -69,12 +69,16 @@ and the signal loop, not accept loops.
   `open_backed_up`) and `Database::open_replicated*` share one guard in `Database::owner` that
   probes both canonical and raw `<path>-versioned` paths via fallible filesystem metadata before
   taking a lease or mutating the folder, returning `Refusal::Invalid` when versioned storage (or a
-  dangling `-versioned` symlink) is present and `Refusal::Unavailable` on metadata lookup errors
-  such as `EACCES`. Sibling daemon/CLI checks (`open_sqlite`, `SqliteEngine::for_folder`,
-  `Embedded::open`, `cli_backup`) use the same fallible probe so metadata errors never fall back
-  to the store; `cli_backup` shares the canonical-and-raw dual probe (`probe_versioned_paths`) so
-  backing up through a symlink alias routes healthy aliases to versioned backup and fails closed on
-  metadata errors or dangling `-versioned` links.
+  dangling `-versioned` symlink, or two distinct present `-versioned` directories) is present and
+  `Refusal::Unavailable` on metadata lookup errors such as `EACCES`. Sibling daemon/CLI checks
+  (`open_sqlite`, `SqliteEngine::for_folder`, `Embedded::open`, `cli_backup`) use the same fallible
+  probe so metadata errors never fall back to the store; `cli_backup` shares the canonical-and-raw
+  dual probe (`probe_versioned_paths`) so backing up through a symlink alias routes healthy aliases
+  (canonical-only, raw-only, or same-target `-versioned` directories) to versioned backup (locking
+  and copying the resolved regular database file while checkpointing the selected spelling and
+  canonical versioned directory), emits deduplicated sibling `postgres.db` notices across both raw
+  and resolved parent directories, and fails closed without mutating disk or creating an archive on
+  distinct ambiguous `-versioned` directories, metadata errors, or dangling `-versioned` links.
 - **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
   store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
@@ -93,9 +97,13 @@ Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
 `database_open_replicated_refuses_versioned_owned_state_db_without_mutation`, and
 `database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without_mutation`
 (`crates/amphora/tests/sqlite_wire_versioned.rs`), `probe_versioned_dir_classifies_states_and_propagates_eacces`
+and `probe_versioned_paths_refuses_distinct_ambiguous_dirs_and_handles_aliases`
 (`crates/amphora/src/database.rs`), and
 `sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces`,
 `cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces`,
+`cli_backup_refuses_distinct_ambiguous_versioned_dirs_without_mutation`,
+`cli_backup_raw_only_symlink_alias_backs_up_and_restores_payload`,
+`cli_backup_dual_parent_sibling_pg_notice_warns_and_deduplicates`,
 `db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`,
 `db_executor_pool_survives_panicking_jobs_without_stranding_pool`, and
 `db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist`

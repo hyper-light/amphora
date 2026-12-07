@@ -100,7 +100,7 @@ amphora start --data ./n1 --node 1 --peers 1@127.0.0.1:7401,2@127.0.0.1:7402,3@1
 |---|---|---|
 | **Embedded** | `Database::open(...)` / Python / TS | In-process, zero server threads, multi-core parallel writes, `<5 ms` startup |
 | **Single Server** | `amphora start --data ./db` | Drop-in PG 19 + SQLite + `Records`, `/metrics` + `/healthz`, online `backup`/`restore` |
-| **Replicated Cluster** | `amphora start --node 1 --peers ...` | Raft + Lifeguard + Late Homework, PQ hybrid mTLS 1.3, cross-group Parallel Commits, fenced resharding |
+| **Replicated Cluster** | `amphora start --node 1 --peers ... [--cert ... --key ... --roots ...]` | Raft + Lifeguard + Late Homework, PQ hybrid peer mTLS 1.3 (with `--cert`, `--key`, `--roots`), cross-group Parallel Commits, fenced resharding |
 | **Sovereign Fleet** | [Planet-Scale Design](docs/design/DISTRIBUTED.md) | 5-role disaggregation, built-in LRC/Clay erasure-coded storage, F1 online schema, SPIFFE identity, zero cloud dependency |
 
 ### Supported Platforms
