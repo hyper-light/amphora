@@ -1499,6 +1499,12 @@ and `Statement::try_stream_point_batch_fast_in_burst(&mut self, burst: &ReadBurs
   resolved table rowid on hit for `UniqueIntIndex`). Under deferred sync (`SyncMode::Deferred`) and
   `SyncMode::Off`, every read advances `last_dependency_ts` / `unflushed_external_ts` via
   `Switch::read_at(seen)` identically to VDBE.
+- **Per-lookup bookkeeping (`CP25-FIX-1-S4`).** A fast lookup counts itself in the connection's
+  metrics with one relaxed atomic add, to `fast_point_hits` or `fast_point_misses`;
+  `AtomicConnectionMetrics::read` folds the two into `total_statements`, `btree_seeks`,
+  `btree_table_seeks`, `rows_read` and `max_rows_read_per_statement` as the VDBE counts a run.
+  `Switch::read_at` raises `last_read_snapshot_ts` (written only there, only upward) only when the
+  read's snapshot is newer, so reads at an unchanged durable watermark make no read-modify-write.
 - **Single-snapshot staged batch lookups (`Statement::try_stream_point_batch_fast`,
   `Statement::try_stream_point_batch_fast_in_burst`, `blink::Tree::route_batch_u64` +
   `probe_routed_u64_with`, `Switch::read_rowid_point_batch_fast`,
@@ -1573,7 +1579,16 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
      `RowidAllocator` auto-rowid allocation (lazily seeded once from committed max rowid with no
      SSI tail range read), explicit rowid and `UniqueIntBe8` duplicate-key checks (`23505` /
      `UNIQUE constraint failed`), exact direct `-9223372036854775808` `INTEGER` literal/default
-     parity, and atomic table + index insertion.
+     parity, and atomic table + index insertion. An explicit rowid is checked and written in one
+     descent through the statement's held tree (`Database::put_if_absent_on_vtree`, the VDBE's
+     check-and-insert); when the leaf may hold the key, the insert falls back to the probe and
+     the put, so duplicate refusal, blind-write renewal and SSI tracking are unchanged.
+- **The transaction a direct write opens.** Inside an explicit transaction with none open yet, a
+  direct write opens it as `Opening::InTransactionWrite` (`Switch::begin_direct_write_txn`), as
+  the VDBE's statement savepoint does (`Switch::begin_statement`). At READ COMMITTED that opening
+  reads at `durable_published` when no undurable read floor holds, the snapshot `Switch::renew`
+  gives the transaction's later statements, so its answer waits on no other session's flush
+  (`docs/design/postgres.md` section 12); every other opening is unchanged.
 - **Automatic zero-knob contention-triggered escrow (`Switch::execute_direct_delta_update`).**
   Cold rows execute as 0-VDBE B-link delta patches (`escrow_bamboo::patch_record_int_column` +
   `Database::put`), avoiding `gate.write()` stalls and slot exhaustion on cold account tables.

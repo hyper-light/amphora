@@ -1178,6 +1178,31 @@ never assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll
 flush (its own, or another session's that a read here saw: `ObservedStatements::release_if_settled`
 asks both `durable` and `fence`), so a graceful drain never ends while an answer waits on the flush.
 
+**What an answer waits on.** An answer is fenced on the newest commit its snapshot may show
+(`Switch::read_at`), so the snapshot a statement takes decides whether it waits. At deferred sync,
+each statement of a READ COMMITTED transaction after its first renews to `durable_published`
+(`Switch::renew`) when the connection has no undurable read floor (`Switch::needs_latest_snapshot`:
+its own unflushed commit, a commit one of its answers already depended on, a catalog or header
+change past `durable_published`), so its answer waits on no other session's flush. A READ
+COMMITTED transaction opened by a write statement takes that same snapshot: the write's statement
+savepoint (`Switch::begin_statement`, run before the statement's first cursor) or its direct write
+(`Switch::begin_direct_write_txn`) opens it as `Opening::InTransactionWrite`, which
+`Switch::txn_locked` begins at `durable_published` when no undurable read floor holds. Other
+openings are unchanged: a read-only one (`for_write == false`) already began there when clean,
+while a cursor that opens a write-capable transaction (`CursorIntent::opens_write_txn`, as
+`Opening::InTransaction`) and a REPEATABLE READ or SERIALIZABLE write opening still take every
+commit published, the latter because every later statement reads at that snapshot. A write that
+meets a row a commit newer than its snapshot changed follows it
+(`Clock::follow`, section 8), and its answer then depends on that commit; an INSERT that meets a
+key such a commit inserted is undone and run again (`Switch::refused`), at the latest snapshot, and
+answers `23505`. Before this opening, pgbench's `simple_update` (BEGIN, UPDATE, SELECT, INSERT, END)
+at 32 clients waited about half a flush at its UPDATE (5.4–6.2 ms) and none at the SELECT and
+INSERT (0.3–0.6 ms; CP25-FIX-1 live pgbench `-c 32 -M prepared -r`, 2026-12-07, macOS arm64 under
+load); with it, the UPDATE waits only when it meets a row another session's unflushed commit
+changed (not yet measured live). `switch.rs`
+`cp25_3b_deferred_read_committed_statements_read_durable_until_they_depend` checks the renewal,
+and `cp25_s3_read_committed_first_write_statement_uses_durable_snapshot_when_clean` the opening.
+
 **Why.** PostgreSQL acknowledges a commit only once its WAL is flushed (`XLogFlush` in
 `RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c) and lets concurrent commits
 share a flush (`CommitDelay`, `XLogFlush`'s group flush). Before this, each autocommit statement and
