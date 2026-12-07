@@ -13371,8 +13371,9 @@ impl Versioned {
         })
     }
 
-    /// Fast lock-free auto-rowid allocation for `txn` on `tree_id` when already seeded, optionally
-    /// observing an explicit `after` rowid first.
+    /// Fast lock-free auto-rowid allocation for `txn` on `tree_id` when already seeded (or when
+    /// `tree_id` is an uncommitted provisional tree created by `txn`, which has zero committed
+    /// rows), optionally observing an explicit `after` rowid first.
     pub(crate) fn try_next_rowid_after_for_txn(
         &self,
         txn: &mut Txn,
@@ -13380,14 +13381,25 @@ impl Versioned {
         after: Option<i64>,
     ) -> Result<RowidTryAlloc<(i64, Option<i64>)>> {
         let txn_id = txn.id;
+        let is_provisional = txn.provisional_made.contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
-            if !vt.rowid_is_initialized() {
+            let needs_provisional_seed = if vt.rowid_is_initialized() {
+                false
+            } else if is_provisional {
+                true
+            } else {
                 return Ok(RowidTryAlloc::Uninitialized);
-            }
+            };
             if let Some(seen) = after {
                 let bumped = vt.rowid_observe_registered(track.shard, seen);
                 track.record(seen, bumped);
+            }
+            if needs_provisional_seed {
+                vt.rowid_ensure_initialized(None);
+                if track.baseline == RowidBaseline::Uninitialized {
+                    track.has_bump = true;
+                }
             }
             let allocated = vt.rowid_allocate_cas();
             if let Some((next, _)) = allocated {
@@ -13423,7 +13435,8 @@ impl Versioned {
     }
 
     /// Fast lock-free contiguous block reservation of `count` auto-generated rowids for `txn` on
-    /// `tree_id` when already seeded.
+    /// `tree_id` when already seeded (or when `tree_id` is an uncommitted provisional tree created
+    /// by `txn`, which has zero committed rows).
     pub(crate) fn try_next_rowid_block_for_txn(
         &self,
         txn: &mut Txn,
@@ -13431,10 +13444,17 @@ impl Versioned {
         count: i64,
     ) -> Result<RowidTryAlloc<i64>> {
         let txn_id = txn.id;
+        let is_provisional = txn.provisional_made.contains(&tree_id);
         self.with_tree_for_txn(tree_id, txn_id, |vt| {
             let track = Self::ensure_txn_rowid_tree(txn, &self.trees, vt)?;
             if !vt.rowid_is_initialized() {
-                return Ok(RowidTryAlloc::Uninitialized);
+                if !is_provisional {
+                    return Ok(RowidTryAlloc::Uninitialized);
+                }
+                vt.rowid_ensure_initialized(None);
+                if track.baseline == RowidBaseline::Uninitialized {
+                    track.has_bump = true;
+                }
             }
             let base_max = vt.rowid_allocate_block_cas(count);
             if count > 0 {

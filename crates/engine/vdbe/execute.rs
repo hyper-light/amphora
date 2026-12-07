@@ -12897,7 +12897,7 @@ pub fn op_function(
                 state.registers[*dest].set_value(result);
             }
             ScalarFunc::TursoVersion => {
-                if !program.connection.is_db_initialized() {
+                if !program.connection.db.initialized() {
                     state.registers[*dest].set_text(Text::new(info::build::PKG_VERSION))?;
                 } else {
                     let version_integer =

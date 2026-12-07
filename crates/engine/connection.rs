@@ -3590,7 +3590,9 @@ impl Connection {
             pager.set_schema_cookie(None);
         }
 
-        let on_disk_schema_version = if mv_store.as_ref().is_some() {
+        let on_disk_schema_version = if let Some(switch) = self.versioned.as_ref() {
+            switch.effective_schema_cookie()
+        } else if mv_store.as_ref().is_some() {
             self.read_current_schema_cookie().or_else(|err| match err {
                 LimboError::Page1NotAlloc => Ok(0),
                 other => Err(other),
@@ -3648,6 +3650,9 @@ impl Connection {
         // (in most cases, it will be automatically closed if stmt was executed properly)
         if previous == TransactionState::Read {
             pager.end_read_tx();
+            if let Some(switch) = self.versioned.as_ref() {
+                let _ = switch.finish(true);
+            }
         }
         if !had_main_mv_tx {
             self.clear_internal_main_mvcc_tx(&pager);
@@ -3907,6 +3912,9 @@ impl Connection {
         );
         if previous == TransactionState::Read {
             pager.end_read_tx();
+            if let Some(switch) = self.versioned.as_ref() {
+                let _ = switch.finish(true);
+            }
         }
         self.clear_internal_main_mvcc_tx(&pager);
 
@@ -7030,7 +7038,7 @@ impl Connection {
     }
 
     pub fn is_db_initialized(&self) -> bool {
-        self.db.initialized()
+        self.db.initialized() || self.versioned.is_some()
     }
 
     pub(crate) fn get_pager_from_database_index(&self, index: &usize) -> Result<Arc<Pager>> {

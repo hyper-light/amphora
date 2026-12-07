@@ -811,3 +811,126 @@ fn passive_durable_advance_subscription_and_compaction_flusher_kick() {
     );
     assert!(storage.durable_published() >= target_ts);
 }
+
+#[test]
+fn analyze_and_provisional_table_auto_rowid_commit_and_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("analyze_provisional.db");
+
+    {
+        let (_db, conn) = open_versioned_sqlite(&path, None);
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, n INT NOT NULL, tag TEXT)")
+            .unwrap();
+        conn.execute("CREATE UNIQUE INDEX idx_items_n ON items(n)")
+            .unwrap();
+        conn.execute("INSERT INTO items VALUES (1, 10, 'alpha'), (2, 20, 'beta')")
+            .unwrap();
+
+        let storage = conn.versioned_storage().unwrap();
+        let slots_before = storage.tree_slot_count();
+        let records_before = storage.log_counters().records;
+
+        // 1. Rolled-back `ANALYZE` creates provisional `sqlite_stat1` +
+        //    `__turso_internal_column_stats`, populates them via auto-rowid, then discards both
+        //    with 0 leaked tree IDs and 0 redo records.
+        conn.execute("BEGIN").unwrap();
+        conn.execute("ANALYZE").unwrap();
+        assert!(query_i64(&conn, "SELECT count(*) FROM sqlite_stat1") > 0);
+        assert!(query_i64(&conn, "SELECT count(*) FROM __turso_internal_column_stats") > 0);
+        assert_eq!(
+            storage.tree_slot_count(),
+            slots_before,
+            "uncommitted ANALYZE must not bump committed TreeTable slots"
+        );
+        assert_eq!(
+            storage.log_counters().records,
+            records_before,
+            "uncommitted ANALYZE must emit 0 eager redo records"
+        );
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            storage.tree_slot_count(),
+            slots_before,
+            "rolled-back ANALYZE must leak 0 tree IDs"
+        );
+        assert_eq!(
+            storage.log_counters().records,
+            records_before,
+            "rolled-back ANALYZE must emit 0 redo records"
+        );
+        assert!(conn.prepare("SELECT * FROM sqlite_stat1").is_err());
+        assert!(conn
+            .prepare("SELECT * FROM __turso_internal_column_stats")
+            .is_err());
+
+        // 2. Same-transaction `CREATE TABLE` + explicit negative rowid + auto-rowid + multi-row
+        //    insert + savepoint unwind must match SQLite 3.54.1 rowid numbering on provisional
+        //    tables (seed = None, never clobbered to 0 before explicit negative rowid).
+        conn.execute("BEGIN").unwrap();
+        conn.execute("CREATE TABLE neg_prov (v TEXT)").unwrap();
+        conn.execute("SAVEPOINT sp_empty").unwrap();
+        conn.execute("INSERT INTO neg_prov (v) VALUES ('one'), ('two')")
+            .unwrap();
+        assert_eq!(
+            query_rows(&conn, "SELECT rowid, v FROM neg_prov ORDER BY rowid"),
+            vec![
+                vec![Value::from_i64(1), Value::from_text("one".to_owned())],
+                vec![Value::from_i64(2), Value::from_text("two".to_owned())],
+            ]
+        );
+        conn.execute("ROLLBACK TO sp_empty").unwrap();
+        conn.execute("RELEASE sp_empty").unwrap();
+        conn.execute("INSERT INTO neg_prov (rowid, v) VALUES (-10, 'neg')")
+            .unwrap();
+        conn.execute("INSERT INTO neg_prov (v) VALUES ('after_neg')")
+            .unwrap();
+        conn.execute("INSERT INTO neg_prov (v) VALUES ('b1'), ('b2')")
+            .unwrap();
+        assert_eq!(
+            query_rows(&conn, "SELECT rowid, v FROM neg_prov ORDER BY rowid"),
+            vec![
+                vec![Value::from_i64(-10), Value::from_text("neg".to_owned())],
+                vec![
+                    Value::from_i64(-9),
+                    Value::from_text("after_neg".to_owned()),
+                ],
+                vec![Value::from_i64(-8), Value::from_text("b1".to_owned())],
+                vec![Value::from_i64(-7), Value::from_text("b2".to_owned())],
+            ]
+        );
+        conn.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            storage.tree_slot_count(),
+            slots_before,
+            "rolled-back provisional table must leak 0 tree IDs"
+        );
+
+        // 3. Committed `ANALYZE` promotes both stats tables cleanly and persists across reopen.
+        conn.execute("ANALYZE").unwrap();
+        assert_eq!(
+            storage.tree_slot_count(),
+            slots_before + 2,
+            "committed ANALYZE promotes sqlite_stat1 and __turso_internal_column_stats"
+        );
+        assert!(query_i64(&conn, "SELECT count(*) FROM sqlite_stat1") > 0);
+        assert!(query_i64(&conn, "SELECT count(*) FROM __turso_internal_column_stats") > 0);
+    }
+
+    // Detached reopen recovers both stats tables and their rows cleanly and loads planner stats.
+    {
+        let (_db, conn) = open_versioned_sqlite(&path, None);
+        assert!(!path.exists());
+        assert!(query_i64(&conn, "SELECT count(*) FROM sqlite_stat1") > 0);
+        assert!(query_i64(&conn, "SELECT count(*) FROM __turso_internal_column_stats") > 0);
+        let plan = query_rows(
+            &conn,
+            "EXPLAIN QUERY PLAN SELECT tag FROM items WHERE n = 20",
+        );
+        assert!(
+            plan.iter()
+                .flatten()
+                .any(|v| matches!(v, Value::Text(t) if t.as_str().contains("SCAN items"))),
+            "detached reopen must load ANALYZE stats into planner, got {plan:?}"
+        );
+    }
+}
