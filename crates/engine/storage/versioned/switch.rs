@@ -1515,8 +1515,12 @@ impl Switch {
     /// depends on `start` while that is past `durable_published`.
     #[inline]
     pub(crate) fn read_at(&self, start: Ts) {
-        self.last_read_snapshot_ts
-            .fetch_max(start, Ordering::AcqRel);
+        // Only this method writes the field, and only upward: a read at a snapshot no newer than
+        // the last one's leaves it as it is, without the read-modify-write.
+        if self.last_read_snapshot_ts.load(Ordering::Acquire) < start {
+            self.last_read_snapshot_ts
+                .fetch_max(start, Ordering::AcqRel);
+        }
         if start > self.db.durable_published() {
             self.depend_on(start);
         }

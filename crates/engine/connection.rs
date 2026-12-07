@@ -645,9 +645,15 @@ impl Drop for ExplicitCheckpointGuard {
 /// The hot fields touched by every point read/write sit at the front on a single cache line and
 /// use relaxed atomics; `record_statement` skips zero fields so point statements never touch the
 /// cold counters. `read()` materializes a `ConnectionMetrics` snapshot on cold inspection paths.
+///
+/// A fast-path rowid point lookup adds one to exactly one of `fast_point_hits` and
+/// `fast_point_misses`: one atomic add a lookup. `read()` counts each such lookup as one
+/// statement, one b-tree seek and one table seek, and each hit as one row read.
 #[derive(Debug, Default)]
 pub struct AtomicConnectionMetrics {
     // Hot line: updated on every fast-path point lookup and statement completion.
+    fast_point_hits: AtomicU64,
+    fast_point_misses: AtomicU64,
     total_statements: AtomicU64,
     rows_read: AtomicU64,
     rows_written: AtomicU64,
@@ -745,12 +751,23 @@ impl AtomicConnectionMetrics {
 
     /// Snapshots all connection metrics into a [`ConnectionMetricsSnapshot`] without taking any lock.
     pub fn read(&self) -> ConnectionMetricsSnapshot {
+        let fast_hits = self.fast_point_hits.load(Ordering::Relaxed);
+        let fast_runs = fast_hits.wrapping_add(self.fast_point_misses.load(Ordering::Relaxed));
         ConnectionMetricsSnapshot(ConnectionMetrics {
-            total_statements: self.total_statements.load(Ordering::Relaxed),
+            total_statements: self
+                .total_statements
+                .load(Ordering::Relaxed)
+                .wrapping_add(fast_runs),
             max_vm_steps_per_statement: self.max_vm_steps_per_statement.load(Ordering::Relaxed),
-            max_rows_read_per_statement: self.max_rows_read_per_statement.load(Ordering::Relaxed),
+            max_rows_read_per_statement: self
+                .max_rows_read_per_statement
+                .load(Ordering::Relaxed)
+                .max(u64::from(fast_hits != 0)),
             aggregate: vdbe::metrics::StatementMetrics {
-                rows_read: self.rows_read.load(Ordering::Relaxed),
+                rows_read: self
+                    .rows_read
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(fast_hits),
                 rows_written: self.rows_written.load(Ordering::Relaxed),
                 vm_steps: self.vm_steps.load(Ordering::Relaxed),
                 insn_executed: self.insn_executed.load(Ordering::Relaxed),
@@ -764,8 +781,14 @@ impl AtomicConnectionMetrics {
                 star_filter_rejects: self.star_filter_rejects.load(Ordering::Relaxed),
                 star_filter_bytes: self.star_filter_bytes.load(Ordering::Relaxed),
                 star_filter_reorders: self.star_filter_reorders.load(Ordering::Relaxed),
-                btree_seeks: self.btree_seeks.load(Ordering::Relaxed),
-                btree_table_seeks: self.btree_table_seeks.load(Ordering::Relaxed),
+                btree_seeks: self
+                    .btree_seeks
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(fast_runs),
+                btree_table_seeks: self
+                    .btree_table_seeks
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(fast_runs),
                 btree_index_seeks: self.btree_index_seeks.load(Ordering::Relaxed),
                 btree_deferred_seeks: self.btree_deferred_seeks.load(Ordering::Relaxed),
                 btree_next: self.btree_next.load(Ordering::Relaxed),
@@ -806,27 +829,26 @@ impl AtomicConnectionMetrics {
         })
     }
 
-    /// Records one completed fast-path rowid point lookup with zero locking.
+    /// Records one completed fast-path rowid point lookup in one atomic add.
     #[inline]
     pub fn record_fast_rowid_point(&self, found: bool) {
-        self.record_fast_rowid_points(1, u64::from(found));
+        if found {
+            self.fast_point_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fast_point_misses.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// Records `runs` completed fast-path rowid point lookups (`found` hits) in O(1) atomic adds.
+    /// Records `runs` completed fast-path rowid point lookups, `found` (at most `runs`) of them
+    /// hits, in at most two atomic adds.
     #[inline]
     pub fn record_fast_rowid_points(&self, runs: u64, found: u64) {
-        if runs == 0 {
-            return;
-        }
-        self.total_statements.fetch_add(runs, Ordering::Relaxed);
-        self.btree_seeks.fetch_add(runs, Ordering::Relaxed);
-        self.btree_table_seeks.fetch_add(runs, Ordering::Relaxed);
         if found != 0 {
-            self.rows_read.fetch_add(found, Ordering::Relaxed);
-            if self.max_rows_read_per_statement.load(Ordering::Relaxed) == 0 {
-                self.max_rows_read_per_statement
-                    .fetch_max(1, Ordering::Relaxed);
-            }
+            self.fast_point_hits.fetch_add(found, Ordering::Relaxed);
+        }
+        let misses = runs.saturating_sub(found);
+        if misses != 0 {
+            self.fast_point_misses.fetch_add(misses, Ordering::Relaxed);
         }
     }
 
@@ -1043,6 +1065,8 @@ impl AtomicConnectionMetrics {
     }
 
     pub fn reset(&self) {
+        self.fast_point_hits.store(0, Ordering::Relaxed);
+        self.fast_point_misses.store(0, Ordering::Relaxed);
         self.total_statements.store(0, Ordering::Relaxed);
         self.rows_read.store(0, Ordering::Relaxed);
         self.rows_written.store(0, Ordering::Relaxed);
@@ -9564,6 +9588,45 @@ mod tests {
     use crate::ConnectOpts;
     use crate::SqliteDialect;
     use tempfile::TempDir;
+
+    /// CP25-FIX-1-S4 (`AC-NS.2.1`): record two single fast point lookups (a hit and a miss), a
+    /// batch of five with three hits, and one VDBE statement that read 4 rows in 2 seeks, 1 of
+    /// them a table seek; expect `read()` to count each lookup as one statement, seek and table
+    /// seek and each hit as one row, then expect zeros after `reset()`.
+    #[test]
+    fn fast_point_lookups_count_as_statements_seeks_and_rows_through_reset() {
+        let m = AtomicConnectionMetrics::new();
+        m.record_fast_rowid_point(true);
+        m.record_fast_rowid_point(false);
+        m.record_fast_rowid_points(5, 3);
+        let vdbe_run = vdbe::metrics::StatementMetrics {
+            rows_read: 4,
+            btree_seeks: 2,
+            btree_table_seeks: 1,
+            ..Default::default()
+        };
+        m.record_statement(&vdbe_run);
+
+        let r = m.read();
+        assert_eq!(r.total_statements, 8);
+        assert_eq!(r.aggregate.rows_read, 8);
+        assert_eq!(r.aggregate.btree_seeks, 9);
+        assert_eq!(r.aggregate.btree_table_seeks, 8);
+        assert_eq!(r.max_rows_read_per_statement, 4);
+
+        m.reset();
+        let r = m.read();
+        assert_eq!(r.total_statements, 0);
+        assert_eq!(r.aggregate.rows_read, 0);
+        assert_eq!(r.aggregate.btree_seeks, 0);
+        assert_eq!(r.aggregate.btree_table_seeks, 0);
+        assert_eq!(r.max_rows_read_per_statement, 0);
+
+        m.record_fast_rowid_point(false);
+        assert_eq!(m.read().max_rows_read_per_statement, 0);
+        m.record_fast_rowid_point(true);
+        assert_eq!(m.read().max_rows_read_per_statement, 1);
+    }
 
     fn open_connection_with_opts(path: &std::path::Path, opts: DatabaseOpts) -> Arc<Connection> {
         let io: Arc<dyn IO> = Arc::new(crate::PlatformIO::new().unwrap());
