@@ -225,6 +225,12 @@ pub struct Exprs {
     pub(crate) distinct: bool,
     /// The top-level SELECT's `HAVING` predicate, if any.
     pub(crate) having: Option<ExprId>,
+    /// Whether the top-level SELECT owns any aggregate function call.
+    pub(crate) has_aggregates: bool,
+    /// Range-table index of an INSERT, UPDATE, or DELETE's target table.
+    pub(crate) result_relation: Option<usize>,
+    /// Maps each `ExprKind::Agg` expression to the `query_id` of the `SelectFrame` that owns it.
+    pub(crate) agg_owners: Vec<(ExprId, usize)>,
     /// Non-recursive `WITH` CTEs attached to the statement, in declaration order.
     pub(crate) ctes: Vec<crate::stmt::Cte>,
     /// Range-table index -> CTE index (in `ctes`), for tables referring to a CTE.
@@ -283,12 +289,26 @@ impl Exprs {
         })
     }
 
+    pub(crate) fn agg_owner(&self, id: ExprId) -> Option<usize> {
+        self.agg_owners
+            .iter()
+            .find(|(expr_id, _)| *expr_id == id)
+            .map(|(_, owner)| *owner)
+    }
+
     /// `equal` (src/backend/nodes/equalfuncs.c): whether two expressions are the same, their locations
-    /// and how their coercions show aside.
-    pub(crate) fn equal(&self, one: ExprId, other: ExprId) -> Result<bool, Error> {
+    /// and how their coercions show aside. Compares `SubLink` subqueries structurally by content.
+    pub(crate) fn equal(
+        &self,
+        one: ExprId,
+        other: ExprId,
+        tables: &[Table],
+        joins: &[crate::stmt::Join],
+    ) -> Result<bool, Error> {
         let mut pairs = vec![(one, other)];
+        let mut table_map: Vec<(usize, usize)> = Vec::new();
         while let Some((one, other)) = pairs.pop() {
-            if one == other {
+            if one == other && table_map.is_empty() {
                 continue;
             }
             let (one, other) = (self.get(one)?, self.get(other)?);
@@ -299,7 +319,25 @@ impl Exprs {
             let same = match (&one.kind, &other.kind) {
                 (ExprKind::Const(a), ExprKind::Const(b)) => a == b,
                 (ExprKind::Param(a), ExprKind::Param(b)) => a == b,
-                (ExprKind::Var { .. }, ExprKind::Var { .. }) => one.kind == other.kind,
+                (
+                    ExprKind::Var {
+                        table: ta,
+                        attnum: aa,
+                    },
+                    ExprKind::Var {
+                        table: tb,
+                        attnum: ab,
+                    },
+                ) => {
+                    *aa == *ab
+                        && if let Some((_, mapped)) = table_map.iter().find(|(l, _)| *l == *ta) {
+                            *mapped == *tb
+                        } else if table_map.iter().any(|(_, r)| *r == *tb) {
+                            false
+                        } else {
+                            *ta == *tb
+                        }
+                }
                 (ExprKind::CurrentTimestamp, ExprKind::CurrentTimestamp) => true,
                 (
                     ExprKind::Op { operator, args, .. },
@@ -309,6 +347,27 @@ impl Exprs {
                         ..
                     },
                 ) => operator == b && below(args, others),
+                (
+                    ExprKind::Func { function, args, .. },
+                    ExprKind::Func {
+                        function: b,
+                        args: others,
+                        ..
+                    },
+                ) if function == b && is_sublink_proc(function) => {
+                    if args.len() != others.len() {
+                        false
+                    } else {
+                        self.push_sublink_pairs(
+                            args,
+                            others,
+                            tables,
+                            joins,
+                            &mut pairs,
+                            &mut table_map,
+                        )?
+                    }
+                }
                 (
                     ExprKind::Func { function, args, .. },
                     ExprKind::Func {
@@ -371,8 +430,199 @@ impl Exprs {
         Ok(true)
     }
 
+    pub(crate) fn sublink_index_of(&self, args: &[ExprId]) -> Result<usize, Error> {
+        let Some(&id) = args.first() else {
+            return Err(Error::internal("SubLink missing index"));
+        };
+        match self.get(id)?.kind {
+            ExprKind::Const(Some(Value::Int4(idx))) => {
+                usize::try_from(idx).map_err(|_| Error::internal("SubLink index out of range"))
+            }
+            _ => Err(Error::internal("SubLink index is not an int4")),
+        }
+    }
+
+    fn push_sublink_pairs(
+        &self,
+        args_a: &[ExprId],
+        args_b: &[ExprId],
+        tables: &[Table],
+        joins: &[crate::stmt::Join],
+        pairs: &mut Vec<(ExprId, ExprId)>,
+        table_map: &mut Vec<(usize, usize)>,
+    ) -> Result<bool, Error> {
+        if let (Some(&lhs_a), Some(&lhs_b)) = (args_a.get(1), args_b.get(1)) {
+            pairs.push((lhs_a, lhs_b));
+        }
+        let idx_a = self.sublink_index_of(args_a)?;
+        let idx_b = self.sublink_index_of(args_b)?;
+        let sa = self
+            .subqueries
+            .get(idx_a)
+            .ok_or_else(|| Error::internal("SubQuery missing"))?;
+        let sb = self
+            .subqueries
+            .get(idx_b)
+            .ok_or_else(|| Error::internal("SubQuery missing"))?;
+        if sa.kind != sb.kind
+            || sa.query.distinct != sb.query.distinct
+            || sa.query.has_aggregates != sb.query.has_aggregates
+        {
+            return Ok(false);
+        }
+        match (sa.query.from, sb.query.from) {
+            (None, None) => {}
+            (Some(ja), Some(jb)) => {
+                let mut jpairs = vec![(ja, jb)];
+                while let Some((a_id, b_id)) = jpairs.pop() {
+                    let ja = joins
+                        .get(a_id)
+                        .ok_or_else(|| Error::internal("join missing"))?;
+                    let jb = joins
+                        .get(b_id)
+                        .ok_or_else(|| Error::internal("join missing"))?;
+                    match (*ja, *jb) {
+                        (crate::stmt::Join::Table(ta), crate::stmt::Join::Table(tb)) => {
+                            let t_a = tables
+                                .get(ta)
+                                .ok_or_else(|| Error::internal("table missing"))?;
+                            let t_b = tables
+                                .get(tb)
+                                .ok_or_else(|| Error::internal("table missing"))?;
+                            let cte_a = self
+                                .cte_refs
+                                .iter()
+                                .find(|(t, _)| *t == ta)
+                                .map(|(_, c)| *c);
+                            let cte_b = self
+                                .cte_refs
+                                .iter()
+                                .find(|(t, _)| *t == tb)
+                                .map(|(_, c)| *c);
+                            if t_a.oid != t_b.oid || cte_a != cte_b {
+                                return Ok(false);
+                            }
+                            match (&t_a.series, &t_b.series) {
+                                (None, None) => {}
+                                (Some(s_a), Some(s_b)) => {
+                                    pairs.push((s_a.start, s_b.start));
+                                    pairs.push((s_a.stop, s_b.stop));
+                                    match (s_a.step, s_b.step) {
+                                        (None, None) => {}
+                                        (Some(xa), Some(xb)) => pairs.push((xa, xb)),
+                                        _ => return Ok(false),
+                                    }
+                                }
+                                _ => return Ok(false),
+                            }
+                            match (&t_a.outputs, &t_b.outputs) {
+                                (None, None) => {}
+                                (Some(oa), Some(ob)) if oa.len() == ob.len() => {
+                                    pairs.extend(oa.iter().copied().zip(ob.iter().copied()));
+                                }
+                                _ => return Ok(false),
+                            }
+                            table_map.push((ta, tb));
+                        }
+                        (
+                            crate::stmt::Join::Of {
+                                left: la,
+                                right: ra,
+                                outer: oa,
+                                on: ona,
+                            },
+                            crate::stmt::Join::Of {
+                                left: lb,
+                                right: rb,
+                                outer: ob,
+                                on: onb,
+                            },
+                        ) => {
+                            if oa != ob {
+                                return Ok(false);
+                            }
+                            match (ona, onb) {
+                                (None, None) => {}
+                                (Some(xa), Some(xb)) => pairs.push((xa, xb)),
+                                _ => return Ok(false),
+                            }
+                            jpairs.push((ra, rb));
+                            jpairs.push((la, lb));
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        let non_junk_a: Vec<ExprId> = sa
+            .query
+            .targets
+            .iter()
+            .filter(|t| !t.junk)
+            .map(|t| t.expr)
+            .collect();
+        let non_junk_b: Vec<ExprId> = sb
+            .query
+            .targets
+            .iter()
+            .filter(|t| !t.junk)
+            .map(|t| t.expr)
+            .collect();
+        if non_junk_a.len() != non_junk_b.len() {
+            return Ok(false);
+        }
+        pairs.extend(non_junk_a.into_iter().zip(non_junk_b));
+        for (opt_a, opt_b) in [
+            (sa.query.filter, sb.query.filter),
+            (sa.query.having, sb.query.having),
+            (sa.query.limit, sb.query.limit),
+        ] {
+            match (opt_a, opt_b) {
+                (None, None) => {}
+                (Some(a), Some(b)) => pairs.push((a, b)),
+                _ => return Ok(false),
+            }
+        }
+        if sa.query.group.len() != sb.query.group.len()
+            || sa.query.sort.len() != sb.query.sort.len()
+        {
+            return Ok(false);
+        }
+        for (&ga, &gb) in sa.query.group.iter().zip(&sb.query.group) {
+            let ta = sa
+                .query
+                .targets
+                .get(ga)
+                .ok_or_else(|| Error::internal("group target missing"))?;
+            let tb = sb
+                .query
+                .targets
+                .get(gb)
+                .ok_or_else(|| Error::internal("group target missing"))?;
+            pairs.push((ta.expr, tb.expr));
+        }
+        for (soa, sob) in sa.query.sort.iter().zip(&sb.query.sort) {
+            if soa.descending != sob.descending || soa.nulls_first != sob.nulls_first {
+                return Ok(false);
+            }
+            let ta = sa
+                .query
+                .targets
+                .get(soa.target)
+                .ok_or_else(|| Error::internal("sort target missing"))?;
+            let tb = sb
+                .query
+                .targets
+                .get(sob.target)
+                .ok_or_else(|| Error::internal("sort target missing"))?;
+            pairs.push((ta.expr, tb.expr));
+        }
+        Ok(true)
+    }
+
     /// What an expression is made of, in order.
-    fn below(&self, id: ExprId) -> Result<Vec<ExprId>, Error> {
+    pub(crate) fn below(&self, id: ExprId) -> Result<Vec<ExprId>, Error> {
         Ok(match &self.get(id)?.kind {
             ExprKind::Const(_)
             | ExprKind::CurrentTimestamp
@@ -497,6 +747,9 @@ pub(crate) struct Visible {
 pub(crate) struct Scope {
     pub visible: Vec<Visible>,
     pub lateral: bool,
+    pub query_id: usize,
+    pub place_in_parent: Option<Place>,
+    pub has_aggregates: bool,
 }
 
 /// What an expression is part of (`ParseExprKind`), as far as an aggregate in it is judged by it.
@@ -538,8 +791,8 @@ pub struct Analysis<'a> {
     /// What names mean, the innermost query's last.
     pub(crate) scopes: Vec<Scope>,
     pub(crate) place: Place,
-    /// `p_hasAggs`.
-    pub(crate) aggregates: bool,
+    /// Monotonic query-level identifier generator for `Scope.query_id`.
+    pub(crate) next_query_id: usize,
     /// `$n`'s types (`VarParamState`): 0 not seen, UNKNOWN not resolved yet.
     pub params: Vec<u32>,
 }
@@ -1631,7 +1884,50 @@ impl Analysis<'_> {
                 .at(self.exprs.get(inner)?.location));
             }
         }
-        let place = match self.place {
+        // Determine which query level owns this aggregate (PG `check_agg_arguments`): the
+        // innermost scope containing any referenced variable in `args`, or the current scope
+        // when `args` contain no variables (e.g. `count(*)`, `sum(1)`).
+        let last_scope = self.scopes.len().saturating_sub(1);
+        let mut max_var_scope: Option<usize> = None;
+        for arg in &args {
+            let _ = self.exprs.first(
+                *arg,
+                |e| {
+                    let var_table = match &e.kind {
+                        ExprKind::Var { table, .. } => Some(*table),
+                        ExprKind::Func { function, args, .. } if is_sublink_proc(function) => self
+                            .exprs
+                            .sublink_index_of(args)
+                            .ok()
+                            .and_then(|idx| self.exprs.subqueries.get(idx))
+                            .and_then(|sq| sq.min_outer_table),
+                        _ => None,
+                    };
+                    if let Some(table) = var_table
+                        && let Some(scope_idx) = self
+                            .scopes
+                            .iter()
+                            .rposition(|s| s.visible.iter().any(|v| v.table == table))
+                    {
+                        max_var_scope =
+                            Some(max_var_scope.map_or(scope_idx, |cur| cur.max(scope_idx)));
+                    }
+                    false
+                },
+                any,
+            )?;
+        }
+        let target_scope = max_var_scope.unwrap_or(last_scope);
+        let lifted = target_scope < last_scope;
+        let effective_place = if lifted {
+            self.scopes
+                .get(target_scope.saturating_add(1))
+                .and_then(|s| s.place_in_parent)
+                .unwrap_or(self.place)
+        } else {
+            self.place
+        };
+        let place = match effective_place {
             Place::Target | Place::OrderBy | Place::Having => None,
             Place::Where => Some("WHERE"),
             Place::JoinOn => Some("JOIN conditions"),
@@ -1643,15 +1939,8 @@ impl Analysis<'_> {
             Place::InsertSelect => {
                 return Err(Error::unsupported("an aggregate in an INSERT's SELECT").at(location));
             }
-            // Its level is its arguments' columns' query's, which is the one the subquery is read in: a
-            // subquery here reads no table of its own.
             Place::Subselect => {
-                let column = |e: &Expr| matches!(e.kind, ExprKind::Var { .. });
-                let mut outer = false;
-                for arg in &args {
-                    outer = outer || self.exprs.first(*arg, column, any)?.is_some();
-                }
-                if !outer {
+                if !lifted {
                     return Err(
                         Error::unsupported("an aggregate in a subquery in FROM").at(location)
                     );
@@ -1675,13 +1964,20 @@ impl Analysis<'_> {
             ))
             .at(location));
         }
-        self.aggregates = true;
+        let owner_query_id = if let Some(scope) = self.scopes.get_mut(target_scope) {
+            scope.has_aggregates = true;
+            scope.query_id
+        } else {
+            0
+        };
         let kind = ExprKind::Agg {
             function,
             args,
             distinct,
         };
-        self.exprs.push(kind, function.result, -1, location)
+        let agg_id = self.exprs.push(kind, function.result, -1, location)?;
+        self.exprs.agg_owners.push((agg_id, owner_query_id));
+        Ok(agg_id)
     }
 
     /// `make_scalar_array_op` (parse_oper.c:779): `left op ANY (right)` where `use_or`, else `left op ALL
@@ -1961,8 +2257,13 @@ impl Analysis<'_> {
             self.exprs
                 .push(ExprKind::Const(None), type_oid::UNKNOWN, -1, location)?
         };
+        // REL_19_0 parse_expr.c:1740 (`lcons(newc->defresult, resultexprs)`): ELSE is placed first
+        // when determining the common type.
+        let mut type_order = Vec::with_capacity(results.len().saturating_add(1));
+        type_order.push(default);
+        type_order.extend_from_slice(&results);
+        let casetype = self.common_type(&type_order, "CASE")?;
         results.push(default);
-        let casetype = self.common_type(&results, "CASE")?;
         let mut coerced_results = Vec::with_capacity(results.len());
         for r in results {
             coerced_results.push(self.coerce_to_common_type(r, casetype, "CASE")?);

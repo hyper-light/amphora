@@ -400,9 +400,11 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   `ALTER TABLE ... ALTER COLUMN ... NOT NULL`, raising `23502` if existing rows contain NULLs) creates a unique index
   named `<table>_pkey`, refused as 19's on a duplicate (`23505`), a second key (`42P16`), a missing table (`42P01`) or
   column (`42703`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
-  checking table (`42P01`), system catalogs (`42501`), columns (`42703`), duplicate relations (`42P07`, or NOTICE when
-  `IF NOT EXISTS`) and refusing unsupported options (`CONCURRENTLY`, `INCLUDE`, `WHERE`, non-btree, expressions) with
-  `0A000`.
+  checking table (`42P01`), system catalogs (`42501`), columns (`42703`), duplicate relations (`42P07`, or NOTICE /
+  `IF NOT EXISTS` no-op when `IF NOT EXISTS`), auto-suffixing anonymous index names (`<table>_<cols>_idx1`, ...) on
+  collision, reserving index names ending in `"_pkey"` for primary keys (`0A000`, because `execute.rs` identifies a
+  table's primary key by `<table>_pkey`), and refusing unsupported options (`CONCURRENTLY`, `INCLUDE`, `WHERE`,
+  non-btree, expressions) with `0A000`.
 - CREATE TABLE's `WITH`: a heap's 26 storage parameters checked by name, type and range as `reloptions.c` does, none of
   which changes anything here; `toast.`'s refuse `0A000`.
 - generate_series of integers in FROM, aliased or not by a column list, its bounds and step constants or parameters: the
@@ -452,31 +454,41 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
   join refuse `0A000`.
 - Projection, filtering, grouping, CTEs, subqueries, expressions, types and DML (W4-B4a2):
   - `SELECT *` and `SELECT t.*` (`A_Star`, `42601` with no FROM, `42P01` for missing alias), `SELECT DISTINCT`
-    (`42P10` when `ORDER BY` is not in the select list; `DISTINCT ON` refuses `0A000`), and `HAVING` (aggregates allowed,
-    `42803` grouping check over both targets and `HAVING`).
-  - `CASE WHEN ... THEN ... ELSE ... END` (searched & simple, `42804` type unification, short-circuit evaluation),
-    `COALESCE(...)` (`42804`, short-circuit evaluation), `BETWEEN` / `NOT BETWEEN` / `[NOT] BETWEEN SYMMETRIC`,
-    `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`, `22025` on invalid/trailing escape, `bpchar` padding
-    preserved), `IN (list)` / `NOT IN (list)` (3VL NULL semantics; column LHS + constant RHS uses index-seekable
-    `ScalarArrayOp`), `NULL`, `IS NULL` / `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, and
-    `NULLIF`.
+    (`42P10` when `ORDER BY` is not in the select list, with structural `SubLink` equality; `DISTINCT ON` refuses
+    `0A000`), and `HAVING` (aggregates allowed, `HAVING` without `GROUP BY`/aggregates lowered as single-group
+    aggregate, `42803` grouping check over targets, `HAVING`, correlated subqueries, and outer-referenced aggregates).
+  - `CASE WHEN ... THEN ... ELSE ... END` (searched & simple, `42804` type unification with `ELSE`-first precedence
+    matching `parse_expr.c:1740`, short-circuit evaluation), `COALESCE(...)` (`42804`, short-circuit evaluation),
+    `BETWEEN` / `NOT BETWEEN` / `[NOT] BETWEEN SYMMETRIC`, `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`,
+    `22025` on invalid/trailing escape, `bpchar` leaf padding preserved through `CASE`/`COALESCE`/`NULLIF` including
+    mixed-width branches), `IN (list)` / `NOT IN (list)` (3VL NULL semantics; column LHS + constant RHS uses
+    index-seekable `ScalarArrayOp`), `NULL`, `IS NULL` / `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`,
+    `IS [NOT] DISTINCT FROM`, and `NULLIF`.
   - Non-recursive `WITH` CTEs (`CommonTableExpr`, column aliases, chained CTEs, `42712` duplicate name, `42P10` too
-    many aliases; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink` subqueries (`EXISTS`, `x IN (SELECT
-    ...)`, and scalar `(SELECT ...)` with exact `21000` cardinality violation on >1 row and `42601` on wrong column
-    count), analyzed and lowered on explicit heap stacks with zero Rust call-stack recursion.
+    many aliases, mangled internal CTE/column names isolating duplicate columns and base-table shadowing, unreferenced
+    CTE omission, CTE column origin propagation; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink`
+    subqueries (`EXISTS` with `simplify_EXISTS_query` target dropping, `x IN (SELECT ...)`, and scalar `(SELECT ...)`
+    with exact `21000` cardinality violation on >1 row including correlated `SELECT DISTINCT`, `42601` on wrong column
+    count, and `FigureColname` target-name propagation), analyzed and lowered on explicit heap stacks with zero Rust
+    call-stack recursion.
   - `BOOL` and `VARCHAR`/`VARCHAR(n)` columns (with `22001` overflow check and trailing-space trimming on assignment,
     plus text and binary wire codecs). `FLOAT4`, `FLOAT8`, `NUMERIC`/`DECIMAL`, and `DATE` parse and resolve through
     `pg_catalog` but refuse `0A000` when stored or returned because `crates/engine/dialect/postgres.rs` (`to_engine`/
     `from_engine`) does not yet store those OIDs.
-  - Multi-column `UPDATE ... SET a = ..., b = ...` (`42601` duplicate target), single- and multi-row `INSERT INTO t
-    [(cols)] VALUES (...), (...)` (`42601` length mismatch), and `INSERT ... ON CONFLICT [(cols) | ON CONSTRAINT name]
-    DO NOTHING / DO UPDATE SET ... [WHERE ...]` (`42702` bare-column ambiguity vs `excluded`, `42601` duplicate SET,
-    `42704` unknown constraint).
+  - Multi-column `UPDATE ... SET a = ..., b = ...` (`42601` duplicate target; subqueries in `SET` supported, subqueries
+    in `UPDATE`'s `WHERE` refuse `0A000` because `RowRecheck` in `crates/engine/translate/emitter/update.rs` does not
+    yet re-evaluate subqueries after `Insn::LockRow`), single- and multi-row `INSERT INTO t [(cols)] VALUES (...), (...)`
+    (omitted column lists allow prefix value lists padded with defaults/NULLs; explicit column lists enforce exact
+    arity `42601`), `DELETE` with correlated/uncorrelated `WHERE` subqueries, and `INSERT ... ON CONFLICT [(cols) | ON
+    CONSTRAINT name] DO NOTHING / DO UPDATE SET ... [WHERE ...]` (`42702` bare-column ambiguity vs `excluded`, `42601`
+    duplicate SET, `42704` unknown constraint).
   - Remaining wire-executor boundaries (refused `0A000`): DML `RETURNING` (`execute.rs`/`portal.rs` discard non-SELECT
-    rows), and `SELECT ... FOR UPDATE` through Extended `Bind` (`portal.rs:1627`, though `pg-analysis` analyzes and
-    lowers parameterized `FOR UPDATE`). Checked by `t_pg_9_2_olap2_lowering_and_sqlstates`,
-    `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack` (`crates/pg-analysis/src/lower.rs`), and
-    `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
+    rows), `SELECT ... FOR UPDATE` through Extended `Bind` (`portal.rs:1627`, though `pg-analysis` analyzes and
+    lowers parameterized `FOR UPDATE`), and subqueries inside `UPDATE`'s `WHERE` clause (`RowRecheck`). Checked by
+    `t_pg_9_2_olap2_lowering_and_sqlstates`, `t_pg_9_2_w4_b4a2_fix1_pg19_differential_regressions`,
+    `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack` (`crates/pg-analysis/src/lower.rs`),
+    `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire`, and
+    `olap2_fix1_pg19_differential_regressions_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
 - A LATERAL subquery is a SELECT of expressions alone, which the writer puts in its columns' place, as 19's planner does
   (`pull_up_simple_subquery`). One of more, and one under an outer join, refuse `0A000`.
 - The aggregates are those the engine computes into a value of 19's result type that section 5 stores: `count(*)` and

@@ -514,18 +514,18 @@ fn rpad(source: &str, length: i32, fill: &str) -> Result<Value, Error> {
     if target == 0 {
         return Ok(Value::Text(String::new()));
     }
-    if target > MAX_ATTR_SIZE {
-        return Err(Error::new(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            format!("rpad length {target} exceeds maximum attribute size {MAX_ATTR_SIZE}"),
-        ));
-    }
     let src_len = source.chars().count();
     if src_len >= target {
         return Ok(Value::Text(source.chars().take(target).collect()));
     }
     if fill.is_empty() {
         return Ok(Value::Text(source.to_owned()));
+    }
+    if target > MAX_ATTR_SIZE {
+        return Err(Error::new(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            format!("rpad length {target} exceeds maximum attribute size {MAX_ATTR_SIZE}"),
+        ));
     }
     let needed = target.saturating_sub(src_len);
     let mut out = String::from(source);

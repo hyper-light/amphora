@@ -510,17 +510,48 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
         };
         key_sql.push(format!("{}{dir}", quoted(col)));
     }
-    let name = match &s.idxname {
-        Some(given) => given.clone(),
-        None => format!("{table}_{}_idx", key_names.join("_")),
-    };
-    if name.len() > NAME_MAX {
-        return Err(Error::unsupported("an index name this long"));
-    }
     let public = session
         .relations
         .namespace("public")
         .ok_or_else(|| Error::unsupported("a database with no public schema"))?;
+    let name = match &s.idxname {
+        Some(given) => {
+            if given.ends_with("_pkey") {
+                return Err(Error::new(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "an index name ending in \"_pkey\" is reserved for primary keys".to_owned(),
+                ));
+            }
+            given.clone()
+        }
+        None => {
+            let base = format!("{table}_{}_idx", key_names.join("_"));
+            let mut chosen = None;
+            for counter in 0u32..u32::MAX {
+                let candidate = if counter == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}{counter}")
+                };
+                if candidate.len() > NAME_MAX {
+                    return Err(Error::unsupported("an index name this long"));
+                }
+                let taken = session.relations.index(oid, &candidate)
+                    || session
+                        .relations
+                        .try_relation(public, &candidate)?
+                        .is_some();
+                if !taken {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| Error::unsupported("an index name this long"))?
+        }
+    };
+    if name.len() > NAME_MAX {
+        return Err(Error::unsupported("an index name this long"));
+    }
     let exists = session.relations.index(oid, &name)
         || session.relations.try_relation(public, &name)?.is_some();
     if exists {
@@ -538,8 +569,13 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
         ));
     }
     let unique = if s.unique { "UNIQUE " } else { "" };
+    let if_not_exists = if s.if_not_exists {
+        "IF NOT EXISTS "
+    } else {
+        ""
+    };
     let sql = format!(
-        "CREATE {unique}INDEX {} ON {}({})",
+        "CREATE {unique}INDEX {if_not_exists}{} ON {}({})",
         quoted(&name),
         quoted(table),
         key_sql.join(", "),
@@ -1147,6 +1183,67 @@ mod tests {
                 tag: "CREATE INDEX",
                 effect: Effect::None,
             })
+        );
+        // Reserved `_pkey` index names fail closed 0A000 so user indexes never spoof PKs.
+        for sql in [
+            "create index t_pkey on t(aid)",
+            "create unique index if not exists custom_pkey on t(aid)",
+        ] {
+            assert_eq!(
+                lowered(sql).map_err(|e| e.sqlstate),
+                Err(sqlstate::FEATURE_NOT_SUPPORTED),
+                "{sql}"
+            );
+        }
+        // `IF NOT EXISTS` emits `IF NOT EXISTS` in lowered SQL so cross-table name collisions are no-ops.
+        assert_eq!(
+            lowered("create index if not exists ix_cross on t(aid)").unwrap(),
+            Some(Utility::of(
+                "CREATE INDEX IF NOT EXISTS \"ix_cross\" ON \"t\"(\"aid\")".to_owned(),
+                "CREATE INDEX",
+                Effect::None,
+            ))
+        );
+        // Anonymous index auto-naming picks `<table>_<cols>_idx1` when `<table>_<cols>_idx` exists.
+        struct WithExistingIndex;
+        impl Relations for WithExistingIndex {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                Public.namespace(name)
+            }
+            fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+                Public.relation(namespace, name)
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                Public.name(oid)
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                Public.namespace_name(oid)
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                Public.columns(oid)
+            }
+            fn index(&self, relation: u32, name: &str) -> bool {
+                relation == 16384 && name == "t_aid_idx"
+            }
+        }
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |n| {
+            WithExistingIndex.namespace(n)
+        });
+        let session = Session {
+            path: &path,
+            relations: &WithExistingIndex,
+            time_zone: &zone,
+            now: None,
+        };
+        let (tree, stmts) = gram::parse(b"create index on t(aid)").unwrap();
+        assert_eq!(
+            utility(&tree, stmts[0], &session).unwrap(),
+            Some(Utility::of(
+                "CREATE INDEX \"t_aid_idx1\" ON \"t\"(\"aid\")".to_owned(),
+                "CREATE INDEX",
+                Effect::None,
+            ))
         );
     }
 

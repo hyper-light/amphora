@@ -8,7 +8,9 @@
 //! or mutual Rust recursion (CLAUDE.md section 11).
 
 use amphora_pg_catalog::data::type_oid;
-use amphora_pg_parser::tree::{LockStrength, LockWait, Node, NodeId, SelectStmt, Tree, Val};
+use amphora_pg_parser::tree::{
+    AExprKind, LockStrength, LockWait, Node, NodeId, SelectStmt, Tree, Val,
+};
 
 use crate::expr::{
     Analysis, Cast, ExprId, ExprKind, ExprState, ExprYield, Exprs, Form, Place,
@@ -92,6 +94,9 @@ pub(crate) struct Cte {
     pub name: String,
     pub columns: Vec<crate::Column>,
     pub query: SelectCore,
+    /// Range of `Query.tables` indices owned by this CTE's body (`tables_start..tables_end`).
+    pub tables_start: usize,
+    pub tables_end: usize,
 }
 
 /// SubLink flavor supported by analysis and lowering.
@@ -168,9 +173,12 @@ pub fn analyze(
         exprs: Exprs::default(),
         tables: Vec::new(),
         joins: Vec::new(),
-        scopes: vec![Scope::default()],
+        scopes: vec![Scope {
+            query_id: 1,
+            ..Scope::default()
+        }],
         place: Place::Target,
-        aggregates: false,
+        next_query_id: 1,
         params: params.to_vec(),
     };
     let Node::RawStmt {
@@ -359,9 +367,9 @@ struct SelectFrame {
     select_node: NodeId,
     phase: SelectPhase,
     allow_locking: bool,
+    query_id: usize,
     tables_start: usize,
     joins_start: usize,
-    saved_aggregates: bool,
     saved_place: Place,
     distinct: bool,
     from: Option<usize>,
@@ -399,6 +407,11 @@ impl Analysis<'_> {
         }
     }
 
+    fn alloc_query_id(&mut self) -> usize {
+        self.next_query_id = self.next_query_id.saturating_add(1);
+        self.next_query_id
+    }
+
     /// Analyze a top-level `SelectStmt` (after any `WITH` clause has already been analyzed).
     fn analyze_top_select(&mut self, stmt_id: NodeId) -> Result<Analyzed, Error> {
         let frame = self.make_select_frame(stmt_id, true, true)?;
@@ -408,6 +421,7 @@ impl Analysis<'_> {
         };
         self.exprs.distinct = core.distinct;
         self.exprs.having = core.having;
+        self.exprs.has_aggregates = core.has_aggregates;
         Ok(Analyzed {
             command: Command::Select,
             from: core.from,
@@ -472,10 +486,19 @@ impl Analysis<'_> {
 
             // A CTE body has its own empty scope (it sees earlier CTEs via `exprs.ctes`, not the
             // outer statement's FROM clause).
-            let saved_scopes = std::mem::replace(&mut self.scopes, vec![Scope::default()]);
+            let cte_tables_start = self.tables.len();
+            let cte_qid = self.alloc_query_id();
+            let saved_scopes = std::mem::replace(
+                &mut self.scopes,
+                vec![Scope {
+                    query_id: cte_qid,
+                    ..Scope::default()
+                }],
+            );
             let frame = self.make_select_frame(query_id, false, false)?;
             let outcome = self.run_frames(Frame::Select(frame));
             self.scopes = saved_scopes;
+            let cte_tables_end = self.tables.len();
             let FrameOutput::Select { core, .. } = outcome? else {
                 return Err(Error::internal("CTE SELECT frame returned non-SELECT"));
             };
@@ -510,6 +533,8 @@ impl Analysis<'_> {
                 name: cte_name,
                 columns,
                 query: core,
+                tables_start: cte_tables_start,
+                tables_end: cte_tables_end,
             });
         }
         Ok(())
@@ -559,15 +584,15 @@ impl Analysis<'_> {
         } else {
             Some(JoinWalk::new(s.from_clause.clone()))
         };
-        let saved_aggregates = std::mem::replace(&mut self.aggregates, false);
+        let query_id = self.scopes.last().map_or(0, |s| s.query_id);
         let saved_place = std::mem::replace(&mut self.place, Place::Target);
         Ok(Box::new(SelectFrame {
             select_node,
             phase: SelectPhase::From,
             allow_locking,
+            query_id,
             tables_start: self.tables.len(),
             joins_start: self.joins.len(),
-            saved_aggregates,
             saved_place,
             distinct,
             from: None,
@@ -652,7 +677,15 @@ impl Analysis<'_> {
                                 oper_name: oper_name.clone(),
                                 location: *location,
                             });
-                            self.scopes.push(Scope::default());
+                            let sub_qid = self.alloc_query_id();
+                            let parent_place = self.place;
+                            self.scopes.push(Scope {
+                                visible: Vec::new(),
+                                lateral: false,
+                                query_id: sub_qid,
+                                place_in_parent: Some(parent_place),
+                                has_aggregates: false,
+                            });
                             let child = self.make_select_frame(sub_id, false, false)?;
                             frames.push(frame);
                             frames.push(Frame::Select(child));
@@ -680,7 +713,6 @@ impl Analysis<'_> {
                             }));
                         }
                         SelectStep::Done(output) => {
-                            self.aggregates = sf.saved_aggregates;
                             self.place = sf.saved_place;
                             delivered = Some(output);
                         }
@@ -720,7 +752,7 @@ impl Analysis<'_> {
                         };
                         let col_name = match name {
                             Some(n) => n.clone(),
-                            None => self.column_name(*val)?,
+                            None => self.column_name(*val, Some(expr_id))?,
                         };
                         let mut target = Target {
                             name: col_name,
@@ -764,7 +796,7 @@ impl Analysis<'_> {
                     .ok_or_else(|| Error::internal("missing pending target"))?;
                 let name = match explicit_name {
                     Some(n) => n,
-                    None => self.column_name(val_node)?,
+                    None => self.column_name(val_node, Some(expr_id))?,
                 };
                 sf.targets.push(Target {
                     name,
@@ -975,11 +1007,23 @@ impl Analysis<'_> {
                         }
                     }
                 }
-                if self.aggregates || !sf.group.is_empty() || sf.having.is_some() {
-                    self.check_grouping(&sf.targets, &sf.group, sf.having)?;
+                let has_aggregates = self.scopes.last().is_some_and(|s| s.has_aggregates);
+                let own_tables: Vec<usize> = self
+                    .scopes
+                    .last()
+                    .map(|s| s.visible.iter().map(|v| v.table).collect())
+                    .unwrap_or_default();
+                if has_aggregates || !sf.group.is_empty() || sf.having.is_some() {
+                    self.check_grouping(
+                        sf.query_id,
+                        &own_tables,
+                        &sf.targets,
+                        &sf.group,
+                        sf.having,
+                    )?;
                 }
                 let locking = if sf.allow_locking {
-                    self.locking(&s.locking_clause, sf)?
+                    self.locking(&s.locking_clause, sf, has_aggregates)?
                 } else {
                     None
                 };
@@ -993,7 +1037,7 @@ impl Analysis<'_> {
                     having: sf.having,
                     sort: std::mem::take(&mut sf.sort),
                     limit: sf.limit,
-                    has_aggregates: self.aggregates,
+                    has_aggregates,
                 };
                 Ok(SelectStep::Done(FrameOutput::Select {
                     core,
@@ -1068,7 +1112,14 @@ impl Analysis<'_> {
                             ));
                         }
                         self.lateral(*lateral);
-                        self.scopes.push(Scope::default());
+                        let sub_qid = self.alloc_query_id();
+                        self.scopes.push(Scope {
+                            visible: Vec::new(),
+                            lateral: false,
+                            query_id: sub_qid,
+                            place_in_parent: Some(Place::Subselect),
+                            has_aggregates: false,
+                        });
                         walk.steps.push(JoinStep::SubselectTargets {
                             alias: *alias,
                             raw_targets: sub.target_list.clone(),
@@ -1600,7 +1651,12 @@ impl Analysis<'_> {
     }
 
     /// `CheckSelectLocking` and `transformLockingClause` (REL_19_0 `analyze.c`).
-    fn locking(&self, clauses: &[NodeId], sf: &SelectFrame) -> Result<Option<Locking>, Error> {
+    fn locking(
+        &self,
+        clauses: &[NodeId],
+        sf: &SelectFrame,
+        has_aggregates: bool,
+    ) -> Result<Option<Locking>, Error> {
         let mut locking: Option<Locking> = None;
         for id in clauses {
             let Node::LockingClause {
@@ -1627,7 +1683,7 @@ impl Analysis<'_> {
             if sf.having.is_some() {
                 return Err(refused("HAVING clause"));
             }
-            if self.aggregates {
+            if has_aggregates {
                 return Err(refused("aggregate functions"));
             }
             let table = match sf.from.map(|at| self.joins.get(at)) {
@@ -1765,7 +1821,12 @@ impl Analysis<'_> {
                             continue;
                         }
                         let same = match found.and_then(|first| targets.get(first)) {
-                            Some(first) => self.exprs.equal(first.expr, target.expr)?,
+                            Some(first) => self.exprs.equal(
+                                first.expr,
+                                target.expr,
+                                &self.tables,
+                                &self.joins,
+                            )?,
                             None => true,
                         };
                         if !same {
@@ -1827,7 +1888,10 @@ impl Analysis<'_> {
     /// `findTargetlistEntrySQL99` tail: match an already-present target or append a junk one.
     fn match_or_add_target(&self, targets: &mut Vec<Target>, expr: ExprId) -> Result<usize, Error> {
         for (at, target) in targets.iter().enumerate() {
-            if self.exprs.equal(target.expr, expr)? {
+            if self
+                .exprs
+                .equal(target.expr, expr, &self.tables, &self.joins)?
+            {
                 return Ok(at);
             }
         }
@@ -1899,9 +1963,12 @@ impl Analysis<'_> {
     }
 
     /// `parseCheckAggregates` (parse_agg.c:1139) and `substitute_grouped_columns` (:1350): checks
-    /// all target expressions and any `HAVING` predicate.
+    /// all target expressions and any `HAVING` predicate, descending iteratively into correlated
+    /// `SubLink` subqueries to catch ungrouped outer columns.
     fn check_grouping(
         &self,
+        query_id: usize,
+        own_tables: &[usize],
         targets: &[Target],
         group: &[usize],
         having: Option<ExprId>,
@@ -1932,41 +1999,112 @@ impl Analysis<'_> {
             };
             !key.is_empty() && key.iter().all(is_grouped)
         };
-        for expr_id in targets.iter().map(|t| t.expr).chain(having) {
-            let ungrouped = self.exprs.first(
-                expr_id,
-                |e| matches!(e.kind, ExprKind::Var { table, .. } if !by_key(table)),
-                |id, e| {
-                    if matches!(e.kind, ExprKind::Agg { .. }) {
-                        return Ok(true);
+        let mut stack: Vec<(ExprId, bool)> = Vec::new();
+        for root in targets.iter().map(|t| t.expr).chain(having) {
+            stack.push((root, false));
+            while let Some((id, in_subquery)) = stack.pop() {
+                let mut is_grouped_expr = false;
+                for one in &grouped {
+                    if self.exprs.equal(*one, id, &self.tables, &self.joins)? {
+                        is_grouped_expr = true;
+                        break;
                     }
-                    for one in &grouped {
-                        if self.exprs.equal(*one, id)? {
-                            return Ok(true);
+                }
+                if is_grouped_expr {
+                    continue;
+                }
+                let e = self.exprs.get(id)?;
+                match &e.kind {
+                    ExprKind::Agg { .. } => {
+                        if self.exprs.agg_owner(id) == Some(query_id) {
+                            continue;
+                        }
+                        for child in self.exprs.below(id)?.into_iter().rev() {
+                            stack.push((child, in_subquery));
                         }
                     }
-                    Ok(false)
-                },
-            )?;
-            let Some(column) = ungrouped else { continue };
-            let e = self.exprs.get(column)?;
-            let ExprKind::Var { table, attnum } = e.kind else {
-                continue;
-            };
-            let table = self
-                .tables
-                .get(table)
-                .ok_or_else(|| Error::internal("a table is missing"))?;
-            let name = attnum.checked_sub(1).and_then(|at| table.columns.get(at));
-            return Err(Error::new(
-                sqlstate::GROUPING_ERROR,
-                format!(
-                    "column \"{}.{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                    table.refname,
-                    name.map_or("", |c| c.name.as_str())
-                ),
-            )
-            .at(e.location));
+                    ExprKind::Var { table, attnum } => {
+                        if own_tables.contains(table) && !by_key(*table) {
+                            let tbl = self
+                                .tables
+                                .get(*table)
+                                .ok_or_else(|| Error::internal("a table is missing"))?;
+                            let name = attnum.checked_sub(1).and_then(|at| tbl.columns.get(at));
+                            let col_name = name.map_or("", |c| c.name.as_str());
+                            let message = if in_subquery {
+                                format!(
+                                    "subquery uses ungrouped column \"{}.{col_name}\" from outer query",
+                                    tbl.refname
+                                )
+                            } else {
+                                format!(
+                                    "column \"{}.{col_name}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                                    tbl.refname
+                                )
+                            };
+                            return Err(
+                                Error::new(sqlstate::GROUPING_ERROR, message).at(e.location)
+                            );
+                        }
+                    }
+                    ExprKind::Func { function, args, .. }
+                        if crate::expr::is_sublink_proc(function) =>
+                    {
+                        if let Some(&lhs) = args.get(1) {
+                            stack.push((lhs, in_subquery));
+                        }
+                        let idx = self.exprs.sublink_index_of(args)?;
+                        let subq = self
+                            .exprs
+                            .subqueries
+                            .get(idx)
+                            .ok_or_else(|| Error::internal("SubQuery missing"))?;
+                        let mut sub_roots: Vec<ExprId> =
+                            subq.query.targets.iter().map(|t| t.expr).collect();
+                        sub_roots.extend(subq.query.filter);
+                        sub_roots.extend(subq.query.having);
+                        sub_roots.extend(subq.query.limit);
+                        if let Some(from_root) = subq.query.from {
+                            let mut jstack = vec![from_root];
+                            while let Some(jid) = jstack.pop() {
+                                let join = self
+                                    .joins
+                                    .get(jid)
+                                    .ok_or_else(|| Error::internal("join missing"))?;
+                                match *join {
+                                    Join::Table(t_idx) => {
+                                        if let Some(tbl) = self.tables.get(t_idx) {
+                                            if let Some(series) = &tbl.series {
+                                                sub_roots.push(series.start);
+                                                sub_roots.push(series.stop);
+                                                sub_roots.extend(series.step);
+                                            }
+                                            if let Some(outputs) = &tbl.outputs {
+                                                sub_roots.extend(outputs.iter().copied());
+                                            }
+                                        }
+                                    }
+                                    Join::Of {
+                                        left, right, on, ..
+                                    } => {
+                                        sub_roots.extend(on);
+                                        jstack.push(right);
+                                        jstack.push(left);
+                                    }
+                                }
+                            }
+                        }
+                        for child in sub_roots.into_iter().rev() {
+                            stack.push((child, true));
+                        }
+                    }
+                    _ => {
+                        for child in self.exprs.below(id)?.into_iter().rev() {
+                            stack.push((child, in_subquery));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1983,8 +2121,9 @@ impl Analysis<'_> {
     }
 
     /// `FigureColname` (parse_target.c:1705): a column reference's, call's, CASE's, COALESCE's,
-    /// or CURRENT_TIMESTAMP's name, else the type of the outermost cast, else `?column?`.
-    fn column_name(&self, root: NodeId) -> Result<String, Error> {
+    /// NULLIF's, SubLink's, or CURRENT_TIMESTAMP's name, else the type of the outermost cast, else
+    /// `?column?`.
+    fn column_name(&self, root: NodeId, analyzed: Option<ExprId>) -> Result<String, Error> {
         let mut id = root;
         let mut cast = None;
         loop {
@@ -2002,18 +2141,93 @@ impl Analysis<'_> {
                     id = *arg;
                     continue;
                 }
-                Node::ColumnRef { fields, .. } => self.strings(fields)?.pop(),
+                Node::ColumnRef { fields, .. } => {
+                    let is_star = fields
+                        .last()
+                        .and_then(|f| self.tree.get(*f).ok())
+                        .is_some_and(|n| matches!(n, Node::AStar));
+                    if is_star {
+                        None
+                    } else {
+                        self.strings(fields)?.pop()
+                    }
+                }
                 Node::FuncCall(f) => self.strings(&f.funcname)?.pop(),
                 Node::CoalesceExpr { .. } => Some("coalesce".to_owned()),
                 Node::CaseExpr { .. } => Some("case".to_owned()),
+                Node::AExpr {
+                    kind: AExprKind::NullIf,
+                    ..
+                } => Some("nullif".to_owned()),
                 Node::SubLink {
                     sub_link_type: 0, ..
                 } => Some("exists".to_owned()),
+                Node::SubLink {
+                    sub_link_type: 4,
+                    subselect: Some(sub_id),
+                    ..
+                } => {
+                    if let Node::SelectStmt(sub) = self.tree.get(*sub_id)?
+                        && let Some(&first_target) = sub.target_list.first()
+                        && let Node::ResTarget { name, val, .. } = self.tree.get(first_target)?
+                    {
+                        if let Some(explicit) = name {
+                            Some(explicit.clone())
+                        } else if let Some(val_id) = val {
+                            let is_star = matches!(
+                                self.tree.get(*val_id)?,
+                                Node::ColumnRef { fields, .. }
+                                    if fields
+                                        .last()
+                                        .and_then(|f| self.tree.get(*f).ok())
+                                        .is_some_and(|n| matches!(n, Node::AStar))
+                            );
+                            if is_star {
+                                self.sublink_first_target_name(analyzed)
+                            } else {
+                                id = *val_id;
+                                continue;
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 Node::SqlValueFunction { op: 3, .. } => Some("current_timestamp".to_owned()),
                 _ => None,
             };
             return Ok(name.or(cast).unwrap_or_else(|| "?column?".to_owned()));
         }
+    }
+
+    fn sublink_first_target_name(&self, analyzed: Option<ExprId>) -> Option<String> {
+        let mut cur = analyzed?;
+        for _ in 0..=self.exprs.subqueries.len() {
+            let e = self.exprs.get(cur).ok()?;
+            match &e.kind {
+                ExprKind::Func { function, args, .. }
+                    if function.oid == 0 && function.src == crate::expr::SUBLINK_SCALAR_SRC =>
+                {
+                    let idx = self.exprs.sublink_index_of(args).ok()?;
+                    let target = self
+                        .exprs
+                        .subqueries
+                        .get(idx)?
+                        .query
+                        .targets
+                        .iter()
+                        .find(|t| !t.junk)?;
+                    if target.name != "?column?" {
+                        return Some(target.name.clone());
+                    }
+                    cur = target.expr;
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// `parserOpenTable` (parse_relation.c) and active `WITH` CTE lookup (`scanNameSpaceForCTE`).
@@ -2085,8 +2299,12 @@ impl Analysis<'_> {
         })
     }
 
-    /// The table an INSERT, UPDATE or DELETE changes, the range table's first.
-    fn assigned_table(&mut self, relation: Option<NodeId>, what: &str) -> Result<Table, Error> {
+    /// The table an INSERT, UPDATE or DELETE changes, recorded as `exprs.result_relation`.
+    fn assigned_table(
+        &mut self,
+        relation: Option<NodeId>,
+        what: &str,
+    ) -> Result<(usize, Table), Error> {
         let rel_id = relation.ok_or_else(|| Error::unsupported(what))?;
         let Node::RangeVar {
             catalogname,
@@ -2141,8 +2359,10 @@ impl Analysis<'_> {
             series: None,
             outputs: None,
         };
+        let idx = self.tables.len();
         self.tables.push(table.clone());
-        Ok(table)
+        self.exprs.result_relation = Some(idx);
+        Ok((idx, table))
     }
 
     /// `transformDeleteStmt` (analyze.c): the table, then the WHERE clause over it.
@@ -2151,9 +2371,9 @@ impl Analysis<'_> {
         relation: Option<NodeId>,
         where_clause: Option<NodeId>,
     ) -> Result<Analyzed, Error> {
-        self.assigned_table(relation, "this DELETE")?;
+        let (target_idx, _) = self.assigned_table(relation, "this DELETE")?;
         if let Some(scope) = self.scopes.last_mut() {
-            scope.visible.extend(visible(&[0]));
+            scope.visible.extend(visible(&[target_idx]));
         }
         let filter = self.filter(where_clause)?;
         Ok(Analyzed::of(Command::Delete, None, Vec::new(), filter))
@@ -2166,9 +2386,9 @@ impl Analysis<'_> {
         target_list: &[NodeId],
         where_clause: Option<NodeId>,
     ) -> Result<Analyzed, Error> {
-        let table = self.assigned_table(relation, "this UPDATE")?;
+        let (target_idx, table) = self.assigned_table(relation, "this UPDATE")?;
         if let Some(scope) = self.scopes.last_mut() {
-            scope.visible.extend(visible(&[0]));
+            scope.visible.extend(visible(&[target_idx]));
         }
         let filter = self.filter(where_clause)?;
         let targets = self.update_targets(&table, target_list)?;
@@ -2225,7 +2445,7 @@ impl Analysis<'_> {
         select: Option<NodeId>,
         on_conflict: Option<NodeId>,
     ) -> Result<Analyzed, Error> {
-        let table = self.assigned_table(relation, "this INSERT")?;
+        let (target_idx, table) = self.assigned_table(relation, "this INSERT")?;
         let attnums = self.insert_targets(&table, cols)?;
         let Some(select_id) = select else {
             return Err(Error::unsupported("INSERT without VALUES"));
@@ -2290,18 +2510,23 @@ impl Analysis<'_> {
                 all_targets.extend(row_targets);
             }
             if rows.len() > 1 {
-                self.exprs.values_width = attnums.len();
+                self.exprs.values_width = first_len.unwrap_or(0);
             }
             Analyzed::of(Command::Insert, None, all_targets, None)
         };
         if let Some(oc_id) = on_conflict {
-            self.exprs.on_conflict = Some(self.analyze_on_conflict(&table, oc_id)?);
+            self.exprs.on_conflict = Some(self.analyze_on_conflict(target_idx, &table, oc_id)?);
         }
         Ok(analyzed)
     }
 
     /// `transformOnConflictClause` (REL_19_0 `analyze.c:1158`).
-    fn analyze_on_conflict(&mut self, table: &Table, oc_id: NodeId) -> Result<OnConflict, Error> {
+    fn analyze_on_conflict(
+        &mut self,
+        target_idx: usize,
+        table: &Table,
+        oc_id: NodeId,
+    ) -> Result<OnConflict, Error> {
         let Node::OnConflictClause {
             action,
             infer,
@@ -2401,8 +2626,8 @@ impl Analysis<'_> {
                 }
                 if let Some(w_id) = infer_where {
                     self.scopes.push(Scope {
-                        visible: visible(&[0]),
-                        lateral: false,
+                        visible: visible(&[target_idx]),
+                        ..Scope::default()
                     });
                     let w = self.filter(Some(w_id));
                     self.scopes.pop();
@@ -2423,11 +2648,12 @@ impl Analysis<'_> {
                     outputs: None,
                 });
                 self.exprs.excluded_table = Some(excluded_idx);
-                // Both target table (0) and `excluded` are in varnamespace so bare column refs
-                // raise exact PG 19 `42702` ambiguity while `t.col` / `excluded.col` resolve cleanly.
+                // Both target table (`target_idx`) and `excluded` are in varnamespace so bare
+                // column refs raise exact PG 19 `42702` ambiguity while `t.col` / `excluded.col`
+                // resolve cleanly.
                 self.scopes.push(Scope {
-                    visible: visible(&[0, excluded_idx]),
-                    lateral: false,
+                    visible: visible(&[target_idx, excluded_idx]),
+                    ..Scope::default()
                 });
                 let result = (|| -> Result<OnConflictAction, Error> {
                     let targets = self.update_targets(table, &target_list)?;
@@ -2527,7 +2753,7 @@ impl Analysis<'_> {
             )
             .at(location));
         }
-        if values.len() < attnums.len() {
+        if values.len() < attnums.len() && !cols.is_empty() {
             let location = match cols.get(values.len()).map(|id| self.tree.get(*id)) {
                 Some(Ok(Node::ResTarget { location, .. })) => *location,
                 _ => -1,
@@ -2539,7 +2765,7 @@ impl Analysis<'_> {
             .at(location));
         }
         let mut targets = Vec::with_capacity(values.len());
-        for (attnum, expr) in attnums.iter().zip(values) {
+        for (attnum, expr) in attnums.iter().take(values.len()).zip(values) {
             targets.push(self.assigned(table, *attnum, expr)?);
         }
         Ok(targets)
