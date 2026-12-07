@@ -446,6 +446,7 @@ impl Analysis<'_> {
         self.exprs.having = core.having;
         self.exprs.has_aggregates = core.has_aggregates;
         self.exprs.top_query_id = core.query_id;
+        self.exprs.top_ctes = core.local_ctes;
         Ok(Analyzed {
             command: Command::Select,
             from: core.from,
@@ -507,7 +508,10 @@ impl Analysis<'_> {
         };
         let wf = self.begin_with_clause(with_id)?;
         match self.run_frames(Frame::With(wf))? {
-            FrameOutput::WithDone(_) => Ok(()),
+            FrameOutput::WithDone(ctes) => {
+                self.exprs.top_ctes = ctes;
+                Ok(())
+            }
             _ => Err(Error::internal("WITH frame returned unexpected output")),
         }
     }

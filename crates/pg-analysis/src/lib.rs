@@ -35,7 +35,7 @@ pub use expr::{Expr, ExprId, ExprKind, Exprs, Form};
 pub use func::{Value, call, eval, input, output};
 pub use lower::{Field, Lowered, fields, lower, lower_without_fields};
 pub use stmt::{Query, Target, analyze};
-pub use utility::{Utility, utility};
+pub use utility::{Notice, Utility, utility};
 
 use amphora_pg_catalog::{Kind, SearchPath, data::type_oid, type_by_oid};
 

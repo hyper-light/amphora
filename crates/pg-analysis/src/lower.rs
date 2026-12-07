@@ -11,8 +11,8 @@
 
 use std::borrow::Cow;
 
-use amphora_pg_catalog::Proc;
 use amphora_pg_catalog::data::type_oid;
+use amphora_pg_catalog::{Proc, proc_by_oid, type_by_oid};
 use amphora_pg_parser::tree::{BoolOp, LockStrength, LockWait};
 
 use crate::array::{Array, Dimension};
@@ -187,6 +187,17 @@ pub fn lower_without_fields(
         }
         None => None,
     };
+    let mut top_tables = tables_in_from(query, query.from)?;
+    if let Some(t) = query.exprs.result_relation
+        && !top_tables.contains(&t)
+    {
+        top_tables.push(t);
+    }
+    if let Some(t) = query.exprs.excluded_table
+        && !top_tables.contains(&t)
+    {
+        top_tables.push(t);
+    }
     let mut writer = Writer {
         query,
         session,
@@ -203,6 +214,7 @@ pub fn lower_without_fields(
         row_lock_table: None,
         lifted_plans: Vec::new(),
         suspended_lifted: Vec::new(),
+        block_tables: vec![top_tables],
         conditions: Vec::new(),
         sql: String::new(),
         binds: Vec::new(),
@@ -233,10 +245,14 @@ pub fn lower_without_fields(
     writer.with_preamble()?;
     match query.command {
         Command::Select => {
-            let lifted_plan = if query.exprs.has_aggregates && query.locking.is_none() {
+            let lifted_plan = if (query.exprs.has_aggregates || !query.group.is_empty())
+                && query.locking.is_none()
+            {
                 find_lifted_agg_plan(LiftedAggCtx {
                     query,
                     fold_cache: &plan.fold_cache,
+                    emit_ctes: &plan.emit_ctes,
+                    local_cte: &plan.local_cte,
                     owner_qid: query.exprs.top_query_id,
                     from: query.from,
                     filter: query.filter,
@@ -266,41 +282,115 @@ pub fn lower_without_fields(
                 let owner_qid = plan.owner_qid();
                 let mut pieces = Vec::new();
                 pieces.push(Piece::PushLifted(Box::new(plan)));
-                pieces.push(Piece::Text(
-                    if query.exprs.distinct && !distinct_bpchar {
-                        "SELECT DISTINCT "
-                    } else {
-                        "SELECT "
-                    }
-                    .into(),
-                ));
-                let mut first = true;
-                for target in query.targets.iter().filter(|t| !t.junk) {
-                    if !first {
-                        pieces.push(Piece::Text(", ".into()));
-                    }
-                    first = false;
-                    if writer.is_unconstrained_bpchar(target.expr) {
-                        pieces.push(Piece::PaddedExpr(target.expr));
-                    } else {
-                        pieces.push(Piece::Expr(target.expr));
-                    }
-                }
-                pieces.push(Piece::SuspendLifted(owner_qid));
-                pieces.push(Piece::Text(" FROM (".into()));
-                pieces.extend(inner_pieces);
-                pieces.push(Piece::Text(format!(") AS {}", quoted(&alias_name)).into()));
-                pieces.push(Piece::ResumeLifted);
-                if let Some(having) = query.exprs.having {
-                    pieces.push(Piece::Text(" WHERE ".into()));
-                    pieces.push(Piece::FilterExpr(having));
-                }
-                writer.drain_pieces(pieces)?;
                 if distinct_bpchar {
-                    writer.emit_distinct_bpchar_group_by(&query.targets)?;
+                    let mut col_is_bpchar = Vec::new();
+                    for target in query.targets.iter().filter(|t| !t.junk) {
+                        col_is_bpchar.push(writer.is_unconstrained_bpchar(target.expr));
+                    }
+                    pieces.push(Piece::Text("SELECT ".into()));
+                    for i in 0..col_is_bpchar.len() {
+                        if i > 0 {
+                            pieces.push(Piece::Text(", ".into()));
+                        }
+                        pieces.push(Piece::Text(format!("\"d{i}\"").into()));
+                    }
+                    pieces.push(Piece::Text(" FROM (SELECT ".into()));
+                    for (i, target) in query.targets.iter().filter(|t| !t.junk).enumerate() {
+                        if i > 0 {
+                            pieces.push(Piece::Text(", ".into()));
+                        }
+                        if col_is_bpchar.get(i) == Some(&true) {
+                            pieces.push(Piece::PaddedExpr(target.expr));
+                        } else {
+                            pieces.push(Piece::Expr(target.expr));
+                        }
+                        pieces.push(Piece::Text(format!(" AS \"d{i}\"").into()));
+                    }
+                    pieces.push(Piece::SuspendLifted(owner_qid));
+                    pieces.push(Piece::Text(" FROM (".into()));
+                    pieces.extend(inner_pieces);
+                    pieces.push(Piece::Text(format!(") AS {}", quoted(&alias_name)).into()));
+                    pieces.push(Piece::ResumeLifted);
+                    if let Some(having) = query.exprs.having {
+                        pieces.push(Piece::Text(" WHERE ".into()));
+                        pieces.push(Piece::FilterExpr(having));
+                    }
+                    pieces.push(Piece::Text(") GROUP BY ".into()));
+                    for (i, &bp) in col_is_bpchar.iter().enumerate() {
+                        if i > 0 {
+                            pieces.push(Piece::Text(", ".into()));
+                        }
+                        if bp {
+                            pieces.push(Piece::Text(
+                                format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}(\"d{i}\")").into(),
+                            ));
+                        } else {
+                            pieces.push(Piece::Text(format!("\"d{i}\"").into()));
+                        }
+                    }
+                    writer.drain_pieces(pieces)?;
+                    for (at, sort) in query.sort.iter().enumerate() {
+                        writer
+                            .sql
+                            .push_str(if at == 0 { " ORDER BY " } else { ", " });
+                        let d_idx = query
+                            .targets
+                            .iter()
+                            .take(sort.target)
+                            .filter(|t| !t.junk)
+                            .count();
+                        let bp = col_is_bpchar.get(d_idx) == Some(&true);
+                        if bp {
+                            writer.sql.push_str(&format!(
+                                "{PROC_FUNCTION}{BPCHAR_TRIM_OID}(\"d{d_idx}\")"
+                            ));
+                        } else {
+                            writer.sql.push_str(&format!("\"d{d_idx}\""));
+                        }
+                        writer
+                            .sql
+                            .push_str(match (sort.descending, sort.nulls_first) {
+                                (false, false) => " ASC NULLS LAST",
+                                (false, true) => " ASC NULLS FIRST",
+                                (true, false) => " DESC NULLS LAST",
+                                (true, true) => " DESC NULLS FIRST",
+                            });
+                    }
+                    writer.limit()?;
+                } else {
+                    pieces.push(Piece::Text(
+                        if query.exprs.distinct {
+                            "SELECT DISTINCT "
+                        } else {
+                            "SELECT "
+                        }
+                        .into(),
+                    ));
+                    let mut first = true;
+                    for target in query.targets.iter().filter(|t| !t.junk) {
+                        if !first {
+                            pieces.push(Piece::Text(", ".into()));
+                        }
+                        first = false;
+                        if writer.is_unconstrained_bpchar(target.expr) {
+                            pieces.push(Piece::PaddedExpr(target.expr));
+                        } else {
+                            pieces.push(Piece::Expr(target.expr));
+                        }
+                    }
+                    pieces.push(Piece::SuspendLifted(owner_qid));
+                    pieces.push(Piece::Text(" FROM (".into()));
+                    pieces.extend(inner_pieces);
+                    pieces.push(Piece::Text(format!(") AS {}", quoted(&alias_name)).into()));
+                    pieces.push(Piece::ResumeLifted);
+                    if let Some(having) = query.exprs.having {
+                        pieces.push(Piece::Text(" WHERE ".into()));
+                        pieces.push(Piece::FilterExpr(having));
+                    }
+                    writer.drain_pieces(pieces)?;
+                    writer.ordered()?;
+                    writer.limit()?;
                 }
-                writer.ordered()?;
-                writer.limit()?;
                 writer.lifted_plans.pop();
             } else if distinct_bpchar
                 && (!query.group.is_empty()
@@ -323,6 +413,7 @@ pub fn lower_without_fields(
                     row_lock_table: None,
                     lifted_plans: Vec::new(),
                     suspended_lifted: Vec::new(),
+                    block_tables: writer.block_tables.clone(),
                     conditions: Vec::new(),
                     sql: String::new(),
                     binds: std::mem::take(&mut writer.binds),
@@ -349,8 +440,13 @@ pub fn lower_without_fields(
                 inner_writer.from()?;
                 inner_writer.filter()?;
                 inner_writer.grouped()?;
+                let emitted_roots = emitted_non_junk_targets(&query.targets, None);
                 if let Some(having) = query.exprs.having {
-                    if query.group.is_empty() && !query.exprs.has_aggregates {
+                    let need_agg_anchor = query.group.is_empty()
+                        && (!query.exprs.has_aggregates
+                            || (!inner_writer.any_has_unlifted_agg(&emitted_roots)?
+                                && !inner_writer.any_has_unlifted_agg(&[having])?));
+                    if need_agg_anchor {
                         inner_writer.sql.push_str(" HAVING (count(*) >= 0 AND (");
                         inner_writer.filter_expr(having)?;
                         inner_writer.sql.push_str("))");
@@ -358,6 +454,11 @@ pub fn lower_without_fields(
                         inner_writer.sql.push_str(" HAVING ");
                         inner_writer.filter_expr(having)?;
                     }
+                } else if query.exprs.has_aggregates
+                    && query.group.is_empty()
+                    && !inner_writer.any_has_unlifted_agg(&emitted_roots)?
+                {
+                    inner_writer.sql.push_str(" HAVING count(*) >= 0");
                 }
                 writer.binds = inner_writer.binds;
                 writer.bound = inner_writer.bound;
@@ -436,11 +537,11 @@ pub fn lower_without_fields(
                 } else {
                     writer.grouped()?;
                 }
+                let emitted_roots = emitted_non_junk_targets(&query.targets, None);
                 if let Some(having) = query.exprs.having {
-                    let target_roots: Vec<ExprId> = query.targets.iter().map(|t| t.expr).collect();
                     let need_agg_anchor = query.group.is_empty()
                         && (!query.exprs.has_aggregates
-                            || (!writer.any_has_unlifted_agg(&target_roots)?
+                            || (!writer.any_has_unlifted_agg(&emitted_roots)?
                                 && !writer.any_has_unlifted_agg(&[having])?));
                     if need_agg_anchor {
                         writer.sql.push_str(" HAVING (count(*) >= 0 AND (");
@@ -450,11 +551,11 @@ pub fn lower_without_fields(
                         writer.sql.push_str(" HAVING ");
                         writer.filter_expr(having)?;
                     }
-                } else if query.exprs.has_aggregates && query.group.is_empty() {
-                    let target_roots: Vec<ExprId> = query.targets.iter().map(|t| t.expr).collect();
-                    if !writer.any_has_unlifted_agg(&target_roots)? {
-                        writer.sql.push_str(" HAVING count(*) >= 0");
-                    }
+                } else if query.exprs.has_aggregates
+                    && query.group.is_empty()
+                    && !writer.any_has_unlifted_agg(&emitted_roots)?
+                {
+                    writer.sql.push_str(" HAVING count(*) >= 0");
                 }
                 writer.ordered()?;
                 match (query.locking, rowid_alias) {
@@ -667,6 +768,7 @@ fn row_lock(ctx: RowLockCtx<'_>) -> Result<RowLock, Error> {
         row_lock_table: Some((locking.table, relation.clone())),
         lifted_plans: Vec::new(),
         suspended_lifted: Vec::new(),
+        block_tables: vec![tables_in_from(query, query.from)?],
         conditions: Vec::new(),
         sql: String::new(),
         binds: Vec::new(),
@@ -817,6 +919,8 @@ enum Piece {
     PopLifted,
     SuspendLifted(usize),
     ResumeLifted,
+    PushBlockTables(Vec<usize>),
+    PopBlockTables,
 }
 
 /// A piece of FROM's text.
@@ -969,6 +1073,8 @@ struct Writer<'a> {
     lifted_plans: Vec<LiftedAggPlan>,
     /// `owner_qid`s of lifted plans temporarily suspended while emitting their own inner query.
     suspended_lifted: Vec<usize>,
+    /// Range-table indices belonging to the current query block's `FROM` clause (innermost last).
+    block_tables: Vec<Vec<usize>>,
     /// The conditions of joins with a subquery that is one row, which WHERE holds.
     conditions: Vec<ExprId>,
     sql: String,
@@ -1037,6 +1143,14 @@ impl Writer<'_> {
             Some(FoldedVal::Const(v)) => Some(v),
             _ => None,
         }
+    }
+
+    fn is_cte_var(&self, id: ExprId) -> bool {
+        matches!(
+            self.query.exprs.get(id).map(|e| &e.kind),
+            Ok(ExprKind::Var { table, .. })
+                if self.query.exprs.cte_refs.iter().any(|(t, _)| t == table)
+        )
     }
 
     /// ` FROM` what a SELECT reads: relations, and the rows [`Self::with_series`] names, joined. A subquery that is
@@ -1214,6 +1328,9 @@ impl Writer<'_> {
             out.push(Piece::Text("(".into()));
             out.push(Piece::Expr(g_expr));
             out.push(Piece::Text(format!(") AS {}", quoted(col)).into()));
+        }
+        if first {
+            out.push(Piece::Text("1".into()));
         }
         let (from_pcs, mut pulled) = self.build_from_pieces(from)?;
         out.extend(from_pcs);
@@ -1682,6 +1799,10 @@ impl Writer<'_> {
                 Piece::ResumeLifted => {
                     self.suspended_lifted.pop();
                 }
+                Piece::PushBlockTables(tables) => self.block_tables.push(tables),
+                Piece::PopBlockTables => {
+                    self.block_tables.pop();
+                }
                 Piece::Expr(id) => {
                     let mut made = self.pieces(id, false)?;
                     made.reverse();
@@ -2004,10 +2125,14 @@ impl Writer<'_> {
             pieces.push(Piece::Text(" ".into()));
         }
         let lifted_alias = format!("{}_{}", self.lifted_alias, core.query_id);
-        let lifted_plan = if core.has_aggregates && !matches!(mode, SelectMode::ExistsOne) {
+        let lifted_plan = if (core.has_aggregates || !core.group.is_empty())
+            && !matches!(mode, SelectMode::ExistsOne)
+        {
             find_lifted_agg_plan(LiftedAggCtx {
                 query: self.query,
                 fold_cache: &self.plan.fold_cache,
+                emit_ctes: &self.plan.emit_ctes,
+                local_cte: &self.plan.local_cte,
                 owner_qid: core.query_id,
                 from: core.from,
                 filter: core.filter,
@@ -2020,6 +2145,8 @@ impl Writer<'_> {
         } else {
             None
         };
+        let own_block_tables = tables_in_from(self.query, core.from)?;
+        pieces.push(Piece::PushBlockTables(own_block_tables));
         let is_derived_lifted = matches!(lifted_plan, Some(LiftedAggPlan::Derived { .. }));
         let correlated_scalar_probe = match &lifted_plan {
             Some(LiftedAggPlan::CorrelatedScalar {
@@ -2140,8 +2267,13 @@ impl Writer<'_> {
                         pieces.push(Piece::Text(")".into()));
                     }
                 }
+                let emitted_roots = emitted_non_junk_targets(&core.targets, cte_demanded);
                 if let Some(having) = core.having {
-                    if core.group.is_empty() && !core.has_aggregates {
+                    let need_agg_anchor = core.group.is_empty()
+                        && (!core.has_aggregates
+                            || (!self.any_has_unlifted_agg(&emitted_roots)?
+                                && !self.any_has_unlifted_agg(&[having])?));
+                    if need_agg_anchor {
                         pieces.push(Piece::Text(" HAVING (count(*) >= 0 AND (".into()));
                         pieces.push(Piece::FilterExpr(having));
                         pieces.push(Piece::Text("))".into()));
@@ -2149,6 +2281,11 @@ impl Writer<'_> {
                         pieces.push(Piece::Text(" HAVING ".into()));
                         pieces.push(Piece::FilterExpr(having));
                     }
+                } else if core.has_aggregates
+                    && core.group.is_empty()
+                    && !self.any_has_unlifted_agg(&emitted_roots)?
+                {
+                    pieces.push(Piece::Text(" HAVING count(*) >= 0".into()));
                 }
             }
             pieces.push(Piece::Text(") GROUP BY ".into()));
@@ -2202,6 +2339,7 @@ impl Writer<'_> {
             if has_lifted {
                 pieces.push(Piece::PopLifted);
             }
+            pieces.push(Piece::PopBlockTables);
             return Ok(pieces);
         }
 
@@ -2313,10 +2451,21 @@ impl Writer<'_> {
                 pieces.push(Piece::FilterExpr(having));
             }
         } else if let Some((owner_qid, aggs, from, filter)) = correlated_scalar_probe {
+            let (pre_having, post_having) = if let Some(having) = core.having {
+                split_having_for_probe(self.query, &self.plan.fold_cache, having, owner_qid)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let (from_pcs, mut pulled) = self.build_from_pieces(from)?;
             pulled.extend(filter);
+            pieces.push(Piece::Text(" WHERE ".into()));
+            for cond in pre_having {
+                pieces.push(Piece::Text("(".into()));
+                pieces.push(Piece::FilterExpr(cond));
+                pieces.push(Piece::Text(") AND ".into()));
+            }
             pieces.push(Piece::SuspendLifted(owner_qid));
-            pieces.push(Piece::Text(" WHERE (SELECT ".into()));
+            pieces.push(Piece::Text("(SELECT ".into()));
             for (idx, &agg_id) in aggs.iter().enumerate() {
                 if idx > 0 {
                     pieces.push(Piece::Text(" AND ".into()));
@@ -2332,9 +2481,9 @@ impl Writer<'_> {
             }
             pieces.push(Piece::Text(")".into()));
             pieces.push(Piece::ResumeLifted);
-            if let Some(having) = core.having {
+            for cond in post_having {
                 pieces.push(Piece::Text(" AND (".into()));
-                pieces.push(Piece::FilterExpr(having));
+                pieces.push(Piece::FilterExpr(cond));
                 pieces.push(Piece::Text(")".into()));
             }
         } else {
@@ -2384,11 +2533,11 @@ impl Writer<'_> {
                     }
                 }
             }
+            let emitted_roots = emitted_non_junk_targets(&core.targets, cte_demanded);
             if let Some(having) = core.having {
-                let target_roots: Vec<ExprId> = core.targets.iter().map(|t| t.expr).collect();
                 let need_agg_anchor = core.group.is_empty()
                     && (!core.has_aggregates
-                        || (!self.any_has_unlifted_agg(&target_roots)?
+                        || (!self.any_has_unlifted_agg(&emitted_roots)?
                             && !self.any_has_unlifted_agg(&[having])?));
                 if need_agg_anchor {
                     pieces.push(Piece::Text(" HAVING (count(*) >= 0 AND (".into()));
@@ -2401,11 +2550,9 @@ impl Writer<'_> {
             } else if core.has_aggregates
                 && core.group.is_empty()
                 && !matches!(mode, SelectMode::ExistsOne)
+                && !self.any_has_unlifted_agg(&emitted_roots)?
             {
-                let target_roots: Vec<ExprId> = core.targets.iter().map(|t| t.expr).collect();
-                if !self.any_has_unlifted_agg(&target_roots)? {
-                    pieces.push(Piece::Text(" HAVING count(*) >= 0".into()));
-                }
+                pieces.push(Piece::Text(" HAVING count(*) >= 0".into()));
             }
         }
         if !skip_order {
@@ -2449,6 +2596,7 @@ impl Writer<'_> {
         if has_lifted {
             pieces.push(Piece::PopLifted);
         }
+        pieces.push(Piece::PopBlockTables);
         Ok(pieces)
     }
 
@@ -2955,7 +3103,9 @@ impl Writer<'_> {
                 } => self.expand_correlated_agg_pieces(id, owner_qid, from, filter),
             };
         }
-        if let Some(value) = self.folded_const(id).cloned() {
+        if !self.is_cte_var(id)
+            && let Some(value) = self.folded_const(id).cloned()
+        {
             if let Some(number) = self.bound.get(id.index()).filter(|number| **number > 0) {
                 return Ok(vec![Piece::Text(format!("?{number}").into())]);
             }
@@ -3037,14 +3187,20 @@ impl Writer<'_> {
                     .get(idx)
                     .ok_or_else(|| Error::internal("EXISTS SubQuery missing"))?;
                 // REL_19_0 `simplify_EXISTS_query` (subselect.c:1888): simplify target list and
-                // GROUP BY to `SELECT 1` unless aggregates, HAVING, or LIMIT 0 prevent dropping it.
-                let limit_val = self.eval_limit_opt(subq.query.limit)?;
+                // GROUP BY to `SELECT 1` unless aggregates, HAVING, or a non-positive / non-const
+                // LIMIT prevent dropping it.
                 let has_unrewritten_agg =
                     subquery_has_unrewritten_agg(self.query, idx, &self.lifted_plans)?;
                 let simplify = !subq.query.has_aggregates
                     && !has_unrewritten_agg
                     && subq.query.having.is_none()
-                    && !matches!(limit_val, Some(0));
+                    && limit_allows_exists_simplify(
+                        self.query,
+                        self.session,
+                        self.params,
+                        &self.constant,
+                        subq.query.limit,
+                    );
                 let select_ref = if simplify {
                     SelectRef::SubQueryExists(idx)
                 } else {
@@ -3210,6 +3366,98 @@ impl Writer<'_> {
         right: ExprId,
         location: i32,
     ) -> Result<Vec<Piece>, Error> {
+        let right_is_const = self.constant.get(right.index()) == Some(&true);
+        if !right_is_const && let ExprKind::Array { elements } = &self.query.exprs.get(right)?.kind
+        {
+            let cur_tables = self
+                .block_tables
+                .last()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut has_current_var = false;
+            for &elem in elements {
+                if expr_has_var_in(self.query, elem, cur_tables)? {
+                    has_current_var = true;
+                    break;
+                }
+            }
+            if !has_current_var {
+                let plain_op = comparison(function.src);
+                let callable = plain_op.is_some()
+                    || (func::has_body(function) && !session_dependent(function.src));
+                if !callable {
+                    return Err(Error::unsupported(&format!(
+                        "op ANY/ALL (array) of function {} over this expression",
+                        function.name
+                    ))
+                    .at(location));
+                }
+                let mut guard_exprs: Vec<ExprId> = Vec::new();
+                if self.folded_const(left).is_none() && !self.table_column(left)? {
+                    guard_exprs.push(left);
+                }
+                for &elem in elements {
+                    if self.folded_const(elem).is_none() {
+                        guard_exprs.push(elem);
+                    }
+                }
+                let cmp_pieces = if elements.is_empty() {
+                    vec![self.bind(type_oid::BOOL, Some(Value::Bool(!use_or)))]
+                } else if matches!(
+                    (plain_op, use_or),
+                    (Some(" = "), true) | (Some(" <> "), false)
+                ) {
+                    let mut out = vec![
+                        Piece::Text("(".into()),
+                        Piece::Expr(left),
+                        Piece::Text(if use_or { " IN (" } else { " NOT IN (" }.into()),
+                    ];
+                    for (i, &elem) in elements.iter().enumerate() {
+                        if i > 0 {
+                            out.push(Piece::Text(", ".into()));
+                        }
+                        out.push(Piece::Expr(elem));
+                    }
+                    out.push(Piece::Text("))".into()));
+                    out
+                } else {
+                    let comb = if use_or { " OR " } else { " AND " };
+                    let mut out = vec![Piece::Text("(".into())];
+                    for (i, &elem) in elements.iter().enumerate() {
+                        if i > 0 {
+                            out.push(Piece::Text(comb.into()));
+                        }
+                        if let Some(op) = plain_op {
+                            out.push(Piece::Text("(".into()));
+                            out.push(Piece::Expr(left));
+                            out.push(Piece::Text(op.into()));
+                            out.push(Piece::Expr(elem));
+                            out.push(Piece::Text(")".into()));
+                        } else {
+                            out.extend(self.call(function, &[left, elem])?);
+                        }
+                    }
+                    out.push(Piece::Text(")".into()));
+                    out
+                };
+                if guard_exprs.is_empty() {
+                    return Ok(cmp_pieces);
+                }
+                let mut guarded = vec![Piece::Text("(CASE WHEN (".into())];
+                for (i, g) in guard_exprs.into_iter().enumerate() {
+                    if i > 0 {
+                        guarded.push(Piece::Text(" + ".into()));
+                    }
+                    guarded.push(Piece::Text("(CASE WHEN (".into()));
+                    guarded.push(Piece::Expr(g));
+                    guarded.push(Piece::Text(") IS NULL THEN 1 ELSE 1 END)".into()));
+                }
+                guarded.push(Piece::Text(" = 0) THEN NULL ELSE ".into()));
+                guarded.extend(cmp_pieces);
+                guarded.push(Piece::Text(" END)".into()));
+                return Ok(guarded);
+            }
+        }
         let column = self.table_column(left)?;
         let Some(op) = comparison(function.src).filter(|_| column) else {
             return Err(Error::unsupported(&format!(
@@ -3218,7 +3466,7 @@ impl Writer<'_> {
             ))
             .at(location));
         };
-        if self.constant.get(right.index()) != Some(&true) {
+        if !right_is_const {
             return Err(
                 Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
             );
@@ -3383,7 +3631,9 @@ impl Writer<'_> {
                 }
             }
         }
-        let folded_val = if let Some(v) = self.folded_const(id) {
+        let folded_val = if !self.is_cte_var(id)
+            && let Some(v) = self.folded_const(id)
+        {
             Some(v.clone())
         } else if self.constant.get(id.index()) == Some(&true) {
             Some(self.value(id)?)
@@ -3557,6 +3807,120 @@ fn tables_in_from(query: &Query, from: Option<usize>) -> Result<Vec<usize>, Erro
     Ok(out)
 }
 
+/// Non-junk SELECT targets that are actually emitted into SQL (excluding CTE columns elided as
+/// `NULL` by `cte_demanded` and excluding junk `ORDER BY` targets).
+fn emitted_non_junk_targets(targets: &[Target], cte_demanded: Option<&[bool]>) -> Vec<ExprId> {
+    targets
+        .iter()
+        .filter(|t| !t.junk)
+        .enumerate()
+        .filter(|(col_idx, _)| !cte_demanded.is_some_and(|cols| cols.get(*col_idx) == Some(&false)))
+        .map(|(_, t)| t.expr)
+        .collect()
+}
+
+/// Look up the `(attnum - 1)`-th non-junk target expression of a CTE `SelectCore`.
+fn cte_non_junk_target(targets: &[Target], attnum: usize) -> Option<ExprId> {
+    let col_idx = attnum.checked_sub(1)?;
+    targets
+        .iter()
+        .filter(|t| !t.junk)
+        .nth(col_idx)
+        .map(|t| t.expr)
+}
+
+/// REL_19_0 `simplify_EXISTS_query` (`subselect.c:1888`) limit eligibility check: an `EXISTS`
+/// target list may be dropped only when there is no `LIMIT` or `LIMIT` is a constant evaluating to
+/// `NULL` (`ALL`) or a positive integer (`> 0`). `LIMIT 0`, `LIMIT -1`, or non-constant limits
+/// disqualify simplification so target planning errors fire first.
+fn limit_allows_exists_simplify(
+    query: &Query,
+    session: &Session<'_>,
+    params: &[Option<Value>],
+    constant: &[bool],
+    limit: Option<ExprId>,
+) -> bool {
+    let Some(l) = limit else {
+        return true;
+    };
+    if constant.get(l.index()) != Some(&true) {
+        return false;
+    }
+    matches!(
+        func::eval(&query.exprs, l, session, params),
+        Ok(None) | Ok(Some(Value::Int8(1..)))
+    )
+}
+
+/// Whether `root` (including through correlated `SubLink`s) references any `Var` belonging to
+/// `tables` (iterative, zero recursion).
+fn expr_has_var_in(query: &Query, root: ExprId, tables: &[usize]) -> Result<bool, Error> {
+    if tables.is_empty() {
+        return Ok(false);
+    }
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let e = query.exprs.get(id)?;
+        match &e.kind {
+            ExprKind::Var { table, .. } => {
+                if tables.contains(table) {
+                    return Ok(true);
+                }
+            }
+            ExprKind::Func { function, args, .. } if crate::expr::is_sublink_proc(function) => {
+                if let Some(&lhs) = args.get(1) {
+                    stack.push(lhs);
+                }
+                let idx = query.exprs.sublink_index_of(args)?;
+                stack.extend(
+                    query
+                        .exprs
+                        .subquery_roots(idx, &query.tables, &query.joins)?,
+                );
+            }
+            _ => stack.extend(query.exprs.below(id)?),
+        }
+    }
+    Ok(false)
+}
+
+/// Split a `HAVING` predicate along top-level `AND` conjuncts (iteratively, zero recursion) into
+/// aggregate-independent predicates evaluated before a lifted-aggregate probe and
+/// aggregate-dependent predicates evaluated after the probe.
+fn split_having_for_probe(
+    query: &Query,
+    fold_cache: &[FoldedVal],
+    having: ExprId,
+    owner_qid: usize,
+) -> Result<(Vec<ExprId>, Vec<ExprId>), Error> {
+    let mut flat = Vec::new();
+    let mut work = vec![having];
+    while let Some(id) = work.pop() {
+        if !matches!(fold_cache.get(id.index()), Some(FoldedVal::Const(_)))
+            && let ExprKind::Bool {
+                op: BoolOp::And,
+                args,
+            } = &query.exprs.get(id)?.kind
+        {
+            work.extend(args.iter().rev().copied());
+        } else {
+            flat.push(id);
+        }
+    }
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    for cond in flat {
+        if matches!(fold_cache.get(cond.index()), Some(FoldedVal::Const(_)))
+            || !expr_contains_owned_agg(query, cond, owner_qid)?
+        {
+            pre.push(cond);
+        } else {
+            post.push(cond);
+        }
+    }
+    Ok((pre, post))
+}
+
 /// Whether `root` contains any `ExprKind::Agg` owned by `owner_qid` (iterative, zero recursion).
 fn expr_contains_owned_agg(query: &Query, root: ExprId, owner_qid: usize) -> Result<bool, Error> {
     let mut stack = vec![root];
@@ -3591,6 +3955,11 @@ enum BlockRef {
 }
 
 enum PlanTask {
+    EnterBlock {
+        block: BlockRef,
+        pull_rows: bool,
+        track_target: bool,
+    },
     BlockTargets {
         block: BlockRef,
         pull_rows: bool,
@@ -3608,6 +3977,21 @@ enum PlanTask {
     },
     BlockFromAndWhere {
         block: BlockRef,
+        pull_rows: bool,
+        track_target: bool,
+    },
+    QualExpr {
+        expr: ExprId,
+        pull_rows: bool,
+        track_target: bool,
+    },
+    FinishBlockFrom {
+        block: BlockRef,
+        pull_rows: bool,
+        track_target: bool,
+    },
+    PlanCte {
+        cte_idx: usize,
         pull_rows: bool,
         track_target: bool,
     },
@@ -3687,12 +4071,19 @@ struct Planner<'a> {
     folded: &'a [bool],
     check_target: Option<(usize, u32)>,
     fold_cache: Vec<FoldedVal>,
-    cte_ref_counts: Vec<usize>,
+    /// Syntactic CTE reference counts computed before any constant folding or dead-branch pruning.
+    cte_syntactic_refs: Vec<usize>,
+    /// Single-reference CTEs eligible for PG 19 `inline_cte` + `is_simple_subquery` pull-up.
+    cte_inline_pullup: Vec<bool>,
+    /// Range tables appearing on the nullable (right) side of any outer join.
+    nullable_join_tables: Vec<bool>,
     emit_ctes: Vec<bool>,
     local_cte: Vec<bool>,
     cte_col_demanded: Vec<Vec<bool>>,
     cte_target_demanded: Vec<Vec<bool>>,
-    cte_tracks_target: Vec<bool>,
+    planned_ctes: Vec<bool>,
+    cte_pulled: Vec<bool>,
+    cte_tracked: Vec<bool>,
     used_tables: Vec<bool>,
     null_extended_tables: Vec<bool>,
     planned_subq_full: Vec<bool>,
@@ -3710,9 +4101,48 @@ impl<'a> Planner<'a> {
         constant: &'a [bool],
         folded: &'a [bool],
         check_target: Option<(usize, u32)>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let cte_count = query.exprs.ctes.len();
         let subq_count = query.exprs.subqueries.len();
+        let mut cte_syntactic_refs = vec![0usize; cte_count];
+        for &(_, cte_idx) in &query.exprs.cte_refs {
+            if let Some(cnt) = cte_syntactic_refs.get_mut(cte_idx) {
+                *cnt = cnt.saturating_add(1);
+            }
+        }
+        let cte_inline_pullup = query
+            .exprs
+            .ctes
+            .iter()
+            .enumerate()
+            .map(|(idx, cte)| {
+                cte_syntactic_refs.get(idx).copied().unwrap_or(0) == 1
+                    && !cte.query.distinct
+                    && cte.query.group.is_empty()
+                    && cte.query.having.is_none()
+                    && !cte.query.has_aggregates
+                    && cte.query.limit.is_none()
+            })
+            .collect();
+        let local_cte = query
+            .exprs
+            .ctes
+            .iter()
+            .map(|cte| cte.min_outer_table.is_some())
+            .collect();
+        let mut nullable_join_tables = vec![false; query.tables.len()];
+        for join in &query.joins {
+            if let Join::Of {
+                outer: true, right, ..
+            } = *join
+            {
+                for t_idx in tables_in_from(query, Some(right))? {
+                    if let Some(slot) = nullable_join_tables.get_mut(t_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
         let cte_col_demanded = query
             .exprs
             .ctes
@@ -3725,7 +4155,7 @@ impl<'a> Planner<'a> {
             .iter()
             .map(|c| vec![false; c.query.targets.len()])
             .collect();
-        Self {
+        Ok(Self {
             query,
             session,
             params,
@@ -3733,12 +4163,16 @@ impl<'a> Planner<'a> {
             folded,
             check_target,
             fold_cache: vec![FoldedVal::Unvisited; query.exprs.iter().count()],
-            cte_ref_counts: vec![0; cte_count],
+            cte_syntactic_refs,
+            cte_inline_pullup,
+            nullable_join_tables,
             emit_ctes: vec![false; cte_count],
-            local_cte: vec![false; cte_count],
+            local_cte,
             cte_col_demanded,
             cte_target_demanded,
-            cte_tracks_target: vec![false; cte_count],
+            planned_ctes: vec![false; cte_count],
+            cte_pulled: vec![false; cte_count],
+            cte_tracked: vec![false; cte_count],
             used_tables: vec![false; query.tables.len()],
             null_extended_tables: vec![false; query.tables.len()],
             planned_subq_full: vec![false; subq_count],
@@ -3746,6 +4180,32 @@ impl<'a> Planner<'a> {
             subq_pulled: vec![false; subq_count],
             subq_tracked: vec![false; subq_count],
             reads_target: false,
+        })
+    }
+
+    fn is_materialized_cte(&self, cte_idx: usize) -> bool {
+        self.cte_syntactic_refs.get(cte_idx).copied().unwrap_or(0) > 1
+    }
+
+    fn owned_ctes(&self, block: BlockRef) -> Result<&'a [usize], Error> {
+        match block {
+            BlockRef::Top => Ok(&self.query.exprs.top_ctes),
+            BlockRef::Cte(idx) => Ok(&self
+                .query
+                .exprs
+                .ctes
+                .get(idx)
+                .ok_or_else(|| Error::internal("CTE missing during planning"))?
+                .query
+                .local_ctes),
+            BlockRef::SubQuery { idx, .. } => Ok(&self
+                .query
+                .exprs
+                .subqueries
+                .get(idx)
+                .ok_or_else(|| Error::internal("SubQuery missing during planning"))?
+                .query
+                .local_ctes),
         }
     }
 
@@ -3858,15 +4318,11 @@ impl<'a> Planner<'a> {
                             vals.push(res);
                         }
                         ExprKind::CurrentTimestamp => {
-                            let Some(t) = self.session.now else {
-                                return Err(self.map_eval_err(
-                                    id,
-                                    Error::unsupported("CURRENT_TIMESTAMP outside a transaction"),
-                                ));
-                            };
-                            let res = FoldedVal::Const(Some(Value::Timestamp(t)));
-                            self.cache_set(id, res.clone());
-                            vals.push(res);
+                            // REL_19_0 `clauses.c`: `SQLValueFunction` (`CURRENT_TIMESTAMP`) is
+                            // transaction-`STABLE`, not `IMMUTABLE`, so plan-time folding must not
+                            // simplify branches depending on it; execution binds `session.now`.
+                            self.cache_set(id, FoldedVal::Runtime);
+                            vals.push(FoldedVal::Runtime);
                         }
                         ExprKind::Var { table, attnum } => {
                             if let Some(tbl) = self.query.tables.get(*table)
@@ -3874,6 +4330,23 @@ impl<'a> Planner<'a> {
                                 && let Some(&out_id) =
                                     attnum.checked_sub(1).and_then(|i| outputs.get(i))
                             {
+                                steps.push(FoldStep::LeaveVarOutput(id));
+                                steps.push(FoldStep::Enter(out_id));
+                            } else if self.nullable_join_tables.get(*table) != Some(&true)
+                                && let Some((_, cte_idx)) =
+                                    self.query.exprs.cte_refs.iter().find(|(t, _)| *t == *table)
+                                && self.cte_inline_pullup.get(*cte_idx) == Some(&true)
+                                && let Some(cte) = self.query.exprs.ctes.get(*cte_idx)
+                                && let Some(out_id) =
+                                    cte_non_junk_target(&cte.query.targets, *attnum)
+                            {
+                                let cte_idx = *cte_idx;
+                                if let Some(col_idx) = attnum.checked_sub(1)
+                                    && let Some(cols) = self.cte_col_demanded.get_mut(cte_idx)
+                                    && let Some(slot) = cols.get_mut(col_idx)
+                                {
+                                    *slot = true;
+                                }
                                 steps.push(FoldStep::LeaveVarOutput(id));
                                 steps.push(FoldStep::Enter(out_id));
                             } else {
@@ -4036,10 +4509,13 @@ impl<'a> Planner<'a> {
                     let res = if function.strict
                         && !function.retset
                         && has_null_const
+                        && function.volatile != b'v'
                         && func::has_body(function)
                     {
                         FoldedVal::Const(None)
-                    } else if arg_vals.iter().all(|v| matches!(v, FoldedVal::Const(_))) {
+                    } else if function.volatile == b'i'
+                        && arg_vals.iter().all(|v| matches!(v, FoldedVal::Const(_)))
+                    {
                         let raw: Vec<Option<Value>> = arg_vals
                             .into_iter()
                             .map(|v| match v {
@@ -4107,7 +4583,7 @@ impl<'a> Planner<'a> {
                         return Err(Error::internal("expected ScalarArrayOp"));
                     };
                     let res = match (left_val, right_val) {
-                        (FoldedVal::Const(l), FoldedVal::Const(r)) => {
+                        (FoldedVal::Const(l), FoldedVal::Const(r)) if function.volatile == b'i' => {
                             let val = func::scalar_array_op(function, *use_or, l, r, self.session)
                                 .map_err(|e| self.map_eval_err(id, e))?;
                             FoldedVal::Const(val)
@@ -4130,11 +4606,21 @@ impl<'a> Planner<'a> {
                             None => FoldedVal::Const(None),
                             Some(v) => {
                                 let from_oid = self.query.exprs.get(*arg)?.type_oid;
-                                let text = func::output(from_oid, &v, self.session)
-                                    .map_err(|e| self.map_eval_err(id, e))?;
-                                let parsed = func::input(expr.type_oid, &text, self.session)
-                                    .map_err(|e| self.map_eval_err(id, e))?;
-                                FoldedVal::Const(Some(parsed))
+                                let from_imm = type_by_oid(from_oid)
+                                    .and_then(|t| proc_by_oid(t.output))
+                                    .is_some_and(|p| p.volatile == b'i');
+                                let to_imm = type_by_oid(expr.type_oid)
+                                    .and_then(|t| proc_by_oid(t.input))
+                                    .is_some_and(|p| p.volatile == b'i');
+                                if from_imm && to_imm {
+                                    let text = func::output(from_oid, &v, self.session)
+                                        .map_err(|e| self.map_eval_err(id, e))?;
+                                    let parsed = func::input(expr.type_oid, &text, self.session)
+                                        .map_err(|e| self.map_eval_err(id, e))?;
+                                    FoldedVal::Const(Some(parsed))
+                                } else {
+                                    FoldedVal::Runtime
+                                }
                             }
                         },
                         (ExprKind::NullTest { not, .. }, FoldedVal::Const(opt)) => {
@@ -4409,8 +4895,19 @@ impl<'a> Planner<'a> {
         root: ExprId,
         found_sublinks: &mut Vec<(usize, bool)>,
     ) -> Result<(), Error> {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        enum CollectItem {
+            Expr(ExprId),
+            SubLink(usize, bool),
+        }
+        let mut stack = vec![CollectItem::Expr(root)];
+        while let Some(item) = stack.pop() {
+            let id = match item {
+                CollectItem::SubLink(idx, is_exists) => {
+                    found_sublinks.push((idx, is_exists));
+                    continue;
+                }
+                CollectItem::Expr(id) => id,
+            };
             if matches!(
                 self.fold_cache.get(id.index()),
                 Some(FoldedVal::Const(_) | FoldedVal::Unvisited)
@@ -4424,7 +4921,7 @@ impl<'a> Planner<'a> {
                         && let Some(outputs) = &tbl.outputs
                         && let Some(&out_id) = attnum.checked_sub(1).and_then(|i| outputs.get(i))
                     {
-                        stack.push(out_id);
+                        stack.push(CollectItem::Expr(out_id));
                     } else if let Some((_, cte_idx)) =
                         self.query.exprs.cte_refs.iter().find(|(t, _)| *t == *table)
                         && let Some(col_idx) = attnum.checked_sub(1)
@@ -4461,7 +4958,7 @@ impl<'a> Planner<'a> {
                     if !const_true && let Some(&def) = args.last() {
                         kept.push(def);
                     }
-                    stack.extend(kept.into_iter().rev());
+                    stack.extend(kept.into_iter().rev().map(CollectItem::Expr));
                 }
                 ExprKind::Func { function, args, .. }
                     if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
@@ -4476,7 +4973,7 @@ impl<'a> Planner<'a> {
                         }
                         kept.push(arg);
                     }
-                    stack.extend(kept.into_iter().rev());
+                    stack.extend(kept.into_iter().rev().map(CollectItem::Expr));
                 }
                 ExprKind::Bool { op, args } if matches!(op, BoolOp::And | BoolOp::Or) => {
                     let is_and = matches!(op, BoolOp::And);
@@ -4501,7 +4998,7 @@ impl<'a> Planner<'a> {
                             kept.push(arg);
                         }
                     }
-                    stack.extend(kept.into_iter().rev());
+                    stack.extend(kept.into_iter().rev().map(CollectItem::Expr));
                 }
                 ExprKind::Func { function, args, .. }
                     if function.oid == 0 && function.src == crate::expr::SUBLINK_EXISTS_SRC =>
@@ -4510,14 +5007,22 @@ impl<'a> Planner<'a> {
                     found_sublinks.push((idx, true));
                 }
                 ExprKind::Func { function, args, .. } if crate::expr::is_sublink_proc(function) => {
-                    if let Some(&lhs) = args.get(1) {
-                        stack.push(lhs);
-                    }
                     let idx = self.query.exprs.sublink_index_of(args)?;
-                    found_sublinks.push((idx, false));
+                    // Finish left-hand side (and its nested SubLinks) before the right query.
+                    stack.push(CollectItem::SubLink(idx, false));
+                    if let Some(&lhs) = args.get(1) {
+                        stack.push(CollectItem::Expr(lhs));
+                    }
                 }
                 _ => {
-                    stack.extend(self.query.exprs.below(id)?.into_iter().rev());
+                    stack.extend(
+                        self.query
+                            .exprs
+                            .below(id)?
+                            .into_iter()
+                            .rev()
+                            .map(CollectItem::Expr),
+                    );
                 }
             }
         }
@@ -4536,6 +5041,28 @@ impl<'a> Planner<'a> {
     fn drain_tasks(&mut self, mut tasks: Vec<PlanTask>) -> Result<(), Error> {
         while let Some(task) = tasks.pop() {
             match task {
+                PlanTask::EnterBlock {
+                    block,
+                    pull_rows,
+                    track_target,
+                } => {
+                    tasks.push(PlanTask::BlockTargets {
+                        block,
+                        pull_rows,
+                        track_target,
+                    });
+                    // REL_19_0 `SS_process_ctes`: plan materialized CTEs owned by this block in
+                    // forward declaration order before planning this block's own clauses.
+                    for &cte_idx in self.owned_ctes(block)?.iter().rev() {
+                        if self.is_materialized_cte(cte_idx) {
+                            tasks.push(PlanTask::PlanCte {
+                                cte_idx,
+                                pull_rows: false,
+                                track_target: false,
+                            });
+                        }
+                    }
+                }
                 PlanTask::BlockTargets {
                     block,
                     pull_rows,
@@ -4661,39 +5188,48 @@ impl<'a> Planner<'a> {
                     pull_rows,
                     track_target,
                 } => {
+                    enum JoinQualWalk {
+                        Enter(usize),
+                        On(ExprId),
+                    }
                     let parts = self.block_parts(block)?;
                     let mut qual_exprs = Vec::new();
                     if let Some(from_root) = parts.from {
-                        let mut jstack = vec![from_root];
-                        while let Some(jid) = jstack.pop() {
-                            let join = self
-                                .query
-                                .joins
-                                .get(jid)
-                                .ok_or_else(|| Error::internal("join missing"))?;
-                            match *join {
-                                Join::Table(t_idx) => {
-                                    let tbl = self
+                        let mut jstack = vec![JoinQualWalk::Enter(from_root)];
+                        while let Some(step) = jstack.pop() {
+                            match step {
+                                JoinQualWalk::On(on_expr) => qual_exprs.push(on_expr),
+                                JoinQualWalk::Enter(jid) => {
+                                    let join = self
                                         .query
-                                        .tables
-                                        .get(t_idx)
-                                        .ok_or_else(|| Error::internal("table missing"))?;
-                                    if let Some(series) = &tbl.series {
-                                        qual_exprs.push(series.start);
-                                        qual_exprs.push(series.stop);
-                                        if let Some(step) = series.step {
-                                            qual_exprs.push(step);
+                                        .joins
+                                        .get(jid)
+                                        .ok_or_else(|| Error::internal("join missing"))?;
+                                    match *join {
+                                        Join::Table(t_idx) => {
+                                            let tbl =
+                                                self.query.tables.get(t_idx).ok_or_else(|| {
+                                                    Error::internal("table missing")
+                                                })?;
+                                            if let Some(series) = &tbl.series {
+                                                qual_exprs.push(series.start);
+                                                qual_exprs.push(series.stop);
+                                                if let Some(step) = series.step {
+                                                    qual_exprs.push(step);
+                                                }
+                                            }
+                                        }
+                                        Join::Of {
+                                            left, right, on, ..
+                                        } => {
+                                            // Post-order: child joins first, then this join's ON.
+                                            if let Some(on_expr) = on {
+                                                jstack.push(JoinQualWalk::On(on_expr));
+                                            }
+                                            jstack.push(JoinQualWalk::Enter(right));
+                                            jstack.push(JoinQualWalk::Enter(left));
                                         }
                                     }
-                                }
-                                Join::Of {
-                                    left, right, on, ..
-                                } => {
-                                    if let Some(on_expr) = on {
-                                        qual_exprs.push(on_expr);
-                                    }
-                                    jstack.push(right);
-                                    jstack.push(left);
                                 }
                             }
                         }
@@ -4701,15 +5237,49 @@ impl<'a> Planner<'a> {
                     if let Some(filter) = parts.filter {
                         qual_exprs.push(filter);
                     }
-                    for &expr in &qual_exprs {
-                        let _ = self.fold_expr(expr)?;
+                    tasks.push(PlanTask::FinishBlockFrom {
+                        block,
+                        pull_rows,
+                        track_target,
+                    });
+                    for expr in qual_exprs.into_iter().rev() {
+                        tasks.push(PlanTask::QualExpr {
+                            expr,
+                            pull_rows,
+                            track_target,
+                        });
                     }
+                }
+                PlanTask::QualExpr {
+                    expr,
+                    pull_rows,
+                    track_target,
+                } => {
+                    let _ = self.fold_expr(expr)?;
+                    let mut sublinks = Vec::new();
+                    self.collect_surviving_expr(expr, &mut sublinks)?;
+                    for (idx, is_exists) in sublinks.into_iter().rev() {
+                        tasks.push(PlanTask::SubLink {
+                            idx,
+                            is_exists,
+                            pull_rows,
+                            track_target,
+                        });
+                    }
+                }
+                PlanTask::FinishBlockFrom {
+                    block,
+                    pull_rows,
+                    track_target,
+                } => {
+                    let parts = self.block_parts(block)?;
                     let where_empty = parts.filter.is_some_and(|f| {
                         self.fold_cache
                             .get(f.index())
                             .is_some_and(FoldedVal::is_const_false_or_null)
                     });
                     let from_pull = pull_rows && !where_empty;
+                    let mut ctes_in_from: Vec<(usize, bool)> = Vec::new();
                     if let Some(from_root) = parts.from {
                         let mut jstack = vec![(from_root, from_pull)];
                         while let Some((jid, cur_pull)) = jstack.pop() {
@@ -4723,20 +5293,12 @@ impl<'a> Planner<'a> {
                                     if let Some((_, cte_idx)) =
                                         self.query.exprs.cte_refs.iter().find(|(t, _)| *t == t_idx)
                                     {
-                                        if let Some(cnt) = self.cte_ref_counts.get_mut(*cte_idx) {
-                                            *cnt = cnt.saturating_add(1);
+                                        if cur_pull
+                                            && let Some(slot) = self.emit_ctes.get_mut(*cte_idx)
+                                        {
+                                            *slot = true;
                                         }
-                                        if cur_pull {
-                                            if let Some(slot) = self.emit_ctes.get_mut(*cte_idx) {
-                                                *slot = true;
-                                            }
-                                            if track_target
-                                                && let Some(slot) =
-                                                    self.cte_tracks_target.get_mut(*cte_idx)
-                                            {
-                                                *slot = true;
-                                            }
-                                        }
+                                        ctes_in_from.push((*cte_idx, cur_pull));
                                     }
                                     if cur_pull {
                                         if let Some(slot) = self.used_tables.get_mut(t_idx) {
@@ -4781,18 +5343,109 @@ impl<'a> Planner<'a> {
                             }
                         }
                     }
-                    let mut sublinks = Vec::new();
-                    for &expr in &qual_exprs {
-                        self.collect_surviving_expr(expr, &mut sublinks)?;
-                    }
-                    for (idx, is_exists) in sublinks.into_iter().rev() {
-                        tasks.push(PlanTask::SubLink {
-                            idx,
-                            is_exists,
-                            pull_rows,
+                    for (cte_idx, cur_pull) in ctes_in_from.into_iter().rev() {
+                        tasks.push(PlanTask::PlanCte {
+                            cte_idx,
+                            pull_rows: cur_pull,
                             track_target,
                         });
                     }
+                }
+                PlanTask::PlanCte {
+                    cte_idx,
+                    pull_rows,
+                    track_target,
+                } => {
+                    let Some(cte) = self.query.exprs.ctes.get(cte_idx) else {
+                        continue;
+                    };
+                    let materialize_all_cols =
+                        self.is_materialized_cte(cte_idx) || cte.query.distinct;
+                    if materialize_all_cols
+                        && let Some(cols) = self.cte_col_demanded.get_mut(cte_idx)
+                    {
+                        cols.fill(true);
+                    }
+                    let mut target_demanded = vec![false; cte.query.targets.len()];
+                    let mut non_junk_map: Vec<Option<usize>> =
+                        Vec::with_capacity(cte.query.targets.len());
+                    let mut nj = 0usize;
+                    for (ti, t) in cte.query.targets.iter().enumerate() {
+                        if !t.junk {
+                            non_junk_map.push(Some(nj));
+                            if self.cte_col_demanded.get(cte_idx).and_then(|c| c.get(nj))
+                                == Some(&true)
+                                && let Some(slot) = target_demanded.get_mut(ti)
+                            {
+                                *slot = true;
+                            }
+                            nj = nj.saturating_add(1);
+                        } else {
+                            non_junk_map.push(None);
+                        }
+                    }
+                    let mark_target =
+                        |ti: usize,
+                         td: &mut [bool],
+                         cd: &mut [Vec<bool>],
+                         nj_map: &[Option<usize>]| {
+                            if let Some(slot) = td.get_mut(ti) {
+                                *slot = true;
+                            }
+                            if let Some(Some(col_i)) = nj_map.get(ti)
+                                && let Some(cols) = cd.get_mut(cte_idx)
+                                && let Some(slot) = cols.get_mut(*col_i)
+                            {
+                                *slot = true;
+                            }
+                        };
+                    for &g_idx in &cte.query.group {
+                        mark_target(
+                            g_idx,
+                            &mut target_demanded,
+                            &mut self.cte_col_demanded,
+                            &non_junk_map,
+                        );
+                    }
+                    for sort in &cte.query.sort {
+                        mark_target(
+                            sort.target,
+                            &mut target_demanded,
+                            &mut self.cte_col_demanded,
+                            &non_junk_map,
+                        );
+                    }
+                    let cte_pull = pull_rows && !self.peek_limit_zero(cte.query.limit);
+                    let prev_planned = self.planned_ctes.get(cte_idx) == Some(&true);
+                    let pull_upgrade = cte_pull && self.cte_pulled.get(cte_idx) != Some(&true);
+                    let track_upgrade =
+                        track_target && self.cte_tracked.get(cte_idx) != Some(&true);
+                    let mut demand_upgrade = false;
+                    if let Some(existing) = self.cte_target_demanded.get_mut(cte_idx) {
+                        for (old, new) in existing.iter_mut().zip(target_demanded) {
+                            if new && !*old {
+                                *old = true;
+                                demand_upgrade = true;
+                            }
+                        }
+                    }
+                    if prev_planned && !pull_upgrade && !track_upgrade && !demand_upgrade {
+                        continue;
+                    }
+                    if let Some(slot) = self.planned_ctes.get_mut(cte_idx) {
+                        *slot = true;
+                    }
+                    if cte_pull && let Some(slot) = self.cte_pulled.get_mut(cte_idx) {
+                        *slot = true;
+                    }
+                    if track_target && let Some(slot) = self.cte_tracked.get_mut(cte_idx) {
+                        *slot = true;
+                    }
+                    tasks.push(PlanTask::EnterBlock {
+                        block: BlockRef::Cte(cte_idx),
+                        pull_rows: cte_pull,
+                        track_target,
+                    });
                 }
                 PlanTask::ExprClause {
                     exprs,
@@ -4834,7 +5487,13 @@ impl<'a> Planner<'a> {
                         !subq.query.has_aggregates
                             && !has_unrewritten_agg
                             && subq.query.having.is_none()
-                            && !sub_limit_zero
+                            && limit_allows_exists_simplify(
+                                self.query,
+                                self.session,
+                                self.params,
+                                self.constant,
+                                subq.query.limit,
+                            )
                     } else {
                         false
                     };
@@ -4863,7 +5522,7 @@ impl<'a> Planner<'a> {
                     if track_target && let Some(slot) = self.subq_tracked.get_mut(idx) {
                         *slot = true;
                     }
-                    tasks.push(PlanTask::BlockTargets {
+                    tasks.push(PlanTask::EnterBlock {
                         block: BlockRef::SubQuery {
                             idx,
                             simplified_exists,
@@ -4883,7 +5542,7 @@ impl<'a> Planner<'a> {
             Command::Select => {
                 let top_limit_zero =
                     self.query.locking.is_none() && self.peek_limit_zero(self.query.limit);
-                initial.push(PlanTask::BlockTargets {
+                initial.push(PlanTask::EnterBlock {
                     block: BlockRef::Top,
                     pull_rows: !top_limit_zero,
                     track_target: false,
@@ -4902,6 +5561,15 @@ impl<'a> Planner<'a> {
                     pull_rows: true,
                     track_target: self.check_target.is_some(),
                 });
+                for &cte_idx in self.query.exprs.top_ctes.iter().rev() {
+                    if self.is_materialized_cte(cte_idx) {
+                        initial.push(PlanTask::PlanCte {
+                            cte_idx,
+                            pull_rows: false,
+                            track_target: false,
+                        });
+                    }
+                }
             }
             Command::Delete => {
                 if let Some(filter) = self.query.filter {
@@ -4910,6 +5578,15 @@ impl<'a> Planner<'a> {
                         pull_rows: true,
                         track_target: false,
                     });
+                }
+                for &cte_idx in self.query.exprs.top_ctes.iter().rev() {
+                    if self.is_materialized_cte(cte_idx) {
+                        initial.push(PlanTask::PlanCte {
+                            cte_idx,
+                            pull_rows: false,
+                            track_target: false,
+                        });
+                    }
                 }
             }
             Command::Insert => {
@@ -4947,95 +5624,18 @@ impl<'a> Planner<'a> {
                     pull_rows: true,
                     track_target: false,
                 });
+                for &cte_idx in self.query.exprs.top_ctes.iter().rev() {
+                    if self.is_materialized_cte(cte_idx) {
+                        initial.push(PlanTask::PlanCte {
+                            cte_idx,
+                            pull_rows: false,
+                            track_target: false,
+                        });
+                    }
+                }
             }
         }
         self.drain_tasks(initial)?;
-
-        // Non-recursive CTE references strictly satisfy `consumer_idx > producer_idx`, so planning
-        // in descending declaration order sees final ref counts and column demand for every CTE.
-        for cte_idx in (0..self.query.exprs.ctes.len()).rev() {
-            let ref_count = self.cte_ref_counts.get(cte_idx).copied().unwrap_or(0);
-            if ref_count == 0 {
-                continue;
-            }
-            let Some(cte) = self.query.exprs.ctes.get(cte_idx) else {
-                continue;
-            };
-            if let Some(slot) = self.local_cte.get_mut(cte_idx) {
-                *slot = cte.min_outer_table.is_some();
-            }
-            let materialize_all = ref_count > 1 || cte.query.distinct;
-            if materialize_all && let Some(cols) = self.cte_col_demanded.get_mut(cte_idx) {
-                cols.fill(true);
-            }
-            let mut target_demanded = vec![false; cte.query.targets.len()];
-            let mut non_junk_map: Vec<Option<usize>> = Vec::with_capacity(cte.query.targets.len());
-            let mut nj = 0usize;
-            for (ti, t) in cte.query.targets.iter().enumerate() {
-                if !t.junk {
-                    non_junk_map.push(Some(nj));
-                    if self.cte_col_demanded.get(cte_idx).and_then(|c| c.get(nj)) == Some(&true)
-                        && let Some(slot) = target_demanded.get_mut(ti)
-                    {
-                        *slot = true;
-                    }
-                    nj = nj.saturating_add(1);
-                } else {
-                    non_junk_map.push(None);
-                }
-            }
-            let mark_target =
-                |ti: usize, td: &mut [bool], cd: &mut [Vec<bool>], nj_map: &[Option<usize>]| {
-                    if let Some(slot) = td.get_mut(ti) {
-                        *slot = true;
-                    }
-                    if let Some(Some(col_i)) = nj_map.get(ti)
-                        && let Some(cols) = cd.get_mut(cte_idx)
-                        && let Some(slot) = cols.get_mut(*col_i)
-                    {
-                        *slot = true;
-                    }
-                };
-            for &g_idx in &cte.query.group {
-                mark_target(
-                    g_idx,
-                    &mut target_demanded,
-                    &mut self.cte_col_demanded,
-                    &non_junk_map,
-                );
-            }
-            for sort in &cte.query.sort {
-                mark_target(
-                    sort.target,
-                    &mut target_demanded,
-                    &mut self.cte_col_demanded,
-                    &non_junk_map,
-                );
-            }
-            if cte.query.has_aggregates {
-                for (ti, t) in cte.query.targets.iter().enumerate() {
-                    if expr_contains_owned_agg(self.query, t.expr, cte.query.query_id)? {
-                        mark_target(
-                            ti,
-                            &mut target_demanded,
-                            &mut self.cte_col_demanded,
-                            &non_junk_map,
-                        );
-                    }
-                }
-            }
-            if let Some(slot) = self.cte_target_demanded.get_mut(cte_idx) {
-                *slot = target_demanded;
-            }
-            let cte_pull = self.emit_ctes.get(cte_idx) == Some(&true)
-                && !self.peek_limit_zero(cte.query.limit);
-            let cte_track = self.cte_tracks_target.get(cte_idx) == Some(&true);
-            self.drain_tasks(vec![PlanTask::BlockTargets {
-                block: BlockRef::Cte(cte_idx),
-                pull_rows: cte_pull,
-                track_target: cte_track,
-            }])?;
-        }
 
         Ok(StatementPlan {
             fold_cache: self.fold_cache,
@@ -5050,7 +5650,7 @@ impl<'a> Planner<'a> {
 }
 
 /// Run PG 19's unified planning pass (constant folding with strict-NULL simplification before
-/// surviving SubLink planning, reverse-topological CTE column-demand propagation, and row-pull
+/// surviving SubLink planning, syntactic CTE refcount + inlined use-order planning, and row-pull
 /// demand under `LIMIT 0` / `WHERE false` / `LEFT JOIN ... ON false`).
 fn plan_statement(
     query: &Query,
@@ -5060,13 +5660,16 @@ fn plan_statement(
     folded: &[bool],
     check_target: Option<(usize, u32)>,
 ) -> Result<StatementPlan, Error> {
-    Planner::new(query, session, params, constant, folded, check_target).run()
+    Planner::new(query, session, params, constant, folded, check_target)?.run()
 }
 
-/// Inputs for detecting and planning lifted outer-owned aggregates on one query block.
+/// Inputs for detecting and planning lifted outer-owned aggregates (or grouped-query correlated
+/// local `WITH` CTEs) on one query block.
 struct LiftedAggCtx<'a> {
     query: &'a Query,
     fold_cache: &'a [FoldedVal],
+    emit_ctes: &'a [bool],
+    local_cte: &'a [bool],
     owner_qid: usize,
     from: Option<usize>,
     filter: Option<ExprId>,
@@ -5078,13 +5681,16 @@ struct LiftedAggCtx<'a> {
 }
 
 /// Detect whether any surviving aggregate owned by `owner_qid` appears inside a `SubLink` of this
-/// query block; if so, build a `LiftedAggPlan` (`Derived` for uncorrelated blocks,
+/// query block, or whether a grouped block has a surviving `SubLink` owning an emitted correlated
+/// local `WITH` CTE; if so, build a `LiftedAggPlan` (`Derived` for uncorrelated blocks,
 /// `CorrelatedScalar` for correlated ungrouped blocks; grouped correlated blocks fail closed
 /// with `0A000`).
 fn find_lifted_agg_plan(ctx: LiftedAggCtx<'_>) -> Result<Option<LiftedAggPlan>, Error> {
     let LiftedAggCtx {
         query,
         fold_cache,
+        emit_ctes,
+        local_cte,
         owner_qid,
         from,
         filter,
@@ -5173,6 +5779,14 @@ fn find_lifted_agg_plan(ctx: LiftedAggCtx<'_>) -> Result<Option<LiftedAggPlan>, 
             }
             ExprKind::Func { function, args, .. } if crate::expr::is_sublink_proc(function) => {
                 let idx = query.exprs.sublink_index_of(args)?;
+                if !group.is_empty()
+                    && let Some(subq) = query.exprs.subqueries.get(idx)
+                    && subq.query.local_ctes.iter().any(|&c| {
+                        emit_ctes.get(c) == Some(&true) && local_cte.get(c) == Some(&true)
+                    })
+                {
+                    has_lifted = true;
+                }
                 let sub_roots = query
                     .exprs
                     .subquery_roots(idx, &query.tables, &query.joins)?;
@@ -7415,6 +8029,317 @@ mod tests {
                 let c = lowered(&corr_sql).unwrap();
                 assert!(c.sql.contains("(WITH \"__pg_cte_"));
                 assert!(lowered(&eq_sql).is_ok());
+            })
+            .unwrap()
+            .join();
+        assert!(done.is_ok());
+    }
+
+    /// W4-B4a2-R5-FOLLOWUP (`T-PG.9.2`): unit regressions for all 8 P1-P2 and 5 P3 R5 findings
+    /// (IN-list level-0 Var partition + eager array evaluation, syntactic CTE refcount pre-pruning,
+    /// grouped correlated local WITH lifting, pre-probe HAVING gate, transaction-STABLE clock,
+    /// inlinable CTE pull-up folding, unused aggregate target elision, bpchar DISTINCT empty-group
+    /// anchor, sort-only aggregate anchor, IN(SELECT) LHS-first order, post-order JOIN ON,
+    /// CTE planning order, and EXISTS limit eligibility).
+    #[test]
+    fn t_pg_9_2_w4_b4a2_r5_followup_regressions() {
+        struct R5Fixture;
+        impl Relations for R5Fixture {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+                if ns != 2200 {
+                    return None;
+                }
+                match name {
+                    "choices" => Some(50001),
+                    "pending" => Some(50002),
+                    "rates" => Some(50003),
+                    "postings" => Some(50004),
+                    "invoices" => Some(50005),
+                    "weight" => Some(50006),
+                    "empty" => Some(50007),
+                    "ordering" => Some(50008),
+                    "items" => Some(50009),
+                    "edges" => Some(50010),
+                    "clocked" => Some(50011),
+                    _ => None,
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                let n = match oid {
+                    50001 => "choices",
+                    50002 => "pending",
+                    50003 => "rates",
+                    50004 => "postings",
+                    50005 => "invoices",
+                    50006 => "weight",
+                    50007 => "empty",
+                    50008 => "ordering",
+                    50009 => "items",
+                    50010 => "edges",
+                    50011 => "clocked",
+                    _ => return None,
+                };
+                Some((2200, n.to_owned()))
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                let c = |name: &str, type_oid: u32| Column {
+                    name: name.to_owned(),
+                    type_oid,
+                    typmod: -1,
+                    not_null: false,
+                };
+                match oid {
+                    50001 | 50002 | 50004 | 50007 | 50008 | 50009 | 50010 => {
+                        vec![c("k", type_oid::INT4)]
+                    }
+                    50003 => vec![c("factor", type_oid::INT4)],
+                    50005 => vec![c("k", type_oid::INT4), c("v", type_oid::INT4)],
+                    50006 => vec![c("v", type_oid::INT4)],
+                    50011 => vec![c("id", type_oid::INT4)],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let run = |sql: &str| -> Result<Lowered, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| R5Fixture.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &R5Fixture,
+                time_zone: &zone,
+                now: Some(820_000_000_000_000),
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            let q = analyze(&tree, stmts[0], &session, &[])?;
+            lower(&q, &session, &[])
+        };
+
+        // 1. P1 `in_sublink` & `in_cardinality`: uncorrelated SubLink is non-Var and evaluated eagerly.
+        for sql in [
+            "SELECT 1 IN (1, (SELECT 1/0))",
+            "SELECT 1 NOT IN (1, (SELECT 1/0))",
+            "DELETE FROM pending WHERE 1 IN (1, (SELECT 1/0))",
+        ] {
+            assert_eq!(
+                run(sql).unwrap_err().sqlstate,
+                sqlstate::DIVISION_BY_ZERO,
+                "{sql}"
+            );
+        }
+        let in_card = run("DELETE FROM pending WHERE 1 IN (1, (SELECT k FROM choices))").unwrap();
+        assert!(in_card.sql.contains("pg_proc_2803"));
+        assert!(in_card.sql.contains("= 0) THEN NULL ELSE"));
+        let in_short = run("SELECT k IN (10/(k-1), (SELECT 1), 2) FROM pending").unwrap();
+        assert!(in_short.sql.contains("IN ("));
+
+        // 2. P1 `cte_refcount` & `cte_cardinality`: syntactic refs counted before pruning.
+        assert_eq!(
+            run(
+                "WITH q(x,y) AS (SELECT 7,1/0) INSERT INTO postings VALUES (CASE WHEN false THEN (SELECT x FROM q) ELSE (SELECT x FROM q) END)"
+            )
+            .unwrap_err()
+            .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert_eq!(
+            run(
+                "WITH q(x,y) AS (SELECT 8,1/0), unused(z) AS (SELECT x FROM q) INSERT INTO postings VALUES ((SELECT x FROM q))"
+            )
+            .unwrap_err()
+            .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        let cte_card = run(
+            "WITH q(k,factor) AS (SELECT 7,(SELECT factor FROM rates)) INSERT INTO postings VALUES (CASE WHEN false THEN (SELECT k FROM q) ELSE (SELECT k FROM q) END)",
+        )
+        .unwrap();
+        assert!(cte_card.sql.contains("pg_proc_2803"));
+
+        // 3. P2 `grouped_cte`: grouped query with correlated local WITH lifts into derived table.
+        let gcte = run(
+            "SELECT o.k, (WITH c(x) AS (SELECT o.k) SELECT x FROM c) FROM items AS o GROUP BY o.k ORDER BY o.k",
+        )
+        .unwrap();
+        assert!(gcte.sql.contains("\"__pg_lagg\".\"v0\""));
+
+        // 4. P2 `having_gate`: non-aggregate HAVING predicates precede the lifted-aggregate probe.
+        let hgate = run(
+            "UPDATE invoices AS o SET v=(SELECT (SELECT max(1/i.v)) FROM invoices AS i WHERE i.k=o.k HAVING false)",
+        )
+        .unwrap();
+        let where_pos = hgate.sql.find("WHERE (?").unwrap();
+        let probe_pos = hgate.sql.rfind("max(pg_proc_154").unwrap();
+        assert!(where_pos < probe_pos);
+
+        // 5. P2 `stable_clock`: CURRENT_TIMESTAMP is STABLE, not folded as IMMUTABLE at plan time.
+        for sql in [
+            "SELECT CASE WHEN CURRENT_TIMESTAMP IS NOT NULL THEN 7 ELSE (SELECT 1/0) END LIMIT 0",
+            "INSERT INTO clocked VALUES (CASE WHEN CURRENT_TIMESTAMP IS NOT NULL THEN 7 ELSE 1/0 END)",
+        ] {
+            assert_eq!(
+                run(sql).unwrap_err().sqlstate,
+                sqlstate::DIVISION_BY_ZERO,
+                "{sql}"
+            );
+        }
+
+        // 6. P2 `cte_inline`: eligible single-ref CTE constants fold consumer; LIMIT blocks pull-up.
+        for sql in [
+            "WITH q(x) AS (SELECT 1) SELECT CASE WHEN x=1 THEN 7 ELSE 1/0 END FROM q",
+            "WITH q(x) AS (SELECT NULL::int) SELECT x + (SELECT 1/0) FROM q",
+            "WITH q(x) AS (SELECT 1) SELECT COALESCE(x, 1/0) FROM q",
+            "WITH q(k) AS (SELECT 1), r(v) AS (SELECT k+1 FROM q) SELECT CASE WHEN v=2 THEN 3 ELSE 1/0 END FROM r",
+        ] {
+            assert!(run(sql).is_ok(), "{sql}");
+        }
+        assert_eq!(
+            run("WITH q(x) AS (SELECT 1 LIMIT 1) SELECT COALESCE(x, 1/0) FROM q")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+
+        // 7. P2 `cte_unused_agg`: unused aggregate column elided with single-group cardinality kept.
+        let unused_agg =
+            run("WITH q(x) AS (SELECT max(10/v) FROM weight) SELECT 1 FROM q").unwrap();
+        assert!(!unused_agg.sql.contains("pg_proc_154"));
+        assert!(unused_agg.sql.contains("HAVING count(*) >= 0"));
+        let used_agg = run("WITH q(x) AS (SELECT max(10/v) FROM weight) SELECT x FROM q").unwrap();
+        assert!(used_agg.sql.contains("pg_proc_154"));
+
+        // 8. P2 `empty_group`: bpchar DISTINCT wrapper preserves aggregate cardinality.
+        let eg1 = run(
+            "SELECT DISTINCT CASE WHEN count(*)=0 AND false THEN 'b'::bpchar ELSE 'a'::bpchar END FROM empty",
+        )
+        .unwrap();
+        assert!(eg1.sql.contains("HAVING count(*) >= 0"));
+        let eg2 = run(
+            "SELECT DISTINCT CASE WHEN count(*)=0 AND false THEN 'b'::bpchar ELSE 'a'::bpchar END FROM empty HAVING true",
+        )
+        .unwrap();
+        assert!(eg2.sql.contains("HAVING (count(*) >= 0 AND ("));
+
+        // 9. P3 `sort_aggregate`: ORDER BY-only aggregate anchors single-group aggregation.
+        let sa = run("SELECT 5 FROM ordering ORDER BY count(*)").unwrap();
+        assert!(sa.sql.contains("HAVING count(*) >= 0"));
+
+        // 10. P3 `in_subquery_order`: left-side SubLinks plan before right query.
+        assert_eq!(
+            run("SELECT (SELECT 1/0) IN (SELECT 2147483647+1)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert_eq!(
+            run("SELECT (SELECT 2147483647+1) IN (SELECT 1/0) LIMIT 0")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+
+        // 11. P3 `join_order`: child joins first and each ON's SubLinks finish before WHERE.
+        assert_eq!(
+            run("SELECT 1 FROM edges AS a LEFT JOIN edges AS b ON 1/0=0 LEFT JOIN edges AS c ON 2147483647+1=0")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert_eq!(
+            run("SELECT 1 FROM edges AS a JOIN edges AS b ON (SELECT 1/0)=0 WHERE 2147483647+1=0")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+
+        // 12. P3 `cte_plan_order`: inlined CTEs plan in use order, materialized before parent.
+        assert_eq!(
+            run("WITH a(k) AS (SELECT 1/0), b(k) AS (SELECT 2147483647+1) SELECT (SELECT k FROM a),(SELECT k FROM b)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert_eq!(
+            run("WITH a(k) AS (SELECT 2147483647+1), b(k) AS (SELECT 1/0) SELECT (SELECT k FROM a),(SELECT k FROM b)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            run(
+                "WITH a(k) AS (SELECT 1/0) SELECT (SELECT k FROM a),(SELECT k FROM a),2147483647+1"
+            )
+            .unwrap_err()
+            .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+
+        // 13. P3 `exists_limit`: negative LIMIT disqualifies EXISTS target dropping.
+        assert_eq!(
+            run("SELECT EXISTS(SELECT 1/0 LIMIT -1)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert_eq!(
+            run("SELECT EXISTS(SELECT 1/0 LIMIT 0)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::DIVISION_BY_ZERO
+        );
+        assert!(run("SELECT EXISTS(SELECT 1/0 LIMIT 1)").is_ok());
+    }
+
+    /// W4-B4a2-R5-FOLLOWUP (`T-PG.9.2`): deep chained inlinable CTEs, nested IN-list SubLinks,
+    /// deep LEFT JOIN chains, and deep AND-nested HAVING probes stay flat on a 256 KiB stack.
+    #[test]
+    fn t_pg_9_2_deep_r5_followup_takes_no_stack() {
+        let mut cte_parts = vec![String::from("q0(v) AS (SELECT 1)")];
+        for i in 1..40 {
+            let prev = i - 1;
+            cte_parts.push(format!("q{i}(v) AS (SELECT v + 1 FROM q{prev})"));
+        }
+        let cte_sql = format!(
+            "WITH {} SELECT CASE WHEN v = 40 THEN 7 ELSE 1/0 END FROM q39",
+            cte_parts.join(", ")
+        );
+
+        let mut joins_sql = String::from("SELECT 1 FROM pgbench_accounts AS a0");
+        for i in 1..30 {
+            joins_sql.push_str(&format!(
+                " LEFT JOIN pgbench_accounts AS a{i} ON a{i}.aid = a0.aid"
+            ));
+        }
+
+        let mut in_nested = String::from("SELECT true");
+        for _ in 0..25 {
+            in_nested = format!("SELECT ({in_nested}) IN (SELECT true)");
+        }
+
+        let mut having_and = String::from("o.aid < 0");
+        for _ in 0..60 {
+            having_and = format!("({having_and} AND o.aid < 1)");
+        }
+        let having_sql = format!(
+            "SELECT o.aid, (SELECT (SELECT max(i.aid)) FROM pgbench_accounts AS i WHERE i.aid = o.aid HAVING {having_and}) FROM pgbench_accounts AS o"
+        );
+
+        let done = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                assert!(lowered(&cte_sql).is_ok());
+                assert!(lowered(&joins_sql).is_ok());
+                assert!(lowered(&in_nested).is_ok());
+                assert!(lowered(&having_sql).is_ok());
             })
             .unwrap()
             .join();
