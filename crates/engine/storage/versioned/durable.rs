@@ -1581,6 +1581,16 @@ impl DurableFlusher {
             };
             let errored = self.has_error.load(Ordering::Acquire);
             if !errored && self.owes_flush(&db) {
+                if !self.has_waiters() && db.v.clock.has_open_writers() {
+                    let initial_published = db.v.clock.published();
+                    std::thread::yield_now();
+                    if !self.has_waiters()
+                        && db.v.clock.has_open_writers()
+                        && db.v.clock.published() == initial_published
+                    {
+                        std::thread::yield_now();
+                    }
+                }
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
                 let records_before = db.redo.counters().records;

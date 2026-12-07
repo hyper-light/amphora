@@ -2003,3 +2003,64 @@ fn r2_finding10_pre_migration_v1_header_open_preserves_legacy_pager_page_size() 
         );
     }
 }
+
+#[test]
+fn unified_group_flusher_covers_ddl_and_header_commits_and_schema_cookie_sync_gates_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unified_flusher.db");
+    let (db, conn) = open_versioned_sqlite(&path, None);
+    let sibling = db.connect(ConnectOpts::new()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+
+    // 1. DDL commits (`CREATE TABLE`) must run through the ONE unified `GroupFlusher` path,
+    //    never a legacy `SyncInline` fallback, and publish `schema_cookie` immediately.
+    let flushes_0 = storage.durable_flusher_stats().flushes;
+    conn.execute("CREATE TABLE u_t (id INTEGER PRIMARY KEY, val TEXT)")
+        .unwrap();
+    let flushes_1 = storage.durable_flusher_stats().flushes;
+    assert!(
+        flushes_1 > flushes_0,
+        "CREATE TABLE must flush through unified GroupFlusher (before={flushes_0}, after={flushes_1})"
+    );
+    let cookie_after_create = storage.schema_cookie();
+    assert_eq!(cookie_after_create, storage.header_metadata().schema_cookie);
+    assert!(cookie_after_create >= 1);
+
+    // 2. Pure DML commits run on the exact same unified `GroupFlusher` path without changing
+    //    `schema_cookie` (committed_header_delta == false skips `sync_schema_cookie_from_db`).
+    conn.execute("INSERT INTO u_t VALUES (1, 'alpha')").unwrap();
+    conn.execute("UPDATE u_t SET val = 'beta' WHERE id = 1")
+        .unwrap();
+    let flushes_2 = storage.durable_flusher_stats().flushes;
+    assert!(flushes_2 > flushes_1);
+    assert_eq!(storage.schema_cookie(), cookie_after_create);
+    assert_eq!(
+        query_text(&sibling, "SELECT val FROM u_t WHERE id = 1"),
+        "beta"
+    );
+
+    // 3. Subsequent schema DDL (`CREATE INDEX`, `ALTER TABLE`) updates `schema_cookie` atomically
+    //    for sibling connections through the unified `GroupFlusher` path.
+    conn.execute("CREATE INDEX u_t_val ON u_t (val)").unwrap();
+    let cookie_after_index = storage.schema_cookie();
+    assert!(cookie_after_index > cookie_after_create);
+    assert_eq!(cookie_after_index, storage.header_metadata().schema_cookie);
+    assert_eq!(
+        query_i64(
+            &sibling,
+            "SELECT id FROM u_t INDEXED BY u_t_val WHERE val = 'beta'"
+        ),
+        1
+    );
+
+    // 4. Header-only PRAGMA commits also run through the unified `GroupFlusher` path.
+    let flushes_3 = storage.durable_flusher_stats().flushes;
+    conn.execute("PRAGMA user_version = 77").unwrap();
+    let flushes_4 = storage.durable_flusher_stats().flushes;
+    assert!(
+        flushes_4 > flushes_3,
+        "PRAGMA user_version must flush through unified GroupFlusher (before={flushes_3}, after={flushes_4})"
+    );
+    assert_eq!(query_i64(&sibling, "PRAGMA user_version"), 77);
+    assert_eq!(storage.header_metadata().user_version, 77);
+}

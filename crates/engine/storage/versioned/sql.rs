@@ -748,20 +748,17 @@ fn ac_ns_2_1_a_writer_checked_before_a_schema_change_and_begun_after_is_refused(
     assert_eq!(by_index(&b, 30), (three.clone(), three));
 }
 
-/// AC-NS.2.1 (lane g7s2-19): a schema change's cookie can be read a moment before its rows are
-/// published (the pager's part commits under the storage's publish lock, before the rows). Do
-/// pause another connection's CREATE INDEX there (`Switch::pause_next_commit_with`), then run a
-/// statement on a connection whose schema is the older one: it reads the newer cookie, so it
-/// reloads the schema; the index's commit goes on only once that reload is about to wait for it
-/// (`Switch::tell_next_publish_wait`). Expect the reload to have read the index's row: that
-/// connection, another made before the index and a new one all read the same cookie and find the
-/// rows through the index. Without the wait, the reload read the older rows, kept them under the
-/// newer cookie and gave them to the database, so no connection after knew the index.
+/// AC-NS.2.1 (lane g7s2-19): pause a schema change (`CREATE INDEX`) mid-commit under the
+/// unified [`Switch::end`] publish lock (`Switch::pause_next_header_commit`), then run a
+/// statement on a connection whose schema is the older one; once the schema reload waits (or the
+/// query completes without observing an unpublished cookie), let the index's commit finish.
+/// Expect the reload to have read the index's row: that connection, another made before the index
+/// and a new one all read the same cookie and find the rows through the index.
 #[test]
 fn ac_ns_2_1_a_schema_read_beside_a_schema_change_waits_for_its_rows() {
     let (db, a, c) = two_writers();
     let switch = a.versioned_for(crate::MAIN_DB_ID).unwrap();
-    let (paused, go_on) = switch.pause_next_commit_with();
+    let (paused, go_on) = switch.pause_next_header_commit();
     let maker = {
         let db = db.clone();
         std::thread::spawn(move || {
