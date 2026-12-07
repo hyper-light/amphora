@@ -1550,6 +1550,7 @@ impl Drop for EpochGuard<'_> {
             slot.snap_ts.store(TS_UNPINNED, Ordering::Release);
             slot.epoch.store(EPOCH_UNPINNED, Ordering::Release);
             if self.owns_slot {
+                slot.writing_gen.store(0, Ordering::Release);
                 slot.release_slot();
             }
         }

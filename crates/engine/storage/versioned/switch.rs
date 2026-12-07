@@ -150,10 +150,6 @@ pub struct Storage {
     /// told when it paused, and what lets it go on.
     #[cfg(test)]
     commit_pause: Mutex<Option<CommitPause>>,
-    /// A test's word of the next schema read's wait for the commits it may have seen
-    /// ([`Switch::tell_next_publish_wait`]).
-    #[cfg(test)]
-    publish_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// A test's pause of the next fast rowid point read ([`Switch::pause_next_fast_read`]): told
     /// when it paused, and what lets it go on.
     #[cfg(test)]
@@ -352,8 +348,6 @@ pub fn open_with_disk(
         build_pause: Mutex::new(None),
         #[cfg(test)]
         commit_pause: Mutex::new(None),
-        #[cfg(test)]
-        publish_wait: Mutex::new(None),
         #[cfg(test)]
         fast_read_pause: Mutex::new(None),
         #[cfg(test)]
@@ -2402,8 +2396,6 @@ impl Switch {
         if self.is_read_only_snap_pinned() {
             return;
         }
-        #[cfg(test)]
-        self.told_publish_wait();
         let published = self.db.v.clock.at_publish(|ts| ts);
         self.reparse_at.fetch_max(published, Ordering::Release);
     }
@@ -2425,29 +2417,6 @@ impl Switch {
     #[cfg(test)]
     pub(crate) fn clear_commit_pause(&self) {
         *self.storage.commit_pause.lock() = None;
-    }
-
-    /// A receiver told when the next schema read on this storage is about to wait for the commits
-    /// it may have seen ([`Switch::await_published`], lane g7s2-19, `AC-NS.2.1`).
-    #[cfg(test)]
-    pub(crate) fn tell_next_publish_wait(&self) -> std::sync::mpsc::Receiver<()> {
-        let (tell, told) = std::sync::mpsc::channel();
-        *self.storage.publish_wait.lock() = Some(tell);
-        told
-    }
-
-    /// Drops a word no schema read took: its test hears no read waited.
-    #[cfg(test)]
-    pub(crate) fn clear_publish_wait(&self) {
-        *self.storage.publish_wait.lock() = None;
-    }
-
-    #[cfg(test)]
-    fn told_publish_wait(&self) {
-        let tell = self.storage.publish_wait.lock().take();
-        if let Some(tell) = tell {
-            tell.send(()).ok();
-        }
     }
 
     /// Keeps a rollback's failure that no caller could be given: the connection's next
@@ -6202,14 +6171,18 @@ impl Switch {
         Ok(())
     }
 
-    /// At `FULL`, a constraint/raise refusal from a direct write exposes what its open snapshot
-    /// observed; settle that snapshot durably before rolling back the transaction (`T-T1.3.1`,
-    /// mirroring `Program::abort`'s `settle_shown_snapshot`).
+    /// At `FULL`, a constraint, raise, or dialect/arithmetic refusal from a direct write exposes
+    /// what its open snapshot observed; settle that snapshot durably before rolling back the
+    /// transaction (`T-T1.3.1`, mirroring `Program::abort`'s `settle_shown_snapshot`).
     #[inline]
     fn settle_direct_refusal(&self, err: &LimboError) -> Option<LimboError> {
         if matches!(
             err,
-            LimboError::Constraint(_) | LimboError::ForeignKeyConstraint(_) | LimboError::Raise(..)
+            LimboError::Constraint(_)
+                | LimboError::ForeignKeyConstraint(_)
+                | LimboError::Raise(..)
+                | LimboError::Postgres { .. }
+                | LimboError::IntegerOverflow
         ) {
             self.settle_open_snapshot().err()
         } else {
@@ -6555,35 +6528,8 @@ impl Switch {
                                     Ok(escrow_bamboo::RecordIntColumn::Int {
                                         value: cur, ..
                                     }) => {
-                                        let outcome_opt =
-                                            i128::from(cur).checked_add(i128::from(delta.delta));
-                                        let Some(outcome) = outcome_opt else {
-                                            drop(d);
-                                            drop(guard);
-                                            if plan.is_postgres {
-                                                let err = plan.overflow_error();
-                                                self.rollback_direct_write_after_error(
-                                                    &prep,
-                                                    in_txn,
-                                                    false,
-                                                    "execute_direct_delta_update_overflow",
-                                                );
-                                                return Err(err);
-                                            }
-                                            self.rollback_direct_write_for_fallback(&prep)?;
-                                            return Ok(DirectWriteOutcome::Fallback);
-                                        };
-                                        if delta.where_min.is_some_and(|m| outcome < i128::from(m))
-                                            || delta
-                                                .where_max
-                                                .is_some_and(|m| outcome > i128::from(m))
-                                        {
-                                            DeltaStepResult::Done(0)
-                                        } else {
-                                            let (least, greatest) = plan.domain.range();
-                                            if outcome < i128::from(least)
-                                                || outcome > i128::from(greatest)
-                                            {
+                                        match i128::from(cur).checked_add(i128::from(delta.delta)) {
+                                            None => {
                                                 if plan.is_postgres {
                                                     DeltaStepResult::Error {
                                                         err: plan.overflow_error(),
@@ -6592,72 +6538,97 @@ impl Switch {
                                                 } else {
                                                     DeltaStepResult::Fallback
                                                 }
-                                            } else if delta
-                                                .min_bound
-                                                .is_some_and(|m| outcome < i128::from(m))
-                                                || delta
-                                                    .max_bound
-                                                    .is_some_and(|m| outcome > i128::from(m))
-                                            {
-                                                DeltaStepResult::Error {
-                                                    err: plan.check_violation_error(),
-                                                    rollback_whole_txn: false,
-                                                }
-                                            } else {
-                                                match i64::try_from(outcome)
-                                                    .map_err(|_| ())
-                                                    .and_then(|new_val| {
-                                                        escrow_bamboo::patch_record_int_column(
-                                                            &row_bytes,
-                                                            plan.target_col_idx,
-                                                            |_| Ok(new_val),
-                                                        )
+                                            }
+                                            Some(outcome) => {
+                                                if delta
+                                                    .where_min
+                                                    .is_some_and(|m| outcome < i128::from(m))
+                                                    || delta
+                                                        .where_max
+                                                        .is_some_and(|m| outcome > i128::from(m))
+                                                {
+                                                    DeltaStepResult::Done(0)
+                                                } else {
+                                                    let (least, greatest) = plan.domain.range();
+                                                    if outcome < i128::from(least)
+                                                        || outcome > i128::from(greatest)
+                                                    {
+                                                        if plan.is_postgres {
+                                                            DeltaStepResult::Error {
+                                                                err: plan.overflow_error(),
+                                                                rollback_whole_txn: false,
+                                                            }
+                                                        } else {
+                                                            DeltaStepResult::Fallback
+                                                        }
+                                                    } else if delta
+                                                        .min_bound
+                                                        .is_some_and(|m| outcome < i128::from(m))
+                                                        || delta.max_bound.is_some_and(|m| {
+                                                            outcome > i128::from(m)
+                                                        })
+                                                    {
+                                                        DeltaStepResult::Error {
+                                                            err: plan.check_violation_error(),
+                                                            rollback_whole_txn: false,
+                                                        }
+                                                    } else {
+                                                        match i64::try_from(outcome)
                                                         .map_err(|_| ())
-                                                    }) {
-                                                    Err(()) => DeltaStepResult::Fallback,
-                                                    Ok(patched) => {
-                                                        match self.db.put(
-                                                            &mut d,
-                                                            txn,
-                                                            table_tree,
-                                                            &rowid8,
-                                                            &patched,
-                                                        ) {
-                                                            Ok(_) => DeltaStepResult::Done(1),
-                                                            Err(
-                                                                err @ (LimboError::WriteWriteConflict
-                                                                | LimboError::RowTaken(_)),
-                                                            ) => DeltaStepResult::Contended {
+                                                        .and_then(|new_val| {
+                                                            escrow_bamboo::patch_record_int_column(
+                                                                &row_bytes,
+                                                                plan.target_col_idx,
+                                                                |_| Ok(new_val),
+                                                            )
+                                                            .map_err(|_| ())
+                                                        }) {
+                                                        Err(()) => DeltaStepResult::Fallback,
+                                                        Ok(patched) => {
+                                                            match self.db.put(
+                                                                &mut d,
+                                                                txn,
                                                                 table_tree,
-                                                                rowid,
-                                                                err,
-                                                            },
-                                                            Err(LimboError::InvalidArgument(_))
-                                                                if self
-                                                                    .db
-                                                                    .v
-                                                                    .escrow_column_for(
-                                                                        table_tree,
-                                                                        &rowid8,
-                                                                        plan.target_col_idx,
-                                                                    )
-                                                                    .is_some() =>
-                                                            {
-                                                                DeltaStepResult::Contended {
+                                                                &rowid8,
+                                                                &patched,
+                                                            ) {
+                                                                Ok(_) => DeltaStepResult::Done(1),
+                                                                Err(
+                                                                    err @ (LimboError::WriteWriteConflict
+                                                                    | LimboError::RowTaken(_)),
+                                                                ) => DeltaStepResult::Contended {
                                                                     table_tree,
                                                                     rowid,
-                                                                    err: LimboError::WriteWriteConflict,
-                                                                }
-                                                            }
-                                                            Err(err) => DeltaStepResult::Error {
-                                                                rollback_whole_txn: matches!(
                                                                     err,
-                                                                    LimboError::SchemaConflict
-                                                                        | LimboError::SerializationFailure
-                                                                ),
-                                                                err,
-                                                            },
+                                                                },
+                                                                Err(LimboError::InvalidArgument(_))
+                                                                    if self
+                                                                        .db
+                                                                        .v
+                                                                        .escrow_column_for(
+                                                                            table_tree,
+                                                                            &rowid8,
+                                                                            plan.target_col_idx,
+                                                                        )
+                                                                        .is_some() =>
+                                                                {
+                                                                    DeltaStepResult::Contended {
+                                                                        table_tree,
+                                                                        rowid,
+                                                                        err: LimboError::WriteWriteConflict,
+                                                                    }
+                                                                }
+                                                                Err(err) => DeltaStepResult::Error {
+                                                                    rollback_whole_txn: matches!(
+                                                                        err,
+                                                                        LimboError::SchemaConflict
+                                                                            | LimboError::SerializationFailure
+                                                                    ),
+                                                                    err,
+                                                                },
+                                                            }
                                                         }
+                                                    }
                                                     }
                                                 }
                                             }

@@ -1813,3 +1813,33 @@ fn worker_table_set_slot_writing_gen_and_has_active_writers() {
     });
     assert!(!workers.has_active_writers());
 }
+
+#[test]
+fn epoch_guard_owned_drop_clears_writing_gen() {
+    let workers = WorkerTable::new(4).unwrap();
+    let visible = AtomicU64::new(1);
+    assert!(!workers.has_active_writers());
+
+    let slot_idx = {
+        let mut guard = workers.enter_reclaim_epoch().unwrap();
+        let idx = guard.slot_index();
+        guard.set_writing_gen(1);
+        assert!(workers.has_active_writers());
+        assert_eq!(workers.gc_snapshot(&visible).active_writers, 1);
+        idx
+    };
+
+    assert!(
+        !workers.has_active_writers(),
+        "dropping an owned EpochGuard must clear writing_gen before releasing the slot"
+    );
+    let gc = workers.gc_snapshot(&visible);
+    assert_eq!(gc.active_writers, 0);
+    assert_eq!(gc.active_workers, 0);
+    assert_eq!(workers.slot(slot_idx).unwrap().writing_gen(), 0);
+
+    // Re-acquiring a slot after owned EpochGuard drop sees a clean zero writing_gen.
+    let reused = workers.enter_reclaim_epoch().unwrap();
+    assert_eq!(reused.writing_gen(), 0);
+    assert!(!workers.has_active_writers());
+}

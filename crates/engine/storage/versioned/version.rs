@@ -6694,7 +6694,7 @@ impl Clock {
         {
             txn.snap_workers = Some(Arc::clone(&self.snap_workers));
         }
-        txn.clear_writing();
+        debug_assert!(!txn.is_writing);
 
         txn.id = TX | n;
         txn.start = start;
@@ -10491,6 +10491,9 @@ impl VTree {
                 if pruned_bytes > 0 {
                     txn.release_credit(pruned_bytes);
                 }
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
                 return Err(e);
             }
         }
@@ -10500,6 +10503,9 @@ impl VTree {
             Err(e) => {
                 txn.head_bytes_charged = txn.head_bytes_charged.saturating_sub(head_bytes);
                 txn.release_credit(head_bytes);
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
                 return Err(e);
             }
         };
@@ -10522,6 +10528,22 @@ impl VTree {
     /// `txn` saw it before: borrowed from the leaf, or owned when a dropped writer's version
     /// covers it there and its undo record keeps it.
     fn take<'c>(
+        &self,
+        clock: &Clock,
+        txn: &mut Txn,
+        row: (&[u8], Option<Cell<'c>>, Option<bool>),
+        shard: &HeadShard,
+        heads: &mut FxHashMap<ReadKey, Head>,
+    ) -> Result<Option<Cow<'c, [u8]>>> {
+        let res = self.take_inner(clock, txn, row, shard, heads);
+        if res.is_err() && !txn.has_uncommitted_mutations() {
+            txn.clear_writing();
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn take_inner<'c>(
         &self,
         clock: &Clock,
         txn: &mut Txn,
@@ -24725,6 +24747,25 @@ mod kept_write_sets {
             .unwrap();
         assert_eq!(reused_id, prov_dropped_id);
         v.abort(reuse_txn, &mut d).unwrap();
+        assert!(!v.clock.has_open_writers());
+
+        // 4. A fresh transaction refused with `RowTaken` before recording any mutation must not
+        //    leave `writing_gen` set on its worker slot.
+        let mut holder = v.clock.begin().unwrap();
+        tree0
+            .put(&v.pool, &mut d, &v.clock, &mut holder, b"rk", b"v1")
+            .unwrap();
+        let mut contender = v.clock.begin().unwrap();
+        let refused = tree0.put(&v.pool, &mut d, &v.clock, &mut contender, b"rk", b"v2");
+        assert!(refused.is_err(), "contender must fail with RowTaken");
+        v.abort(holder, &mut d).unwrap();
+        assert!(!contender.wrote());
+        assert!(!contender.is_writing);
+        assert!(
+            !v.clock.has_open_writers(),
+            "RowTaken on a fresh Txn must not leave writing_gen set"
+        );
+        v.abort(contender, &mut d).unwrap();
         assert!(!v.clock.has_open_writers());
     }
 }

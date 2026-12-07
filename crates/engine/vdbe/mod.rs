@@ -5166,14 +5166,17 @@ impl Program {
                 // is rolling back the whole MVCC transaction.
             }
             let must_rollback_tx_if_needed = can_autocommit_now || changed_shared_mvcc_auto_txn;
-            // A constraint's refusal shows what the statement's snapshot holds: at `FULL` it is
-            // returned only once that snapshot is durable (T-T1.3.1).
+            // A constraint, raise, or dialect/arithmetic refusal shows what the statement's
+            // snapshot holds: at `FULL` it is returned only once that snapshot is durable
+            // (T-T1.3.1).
             if matches!(
                 err,
                 Some(
                     LimboError::Constraint(_)
                         | LimboError::ForeignKeyConstraint(_)
                         | LimboError::Raise(..)
+                        | LimboError::Postgres { .. }
+                        | LimboError::IntegerOverflow
                 )
             ) {
                 if let Err(e) = self.settle_shown_snapshot() {

@@ -1849,7 +1849,7 @@ fn r2_finding8_checkpoint_after_rollback_to_sole_write_and_subsequent_write() {
     assert_eq!(
         query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
         0,
-        "undoing the transaction's sole write via ROLLBACK TO must clear Clock::open_writers"
+        "undoing the transaction's sole write via ROLLBACK TO must clear WorkerSlot::writing_gen"
     );
 
     // Subsequent write in the same transaction on the same table must re-mark writing cleanly!
@@ -1857,7 +1857,7 @@ fn r2_finding8_checkpoint_after_rollback_to_sole_write_and_subsequent_write() {
     assert_eq!(
         query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
         1,
-        "writing again after ROLLBACK TO must mark Clock::open_writers active"
+        "writing again after ROLLBACK TO must mark WorkerSlot::writing_gen active"
     );
     a.execute("SAVEPOINT sp2").unwrap();
     a.execute("INSERT INTO t VALUES (3)").unwrap();
@@ -1865,7 +1865,7 @@ fn r2_finding8_checkpoint_after_rollback_to_sole_write_and_subsequent_write() {
     assert_eq!(
         query_i64(&b, "PRAGMA wal_checkpoint(FULL)"),
         1,
-        "nested savepoint rollback with surviving outer write must keep open_writers active"
+        "nested savepoint rollback with surviving outer write must keep WorkerSlot::writing_gen active"
     );
     a.execute("ROLLBACK TO sp").unwrap();
     assert_eq!(query_i64(&b, "PRAGMA wal_checkpoint(FULL)"), 0);
