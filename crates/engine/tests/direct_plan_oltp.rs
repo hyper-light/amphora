@@ -1790,3 +1790,220 @@ fn sqlite_i64_min_direct_literal_matches_vdbe_oracle() {
         ]]
     );
 }
+
+/// BUG-CP25-1a (`AC-NS.2.1`): `DirectPlan::PointInsert` at autocommit is a blind write, its one
+/// read the probe of its own key. Do: connection `a` inserts key 7; connection `b` then inserts
+/// key 7 and key 8 through its direct plan; 8 writers then insert disjoint keys at once, all at
+/// deferred sync. Expect `b`'s duplicate refused as a unique violation (`UNIQUE` / `23505`, never
+/// a write-write conflict) by the direct plan, as the VDBE oracle refuses it, `a`'s row kept, and
+/// every disjoint insert committed through its direct plan (0 VDBE instructions), both dialects.
+#[test]
+fn cp25_1a_blind_direct_inserts_refuse_a_same_key_commit_and_commit_disjoint_writers() {
+    const WRITERS: usize = 8;
+    const PER_WRITER: i64 = 200;
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, setup) = dialect.open(&dir);
+        let int_pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        setup
+            .execute(format!("CREATE TABLE kv (k {int_pk}, v TEXT)"))
+            .unwrap();
+        let sql = format!(
+            "INSERT INTO kv VALUES ({}, {})",
+            dialect.param(1),
+            dialect.param(2)
+        );
+        let insert = |stmt: &mut Statement, k: i64, v: &str| {
+            stmt.reset().unwrap();
+            stmt.bind_at(p(1), Value::from_i64(k)).unwrap();
+            stmt.bind_at(p(2), Value::from_text(v.to_string())).unwrap();
+            run_dml(stmt)
+        };
+
+        let (a, b) = (connect(&db), connect(&db));
+        for c in [&a, &b] {
+            c.set_versioned_deferred_sync(true);
+            warm_cookie(c, "kv");
+        }
+        let mut ins_a = a.prepare(&sql).unwrap();
+        let (insns, res) = insert(&mut ins_a, 7, "a");
+        res.unwrap();
+        assert_eq!(insns, 0, "{dialect:?}: a's insert runs its direct plan");
+
+        let mut ins_b = b.prepare(&sql).unwrap();
+        let (insns, res) = insert(&mut ins_b, 7, "b");
+        let err = res.expect_err("a key another connection committed is refused");
+        let direct_tag = error_tag(&err);
+        assert!(
+            matches!(direct_tag.as_str(), "SQLITE:UNIQUE" | "PG:23505"),
+            "{dialect:?}: a unique violation, not {err}"
+        );
+        assert_eq!(
+            insns, 0,
+            "{dialect:?}: the direct plan refuses the duplicate"
+        );
+        {
+            let _vdbe = ForceVdbeGuard::new(&b);
+            let mut oracle = b.prepare(&sql).unwrap();
+            let (insns, res) = insert(&mut oracle, 7, "b");
+            let err = res.expect_err("the VDBE refuses the duplicate");
+            assert_eq!(error_tag(&err), direct_tag, "{dialect:?} oracle: {err}");
+            assert!(insns > 0, "{dialect:?}: the oracle ran on the VDBE");
+        }
+        let (insns, res) = insert(&mut ins_b, 8, "b");
+        res.unwrap();
+        assert_eq!(
+            insns, 0,
+            "{dialect:?}: b's disjoint insert runs its direct plan"
+        );
+
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|w| {
+                let (db, barrier, sql) = (Arc::clone(&db), Arc::clone(&barrier), sql.clone());
+                std::thread::spawn(move || {
+                    let conn = connect(&db);
+                    conn.set_versioned_deferred_sync(true);
+                    warm_cookie(&conn, "kv");
+                    let mut stmt = conn.prepare(&sql).unwrap();
+                    barrier.wait();
+                    let first = 1_000 + i64::try_from(w).unwrap() * PER_WRITER;
+                    (first..first + PER_WRITER)
+                        .map(|k| {
+                            let (insns, res) = insert(&mut stmt, k, "w");
+                            res.unwrap();
+                            insns
+                        })
+                        .sum::<u64>()
+                })
+            })
+            .collect();
+        for writer in writers {
+            assert_eq!(
+                writer.join().unwrap(),
+                0,
+                "{dialect:?}: every disjoint insert runs its direct plan"
+            );
+        }
+        let total = 2 + i64::try_from(WRITERS).unwrap() * PER_WRITER;
+        assert_eq!(query_i64(&setup, "SELECT COUNT(*) FROM kv"), total);
+        assert_eq!(
+            query_all_debug(&setup, "SELECT v FROM kv WHERE k = 7"),
+            vec![vec![
+                "Text(Text { value: \"a\", subtype: Text })".to_string()
+            ]],
+            "{dialect:?}: the first insert's row stays"
+        );
+    }
+}
+
+/// BUG-CP25-3b(b) (`AC-NS.2.1`): `pgbench -i` ends with `VACUUM ANALYZE`, after which the cost
+/// model plans `WHERE pk = $1` on the 1-row `pgbench_branches` and the 10-row `pgbench_tellers`
+/// as a full scan. Do: `ANALYZE` both, then run tpcb's delta updates, a point select, a point
+/// update and a point delete on them. Expect each to run its direct plan (0 VDBE instructions:
+/// `CommutativeDeltaUpdate`, `PointSelect`, `PointUpdate`, `PointDelete`) and leave the values
+/// the VDBE oracle reads, both dialects.
+#[test]
+fn cp25_3b_analyzed_small_tables_keep_their_direct_point_plans() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let (_db, conn) = dialect.open(&dir);
+        let int_pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        conn.execute(format!(
+            "CREATE TABLE pgbench_branches (bid {int_pk}, bbalance INT NOT NULL, filler TEXT)"
+        ))
+        .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE pgbench_tellers (tid {int_pk}, bid INT NOT NULL, tbalance INT NOT NULL, filler TEXT)"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO pgbench_branches VALUES (1, 0, NULL)")
+            .unwrap();
+        for tid in 1..=10 {
+            conn.execute(format!(
+                "INSERT INTO pgbench_tellers VALUES ({tid}, 1, 0, NULL)"
+            ))
+            .unwrap();
+        }
+        conn.execute("ANALYZE").unwrap();
+        warm_cookie(&conn, "pgbench_tellers");
+        let (p1, p2) = (dialect.param(1), dialect.param(2));
+
+        for (table, pk, bal, key) in [
+            ("pgbench_branches", "bid", "bbalance", 1),
+            ("pgbench_tellers", "tid", "tbalance", 7),
+        ] {
+            let mut delta = conn
+                .prepare(format!(
+                    "UPDATE {table} SET {bal} = {bal} + {p1} WHERE {pk} = {p2}"
+                ))
+                .unwrap();
+            for d in [5, -2, 10] {
+                delta.reset().unwrap();
+                delta.bind_at(p(1), Value::from_i64(d)).unwrap();
+                delta.bind_at(p(2), Value::from_i64(key)).unwrap();
+                let (insns, res) = run_dml(&mut delta);
+                res.unwrap();
+                assert_eq!(insns, 0, "{dialect:?} {table}: delta update runs direct");
+            }
+
+            let mut sel = conn
+                .prepare(format!("SELECT {bal} FROM {table} WHERE {pk} = {p1}"))
+                .unwrap();
+            sel.bind_at(p(1), Value::from_i64(key)).unwrap();
+            let before = sel.metrics().insn_executed;
+            let rows = sel.run_collect_rows().unwrap();
+            assert_eq!(
+                sel.metrics().insn_executed.saturating_sub(before),
+                0,
+                "{dialect:?} {table}: point select runs direct"
+            );
+            assert_eq!(rows.len(), 1, "{dialect:?} {table}: {rows:?}");
+            assert_eq!(rows[0][0].as_int(), Some(13), "{dialect:?} {table}");
+
+            let mut upd = conn
+                .prepare(format!(
+                    "UPDATE {table} SET filler = {p1} WHERE {pk} = {p2}"
+                ))
+                .unwrap();
+            upd.bind_at(p(1), Value::from_text("x".to_string()))
+                .unwrap();
+            upd.bind_at(p(2), Value::from_i64(key)).unwrap();
+            let (insns, res) = run_dml(&mut upd);
+            res.unwrap();
+            assert_eq!(insns, 0, "{dialect:?} {table}: point update runs direct");
+
+            let read = format!("SELECT {pk}, {bal}, filler FROM {table} ORDER BY {pk}");
+            let direct_rows = query_all_debug(&conn, &read);
+            let _vdbe = ForceVdbeGuard::new(&conn);
+            assert_eq!(
+                direct_rows,
+                query_all_debug(&conn, &read),
+                "{dialect:?} {table}: the VDBE reads what the direct plans wrote"
+            );
+        }
+
+        let mut del = conn
+            .prepare(format!("DELETE FROM pgbench_tellers WHERE tid = {p1}"))
+            .unwrap();
+        del.bind_at(p(1), Value::from_i64(10)).unwrap();
+        let (insns, res) = run_dml(&mut del);
+        res.unwrap();
+        assert_eq!(insns, 0, "{dialect:?}: point delete runs direct");
+        assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM pgbench_tellers"), 9);
+        assert_eq!(
+            query_i64(&conn, "SELECT SUM(bbalance) FROM pgbench_branches"),
+            13
+        );
+        assert_eq!(
+            query_i64(&conn, "SELECT SUM(tbalance) FROM pgbench_tellers"),
+            13
+        );
+    }
+}

@@ -23,8 +23,8 @@ use crate::storage::versioned::escrow_bamboo::{
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::sanitize_string;
 use crate::translate::plan::{
-    DeletePlan, Distinctness, IterationDirection, Operation, QueryDestination, Search, SeekDef,
-    SeekKeyComponent, SelectPlan, UpdatePlan,
+    DeletePlan, Distinctness, IterationDirection, Operation, QueryDestination, Scan, Search,
+    SeekDef, SeekKeyComponent, SelectPlan, UpdatePlan, WhereTerm,
 };
 use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::types::{SeekOp, ValueIterator, ValueType};
@@ -139,6 +139,7 @@ pub(crate) struct PointSelectPlan {
     pub(crate) start_reg: usize,
     pub(crate) count: usize,
     pub(crate) results: Box<[ResolvedOutput]>,
+    pub(crate) is_postgres: bool,
 }
 
 /// Scalar expression evaluated directly by [`PointUpdatePlan`] or [`PointInsertPlan`].
@@ -1068,47 +1069,147 @@ fn extract_unique_int_seek_key(seek_def: &SeekDef) -> Option<IntOperand> {
     Some(start_key)
 }
 
-/// Resolves a single-table point lookup route (`Rowid` or `UniqueIntIndex`) + integer key operand
-/// + optional PK column name and index column position from an optimized [`Operation`].
+/// A single-table statement's point read: its route, integer key operand, the index column the
+/// route reads its key from, the PK column's name, and how many WHERE terms it leaves to evaluate.
+struct PointRoute {
+    route: PointLookupRoute,
+    key: IntOperand,
+    idx_col_pos: Option<usize>,
+    pk_name: Option<String>,
+    residual: usize,
+}
+
+/// The column a WHERE operand names on table `table`: its rowid, or another column by position.
+enum KeyColumn {
+    Rowid,
+    Column(usize),
+}
+
+fn key_column(expr: &Expr, table: TableInternalId) -> Option<KeyColumn> {
+    match peel_parens(expr) {
+        Expr::RowId { table: t, .. } if *t == table => Some(KeyColumn::Rowid),
+        Expr::Column {
+            table: t,
+            column,
+            is_rowid_alias,
+            ..
+        } if *t == table => Some(if *is_rowid_alias {
+            KeyColumn::Rowid
+        } else {
+            KeyColumn::Column(*column)
+        }),
+        _ => None,
+    }
+}
+
+fn rowid_point_route(bt: &BTreeTable, key: IntOperand, residual: usize) -> PointRoute {
+    PointRoute {
+        route: PointLookupRoute::Rowid {
+            table_root: bt.root_page,
+        },
+        key,
+        idx_col_pos: None,
+        pk_name: bt
+            .get_rowid_alias_column()
+            .and_then(|(_, col)| col.name.clone())
+            .or_else(|| Some("rowid".to_string())),
+        residual,
+    }
+}
+
+fn unique_int_point_route(
+    bt: &BTreeTable,
+    index_root: i64,
+    idx_col_pos: usize,
+    key: IntOperand,
+    residual: usize,
+) -> PointRoute {
+    PointRoute {
+        route: PointLookupRoute::UniqueIntIndex {
+            index_root,
+            table_root: bt.root_page,
+        },
+        key,
+        idx_col_pos: Some(idx_col_pos),
+        pk_name: bt.columns().get(idx_col_pos).and_then(|c| c.name.clone()),
+        residual,
+    }
+}
+
+/// Resolves a single-table point lookup route (`Rowid` or `UniqueIntIndex`) from an optimized
+/// [`Operation`] over table `table` and its WHERE terms. A seek's key term is consumed; a full
+/// table scan is the same point read when exactly one unconsumed term is `key = int_operand` on
+/// the rowid or on a `UniqueIntBe8` index's column, as on a table `ANALYZE` measured a page or
+/// two (`sqlite_stat1`), where the cost model picks the scan over the seek it equals.
 fn extract_point_route(
     bt: &BTreeTable,
     op: &Operation,
-) -> Option<(PointLookupRoute, IntOperand, Option<usize>, Option<String>)> {
+    table: TableInternalId,
+    where_clause: &[WhereTerm],
+    resolver: &Resolver,
+) -> Option<PointRoute> {
     if !bt.has_rowid || bt.root_page <= 0 {
         return None;
     }
+    let unconsumed = where_clause.iter().filter(|term| !term.consumed).count();
     match op {
-        Operation::Search(Search::RowidEq { cmp_expr }) => {
-            let key = extract_int_operand(cmp_expr)?;
-            let pk_name = bt
-                .get_rowid_alias_column()
-                .and_then(|(_, col)| col.name.clone())
-                .or_else(|| Some("rowid".to_string()));
-            Some((
-                PointLookupRoute::Rowid {
-                    table_root: bt.root_page,
-                },
-                key,
-                None,
-                pk_name,
-            ))
-        }
+        Operation::Search(Search::RowidEq { cmp_expr }) => Some(rowid_point_route(
+            bt,
+            extract_int_operand(cmp_expr)?,
+            unconsumed,
+        )),
         Operation::Search(Search::Seek {
             index: Some(idx),
             seek_def,
         }) if bt.index_is_unique_int_be8(idx) && idx.root_page > 0 => {
             let key = extract_unique_int_seek_key(seek_def)?;
             let idx_col_pos = idx.columns.first()?.pos_in_table;
-            let pk_name = bt.columns().get(idx_col_pos).and_then(|c| c.name.clone());
-            Some((
-                PointLookupRoute::UniqueIntIndex {
-                    index_root: idx.root_page,
-                    table_root: bt.root_page,
-                },
+            Some(unique_int_point_route(
+                bt,
+                idx.root_page,
+                idx_col_pos,
                 key,
-                Some(idx_col_pos),
-                pk_name,
+                unconsumed,
             ))
+        }
+        Operation::Scan(Scan::BTreeTable { .. }) => {
+            let residual = unconsumed.checked_sub(1)?;
+            let mut pinned = None;
+            for term in where_clause.iter().filter(|term| !term.consumed) {
+                let Expr::Binary(lhs, Operator::Equals, rhs) = peel_parens(&term.expr) else {
+                    continue;
+                };
+                let Some((column, key)) = key_column(lhs, table)
+                    .zip(extract_int_operand(rhs))
+                    .or_else(|| key_column(rhs, table).zip(extract_int_operand(lhs)))
+                else {
+                    continue;
+                };
+                let point = match column {
+                    KeyColumn::Rowid => rowid_point_route(bt, key, residual),
+                    KeyColumn::Column(pos) => {
+                        let Some(index_root) = resolver.with_schema(MAIN_DB_ID, |s| {
+                            s.get_indices(&bt.name)
+                                .find(|idx| {
+                                    idx.root_page > 0
+                                        && bt.index_is_unique_int_be8(idx)
+                                        && idx
+                                            .columns
+                                            .first()
+                                            .is_some_and(|c| c.pos_in_table == pos)
+                                })
+                                .map(|idx| idx.root_page)
+                        }) else {
+                            continue;
+                        };
+                        unique_int_point_route(bt, index_root, pos, key, residual)
+                    }
+                };
+                if pinned.replace(point).is_some() {
+                    return None;
+                }
+            }
+            pinned
         }
         _ => None,
     }
@@ -1191,10 +1292,22 @@ pub(crate) fn try_build_point_select_plan(
         return None;
     }
     let bt = joined.table.btree()?;
-    if !select.where_clause.iter().all(|term| term.consumed) {
+    let PointRoute {
+        route,
+        key,
+        idx_col_pos,
+        residual,
+        ..
+    } = extract_point_route(
+        &bt,
+        &joined.op,
+        joined.internal_id,
+        &select.where_clause,
+        resolver,
+    )?;
+    if residual != 0 {
         return None;
     }
-    let (route, key, idx_col_pos, _) = extract_point_route(&bt, &joined.op)?;
     let schema_cookie = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);
 
     let mut results = Vec::with_capacity(select.result_columns.len());
@@ -1258,6 +1371,7 @@ pub(crate) fn try_build_point_select_plan(
         start_reg: 0,
         count,
         results: results.into_boxed_slice(),
+        is_postgres: connection.dialect().name() == "postgres",
     }))
 }
 
@@ -1477,7 +1591,19 @@ pub(crate) fn try_build_update_direct_plan(
     ) {
         return None;
     }
-    let (route, key, idx_col_pos, pk_col_name_opt) = extract_point_route(&bt, &target.op)?;
+    let PointRoute {
+        route,
+        key,
+        idx_col_pos,
+        pk_name: pk_col_name_opt,
+        residual,
+    } = extract_point_route(
+        &bt,
+        &target.op,
+        target.internal_id,
+        &update.where_clause,
+        resolver,
+    )?;
     if !table_indexes_match_route(&bt, route, resolver) {
         return None;
     }
@@ -1575,7 +1701,7 @@ pub(crate) fn try_build_update_direct_plan(
     }
 
     // 2. Otherwise try `PointUpdate` (simple PK-only UPDATE without CHECK constraints or extra WHERE terms).
-    if !bt.check_constraints.is_empty() || !update.where_clause.iter().all(|term| term.consumed) {
+    if !bt.check_constraints.is_empty() || residual != 0 {
         return None;
     }
     let columns = build_column_metas(&bt, is_postgres, resolver, connection)?;
@@ -1616,7 +1742,6 @@ pub(crate) fn try_build_delete_direct_plan(
         || delete.rowset_plan.is_some()
         || !delete.non_from_clause_subqueries.is_empty()
         || delete.safety.requires_stable_write_set()
-        || !delete.where_clause.iter().all(|term| term.consumed)
     {
         return None;
     }
@@ -1636,8 +1761,19 @@ pub(crate) fn try_build_delete_direct_plan(
     ) {
         return None;
     }
-    let (route, key, _, _) = extract_point_route(&bt, &joined.op)?;
-    if !table_indexes_match_route(&bt, route, resolver) {
+    let PointRoute {
+        route,
+        key,
+        residual,
+        ..
+    } = extract_point_route(
+        &bt,
+        &joined.op,
+        joined.internal_id,
+        &delete.where_clause,
+        resolver,
+    )?;
+    if residual != 0 || !table_indexes_match_route(&bt, route, resolver) {
         return None;
     }
     let schema_cookie = resolver.with_schema(MAIN_DB_ID, |s| s.schema_version);

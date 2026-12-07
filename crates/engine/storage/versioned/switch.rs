@@ -28,8 +28,8 @@ use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{
-    Clock, HeldTree, RowidTryAlloc, Rules, Savepoint, Snapshot, Ts, Txn, TxnScratch,
-    UnwrittenRefusal, Validation,
+    Clock, GetIntoCtx, GetIntoState, HeldTree, RowidTryAlloc, Rules, Savepoint, Snapshot, Ts, Txn,
+    TxnScratch, UnwrittenRefusal, Validation,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -137,6 +137,10 @@ pub struct Storage {
     /// every transaction opening after registration has `txn.start >= registered_at`.
     escrow_registered_at: AtomicU64,
 }
+
+/// How a point read decodes the row it found: its rowid, its record's bytes, and the escrow
+/// deltas laid over its columns (`(column, value)`).
+type PointDecode<'a> = dyn FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()> + 'a;
 
 /// Access intent for opening or rebinding a [`VersionedCursor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1142,6 +1146,17 @@ pub enum Opening {
     AutocommitBlindWrite,
 }
 
+impl Opening {
+    /// How a write that reads before it writes opens: in the explicit transaction, or its own.
+    fn write(in_txn: bool) -> Self {
+        if in_txn {
+            Self::InTransaction
+        } else {
+            Self::Autocommit
+        }
+    }
+}
+
 /// Explicit active transaction/snapshot state on a connection's [`Switch`] (`no-implicit-states`):
 /// distinguishes no active transaction, a zero-`Txn` read-only autocommit durable snapshot
 /// (`Access::Read(Snapshot)`), and a full read/write or SSI-tracked transaction
@@ -1607,9 +1622,13 @@ impl Switch {
         self.set_sync_mode(mode);
     }
 
+    /// Whether a snapshot must take every commit published now rather than the durable ones: a
+    /// write's, any at `OFF`, and a read with an undurable floor. A clean read at `FULL` or deferred
+    /// sync reads durable commits, as [`Switch::begin_read_burst`] does, so its answer waits on no
+    /// flush of another session's unacknowledged commit (T-T1.3.1).
     #[inline]
     fn needs_latest_snapshot(&self, durable_ts: Ts, for_write: bool) -> bool {
-        for_write || self.sync_mode() != SyncMode::Full || self.has_undurable_read_floor(durable_ts)
+        for_write || self.sync_mode() == SyncMode::Off || self.has_undurable_read_floor(durable_ts)
     }
 
     /// Whether a read at `durable_ts` would miss what this connection or the database must show:
@@ -2680,31 +2699,7 @@ impl Switch {
             )?;
             outcome
         } else {
-            let mut copied = Vec::new();
-            let mut found_rowid = key;
-            let (outcome, _) = self.read_point_on_route_with_rowid(
-                route,
-                key,
-                &snap,
-                cache,
-                |rowid, val_bytes| {
-                    found_rowid = rowid;
-                    copied.clear();
-                    copied.extend_from_slice(val_bytes);
-                    Ok(())
-                },
-            )?;
-            if outcome == FastRowidOutcome::Found {
-                let overrides = self.escrow_overrides_for_row(
-                    table_tree,
-                    found_rowid,
-                    snap.start,
-                    None,
-                    is_postgres,
-                )?;
-                decode(found_rowid, &copied, &overrides)?;
-            }
-            outcome
+            self.read_point_under_escrow(route, key, &snap, cache, is_postgres, &mut decode)?
         };
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
@@ -2720,6 +2715,46 @@ impl Switch {
             self.db.record_unflushed_external(snap.start);
         }
         self.read_at(snap.start);
+        Ok(outcome)
+    }
+
+    /// [`Switch::read_rowid_point_fast`]'s read in a tree holding escrow slots: the row copied
+    /// out, then decoded with the escrow deltas `snap` sees laid over it. Out of line, so the
+    /// point read of a tree with none stays as small as it was before escrow.
+    #[cold]
+    #[inline(never)]
+    fn read_point_under_escrow(
+        &self,
+        route: PointLookupRoute,
+        key: i64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+        is_postgres: bool,
+        decode: &mut PointDecode<'_>,
+    ) -> Result<FastRowidOutcome> {
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => tree_of(table_root)?,
+        };
+        let mut copied = Vec::new();
+        let mut found_rowid = key;
+        let (outcome, _) =
+            self.read_point_on_route_with_rowid(route, key, snap, cache, |rowid, val_bytes| {
+                found_rowid = rowid;
+                copied.clear();
+                copied.extend_from_slice(val_bytes);
+                Ok(())
+            })?;
+        if outcome == FastRowidOutcome::Found {
+            let overrides = self.escrow_overrides_for_row(
+                table_tree,
+                found_rowid,
+                snap.start,
+                None,
+                is_postgres,
+            )?;
+            decode(found_rowid, &copied, &overrides)?;
+        }
         Ok(outcome)
     }
 
@@ -5423,8 +5458,9 @@ impl Switch {
     fn begin_direct_write_txn(
         &self,
         schema_cookie: u32,
-        in_txn: bool,
+        opening: Opening,
     ) -> Result<Option<PreparedDirectWrite>> {
+        let in_txn = opening == Opening::InTransaction;
         // Mirror `vdbe/execute.rs` autocommit write fast path: capture `published()` BEFORE
         // validating the cached schema cookie so a prior DDL on this connection does not leave a
         // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
@@ -5469,11 +5505,7 @@ impl Switch {
                     self.header_at.store(at, Ordering::Release);
                 }
                 let is_rc = state.level.is_some_and(Level::statement_snapshots);
-                (
-                    self.txn_locked(&mut state, true, Opening::Autocommit)?,
-                    true,
-                    is_rc,
-                )
+                (self.txn_locked(&mut state, true, opening)?, true, is_rc)
             }
         };
         let sp = {
@@ -5483,7 +5515,11 @@ impl Switch {
                 self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
             };
-            if txn.has_buffered_writes() || txn.takes_unsealed_renewal() {
+            // Only a blind write's probes renew a snapshot begun before the epoch's seal
+            // (`Switch::direct_insert_probe`); every other direct write reads at a sealed one.
+            if txn.has_buffered_writes()
+                || (opening != Opening::AutocommitBlindWrite && txn.takes_unsealed_renewal())
+            {
                 drop(guard);
                 self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
@@ -5546,13 +5582,19 @@ impl Switch {
         }
     }
 
+    /// Ends a direct write's statement. It takes the statement's [`PreparedDirectWrite`], so no
+    /// second handle on the transaction outlives it: an autocommit end commits in place and keeps
+    /// the transaction warm for the next statement only while it holds the one handle
+    /// ([`Switch::finish_with_durability`]).
     fn finish_direct_write(
         &self,
+        prep: PreparedDirectWrite,
         in_txn: bool,
         async_durable: bool,
         changes: i64,
         last_insert_rowid: Option<i64>,
     ) -> Result<DirectWriteOutcome> {
+        drop(prep);
         if !in_txn {
             let pending_durable_ts = self.finish_with_durability(false, async_durable)?;
             Ok(DirectWriteOutcome::Done {
@@ -5737,7 +5779,8 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, in_txn)? else {
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, Opening::write(in_txn))?
+        else {
             return Ok(DirectWriteOutcome::Fallback);
         };
         let step_result = {
@@ -5979,7 +6022,7 @@ impl Switch {
                 Ok(DirectWriteOutcome::Fallback)
             }
             DeltaStepResult::Done(changes) => {
-                self.finish_direct_write(in_txn, async_durable, changes, None)
+                self.finish_direct_write(prep, in_txn, async_durable, changes, None)
             }
             DeltaStepResult::Error {
                 err,
@@ -6008,7 +6051,8 @@ impl Switch {
                             true,
                             "execute_direct_delta_update_promote_autocommit",
                         );
-                        let Some(fresh) = self.begin_direct_write_txn(plan.schema_cookie, false)?
+                        let Some(fresh) =
+                            self.begin_direct_write_txn(plan.schema_cookie, Opening::Autocommit)?
                         else {
                             return Ok(DirectWriteOutcome::Fallback);
                         };
@@ -6023,6 +6067,7 @@ impl Switch {
                         match res {
                             Ok(EscrowApplyOutcome::Applied(changes)) => {
                                 return self.finish_direct_write(
+                                    fresh,
                                     false,
                                     async_durable,
                                     changes,
@@ -6065,7 +6110,13 @@ impl Switch {
                     };
                     match retry_res {
                         Ok(EscrowApplyOutcome::Applied(changes)) => {
-                            return self.finish_direct_write(true, async_durable, changes, None);
+                            return self.finish_direct_write(
+                                prep,
+                                true,
+                                async_durable,
+                                changes,
+                                None,
+                            );
                         }
                         Ok(EscrowApplyOutcome::NotRegistered) => {
                             self.rollback_direct_write_for_fallback(&prep)?;
@@ -6125,7 +6176,9 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, opts.in_txn)? else {
+        let Some(prep) =
+            self.begin_direct_write_txn(plan.schema_cookie, Opening::write(opts.in_txn))?
+        else {
             return Ok(DirectWriteOutcome::Fallback);
         };
         let step_result = {
@@ -6378,7 +6431,7 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write(step_result, &prep, opts.in_txn, opts.async_durable)
+        self.finalize_simple_write(step_result, prep, opts.in_txn, opts.async_durable)
     }
 
     /// Executes [`crate::translate::direct::DirectPlan::PointDelete`] with zero VDBE instructions.
@@ -6397,7 +6450,8 @@ impl Switch {
                 return Ok(DirectWriteOutcome::Fallback);
             }
         }
-        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, in_txn)? else {
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, Opening::write(in_txn))?
+        else {
             return Ok(DirectWriteOutcome::Fallback);
         };
         let step_result = {
@@ -6520,7 +6574,7 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write(step_result, &prep, in_txn, async_durable)
+        self.finalize_simple_write(step_result, prep, in_txn, async_durable)
     }
 
     /// Executes [`crate::translate::direct::DirectPlan::PointInsert`] with zero VDBE instructions.
@@ -6601,7 +6655,12 @@ impl Switch {
             }
         };
         let record = ImmutableRecord::from_values(vals.iter(), vals.len())?;
-        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, opts.in_txn)? else {
+        let opening = if opts.in_txn {
+            Opening::InTransaction
+        } else {
+            Opening::AutocommitBlindWrite
+        };
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, opening)? else {
             return Ok(DirectWriteOutcome::Fallback);
         };
 
@@ -6637,9 +6696,11 @@ impl Switch {
                 Ok(Some(r)) => allocated_rowid = Some(r),
                 Ok(None) => {
                     let committed_snap = {
-                        let guard = prep.shared.lock();
-                        match guard.as_ref() {
-                            Some(txn) => txn.snapshot().committed_only(),
+                        let mut guard = prep.shared.lock();
+                        match guard.as_mut() {
+                            Some(txn) => self
+                                .renew_unsealed_if_fresh(txn)
+                                .map(|()| txn.snapshot().committed_only()),
                             None => {
                                 drop(guard);
                                 self.rollback_direct_write_for_fallback(&prep)?;
@@ -6647,11 +6708,9 @@ impl Switch {
                             }
                         }
                     };
-                    let seed = match self.largest_committed_rowid_for_seed(
-                        table_tree,
-                        committed_snap,
-                        pager,
-                    ) {
+                    let seed = match committed_snap.and_then(|committed_snap| {
+                        self.largest_committed_rowid_for_seed(table_tree, committed_snap, pager)
+                    }) {
                         Ok(seed) => seed,
                         Err(err) => {
                             self.rollback_direct_write_after_error(
@@ -6717,8 +6776,8 @@ impl Switch {
             let mut early: Option<SimpleWriteStep> = None;
             if let Some((idx_tree, pk_val, pk_col_name)) = unique_pk {
                 let pk_key8 = rowid_key(pk_val);
-                match self.db.get(&mut d, &txn.snapshot(), idx_tree, &pk_key8) {
-                    Ok(Some(_)) => {
+                match self.direct_insert_probe(&mut d, txn, idx_tree, &pk_key8) {
+                    Ok(true) => {
                         if txn.tracks_reads() {
                             let _ = self.db.v.keep_point(txn, idx_tree, &pk_key8);
                         }
@@ -6727,7 +6786,7 @@ impl Switch {
                             rollback_whole_txn: false,
                         });
                     }
-                    Ok(None) => {
+                    Ok(false) => {
                         if txn.tracks_reads() {
                             if let Err(err) = self.db.v.keep_point(txn, idx_tree, &pk_key8) {
                                 early = Some(SimpleWriteStep::Error {
@@ -6755,8 +6814,8 @@ impl Switch {
             } else {
                 let rowid8 = rowid_key(rowid);
                 if explicit_rowid.is_some() {
-                    match self.db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
-                        Ok(Some(_)) => {
+                    match self.direct_insert_probe(&mut d, txn, table_tree, &rowid8) {
+                        Ok(true) => {
                             if txn.tracks_reads() {
                                 let _ = self.db.v.keep_point(txn, table_tree, &rowid8);
                             }
@@ -6769,7 +6828,7 @@ impl Switch {
                                 rollback_whole_txn: false,
                             });
                         }
-                        Ok(None) => {
+                        Ok(false) => {
                             if txn.tracks_reads() {
                                 if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
                                     early = Some(SimpleWriteStep::Error {
@@ -6842,7 +6901,53 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write(step_result, &prep, opts.in_txn, opts.async_durable)
+        self.finalize_simple_write(step_result, prep, opts.in_txn, opts.async_durable)
+    }
+
+    /// [`VersionedCursor`]'s `ensure_unsealed_visible_if_fresh` for a direct write: an autocommit
+    /// blind write that has neither read nor written moves its snapshot to every commit published
+    /// now, the open epoch's sealed first, so what it reads next shows them (`AC-NS.2.1`).
+    fn renew_unsealed_if_fresh(&self, txn: &mut Txn) -> Result<()> {
+        let clock = &self.db.v.clock;
+        if txn.takes_unsealed_renewal()
+            && (clock.has_unsealed_epoch() || clock.published() > txn.snapshot().start)
+        {
+            clock.renew(txn)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `key` is in `tree` as `txn` sees it: a direct insert's uniqueness probe. A blind
+    /// write's probe that meets a commit newer than its unsealed snapshot renews into the epoch
+    /// and probes again, as [`VersionedCursor`]'s `seek_rowid_exact` does, so a same-key insert
+    /// committed in the epoch is a unique violation, never a write-write conflict (`AC-NS.2.1`).
+    fn direct_insert_probe(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8; 8],
+    ) -> Result<bool> {
+        if txn.takes_unsealed_renewal() {
+            let snap = txn.snapshot();
+            let ctx = GetIntoCtx {
+                pool: &self.db.v.pool,
+                clock: &self.db.v.clock,
+                snap: &snap,
+                check_unsealed: true,
+            };
+            let mut row = Vec::new();
+            match self
+                .db
+                .v
+                .with_tree_at(tree, &snap, |vt| vt.get_into_checked(ctx, d, key, &mut row))?
+            {
+                GetIntoState::Found => return Ok(true),
+                GetIntoState::Absent => return Ok(false),
+                GetIntoState::NewerCommitted => self.db.v.clock.renew(txn)?,
+            }
+        }
+        Ok(self.db.get(d, &txn.snapshot(), tree, key)?.is_some())
     }
 
     fn largest_committed_rowid_for_seed(
@@ -6871,24 +6976,24 @@ impl Switch {
     fn finalize_simple_write(
         &self,
         step: SimpleWriteStep,
-        prep: &PreparedDirectWrite,
+        prep: PreparedDirectWrite,
         in_txn: bool,
         async_durable: bool,
     ) -> Result<DirectWriteOutcome> {
         match step {
             SimpleWriteStep::Fallback => {
-                self.rollback_direct_write_for_fallback(prep)?;
+                self.rollback_direct_write_for_fallback(&prep)?;
                 Ok(DirectWriteOutcome::Fallback)
             }
             SimpleWriteStep::Done(changes, last_insert_rowid) => {
-                self.finish_direct_write(in_txn, async_durable, changes, last_insert_rowid)
+                self.finish_direct_write(prep, in_txn, async_durable, changes, last_insert_rowid)
             }
             SimpleWriteStep::Error {
                 err,
                 rollback_whole_txn,
             } => {
                 self.rollback_direct_write_after_error(
-                    prep,
+                    &prep,
                     in_txn,
                     rollback_whole_txn,
                     "finalize_simple_write",
@@ -9212,6 +9317,142 @@ mod tests {
         assert_eq!(owed.finish().unwrap(), Some(snap));
     }
 
+    /// BUG-CP25-1a (`AC-NS.2.1`): an autocommit `DirectPlan::PointInsert` is a blind write. Do:
+    /// `a` inserts key 10 at deferred sync, its commit left in the open epoch; `b` inserts key 11
+    /// through its direct plan, then key 10. Expect `b`'s disjoint insert to seal nothing
+    /// (`published` unmoved: no exclusive publish gate on the hot path), and its duplicate, whose
+    /// probe meets `a`'s commit and renews into the epoch, refused `UNIQUE` with `a`'s row kept.
+    #[test]
+    fn cp25_1a_a_direct_insert_seals_nothing_until_its_probe_meets_a_newer_commit() {
+        use std::num::NonZeroUsize;
+        let (c, _storage) = connections_on_three_durable_rows(2);
+        let (a, b) = (&c[0], &c[1]);
+        for conn in [a, b] {
+            conn.set_versioned_deferred_sync(true);
+            conn.prepare("SELECT COUNT(*) FROM sqlite_schema")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+        }
+        let mut ins_b = b.prepare("INSERT INTO t VALUES (?1, ?2)").unwrap();
+        let mut insert = |k: i64, v: &str| {
+            ins_b.reset().unwrap();
+            ins_b
+                .bind_at(NonZeroUsize::new(1).unwrap(), crate::Value::from_i64(k))
+                .unwrap();
+            ins_b
+                .bind_at(
+                    NonZeroUsize::new(2).unwrap(),
+                    crate::Value::build_text(v.to_owned()),
+                )
+                .unwrap();
+            let before = ins_b.metrics().insn_executed;
+            let res = ins_b.run_collect_rows().map(|_| ());
+            (ins_b.metrics().insn_executed - before, res)
+        };
+        a.execute("INSERT INTO t VALUES (10, 'a')").unwrap();
+        let clock = &b.versioned.as_ref().unwrap().db.v.clock;
+        let a_ts = a.last_versioned_commit_ts();
+        let published = clock.published();
+        assert!(
+            published < a_ts,
+            "non-vacuity: a's commit {a_ts} is in the open epoch, past {published}"
+        );
+
+        let (insns, res) = insert(11, "b");
+        res.unwrap();
+        assert_eq!(insns, 0, "b's insert runs its direct plan");
+        assert_eq!(
+            clock.published(),
+            published,
+            "a disjoint blind insert seals nothing"
+        );
+
+        let (insns, res) = insert(10, "b");
+        assert!(
+            matches!(&res, Err(LimboError::Constraint(msg)) if msg.contains("UNIQUE")),
+            "the duplicate is a unique violation: {res:?}"
+        );
+        assert_eq!(insns, 0, "the direct plan refuses the duplicate");
+        assert!(
+            clock.published() >= a_ts,
+            "the duplicate's probe renewed into the epoch"
+        );
+        let rows = b
+            .prepare("SELECT id, v FROM t WHERE id >= 10 ORDER BY id")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    crate::Value::from_i64(10),
+                    crate::Value::build_text("a".to_owned())
+                ],
+                vec![
+                    crate::Value::from_i64(11),
+                    crate::Value::build_text("b".to_owned())
+                ],
+            ]
+        );
+    }
+
+    /// BUG-CP25-3b(a) (T-T1.3.1, `AC-T1.1.1`): at deferred sync a READ COMMITTED transaction's
+    /// statements read durable commits while the connection has no undurable read floor, so no
+    /// answer waits on a flush of another session's unacknowledged commit. Do: `w` commits row 2
+    /// at deferred sync, unsynced; `r`, READ COMMITTED at deferred sync, runs BEGIN, a read of row
+    /// 2, an update and a read of row 3, COMMIT; then, owing that commit, BEGIN and a read of row 2.
+    /// Expect the first reads to show durable row 2 and r's own row 3 and depend on nothing past
+    /// `durable_published`; COMMIT to depend on its own commit; and the read past r's owed commit
+    /// to show w's row and depend on it.
+    #[test]
+    fn cp25_3b_deferred_read_committed_statements_read_durable_until_they_depend() {
+        let (c, storage) = connections_on_three_durable_rows(2);
+        let (w, r) = (&c[0], &c[1]);
+        w.set_versioned_deferred_sync(true);
+        r.set_versioned_deferred_sync(true);
+        r.set_isolation(super::Level::ReadCommitted);
+        w.execute("UPDATE t SET v = 'w' WHERE id = 2").unwrap();
+        let other = w.last_versioned_commit_ts();
+        assert!(
+            storage.durable_published() < other,
+            "non-vacuity: w's commit is unsynced"
+        );
+        let read = |sql: &str| {
+            r.renew_snapshot().unwrap();
+            r.prepare(sql).unwrap().run_collect_rows().unwrap()
+        };
+        let one = |v: &str| vec![vec![crate::Value::build_text(v.to_owned())]];
+        let waits =
+            || r.last_dependency_ts().max(r.last_read_snapshot_ts()) > storage.durable_published();
+
+        r.execute("BEGIN").unwrap();
+        assert_eq!(read("SELECT v FROM t WHERE id = 2"), one("b"));
+        assert!(!waits(), "a clean read waits on no flush");
+        r.renew_snapshot().unwrap();
+        r.execute("UPDATE t SET v = 'r' WHERE id = 3").unwrap();
+        assert_eq!(read("SELECT v FROM t WHERE id = 3"), one("r"));
+        assert!(
+            !waits(),
+            "reading its own uncommitted write waits on no flush"
+        );
+        r.execute("COMMIT").unwrap();
+        let own = r.last_versioned_commit_ts();
+        assert!(
+            own > storage.durable_published() && r.last_dependency_ts() >= own,
+            "COMMIT's answer waits for its own commit"
+        );
+
+        r.execute("BEGIN").unwrap();
+        assert_eq!(read("SELECT v FROM t WHERE id = 2"), one("w"));
+        assert!(
+            r.last_dependency_ts() >= other,
+            "a read past its own owed commit shows w's commit and waits for it"
+        );
+        r.execute("COMMIT").unwrap();
+    }
+
     /// T-T1.3.1 (REV-W2-0-PREP-P1 P0 #2, Fekete et al. read-only anomaly): T3 sets x = 1 at
     /// deferred sync; R, owing a deferred commit of its own, reads x and y in an SSI read burst past
     /// `durable_published`; then T2 at `FULL` runs `BEGIN; SELECT x; UPDATE y; COMMIT`. Expect
@@ -10294,7 +10535,7 @@ mod tests {
 
         // Case 1 (autocommit): returns Fallback and rolls back cleanly.
         let prep = sw
-            .begin_direct_write_txn(plan.schema_cookie, false)
+            .begin_direct_write_txn(plan.schema_cookie, super::Opening::Autocommit)
             .unwrap()
             .expect("autocommit prep");
         let step = {
@@ -10342,7 +10583,7 @@ mod tests {
             .expect("row 1 re-registered");
         conn.execute("BEGIN").unwrap();
         let prep2 = sw
-            .begin_direct_write_txn(plan.schema_cookie, true)
+            .begin_direct_write_txn(plan.schema_cookie, super::Opening::InTransaction)
             .unwrap()
             .expect("explicit txn prep");
         assert!(sw.db.quiesce_escrow_row(&mut d, tree, &key1).unwrap());

@@ -1411,7 +1411,7 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        let is_postgres = conn.dialect().name() == "postgres";
+        let is_postgres = plan.is_postgres;
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let needs_begin_read = match tx_mode {
@@ -1556,7 +1556,7 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        let is_postgres = conn.dialect().name() == "postgres";
+        let is_postgres = plan.is_postgres;
         let route = plan.route;
         let schema_cookie = plan.schema_cookie;
         let start_reg = plan.start_reg;
