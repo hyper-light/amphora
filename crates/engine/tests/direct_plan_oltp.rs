@@ -2123,3 +2123,311 @@ fn cp25_s5_partial_index_scan_never_drops_where_predicate_direct_vs_vdbe() {
         );
     }
 }
+
+/// REV-CP25-FIX-1-S5 P3 (`AC-NS.2.1`): SQLite's `NOT INDEXED` forbids secondary-index seeks
+/// (including unique secondary indexes) while still permitting `INTEGER PRIMARY KEY` / rowid
+/// lookups (`https://www.sqlite.org/lang_indexedby.html`). Do: `ANALYZE` a small table with
+/// `id INTEGER PRIMARY KEY` and `UNIQUE INDEX by_n ON t(n)`, then execute `SELECT`, `UPDATE`,
+/// and `DELETE` with `NOT INDEXED` on `n = ...` and `SELECT ... NOT INDEXED WHERE id = ...`.
+/// Expect `btree_index_seeks == 0` and exact VDBE oracle parity on every `NOT INDEXED` secondary
+/// lookup, while `NOT INDEXED WHERE id = 2` keeps its direct rowid lookup (0 VDBE instructions)
+/// and unhinted `SELECT ... WHERE n = 20` keeps its direct unique-index lookup.
+#[test]
+fn cp25_s6_not_indexed_forbids_secondary_index_seek_and_keeps_rowid_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = Dialect::Sqlite.open(&dir);
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INT NOT NULL, tag TEXT) STRICT")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 10, 'first'), (2, 20, 'second')")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX by_n ON t(n)").unwrap();
+    conn.execute("ANALYZE").unwrap();
+    warm_cookie(&conn, "t");
+
+    // Non-vacuity: without `NOT INDEXED`, the analyzed small table plans `SCAN t` and still
+    // promotes `WHERE n = 20` to the direct `UniqueIntIndex` route.
+    let unhinted_sql = "SELECT tag FROM t WHERE n = 20";
+    let unhinted_plan = query_all_debug(&conn, &format!("EXPLAIN QUERY PLAN {unhinted_sql}"));
+    assert!(
+        unhinted_plan
+            .iter()
+            .flatten()
+            .any(|step| step.contains("SCAN t")),
+        "non-vacuity: expected analyzed small table to plan SCAN t, got {unhinted_plan:?}"
+    );
+    {
+        let mut stmt = conn.prepare(unhinted_sql).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        let m = stmt.metrics();
+        assert_eq!(rows, vec![vec![Value::from_text("second".to_string())]]);
+        assert_eq!(m.insn_executed, 0, "unhinted lookup keeps direct route");
+        assert_eq!(
+            m.btree_index_seeks, 1,
+            "unhinted lookup uses unique secondary index"
+        );
+    }
+
+    // `NOT INDEXED` on unique secondary index `n`: 0 index seeks and exact VDBE parity (hit + miss).
+    for (sql, expected_rows) in [
+        (
+            "SELECT tag FROM t NOT INDEXED WHERE n = 20",
+            vec![vec![Value::from_text("second".to_string())]],
+        ),
+        ("SELECT tag FROM t NOT INDEXED WHERE n = 999", vec![]),
+    ] {
+        let plan = query_all_debug(&conn, &format!("EXPLAIN QUERY PLAN {sql}"));
+        assert!(
+            plan.iter().flatten().any(|step| step.contains("SCAN t")),
+            "expected SCAN t for `{sql}`, got {plan:?}"
+        );
+        let mut direct_stmt = conn.prepare(sql).unwrap();
+        let direct_rows = direct_stmt.run_collect_rows().unwrap();
+        let direct_m = direct_stmt.metrics();
+
+        let (vdbe_rows, vdbe_index_seeks) = {
+            let _vdbe = ForceVdbeGuard::new(&conn);
+            let mut vdbe_stmt = conn.prepare(sql).unwrap();
+            let rows = vdbe_stmt.run_collect_rows().unwrap();
+            (rows, vdbe_stmt.metrics().btree_index_seeks)
+        };
+        assert_eq!(direct_rows, expected_rows, "`{sql}` rows");
+        assert_eq!(direct_rows, vdbe_rows, "`{sql}` direct vs VDBE parity");
+        assert_eq!(vdbe_index_seeks, 0, "`{sql}` VDBE oracle index seeks");
+        assert_eq!(
+            direct_m.btree_index_seeks, 0,
+            "`{sql}` must not seek unique secondary index `by_n` under NOT INDEXED"
+        );
+    }
+
+    // `NOT INDEXED` still permits `INTEGER PRIMARY KEY` / rowid direct point lookups.
+    let rowid_sql = "SELECT tag FROM t NOT INDEXED WHERE id = 2";
+    {
+        let mut direct_stmt = conn.prepare(rowid_sql).unwrap();
+        let direct_rows = direct_stmt.run_collect_rows().unwrap();
+        let direct_m = direct_stmt.metrics();
+        let vdbe_rows = {
+            let _vdbe = ForceVdbeGuard::new(&conn);
+            conn.prepare(rowid_sql).unwrap().run_collect_rows().unwrap()
+        };
+        assert_eq!(
+            direct_rows,
+            vec![vec![Value::from_text("second".to_string())]]
+        );
+        assert_eq!(direct_rows, vdbe_rows, "rowid NOT INDEXED parity");
+        assert_eq!(
+            direct_m.btree_index_seeks, 0,
+            "rowid NOT INDEXED must not touch secondary index"
+        );
+        assert_eq!(
+            direct_m.insn_executed, 0,
+            "rowid NOT INDEXED preserves direct rowid point lookup"
+        );
+        assert_eq!(
+            direct_m.btree_table_seeks, 1,
+            "rowid NOT INDEXED performs one direct table seek"
+        );
+    }
+
+    // `UPDATE ... NOT INDEXED` and `DELETE ... NOT INDEXED` on unique secondary index `n`
+    // also forbid searching via `by_n` and match the VDBE oracle (note: `DELETE` still seeks
+    // `by_n` during VDBE index maintenance to remove the deleted row's entry).
+    let mut upd = conn
+        .prepare("UPDATE t NOT INDEXED SET tag = 'updated' WHERE n = 20")
+        .unwrap();
+    let (upd_insns, upd_res) = run_dml(&mut upd);
+    upd_res.unwrap();
+    assert!(
+        upd_insns > 0 && upd.metrics().btree_index_seeks == 0,
+        "UPDATE NOT INDEXED must scan via VDBE without seeking `by_n`"
+    );
+
+    let mut del = conn
+        .prepare("DELETE FROM t NOT INDEXED WHERE n = 10")
+        .unwrap();
+    let (del_insns, del_res) = run_dml(&mut del);
+    del_res.unwrap();
+    let del_m = del.metrics();
+    assert!(
+        del_insns > 0 && del_m.fullscan_steps > 0,
+        "DELETE NOT INDEXED must scan `t` via VDBE rather than seeking `by_n`"
+    );
+
+    let direct_final = query_all_debug(&conn, "SELECT id, n, tag FROM t ORDER BY id");
+    let (expected_final, oracle_del_index_seeks) = {
+        let dir2 = tempfile::tempdir().unwrap();
+        let (_db2, oracle) = Dialect::Sqlite.open(&dir2);
+        let _vdbe = ForceVdbeGuard::new(&oracle);
+        oracle
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INT NOT NULL, tag TEXT) STRICT")
+            .unwrap();
+        oracle
+            .execute("INSERT INTO t VALUES (1, 10, 'first'), (2, 20, 'second')")
+            .unwrap();
+        oracle.execute("CREATE UNIQUE INDEX by_n ON t(n)").unwrap();
+        oracle.execute("ANALYZE").unwrap();
+        oracle
+            .execute("UPDATE t NOT INDEXED SET tag = 'updated' WHERE n = 20")
+            .unwrap();
+        let mut oracle_del = oracle
+            .prepare("DELETE FROM t NOT INDEXED WHERE n = 10")
+            .unwrap();
+        let (_, oracle_del_res) = run_dml(&mut oracle_del);
+        oracle_del_res.unwrap();
+        let oracle_seeks = oracle_del.metrics().btree_index_seeks;
+        (
+            query_all_debug(&oracle, "SELECT id, n, tag FROM t ORDER BY id"),
+            oracle_seeks,
+        )
+    };
+    assert_eq!(
+        del_m.btree_index_seeks, oracle_del_index_seeks,
+        "DELETE NOT INDEXED index seeks must match VDBE oracle (IdxDelete maintenance only)"
+    );
+    assert_eq!(
+        direct_final, expected_final,
+        "UPDATE/DELETE NOT INDEXED final rows must match VDBE oracle"
+    );
+}
+
+/// REV-CP25-FIX-1-S5 P2 (`AC-NS.2.1`, `CP-T1.12`): `try_build_insert_direct_plan` must require
+/// `only.is_public()` before taking `DirectPlan::PointInsert` on a table with a `UniqueIntBe8`
+/// index. Do: stage `CREATE UNIQUE INDEX by_n ON t(n)` in `DeleteOnly` and `WriteOnly`, then
+/// insert duplicate indexed values `(3, 50, 'alpha')` and `(4, 50, 'bravo')` under both direct
+/// and forced-VDBE paths; also verify a `Public` unique index still uses `DirectPlan::PointInsert`
+/// (0 VDBE instructions). Expect `DeleteOnly` to accept both rows (matching VDBE), `WriteOnly` to
+/// fall through to VDBE and reject the duplicate with `SQLITE:UNIQUE`, and `Public` to execute
+/// directly with 0 VDBE instructions.
+#[test]
+fn cp25_s6_staged_online_unique_index_insert_falls_back_to_vdbe() {
+    use amphora_engine::schema::IndexState;
+
+    let setup_staged = |state: IndexState| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("staged_{state:?}.db"));
+        {
+            let (_db, conn) = Dialect::Sqlite.open_at(&path);
+            conn.execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n INT NOT NULL, tag TEXT) STRICT",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 10, 'first'), (2, 20, 'second')")
+                .unwrap();
+            if let Some(stored) = state.stored() {
+                conn.execute(
+                    "CREATE TABLE __amphora_index_states (name TEXT PRIMARY KEY, state INTEGER NOT NULL)",
+                )
+                .unwrap();
+                conn.execute(format!(
+                    "INSERT INTO __amphora_index_states VALUES ('by_n', {stored})"
+                ))
+                .unwrap();
+            }
+        }
+        let (db, conn) = Dialect::Sqlite.open_at(&path);
+        conn.execute("CREATE UNIQUE INDEX by_n ON t(n)").unwrap();
+        warm_cookie(&conn, "t");
+        let schema = conn.current_schema();
+        let idx = schema.get_index("t", "by_n").unwrap();
+        assert_eq!(idx.state, state, "non-vacuity: staged index state");
+        assert!(
+            schema.index_is_unique_int_be8(idx),
+            "non-vacuity: by_n is a UniqueIntBe8 index"
+        );
+        (dir, db, conn)
+    };
+
+    // 1. DeleteOnly: both duplicate inserts succeed on direct and VDBE oracle alike.
+    let mut delete_only_states = Vec::new();
+    for force_vm in [false, true] {
+        let (_dir, _db, conn) = setup_staged(IndexState::DeleteOnly);
+        let _guard = force_vm.then(|| ForceVdbeGuard::new(&conn));
+
+        let mut ins1 = conn
+            .prepare("INSERT INTO t VALUES (3, 50, 'alpha')")
+            .unwrap();
+        let (insns1, r1) = run_dml(&mut ins1);
+        r1.unwrap();
+
+        let mut ins2 = conn
+            .prepare("INSERT INTO t VALUES (4, 50, 'bravo')")
+            .unwrap();
+        let (insns2, r2) = run_dml(&mut ins2);
+        assert!(
+            r2.is_ok(),
+            "force_vm={force_vm}: DeleteOnly index must not reject duplicate key: {r2:?}"
+        );
+        assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM t WHERE n = 50"), 2);
+        assert!(
+            insns1 > 0 && insns2 > 0,
+            "force_vm={force_vm}: DeleteOnly inserts must run on VDBE (insns=({insns1}, {insns2}))"
+        );
+        delete_only_states.push(query_all_debug(
+            &conn,
+            "SELECT id, n, tag FROM t ORDER BY id",
+        ));
+    }
+    assert_eq!(
+        delete_only_states[0], delete_only_states[1],
+        "DeleteOnly direct vs VDBE oracle parity"
+    );
+
+    // 2. WriteOnly: falls through to VDBE, enforces uniqueness on new keys, keeps preexisting rows.
+    let mut write_only_states = Vec::new();
+    for force_vm in [false, true] {
+        let (_dir, _db, conn) = setup_staged(IndexState::WriteOnly);
+        let _guard = force_vm.then(|| ForceVdbeGuard::new(&conn));
+
+        let mut ins1 = conn
+            .prepare("INSERT INTO t VALUES (3, 50, 'alpha')")
+            .unwrap();
+        let (insns1, r1) = run_dml(&mut ins1);
+        r1.unwrap();
+        assert!(
+            insns1 > 0,
+            "force_vm={force_vm}: WriteOnly insert must fall through to VDBE"
+        );
+
+        let mut ins2 = conn
+            .prepare("INSERT INTO t VALUES (4, 50, 'bravo')")
+            .unwrap();
+        let (insns2, r2) = run_dml(&mut ins2);
+        let err = r2.expect_err("WriteOnly index enforces uniqueness on newly inserted keys");
+        assert_eq!(error_tag(&err), "SQLITE:UNIQUE");
+        assert!(
+            insns2 > 0,
+            "force_vm={force_vm}: WriteOnly duplicate insert must run on VDBE"
+        );
+        write_only_states.push(query_all_debug(
+            &conn,
+            "SELECT id, n, tag FROM t ORDER BY id",
+        ));
+    }
+    assert_eq!(
+        write_only_states[0], write_only_states[1],
+        "WriteOnly direct vs VDBE oracle parity"
+    );
+
+    // 3. Public: non-vacuity check that a public UniqueIntBe8 index still takes DirectPlan::PointInsert.
+    {
+        let (_dir, _db, conn) = setup_staged(IndexState::Public);
+        let mut ins1 = conn
+            .prepare("INSERT INTO t VALUES (3, 50, 'alpha')")
+            .unwrap();
+        let (insns1, r1) = run_dml(&mut ins1);
+        r1.unwrap();
+        assert_eq!(
+            insns1, 0,
+            "Public UniqueIntBe8 index keeps 0-VDBE DirectPlan::PointInsert"
+        );
+        let mut ins2 = conn
+            .prepare("INSERT INTO t VALUES (4, 50, 'bravo')")
+            .unwrap();
+        let (insns2, r2) = run_dml(&mut ins2);
+        let err = r2.expect_err("Public UniqueIntBe8 index enforces uniqueness directly");
+        assert_eq!(error_tag(&err), "SQLITE:UNIQUE");
+        assert_eq!(
+            insns2, 0,
+            "Public UniqueIntBe8 duplicate refusal stays on DirectPlan::PointInsert"
+        );
+    }
+}

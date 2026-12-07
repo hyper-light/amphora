@@ -23,8 +23,8 @@ use crate::storage::versioned::escrow_bamboo::{
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::sanitize_string;
 use crate::translate::plan::{
-    DeletePlan, Distinctness, IterationDirection, Operation, QueryDestination, Scan, Search,
-    SeekDef, SeekKeyComponent, SelectPlan, UpdatePlan, WhereTerm,
+    DeletePlan, Distinctness, IterationDirection, JoinedTable, Operation, QueryDestination, Scan,
+    Search, SeekDef, SeekKeyComponent, SelectPlan, UpdatePlan, WhereTerm,
 };
 use crate::translate::trigger_exec::has_triggers_including_temp;
 use crate::types::{SeekOp, ValueIterator, ValueType};
@@ -1137,22 +1137,24 @@ fn unique_int_point_route(
 }
 
 /// Resolves a single-table point lookup route (`Rowid` or `UniqueIntIndex`) from an optimized
-/// [`Operation`] over table `table` and its WHERE terms. A seek's key term is consumed; a full
-/// table scan is the same point read when exactly one unconsumed term is `key = int_operand` on
-/// the rowid or on a `UniqueIntBe8` index's column, as on a table `ANALYZE` measured a page or
-/// two (`sqlite_stat1`), where the cost model picks the scan over the seek it equals.
+/// [`JoinedTable`] and its WHERE terms. A seek's key term is consumed; a full table scan is the
+/// same point read when exactly one unconsumed term is `key = int_operand` on the rowid or on a
+/// `UniqueIntBe8` index's column, as on a table `ANALYZE` measured a page or two (`sqlite_stat1`),
+/// where the cost model picks the scan over the seek it equals. Under `NOT INDEXED`, secondary
+/// indexes are forbidden while `rowid` / `INTEGER PRIMARY KEY` lookups remain permitted
+/// (<https://www.sqlite.org/lang_indexedby.html>).
 fn extract_point_route(
     bt: &BTreeTable,
-    op: &Operation,
-    table: TableInternalId,
+    joined: &JoinedTable,
     where_clause: &[WhereTerm],
     resolver: &Resolver,
 ) -> Option<PointRoute> {
     if !bt.has_rowid || bt.root_page <= 0 {
         return None;
     }
+    let not_indexed = matches!(joined.indexed, Some(ast::Indexed::NotIndexed));
     let unconsumed = where_clause.iter().filter(|term| !term.consumed).count();
-    match op {
+    match &joined.op {
         Operation::Search(Search::RowidEq { cmp_expr }) => Some(rowid_point_route(
             bt,
             extract_int_operand(cmp_expr)?,
@@ -1161,7 +1163,11 @@ fn extract_point_route(
         Operation::Search(Search::Seek {
             index: Some(idx),
             seek_def,
-        }) if idx.is_public() && bt.index_is_unique_int_be8(idx) && idx.root_page > 0 => {
+        }) if !not_indexed
+            && idx.is_public()
+            && bt.index_is_unique_int_be8(idx)
+            && idx.root_page > 0 =>
+        {
             let key = extract_unique_int_seek_key(seek_def)?;
             let idx_col_pos = idx.columns.first()?.pos_in_table;
             Some(unique_int_point_route(
@@ -1179,15 +1185,19 @@ fn extract_point_route(
                 let Expr::Binary(lhs, Operator::Equals, rhs) = peel_parens(&term.expr) else {
                     continue;
                 };
-                let Some((column, key)) = key_column(lhs, table)
+                let Some((column, key)) = key_column(lhs, joined.internal_id)
                     .zip(extract_int_operand(rhs))
-                    .or_else(|| key_column(rhs, table).zip(extract_int_operand(lhs)))
+                    .or_else(|| key_column(rhs, joined.internal_id).zip(extract_int_operand(lhs)))
                 else {
                     continue;
                 };
                 let point = match column {
-                    KeyColumn::Rowid => rowid_point_route(bt, key, residual),
-                    KeyColumn::Column(pos) => {
+                    KeyColumn::Rowid
+                        if !matches!(joined.indexed, Some(ast::Indexed::IndexedBy(_))) =>
+                    {
+                        rowid_point_route(bt, key, residual)
+                    }
+                    KeyColumn::Column(pos) if joined.indexed.is_none() => {
                         let Some(index_root) = resolver.with_schema(MAIN_DB_ID, |s| {
                             s.get_indices(&bt.name)
                                 .find(|idx| {
@@ -1205,6 +1215,7 @@ fn extract_point_route(
                         };
                         unique_int_point_route(bt, index_root, pos, key, residual)
                     }
+                    KeyColumn::Rowid | KeyColumn::Column(_) => continue,
                 };
                 if pinned.replace(point).is_some() {
                     return None;
@@ -1299,13 +1310,7 @@ pub(crate) fn try_build_point_select_plan(
         idx_col_pos,
         residual,
         ..
-    } = extract_point_route(
-        &bt,
-        &joined.op,
-        joined.internal_id,
-        &select.where_clause,
-        resolver,
-    )?;
+    } = extract_point_route(&bt, joined, &select.where_clause, resolver)?;
     if residual != 0 {
         return None;
     }
@@ -1598,13 +1603,7 @@ pub(crate) fn try_build_update_direct_plan(
         idx_col_pos,
         pk_name: pk_col_name_opt,
         residual,
-    } = extract_point_route(
-        &bt,
-        &target.op,
-        target.internal_id,
-        &update.where_clause,
-        resolver,
-    )?;
+    } = extract_point_route(&bt, target, &update.where_clause, resolver)?;
     if !table_indexes_match_route(&bt, route, resolver) {
         return None;
     }
@@ -1767,13 +1766,7 @@ pub(crate) fn try_build_delete_direct_plan(
         key,
         residual,
         ..
-    } = extract_point_route(
-        &bt,
-        &joined.op,
-        joined.internal_id,
-        &delete.where_clause,
-        resolver,
-    )?;
+    } = extract_point_route(&bt, joined, &delete.where_clause, resolver)?;
     if residual != 0 || !table_indexes_match_route(&bt, route, resolver) {
         return None;
     }
@@ -1842,12 +1835,12 @@ pub(crate) fn try_build_insert_direct_plan(
             PrimaryKeyLayout::Postgres | PrimaryKeyLayout::PostgresLegacy
         );
 
-    // Allow either 0 indexes (no PK or rowid-alias PK) or exactly 1 `UniqueIntBe8` PK index.
+    // Allow either 0 indexes (no PK or rowid-alias PK) or exactly 1 public `UniqueIntBe8` PK index.
     let indices: Vec<_> =
         resolver.with_schema(MAIN_DB_ID, |s| s.get_indices(&bt.name).cloned().collect());
     let unique_int_pk = match indices.as_slice() {
         [] => None,
-        [only] if bt.index_is_unique_int_be8(only) && only.root_page > 0 => {
+        [only] if only.is_public() && bt.index_is_unique_int_be8(only) && only.root_page > 0 => {
             let logical_pk = only.columns.first()?.pos_in_table;
             let pk_col = bt.columns().get(logical_pk)?;
             Some(UniqueIntPkMeta {
