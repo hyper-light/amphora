@@ -62,6 +62,8 @@ use sha2::Sha256;
 use crate::database::{
     AnswerMax, Database, VersionedDirState, probe_versioned_dir, versioned_dir_of,
 };
+#[cfg(feature = "cli")]
+use crate::database::{VersionedPathProbe, probe_versioned_paths, resolved_path};
 use crate::descriptors::Held as HeldDescriptor;
 use crate::lifecycle::{
     InFlightGuard, Lifecycle, Refused, ShutdownReport, graceful_shutdown, run_signal_loop,
@@ -5397,11 +5399,30 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     };
     let db_path = Path::new(db_arg);
     let archive_path = Path::new(archive_arg);
-    let versioned_dir = versioned_dir_of(db_path);
-    if versioned_dir_present(&versioned_dir)? {
-        let mut out = pg_backup::backup(db_path, &versioned_dir, archive_path)?;
-        append_sibling_pg_notice(&mut out, db_path);
-        return Ok(out);
+    let resolved = resolved_path(db_path)
+        .with_context(|| format!("resolving database path {}", db_path.display()))?;
+    match probe_versioned_paths(&resolved, db_path) {
+        VersionedPathProbe::Present {
+            db_path: target_db,
+            versioned_dir,
+        } => {
+            let mut out = pg_backup::backup(&target_db, &versioned_dir, archive_path)?;
+            append_sibling_pg_notice(&mut out, &target_db);
+            return Ok(out);
+        }
+        VersionedPathProbe::DanglingSymlink { versioned_dir } => {
+            bail!(
+                "versioned storage {} is a dangling symlink",
+                versioned_dir.display()
+            );
+        }
+        VersionedPathProbe::Error { versioned_dir, err } => {
+            return Err(anyhow::Error::new(err).context(format!(
+                "checking versioned storage {}",
+                versioned_dir.display()
+            )));
+        }
+        VersionedPathProbe::Absent => {}
     }
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
@@ -5450,7 +5471,7 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         "backup complete: archive={} through_second={second}\n",
         archive_path.display()
     );
-    append_sibling_pg_notice(&mut out, db_path);
+    append_sibling_pg_notice(&mut out, &resolved);
     Ok(out)
 }
 
@@ -5935,6 +5956,140 @@ mod control_tests {
         assert!(
             !archive.exists(),
             "failed cli_backup under EACCES must not create archive directory"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R5: `cli_backup` through a symlink alias probes both canonical and raw
+    /// `<path>-versioned` paths, routing healthy aliases to Versioned backup and failing closed
+    /// without mutating disk or creating an archive on `EACCES` or a dangling `-versioned` link.
+    #[cfg(all(feature = "cli", unix))]
+    #[test]
+    fn cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        let far = Instant::now() + Duration::from_secs(60);
+        {
+            let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
+            exec_on(
+                &db,
+                "CREATE TABLE catalog (id INTEGER PRIMARY KEY); INSERT INTO catalog VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        let alias_db = data.join("current.db");
+        symlink("state.db", &alias_db).unwrap();
+
+        let healthy_archive = dir.path().join("healthy-archive");
+        let out = cli_backup(&[
+            alias_db.to_string_lossy().into_owned(),
+            healthy_archive.to_string_lossy().into_owned(),
+        ])
+        .expect("cli_backup through healthy symlink alias must use Versioned backup");
+        assert!(
+            out.contains("backup complete: kind=versioned-pg"),
+            "expected versioned backup summary, got: {out:?}"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "healthy symlink alias backup must not create a Store WAL sidecar"
+        );
+
+        let restored_db = dir.path().join("restored.db");
+        cli_restore(&[
+            healthy_archive.to_string_lossy().into_owned(),
+            restored_db.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let restored = SqliteVersionedDb::open(&restored_db, crate::memory::process()).unwrap();
+        assert_eq!(
+            count_on(&restored, "SELECT id FROM catalog", far).unwrap(),
+            17
+        );
+        drop(restored);
+
+        // Dangling raw `<alias>-versioned` fails closed even while canonical `-versioned` is healthy.
+        let alias_marker = versioned_dir_of(&alias_db);
+        symlink(dir.path().join("missing-target"), &alias_marker).unwrap();
+        let dangling_archive = dir.path().join("dangling-archive");
+        assert!(
+            cli_backup(&[
+                alias_db.to_string_lossy().into_owned(),
+                dangling_archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup must fail closed when raw <alias>-versioned is a dangling symlink"
+        );
+        assert!(
+            !dangling_archive.exists(),
+            "dangling raw marker must not create an archive directory"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "dangling raw marker must not create a Store WAL sidecar"
+        );
+        std::fs::remove_file(&alias_marker).unwrap();
+
+        // EACCES on canonical `state.db-versioned` fails closed through the symlink alias.
+        let volume = dir.path().join("volume");
+        std::fs::create_dir_all(&volume).unwrap();
+        let state_marker = versioned_dir_of(&state_db);
+        let payload = volume.join("payload");
+        std::fs::rename(&state_marker, &payload).unwrap();
+        symlink(&payload, &state_marker).unwrap();
+
+        let _restore = RestoreMode(volume.clone(), 0o700);
+        std::fs::set_permissions(&volume, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state_marker).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "test fixture requires non-root EACCES enforcement"
+        );
+
+        let snapshot_dir =
+            |dir_path: &Path| -> std::collections::BTreeMap<std::ffi::OsString, u64> {
+                std::fs::read_dir(dir_path)
+                    .unwrap()
+                    .map(|entry| {
+                        let entry = entry.unwrap();
+                        let len = std::fs::symlink_metadata(entry.path()).unwrap().len();
+                        (entry.file_name(), len)
+                    })
+                    .collect()
+            };
+        let before_eacces = snapshot_dir(&data);
+        let offline_archive = dir.path().join("offline-archive");
+        assert!(
+            cli_backup(&[
+                alias_db.to_string_lossy().into_owned(),
+                offline_archive.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "cli_backup through symlink alias must fail closed on canonical EACCES"
+        );
+        assert!(
+            !offline_archive.exists(),
+            "failed cli_backup under EACCES must not create archive directory"
+        );
+        assert!(
+            !data.join("current.db-wal").exists(),
+            "failed cli_backup under EACCES must not create alias WAL sidecar"
+        );
+        assert_eq!(
+            snapshot_dir(&data),
+            before_eacces,
+            "failed cli_backup under EACCES must not mutate source directory"
         );
     }
 }

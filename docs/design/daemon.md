@@ -72,7 +72,9 @@ and the signal loop, not accept loops.
   dangling `-versioned` symlink) is present and `Refusal::Unavailable` on metadata lookup errors
   such as `EACCES`. Sibling daemon/CLI checks (`open_sqlite`, `SqliteEngine::for_folder`,
   `Embedded::open`, `cli_backup`) use the same fallible probe so metadata errors never fall back
-  to the store.
+  to the store; `cli_backup` shares the canonical-and-raw dual probe (`probe_versioned_paths`) so
+  backing up through a symlink alias routes healthy aliases to versioned backup and fails closed on
+  metadata errors or dangling `-versioned` links.
 - **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
   store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
@@ -93,6 +95,7 @@ Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
 (`crates/amphora/tests/sqlite_wire_versioned.rs`), `probe_versioned_dir_classifies_states_and_propagates_eacces`
 (`crates/amphora/src/database.rs`), and
 `sqlite_engine_for_folder_and_cli_backup_fail_closed_on_versioned_eacces`,
+`cli_backup_symlink_alias_routes_to_versioned_and_fails_closed_on_eacces`,
 `db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`,
 `db_executor_pool_survives_panicking_jobs_without_stranding_pool`, and
 `db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist`

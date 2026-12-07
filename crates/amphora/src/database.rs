@@ -857,7 +857,7 @@ fn canonical_path(path: &Path) -> Result<PathBuf, Refusal> {
 /// made: the deepest of its ancestors that exists made canonical, then the names below it. An
 /// unguarded open decides every refusal on this path before the step that needs its directory
 /// makes it (local-owner-transport.md, "Owner guards").
-fn resolved_path(path: &Path) -> Result<PathBuf, Refusal> {
+pub(crate) fn resolved_path(path: &Path) -> Result<PathBuf, Refusal> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !path.exists() {
         return Err(api::invalid("database path", "dangling symlink"));
     }
@@ -1741,6 +1741,60 @@ pub(crate) fn probe_versioned_dir(dir: &Path) -> std::io::Result<VersionedDirSta
     }
 }
 
+/// Result of probing both canonical and raw `<path>-versioned` directories for a database path.
+#[derive(Debug)]
+pub(crate) enum VersionedPathProbe {
+    Absent,
+    Present {
+        db_path: PathBuf,
+        versioned_dir: PathBuf,
+    },
+    DanglingSymlink {
+        versioned_dir: PathBuf,
+    },
+    Error {
+        versioned_dir: PathBuf,
+        err: std::io::Error,
+    },
+}
+
+/// Probes both canonical (`resolved`) and raw (`raw`) `<path>-versioned` sibling directories.
+/// Fails closed if either spelling hits a metadata lookup error or dangling symlink; otherwise
+/// returns the first present `(db_path, versioned_dir)` pair, preferring `resolved`.
+pub(crate) fn probe_versioned_paths(resolved: &Path, raw: &Path) -> VersionedPathProbe {
+    let resolved_versioned = versioned_dir_of(resolved);
+    let raw_versioned = versioned_dir_of(raw);
+    let same = raw_versioned == resolved_versioned;
+    let mut present: Option<(PathBuf, PathBuf)> = None;
+    let candidates: [(&Path, PathBuf); 2] = [(resolved, resolved_versioned), (raw, raw_versioned)];
+    for (idx, (db_path, versioned_dir)) in candidates.into_iter().enumerate() {
+        if idx == 1 && same {
+            break;
+        }
+        match probe_versioned_dir(&versioned_dir) {
+            Ok(VersionedDirState::Absent) => {}
+            Ok(VersionedDirState::Present) => {
+                if present.is_none() {
+                    present = Some((db_path.to_path_buf(), versioned_dir));
+                }
+            }
+            Ok(VersionedDirState::DanglingSymlink) => {
+                return VersionedPathProbe::DanglingSymlink { versioned_dir };
+            }
+            Err(err) => {
+                return VersionedPathProbe::Error { versioned_dir, err };
+            }
+        }
+    }
+    match present {
+        Some((db_path, versioned_dir)) => VersionedPathProbe::Present {
+            db_path,
+            versioned_dir,
+        },
+        None => VersionedPathProbe::Absent,
+    }
+}
+
 impl Database {
     fn open_owned(
         path: &Path,
@@ -1776,51 +1830,46 @@ impl Database {
             // Its parent is made by the lease, past every refusal before it.
             None => resolved_path(raw_path)?,
         };
-        let resolved_versioned = versioned_dir_of(&path);
-        let raw_versioned = versioned_dir_of(raw_path);
-        let candidates: [&Path; 2] = [resolved_versioned.as_path(), raw_versioned.as_path()];
-        for (idx, candidate) in candidates.into_iter().enumerate() {
-            if idx == 1 && raw_versioned == resolved_versioned {
-                break;
+        match probe_versioned_paths(&path, raw_path) {
+            VersionedPathProbe::Absent => {}
+            VersionedPathProbe::Present {
+                db_path,
+                versioned_dir,
+            } => {
+                let entry = if replica.is_some() {
+                    "Database::open_replicated"
+                } else {
+                    "Database::open"
+                };
+                return Err(Refusal::Invalid {
+                    what: "database storage".to_owned(),
+                    why: format!(
+                        "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
+                        db_path.display(),
+                        versioned_dir.display(),
+                    ),
+                });
             }
-            match probe_versioned_dir(candidate) {
-                Ok(VersionedDirState::Absent) => {}
-                Ok(VersionedDirState::Present) => {
-                    let entry = if replica.is_some() {
-                        "Database::open_replicated"
-                    } else {
-                        "Database::open"
-                    };
-                    return Err(Refusal::Invalid {
-                        what: "database storage".to_owned(),
-                        why: format!(
-                            "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
-                            path.display(),
-                            candidate.display(),
-                        ),
-                    });
-                }
-                Ok(VersionedDirState::DanglingSymlink) => {
-                    let entry = if replica.is_some() {
-                        "Database::open_replicated"
-                    } else {
-                        "Database::open"
-                    };
-                    return Err(Refusal::Invalid {
-                        what: "database storage".to_owned(),
-                        why: format!(
-                            "{} is a dangling symlink; {entry} refuses to open {} as legacy Store storage",
-                            candidate.display(),
-                            path.display(),
-                        ),
-                    });
-                }
-                Err(err) => {
-                    return Err(Refusal::Unavailable(format!(
-                        "checking versioned storage {}: {err}",
-                        candidate.display(),
-                    )));
-                }
+            VersionedPathProbe::DanglingSymlink { versioned_dir } => {
+                let entry = if replica.is_some() {
+                    "Database::open_replicated"
+                } else {
+                    "Database::open"
+                };
+                return Err(Refusal::Invalid {
+                    what: "database storage".to_owned(),
+                    why: format!(
+                        "{} is a dangling symlink; {entry} refuses to open {} as legacy Store storage",
+                        versioned_dir.display(),
+                        path.display(),
+                    ),
+                });
+            }
+            VersionedPathProbe::Error { versioned_dir, err } => {
+                return Err(Refusal::Unavailable(format!(
+                    "checking versioned storage {}: {err}",
+                    versioned_dir.display(),
+                )));
             }
         }
         let mut pause = None;
