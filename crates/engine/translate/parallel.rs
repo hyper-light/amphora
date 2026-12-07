@@ -60,7 +60,7 @@ pub(crate) fn emit_morsel_hook(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> crate::Result<Option<MorselHook>> {
-    let (Some(window), Some(group_order)) = (window(plan), group_order(plan)) else {
+    let (Some(window), Some(mut group_order)) = (window(plan), group_order(plan)) else {
         return Ok(None);
     };
     // A one-table scan runs a copy of its loop body in the workers (lane qs6-7), and so does a
@@ -201,6 +201,13 @@ pub(crate) fn emit_morsel_hook(
         program.emit_insn(Insn::Integer { value, dest: reg });
         reg
     });
+    if group_order.is_empty() {
+        if let Some(looped) = &looped {
+            if !looped.order_key_info.is_empty() {
+                group_order.clone_from(&looped.order_key_info);
+            }
+        }
+    }
     program.emit_insn(Insn::MorselAggregate {
         data: Box::new(MorselAggregateData {
             target_pc_serial: serial,
@@ -317,6 +324,8 @@ struct BodyPlan<'p> {
     rowid_range: (Option<i64>, Option<i64>),
     /// A one-table scan's ORDER BY (lane qs6-17); a join's is its data's `joined_rows`.
     sorted: Option<MorselRows>,
+    /// Full `KeyInfo` (sort direction + `NullsOrder`) for `ORDER BY` keys when `rows == true`.
+    order_key_info: Vec<KeyInfo>,
     /// The outputs are the result columns, returned as rows (lane qs6-8).
     rows: bool,
 }
@@ -562,7 +571,7 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
         result_map,
         agg_filters,
     } = body_outputs(plan, rows)?;
-    let sorted = scan_order(plan, joined.internal_id, table, &mut outs)?;
+    let (sorted, order_key_info) = scan_order(plan, joined.internal_id, table, &mut outs)?;
     let places = vec![BodyTable {
         id: joined.internal_id,
         table,
@@ -587,33 +596,29 @@ fn body_plan(plan: &SelectPlan) -> Option<BodyPlan<'_>> {
         agg_filters,
         rowid_range,
         sorted,
+        order_key_info,
         rows,
     })
 }
 
-/// A one-table scan's ORDER BY as its workers sort by (lane qs6-17): each key a column of the
-/// table (or its rowid) of INTEGER or TEXT affinity and BINARY collation, no NULLS FIRST or LAST
-/// named (SQLite's default, NULLs least, is the values' own order), so the workers' sort is the
-/// serial sorter's; each key's expression joins `outs` after the result columns. Under a LIMIT or
-/// OFFSET the keys must hold the rowid, which tells every row apart, so the rows cut are the serial
-/// loop's to the row. `Some(None)`: no ORDER BY; None: the serial loop's.
+/// A one-table scan's ORDER BY as its workers sort (or bound with per-worker Top-N heaps under
+/// `LIMIT`/`OFFSET`): each key a column of INTEGER, REAL, or TEXT affinity (or rowid) with BINARY
+/// collation, including explicit `NULLS FIRST` / `NULLS LAST`. Single-table forward scans break
+/// ties by ascending rowid inside the Top-N heap, matching serial VDBE exactly even when the
+/// `ORDER BY` keys do not contain the rowid.
 fn scan_order<'p>(
     plan: &'p SelectPlan,
     id: TableInternalId,
     table: &BTreeTable,
     outs: &mut Vec<&'p Expr>,
-) -> Option<Option<MorselRows>> {
+) -> Option<(Option<MorselRows>, Vec<KeyInfo>)> {
     if plan.order_by.is_empty() {
-        return Some(None);
+        return Some((None, Vec::new()));
     }
-    let alias = rowid_alias(table);
-    let mut whole = false;
     let width = outs.len();
     let mut order = Vec::new();
+    let mut key_info = Vec::new();
     for (expr, sort, nulls) in &plan.order_by {
-        if nulls.is_some() {
-            return None;
-        }
         let expr: &'p Expr = expr;
         let column = match expr {
             Expr::Column {
@@ -625,21 +630,24 @@ fn scan_order<'p>(
         let plain = match column {
             None => true,
             Some(column) => table.columns().get(column).is_some_and(|col| {
-                matches!(col.affinity(), Affinity::Integer | Affinity::Text)
-                    && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+                matches!(
+                    col.affinity(),
+                    Affinity::Integer | Affinity::Real | Affinity::Text
+                ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
             }),
         };
         if !plain {
             return None;
         }
-        whole |= column.is_none() || column == alias;
         order.push((outs.len(), matches!(sort, SortOrder::Desc)));
+        key_info.push(KeyInfo {
+            sort_order: *sort,
+            collation: CollationSeq::Binary,
+            nulls_order: *nulls,
+        });
         outs.push(expr);
     }
-    if (plan.limit.is_some() || plan.offset.is_some()) && !whole {
-        return None;
-    }
-    Some(Some(MorselRows { order, width }))
+    Some((Some(MorselRows { order, width }), key_info))
 }
 
 /// The rowids a one-table scan reads (lane qs6-17): the whole table read forward (`(None, None)`), or a
@@ -1059,9 +1067,13 @@ pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
         let col = columns.get(col_idx)?;
         let plain = matches!(
             col.affinity(),
-            Affinity::Integer | Affinity::Text | Affinity::Blob | Affinity::None
+            Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
         ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
-        plain.then_some(col_idx)
+        if plain {
+            Some(col_idx)
+        } else {
+            None
+        }
     };
     let compared = |expr: &Expr| -> Option<usize> {
         let col_idx = match expr {
@@ -1072,17 +1084,27 @@ pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
             _ => return None,
         };
         let col = columns.get(col_idx)?;
-        (matches!(col.affinity(), Affinity::Integer | Affinity::Real)
-            && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset))
-        .then_some(col_idx)
+        if matches!(col.affinity(), Affinity::Integer | Affinity::Real)
+            && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset)
+        {
+            Some(col_idx)
+        } else {
+            None
+        }
     };
+    let mut scratch_preds = Vec::new();
     for term in &plan.where_clause {
         if term.consumed {
             continue;
         }
-        if predicate(&term.expr, &column, table).is_none()
-            && parameter(&term.expr, &compared, &plan.table_references).is_none()
-        {
+        if !push_where_predicates(
+            &term.expr,
+            &column,
+            &compared,
+            table,
+            &plan.table_references,
+            &mut scratch_preds,
+        ) {
             return false;
         }
     }
@@ -1094,8 +1116,11 @@ pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
             return None;
         };
         let col = columns.get(*column)?;
-        (*t == id && matches!(col.affinity(), Affinity::Integer | Affinity::Real))
-            .then_some(*column)
+        if *t == id && matches!(col.affinity(), Affinity::Integer | Affinity::Real) {
+            Some(*column)
+        } else {
+            None
+        }
     };
     let arm = |expr: &Expr| {
         summed(expr)
@@ -1121,7 +1146,12 @@ pub(crate) fn column_copy_eligible(plan: &SelectPlan) -> bool {
                     column,
                     op,
                     value: Value::Numeric(crate::numeric::Numeric::Integer(value)),
-                } => When::Compare { column, op, value },
+                } if columns
+                    .get(column)
+                    .is_some_and(|c| c.affinity() == Affinity::Integer) =>
+                {
+                    When::Compare { column, op, value }
+                }
                 _ => return None,
             },
         };
@@ -1156,18 +1186,23 @@ pub(crate) fn columnar_zone_filters(
         let col = columns.get(col_idx)?;
         let plain = matches!(
             col.affinity(),
-            Affinity::Integer | Affinity::Text | Affinity::Blob | Affinity::None
+            Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
         ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
-        plain.then_some(col_idx)
+        if plain {
+            Some(col_idx)
+        } else {
+            None
+        }
     };
-    let mut out = Vec::new();
+    let mut preds = Vec::new();
     for term in where_clause {
         if term.consumed {
             continue;
         }
-        let Some(pred) = predicate(&term.expr, &column, table) else {
-            continue;
-        };
+        push_literal_predicates(&term.expr, &column, table, &mut preds);
+    }
+    let mut out = Vec::new();
+    for pred in preds {
         match pred {
             Predicate::Compare { column, op, value } => {
                 let lit = match value {
@@ -1253,7 +1288,8 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
     };
     let columns = table.columns();
     let id = joined.internal_id;
-    // A column the hook reads: of this table, stored as written, compared bytewise.
+    // A column the hook reads: of this table, stored as written (including REAL, whose stored
+    // integers widen via `MorselAggregateData::reals`), compared bytewise/numerically.
     let column = |expr: &Expr| -> Option<usize> {
         let Expr::Column {
             table: t, column, ..
@@ -1267,7 +1303,7 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
         let col = columns.get(*column)?;
         let plain = matches!(
             col.affinity(),
-            Affinity::Integer | Affinity::Text | Affinity::Blob | Affinity::None
+            Affinity::Integer | Affinity::Real | Affinity::Text | Affinity::Blob | Affinity::None
         ) && matches!(col.collation(), CollationSeq::Binary | CollationSeq::Unset);
         if plain {
             Some(*column)
@@ -1298,10 +1334,16 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
         if term.consumed {
             continue;
         }
-        filter.push(
-            predicate(&term.expr, &column, table)
-                .or_else(|| parameter(&term.expr, &compared, &plan.table_references))?,
-        );
+        if !push_where_predicates(
+            &term.expr,
+            &column,
+            &compared,
+            table,
+            &plan.table_references,
+            &mut filter,
+        ) {
+            return None;
+        }
     }
     // A column SUM and AVG take: INTEGER or REAL (lane R11), each value read as the serial loop
     // reads it; a REAL met is the serial loop's under `RealSums::Serial`, which the copy and the
@@ -1346,7 +1388,12 @@ fn shape(plan: &SelectPlan, count: bool) -> Option<MorselAggregateData> {
                     column,
                     op,
                     value: Value::Numeric(crate::numeric::Numeric::Integer(value)),
-                } => When::Compare { column, op, value },
+                } if columns
+                    .get(column)
+                    .is_some_and(|c| c.affinity() == Affinity::Integer) =>
+                {
+                    When::Compare { column, op, value }
+                }
                 _ => return None,
             },
         };
@@ -1434,13 +1481,14 @@ fn predicate(
                 Operator::GreaterEquals => CmpOp::Ge,
                 _ => return None,
             };
-            // A literal of the column's own kind needs no conversion before it is compared.
+            // A literal matching the column's numeric or text kind needs no conversion before
+            // exact SQLite/PG value comparison (`int_real` handles mixed INTEGER/REAL operands).
             let affinity = table.columns().get(at)?.affinity();
             let same_kind = match &value {
                 Value::Text(_) => affinity == Affinity::Text,
-                Value::Numeric(crate::numeric::Numeric::Integer(_)) => {
-                    affinity == Affinity::Integer
-                }
+                Value::Numeric(
+                    crate::numeric::Numeric::Integer(_) | crate::numeric::Numeric::Float(_),
+                ) => matches!(affinity, Affinity::Integer | Affinity::Real),
                 _ => false,
             };
             if same_kind {
@@ -1455,6 +1503,71 @@ fn predicate(
         }
         _ => None,
     }
+}
+
+/// Pushes one or two literal predicates extracted from `expr` (handling `BETWEEN` in addition to
+/// binary comparisons and `IS [NOT] NULL`). Returns `true` if `expr` was fully represented.
+fn push_literal_predicates(
+    expr: &Expr,
+    column: &impl Fn(&Expr) -> Option<usize>,
+    table: &BTreeTable,
+    out: &mut Vec<Predicate>,
+) -> bool {
+    if let Some(p) = predicate(expr, column, table) {
+        out.push(p);
+        return true;
+    }
+    if let Expr::Between {
+        lhs,
+        not: false,
+        start,
+        end,
+    } = expr
+    {
+        let ge = Expr::Binary(lhs.clone(), Operator::GreaterEquals, start.clone());
+        let le = Expr::Binary(lhs.clone(), Operator::LessEquals, end.clone());
+        if let (Some(lo), Some(hi)) = (predicate(&ge, column, table), predicate(&le, column, table))
+        {
+            out.push(lo);
+            out.push(hi);
+            return true;
+        }
+    }
+    false
+}
+
+/// Pushes one or two predicates (literal or bound parameter) extracted from `expr`, including
+/// `col BETWEEN start AND end`.
+fn push_where_predicates(
+    expr: &Expr,
+    column: &impl Fn(&Expr) -> Option<usize>,
+    compared: &impl Fn(&Expr) -> Option<usize>,
+    table: &BTreeTable,
+    refs: &crate::translate::plan::TableReferences,
+    out: &mut Vec<Predicate>,
+) -> bool {
+    if let Some(p) = predicate(expr, column, table).or_else(|| parameter(expr, compared, refs)) {
+        out.push(p);
+        return true;
+    }
+    if let Expr::Between {
+        lhs,
+        not: false,
+        start,
+        end,
+    } = expr
+    {
+        let ge = Expr::Binary(lhs.clone(), Operator::GreaterEquals, start.clone());
+        let le = Expr::Binary(lhs.clone(), Operator::LessEquals, end.clone());
+        let lo = predicate(&ge, column, table).or_else(|| parameter(&ge, compared, refs));
+        let hi = predicate(&le, column, table).or_else(|| parameter(&le, compared, refs));
+        if let (Some(lo), Some(hi)) = (lo, hi) {
+            out.push(lo);
+            out.push(hi);
+            return true;
+        }
+    }
+    false
 }
 
 /// `column op ?` (lane R9), or `? op column`, against an INTEGER or REAL column (lane R10): the
@@ -1514,16 +1627,39 @@ fn flip(op: Operator) -> Option<Operator> {
     })
 }
 
-/// An integer or a text literal's value; anything else declines the hook.
+/// An integer, floating-point, or text literal's value; NaN or anything else declines the hook.
 fn literal(expr: &Expr) -> Option<Value> {
     match expr {
-        Expr::Literal(Literal::Numeric(text)) => text.parse::<i64>().ok().map(Value::from_i64),
+        Expr::Literal(Literal::Numeric(text)) => {
+            if let Ok(i) = text.parse::<i64>() {
+                return Some(Value::from_i64(i));
+            }
+            let f = text.parse::<f64>().ok()?;
+            if f.is_nan() {
+                None
+            } else {
+                Some(Value::from_f64(f))
+            }
+        }
+        Expr::Unary(UnaryOperator::Positive, inner) => match inner.as_ref() {
+            Expr::Literal(Literal::Numeric(_)) => literal(inner),
+            _ => None,
+        },
         Expr::Unary(UnaryOperator::Negative, inner) => match inner.as_ref() {
-            Expr::Literal(Literal::Numeric(text)) => text
-                .parse::<i64>()
-                .ok()
-                .and_then(i64::checked_neg)
-                .map(Value::from_i64),
+            Expr::Literal(Literal::Numeric(text)) => {
+                if let Some(i) = text.parse::<i64>().ok().and_then(i64::checked_neg) {
+                    return Some(Value::from_i64(i));
+                }
+                if let Ok(i) = format!("-{text}").parse::<i64>() {
+                    return Some(Value::from_i64(i));
+                }
+                let f = text.parse::<f64>().ok().map(|v| -v)?;
+                if f.is_nan() {
+                    None
+                } else {
+                    Some(Value::from_f64(f))
+                }
+            }
             _ => None,
         },
         Expr::Literal(Literal::String(quoted)) => {
@@ -1988,6 +2124,7 @@ fn shape_join(
         },
         no_real,
         joined_rows,
+        order_key_info,
     ) = join_outputs(plan, &tables, &side)?;
     body_reads(&on_terms, &places)?;
     body_reads(&residual, &places)?;
@@ -2026,10 +2163,18 @@ fn shape_join(
         agg_filters,
         rowid_range: (None, None),
         sorted: None,
+        order_key_info,
         rows: rows_mode,
     };
     Some((data, looped))
 }
+
+type JoinOutputsResult<'p> = (
+    BodyOutputs<'p>,
+    Vec<usize>,
+    Option<MorselRows>,
+    Vec<KeyInfo>,
+);
 
 /// A join's outputs (QT.6): the body's, the ORDER BY keys after the result columns when it
 /// returns rows; the places where a REAL sends the statement to the serial loop (where a REAL
@@ -2040,7 +2185,7 @@ fn join_outputs<'p>(
     plan: &'p SelectPlan,
     tables: &[&BTreeTable],
     side: &dyn Fn(&Expr) -> Option<(usize, usize)>,
-) -> Option<(BodyOutputs<'p>, Vec<usize>, Option<MorselRows>)> {
+) -> Option<JoinOutputsResult<'p>> {
     let rows_mode = plan.aggregates.is_empty();
     let mut outputs = body_outputs(plan, rows_mode)?;
     let mut no_real = outputs.sums.clone();
@@ -2051,7 +2196,7 @@ fn join_outputs<'p>(
         }
     }
     if !rows_mode {
-        return Some((outputs, no_real, None));
+        return Some((outputs, no_real, None, Vec::new()));
     }
     // The workers don't run the planner's loops, so an ORDER BY those give is the hook's to sort by.
     let order_by = if plan.order_by.is_empty() {
@@ -2078,20 +2223,27 @@ fn join_outputs<'p>(
             return None;
         }
     }
-    // The ORDER BY keys follow the result columns among the outputs: each a column of INTEGER or
-    // TEXT affinity and BINARY collation, no NULLS FIRST or LAST named (SQLite's default, NULLs
-    // least, is the values' own order), so the workers' sort is the serial sorter's.
+    // The ORDER BY keys follow the result columns among the outputs, preserving explicit
+    // `NULLS FIRST` / `NULLS LAST` via `order_key_info`.
     let width = outputs.outs.len();
     let mut order = Vec::new();
+    let mut key_info = Vec::new();
     for (expr, sort, nulls) in order_by {
-        if nulls.is_some() {
-            return None;
-        }
         side(expr)?;
         order.push((outputs.outs.len(), matches!(sort, SortOrder::Desc)));
+        key_info.push(KeyInfo {
+            sort_order: *sort,
+            collation: CollationSeq::Binary,
+            nulls_order: *nulls,
+        });
         outputs.outs.push(expr);
     }
-    Some((outputs, no_real, Some(MorselRows { order, width })))
+    Some((
+        outputs,
+        no_real,
+        Some(MorselRows { order, width }),
+        key_info,
+    ))
 }
 
 /// A column a join's hook reads (QT.6): its table's place in the FROM clause and its own place,
@@ -2372,6 +2524,7 @@ fn shape_chain(
         },
         no_real,
         joined_rows,
+        order_key_info,
     ) = join_outputs(plan, &tables, &side)?;
     for on in &links_on {
         body_reads(on, &places)?;
@@ -2414,6 +2567,7 @@ fn shape_chain(
         agg_filters,
         rowid_range: (None, None),
         sorted: None,
+        order_key_info,
         rows: rows_mode,
     };
     Some((data, looped))
