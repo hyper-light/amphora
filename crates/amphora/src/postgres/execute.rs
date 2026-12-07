@@ -463,6 +463,10 @@ impl Relations for Catalog {
     fn index(&self, relation: u32, name: &str) -> bool {
         self.read_index(relation, name)
     }
+
+    fn index_in_namespace(&self, namespace: u32, name: &str) -> bool {
+        self.read_index_in_namespace(namespace, name)
+    }
 }
 
 impl Catalog {
@@ -527,6 +531,17 @@ impl Catalog {
         self.first(
             "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
             &[Value::build_text(name.to_owned()), Value::build_text(table)],
+        )
+        .is_some()
+    }
+
+    fn read_index_in_namespace(&self, namespace: u32, name: &str) -> bool {
+        if self.namespace("public") != Some(namespace) {
+            return false;
+        }
+        self.first(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            &[Value::build_text(name.to_owned())],
         )
         .is_some()
     }
@@ -1896,8 +1911,8 @@ impl Executor {
 
     /// Runs a utility statement's parts, all or none, and its notices and tag.
     fn run_utility(&mut self, utility: &Utility, out: &mut Vec<u8>) -> Result<(), Stop> {
-        for text in &utility.notices {
-            wire::notice_response(out, "NOTICE", "00000", text)?;
+        for notice in &utility.notices {
+            wire::notice_response(out, "NOTICE", notice.sqlstate, &notice.message)?;
         }
         // Outside a block, multi-part utilities (and single-part DDL when committing off-thread)
         // wrap their work in one transaction.
@@ -5023,6 +5038,16 @@ pub(super) fn engine(error: LimboError) -> PgError {
         ),
         LimboError::CompletionError(ref failed) if device_failed(failed) => {
             PgError::error(SqlState::IO_ERROR, failed.to_string())
+        }
+        LimboError::ParseError(ref message)
+            if message.contains(
+                "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint",
+            ) =>
+        {
+            PgError::error(
+                SqlState::new("42P10"),
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            )
         }
         error => PgError::error(SqlState::INTERNAL_ERROR, error.to_string()),
     }

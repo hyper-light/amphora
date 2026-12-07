@@ -235,6 +235,8 @@ pub struct Exprs {
     pub(crate) agg_owners: Vec<(ExprId, usize)>,
     /// Non-recursive `WITH` CTEs attached to the statement, in declaration order.
     pub(crate) ctes: Vec<crate::stmt::Cte>,
+    /// Indices into `ctes` declared directly by the top-level statement's own `WITH` clause.
+    pub(crate) top_ctes: Vec<usize>,
     /// Range-table index -> CTE index (in `ctes`), for tables referring to a CTE.
     pub(crate) cte_refs: Vec<(usize, usize)>,
     /// Range-table index of `ON CONFLICT ... DO UPDATE`'s `excluded` pseudo-table, if any.
@@ -2588,9 +2590,11 @@ impl Analysis<'_> {
     }
 
     /// `transformAExprIn` (REL_19_0 parse_expr.c:1126): partitions RHS into non-Var (`rnonvars`)
-    /// and Var (`rvars`) items. When `rnonvars.len() > 1` and a common array type exists, builds
-    /// `ScalarArrayOpExpr` FIRST (so all `rnonvars` fold at plan time and evaluate before `rvars`),
-    /// then combines with `rvars` in source order via `OR` (`IN`) / `AND` (`NOT IN`).
+    /// and Var (`rvars`) items by current-query-level variable references (`contain_vars_of_level`
+    /// at level 0, not constancy). When `rnonvars.len() > 1` and a common array type exists, builds
+    /// `ScalarArrayOpExpr` FIRST (so all `rnonvars`, including uncorrelated scalar subqueries,
+    /// evaluate before `rvars`), then combines with `rvars` in source order via `OR` (`IN`) /
+    /// `AND` (`NOT IN`).
     fn make_in_list(
         &mut self,
         op_name: &Name,
@@ -2604,10 +2608,10 @@ impl Analysis<'_> {
         let mut nonvar_indices = Vec::new();
         let mut var_indices = Vec::new();
         for (idx, &r) in rhs.iter().enumerate() {
-            if constant.get(r.index()) == Some(&true) {
-                nonvar_indices.push(idx);
-            } else {
+            if self.has_current_level_var(r)? {
                 var_indices.push(idx);
+            } else {
+                nonvar_indices.push(idx);
             }
         }
         let mut parts = Vec::with_capacity(rhs.len());
@@ -2641,7 +2645,12 @@ impl Analysis<'_> {
                         };
                         elems.push(self.coerce_to_common_type(r, common, "IN")?);
                     }
+                    let any_nonvar_nonconst = nonvar_indices.iter().any(|&idx| {
+                        rhs.get(idx)
+                            .is_some_and(|&r| constant.get(r.index()) != Some(&true))
+                    });
                     let use_sao = left_is_const
+                        || any_nonvar_nonconst
                         || (common != type_oid::BPCHAR
                             && self.can_use_scalar_array_in_left(left)?);
                     if use_sao {
@@ -2704,6 +2713,38 @@ impl Analysis<'_> {
             -1,
             location,
         )
+    }
+
+    /// `contain_vars_of_level(root, 0)` (REL_19_0 `var.c`): iterative check (zero recursion)
+    /// whether `root` references any range-table variable belonging to the current query level,
+    /// including through correlated subqueries.
+    fn has_current_level_var(&self, root: ExprId) -> Result<bool, Error> {
+        let Some(scope) = self.scopes.last() else {
+            return Ok(false);
+        };
+        if scope.visible.is_empty() {
+            return Ok(false);
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let expr = self.exprs.get(id)?;
+            match &expr.kind {
+                ExprKind::Var { table, .. } => {
+                    if scope.visible.iter().any(|v| v.table == *table) {
+                        return Ok(true);
+                    }
+                }
+                ExprKind::Func { function, args, .. } if is_sublink_proc(function) => {
+                    if let Some(&lhs) = args.get(1) {
+                        stack.push(lhs);
+                    }
+                    let idx = self.exprs.sublink_index_of(args)?;
+                    stack.extend(self.exprs.subquery_roots(idx, &self.tables, &self.joins)?);
+                }
+                _ => stack.extend(self.exprs.below(id)?),
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `left` is a table column (or text/varchar relabel of one) of an engine-comparable

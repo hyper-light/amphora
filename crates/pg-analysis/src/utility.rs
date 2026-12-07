@@ -50,13 +50,20 @@ pub enum Effect {
     Keyed(String),
 }
 
+/// A PostgreSQL NOTICE emitted by a utility statement, with its PG 19 SQLSTATE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub sqlstate: &'static str,
+    pub message: String,
+}
+
 /// A utility statement as the engine runs it, and its command tag.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Utility {
     /// The engine's statements, in order, all of them or none.
     pub sql: Vec<String>,
-    /// What the client is told before the tag, each a NOTICE's text.
-    pub notices: Vec<String>,
+    /// What the client is told before the tag, each a NOTICE with its PG 19 SQLSTATE.
+    pub notices: Vec<Notice>,
     pub tag: &'static str,
     pub effect: Effect,
 }
@@ -564,7 +571,10 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
         if s.if_not_exists {
             return Ok(Utility {
                 sql: Vec::new(),
-                notices: vec![format!("relation \"{name}\" already exists, skipping")],
+                notices: vec![Notice {
+                    sqlstate: sqlstate::DUPLICATE_TABLE,
+                    message: format!("relation \"{name}\" already exists, skipping"),
+                }],
                 tag: "CREATE INDEX",
                 effect: Effect::None,
             });
@@ -922,11 +932,17 @@ fn drop_tables(tree: &Tree, objects: &[NodeId], session: &Session<'_>) -> Result
         if let Some(schema) = schema
             && session.relations.namespace(schema).is_none()
         {
-            notices.push(format!("schema \"{schema}\" does not exist, skipping"));
+            notices.push(Notice {
+                sqlstate: "00000",
+                message: format!("schema \"{schema}\" does not exist, skipping"),
+            });
             continue;
         }
         match user_table(session, schema, table)? {
-            None => notices.push(format!("table \"{table}\" does not exist, skipping")),
+            None => notices.push(Notice {
+                sqlstate: "00000",
+                message: format!("table \"{table}\" does not exist, skipping"),
+            }),
             Some(oid) if dropped.contains(&oid) => {}
             Some(oid) => {
                 dropped.push(oid);
@@ -1250,7 +1266,10 @@ mod tests {
             lowered("create index if not exists t on t(aid)").unwrap(),
             Some(Utility {
                 sql: Vec::new(),
-                notices: vec!["relation \"t\" already exists, skipping".to_owned()],
+                notices: vec![Notice {
+                    sqlstate: sqlstate::DUPLICATE_TABLE,
+                    message: "relation \"t\" already exists, skipping".to_owned(),
+                }],
                 tag: "CREATE INDEX",
                 effect: Effect::None,
             })
@@ -1796,7 +1815,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ine.sql.is_empty());
-        assert_eq!(ine.notices, ["relation \"foo_a\" already exists, skipping"]);
+        assert_eq!(
+            ine.notices,
+            [Notice {
+                sqlstate: sqlstate::DUPLICATE_TABLE,
+                message: "relation \"foo_a\" already exists, skipping".to_owned(),
+            }]
+        );
         // Column validation still runs before IF NOT EXISTS skip.
         assert_eq!(
             run("CREATE INDEX IF NOT EXISTS foo_a ON bz(no_such_col)")
