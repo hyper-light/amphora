@@ -40,7 +40,7 @@ use crate::types::{AggContext, AsValueRef};
 use crate::vdbe::copy_patch::{
     self, exact_i64_to_f64,
     vdbe_loop::{
-        analyze_fused_leaf_loop, cell_to_value, kernel_error_to_limbo, pg_int8_op,
+        analyze_fused_leaf_loop, cell_to_value, kernel_error_to_limbo, pg_proc_op,
         step_vdbe_agg_slow, AggTarget, AggTargetKind, CompiledStage, InputSource, LoopKind,
         VdbeJitLoop, VdbeJitLoopState,
     },
@@ -299,7 +299,7 @@ fn loop_at(insns: &[(Insn, usize)], cursor_id: usize, head: usize) -> Option<Fus
     expr_agg_loop_at(insns, cursor_id, head)
 }
 
-/// Expression-aggregate loop (arithmetic, PG `pg_proc_*` `int8` ops, multi-predicate `AND`/`OR`/
+/// Expression-aggregate loop (arithmetic, PG `pg_proc_*` `int4`/`int8` ops, multi-predicate `AND`/`OR`/
 /// `NOT`/`If`/`IfNot`/`ZeroOrNull`, constants, parameters) executed over decoded leaf batches via
 /// `copy_patch` + 4-wide SIMD aggregators, falling back cleanly to VDBE row-at-a-time on dynamic
 /// type mismatches or ineligible shapes.
@@ -397,7 +397,7 @@ fn expr_agg_loop_at(insns: &[(Insn, usize)], cursor_id: usize, head: usize) -> O
             | Insn::NotNull { .. }
             | Insn::Goto { .. } => {}
             Insn::Function { func, .. } => match &func.func {
-                Func::Dialect(name) if pg_int8_op(name, func.arg_count).is_some() => {}
+                Func::Dialect(name) if pg_proc_op(name, func.arg_count).is_some() => {}
                 _ => return None,
             },
             Insn::AggStep { data } => {

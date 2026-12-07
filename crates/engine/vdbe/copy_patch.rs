@@ -15,10 +15,12 @@
 //! therefore live in Tier 0 alone.
 //!
 //! The stencils are assembled as relocation-free ELF objects from `a64_neon.s` (37 4-wide
-//! AdvSIMD/NEON + scalar-tail tables) and `x64.s` (22 SysV AMD64 tables). Both `aarch64`
-//! (macOS/Linux/Windows) and `x86_64` (Linux/Windows, invoked through `extern "sysv64"` in
-//! `jit_mem`) run native Tier-1 stencils; targets without a `jit_mem` backend stay on portable
-//! 4-wide SIMD Tier 0.
+//! AdvSIMD/NEON + scalar-tail tables) and `x64.s` (22 SysV AMD64 tables) in the astack
+//! automations store (`p2-91-stencils/`) by `gen.py` and verified byte-for-byte with zero
+//! relocations by `verify.py` (with live x86_64 execution verification in `test_x64_live.py`).
+//! Both `aarch64` (macOS/Linux/Windows) and `x86_64` (Linux/Windows, invoked through
+//! `extern "sysv64"` in `jit_mem`) run native Tier-1 stencils; targets without a `jit_mem`
+//! backend stay on portable 4-wide SIMD Tier 0.
 
 use crate::vdbe::jit_mem::{CodeArena, CodeArenaError, EpochSlotGuard, ExecPolicy, SlotTicket};
 use std::cmp::Ordering;
@@ -5901,16 +5903,13 @@ impl PinnedKernel<'_> {
 
 /// Recognized PostgreSQL built-in operator family mapped directly onto `copy_patch` stencils.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PgProcOp {
+pub(crate) enum PgProcOp {
     Int8Neg,
     Int8Arith(ArithOp),
     Int8Cmp(CmpOp),
     Int4Neg,
     Int4Arith(ArithOp),
     Int4Cmp(CmpOp),
-    Float8Neg,
-    Float8Arith(ArithOp),
-    Float8Cmp(CmpOp),
 }
 
 /// Maps a PostgreSQL `pg_proc.prosrc` name to its `copy_patch` stencil operation.
@@ -5938,32 +5937,15 @@ fn classify_pg_proc_src(src: &str) -> Option<PgProcOp> {
         "int4gt" => Some(PgProcOp::Int4Cmp(CmpOp::Gt)),
         "int4le" => Some(PgProcOp::Int4Cmp(CmpOp::Le)),
         "int4ge" => Some(PgProcOp::Int4Cmp(CmpOp::Ge)),
-        "float8um" => Some(PgProcOp::Float8Neg),
-        "float8pl" => Some(PgProcOp::Float8Arith(ArithOp::Add)),
-        "float8mi" => Some(PgProcOp::Float8Arith(ArithOp::Sub)),
-        "float8mul" => Some(PgProcOp::Float8Arith(ArithOp::Mul)),
-        "float8div" => Some(PgProcOp::Float8Arith(ArithOp::Div)),
-        "float8eq" => Some(PgProcOp::Float8Cmp(CmpOp::Eq)),
-        "float8ne" => Some(PgProcOp::Float8Cmp(CmpOp::Ne)),
-        "float8lt" => Some(PgProcOp::Float8Cmp(CmpOp::Lt)),
-        "float8gt" => Some(PgProcOp::Float8Cmp(CmpOp::Gt)),
-        "float8le" => Some(PgProcOp::Float8Cmp(CmpOp::Le)),
-        "float8ge" => Some(PgProcOp::Float8Cmp(CmpOp::Ge)),
         _ => None,
     }
-}
-
-/// Resolves a PostgreSQL `pg_proc` OID from `amphora_pg_catalog` to its `copy_patch` stencil op.
-pub fn pg_proc_op_by_oid(oid: u32) -> Option<PgProcOp> {
-    let proc = amphora_pg_catalog::proc_by_oid(oid)?;
-    classify_pg_proc_src(proc.src)
 }
 
 /// Live VDBE scan-loop lowering & streaming execution onto [`Executor`] (P2-9.1).
 ///
 /// Recognizes single-table `Rewind .. Next` loops (filtered/unfiltered projections and
-/// aggregates, covering SQLite VDBE opcodes and lowered PostgreSQL 19 `pg_proc_*` `int4`, `int8`,
-/// and `float8` functions) in a single flat pass with zero runtime recursion, executes batches
+/// aggregates, covering SQLite VDBE opcodes and lowered PostgreSQL 19 `pg_proc_*` `int4` and
+/// `int8` functions) in a single flat pass with zero runtime recursion, executes batches
 /// through [`ScanSession`] with ski-rental promotion across batches and across repeated executions
 /// of a prepared statement, and falls back seamlessly to VDBE on dynamic type mismatches or
 /// unsupported shapes.
@@ -6127,10 +6109,10 @@ pub(crate) mod vdbe_loop {
         pending_io: Option<IOCompletions>,
     }
 
-    /// Resolves a lowered `pg_proc_<oid>` function call to its stencil op (`int8*`, `int4*`, and
-    /// `float8*`), gated on `amphora_pg_analysis::func::has_body` so live VDBE loops never diverge
-    /// from scalar `dialect::postgres` execution.
-    pub(crate) fn pg_int8_op(name: &str, arg_count: usize) -> Option<PgProcOp> {
+    /// Resolves a lowered `pg_proc_<oid>` function call to its stencil op (`int8*` and `int4*`),
+    /// gated on `amphora_pg_analysis::func::has_body` so live VDBE loops never diverge from scalar
+    /// `dialect::postgres` execution.
+    pub(crate) fn pg_proc_op(name: &str, arg_count: usize) -> Option<PgProcOp> {
         let rest = name.strip_prefix(amphora_pg_analysis::lower::PROC_FUNCTION)?;
         let oid_str = rest.split('_').next()?;
         let oid = oid_str.parse::<u32>().ok()?;
@@ -6268,7 +6250,6 @@ pub(crate) mod vdbe_loop {
         RealCmp(CmpOp, RefSlot, RefSlot),
         Neg(RefSlot),
         Int4Neg(RefSlot),
-        RealNeg(RefSlot),
         And(RefSlot, RefSlot),
     }
 
@@ -6460,7 +6441,6 @@ pub(crate) mod vdbe_loop {
                     }
                     RawOp::Neg(a) => Op::Neg(self.resolve_slot(a)?),
                     RawOp::Int4Neg(a) => Op::Int4Neg(self.resolve_slot(a)?),
-                    RawOp::RealNeg(a) => Op::RealNeg(self.resolve_slot(a)?),
                     RawOp::And(a, b) => Op::And(self.resolve_slot(a)?, self.resolve_slot(b)?),
                 };
                 ops.push(op);
@@ -6826,7 +6806,7 @@ pub(crate) mod vdbe_loop {
                 }
                 Insn::Function { func, .. } => match &func.func {
                     Func::Dialect(name)
-                        if is_pg_db && pg_int8_op(name, func.arg_count).is_some() =>
+                        if is_pg_db && pg_proc_op(name, func.arg_count).is_some() =>
                     {
                         saw_pg_proc = true;
                     }
@@ -7595,7 +7575,7 @@ pub(crate) mod vdbe_loop {
         let is_idx = |r: RefSlot| matches!(r, RefSlot::Input(i) if i == input_idx);
         let used_by_op = ops.iter().any(|op| match *op {
             RawOp::Imm(_) => false,
-            RawOp::Neg(a) | RawOp::Int4Neg(a) | RawOp::RealNeg(a) => is_idx(a),
+            RawOp::Neg(a) | RawOp::Int4Neg(a) => is_idx(a),
             RawOp::IntArith(_, a, b)
             | RawOp::Int4Arith(_, a, b)
             | RawOp::RealArith(_, a, b)
@@ -7877,7 +7857,7 @@ pub(crate) mod vdbe_loop {
                 let Func::Dialect(name) = &func.func else {
                     return None;
                 };
-                let pg_op = pg_int8_op(name, func.arg_count)?;
+                let pg_op = pg_proc_op(name, func.arg_count)?;
                 let (out, out_ty) = match pg_op {
                     PgProcOp::Int8Neg => {
                         let a = resolve_reg(reg_state, *start_reg)?;
@@ -7936,35 +7916,6 @@ pub(crate) mod vdbe_loop {
                         let sb = builder.materialize_int(&b)?;
                         (
                             builder.emit(RawOp::Int4Cmp(op, sa, sb), ColumnType::Int),
-                            ColumnType::Int,
-                        )
-                    }
-                    PgProcOp::Float8Neg => {
-                        let a = resolve_reg(reg_state, *start_reg)?;
-                        let sa = builder.materialize_real(&a)?;
-                        (
-                            builder.emit(RawOp::RealNeg(sa), ColumnType::Real),
-                            ColumnType::Real,
-                        )
-                    }
-                    PgProcOp::Float8Arith(op) => {
-                        let a = resolve_reg(reg_state, *start_reg)?;
-                        let b = resolve_reg(reg_state, start_reg.checked_add(1)?)?;
-                        let sa = builder.materialize_real(&a)?;
-                        let sb = builder.materialize_real(&b)?;
-                        builder.has_faulting_pg_op = true;
-                        (
-                            builder.emit(RawOp::RealArith(op, sa, sb), ColumnType::Real),
-                            ColumnType::Real,
-                        )
-                    }
-                    PgProcOp::Float8Cmp(op) => {
-                        let a = resolve_reg(reg_state, *start_reg)?;
-                        let b = resolve_reg(reg_state, start_reg.checked_add(1)?)?;
-                        let sa = builder.materialize_real(&a)?;
-                        let sb = builder.materialize_real(&b)?;
-                        (
-                            builder.emit(RawOp::RealCmp(op, sa, sb), ColumnType::Int),
                             ColumnType::Int,
                         )
                     }
@@ -9515,7 +9466,7 @@ mod tests {
     }
 
     /// A stitch that panics mid-write gives its slot back: the next install into the one-slot
-    /// arena succeeds and can be pinned on every architecture (and runs on `aarch64`).
+    /// arena succeeds and can be pinned on every architecture (and runs on native Tier-1 targets).
     #[test]
     fn a_panicking_stitch_leaves_its_slot_installable() {
         let executor = executor_of(1);
@@ -9564,64 +9515,5 @@ mod tests {
         let kernel = executor.compile(&plan).unwrap();
         panic_mid_stitch(&executor);
         imm_kernel_runs(&executor, &plan, &kernel);
-    }
-
-    /// Do: verify all 33 PostgreSQL `int4*`, `int8*`, and `float8*` catalog OIDs resolve through
-    /// `pg_proc_op_by_oid`, and `Isa::native()` matches the verified host target matrix.
-    /// Expect: every catalog OID maps to the exact expected `PgProcOp` variant.
-    /// Serves: `T-T1.3.2`, `CLAUDE.md` §6.
-    #[test]
-    fn pg_proc_catalog_oids_and_native_isa_match_spec() {
-        let expected: &[(u32, PgProcOp)] = &[
-            (65, PgProcOp::Int4Cmp(CmpOp::Eq)),
-            (66, PgProcOp::Int4Cmp(CmpOp::Lt)),
-            (141, PgProcOp::Int4Arith(ArithOp::Mul)),
-            (144, PgProcOp::Int4Cmp(CmpOp::Ne)),
-            (147, PgProcOp::Int4Cmp(CmpOp::Gt)),
-            (149, PgProcOp::Int4Cmp(CmpOp::Le)),
-            (150, PgProcOp::Int4Cmp(CmpOp::Ge)),
-            (154, PgProcOp::Int4Arith(ArithOp::Div)),
-            (177, PgProcOp::Int4Arith(ArithOp::Add)),
-            (181, PgProcOp::Int4Arith(ArithOp::Sub)),
-            (212, PgProcOp::Int4Neg),
-            (462, PgProcOp::Int8Neg),
-            (463, PgProcOp::Int8Arith(ArithOp::Add)),
-            (464, PgProcOp::Int8Arith(ArithOp::Sub)),
-            (465, PgProcOp::Int8Arith(ArithOp::Mul)),
-            (466, PgProcOp::Int8Arith(ArithOp::Div)),
-            (467, PgProcOp::Int8Cmp(CmpOp::Eq)),
-            (468, PgProcOp::Int8Cmp(CmpOp::Ne)),
-            (469, PgProcOp::Int8Cmp(CmpOp::Lt)),
-            (470, PgProcOp::Int8Cmp(CmpOp::Gt)),
-            (471, PgProcOp::Int8Cmp(CmpOp::Le)),
-            (472, PgProcOp::Int8Cmp(CmpOp::Ge)),
-            (216, PgProcOp::Float8Arith(ArithOp::Mul)),
-            (217, PgProcOp::Float8Arith(ArithOp::Div)),
-            (218, PgProcOp::Float8Arith(ArithOp::Add)),
-            (219, PgProcOp::Float8Arith(ArithOp::Sub)),
-            (220, PgProcOp::Float8Neg),
-            (293, PgProcOp::Float8Cmp(CmpOp::Eq)),
-            (294, PgProcOp::Float8Cmp(CmpOp::Ne)),
-            (295, PgProcOp::Float8Cmp(CmpOp::Lt)),
-            (296, PgProcOp::Float8Cmp(CmpOp::Le)),
-            (297, PgProcOp::Float8Cmp(CmpOp::Gt)),
-            (298, PgProcOp::Float8Cmp(CmpOp::Ge)),
-        ];
-        for &(oid, want) in expected {
-            assert_eq!(pg_proc_op_by_oid(oid), Some(want), "oid {oid}");
-        }
-        assert_eq!(pg_proc_op_by_oid(0), None);
-        #[cfg(target_arch = "aarch64")]
-        assert_eq!(Isa::native(), Some(Isa::Aarch64));
-        #[cfg(all(
-            target_arch = "x86_64",
-            any(target_os = "linux", target_os = "windows")
-        ))]
-        assert_eq!(Isa::native(), Some(Isa::X86_64));
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(any(target_os = "linux", target_os = "windows"))
-        ))]
-        assert_eq!(Isa::native(), None);
     }
 }

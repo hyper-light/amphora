@@ -1455,27 +1455,36 @@ raw B-tree leaf cell bytes into `copy_patch::Batch` slices (`leaf_batch.rs`, `le
 and execute over two complementary zero-`unsafe` SIMD tiers in `vdbe/copy_patch.rs`, sized strictly
 from hardware and memory budgets:
 
-1. **4-wide NEON (`aarch64`) stencils + portable 4-wide SIMD Tier 0 (`vdbe/copy_patch.rs`).**
-   - `aarch64` Tier-1 stencils (`A64_IMM`, `A64_IADD`, `A64_ISUB`, `A64_FADD`, `A64_FSUB`,
-     `A64_FMUL`, `A64_FDIV`, `A64_ICMP_{EQ,NE,LT,LE,GT,GE}`, `A64_FCMP_{EQ,NE,LT,LE,GT,GE}`,
-     `A64_INEG`, `A64_AND`, `A64_AGG`) process 4 `i64`/`f64` lanes per iteration using 128-bit
-     AdvSIMD/NEON pairs (`ldp q0, q1` / `stp q4, q5`, `cmeq`/`cmgt`/`cmge`, `fcmeq`/`fcmgt`/
-     `fcmge`, `uqadd`/`abs` overflow guard) with a 0..3-row scalar tail and exact `fault_row`
-     deoptimization to Tier 0 on any NULL/overflow/NaN/division-by-zero/underflow boundary.
-     `A64_IMUL` and `A64_IDIV` remain checked 64-bit scalar stencils (ARMv8 NEON lacks 64-bit
-     integer multiply-high and divide). All stencils have zero relocations and stitch via
-     `vdbe/jit_mem.rs`'s W^X `CodeArena` with zero `unsafe` in `copy_patch.rs`.
-   - **Stencil provenance:** Every `A64_*` (25/25) and `X64_*` (15/15) stencil byte table is
+1. **4-wide NEON (`aarch64`) + SysV AMD64 (`x86_64`) stencils + portable 4-wide SIMD Tier 0 (`vdbe/copy_patch.rs`).**
+   - `aarch64` Tier-1 stencils (`A64_IMM`, `A64_IADD`, `A64_ISUB`, `A64_I4ADD`, `A64_I4SUB`,
+     `A64_I4MUL`, `A64_FADD`, `A64_FSUB`, `A64_FMUL`, `A64_FDIV`, `A64_ICMP_{EQ,NE,LT,LE,GT,GE}`,
+     `A64_I4CMP_{EQ,NE,LT,LE,GT,GE}`, `A64_FCMP_{EQ,NE,LT,LE,GT,GE}`, `A64_INEG`, `A64_I4NEG`,
+     `A64_FNEG`, `A64_AND`, `A64_AGG`) process 4 `i64`/`i32`/`f64` lanes per iteration using
+     128-bit AdvSIMD/NEON pairs (`ldp q0, q1` / `stp q4, q5`, `smull` 32x32->64 for `int4mul`,
+     `cmeq`/`cmgt`/`cmge`, `fcmeq`/`fcmgt`/`fcmge`, `uqadd`/`abs` overflow guard) with a
+     0..3-row scalar tail and exact `fault_row` deoptimization to Tier 0 on any NULL/overflow/
+     out-of-`i32`/NaN/division-by-zero/underflow boundary. `A64_IMUL`, `A64_IDIV`, and `A64_I4DIV`
+     remain checked scalar stencils (ARMv8 NEON lacks 64-bit integer multiply-high and integer
+     divide). `x86_64` Tier-1 stencils (`X64_IMM`, `X64_I{ADD,SUB,MUL,DIV}`,
+     `X64_I4{ADD,SUB,MUL,DIV}`, `X64_F{ADD,SUB,MUL,DIV}`, `X64_{ICMP,I4CMP,FCMP}`,
+     `X64_{INEG,I4NEG,FNEG}`, `X64_AND`, `X64_AGG`, `X64_RET`) target the SysV AMD64 ABI
+     (preserving `rbx, rbp, r12..r15, rsp, rdi`, touching only `xmm0..xmm1`, zero red-zone use)
+     and are called through `extern "sysv64"` in `vdbe/jit_mem.rs` on both Linux and Windows so
+     LLVM preserves Win64 callee-saved registers (`rsi`, `rdi`, `xmm6..xmm15`) at the call
+     boundary. All stencils have zero relocations and stitch via `vdbe/jit_mem.rs`'s W^X
+     `CodeArena` with zero `unsafe` in `copy_patch.rs`.
+   - **Stencil provenance:** Every `A64_*` (37/37) and `X64_*` (22/22) stencil byte table is
      reproduced byte-for-byte with zero relocations from `a64_neon.s` + `x64.s` via `gen.py` and
-     verified against `vdbe/copy_patch.rs` by `verify.py` (stored under
-     `$ASTACK_HOME/amphora/automations/p2-91-stencils/`).
+     verified against `vdbe/copy_patch.rs` by `verify.py` (with live `x86_64` execution harness
+     `test_x64_live.py`, stored under `$ASTACK_HOME/amphora/automations/p2-91-stencils/`).
    - `try_run_tier0_simd` provides a safe, zero-`unsafe`, 4-wide auto-vectorizable (`as_chunks::<4>()`
      / `as_chunks_mut::<4>()` over `split_at_mut_checked` disjoint slot slices) portable SIMD Tier 0
      across all five targets. `ScanSession::step_batch_in_place` and `PinnedKernel::run_in_place`
      write directly into reusable `Batch` slots without allocating output `Vec<Cell>` buffers.
-   - `x86_64` native JIT remains guarded (`Isa::native() == None` on `x86_64`, zero UB) and
-     automatically executes on portable 4-wide SIMD Tier 0 (the `X64_*` stencil tables remain intact
-     for cross-ISA stitching/relocation tests).
+   - `Isa::native()` returns `Some(Isa::Aarch64)` on `aarch64` (macOS/Linux/Windows) and
+     `Some(Isa::X86_64)` on `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`. Targets
+     without a `jit_mem` backend (including excluded `x86_64-apple-darwin`) return `None` and stay
+     on portable 4-wide SIMD Tier 0.
 
 2. **5-target SIMD and leaf-batch fallback matrix.**
 
@@ -1483,9 +1492,9 @@ from hardware and memory budgets:
 | --- | --- | --- | --- |
 | `aarch64-apple-darwin` | Active (`sysctl` L2) | 4-wide NEON stencils (W^X `MAP_JIT`) | Portable 4-wide SIMD Tier 0 |
 | `aarch64-unknown-linux-gnu` | Active (`sysfs` L2) | 4-wide NEON stencils (W^X `mprotect`) | Portable 4-wide SIMD Tier 0 |
-| `x86_64-unknown-linux-gnu` | Active (`sysfs` L2) | Guarded (`Isa::native() == None`) | Portable 4-wide SIMD Tier 0 |
+| `x86_64-unknown-linux-gnu` | Active (`sysfs` L2) | SysV AMD64 stencils (W^X `mprotect`, `extern "sysv64"`) | Portable 4-wide SIMD Tier 0 |
 | `aarch64-pc-windows-msvc` | Row-at-a-time (`CacheSizeUnknown`); `vdbe_loop` runs | 4-wide NEON stencils (when OS allows) | Portable 4-wide SIMD Tier 0 |
-| `x86_64-pc-windows-msvc` | Row-at-a-time (`CacheSizeUnknown`); `vdbe_loop` runs | Guarded (`Isa::native() == None`) | Portable 4-wide SIMD Tier 0 |
+| `x86_64-pc-windows-msvc` | Row-at-a-time (`CacheSizeUnknown`); `vdbe_loop` runs | SysV AMD64 stencils (W^X `VirtualProtect`, `extern "sysv64"`) | Portable 4-wide SIMD Tier 0 |
 
    When executable memory is denied (`ExecPolicy::NoExecSandbox`) or `TierPolicy::ForceTier0` is
    set on any target, execution falls back seamlessly to portable 4-wide SIMD Tier 0.
@@ -1497,7 +1506,7 @@ from hardware and memory budgets:
      (`has_peers == true`), `try_enter_rewind_jit` stays in `vdbe_loop` copy-and-patch execution
      instead of falling back to unaccelerated scalar VDBE. `loop_at` recognizes both classic
      selection-vector loops and expression-aggregate loops (arithmetic, multi-predicate
-     `AND`/`OR`/`NOT`, parameters, and PostgreSQL `pg_proc_*` `int8` ops).
+     `AND`/`OR`/`NOT`, parameters, and PostgreSQL `pg_proc_*` `int4`/`int8` ops).
    - **Zero-intermediate direct decode (`try_run_copy_patch_direct`, `pack_stage_direct`):** Eligible
      `copy_patch` loops bypass `LeafBatch::decode_window` (`Vec<Slot>`) completely and decode
      referenced numeric columns (`serial_type 0..=9`, plus `PastEnd` schema defaults for
@@ -1576,8 +1585,9 @@ overflow cells, `ALTER TABLE ADD COLUMN` defaults, and alternating/prefix/suffix
 predicate-first late materialization skipping `>95%` of payload decodes on 1% and 0% selective
 scans; mid-scan `Interrupt`, tight-budget, and peer-cursor fallback tests; and 100,000-row steady-
 state parity and zero-realloc verification with no wall-clock test assertions), alongside
-`crates/engine/tests/vdbe_copy_patch.rs`, `crates/engine/tests/vdbe_copy_patch_e2e.rs`,
-`vdbe::{copy_patch,leaf_batch}` unit tests, and `p2-91-stencils/verify.py`.
+`crates/engine/tests/copy_patch_stencils.rs`, `crates/engine/tests/vdbe_copy_patch.rs`,
+`crates/engine/tests/vdbe_copy_patch_e2e.rs`, `vdbe::{copy_patch,leaf_batch}` unit tests, and
+`p2-91-stencils/verify.py`.
 
 Unquiesced release 100k-row dev-run telemetry on `aarch64-apple-darwin`
 (`cargo test --locked --release -p amphora-engine --test simd_leaf_batch -- --nocapture`,

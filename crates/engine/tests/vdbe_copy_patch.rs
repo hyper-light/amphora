@@ -15,10 +15,22 @@ use amphora_engine::copy_patch::{
     run_tier0, stitch_into, stitched_len, AggState, AggValues, AggWhere, ArithOp, Batch, Cell,
     CmpOp, ColumnType, Dialect, Executor, Isa, KernelError, KernelPlan, Op, TierStats,
 };
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 use amphora_engine::copy_patch::{CompiledKernel, PlanError, Sum, Tier1Run};
 use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// S9.1.4's code budget: 4 MiB (design item 9.1).
@@ -93,11 +105,29 @@ fn fill(plan: &KernelPlan, rows: usize, rng: &mut Rng, tame: bool) -> Batch {
 type Outcome = Result<(Vec<Cell>, AggValues), KernelError>;
 
 /// An operation, its operands, and the SQLite then PostgreSQL result.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 type IntCase = (Op, Option<i64>, Option<i64>, Expected, Expected);
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 type RealCase = (ArithOp, f64, f64, Expected, Expected);
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 type Expected = Result<Cell, KernelError>;
 
 fn tier0(plan: &KernelPlan, batch: &Batch, dialect: Dialect) -> Outcome {
@@ -153,7 +183,13 @@ fn corpus() -> Vec<KernelPlan> {
 
 /// S9.1.1: every corpus plan, in both dialects, on edge-heavy and tame batches, gives Tier 1
 /// (with its deopts) exactly Tier 0's rows, NULLs, aggregates and errors.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_1_tier1_matches_tier0_on_the_expression_filter_and_aggregate_corpus() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -201,7 +237,13 @@ fn s9_1_1_tier1_matches_tier0_on_the_expression_filter_and_aggregate_corpus() {
 }
 
 /// S9.1.1: hand-computed dialect results, on both tiers.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_1_overflow_division_and_null_semantics_per_dialect() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -325,7 +367,13 @@ fn s9_1_1_overflow_division_and_null_semantics_per_dialect() {
 }
 
 /// S9.1.1: SQLite `sum()` raises "integer overflow"; PostgreSQL `sum(int8)` is an exact numeric.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_1_sum_overflow_errors_on_sqlite_and_widens_on_postgres() {
     let executor = Executor::new(ARENA_BUDGET, ExecPolicy::Os);
@@ -438,7 +486,13 @@ fn tier0_scan(plan: &KernelPlan, batches: &[Batch], dialect: Dialect) -> (Vec<Ce
 
 /// S9.1.2: a 500k-row scan starts on Tier 0, is promoted mid-scan once its interpreted time
 /// reaches the measured stitch time, and returns exactly Tier 0's rows and aggregates.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_2_a_long_scan_is_promoted_mid_scan_with_identical_output() {
     let plan = scan_plan();
@@ -492,7 +546,13 @@ fn s9_1_3_exec_denied_falls_back_to_tier0_with_identical_results() {
 /// S9.1.3: on targets without native stencil execution, `compile` and `measure_stitch` refuse with
 /// `Unsupported` while `Executor::run` and `Executor::run_scan` run on Tier 0 with bit-identical
 /// results.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+)))]
 #[test]
 fn s9_1_3_non_aarch64_refuses_tier1_compile_and_falls_back_to_tier0() {
     assert_eq!(Isa::native(), None);
@@ -535,7 +595,13 @@ fn s9_1_3_non_aarch64_refuses_tier1_compile_and_falls_back_to_tier0() {
     assert_eq!(TierStats::get(&stats.tier1_execs), 0);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 fn plus_plan(k: i64) -> KernelPlan {
     KernelPlan::new(
         &[ColumnType::Int],
@@ -545,7 +611,13 @@ fn plus_plan(k: i64) -> KernelPlan {
     .unwrap()
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 fn plus_batch(plan: &KernelPlan) -> Batch {
     let mut batch = Batch::new(plan, 4).unwrap();
     for (row, v) in [Some(1), Some(2), None, Some(-5)].into_iter().enumerate() {
@@ -554,7 +626,13 @@ fn plus_batch(plan: &KernelPlan) -> Batch {
     batch
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 fn plus_expected(k: i64) -> Vec<Cell> {
     vec![
         Cell::Int(1 + k),
@@ -567,7 +645,13 @@ fn plus_expected(k: i64) -> Vec<Cell> {
 /// S9.1.4: 50,000 distinct plans through a 4 MiB arena while readers hold older kernels pinned:
 /// every plan returns its own patched immediate (no stale instruction cache), pinned kernels keep
 /// running exactly (no reuse under a running reader), and evicted tickets are refused as stale.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_4_fifty_thousand_plans_evict_under_pins_without_stale_code() {
     const PLANS: i64 = 50_000;
@@ -637,7 +721,13 @@ fn s9_1_4_fifty_thousand_plans_evict_under_pins_without_stale_code() {
 
 /// S9.1.4: a one-slot arena refuses a stitch with `AllSlotsPinned` while its kernel runs, and
 /// evicts it (refusing the old ticket as stale) once the pin is gone.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_4_a_pinned_slot_is_never_evicted_and_a_full_arena_refuses() {
     let slot_bytes = match Executor::new(1, ExecPolicy::Os).arena_error() {
@@ -1025,7 +1115,13 @@ fn s9_1_2_a_one_row_ad_hoc_scan_on_a_fresh_executor_never_stitches() {
 
 /// S9.1.1: a batch made for a plan with other slot types is refused on both tiers instead of
 /// reading an integer's bits as a real.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_1_a_batch_made_for_another_plan_is_refused_on_both_tiers() {
     let int_plan = KernelPlan::new(
@@ -1073,7 +1169,13 @@ fn s9_1_1_a_batch_made_for_another_plan_is_refused_on_both_tiers() {
 
 /// S9.1.1: a kernel compiled for one plan, handed to `run` with another, is not run: `run`
 /// answers from Tier 0 and `PinnedKernel::run` refuses it.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_1_a_kernel_compiled_for_another_plan_is_never_run() {
     let ins = [ColumnType::Int, ColumnType::Int];
@@ -1104,7 +1206,13 @@ fn s9_1_1_a_kernel_compiled_for_another_plan_is_never_run() {
 
 /// S9.1.4: a kernel compiled by one executor is refused as stale by another, whose arena may
 /// hold other code at the same slot and generation.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_4_a_kernel_from_another_executor_is_refused_as_stale() {
     let ins = [ColumnType::Int, ColumnType::Int];
@@ -1134,7 +1242,13 @@ fn s9_1_4_a_kernel_from_another_executor_is_refused_as_stale() {
 /// other threads pin and run each freshly written kernel: every run returns its own patched
 /// immediate (the reader's instruction fetch sees the new bytes), or its ticket is refused as
 /// stale because the slot moved on.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    )
+))]
 #[test]
 fn s9_1_4_readers_on_other_threads_run_freshly_recycled_slots_exactly() {
     const PAIRS: usize = 3;

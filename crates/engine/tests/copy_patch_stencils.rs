@@ -1,5 +1,6 @@
 //! Oracle parity and non-vacuity tests for `copy_patch` PG `int4*` checked stencils, `f64`
-//! (`REAL` / PG `float8*`) stencils, and verified native `x86_64` activation (`P2-9.1`, `T-T1.3.2`).
+//! (`REAL`) stencils, and verified native `x86_64` activation (`P2-9.1`, `S9.1.1`, `T-QT.7.4`,
+//! `T-PG.8.1`, `T-PG.9.2`).
 #![cfg_attr(
     test,
     allow(
@@ -13,11 +14,11 @@
 )]
 
 use amphora_engine::copy_patch::{
-    pg_proc_op_by_oid, run_tier0, stitch_into, stitched_len, AggState, AggWhere, ArithOp, Batch,
-    Cell, CmpOp, ColumnType, Dialect, Executor, Isa, KernelError, KernelPlan, Op, PgProcOp,
-    Tier1Run, TierPolicy, TierStats,
+    run_tier0, stitch_into, stitched_len, AggState, AggWhere, ArithOp, Batch, Cell, CmpOp,
+    ColumnType, Dialect, Executor, Isa, KernelError, KernelPlan, Op, Tier1Run, TierPolicy,
+    TierStats,
 };
-use amphora_engine::jit_mem::ExecPolicy;
+use amphora_engine::jit_mem::{CodeArenaError, ExecPolicy};
 use amphora_engine::{
     ConnectOpts, Connection, Database, LimboError, MemoryIO, Numeric, OpenOptions, PostgresDialect,
     SqliteDialect, Statement, StepResult, Value, IO,
@@ -163,7 +164,7 @@ fn pg_proc_name(src: &str, arity: usize, expected_oid: u32) -> String {
 /// and out-of-`i32` rows.
 /// Expect: bit-identical rows, exact PG SQLSTATE (`22003`/`22012`) and message, and non-vacuous
 /// native stencil execution (`tier1_execs > 0`, `tier1_compiled > 0`, `deopts > 0`).
-/// Serves: `T-T1.3.2`, `CLAUDE.md` §6.
+/// Serves: `P2-9.1` (`S9.1.1`), `T-QT.7.4`, `T-PG.8.1`, `T-PG.9.2`, `CLAUDE.md` §6.
 #[test]
 fn pg_int4_stencils_oracle_parity_boundaries_overflow_and_non_vacuity() {
     let (db0, conn0) = open_postgres_mem();
@@ -381,7 +382,7 @@ fn pg_int4_stencils_oracle_parity_boundaries_overflow_and_non_vacuity() {
 /// zero-multiplicand non-deopt check.
 /// Expect: bit-identical results (including `-0.0` sign bit), zero false deopts on `0.0 * -5.0`
 /// and `-0.0 / 5.0`, and `tier1_execs > 0` for `WHERE x IS NOT NULL`.
-/// Serves: `T-T1.3.2`, `CLAUDE.md` §6.
+/// Serves: `P2-9.1` (`S9.1.1`), `T-QT.7.4`, `CLAUDE.md` §6.
 #[test]
 fn f64_real_is_null_and_zero_mul_div_non_deopt_parity() {
     let (db0, conn0) = open_sqlite_mem();
@@ -630,7 +631,7 @@ impl Rng {
 /// `-0.0`/NaN/Inf boundary tables.
 /// Expect: exact bit-for-bit Tier-1 vs Tier-0 parity, exact `KernelError` codes, and non-vacuous
 /// `tier1_execs > 0` + `deopts > 0` on native hosts.
-/// Serves: `T-T1.3.2`, `CLAUDE.md` §6.
+/// Serves: `P2-9.1` (`S9.1.1`), `T-QT.7.4`, `CLAUDE.md` §6.
 #[test]
 fn direct_int4_realneg_and_mixed_kernel_plans_match_tier0_across_vector_and_tail_widths() {
     let ins = [
@@ -877,7 +878,7 @@ fn direct_int4_realneg_and_mixed_kernel_plans_match_tier0_across_vector_and_tail
 /// Do: execute mixed SQL queries combining PG `int4*`, PG `int8*`, and `DOUBLE PRECISION`
 /// expressions over the same table under `ForceTier0` and `ForceTier1` against the VDBE oracle.
 /// Expect: bit-identical rows and non-vacuous native stencil execution (`tier1_execs > 0`).
-/// Serves: `T-T1.3.2`, `CLAUDE.md` §6.
+/// Serves: `P2-9.1` (`S9.1.1`), `T-QT.7.4`, `T-PG.8.1`, `CLAUDE.md` §6.
 #[test]
 fn mixed_pg_int4_int8_and_f64_live_sql_oracle_parity() {
     let (db0, conn0) = open_postgres_mem();
@@ -1022,11 +1023,11 @@ fn decode_x64_insn(code: &[u8]) -> Option<(usize, Option<i64>)> {
 
 /// Do: stitch every `X64_*` and `A64_*` stencil (including all new `int4*` and `fneg` stencils),
 /// decode every `x86_64` stencil into whole instructions verifying every relative branch lands on
-/// an instruction boundary inside its stencil, verify all 33 PG catalog OIDs map to their exact
-/// `PgProcOp`, and verify `Isa::native()` matches the verified host target matrix.
-/// Expect: zero undecodable bytes, zero out-of-bounds branches, exact catalog mappings, and exact
-/// `Isa::native()` value for the compiled target.
-/// Serves: `T-T1.3.2`, `CLAUDE.md` §6/§12.
+/// an instruction boundary inside its stencil, and verify `Executor::compile` accepts every plan
+/// when `Isa::native().is_some()` and refuses with `CodeArenaError::Unsupported` otherwise.
+/// Expect: zero undecodable bytes, zero out-of-bounds branches, and `Executor::compile` matching
+/// `Isa::native()` across all 36 single-op plans.
+/// Serves: `P2-9.1` (`S9.1.1`), `T-QT.7.4`, `CLAUDE.md` §6/§12.
 #[test]
 fn all_x86_64_and_aarch64_stencils_stitch_decode_and_verify_native_isa() {
     let ins = [
@@ -1144,64 +1145,24 @@ fn all_x86_64_and_aarch64_stencils_stitch_decode_and_verify_native_isa() {
     }
     assert!(x64_branches > 0);
 
-    // Verify catalog OIDs for int4* and float8* match PostgreSQL 19 catalog.
-    assert_eq!(
-        pg_proc_op_by_oid(177),
-        Some(PgProcOp::Int4Arith(ArithOp::Add))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(181),
-        Some(PgProcOp::Int4Arith(ArithOp::Sub))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(141),
-        Some(PgProcOp::Int4Arith(ArithOp::Mul))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(154),
-        Some(PgProcOp::Int4Arith(ArithOp::Div))
-    );
-    assert_eq!(pg_proc_op_by_oid(212), Some(PgProcOp::Int4Neg));
-    assert_eq!(pg_proc_op_by_oid(65), Some(PgProcOp::Int4Cmp(CmpOp::Eq)));
-    assert_eq!(pg_proc_op_by_oid(144), Some(PgProcOp::Int4Cmp(CmpOp::Ne)));
-    assert_eq!(pg_proc_op_by_oid(66), Some(PgProcOp::Int4Cmp(CmpOp::Lt)));
-    assert_eq!(pg_proc_op_by_oid(149), Some(PgProcOp::Int4Cmp(CmpOp::Le)));
-    assert_eq!(pg_proc_op_by_oid(147), Some(PgProcOp::Int4Cmp(CmpOp::Gt)));
-    assert_eq!(pg_proc_op_by_oid(150), Some(PgProcOp::Int4Cmp(CmpOp::Ge)));
-    assert_eq!(
-        pg_proc_op_by_oid(218),
-        Some(PgProcOp::Float8Arith(ArithOp::Add))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(219),
-        Some(PgProcOp::Float8Arith(ArithOp::Sub))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(216),
-        Some(PgProcOp::Float8Arith(ArithOp::Mul))
-    );
-    assert_eq!(
-        pg_proc_op_by_oid(217),
-        Some(PgProcOp::Float8Arith(ArithOp::Div))
-    );
-    assert_eq!(pg_proc_op_by_oid(220), Some(PgProcOp::Float8Neg));
-    assert_eq!(pg_proc_op_by_oid(293), Some(PgProcOp::Float8Cmp(CmpOp::Eq)));
-    assert_eq!(pg_proc_op_by_oid(294), Some(PgProcOp::Float8Cmp(CmpOp::Ne)));
-    assert_eq!(pg_proc_op_by_oid(295), Some(PgProcOp::Float8Cmp(CmpOp::Lt)));
-    assert_eq!(pg_proc_op_by_oid(296), Some(PgProcOp::Float8Cmp(CmpOp::Le)));
-    assert_eq!(pg_proc_op_by_oid(297), Some(PgProcOp::Float8Cmp(CmpOp::Gt)));
-    assert_eq!(pg_proc_op_by_oid(298), Some(PgProcOp::Float8Cmp(CmpOp::Ge)));
-
-    #[cfg(target_arch = "aarch64")]
-    assert_eq!(Isa::native(), Some(Isa::Aarch64));
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_os = "linux", target_os = "windows")
-    ))]
-    assert_eq!(Isa::native(), Some(Isa::X86_64));
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(any(target_os = "linux", target_os = "windows"))
-    ))]
-    assert_eq!(Isa::native(), None);
+    // Verify live Executor::compile behavior matches Isa::native() across every stencil plan.
+    let executor = Executor::new(4 << 20, ExecPolicy::Os);
+    if Isa::native().is_some() {
+        assert_eq!(executor.arena_error(), None);
+        for (name, plan) in &plans {
+            assert!(
+                executor.compile(plan).is_ok(),
+                "native Executor::compile failed for {name}"
+            );
+        }
+        assert!(TierStats::get(&executor.stats().tier1_compiled) >= plans.len() as u64);
+    } else {
+        for (name, plan) in &plans {
+            assert_eq!(
+                executor.compile(plan),
+                Err(CodeArenaError::Unsupported),
+                "unsupported target must refuse {name}"
+            );
+        }
+    }
 }
