@@ -1610,6 +1610,60 @@ fn t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answe
     );
 }
 
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R4-GEMINI P2): an Execute that waits for a row lock
+/// inside a transaction block, refused because the disk refused a commit answered before the
+/// block began, is answered at its Flush and skips to its Sync. Do: a holder keeps row 2 locked;
+/// the waiter prepares an UPDATE of row 2; on a disk that refuses every write, it sends in one
+/// write an UPDATE of row 1, `begin`, Bind of the prepared UPDATE to portal `p` and Sync, then
+/// Execute of `p` and Flush; once answered, a Sync. Expect, while the holder is open: the three
+/// cycles each answered by one ErrorResponse 58030, with ReadyForQuery `I`, `E` and `E`; the
+/// Execute by one ErrorResponse 58030; the Sync by ReadyForQuery `E` alone.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush()
+ {
+    on_a_refusing_disk(
+        "t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let mut prepare = frontend(b'P', b"u2\0update lk set b = 99 where a = 2\0\0\0");
+                prepare.extend(frontend(b'S', b""));
+                waiter.send(&prepare).await;
+                for tag in *b"1Z" {
+                    assert_eq!(waiter.recv().await.unwrap().0, tag);
+                }
+                let open = refuse_every_write();
+                let mut burst = frontend(b'Q', b"update lk set b = 11 where a = 1\0");
+                burst.extend(frontend(b'Q', b"begin\0"));
+                burst.extend(frontend(b'B', b"p\0u2\0\0\0\0\0\0\0"));
+                burst.extend(frontend(b'S', b""));
+                burst.extend(frontend(b'E', b"p\0\0\0\0\0"));
+                burst.extend(frontend(b'H', b""));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 3).await;
+                let execute = waiter.recv().await.unwrap();
+                waiter.send(&frontend(b'S', b"")).await;
+                let sync = answered_cycles(&mut waiter, 1).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                for (cycle, status) in cycles.iter().zip([b"I", b"E", b"E"]) {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.len(), 2, "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', status.to_vec())), "{cycles:?}");
+                }
+                assert_eq!(
+                    refusals(std::slice::from_ref(&execute)),
+                    ["58030"],
+                    "{execute:?}"
+                );
+                assert_eq!(sync, [vec![(b'Z', b"E".to_vec())]], "{sync:?}");
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
 /// AC-MB.1.1, AC-MB.1.2, T-PG.2.3: a session refused 53200 gives back all it held. Do: under a
 /// 64 KiB budget, log one session in and let it wait; log a second in and send the header of a
 /// 128 KiB Query. Expect: the second is refused 53200 and closed, and the sessions then hold exactly

@@ -138,6 +138,9 @@ Falsified by: `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes`
 `t_pg_2_3_a_client_that_closes_its_side_after_a_statement_reads_its_answer`,
 `t_pg_14_3_a_statement_waiting_for_a_lock_does_not_hold_back_earlier_answers`,
 `t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open`,
-`t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once` and
-`t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once`
-(`crates/amphora/tests/postgres_listener.rs`).
+`t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once`,
+`t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once` and
+`t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush`
+(`crates/amphora/tests/postgres_listener.rs`; the last three: a statement stopped on a row-lock
+wait is refused with the held answers a refused commit drops, as a COPY FROM STDIN is, and answered
+once).

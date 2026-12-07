@@ -1503,7 +1503,8 @@ impl Session {
     /// dropped ends: a Query's with ReadyForQuery, an Execute's skipping to the Sync
     /// (`protocol.sgml`, "COPY Operations"). So does a statement a row-lock wait stopped, a Sync's
     /// as a Query's and a Flush's as an Execute's, here rather than when it is resumed, so its
-    /// cycle is refused once.
+    /// cycle is refused once; one stopped inside the block the last ReadyForQuery held reported
+    /// is that block's statement, so its refusal, not that cycle's, ends it.
     pub fn refuse_held(&mut self, out: &mut Vec<u8>, error: &PgError) -> Result<(), PgError> {
         let held = std::mem::take(out);
         let mut frames = Vec::new();
@@ -1524,6 +1525,19 @@ impl Session {
         let unsynced = last_ready.map_or(!frames.is_empty(), |last| {
             last.saturating_add(1) < frames.len()
         });
+        let ends_in_block = !unsynced
+            && last_ready
+                .and_then(|last| frames.get(last))
+                .and_then(|m| m.last())
+                == Some(&b'T');
+        let waiting_in_block = ends_in_block
+            && matches!(
+                self.phase,
+                Phase::Ready {
+                    activity: Activity::Waiting(_),
+                    ..
+                }
+            );
         let mut cycle_start = out.len();
         let mut dropped = false;
         for (index, message) in frames.iter().enumerate() {
@@ -1544,7 +1558,7 @@ impl Session {
                 out.truncate(cycle_start);
             }
             let held_status = message.last().copied().unwrap_or(b'I');
-            let status = if Some(index) == last_ready && !unsynced && held_status == b'T' {
+            let status = if Some(index) == last_ready && ends_in_block && !waiting_in_block {
                 self.refuse_statement(error, out)?;
                 self.tx_status()
             } else {
@@ -1558,7 +1572,7 @@ impl Session {
             dropped = false;
             cycle_start = out.len();
         }
-        if unsynced || last_ready.is_none() {
+        if unsynced || last_ready.is_none() || waiting_in_block {
             if !dropped {
                 out.truncate(cycle_start);
             }

@@ -1139,7 +1139,12 @@ Sync]`, `[Parse, Bind, Describe, Sync]`) or a Flush sent it (a Parse and Flush),
 answers its first message, the ParseComplete, CloseComplete or description held dropped with the
 rest (`[Parse, Sync]` is answered ErrorResponse, ReadyForQuery), so no message is answered twice. A COPY FROM STDIN whose CopyInResponse was held ends with the
 refusal: a Query's then answers ReadyForQuery, an Execute's skips to its Sync, and the session
-leaves COPY either way (`protocol.sgml`, "COPY Operations"). That Sync is answered
+leaves COPY either way (`protocol.sgml`, "COPY Operations"). So does a statement a row-lock wait
+stopped when answers of its cycle were held, or when it began inside the transaction block the last
+held ReadyForQuery reported: a Query's or a Sync's then answers ReadyForQuery, an Execute's or a
+Flush's skips to its Sync, and the wait ends there, so its cycle is refused once and never resumed
+to answer nothing; inside the block, that cycle is refused as the others are and the statement's
+own refusal fails the block. That Sync is answered
 ReadyForQuery alone, as 19 answers the Sync that ends `ignore_till_sync` (REL_19_0 `postgres.c:440-443`,
 `:4839`, `:5054-5065`): a step begun while the session skips to Sync (a skipped message, the input
 running out, the Sync that ends the skip) runs nothing, and unless it commits it waits on no commit
@@ -1168,7 +1173,12 @@ session answering the next Query) and `session.rs`
 `a_commit_at_sync_holds_back_the_answers_of_its_whole_cycle`, `tests/postgres_listener.rs`
 `t_pg_14_3_a_write_pipelined_before_a_lock_wait_is_answered_while_the_holder_is_open` (an UPDATE
 pipelined before one that waits on another session's open transaction is answered before that
-transaction commits), and `tests/daemon_lifecycle.rs`
+transaction commits), `t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once`,
+`t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once` and
+`t_pg_14_3_an_execute_waiting_for_a_lock_in_a_block_refused_by_an_earlier_commit_is_answered_at_its_flush`
+(a statement waiting on a row lock behind a commit the disk refuses answered by one ErrorResponse
+while the holder is open, a Query's with ReadyForQuery, an Execute's at its Flush and then skipped
+to its Sync), and `tests/daemon_lifecycle.rs`
 `an_acknowledged_pg_commit_survives_an_abrupt_kill_of_the_daemon` (`amphora start --pg`: a Query's
 and a Bind/Execute/Sync's acknowledged UPDATEs there after `SIGKILL`) and
 `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes` (64 prepared INSERTs sent in one
@@ -1176,8 +1186,9 @@ write over TLS, answered in order in at most two).
 
 **What would falsify it.** An acknowledgement read by a client for a commit absent after a crash
 (the reopen tests); a pipeline whose commits take one flush each (the flush count above); an
-answer that leaves before one asked earlier (the in-order assertions); or an answer written before a
-row-lock wait that the client reads only once the lock's holder ends (T-PG.14.3).
+answer that leaves before one asked earlier (the in-order assertions); an answer written before a
+row-lock wait that the client reads only once the lock's holder ends; or a statement waiting on a
+row lock behind a commit the disk refuses that is answered twice or never (T-PG.14.3).
 
 ## 13. A prepared point SELECT answers from the engine's borrow of its row
 
