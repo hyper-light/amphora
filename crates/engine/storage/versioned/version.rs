@@ -6235,10 +6235,17 @@ impl Clock {
     /// Advances the GC reclamation floor strictly before pruning row versions or validation
     /// history (`SeqCst` Dekker-paired with durable snapshot pinning).
     #[inline]
-    fn advance_gc_floor(&self, ts: Ts) {
+    pub(crate) fn advance_gc_floor(&self, ts: Ts) {
         if ts > self.gc_floor.load(Ordering::Acquire) {
             self.gc_floor.fetch_max(ts, Ordering::SeqCst);
         }
+    }
+
+    /// Current published GC reclamation floor (`<=` every live snapshot's start).
+    #[inline]
+    #[must_use]
+    pub(crate) fn gc_floor(&self) -> Ts {
+        self.gc_floor.load(Ordering::Acquire)
     }
 
     /// Records under `Clock::publish` (before `visible` advances) that a commit at `ts` carried an

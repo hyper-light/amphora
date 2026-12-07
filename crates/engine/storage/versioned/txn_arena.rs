@@ -236,6 +236,67 @@ impl HeaderMetadata {
         }
     }
 
+    #[inline]
+    const fn pack_pair(lo: u32, hi: u32) -> u64 {
+        let [a0, a1, a2, a3] = lo.to_le_bytes();
+        let [b0, b1, b2, b3] = hi.to_le_bytes();
+        u64::from_le_bytes([a0, a1, a2, a3, b0, b1, b2, b3])
+    }
+
+    #[inline]
+    const fn unpack_pair(word: u64) -> (u32, u32) {
+        let [a0, a1, a2, a3, b0, b1, b2, b3] = word.to_le_bytes();
+        (
+            u32::from_le_bytes([a0, a1, a2, a3]),
+            u32::from_le_bytes([b0, b1, b2, b3]),
+        )
+    }
+
+    /// Packs all 12 32-bit header fields losslessly into 6 `u64` words for lock-free atomic
+    /// seqlock publication without `unsafe`.
+    #[inline]
+    #[must_use]
+    pub const fn to_words(self) -> [u64; 6] {
+        [
+            Self::pack_pair(self.schema_cookie, self.user_version.cast_unsigned()),
+            Self::pack_pair(self.application_id.cast_unsigned(), self.pg_next_oid),
+            Self::pack_pair(
+                self.database_format,
+                self.default_page_cache_size.cast_unsigned(),
+            ),
+            Self::pack_pair(self.largest_root_page_number, self.text_encoding),
+            Self::pack_pair(self.incremental_vacuum, self.version_valid_for),
+            Self::pack_pair(self.free_page_count, self.page_size),
+        ]
+    }
+
+    /// Reconstructs a [`HeaderMetadata`] from the 6 `u64` words produced by [`Self::to_words`].
+    #[inline]
+    #[must_use]
+    pub const fn from_words(words: [u64; 6]) -> Self {
+        let [w0, w1, w2, w3, w4, w5] = words;
+        let (schema_cookie, user_version_u32) = Self::unpack_pair(w0);
+        let (application_id_u32, pg_next_oid) = Self::unpack_pair(w1);
+        let (database_format, default_page_cache_size_u32) = Self::unpack_pair(w2);
+        let (largest_root_page_number, text_encoding) = Self::unpack_pair(w3);
+        let (incremental_vacuum, version_valid_for) = Self::unpack_pair(w4);
+        let (free_page_count, page_size) = Self::unpack_pair(w5);
+        Self {
+            schema_cookie,
+            user_version: user_version_u32.cast_signed(),
+            application_id: application_id_u32.cast_signed(),
+            pg_next_oid,
+            database_format,
+            default_page_cache_size: default_page_cache_size_u32.cast_signed(),
+            largest_root_page_number,
+            text_encoding,
+            incremental_vacuum,
+            version_valid_for,
+            free_page_count,
+            page_size,
+        }
+    }
+
     /// Encodes the four core header fields into a fixed-width 28-byte v1 little-endian array.
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
         let [m0, m1, m2, m3] = Self::MAGIC;

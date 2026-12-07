@@ -3590,6 +3590,38 @@ impl Connection {
             pager.set_schema_cookie(None);
         }
 
+        if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_read_only_snap_pinned() {
+                let snap_cookie = switch.effective_schema_cookie();
+                if self.schema.read().schema_version == snap_cookie {
+                    return Ok(());
+                }
+                let matching_db_schema = {
+                    let db_schema = self.db.schema.lock();
+                    if db_schema.schema_version == snap_cookie {
+                        Some(db_schema.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(adopted) = matching_db_schema {
+                    self.replace_main_schema(adopted);
+                    self.bump_prepare_context_generation();
+                    return Ok(());
+                }
+                self.set_tx_state(TransactionState::Read);
+                let reparse_result = self.reparse_schema();
+                let previous = self.transaction_state.swap(TransactionState::None);
+                reparse_result?;
+                if !matches!(previous, TransactionState::None | TransactionState::Read) {
+                    return Err(LimboError::InternalError(format!(
+                        "unexpected end transaction state during pinned snapshot reparse: {previous:?}"
+                    )));
+                }
+                return Ok(());
+            }
+        }
+
         let on_disk_schema_version = if let Some(switch) = self.versioned.as_ref() {
             switch.effective_schema_cookie()
         } else if mv_store.as_ref().is_some() {
@@ -3819,6 +3851,7 @@ impl Connection {
             ));
         };
         let _guard = switch.enter_read_only_snap(None)?;
+        self.maybe_reparse_schema()?;
         f(self)
     }
 
@@ -3835,6 +3868,7 @@ impl Connection {
             ));
         };
         let _guard = switch.enter_read_only_snap(Some(min_ts))?;
+        self.maybe_reparse_schema()?;
         f(self)
     }
 
@@ -5653,6 +5687,10 @@ impl Connection {
         matches!(self.get_tx_state(), TransactionState::None)
             && self.get_mv_tx().is_none()
             && self.next_attached_mv_tx().is_none()
+            && !self
+                .versioned
+                .as_ref()
+                .is_some_and(|s| s.is_read_only_snap_pinned())
     }
 
     /// Whether `Program::abort()` for an already-completed (`Done`/`Init`) statement with clean
@@ -5730,6 +5768,19 @@ impl Connection {
     }
 
     pub(crate) fn refresh_schema_from_shared_for_reprepare(&self) {
+        if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_read_only_snap_pinned() {
+                let snap_cookie = switch.effective_schema_cookie();
+                let schema = self.db.schema.lock().clone();
+                if schema.schema_version == snap_cookie
+                    && self.schema.read().schema_version != snap_cookie
+                {
+                    self.replace_main_schema(schema);
+                    self.bump_prepare_context_generation();
+                }
+                return;
+            }
+        }
         let current_schema = self.schema.read().clone();
         let schema = self.db.schema.lock().clone();
         if current_schema.schema_version < schema.schema_version

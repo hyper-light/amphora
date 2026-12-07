@@ -6238,7 +6238,7 @@ pub fn op_transaction_inner(
                                 if write {
                                     return Err(LimboError::ReadOnly.into());
                                 }
-                                if !switch.storage().schema_cookie_matches(*schema_cookie) {
+                                if switch.effective_schema_cookie() != *schema_cookie {
                                     return Err(LimboError::SchemaUpdated.into());
                                 }
                                 if conn.get_auto_commit() {
@@ -6426,9 +6426,11 @@ pub fn op_transaction_inner(
                         if is_main_db && !program.writes_pager_header && !pager.holds_write_lock() {
                             if let Some(switch) = program.connection.main_versioned() {
                                 if let Some(gen_before) = switch.take_pager_cookie_gen() {
-                                    switch
-                                        .storage()
-                                        .cache_schema_cookie(gen_before, header_schema_cookie);
+                                    if switch.is_idle_clean() {
+                                        switch
+                                            .storage()
+                                            .cache_schema_cookie(gen_before, header_schema_cookie);
+                                    }
                                 }
                             }
                         }
@@ -18938,7 +18940,15 @@ pub fn op_read_cookie(
 ) -> InsnResult {
     load_insn!(ReadCookie { db, dest, cookie }, insn);
     if let Some(switch) = program.connection.versioned_for(*db) {
-        let header = switch.effective_header();
+        let pin_in_tx = !program.connection.get_auto_commit()
+            && !matches!(cookie, Cookie::PageSize)
+            && (*db != crate::MAIN_DB_ID
+                || !matches!(program.connection.get_tx_state(), TransactionState::None));
+        let header = if pin_in_tx {
+            switch.effective_header_pinned()?
+        } else {
+            switch.effective_header()
+        };
         let cookie_value: i64 = match cookie {
             Cookie::ApplicationId => i64::from(header.application_id),
             Cookie::DatabaseFormat => i64::from(header.database_format),

@@ -2033,41 +2033,85 @@ impl Switch {
         self.db.header_metadata()
     }
 
-    /// Effective header metadata visible to this connection (overlaying any uncommitted
-    /// `HeaderDelta` / `Op::Header` buffered in the active transaction).
+    /// Effective header metadata visible to this connection at its active snapshot (`ReadOnlySnap`
+    /// or `Txn::snapshot().start`), overlaying any uncommitted `HeaderDelta` / `Op::Header` buffered
+    /// in the active transaction.
     pub fn effective_header(&self) -> HeaderMetadata {
-        let base = self.db.header_metadata();
-        let shared = {
+        if self.is_idle_clean() {
+            return self.db.header_metadata();
+        }
+        let snap_or_txn = {
             let state = self.state.lock();
-            state.shared_txn().cloned()
+            match &state.tx {
+                ActiveTx::None => None,
+                ActiveTx::ReadOnlySnap { snap, .. } => Some(Ok(snap.start)),
+                ActiveTx::Txn(shared) => Some(Err(shared.clone())),
+            }
         };
-        match shared {
-            Some(shared) => shared
-                .lock()
-                .as_ref()
-                .map_or(base, |txn| txn.effective_header(base)),
-            None => base,
+        match snap_or_txn {
+            None => self.db.header_metadata(),
+            Some(Ok(read_ts)) => self.db.header_at(read_ts),
+            Some(Err(shared)) => match shared.lock().as_ref() {
+                Some(txn) => {
+                    let base = self.db.header_at(txn.snapshot().start);
+                    txn.effective_header(base)
+                }
+                None => self.db.header_metadata(),
+            },
+        }
+    }
+
+    /// Like [`Self::effective_header`], pinning a read transaction snapshot first when inside an
+    /// explicit `BEGIN` transaction that has not yet opened any table cursor, so a cookie read as
+    /// the first statement in `BEGIN` pins the exact same snapshot as subsequent row reads.
+    pub fn effective_header_pinned(&self) -> Result<HeaderMetadata> {
+        let snap_or_txn = {
+            let mut state = self.state.lock();
+            match &state.tx {
+                ActiveTx::ReadOnlySnap { snap, .. } => Ok(snap.start),
+                ActiveTx::Txn(shared) => Err(shared.clone()),
+                ActiveTx::None => {
+                    let shared = self.txn_locked(&mut state, false, Opening::InTransaction)?;
+                    Err(shared)
+                }
+            }
+        };
+        match snap_or_txn {
+            Ok(read_ts) => Ok(self.db.header_at(read_ts)),
+            Err(shared) => Ok(match shared.lock().as_ref() {
+                Some(txn) => {
+                    let base = self.db.header_at(txn.snapshot().start);
+                    txn.effective_header(base)
+                }
+                None => self.db.header_metadata(),
+            }),
         }
     }
 
     /// Effective `schema_cookie` visible to this connection (lock-free single `Acquire` load when
-    /// idle; overlays uncommitted `SchemaVersion` delta when in a DDL transaction).
+    /// idle; reads snapshot-consistent `schema_cookie` when in `ReadOnlySnap` or `Txn`, overlaying
+    /// any uncommitted `SchemaVersion` delta).
     #[inline]
     pub fn effective_schema_cookie(&self) -> u32 {
         let committed = self.storage.schema_cookie();
         if self.is_idle_clean() {
             return committed;
         }
-        let shared = {
+        let snap_or_txn = {
             let state = self.state.lock();
-            state.shared_txn().cloned()
+            match &state.tx {
+                ActiveTx::None => None,
+                ActiveTx::ReadOnlySnap { snap, .. } => Some(Ok(snap.start)),
+                ActiveTx::Txn(shared) => Some(Err(shared.clone())),
+            }
         };
-        match shared {
-            Some(shared) => shared
-                .lock()
-                .as_ref()
-                .map_or(committed, |txn| txn.effective_schema_cookie(committed)),
+        match snap_or_txn {
             None => committed,
+            Some(Ok(read_ts)) => self.db.header_at(read_ts).schema_cookie,
+            Some(Err(shared)) => shared.lock().as_ref().map_or(committed, |txn| {
+                let base = self.db.header_at(txn.snapshot().start).schema_cookie;
+                txn.effective_schema_cookie(base)
+            }),
         }
     }
 
@@ -2328,6 +2372,9 @@ impl Switch {
     /// holds the publish lock never waits on a pager reader (a commit's checkpoint is passive), so
     /// a reader that waits here holds nothing it waits for.
     pub fn await_published(&self) {
+        if self.is_read_only_snap_pinned() {
+            return;
+        }
         #[cfg(test)]
         self.told_publish_wait();
         let published = self.db.v.clock.at_publish(|ts| ts);

@@ -1145,3 +1145,264 @@ fn provisional_ddl_sparse_and_out_of_order_replay_recovers_cleanly() {
         );
     }
 }
+
+#[test]
+fn sealed_snapshot_keeps_row_and_cookie_together() {
+    let sim = Arc::new(Simulated::new(41, 2).unwrap());
+    let db = Database::open(
+        Arc::new(MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_attach(true))
+            .with_versioned_disk(sim),
+    )
+    .unwrap();
+    let a = db.connect(ConnectOpts::new()).unwrap();
+    let b = db.connect(ConnectOpts::new()).unwrap();
+
+    b.execute("CREATE TABLE t(v INTEGER)").unwrap();
+    b.execute("INSERT INTO t VALUES (11)").unwrap();
+    b.execute("PRAGMA user_version = 11").unwrap();
+    b.execute("PRAGMA application_id = 111").unwrap();
+    let sv_11 = query_i64(&b, "PRAGMA schema_version");
+
+    // (a) `with_read_only_snap` must keep rows and cookies at the exact pinned snapshot even
+    //     when another connection commits row, cookie, and DDL updates concurrently.
+    a.with_read_only_snap(|c| {
+        assert_eq!(
+            (
+                query_i64(c, "SELECT v FROM t"),
+                query_i64(c, "PRAGMA user_version"),
+                query_i64(c, "PRAGMA application_id"),
+                query_i64(c, "PRAGMA schema_version"),
+            ),
+            (11, 11, 111, sv_11)
+        );
+        b.execute("BEGIN").unwrap();
+        b.execute("UPDATE t SET v = 22").unwrap();
+        b.execute("PRAGMA user_version = 22").unwrap();
+        b.execute("PRAGMA application_id = 222").unwrap();
+        b.execute("CREATE TABLE u(x INTEGER)").unwrap();
+        b.execute("COMMIT").unwrap();
+
+        assert_eq!(
+            (
+                query_i64(c, "SELECT v FROM t"),
+                query_i64(c, "PRAGMA user_version"),
+                query_i64(c, "PRAGMA application_id"),
+                query_i64(c, "PRAGMA schema_version"),
+                query_i64(c, "SELECT count(*) FROM sqlite_schema WHERE name = 'u'"),
+            ),
+            (11, 11, 111, sv_11, 0)
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // After exiting `with_read_only_snap`, `a` observes the committed `(22, 22, 222)` state.
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+            query_i64(&a, "PRAGMA application_id"),
+            query_i64(&a, "PRAGMA schema_version"),
+        ),
+        (22, 22, 222, sv_11 + 1)
+    );
+
+    // (b1) Regular explicit `BEGIN` MVCC snapshot (`SELECT` first) must keep rows and cookies
+    //      consistent against concurrent commits.
+    a.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&a, "SELECT v FROM t"), 22);
+    assert_eq!(query_i64(&a, "PRAGMA user_version"), 22);
+    b.execute("BEGIN").unwrap();
+    b.execute("UPDATE t SET v = 33").unwrap();
+    b.execute("PRAGMA user_version = 33").unwrap();
+    b.execute("PRAGMA application_id = 333").unwrap();
+    b.execute("COMMIT").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+            query_i64(&a, "PRAGMA application_id"),
+        ),
+        (22, 22, 222)
+    );
+    a.execute("COMMIT").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+            query_i64(&a, "PRAGMA application_id"),
+        ),
+        (33, 33, 333)
+    );
+
+    // (b2) Explicit `BEGIN` where `PRAGMA user_version` is the FIRST statement pins the snapshot
+    //      so a subsequent `SELECT` never tears against a concurrent commit.
+    a.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&a, "PRAGMA user_version"), 33);
+    b.execute("BEGIN").unwrap();
+    b.execute("UPDATE t SET v = 44").unwrap();
+    b.execute("PRAGMA user_version = 44").unwrap();
+    b.execute("COMMIT").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+        ),
+        (33, 33)
+    );
+    a.execute("COMMIT").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+        ),
+        (44, 44)
+    );
+
+    // (c) Own uncommitted cookie write inside `BEGIN` is visible to self, stays isolated from
+    //     concurrent commits to other cookies/rows, and rolls back cleanly.
+    a.execute("BEGIN").unwrap();
+    assert_eq!(query_i64(&a, "SELECT v FROM t"), 44);
+    a.execute("PRAGMA user_version = 55").unwrap();
+    assert_eq!(query_i64(&a, "PRAGMA user_version"), 55);
+    b.execute("BEGIN").unwrap();
+    b.execute("UPDATE t SET v = 66").unwrap();
+    b.execute("PRAGMA application_id = 666").unwrap();
+    b.execute("COMMIT").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+            query_i64(&a, "PRAGMA application_id"),
+        ),
+        (44, 55, 333)
+    );
+    a.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        (
+            query_i64(&a, "SELECT v FROM t"),
+            query_i64(&a, "PRAGMA user_version"),
+            query_i64(&a, "PRAGMA application_id"),
+        ),
+        (66, 44, 666)
+    );
+
+    // Multiple overlapping snapshots at distinct committed header versions each observe their own.
+    let c = db.connect(ConnectOpts::new()).unwrap();
+    a.with_read_only_snap(|ca| {
+        assert_eq!(query_i64(ca, "PRAGMA user_version"), 44);
+        b.execute("PRAGMA user_version = 77").unwrap();
+        c.with_read_only_snap(|cc| {
+            assert_eq!(query_i64(cc, "PRAGMA user_version"), 77);
+            b.execute("PRAGMA user_version = 88").unwrap();
+            assert_eq!(query_i64(ca, "PRAGMA user_version"), 44);
+            assert_eq!(query_i64(cc, "PRAGMA user_version"), 77);
+            assert_eq!(query_i64(&b, "PRAGMA user_version"), 88);
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(query_i64(&a, "PRAGMA user_version"), 88);
+}
+
+#[test]
+fn directory_fsync_preserves_existing_file_name() {
+    // 1. Exact blind-review repro: durable file overwritten in-place without `sync_file`, followed
+    //    by unrelated `create_dir` + `sync_dir` + `power_cut` must NEVER lose the durable name.
+    let disk = Simulated::new(42, 2).unwrap();
+    disk.write_file("manifest", b"old").unwrap();
+    disk.sync_file("manifest").unwrap();
+    disk.sync_dir().unwrap();
+    disk.write_file("manifest", b"new").unwrap();
+    disk.create_dir("generation").unwrap();
+    disk.sync_dir().unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(
+        disk.read_file("manifest").unwrap(),
+        Some(b"old".to_vec()),
+        "in-place unsynced overwrite + directory sync must preserve durable file name and durable bytes"
+    );
+    assert!(
+        disk.list_entries()
+            .unwrap()
+            .contains(&"generation".to_owned()),
+        "synced directory creation must survive power_cut"
+    );
+
+    // 2. Atomic `rename_file` over an existing durable target:
+    //    - Before `sync_dir()`, `power_cut()` must keep the previous durable target (`b"old"`),
+    //      even if `sync_file` was called on the renamed temp inode!
+    disk.write_file("manifest.tmp", b"v2").unwrap();
+    disk.sync_file("manifest.tmp").unwrap();
+    disk.rename_file("manifest.tmp", "manifest").unwrap();
+    disk.sync_file("manifest").unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(
+        disk.read_file("manifest").unwrap(),
+        Some(b"old".to_vec()),
+        "rename over durable target without sync_dir must keep previous durable target on power_cut"
+    );
+    assert_eq!(disk.read_file("manifest.tmp").unwrap(), None);
+
+    //    - After `sync_file(tmp)` + `rename_file(tmp, target)` + `sync_dir()`, `power_cut()` must
+    //      yield `tmp`'s durable bytes at `target` and `tmp` absent!
+    disk.write_file("manifest.tmp", b"v2").unwrap();
+    disk.sync_file("manifest.tmp").unwrap();
+    disk.rename_file("manifest.tmp", "manifest").unwrap();
+    disk.sync_dir().unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(disk.read_file("manifest").unwrap(), Some(b"v2".to_vec()));
+    assert_eq!(disk.read_file("manifest.tmp").unwrap(), None);
+
+    // 3. In-place overwrite + `sync_file` on an already-durable name persists without a second
+    //    `sync_dir`; `remove_file` without `sync_dir` reverts cleanly on `power_cut`.
+    disk.write_file("manifest", b"v3").unwrap();
+    disk.sync_file("manifest").unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(disk.read_file("manifest").unwrap(), Some(b"v3".to_vec()));
+    disk.remove_file("manifest").unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(disk.read_file("manifest").unwrap(), Some(b"v3".to_vec()));
+    disk.remove_file("manifest").unwrap();
+    disk.sync_dir().unwrap();
+    disk.power_cut().unwrap();
+    assert_eq!(disk.read_file("manifest").unwrap(), None);
+
+    // 4. Subdirectory durability (`gen-1/manifest`) across in-place overwrite + `sync_dir` +
+    //    parent `power_cut`.
+    disk.create_dir("gen-1").unwrap();
+    disk.sync_dir().unwrap();
+    let sub = disk.open_subdir("gen-1", 2).unwrap();
+    sub.write_file("manifest", b"sub-old").unwrap();
+    sub.sync_file("manifest").unwrap();
+    sub.sync_dir().unwrap();
+    sub.write_file("manifest", b"sub-new").unwrap();
+    sub.create_dir("nested").unwrap();
+    sub.sync_dir().unwrap();
+    disk.power_cut().unwrap();
+    let sub_after = disk.open_subdir("gen-1", 2).unwrap();
+    assert_eq!(
+        sub_after.read_file("manifest").unwrap(),
+        Some(b"sub-old".to_vec())
+    );
+    assert!(sub_after
+        .list_entries()
+        .unwrap()
+        .contains(&"nested".to_owned()));
+
+    // 5. Real OS `Files` parity for atomic `rename_file` replacing an existing file.
+    let dir = tempfile::tempdir().unwrap();
+    let files = Files::open(dir.path(), 2).unwrap();
+    files.write_file("manifest", b"old").unwrap();
+    files.sync_file("manifest").unwrap();
+    files.sync_dir().unwrap();
+    files.write_file("manifest.tmp", b"new").unwrap();
+    files.sync_file("manifest.tmp").unwrap();
+    files.rename_file("manifest.tmp", "manifest").unwrap();
+    files.sync_dir().unwrap();
+    assert_eq!(files.read_file("manifest").unwrap(), Some(b"new".to_vec()));
+    assert_eq!(files.read_file("manifest.tmp").unwrap(), None);
+}

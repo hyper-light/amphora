@@ -21,7 +21,7 @@ use crate::sync::Mutex;
 use crate::Result;
 #[cfg(unix)]
 use smallvec::SmallVec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// A database's files.
@@ -2657,10 +2657,12 @@ impl Disk for Files {
 #[cfg(test)]
 const SECTOR: usize = io_ring::LOGICAL_SECTOR_BYTES;
 
+/// Simulated file inode separating volatile file bytes (`write_file`) from durable file bytes
+/// (`sync_file`), orthogonal to directory entry durability (`sync_dir`).
 #[derive(Clone)]
-struct SimNamespaceFile {
-    data: Vec<u8>,
-    synced: bool,
+struct SimInode {
+    pending: Vec<u8>,
+    durable: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -2674,10 +2676,13 @@ struct SimState {
     slot: RingSlot,
     file_states: Box<[FileSyncState]>,
     extra_barrier_counts: BarrierCounts,
-    /// Volatile namespace files (reverted to `durable_files` on `power_cut`).
-    pending_files: BTreeMap<String, SimNamespaceFile>,
-    /// Durable namespace files committed by `sync_file` + `sync_dir`.
-    durable_files: BTreeMap<String, Vec<u8>>,
+    /// Inode table indexed by monotonic inode ID (`pending` vs `durable` bytes per inode).
+    inodes: BTreeMap<u64, SimInode>,
+    next_inode: u64,
+    /// Volatile directory file entries (`name -> inode_id`, reverted to `durable_entries` on `power_cut`).
+    pending_entries: BTreeMap<String, u64>,
+    /// Durable directory file entries committed by `sync_dir`.
+    durable_entries: BTreeMap<String, u64>,
     /// Volatile child directories (reverted to `durable_dirs` on `power_cut`).
     pending_dirs: BTreeMap<String, SimNamespaceDir>,
     /// Durable child directories committed by `sync_dir`.
@@ -2696,6 +2701,12 @@ impl SimState {
         self.file_states
             .get(usize::from(idx))
             .ok_or_else(|| LimboError::InternalError("versioned storage: missing sim state".into()))
+    }
+
+    fn gc_unreferenced_inodes(&mut self) {
+        let mut live: BTreeSet<u64> = self.pending_entries.values().copied().collect();
+        live.extend(self.durable_entries.values().copied());
+        self.inodes.retain(|ino, _| live.contains(ino));
     }
 }
 
@@ -2741,8 +2752,10 @@ impl Simulated {
                 slot: RingSlot::new(bank_idx, initial_bank, max_bank, config.alignment_bytes),
                 file_states: file_states.into_boxed_slice(),
                 extra_barrier_counts: BarrierCounts::new(),
-                pending_files: BTreeMap::new(),
-                durable_files: BTreeMap::new(),
+                inodes: BTreeMap::new(),
+                next_inode: 1,
+                pending_entries: BTreeMap::new(),
+                durable_entries: BTreeMap::new(),
                 pending_dirs: BTreeMap::new(),
                 durable_dirs: BTreeMap::new(),
                 next_subdir_seed: seed.wrapping_add(1),
@@ -2837,21 +2850,14 @@ impl Simulated {
                 let len = state.ring.file_len(idx)?;
                 *fs = FileSyncState::new_opened(len);
             }
-            // Revert namespace entries to the last durable directory barrier.
-            state.pending_files = state
-                .durable_files
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        SimNamespaceFile {
-                            data: v.clone(),
-                            synced: true,
-                        },
-                    )
-                })
-                .collect();
+            // Revert directory entries to the last durable `sync_dir` barrier, drop unreferenced
+            // inodes, and revert each surviving inode's volatile bytes to its last `sync_file`.
+            state.pending_entries = state.durable_entries.clone();
             state.pending_dirs = state.durable_dirs.clone();
+            state.gc_unreferenced_inodes();
+            for inode in state.inodes.values_mut() {
+                inode.pending = inode.durable.clone();
+            }
             state
                 .durable_dirs
                 .values()
@@ -3260,7 +3266,7 @@ impl Disk for Simulated {
         validate_namespace_name(name)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        if s.pending_files.contains_key(name) {
+        if s.pending_entries.contains_key(name) {
             return Err(io(
                 "a directory",
                 std::io::Error::new(
@@ -3319,13 +3325,22 @@ impl Disk for Simulated {
                 ),
             ));
         }
-        s.pending_files.insert(
-            name.to_owned(),
-            SimNamespaceFile {
-                data: data.to_vec(),
-                synced: false,
+        if let Some(&ino) = s.pending_entries.get(name) {
+            if let Some(inode) = s.inodes.get_mut(&ino) {
+                inode.pending = data.to_vec();
+                return Ok(());
+            }
+        }
+        let ino = s.next_inode;
+        s.next_inode = ino.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        s.inodes.insert(
+            ino,
+            SimInode {
+                pending: data.to_vec(),
+                durable: Vec::new(),
             },
         );
+        s.pending_entries.insert(name.to_owned(), ino);
         Ok(())
     }
 
@@ -3333,29 +3348,49 @@ impl Disk for Simulated {
         validate_namespace_name(name)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        Ok(s.pending_files.get(name).map(|f| f.data.clone()))
+        if s.pending_dirs.contains_key(name) {
+            return Err(io(
+                "a read",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("directory {name:?} exists at file path"),
+                ),
+            ));
+        }
+        Ok(s.pending_entries
+            .get(name)
+            .and_then(|ino| s.inodes.get(ino))
+            .map(|f| f.pending.clone()))
     }
 
     fn sync_file(&self, name: &str) -> Result<()> {
         validate_namespace_name(name)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let data_clone = {
-            let Some(file) = s.pending_files.get_mut(name) else {
-                return Err(io(
-                    "an fsync",
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("file {name:?} does not exist"),
-                    ),
-                ));
-            };
-            file.synced = true;
-            file.data.clone()
-        };
-        if let Some(durable) = s.durable_files.get_mut(name) {
-            *durable = data_clone;
+        if s.pending_dirs.contains_key(name) {
+            return Err(io(
+                "an fsync",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("directory {name:?} exists at file path"),
+                ),
+            ));
         }
+        let Some(&ino) = s.pending_entries.get(name) else {
+            return Err(io(
+                "an fsync",
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("file {name:?} does not exist"),
+                ),
+            ));
+        };
+        let Some(inode) = s.inodes.get_mut(&ino) else {
+            return Err(LimboError::InternalError(
+                "versioned storage: missing simulated inode".into(),
+            ));
+        };
+        inode.durable = inode.pending.clone();
         Ok(())
     }
 
@@ -3373,7 +3408,16 @@ impl Disk for Simulated {
                 ),
             ));
         }
-        let Some(entry) = s.pending_files.remove(from) else {
+        if s.pending_dirs.contains_key(from) {
+            return Err(io(
+                "a rename",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("source {from:?} is a directory"),
+                ),
+            ));
+        }
+        let Some(ino) = s.pending_entries.remove(from) else {
             return Err(io(
                 "a rename",
                 std::io::Error::new(
@@ -3382,7 +3426,11 @@ impl Disk for Simulated {
                 ),
             ));
         };
-        s.pending_files.insert(to.to_owned(), entry);
+        if let Some(replaced) = s.pending_entries.insert(to.to_owned(), ino) {
+            if replaced != ino && !s.durable_entries.values().any(|&id| id == replaced) {
+                s.inodes.remove(&replaced);
+            }
+        }
         Ok(())
     }
 
@@ -3390,7 +3438,20 @@ impl Disk for Simulated {
         validate_namespace_name(name)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        s.pending_files.remove(name);
+        if s.pending_dirs.contains_key(name) {
+            return Err(io(
+                "a remove",
+                std::io::Error::new(
+                    std::io::ErrorKind::IsADirectory,
+                    format!("path {name:?} is a directory"),
+                ),
+            ));
+        }
+        if let Some(removed) = s.pending_entries.remove(name) {
+            if !s.durable_entries.values().any(|&id| id == removed) {
+                s.inodes.remove(&removed);
+            }
+        }
         Ok(())
     }
 
@@ -3398,6 +3459,15 @@ impl Disk for Simulated {
         validate_namespace_name(name)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
+        if s.pending_entries.contains_key(name) {
+            return Err(io(
+                "a remove",
+                std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("path {name:?} is not a directory"),
+                ),
+            ));
+        }
         s.pending_dirs.remove(name);
         Ok(())
     }
@@ -3406,7 +3476,7 @@ impl Disk for Simulated {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
         let mut names: Vec<String> = s
-            .pending_files
+            .pending_entries
             .keys()
             .chain(s.pending_dirs.keys())
             .cloned()
@@ -3418,14 +3488,9 @@ impl Disk for Simulated {
     fn sync_dir(&self) -> Result<()> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
-        let durable_files: BTreeMap<String, Vec<u8>> = s
-            .pending_files
-            .iter()
-            .filter(|(_, f)| f.synced)
-            .map(|(k, f)| (k.clone(), f.data.clone()))
-            .collect();
-        s.durable_files = durable_files;
+        s.durable_entries = s.pending_entries.clone();
         s.durable_dirs = s.pending_dirs.clone();
+        s.gc_unreferenced_inodes();
         Ok(())
     }
 }

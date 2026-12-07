@@ -39,7 +39,7 @@ use super::pool::{Pool, Room};
 use super::redo::{self, AdaptationStats, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{HeaderDelta, HeaderMetadata, HEADER_META_TREE};
 use super::version::{
-    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, DropReady,
+    contention_shard_count, thread_stripe_index, BatchInsertOutcome, Budget, Clock, DropReady,
     ExistingEscrow, FastCommitOpts, FastRedoPayload, FreshTreeSummary, HeldTree, Locked,
     PendingDdl, RedoBuf, Savepoint, ScratchRecycle, ShardedGate, Snapshot, StagedOverflowChunks,
     Ts, Txn, TxnScratch, VFreshTreeSession, VTree, Versioned,
@@ -50,7 +50,7 @@ use crate::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use crate::Result;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::task::Waker;
 use std::time::Instant;
 
@@ -1662,6 +1662,267 @@ impl DurableFlusher {
 }
 
 /// A versioned database on a disk.
+#[derive(Clone, Copy)]
+struct HeaderVersion {
+    ts: Ts,
+    meta: HeaderMetadata,
+}
+
+struct HeaderOlder {
+    entries: VecDeque<HeaderVersion>,
+    charged: u64,
+    pinned_for_commit: bool,
+}
+
+struct HeaderReserveGuard<'a> {
+    history: &'a HeaderHistory,
+    active: bool,
+}
+
+impl Drop for HeaderReserveGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.history.older.write().pinned_for_commit = false;
+        }
+    }
+}
+
+/// Lock-free MVCC committed database header store (`data-structures-first`, `no-shared-writes`).
+///
+/// The latest `(ts, HeaderMetadata)` lives inline in an all-atomic seqlock so `latest()` and
+/// `at(read_ts)` with `read_ts >= latest_ts` execute with zero locks and zero allocations.
+/// Superseded versions needed by older live snapshots live in `older` (strictly ascending by `ts`),
+/// charged to `Versioned`'s memory budget and pruned against `Clock::low_watermark` / `gc_floor`.
+struct HeaderHistory {
+    seq: AtomicU64,
+    latest_ts: AtomicU64,
+    latest_words: [AtomicU64; 6],
+    older: RwLock<HeaderOlder>,
+}
+
+impl HeaderHistory {
+    fn new(initial: HeaderMetadata) -> Self {
+        let [w0, w1, w2, w3, w4, w5] = initial.to_words();
+        Self {
+            seq: AtomicU64::new(0),
+            latest_ts: AtomicU64::new(0),
+            latest_words: [
+                AtomicU64::new(w0),
+                AtomicU64::new(w1),
+                AtomicU64::new(w2),
+                AtomicU64::new(w3),
+                AtomicU64::new(w4),
+                AtomicU64::new(w5),
+            ],
+            older: RwLock::new(HeaderOlder {
+                entries: VecDeque::new(),
+                charged: 0,
+                pinned_for_commit: false,
+            }),
+        }
+    }
+
+    #[inline]
+    fn spin_yield() {
+        #[cfg(shuttle)]
+        shuttle::thread::yield_now();
+        #[cfg(not(shuttle))]
+        std::hint::spin_loop();
+    }
+
+    #[inline]
+    fn read_latest_seqlock(&self) -> (Ts, HeaderMetadata) {
+        let [a0, a1, a2, a3, a4, a5] = &self.latest_words;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                Self::spin_yield();
+                continue;
+            }
+            let ts = self.latest_ts.load(Ordering::Acquire);
+            let words = [
+                a0.load(Ordering::Acquire),
+                a1.load(Ordering::Acquire),
+                a2.load(Ordering::Acquire),
+                a3.load(Ordering::Acquire),
+                a4.load(Ordering::Acquire),
+                a5.load(Ordering::Acquire),
+            ];
+            atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                return (ts, HeaderMetadata::from_words(words));
+            }
+        }
+    }
+
+    fn write_latest_seqlock(&self, ts: Ts, meta: HeaderMetadata) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        atomic::fence(Ordering::Release);
+        self.latest_ts.store(ts, Ordering::Release);
+        let [w0, w1, w2, w3, w4, w5] = meta.to_words();
+        let [a0, a1, a2, a3, a4, a5] = &self.latest_words;
+        a0.store(w0, Ordering::Release);
+        a1.store(w1, Ordering::Release);
+        a2.store(w2, Ordering::Release);
+        a3.store(w3, Ordering::Release);
+        a4.store(w4, Ordering::Release);
+        a5.store(w5, Ordering::Release);
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn latest(&self) -> HeaderMetadata {
+        self.read_latest_seqlock().1
+    }
+
+    #[inline]
+    fn at(&self, read_ts: Ts) -> HeaderMetadata {
+        let (latest_ts, latest_meta) = self.read_latest_seqlock();
+        if read_ts >= latest_ts {
+            return latest_meta;
+        }
+        let older = self.older.read();
+        let (cur_ts, cur_meta) = self.read_latest_seqlock();
+        if read_ts >= cur_ts {
+            return cur_meta;
+        }
+        let idx = older.entries.partition_point(|v| v.ts <= read_ts);
+        if let Some(prev) = idx.checked_sub(1).and_then(|i| older.entries.get(i)) {
+            prev.meta
+        } else {
+            older.entries.front().map_or(cur_meta, |v| v.meta)
+        }
+    }
+
+    fn capacity_bytes(cap: usize) -> Result<u64> {
+        let bytes = cap
+            .checked_mul(size_of::<HeaderVersion>())
+            .ok_or(LimboError::IntegerOverflow)?;
+        u64::try_from(bytes).map_err(|_| LimboError::IntegerOverflow)
+    }
+
+    fn prune_entries(entries: &mut VecDeque<HeaderVersion>, latest_ts: Ts, lwm: Ts) {
+        while entries.front().is_some() {
+            let next_ts = entries.get(1).map_or(latest_ts, |v| v.ts);
+            if next_ts <= lwm {
+                let _ = entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn shrink_if_empty(older: &mut HeaderOlder, budget: &Budget) {
+        if !older.pinned_for_commit && older.entries.is_empty() && older.entries.capacity() > 0 {
+            older.entries.shrink_to_fit();
+            let actual = Self::capacity_bytes(older.entries.capacity()).unwrap_or(0);
+            if older.charged > actual {
+                let surplus = older.charged.saturating_sub(actual);
+                budget.credit_budget().give(surplus);
+                older.charged = actual;
+            }
+        }
+    }
+
+    /// Reserves space for one historical entry (charging `clock.budget()`) BEFORE redo logging so
+    /// [`Self::publish`] after `redo.push_framed` is infallible.
+    fn prepare_push(&self, clock: &Clock) -> Result<HeaderReserveGuard<'_>> {
+        let lwm = clock.low_watermark();
+        clock.advance_gc_floor(lwm);
+        let budget = clock.budget();
+        let mut older = self.older.write();
+        let latest_ts = self.latest_ts.load(Ordering::Acquire);
+        Self::prune_entries(&mut older.entries, latest_ts, lwm);
+        if older.entries.len() == older.entries.capacity() {
+            let target_cap = older
+                .entries
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| older.entries.len().saturating_add(1))
+                .max(1);
+            let want = Self::capacity_bytes(target_cap)?;
+            let delta = want.saturating_sub(older.charged);
+            if delta > 0 {
+                budget.credit_budget().take("header history", delta)?;
+            }
+            if older.entries.try_reserve(1).is_err() {
+                if delta > 0 {
+                    budget.credit_budget().give(delta);
+                }
+                return Err(LimboError::OutOfMemory);
+            }
+            let actual = Self::capacity_bytes(older.entries.capacity())?;
+            let now_charged = older.charged.saturating_add(delta);
+            if actual > now_charged {
+                let extra = actual.saturating_sub(now_charged);
+                if let Err(err) = budget.credit_budget().take("header history", extra) {
+                    older.charged = now_charged;
+                    return Err(err);
+                }
+                older.charged = actual;
+            } else {
+                let surplus = now_charged.saturating_sub(actual);
+                if surplus > 0 {
+                    budget.credit_budget().give(surplus);
+                }
+                older.charged = actual;
+            }
+        }
+        older.pinned_for_commit = true;
+        Ok(HeaderReserveGuard {
+            history: self,
+            active: true,
+        })
+    }
+
+    /// Publishes `(ts, meta)` as the newest committed header while archiving the superseded header
+    /// for any live snapshot with `start < ts`.
+    fn publish(
+        &self,
+        ts: Ts,
+        meta: HeaderMetadata,
+        clock: &Clock,
+        mut guard: HeaderReserveGuard<'_>,
+    ) {
+        let lwm = clock.low_watermark();
+        clock.advance_gc_floor(lwm);
+        let mut older = self.older.write();
+        let (prev_ts, prev_meta) = self.read_latest_seqlock();
+        if ts > prev_ts && ts > lwm {
+            older.entries.push_back(HeaderVersion {
+                ts: prev_ts,
+                meta: prev_meta,
+            });
+        }
+        Self::prune_entries(&mut older.entries, ts, lwm);
+        self.write_latest_seqlock(ts, meta);
+        older.pinned_for_commit = false;
+        guard.active = false;
+        Self::shrink_if_empty(&mut older, clock.budget());
+    }
+
+    fn prune_with_lwm(&self, lwm: Ts, budget: &Budget) {
+        if self.older.read().entries.is_empty() {
+            return;
+        }
+        let mut older = self.older.write();
+        let latest_ts = self.latest_ts.load(Ordering::Acquire);
+        Self::prune_entries(&mut older.entries, latest_ts, lwm);
+        Self::shrink_if_empty(&mut older, budget);
+    }
+
+    fn release_budget(&self, budget: &Budget) {
+        let mut older = self.older.write();
+        older.entries = VecDeque::new();
+        let freed = std::mem::take(&mut older.charged);
+        if freed > 0 {
+            budget.credit_budget().give(freed);
+        }
+    }
+}
+
 pub struct Database {
     disk: Arc<dyn Disk>,
     pub v: Versioned,
@@ -1687,9 +1948,10 @@ pub struct Database {
     /// Each tree's recorded order (G7 step 2, `AC-NS.2.1`), as its opener encoded it, by tree: one
     /// a tree ordered, gone when the tree is dropped. Each checkpoint's list names them all.
     orders: Mutex<HashMap<u64, Vec<u8>>>,
-    /// Atomic database header metadata (`schema_cookie`, `user_version`, `application_id`,
-    /// monotonic `pg_next_oid`) committed via [`Op::Header`] and persisted in checkpoint lists.
-    header: Mutex<HeaderMetadata>,
+    /// MVCC versioned atomic database header metadata (`schema_cookie`, `user_version`,
+    /// `application_id`, monotonic `pg_next_oid`, extended SQLite cookies) committed via
+    /// [`Op::Header`] and persisted in checkpoint lists.
+    header: HeaderHistory,
     /// Lock-free mirror of `header.pg_next_oid` updated under `header` lock for zero-lock
     /// steady-state commit/abort/end_unwritten checks.
     committed_pg_next_oid: AtomicU32,
@@ -1739,6 +2001,7 @@ impl Drop for Database {
     fn drop(&mut self) {
         self.stop_durable_flusher();
         self.stop_background_checkpoint();
+        self.header.release_budget(self.v.clock.budget());
         self.advance_hub
             .notify(self.v.clock.durable_published(), None, true);
     }
@@ -2559,7 +2822,7 @@ impl Database {
             has_columns: AtomicBool::new(false),
             overflow,
             orders: Mutex::new(orders),
-            header: Mutex::new(recovered_header),
+            header: HeaderHistory::new(recovered_header),
             committed_pg_next_oid: AtomicU32::new(recovered_header.pg_next_oid),
             schema_cookie: AtomicU32::new(recovered_header.schema_cookie),
             header_authoritative: AtomicBool::new(saw_header),
@@ -2789,7 +3052,7 @@ impl Database {
             has_columns: AtomicBool::new(false),
             overflow: u64::try_from(trees).map_err(|_| LimboError::IntegerOverflow)?,
             orders: Mutex::new(HashMap::new()),
-            header: Mutex::new(initial_header),
+            header: HeaderHistory::new(initial_header),
             committed_pg_next_oid: AtomicU32::new(initial_header.pg_next_oid),
             schema_cookie: AtomicU32::new(initial_header.schema_cookie),
             header_authoritative: AtomicBool::new(true),
@@ -2960,9 +3223,17 @@ impl Database {
     }
 
     /// Current committed atomic database header metadata (all 11 SQLite/PG header cookies +
-    /// `version_valid_for`).
+    /// `version_valid_for`), read lock-free.
+    #[inline]
     pub fn header_metadata(&self) -> HeaderMetadata {
-        *self.header.lock()
+        self.header.latest()
+    }
+
+    /// MVCC-consistent committed database header metadata visible at snapshot timestamp `read_ts`
+    /// (lock-free whenever `read_ts >= latest_header_ts`).
+    #[inline]
+    pub fn header_at(&self, read_ts: Ts) -> HeaderMetadata {
+        self.header.at(read_ts)
     }
 
     /// Lock-free committed `schema_cookie` mirror.
@@ -4549,7 +4820,7 @@ impl Database {
                         if self.header_content_ts.load(Ordering::Acquire) > header_base {
                             return Err(LimboError::WriteWriteConflict);
                         }
-                        let cur = *self.header.lock();
+                        let cur = self.header.latest();
                         let mut effective = meta;
                         let mut updated_mask = HeaderDelta::ALL_CONTENT_MASK;
                         for &(delta, base_ts) in &txn_deltas {
@@ -4578,7 +4849,7 @@ impl Database {
                             };
                         (append, Some((effective, updated_mask)))
                     } else if txn_has_header_deltas {
-                        let cur = *self.header.lock();
+                        let cur = self.header.latest();
                         let mut effective = cur;
                         let mut updated_mask = 0u16;
                         for &(delta, base_ts) in &txn_deltas {
@@ -4601,7 +4872,7 @@ impl Database {
                         effective = effective.with_monotonic_oid(floor);
                         (Some(effective), Some((effective, updated_mask)))
                     } else if oid_floor > self.committed_pg_next_oid.load(Ordering::Acquire) {
-                        let cur = *self.header.lock();
+                        let cur = self.header.latest();
                         if oid_floor > cur.pg_next_oid {
                             let effective = cur.with_monotonic_oid(oid_floor);
                             (Some(effective), Some((effective, 0)))
@@ -4610,6 +4881,11 @@ impl Database {
                         }
                     } else {
                         (None, None)
+                    };
+                    let header_reserve = if new_header.is_some() {
+                        Some(self.header.prepare_push(&self.v.clock)?)
+                    } else {
+                        None
                     };
 
                     let raw_slice: &[u8] = match (&combined_owned, &bulk_redo) {
@@ -4691,10 +4967,11 @@ impl Database {
                             }
                         }
                     }
-                    if let Some((effective, updated_content_mask)) = new_header {
-                        let mut hdr = self.header.lock();
-                        let prev_oid = hdr.pg_next_oid;
-                        *hdr = effective;
+                    if let (Some((effective, updated_content_mask)), Some(hdr_guard)) =
+                        (new_header, header_reserve)
+                    {
+                        let prev_oid = self.header.latest().pg_next_oid;
+                        self.header.publish(ts, effective, &self.v.clock, hdr_guard);
                         if effective.pg_next_oid > prev_oid {
                             self.header_oid_ts.store(ts, Ordering::Release);
                         }
@@ -5395,7 +5672,10 @@ impl Database {
     /// around each L1-sized batch of page changes: a checkpoint's pause sees no page change under
     /// way and never blocks writers behind a full-table GC sweep.
     pub fn collect(&self, d: &mut Descender) -> Result<usize> {
-        self.v.collect_with_gate(d, Some(&self.gate))
+        let collected = self.v.collect_with_gate(d, Some(&self.gate))?;
+        self.header
+            .prune_with_lwm(self.v.clock.gc_floor(), self.v.clock.budget());
+        Ok(collected)
     }
 
     pub fn abort(&self, txn: Txn, d: &mut Descender) -> Result<()> {
@@ -5724,7 +6004,7 @@ impl Database {
                 tree: *tree,
                 order: order.clone(),
             }));
-            let header = *self.header.lock();
+            let header = self.header.latest();
             if self.header_authoritative.load(Ordering::Acquire)
                 || header != HeaderMetadata::default()
             {
