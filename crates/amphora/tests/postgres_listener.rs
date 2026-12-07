@@ -23,13 +23,14 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use amphora::memory::{Budget, Reading, Readings, Use};
 use amphora::postgres::execute::Database;
 use amphora::postgres::listener::{Listener, StoredRoles};
 use amphora::postgres::scram;
 use hmac::{Hmac, Mac};
-use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
+use hyper_rt::runtime::{LocalRuntime, Runtime, RuntimeConfig};
 use hyper_rt::tcp::{Ipv4Addr, TcpListener, TcpStream};
 use sha2::{Digest, Sha256};
 
@@ -899,5 +900,202 @@ fn t_pg_10_3_prepared_statements_are_charged_to_the_budget() {
         for tag in *b"31Z" {
             assert_eq!(client.recv().await.unwrap().0, tag);
         }
+    });
+}
+
+/// A listener on a database of `dir`'s whose sessions are charged to `budget`.
+fn listener_charged_to(dir: &tempfile::TempDir, budget: &Arc<Budget>, max: usize) -> Listener {
+    let path = dir.path().join("postgres.db");
+    Listener::new(
+        stored_roles(),
+        Database::open(
+            path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap(),
+        Arc::clone(budget),
+        max,
+    )
+    .unwrap()
+}
+
+/// Waits until the sessions hold exactly `bytes`: the fact a server on other threads reaches.
+fn until_held(budget: &Budget, bytes: u64) {
+    let guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while budget.held(Use::Sessions) != bytes {
+        assert!(
+            std::time::Instant::now() < guard,
+            "the sessions hold {} bytes, not {bytes}",
+            budget.held(Use::Sessions)
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Waits until the sessions hold something below one receive buffer (8192 bytes): one session
+/// admitted and waiting with no frame begun. What they hold then.
+fn until_one_waits(budget: &Budget, before: u64) -> u64 {
+    let guard = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let held = budget.held(Use::Sessions);
+        if held > before && held - before < 8192 {
+            return held - before;
+        }
+        assert!(std::time::Instant::now() < guard, "no session was admitted");
+        std::thread::yield_now();
+    }
+}
+
+/// T-PG.2.2, AC-T1.1.1 (docs/design/daemon.md section 1): `amphora postgres` serves on every shard
+/// of one runtime, and `max_connections` holds for the process, not for a shard. Do: serve on 4
+/// shards with `max_connections` 16, log 16 clients in in turn, each answering `select 1`, then
+/// send a 17th's startup packet. Expect: the 16 are open on more than one shard, and the 17th,
+/// whichever shard has it, is refused 53300.
+#[test]
+fn t_pg_2_2_all_core_sessions_spread_over_shards_and_max_connections_holds_for_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Runtime::start(&RuntimeConfig {
+        shards: 4,
+        ..config()
+    })
+    .unwrap();
+    let serving = Rc::new(
+        Arc::new(listener(&dir, u64::MAX, 16))
+            .serve_all(&server, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 64)
+            .unwrap(),
+    );
+    let addr = serving.local_addr();
+    let seen = Rc::clone(&serving);
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async move {
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            let mut client = Client::connect(addr).await;
+            client.log_in().await;
+            assert_eq!(refused_with(&client.query("select 1").await), None);
+            clients.push(client);
+        }
+        let open = seen.open();
+        assert!(
+            open.iter().filter(|(_, n)| *n > 0).count() > 1,
+            "16 sessions open on one shard: {open:?}"
+        );
+        let mut past = Client::connect(addr).await;
+        past.send(&startup_packet()).await;
+        let (tag, body) = past.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53300".to_owned())));
+        assert_eq!(past.recv().await, None);
+        drop(clients);
+    })
+    .unwrap();
+    drop(serving);
+    server.shutdown().unwrap();
+}
+
+/// T-PG.2.2 (docs/design/daemon.md section 1): a connection takes its place among
+/// `max_connections` when it is accepted, before it authenticates, on whichever shard it is
+/// handed to, as a PostgreSQL backend does. Do: serve on 4 shards with `max_connections` 2; open
+/// two connections that send nothing; send a third's startup packet; close one of the two; log a
+/// fourth in. Expect: the third is refused 53300; the fourth logs in once the closed one's place
+/// is given back.
+#[test]
+fn t_pg_2_2_connections_yet_to_authenticate_hold_their_places_on_every_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(u64::MAX)));
+    let server = Runtime::start(&RuntimeConfig {
+        shards: 4,
+        ..config()
+    })
+    .unwrap();
+    let serving = Arc::new(listener_charged_to(&dir, &budget, 2))
+        .serve_all(&server, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 64)
+        .unwrap();
+    let addr = serving.local_addr();
+    let mut rt = LocalRuntime::new(&config()).unwrap();
+    rt.block_on(async move {
+        let first = Client::connect(addr).await;
+        let one = until_one_waits(&budget, 0);
+        let second = Client::connect(addr).await;
+        until_held(&budget, 2 * one);
+        let mut third = Client::connect(addr).await;
+        third.send(&startup_packet()).await;
+        let (tag, body) = third.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53300".to_owned())));
+        assert_eq!(third.recv().await, None);
+        drop(first);
+        until_held(&budget, one);
+        let mut fourth = Client::connect(addr).await;
+        fourth.log_in().await;
+        assert_eq!(refused_with(&fourth.query("select 1").await), None);
+        drop((second, fourth));
+    })
+    .unwrap();
+    drop(serving);
+    server.shutdown().unwrap();
+}
+
+/// AC-MB.1.2, T-PG.2.3 (docs/design/daemon.md section 3): a session waiting for its client holds no
+/// receive buffer, however large its last burst or frame was. Do: log in, run a 64-query burst sent
+/// in one write and a 12 KiB statement once to warm the session, note what the sessions hold, then
+/// run both twice more. Expect: idle after each, the sessions hold exactly what they held warmed.
+#[test]
+fn t_pg_2_3_a_warmed_session_holds_no_receive_room_once_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(1 << 26)));
+    let listener = listener_charged_to(&dir, &budget, 4);
+    run(listener, move |addr| async move {
+        let mut client = Client::connect(addr).await;
+        client.log_in().await;
+        let burst: Vec<u8> = (0..64)
+            .flat_map(|_| frontend(b'Q', b"select 1\0"))
+            .collect();
+        let large = format!("select '{}'", "x".repeat(12 * 1024));
+        let mut warmed = None;
+        for round in 0..3 {
+            client.send(&burst).await;
+            for _ in 0..64 {
+                loop {
+                    let (tag, _) = client.recv().await.unwrap();
+                    assert_ne!(tag, b'E', "round {round}");
+                    if tag == b'Z' {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(refused_with(&client.query(&large).await), None);
+            let idle = budget.held(Use::Sessions);
+            let warm = *warmed.get_or_insert(idle);
+            assert_eq!(idle, warm, "round {round}: idle held {idle}, warmed {warm}");
+        }
+    });
+}
+
+/// AC-MB.1.1, AC-MB.1.2, T-PG.2.3: a session refused 53200 gives back all it held. Do: under a
+/// 64 KiB budget, log one session in and let it wait; log a second in and send the header of a
+/// 128 KiB Query. Expect: the second is refused 53200 and closed, and the sessions then hold exactly
+/// what the first held alone.
+#[test]
+fn t_pg_2_3_a_frame_refused_53200_leaves_nothing_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(Box::new(Limit(1 << 16)));
+    let listener = listener_charged_to(&dir, &budget, 4);
+    run(listener, move |addr| async move {
+        let mut first = Client::connect(addr).await;
+        first.log_in().await;
+        assert_eq!(refused_with(&first.query("select 1").await), None);
+        let alone = budget.held(Use::Sessions);
+        let mut second = Client::connect(addr).await;
+        second.log_in().await;
+        let mut header = vec![b'Q'];
+        header.extend_from_slice(&(1u32 << 17).to_be_bytes());
+        second.send(&header).await;
+        let (tag, body) = second.recv().await.unwrap();
+        assert_eq!(tag, b'E');
+        assert!(fields(&body).contains(&(b'C', "53200".to_owned())));
+        assert_eq!(second.recv().await, None);
+        assert_eq!(budget.held(Use::Sessions), alone);
+        assert_eq!(refused_with(&first.query("select 1").await), None);
     });
 }
