@@ -100,18 +100,44 @@ mod imp {
     use super::{Family, Io, Ipv4Addr, SocketAddrV4};
     use crate::driver::refused;
     use crate::error::RtError;
+    use crate::interests::{Readiness, SocketRegistration};
 
     /// A non-blocking OS UDP socket owned here (closed on drop, by `OwnedFd`), and its family.
     #[derive(Debug)]
     pub(crate) struct Socket {
+        /// Declared first so persistent driver deregistration runs before `fd` closes.
+        registration: SocketRegistration,
         fd: OwnedFd,
         family: Family,
     }
 
     impl Socket {
+        fn wrap(fd: OwnedFd, family: Family) -> Self {
+            let registration = SocketRegistration::new(fd.as_raw_fd());
+            Self {
+                registration,
+                fd,
+                family,
+            }
+        }
+
         /// The readiness handle a `crate::readiness` future registers (the raw fd).
         pub(crate) fn raw_id(&self) -> i32 {
             self.fd.as_raw_fd()
+        }
+
+        /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN`.
+        pub(crate) fn note_eagain(&self, direction: Readiness) {
+            self.registration.note_eagain(direction);
+        }
+
+        /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
+        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+            crate::readiness::Target::Socket {
+                raw: self.raw_id(),
+                generation: self.registration.generation(),
+                clear_ready: self.registration.take_eagain_and_arm(direction),
+            }
         }
     }
 
@@ -362,7 +388,7 @@ mod imp {
                 .map_err(|e| refused("setsockopt(IPV6_V6ONLY)", e))?;
         }
         set_dont_fragment(&fd, family)?;
-        Ok(Socket { fd, family })
+        Ok(Socket::wrap(fd, family))
     }
 
     /// Sets the don't-fragment bit on every datagram the socket sends, and has the kernel leave the
@@ -489,7 +515,7 @@ mod imp {
             .map_err(|e| refused("fcntl(CLOEXEC)", e))?;
         rustix::io::ioctl_fionbio(&fd, true).map_err(|e| refused("ioctl(FIONBIO)", e))?;
         set_dont_fragment(&fd, family)?;
-        Ok(Socket { fd, family })
+        Ok(Socket::wrap(fd, family))
     }
 
     /// The owned OS handle [`adopt`] takes: a file descriptor.
@@ -498,6 +524,7 @@ mod imp {
     /// Gives up the socket's descriptor — the counterpart to [`adopt`], for a supervisor that binds a
     /// socket and hands it to the process it spawns.
     pub(crate) fn into_owned(socket: Socket) -> OwnedDatagram {
+        drop(socket.registration);
         socket.fd
     }
 
@@ -593,17 +620,20 @@ pub(crate) mod imp {
 
     use super::{Family, Io, Ipv4Addr, SocketAddr, SocketAddrV4};
     use crate::error::RtError;
+    use crate::interests::{Readiness, SocketRegistration};
 
     /// A non-blocking Winsock UDP socket owned here (closed on drop), and its family. Held as the raw
     /// `SOCKET`; the drop closes it once. Not `Copy`, so ownership is single.
     #[derive(Debug)]
     pub(crate) struct Socket {
+        registration: SocketRegistration,
         socket: SOCKET,
         family: Family,
     }
 
     impl Drop for Socket {
         fn drop(&mut self) {
+            self.registration.deregister();
             // SAFETY: our socket, created by `socket()`; closed exactly once here.
             unsafe { closesocket(self.socket) };
         }
@@ -658,6 +688,16 @@ pub(crate) mod imp {
     }
 
     impl Socket {
+        fn wrap(socket: SOCKET, family: Family) -> Self {
+            let low = u32::try_from(socket).unwrap_or(u32::MAX);
+            let raw = i32::from_ne_bytes(low.to_ne_bytes());
+            Self {
+                registration: SocketRegistration::new(raw),
+                socket,
+                family,
+            }
+        }
+
         /// The readiness handle a `crate::readiness` future registers. A Winsock `SOCKET` is pointer-width
         /// but a kernel handle-table value that fits in a positive `i32` in practice; the readiness seam
         /// (and the AFD reactor that reconstructs it) carry it as that `i32`, the width a Unix fd uses.
@@ -667,6 +707,20 @@ pub(crate) mod imp {
             // reconstructs the same handle. No lossy `as` cast.
             let low = u32::try_from(self.socket).unwrap_or(u32::MAX);
             i32::from_ne_bytes(low.to_ne_bytes())
+        }
+
+        /// Records that a non-blocking syscall in `direction` returned `WouldBlock`.
+        pub(crate) fn note_eagain(&self, direction: Readiness) {
+            self.registration.note_eagain(direction);
+        }
+
+        /// Builds a generation-tagged readiness target for `direction`.
+        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
+            crate::readiness::Target::Socket {
+                raw: self.raw_id(),
+                generation: self.registration.generation(),
+                clear_ready: self.registration.take_eagain_and_arm(direction),
+            }
         }
     }
 
@@ -683,10 +737,7 @@ pub(crate) mod imp {
         if raw == INVALID_SOCKET {
             return Err(last("socket(DGRAM)"));
         }
-        let socket = Socket {
-            socket: raw,
-            family,
-        };
+        let socket = Socket::wrap(raw, family);
         set_nonblocking(socket.socket)?;
         set_no_connreset(socket.socket)?;
         if family == Family::V6 {
@@ -993,10 +1044,7 @@ pub(crate) mod imp {
         };
         // Owned from here: the drop closes it once, on every refusal below too. The family is read from
         // the bound address before anything family-specific is set.
-        let mut socket = Socket {
-            socket: raw,
-            family: Family::V4,
-        };
+        let mut socket = Socket::wrap(raw, Family::V4);
         let kind = int_option(socket.socket, SOL_SOCKET, SO_TYPE, "getsockopt(SO_TYPE)")?;
         if kind != SOCK_DGRAM {
             return Err(RtError::DriverRefused {
@@ -1018,6 +1066,7 @@ pub(crate) mod imp {
     pub(crate) fn into_owned(socket: Socket) -> OwnedDatagram {
         use std::os::windows::io::{FromRawSocket, RawSocket};
         // The drop must not close what is handed over: the handle moves to the `OwnedSocket` instead.
+        socket.registration.deregister();
         let socket = std::mem::ManuallyDrop::new(socket);
         let raw = RawSocket::try_from(socket.socket).unwrap_or(RawSocket::MAX);
         // SAFETY: `raw` is this seam's open socket, owned by `socket`, whose drop is suppressed above, so

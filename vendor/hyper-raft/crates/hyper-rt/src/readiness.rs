@@ -53,8 +53,13 @@ pub(crate) enum Target {
     /// A descriptor the driver watches, of a kind the driver may have to ask the OS about (a FIFO, a
     /// pipe, a bridge queue's doorbell).
     Os(i32),
-    /// A socket this crate opened, which the driver watches as one ([`crate::interests::SOCKET_TAG`]).
-    Socket(i32),
+    /// A socket this crate opened, carrying its generation and whether `WouldBlock`/`EAGAIN` was observed
+    /// since the prior wake ([`crate::interests::SOCKET_TAG`]).
+    Socket {
+        raw: i32,
+        generation: u32,
+        clear_ready: bool,
+    },
     /// A simulated socket's index on the shard's desk.
     Sim(u16),
 }
@@ -63,7 +68,7 @@ impl Target {
     /// The OS handle the shard's driver arms, if any.
     fn raw(self) -> Option<i32> {
         match self {
-            Self::Os(raw) | Self::Socket(raw) => Some(raw),
+            Self::Os(raw) | Self::Socket { raw, .. } => Some(raw),
             Self::Sim(_) => None,
         }
     }
@@ -97,7 +102,11 @@ impl Future for Ready {
         let writable = matches!(self.interest, Interest::Writable);
         let registered = registry::with_current(|ctx| match self.target {
             Target::Os(raw) => ctx.register_interest(raw, writable, word),
-            Target::Socket(raw) => ctx.register_socket_interest(raw, writable, word),
+            Target::Socket {
+                raw,
+                generation,
+                clear_ready,
+            } => ctx.register_socket_interest(raw, generation, writable, clear_ready, word),
             Target::Sim(index) => ctx.take_wait(None, writable, word).and_then(|ticket| {
                 crate::sim::sim_register(index, writable, word, ticket)
                     .map(|()| ticket)
@@ -106,6 +115,9 @@ impl Future for Ready {
                     })
             }),
         });
+        if let Target::Socket { clear_ready, .. } = &mut self.target {
+            *clear_ready = false;
+        }
         match registered {
             Some(Ok(ticket)) => {
                 self.armed = Some((ticket, word));
@@ -223,14 +235,22 @@ impl ReadyGroup {
         let registered = registry::with_current(|ctx| match target {
             Target::Os(raw) => ctx.group_member(
                 group,
-                Some((raw, crate::interests::tag_of(raw))),
+                Some((raw, crate::interests::tag_of(raw), false)),
                 writable,
                 word,
                 key,
             ),
-            Target::Socket(raw) => ctx.group_member(
+            Target::Socket {
+                raw,
+                generation,
+                clear_ready,
+            } => ctx.group_member(
                 group,
-                Some((raw, crate::interests::socket_tag_of(raw))),
+                Some((
+                    raw,
+                    crate::interests::socket_tag_of_gen(raw, generation),
+                    clear_ready,
+                )),
                 writable,
                 word,
                 key,
@@ -312,16 +332,6 @@ pub async fn readable(raw: i32) -> Result<(), RtError> {
 /// Awaits `raw`'s writability once (a real socket whose send buffer filled, or a connect in progress).
 pub async fn writable(raw: i32) -> Result<(), RtError> {
     ready(Target::Os(raw), true).await
-}
-
-/// Awaits the readability of a socket this crate opened once, watched as a socket ([`Target::Socket`]).
-pub(crate) async fn socket_readable(raw: i32) -> Result<(), RtError> {
-    ready(Target::Socket(raw), false).await
-}
-
-/// Awaits the writability of a socket this crate opened once, watched as a socket ([`Target::Socket`]).
-pub(crate) async fn socket_writable(raw: i32) -> Result<(), RtError> {
-    ready(Target::Socket(raw), true).await
 }
 
 /// One readiness edge of `target`.

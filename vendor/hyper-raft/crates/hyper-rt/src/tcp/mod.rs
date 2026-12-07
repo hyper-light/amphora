@@ -39,8 +39,9 @@ use std::io::{IoSlice, IoSliceMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::RtError;
+use crate::interests::Readiness;
 use crate::netsys::{Family, Io};
-use crate::readiness::{socket_readable as readable, socket_writable as writable};
+use crate::readiness::ready;
 use crate::sync::cell::{CellRef, claim};
 use crate::tcpsys::{self, Stream};
 
@@ -257,10 +258,15 @@ impl TcpListener {
     /// listener ready at once if more wait.
     pub async fn accept(&self) -> Result<TcpStream, RtError> {
         loop {
+            let mut blocked = false;
             for _ in 0..self.backlog {
                 let accepted = match tcpsys::accept(&self.stream)? {
                     Io::Ready(accepted) => accepted,
-                    Io::WouldBlock => break,
+                    Io::WouldBlock => {
+                        self.stream.note_eagain(Readiness::READ);
+                        blocked = true;
+                        break;
+                    }
                     Io::Interrupted | Io::Astray => continue,
                 };
                 // Refused: closed by the drop, the refusal a client sees as a reset.
@@ -277,7 +283,11 @@ impl TcpListener {
                     slot,
                 });
             }
-            readable(self.stream.raw_id()).await?;
+            if blocked {
+                ready(self.stream.target(Readiness::READ), false).await?;
+            } else {
+                crate::futures::yield_now().await;
+            }
         }
     }
 }
@@ -299,7 +309,8 @@ impl TcpStream {
         let addr = addr.into();
         let stream = tcpsys::stream_socket(Family::of(addr))?;
         if let Io::WouldBlock | Io::Interrupted | Io::Astray = tcpsys::connect(&stream, addr)? {
-            writable(stream.raw_id()).await?;
+            stream.note_eagain(Readiness::WRITE);
+            ready(stream.target(Readiness::WRITE), true).await?;
             if let Some(code) = tcpsys::take_error(&stream)? {
                 return Err(RtError::DriverRefused {
                     call: "connect",
@@ -332,7 +343,10 @@ impl TcpStream {
     /// A connected local (`AF_UNIX`) stream and its budget slot: [`crate::local`] reads and writes through
     /// this type, with no `TCP_NODELAY` (a local socket has no Nagle, and refuses the option) and no
     /// `SIGPIPE`.
-    pub(crate) fn local(stream: Stream, slot: Option<ConnectionSlot>) -> Result<TcpStream, RtError> {
+    pub(crate) fn local(
+        stream: Stream,
+        slot: Option<ConnectionSlot>,
+    ) -> Result<TcpStream, RtError> {
         tcpsys::set_no_sigpipe(&stream)?;
         Ok(TcpStream { stream, slot })
     }
@@ -419,15 +433,12 @@ impl TcpStream {
 
     /// Awaits read readiness once (or a spurious wake).
     pub fn readable(&self) -> crate::readiness::Ready {
-        crate::readiness::ready(
-            crate::readiness::Target::Socket(self.stream.raw_id()),
-            false,
-        )
+        ready(self.stream.target(Readiness::READ), false)
     }
 
     /// Awaits write readiness once (or a spurious wake).
     pub fn writable(&self) -> crate::readiness::Ready {
-        crate::readiness::ready(crate::readiness::Target::Socket(self.stream.raw_id()), true)
+        ready(self.stream.target(Readiness::WRITE), true)
     }
 
     /// Reads into `buf` without waiting: the byte count (zero at end of stream), or `None` when nothing is
@@ -435,7 +446,11 @@ impl TcpStream {
     pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::read(&self.stream, buf)? {
             Io::Ready(n) => Some(n),
-            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
+            Io::WouldBlock => {
+                self.stream.note_eagain(Readiness::READ);
+                None
+            }
+            Io::Interrupted | Io::Astray => None,
         })
     }
 
@@ -443,10 +458,14 @@ impl TcpStream {
     /// stream (the peer closed its write half).
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
         loop {
-            if let Some(n) = self.try_read(buf)? {
-                return Ok(n);
+            match tcpsys::read(&self.stream, buf)? {
+                Io::Ready(n) => return Ok(n),
+                Io::WouldBlock => {
+                    self.stream.note_eagain(Readiness::READ);
+                    self.readable().await?;
+                }
+                Io::Interrupted | Io::Astray => {}
             }
-            readable(self.stream.raw_id()).await?;
         }
     }
 
@@ -455,9 +474,11 @@ impl TcpStream {
         loop {
             match tcpsys::read_vectored(&self.stream, bufs)? {
                 Io::Ready(n) => return Ok(n),
-                Io::WouldBlock | Io::Interrupted | Io::Astray => {
-                    readable(self.stream.raw_id()).await?;
+                Io::WouldBlock => {
+                    self.stream.note_eagain(Readiness::READ);
+                    self.readable().await?;
                 }
+                Io::Interrupted | Io::Astray => {}
             }
         }
     }
@@ -466,17 +487,25 @@ impl TcpStream {
     pub fn try_write(&self, buf: &[u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write(&self.stream, buf)? {
             Io::Ready(n) => Some(n),
-            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
+            Io::WouldBlock => {
+                self.stream.note_eagain(Readiness::WRITE);
+                None
+            }
+            Io::Interrupted | Io::Astray => None,
         })
     }
 
     /// Writes from `buf`, awaiting writability while the send buffer is full: the bytes the kernel took.
     pub async fn write(&self, buf: &[u8]) -> Result<usize, RtError> {
         loop {
-            if let Some(n) = self.try_write(buf)? {
-                return Ok(n);
+            match tcpsys::write(&self.stream, buf)? {
+                Io::Ready(n) => return Ok(n),
+                Io::WouldBlock => {
+                    self.stream.note_eagain(Readiness::WRITE);
+                    self.writable().await?;
+                }
+                Io::Interrupted | Io::Astray => {}
             }
-            writable(self.stream.raw_id()).await?;
         }
     }
 
@@ -486,17 +515,25 @@ impl TcpStream {
     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
             Io::Ready(n) => Some(n),
-            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
+            Io::WouldBlock => {
+                self.stream.note_eagain(Readiness::WRITE);
+                None
+            }
+            Io::Interrupted | Io::Astray => None,
         })
     }
 
     /// Writes from `bufs` in order, in one call, awaiting writability while the send buffer is full.
     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
         loop {
-            if let Some(n) = self.try_write_vectored(bufs)? {
-                return Ok(n);
+            match tcpsys::write_vectored(&self.stream, bufs)? {
+                Io::Ready(n) => return Ok(n),
+                Io::WouldBlock => {
+                    self.stream.note_eagain(Readiness::WRITE);
+                    self.writable().await?;
+                }
+                Io::Interrupted | Io::Astray => {}
             }
-            writable(self.stream.raw_id()).await?;
         }
     }
 

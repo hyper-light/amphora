@@ -382,6 +382,12 @@ impl IocpDriver {
                     bound: self.handles_bound,
                 });
             }
+            self.outstanding.try_reserve(1).map_err(|_| {
+                RtError::Mem(crate::mem::MemError::RegionRefused {
+                    len: std::mem::size_of::<(i32, Watch)>(),
+                    code: None,
+                })
+            })?;
             let block = self.issue(raw, events, tag)?;
             self.outstanding.insert(raw, Watch { block, widen: None });
             return Ok(());
@@ -690,8 +696,7 @@ impl Driver for IocpDriver {
             what: "AFD polls",
             bound: handles,
         };
-        let room = handles.checked_mul(2).ok_or(refused.clone())?;
-        self.outstanding.try_reserve(room).map_err(|_| refused)?;
+        let _ = handles.checked_mul(2).ok_or(refused)?;
         self.handles_bound = handles;
         self.spares.bound(handles);
         Ok(())

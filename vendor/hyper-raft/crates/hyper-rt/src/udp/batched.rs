@@ -959,7 +959,11 @@ impl Batched {
         match linux::send_one(fd, to, from, bytes, segment, &mut self.linux.send) {
             Ok(()) => SendStep::Took(1),
             Err(failed) => match failed.error.raw_os_error() {
-                Some(libc::EAGAIN | libc::EINTR) => SendStep::NotNow,
+                Some(libc::EAGAIN) => {
+                    socket.note_eagain(crate::interests::Readiness::WRITE);
+                    SendStep::NotNow
+                }
+                Some(libc::EINTR) => SendStep::NotNow,
                 Some(
                     libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH,
                 ) => {
@@ -1053,7 +1057,11 @@ impl Batched {
         match linux::send(fd, slots, self.stats.gso, &mut self.linux.send) {
             Ok(count) => SendStep::Took(count),
             Err(failed) => match failed.error.raw_os_error() {
-                Some(libc::EAGAIN | libc::EINTR) => SendStep::NotNow,
+                Some(libc::EAGAIN) => {
+                    socket.note_eagain(crate::interests::Readiness::WRITE);
+                    SendStep::NotNow
+                }
+                Some(libc::EINTR) => SendStep::NotNow,
                 Some(
                     libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH,
                 ) => {
@@ -1274,7 +1282,12 @@ impl Batched {
         let offered = buffers.len();
         let filled = match linux::receive(fd, buffers, &mut linux.receive, &mut linux.received) {
             Ok(filled) => filled,
-            Err(error) => return receive_failed("recvmmsg", &error),
+            Err(error) => {
+                if error.raw_os_error() == Some(libc::EAGAIN) {
+                    socket.note_eagain(crate::interests::Readiness::READ);
+                }
+                return receive_failed("recvmmsg", &error);
+            }
         };
         stats.receive_calls = stats.receive_calls.saturating_add(1);
         // The stamps' clock first, then the shard's: a stamp is carried by the offset between them
@@ -1290,6 +1303,9 @@ impl Batched {
         };
         let now_ns = shard_now()?;
         let drained = filled < offered.min(linux.receive.places());
+        if drained {
+            socket.note_eagain(crate::interests::Readiness::READ);
+        }
         let carry = if stats.kernel_stamps {
             let carry = linux
                 .carry

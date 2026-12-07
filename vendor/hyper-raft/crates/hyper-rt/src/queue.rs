@@ -69,6 +69,21 @@ impl LocalQueue {
         }
     }
 
+    /// A queue for an arena of at most `capacity` slots whose pending flags and ready/yielded rings grow
+    /// in lockstep with the arena's `chunk_slots` step (preventing idle over-reservation on high `ulimit -n`).
+    pub(crate) fn with_chunk_slots(capacity: usize, chunk_slots: usize) -> Self {
+        Self {
+            pending: Slab::with_chunk_slots(capacity, chunk_slots),
+            lists: [
+                SlotRing::with_step(capacity, chunk_slots),
+                SlotRing::with_step(capacity, chunk_slots),
+            ],
+            ready: Cell::new(0),
+            listed: Cell::new(0),
+            overflow: Cell::new(0),
+        }
+    }
+
     /// Room for slot `slot` and every slot below it: their pending flags, and an entry each in both lists.
     /// `Mem` when the allocator refuses; the queue is unchanged for the slots it had room for.
     pub fn reserve(&self, slot: usize) -> Result<(), RtError> {

@@ -202,7 +202,7 @@ impl KqueueDriver {
             #[cfg(target_os = "macos")]
             timer: Timer::default(),
             #[cfg(target_os = "macos")]
-            fifos: Vec::with_capacity(EVENTS_PER_WAIT),
+            fifos: Vec::new(),
             #[cfg(target_os = "macos")]
             handle_bound: EVENTS_PER_WAIT,
             #[cfg(target_os = "macos")]
@@ -212,7 +212,7 @@ impl KqueueDriver {
             #[cfg(target_os = "macos")]
             changes: Vec::with_capacity(EVENTS_PER_WAIT),
             #[cfg(target_os = "macos")]
-            held: Vec::with_capacity(EVENTS_PER_WAIT),
+            held: Vec::new(),
             #[cfg(target_os = "macos")]
             syscalls: Syscalls::default(),
         }
@@ -240,11 +240,19 @@ impl KqueueDriver {
     fn path(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<Path, RtError> {
         if !crate::interests::is_socket_tag(tag) && self.is_fifo(raw)? {
             let recorded = self.fifos.binary_search_by_key(&raw, |f| f.raw).is_ok();
-            if !recorded && self.fifos.len() >= self.handle_bound {
-                return Err(RtError::Capacity {
-                    what: "FIFO readiness handles",
-                    bound: self.handle_bound,
-                });
+            if !recorded {
+                if self.fifos.len() >= self.handle_bound {
+                    return Err(RtError::Capacity {
+                        what: "FIFO readiness handles",
+                        bound: self.handle_bound,
+                    });
+                }
+                self.fifos.try_reserve(1).map_err(|_| {
+                    RtError::Mem(crate::mem::MemError::RegionRefused {
+                        len: std::mem::size_of::<Fifo>(),
+                        code: None,
+                    })
+                })?;
             }
             return Ok(Path::Fifo);
         }
@@ -763,6 +771,12 @@ fn hold(
             bound,
         });
     }
+    held.try_reserve(1).map_err(|_| {
+        RtError::Mem(crate::mem::MemError::RegionRefused {
+            len: std::mem::size_of::<Held>(),
+            code: None,
+        })
+    })?;
     held.push(Held { raw, completion });
     Ok(())
 }
@@ -931,16 +945,6 @@ impl Driver for KqueueDriver {
 
     #[cfg(target_os = "macos")]
     fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
-        let refused = || RtError::Capacity {
-            what: "kqueue readiness handles",
-            bound: handles,
-        };
-        self.fifos
-            .try_reserve(handles.saturating_sub(self.fifos.len()))
-            .map_err(|_| refused())?;
-        self.held
-            .try_reserve(handles.saturating_sub(self.held.len()))
-            .map_err(|_| refused())?;
         self.handle_bound = handles;
         Ok(())
     }

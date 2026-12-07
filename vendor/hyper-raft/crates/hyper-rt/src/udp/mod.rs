@@ -471,13 +471,21 @@ impl UdpSocket {
     /// One non-blocking send.
     fn send_once(&self, buf: &[u8], addr: SocketAddr) -> Result<Outcome<usize>, RtError> {
         match &self.inner {
-            Inner::Real { socket } => match self.peer {
-                None => Ok(self.outcome(netsys::send_to(socket, buf, addr)?)),
-                Some(peer) if peer == addr => Ok(self.outcome(netsys::send(socket, buf)?)),
-                Some(_) => Err(RtError::BadConfig {
-                    what: "a send to another address than the peer the socket is connected to",
-                }),
-            },
+            Inner::Real { socket } => {
+                let io = match self.peer {
+                    None => netsys::send_to(socket, buf, addr)?,
+                    Some(peer) if peer == addr => netsys::send(socket, buf)?,
+                    Some(_) => {
+                        return Err(RtError::BadConfig {
+                            what: "a send to another address than the peer the socket is connected to",
+                        });
+                    }
+                };
+                if matches!(io, netsys::Io::WouldBlock) {
+                    socket.note_eagain(crate::interests::Readiness::WRITE);
+                }
+                Ok(self.outcome(io))
+            }
             Inner::Sim { index, .. } => Ok(crate::sim::sim_send(*index, addr.port(), buf)?
                 .map_or(Outcome::NotNow, Outcome::Done)),
             Inner::Moved => Err(moved()),
@@ -487,7 +495,13 @@ impl UdpSocket {
     /// One non-blocking receive.
     fn recv_once(&self, buf: &mut [u8]) -> Result<Outcome<(usize, SocketAddr)>, RtError> {
         match &self.inner {
-            Inner::Real { socket } => Ok(self.outcome(netsys::recv_from(socket, buf)?)),
+            Inner::Real { socket } => {
+                let io = netsys::recv_from(socket, buf)?;
+                if matches!(io, netsys::Io::WouldBlock) {
+                    socket.note_eagain(crate::interests::Readiness::READ);
+                }
+                Ok(self.outcome(io))
+            }
             Inner::Sim { index, .. } => Ok(crate::sim::sim_recv(*index, buf)
                 .map_or(Outcome::NotNow, |(n, from)| {
                     Outcome::Done((n, SocketAddr::from((Ipv4Addr::LOCALHOST, from))))
@@ -548,22 +562,22 @@ impl UdpSocket {
     /// Awaits the socket's write readiness through the driver (send-buffer space), or a spurious wake — so a
     /// caller follows it with [`UdpSocket::try_send_to`] and loops on `None`.
     pub fn writable(&self) -> crate::readiness::Ready {
-        ready(self.target(), true)
+        ready(self.target(crate::interests::Readiness::WRITE), true)
     }
 
     /// The handle [`crate::readiness::readable`] and [`crate::readiness::writable`] wait on; `-1` for a
     /// simulated socket, whose waits go through [`UdpSocket::readable`].
     pub fn readiness_handle(&self) -> i32 {
-        match self.target() {
-            Target::Os(raw) | Target::Socket(raw) => raw,
-            Target::Sim(_) => -1,
+        match &self.inner {
+            Inner::Real { socket } => socket.raw_id(),
+            Inner::Sim { .. } | Inner::Moved => -1,
         }
     }
 
-    /// What a readiness wait on this socket watches.
-    fn target(&self) -> Target {
+    /// What a readiness wait on this socket watches in `direction`.
+    fn target(&self, direction: crate::interests::Readiness) -> Target {
         match &self.inner {
-            Inner::Real { socket } => Target::Socket(socket.raw_id()),
+            Inner::Real { socket } => socket.target(direction),
             Inner::Sim { index, .. } => Target::Sim(*index),
             Inner::Moved => Target::Os(-1),
         }
@@ -587,7 +601,7 @@ impl UdpSocket {
     /// names the socket by its descriptor (or fabric port), not by a borrow, so a task that reaches the socket
     /// through a handle (a kept demultiplexer, AUD-29-08) can await it outside the handle's borrow.
     pub fn readable(&self) -> crate::readiness::Ready {
-        ready(self.target(), false)
+        ready(self.target(crate::interests::Readiness::READ), false)
     }
 
     /// Arms a one-shot wait on the socket's read readiness in `group` for the task polling with `cx`, a
@@ -599,7 +613,12 @@ impl UdpSocket {
         cx: &std::task::Context<'_>,
         key: u64,
     ) -> Result<crate::readiness::Member, RtError> {
-        group.arm(cx, self.target(), false, key)
+        group.arm(
+            cx,
+            self.target(crate::interests::Readiness::READ),
+            false,
+            key,
+        )
     }
 
     /// [`UdpSocket::readable_in`] for the socket's write readiness (send-buffer space).
@@ -609,7 +628,12 @@ impl UdpSocket {
         cx: &std::task::Context<'_>,
         key: u64,
     ) -> Result<crate::readiness::Member, RtError> {
-        group.arm(cx, self.target(), true, key)
+        group.arm(
+            cx,
+            self.target(crate::interests::Readiness::WRITE),
+            true,
+            key,
+        )
     }
 
     /// Takes one waiting datagram into `buf` without blocking: the byte count and the sender, or `None`

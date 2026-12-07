@@ -18,14 +18,15 @@ use std::path::{Path, PathBuf};
 pub use crate::localsys::{PeerIdentity, UserId};
 
 use crate::error::RtError;
+use crate::interests::Readiness;
 use crate::localsys;
 use crate::netsys::Io;
-use crate::readiness::{socket_readable as readable, socket_writable as writable};
+use crate::readiness::ready;
 use crate::runtime::Runtime;
 use crate::sync::cell::CellRef;
 use crate::tcp::{
-    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving, Shutdown,
-    TcpStream,
+    Acceptor, Admit, ConnectionBudget, ConnectionSlot, Handed, Intake, OwnedStream, Serving,
+    Shutdown, TcpStream,
 };
 use crate::tcpsys::{self, Stream};
 
@@ -92,10 +93,15 @@ impl LocalListener {
     /// of attempts before it yields to the driver.
     pub async fn accept(&self) -> Result<LocalStream, RtError> {
         loop {
+            let mut blocked = false;
             for _ in 0..self.backlog {
                 let accepted = match tcpsys::accept(&self.stream)? {
                     Io::Ready(accepted) => accepted,
-                    Io::WouldBlock => break,
+                    Io::WouldBlock => {
+                        self.stream.note_eagain(Readiness::READ);
+                        blocked = true;
+                        break;
+                    }
                     Io::Interrupted | Io::Astray => continue,
                 };
                 // Refused: closed by the drop, the refusal a client sees as an end of stream.
@@ -107,7 +113,11 @@ impl LocalListener {
                     return Ok(LocalStream { inner });
                 }
             }
-            readable(self.stream.raw_id()).await?;
+            if blocked {
+                ready(self.stream.target(Readiness::READ), false).await?;
+            } else {
+                crate::futures::yield_now().await;
+            }
         }
     }
 }
@@ -124,7 +134,8 @@ impl LocalStream {
         let (owned, started) = localsys::connect(path)?;
         let stream = tcpsys::adopt(owned)?;
         if let Io::WouldBlock | Io::Interrupted | Io::Astray = started {
-            writable(stream.raw_id()).await?;
+            stream.note_eagain(Readiness::WRITE);
+            ready(stream.target(Readiness::WRITE), true).await?;
             if let Some(code) = tcpsys::take_error(&stream)? {
                 return Err(RtError::DriverRefused {
                     call: "connect(AF_UNIX)",

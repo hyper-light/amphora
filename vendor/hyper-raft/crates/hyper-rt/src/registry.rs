@@ -99,15 +99,218 @@ pub struct Entry {
     pub exited: AtomicBool,
     /// Readiness waits of this shard dropped on another shard or off any: per wait slot, the dropped wait's
     /// generation plus one (zero: none), swept by the shard's next control drain (mantle's final review,
-    /// third pass, A). A slot's generation is abandoned at most once, so a mark never overwrites one still
-    /// owed, and the marks need no room the control queue could lack: a dropped wait is never refused.
-    pub(crate) abandoned: Box<[AtomicU64]>,
-    /// One bit per wait slot, set with its mark: the sweep visits only the marked slots, O(slots / 64 +
-    /// marked), not every mark (mantle's final review, fourth pass, E: tens of thousands of slots a shard at
-    /// agentic scale made one foreign drop a pass over as many cache lines on the owner's loop).
-    pub(crate) abandoned_summary: Box<[AtomicU64]>,
+    /// third pass, A). Chunks allocate lazily on first foreign drop so idle shards with large wait bounds
+    /// allocate only a small top-level directory (`O(sqrt(chunks))`).
+    pub(crate) abandoned: AbandonedMarks,
     /// Set with a mark; the shard sweeps the marks when it takes this.
     pub(crate) abandons_marked: AtomicBool,
+}
+
+/// One page-sized chunk of foreign-abandoned wait marks and its 1-bit-per-slot summary words.
+#[derive(Debug)]
+struct AbandonedChunk {
+    marks: Box<[AtomicU64]>,
+    summary: Box<[AtomicU64]>,
+}
+
+impl AbandonedChunk {
+    fn try_new(slots: usize) -> Option<Box<Self>> {
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(slots).ok()?;
+        marks.resize_with(slots, || AtomicU64::new(0));
+        let summary_words = slots.div_ceil(usize::try_from(u64::BITS).unwrap_or(64));
+        let mut summary = Vec::new();
+        summary.try_reserve_exact(summary_words).ok()?;
+        summary.resize_with(summary_words, || AtomicU64::new(0));
+        let mut boxed = Vec::new();
+        boxed.try_reserve_exact(1).ok()?;
+        boxed.push(Self {
+            marks: marks.into_boxed_slice(),
+            summary: summary.into_boxed_slice(),
+        });
+        boxed.into_iter().next().map(Box::new)
+    }
+}
+
+/// One leaf group of lazy [`AbandonedChunk`] slots.
+#[derive(Debug)]
+struct AbandonedGroup {
+    chunks: Box<[OnceLock<Box<AbandonedChunk>>]>,
+}
+
+impl AbandonedGroup {
+    fn try_new(len: usize) -> Option<Box<Self>> {
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(len).ok()?;
+        chunks.resize_with(len, OnceLock::new);
+        Some(Box::new(Self {
+            chunks: chunks.into_boxed_slice(),
+        }))
+    }
+}
+
+/// Two-level lazy table of foreign wait-abandon marks (`O(sqrt(chunks))` idle footprint).
+#[derive(Debug)]
+pub(crate) struct AbandonedMarks {
+    groups: Box<[OnceLock<Box<AbandonedGroup>>]>,
+    waits: usize,
+    chunk_slots: usize,
+    group_chunks: usize,
+    chunks: usize,
+}
+
+impl AbandonedMarks {
+    fn try_new(waits: usize, page_bytes: usize) -> Result<Self, RtError> {
+        let bits = usize::try_from(u64::BITS).unwrap_or(64);
+        let raw_slots = page_bytes
+            .checked_div(std::mem::size_of::<AtomicU64>())
+            .unwrap_or(bits)
+            .max(bits);
+        let chunk_slots = raw_slots
+            .checked_div(bits)
+            .unwrap_or(1)
+            .max(1)
+            .saturating_mul(bits);
+        if waits == 0 {
+            return Ok(Self {
+                groups: Vec::new().into_boxed_slice(),
+                waits: 0,
+                chunk_slots,
+                group_chunks: 1,
+                chunks: 0,
+            });
+        }
+        let chunks = waits.div_ceil(chunk_slots);
+        let group_chunks = chunks.isqrt().max(1);
+        let top_len = chunks.div_ceil(group_chunks);
+        let mut groups = Vec::new();
+        groups.try_reserve_exact(top_len).map_err(|_| {
+            RtError::Mem(crate::mem::MemError::RegionRefused {
+                len: top_len.saturating_mul(std::mem::size_of::<OnceLock<Box<AbandonedGroup>>>()),
+                code: None,
+            })
+        })?;
+        groups.resize_with(top_len, OnceLock::new);
+        Ok(Self {
+            groups: groups.into_boxed_slice(),
+            waits,
+            chunk_slots,
+            group_chunks,
+            chunks,
+        })
+    }
+
+    fn group_len(&self, group_idx: usize) -> usize {
+        let start = group_idx.saturating_mul(self.group_chunks);
+        self.chunks.saturating_sub(start).min(self.group_chunks)
+    }
+
+    fn chunk_len(&self, chunk_idx: usize) -> usize {
+        let start = chunk_idx.saturating_mul(self.chunk_slots);
+        self.waits.saturating_sub(start).min(self.chunk_slots)
+    }
+
+    fn get_or_init_chunk(&self, chunk_idx: usize) -> Option<&AbandonedChunk> {
+        let group_idx = chunk_idx.checked_div(self.group_chunks)?;
+        let leaf_idx = chunk_idx.checked_rem(self.group_chunks)?;
+        let group_slot = self.groups.get(group_idx)?;
+        let group = match group_slot.get() {
+            Some(group) => group,
+            None => {
+                let built = AbandonedGroup::try_new(self.group_len(group_idx))?;
+                let _ = group_slot.set(built);
+                group_slot.get()?
+            }
+        };
+        let chunk_slot = group.chunks.get(leaf_idx)?;
+        match chunk_slot.get() {
+            Some(chunk) => Some(chunk),
+            None => {
+                let built = AbandonedChunk::try_new(self.chunk_len(chunk_idx))?;
+                let _ = chunk_slot.set(built);
+                chunk_slot.get().map(Box::as_ref)
+            }
+        }
+    }
+
+    fn mark(&self, slot: u32, generation: u32) -> bool {
+        let Ok(slot_idx) = usize::try_from(slot) else {
+            return false;
+        };
+        if slot_idx >= self.waits {
+            return false;
+        }
+        let Some(chunk_idx) = slot_idx.checked_div(self.chunk_slots) else {
+            return false;
+        };
+        let Some(offset) = slot_idx.checked_rem(self.chunk_slots) else {
+            return false;
+        };
+        let Some(chunk) = self.get_or_init_chunk(chunk_idx) else {
+            return false;
+        };
+        let Some(mark) = chunk.marks.get(offset) else {
+            return false;
+        };
+        mark.store(u64::from(generation).saturating_add(1), Ordering::Release);
+        // The slot's summary bit after its mark: a sweep that takes the bit then finds the mark.
+        let bits = usize::try_from(u64::BITS).unwrap_or(64);
+        let Some(word) = offset.checked_div(bits) else {
+            return false;
+        };
+        let Some(bit) = offset.checked_rem(bits) else {
+            return false;
+        };
+        let Some(summary) = chunk.summary.get(word) else {
+            return false;
+        };
+        let shift = u32::try_from(bit).unwrap_or(0);
+        summary.fetch_or(1u64 << shift, Ordering::AcqRel);
+        true
+    }
+
+    pub(crate) fn sweep(&self, mut visit: impl FnMut(u32, u32)) -> u64 {
+        let bits_per_word = usize::try_from(u64::BITS).unwrap_or(64);
+        let mut visited = 0u64;
+        for (group_idx, group_cell) in self.groups.iter().enumerate() {
+            let Some(group) = group_cell.get() else {
+                continue;
+            };
+            for (leaf_idx, chunk_cell) in group.chunks.iter().enumerate() {
+                let Some(chunk) = chunk_cell.get() else {
+                    continue;
+                };
+                let chunk_idx = group_idx
+                    .saturating_mul(self.group_chunks)
+                    .saturating_add(leaf_idx);
+                let chunk_base = chunk_idx.saturating_mul(self.chunk_slots);
+                for (word_idx, summary) in chunk.summary.iter().enumerate() {
+                    let mut bits = summary.swap(0, Ordering::AcqRel);
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros();
+                        bits &= bits.wrapping_sub(1);
+                        let offset = word_idx
+                            .saturating_mul(bits_per_word)
+                            .saturating_add(usize::try_from(bit).unwrap_or(0));
+                        let Some(mark) = chunk.marks.get(offset) else {
+                            continue;
+                        };
+                        let marked = mark.swap(0, Ordering::AcqRel);
+                        visited = visited.saturating_add(1);
+                        if let Some(generation) =
+                            marked.checked_sub(1).and_then(|g| u32::try_from(g).ok())
+                            && let Some(slot) = chunk_base
+                                .checked_add(offset)
+                                .and_then(|s| u32::try_from(s).ok())
+                        {
+                            visit(slot, generation);
+                        }
+                    }
+                }
+            }
+        }
+        visited
+    }
 }
 
 impl Entry {
@@ -140,22 +343,9 @@ impl Entry {
     /// would: the mark, then the flag, then the control mark and a kick. False only for a slot past the
     /// marks, which no ticket of this shard names.
     pub(crate) fn mark_abandoned(&self, slot: u32, generation: u32) -> bool {
-        let Some(mark) = usize::try_from(slot)
-            .ok()
-            .and_then(|slot| self.abandoned.get(slot))
-        else {
+        if !self.abandoned.mark(slot, generation) {
             return false;
-        };
-        mark.store(u64::from(generation).saturating_add(1), Ordering::Release);
-        // The slot's summary bit after its mark: a sweep that takes the bit then finds the mark.
-        let (word, bit) = (slot / u64::BITS, slot % u64::BITS);
-        let Some(summary) = usize::try_from(word)
-            .ok()
-            .and_then(|word| self.abandoned_summary.get(word))
-        else {
-            return false;
-        };
-        summary.fetch_or(1u64 << bit, Ordering::AcqRel);
+        }
         self.abandons_marked.store(true, Ordering::Release);
         self.control_pending.publish();
         self.kick_parked();
@@ -423,7 +613,7 @@ pub(crate) fn register_slot(
     waits: usize,
     kick: RegisterKick,
 ) -> Result<SlotHolder, RtError> {
-    register_runtime_slot(wake_slots, control_bound, waits, kick)
+    register_runtime_slot(wake_slots, control_bound, waits, 4096, kick)
 }
 
 /// Registers the cold resources; the shard binds its cleanup thread at its build.
@@ -431,12 +621,14 @@ pub(crate) fn register_runtime_slot(
     wake_slots: usize,
     control_bound: usize,
     waits: usize,
+    page_bytes: usize,
     kick: RegisterKick,
 ) -> Result<SlotHolder, RtError> {
     let max = u16::try_from(MAX_SHARDS).unwrap_or(u16::MAX);
-    // The queue before the slot: a refusal leaves no slot claimed, and a registration that finds no slot
-    // drops it.
+    // The queue and abandon table before the slot: a refusal leaves no slot claimed, and a registration
+    // that finds no slot drops them.
     let mut control = Some(Queue::new(control_bound.max(1))?);
+    let mut abandoned = Some(AbandonedMarks::try_new(waits, page_bytes)?);
     for (index, slot) in SLOTS.iter().enumerate() {
         let free = slot.generation.load(Ordering::Acquire);
         if free & 1 == 0 {
@@ -465,6 +657,11 @@ pub(crate) fn register_runtime_slot(
                 what: "a registration's control queue taken twice",
             });
         };
+        let Some(abandoned) = abandoned.take() else {
+            return Err(RtError::BadConfig {
+                what: "a registration's abandon table taken twice",
+            });
+        };
         let wakes = WakeBitmap::new(wake_slots);
         let holder = SlotHolder {
             shard: id,
@@ -490,8 +687,7 @@ pub(crate) fn register_runtime_slot(
             parking: Parking::new(),
             pulse: Pulse::default(),
             exited: AtomicBool::new(false),
-            abandoned: (0..waits).map(|_| AtomicU64::new(0)).collect(),
-            abandoned_summary: (0..waits.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            abandoned,
             abandons_marked: AtomicBool::new(false),
         });
         entry.kick = match kick {

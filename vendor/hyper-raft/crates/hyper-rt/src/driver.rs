@@ -205,6 +205,14 @@ pub trait Driver {
     /// per-handle state is bounded by the handles waited on.
     fn disarm(&mut self, _raw: i32) {}
 
+    /// Clears cached edge-triggered readiness for `raw` in `direction` after the caller observed
+    /// `WouldBlock`/`EAGAIN`, before [`Driver::arm`]. Level-triggered and one-shot drivers ignore this.
+    fn clear_readiness(&mut self, _raw: i32, _direction: crate::interests::Readiness, _tag: u64) {}
+
+    /// Removes any persistent kernel registration held for crate-owned socket `raw` (identified by `tag`)
+    /// when the socket closes or moves off this shard. One-shot drivers ignore this.
+    fn deregister(&mut self, _raw: i32, _tag: u64) {}
+
     /// Reserves the driver's per-handle state for `handles` handles (`interests_per_shard`), once before the
     /// first registration. `Capacity` when the reservation fails.
     fn reserve_handles(&mut self, _handles: usize) -> Result<(), RtError> {
@@ -410,11 +418,20 @@ mod tests {
         spares.keep(Box::new([3; 4]));
         assert_eq!(spares.len(), 2, "the record past the bound is freed");
         let taken = spares.take().unwrap();
-        assert!(std::ptr::eq(&*taken, second_at), "the last kept is lent first");
+        assert!(
+            std::ptr::eq(&*taken, second_at),
+            "the last kept is lent first"
+        );
         assert_eq!(*taken, [2; 4]);
         let again = spares.take().unwrap();
-        assert!(std::ptr::eq(&*again, first_at), "the same allocation is lent again");
-        assert!(spares.take().is_none(), "nothing is lent once the kept are gone");
+        assert!(
+            std::ptr::eq(&*again, first_at),
+            "the same allocation is lent again"
+        );
+        assert!(
+            spares.take().is_none(),
+            "nothing is lent once the kept are gone"
+        );
         spares.keep(taken);
         spares.keep(again);
         spares.bound(1);

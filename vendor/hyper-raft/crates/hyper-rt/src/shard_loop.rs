@@ -221,6 +221,7 @@ impl ShardSeed {
             config.tasks_per_shard,
             config.ring_entries,
             config.interests_per_shard,
+            config.page_bytes,
             kick,
         )?;
         let id = holder.shard();
@@ -415,7 +416,11 @@ impl Shard {
         let core = Core {
             tasks: desk.core_tasks.table(),
             timers: Wheel::staged(config.timer_tick_ns, &desk.wheel_entries, now_ns),
-            fired: Vec::with_capacity(config.timers_per_shard),
+            fired: Vec::with_capacity(
+                config
+                    .timers_per_shard
+                    .min(desk.wheel_entries.chunk_slots()),
+            ),
             completions: Vec::with_capacity(config.ring_entries),
             waiting: Interests::new(config.interests_per_shard, config.page_bytes)?,
             pollers: Vec::new(),
@@ -929,56 +934,68 @@ impl Shard {
     /// Adds a task's readiness wait to the table and arms the handle for every direction now waited for, or
     /// withdraws a wait its future dropped. A refusal (the table's bound, the driver's) is handed to the task.
     fn apply_interest(&mut self, interest: crate::shard::Interest) {
-        let word = interest.word.word();
-        if self.core.driver_lost {
-            if interest.withdraw {
-                self.desk.withdrawn(interest.ticket);
-            } else {
-                self.desk
-                    .refuse_wait(interest.ticket, interest.word, RtError::DriverLost);
+        match interest.op {
+            crate::shard::InterestOp::Deregister => {
+                if !self.core.driver_lost {
+                    self.core.driver.deregister(interest.raw, interest.tag);
+                }
             }
-            return;
-        }
-        if interest.withdraw {
-            // The handle stays armed for what is left; a direction no one waits for fires once, to no one.
-            let left = self
-                .core
-                .waiting
-                .remove(interest.raw, interest.writable, interest.ticket);
-            if left.is_empty() {
-                self.core.driver.disarm(interest.raw);
+            crate::shard::InterestOp::Withdraw {
+                writable, ticket, ..
+            } => {
+                if self.core.driver_lost {
+                    self.desk.withdrawn(ticket);
+                    return;
+                }
+                // The handle stays armed for what is left; a direction no one waits for fires once, to no one.
+                let left = self.core.waiting.remove(interest.raw, writable, ticket);
+                if left.is_empty() {
+                    self.core.driver.disarm(interest.raw);
+                }
+                self.desk.withdrawn(ticket);
             }
-            self.desk.withdrawn(interest.ticket);
-            return;
-        }
-        if self.desk.wait_abandoned(interest.ticket) {
-            // Dropped before it was registered: nothing to arm; its withdrawal, queued behind, finds it gone.
-            self.desk.withdrawn(interest.ticket);
-            return;
-        }
-        let armed = self
-            .core
-            .waiting
-            .add(interest.raw, interest.writable, word, interest.ticket)
-            .and_then(|wanted| {
-                self.core
-                    .driver
-                    .arm(interest.raw, wanted, interest.tag)
-                    .inspect_err(|_| {
-                        let _ = self.core.waiting.remove(
-                            interest.raw,
-                            interest.writable,
-                            interest.ticket,
-                        );
-                    })
-            });
-        if let Err(refusal) = armed {
-            count(&self.desk.live.interests_refused, 1);
-            if refusal == RtError::DriverLost {
-                self.lose_driver();
-            } else {
-                self.desk
-                    .refuse_wait(interest.ticket, interest.word, refusal);
+            crate::shard::InterestOp::Register {
+                writable,
+                word,
+                ticket,
+                clear_ready,
+            } => {
+                if self.core.driver_lost {
+                    self.desk.refuse_wait(ticket, word, RtError::DriverLost);
+                    return;
+                }
+                if self.desk.wait_abandoned(ticket) {
+                    // Dropped before it was registered: nothing to arm; its withdrawal, queued behind, finds it gone.
+                    self.desk.withdrawn(ticket);
+                    return;
+                }
+                if clear_ready {
+                    self.core.driver.clear_readiness(
+                        interest.raw,
+                        interests::Readiness::of(writable),
+                        interest.tag,
+                    );
+                }
+                let armed = self
+                    .core
+                    .waiting
+                    .add(interest.raw, writable, word.word(), ticket)
+                    .and_then(|wanted| {
+                        self.core
+                            .driver
+                            .arm(interest.raw, wanted, interest.tag)
+                            .inspect_err(|_| {
+                                let _ = self.core.waiting.remove(interest.raw, writable, ticket);
+                            })
+                    });
+                if let Err(refusal) = armed {
+                    count(&self.desk.live.interests_refused, 1);
+                    if refusal == RtError::DriverLost {
+                        self.lose_driver();
+                    } else {
+                        self.desk.refuse_wait(ticket, word, refusal);
+                    }
+                }
             }
         }
     }

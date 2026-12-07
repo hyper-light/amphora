@@ -174,18 +174,35 @@ impl TaskCell {
     }
 }
 
-/// A readiness registration a task asked for, or the withdrawal of one whose wait dropped.
+/// What action an [`Interest`] asks the shard loop to perform on a handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterestOp {
+    /// Arm a readiness wait; `clear_ready` is true when the caller observed `WouldBlock`/`EAGAIN`
+    /// since the prior wake so edge-triggered drivers clear cached readiness before arming.
+    Register {
+        writable: bool,
+        word: Encoded,
+        ticket: Ticket,
+        clear_ready: bool,
+    },
+    /// Withdraw an abandoned wait whose future dropped before firing.
+    Withdraw {
+        writable: bool,
+        word: Encoded,
+        ticket: Ticket,
+    },
+    /// Release a crate-owned socket's persistent driver registration on close or handoff.
+    Deregister,
+}
+
+/// A readiness registration a task asked for, the withdrawal of a dropped wait, or a socket close.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest {
     pub(crate) raw: i32,
-    /// The tag the driver arms `raw` with: its kind with its name ([`crate::interests::socket_tag_of`]).
+    /// The tag the driver arms `raw` with: its kind, generation, and descriptor
+    /// ([`crate::interests::socket_tag_of_gen`]).
     pub(crate) tag: u64,
-    pub(crate) writable: bool,
-    pub(crate) word: Encoded,
-    /// The wait's own slot: two waits of one task on one handle and direction are two waits.
-    pub(crate) ticket: Ticket,
-    /// A wait whose future dropped before it fired, leaving the table.
-    pub(crate) withdraw: bool,
+    pub(crate) op: InterestOp,
 }
 
 /// One readiness wait's name: its slot in the desk's wait table and that slot's generation when the wait
@@ -506,17 +523,26 @@ impl ShardContext {
         clock: crate::driver::Clock,
     ) -> Self {
         let page_bytes = shape.page_bytes;
+        let tasks = SlotTable::new(shape.tasks, page_bytes);
+        let task_step = tasks.chunk_slots();
+        let timers = SlotTable::new(shape.timers, page_bytes);
+        let timer_step = timers.chunk_slots();
+        let waits = SlotTable::new(shape.interests, page_bytes);
+        let wait_step = waits.chunk_slots();
         Self {
             id,
-            local: LocalQueue::new(shape.tasks, page_bytes),
+            local: LocalQueue::with_chunk_slots(shape.tasks, task_step),
             frames: crate::frames::Frames::new(shape.tasks),
-            tasks: SlotTable::new(shape.tasks, page_bytes),
-            dirty_tasks: CellRing::new(shape.tasks, page_bytes),
-            timers: SlotTable::new(shape.timers, page_bytes),
-            dirty_timers: CellRing::new(shape.timers, page_bytes),
-            timer_waiters: CellRing::new(shape.tasks, page_bytes),
-            interests: CellRing::new(shape.interests.saturating_mul(2), page_bytes),
-            waits: SlotTable::new(shape.interests, page_bytes),
+            tasks,
+            dirty_tasks: CellRing::with_step(shape.tasks, task_step),
+            timers,
+            dirty_timers: CellRing::with_step(shape.timers, timer_step),
+            timer_waiters: CellRing::with_step(shape.tasks, task_step),
+            interests: CellRing::with_step(
+                shape.interests.saturating_mul(2),
+                wait_step.saturating_mul(2),
+            ),
+            waits,
             core_tasks: Stage::new(shape.tasks, page_bytes, TaskSlot::empty),
             wheel_entries: Stage::new(shape.timers, page_bytes, crate::timer::Entry::idle),
             generation_base: shape.generation_base,
@@ -1077,53 +1103,20 @@ impl ShardContext {
         let (Some(entry), Some(owner)) = (self.entry, self.incarnation) else {
             return 0;
         };
-        let mut visited = 0u64;
-        for (index, summary) in entry.abandoned_summary.iter().enumerate() {
-            let mut bits = summary.swap(0, std::sync::atomic::Ordering::AcqRel);
-            while bits != 0 {
-                let bit = bits.trailing_zeros();
-                bits &= bits.wrapping_sub(1);
-                let Some(slot) = u32::try_from(index)
-                    .ok()
-                    .and_then(|index| index.checked_mul(u64::BITS))
-                    .and_then(|base| base.checked_add(bit))
-                else {
-                    continue;
-                };
-                visited = visited.saturating_add(1);
-                self.sweep_slot(entry, owner, slot);
-            }
-        }
-        visited
-    }
-
-    /// Ends the wait in `slot` if its mark names its live generation.
-    fn sweep_slot(&self, entry: &Entry, owner: crate::registry::SlotHolder, slot: u32) {
-        let Some(mark) = usize::try_from(slot)
-            .ok()
-            .and_then(|slot| entry.abandoned.get(slot))
-        else {
-            return;
-        };
-        let marked = mark.swap(0, std::sync::atomic::Ordering::AcqRel);
-        let Some(generation) = marked
-            .checked_sub(1)
-            .and_then(|generation| u32::try_from(generation).ok())
-        else {
-            return;
-        };
-        let ticket = Ticket {
-            owner,
-            slot,
-            generation,
-        };
-        let Some(cell) = self.wait_of(ticket) else {
-            return;
-        };
-        let Some(word) = cell.word.get() else {
-            return;
-        };
-        self.abandon_interest(cell.raw.get(), cell.writable.get(), word, ticket);
+        entry.abandoned.sweep(|slot, generation| {
+            let ticket = Ticket {
+                owner,
+                slot,
+                generation,
+            };
+            let Some(cell) = self.wait_of(ticket) else {
+                return;
+            };
+            let Some(word) = cell.word.get() else {
+                return;
+            };
+            self.abandon_interest(cell.raw.get(), cell.writable.get(), word, ticket);
+        })
     }
 
     /// Gives a wait's slot back: its generation moves on, so the ended wait's ticket names nothing.
@@ -1151,18 +1144,47 @@ impl ShardContext {
         writable: bool,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
-        self.register_tagged(raw, crate::interests::tag_of(raw), writable, word)
+        self.register_tagged(raw, crate::interests::tag_of(raw), writable, false, word)
     }
 
-    /// [`ShardContext::register_interest`] on a socket this crate opened, which the driver arms as one
-    /// ([`crate::interests::socket_tag_of`]).
+    /// [`ShardContext::register_interest`] on a socket this crate opened, carrying its generation tag
+    /// and whether the caller observed `WouldBlock`/`EAGAIN` since the previous wake.
     pub(crate) fn register_socket_interest(
         &self,
         raw: i32,
+        generation: u32,
         writable: bool,
+        clear_ready: bool,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
-        self.register_tagged(raw, crate::interests::socket_tag_of(raw), writable, word)
+        self.register_tagged(
+            raw,
+            crate::interests::socket_tag_of_gen(raw, generation),
+            writable,
+            clear_ready,
+            word,
+        )
+    }
+
+    /// Queues persistent driver deregistration for a crate-owned socket that is closing or moving off
+    /// this shard. Allocation-free: if the interest ring is full, fd-reuse generation checks still
+    /// guarantee stale-event safety.
+    pub(crate) fn deregister_socket(&self, raw: i32, generation: u32) {
+        if self.driver_lost() {
+            return;
+        }
+        let tag = crate::interests::socket_tag_of_gen(raw, generation);
+        if self
+            .interests
+            .push(Interest {
+                raw,
+                tag,
+                op: InterestOp::Deregister,
+            })
+            .is_ok()
+        {
+            self.asked.set(true);
+        }
     }
 
     fn register_tagged(
@@ -1170,13 +1192,14 @@ impl ShardContext {
         raw: i32,
         tag: u64,
         writable: bool,
+        clear_ready: bool,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
         if self.driver_lost() {
             return Err(RtError::DriverLost);
         }
         let ticket = self.take_wait(Some(raw), writable, word)?;
-        self.push_interest(raw, tag, writable, word, ticket)
+        self.push_interest(raw, tag, writable, clear_ready, word, ticket)
     }
 
     /// Queues the wait `ticket` names for the loop to arm on `raw` with `tag`: its ticket, or `Capacity`
@@ -1186,16 +1209,19 @@ impl ShardContext {
         raw: i32,
         tag: u64,
         writable: bool,
+        clear_ready: bool,
         word: Encoded,
         ticket: Ticket,
     ) -> Result<Ticket, RtError> {
         let pushed = self.interests.push(Interest {
             raw,
             tag,
-            writable,
-            word,
-            ticket,
-            withdraw: false,
+            op: InterestOp::Register {
+                writable,
+                word,
+                ticket,
+                clear_ready,
+            },
         });
         self.asked.set(true);
         if pushed.is_err() {
@@ -1259,10 +1285,11 @@ impl ShardContext {
                 let pushed = self.interests.push(Interest {
                     raw,
                     tag: crate::interests::tag_of(raw),
-                    writable,
-                    word,
-                    ticket,
-                    withdraw: true,
+                    op: InterestOp::Withdraw {
+                        writable,
+                        word,
+                        ticket,
+                    },
                 });
                 self.asked.set(true);
                 // Unreachable by the ring's sizing (see `interests`). Were it refused, the slot would stay
@@ -1358,7 +1385,7 @@ impl ShardContext {
     pub(crate) fn group_member(
         &self,
         group: Ticket,
-        handle: Option<(i32, u64)>,
+        handle: Option<(i32, u64, bool)>,
         writable: bool,
         word: Encoded,
         key: u64,
@@ -1369,13 +1396,15 @@ impl ShardContext {
         if !self.group_live(group) {
             return Err(RtError::NotOnShardThread);
         }
-        let ticket = self.take_wait(handle.map(|(raw, _)| raw), writable, word)?;
+        let ticket = self.take_wait(handle.map(|(raw, _, _)| raw), writable, word)?;
         if let Some(cell) = self.wait_of(ticket) {
             cell.group.set(Some((group.slot, group.generation)));
             cell.key.set(key);
         }
         match handle {
-            Some((raw, tag)) => self.push_interest(raw, tag, writable, word, ticket),
+            Some((raw, tag, clear_ready)) => {
+                self.push_interest(raw, tag, writable, clear_ready, word, ticket)
+            }
             None => Ok(ticket),
         }
     }

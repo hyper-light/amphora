@@ -23,6 +23,9 @@
 //! a doubling the allocator refuses is the registration's typed refusal (`Mem`), and past the largest size
 //! nothing is reallocated.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
 use crate::error::RtError;
 use crate::shard::Ticket;
 
@@ -37,6 +40,12 @@ pub const HANDLE_TAG: u64 = 1 << 63;
 /// tag's bit and above every descriptor's 32 bits.
 pub const SOCKET_TAG: u64 = 1 << 62;
 
+/// Format: shift of the 30-bit per-socket generation inside a socket handle tag (bits 32..62).
+const SOCKET_GEN_SHIFT: u32 = 32;
+
+/// Format: mask of the 30-bit per-socket generation (bits 32..62, below `SOCKET_TAG` and `HANDLE_TAG`).
+const SOCKET_GEN_MASK: u32 = (1u32 << 30) - 1;
+
 /// The tag a handle's readiness completions carry.
 pub fn tag_of(raw: i32) -> u64 {
     HANDLE_TAG | u64::from(u32::from_ne_bytes(raw.to_ne_bytes()))
@@ -45,6 +54,97 @@ pub fn tag_of(raw: i32) -> u64 {
 /// The tag of a handle this crate opened as a socket: [`tag_of`] with [`SOCKET_TAG`].
 pub fn socket_tag_of(raw: i32) -> u64 {
     tag_of(raw) | SOCKET_TAG
+}
+
+/// The tag of a crate-owned socket with its non-zero 30-bit generation encoded in bits 32..62 so
+/// persistent edge-triggered drivers distinguish fd reuse across close/open cycles.
+pub(crate) fn socket_tag_of_gen(raw: i32, generation: u32) -> u64 {
+    socket_tag_of(raw) | (u64::from(generation & SOCKET_GEN_MASK) << SOCKET_GEN_SHIFT)
+}
+
+/// The 30-bit per-socket generation carried by a socket tag, or 0 for an untagged handle.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn socket_gen_of(tag: u64) -> u32 {
+    u32::try_from((tag >> SOCKET_GEN_SHIFT) & u64::from(SOCKET_GEN_MASK)).unwrap_or(0)
+}
+
+/// Mints a non-zero 30-bit socket generation with zero cross-thread contention on the hot path
+/// (a one-time 10-bit thread prefix paired with a thread-local 20-bit counter).
+pub(crate) fn next_socket_gen() -> u32 {
+    static THREAD_PREFIX: AtomicU32 = AtomicU32::new(1);
+    thread_local! {
+        static LOCAL_GEN: Cell<u32> = Cell::new(
+            (THREAD_PREFIX.fetch_add(1, Ordering::Relaxed) & 0x3FF) << 20
+        );
+    }
+    LOCAL_GEN.with(|cell| {
+        let prev = cell.get();
+        let prefix = prev & (0x3FF << 20);
+        let low = prev.wrapping_add(1) & 0xF_FFFF;
+        let combined = (prefix | low) & SOCKET_GEN_MASK;
+        let next = if combined == 0 { 1 } else { combined };
+        cell.set(next);
+        next
+    })
+}
+
+/// Per-socket readiness registration metadata owned by crate-managed OS sockets (`tcpsys::Stream`,
+/// `netsys::Socket`): tracks a unique non-zero generation, pending `EAGAIN`/`WouldBlock` direction bits,
+/// and whether the socket was ever armed with a driver so its drop or `into_owned` queues deregistration.
+#[derive(Debug)]
+pub(crate) struct SocketRegistration {
+    raw: i32,
+    generation: u32,
+    eagain: AtomicU8,
+    registered: AtomicBool,
+}
+
+impl SocketRegistration {
+    /// Creates registration state for a freshly opened or adopted socket handle `raw`.
+    pub(crate) fn new(raw: i32) -> Self {
+        Self {
+            raw,
+            generation: next_socket_gen(),
+            eagain: AtomicU8::new(0),
+            registered: AtomicBool::new(false),
+        }
+    }
+
+    /// The socket's non-zero 30-bit generation.
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN`.
+    #[inline]
+    pub(crate) fn note_eagain(&self, direction: Readiness) {
+        self.eagain.fetch_or(direction.bits_u8(), Ordering::Relaxed);
+    }
+
+    /// Consumes whether `direction` observed `WouldBlock`/`EAGAIN` since the previous arm and marks
+    /// this socket as registered with the shard's driver.
+    #[inline]
+    pub(crate) fn take_eagain_and_arm(&self, direction: Readiness) -> bool {
+        self.registered.store(true, Ordering::Relaxed);
+        let mask = direction.bits_u8();
+        let prev = self.eagain.fetch_and(!mask, Ordering::Relaxed);
+        prev & mask != 0
+    }
+
+    /// Queues persistent driver deregistration if this socket was ever registered on a shard.
+    pub(crate) fn deregister(&self) {
+        if self.registered.swap(false, Ordering::Relaxed) {
+            let raw = self.raw;
+            let generation = self.generation;
+            crate::registry::with_current(|ctx| ctx.deregister_socket(raw, generation));
+        }
+    }
+}
+
+impl Drop for SocketRegistration {
+    fn drop(&mut self) {
+        self.deregister();
+    }
 }
 
 /// Whether a handle's tag says it is a socket.
@@ -92,6 +192,23 @@ impl Readiness {
     #[must_use]
     pub const fn union(self, other: Readiness) -> Readiness {
         Readiness(self.0 | other.0)
+    }
+
+    /// Directions present in both sets.
+    #[must_use]
+    pub const fn intersection(self, other: Readiness) -> Readiness {
+        Readiness(self.0 & other.0)
+    }
+
+    /// Directions in `self` that are not in `other`.
+    #[must_use]
+    pub const fn difference(self, other: Readiness) -> Readiness {
+        Readiness(self.0 & !other.0)
+    }
+
+    /// Raw direction bitmask (`0..=3`).
+    pub(crate) const fn bits_u8(self) -> u8 {
+        self.0
     }
 
     /// The set as bits, for a completion's `result`.
@@ -266,6 +383,8 @@ pub(crate) struct Interests {
     /// Handles in the table now.
     used: usize,
     bound: usize,
+    /// Node/free-list initial and minimum growth step (one base page of [`Node`]s).
+    node_step: usize,
 }
 
 /// A handle table of `slots` vacant slots, or the allocator's refusal.
@@ -291,17 +410,26 @@ fn home(raw: i32, slots: usize) -> usize {
 }
 
 impl Interests {
-    /// A table for at most `bound` waiters, its nodes reserved now and its handle table a base page of
-    /// `page_bytes`, grown as handles come. `Capacity` when the reservation fails.
+    /// A table for at most `bound` waiters: its handle table, node arena and free list each start at one
+    /// base page of `page_bytes` (clamped to `bound`) and double lazily as waiters arrive, never exceeding
+    /// `bound`. `Capacity` when the initial reservation fails.
     pub(crate) fn new(bound: usize, page_bytes: usize) -> Result<Interests, RtError> {
         let refused = || RtError::Capacity {
             what: "readiness waiters",
             bound,
         };
+        let node_step = page_bytes
+            .checked_div(std::mem::size_of::<Node>())
+            .unwrap_or(1)
+            .max(1);
+        let initial_nodes = bound.min(node_step);
         let mut nodes = Vec::new();
-        nodes.try_reserve_exact(bound).map_err(|_| refused())?;
+        nodes
+            .try_reserve_exact(initial_nodes)
+            .map_err(|_| refused())?;
         let mut free = Vec::new();
-        free.try_reserve_exact(bound).map_err(|_| refused())?;
+        free.try_reserve_exact(initial_nodes)
+            .map_err(|_| refused())?;
         // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
         let max_slots = bound
             .max(1)
@@ -323,6 +451,7 @@ impl Interests {
             max_slots,
             used: 0,
             bound,
+            node_step,
         })
     }
 
@@ -470,7 +599,7 @@ impl Interests {
         self.used = self.used.saturating_sub(1);
     }
 
-    /// A free node holding `word` and `ticket`, or `Capacity`.
+    /// A free node holding `word` and `ticket`, or `Capacity` / `Mem`.
     fn node(&mut self, word: u64, ticket: Ticket, next: u32) -> Result<u32, RtError> {
         let fresh = Node { word, ticket, next };
         if let Some(index) = self.free.pop()
@@ -487,6 +616,36 @@ impl Interests {
         };
         if self.nodes.len() >= self.bound {
             return Err(refused);
+        }
+        let needed = self.nodes.len().saturating_add(1);
+        if needed > self.nodes.capacity() || needed > self.free.capacity() {
+            let want = self
+                .nodes
+                .capacity()
+                .saturating_mul(2)
+                .max(self.node_step)
+                .max(needed)
+                .min(self.bound);
+            if want > self.nodes.capacity() {
+                self.nodes
+                    .try_reserve_exact(want.saturating_sub(self.nodes.len()))
+                    .map_err(|_| {
+                        RtError::Mem(crate::mem::MemError::RegionRefused {
+                            len: want.saturating_mul(std::mem::size_of::<Node>()),
+                            code: None,
+                        })
+                    })?;
+            }
+            if want > self.free.capacity() {
+                self.free
+                    .try_reserve_exact(want.saturating_sub(self.free.len()))
+                    .map_err(|_| {
+                        RtError::Mem(crate::mem::MemError::RegionRefused {
+                            len: want.saturating_mul(std::mem::size_of::<u32>()),
+                            code: None,
+                        })
+                    })?;
+            }
         }
         let index = u32::try_from(self.nodes.len()).map_err(|_| refused)?;
         // Within the reservation: no allocation.

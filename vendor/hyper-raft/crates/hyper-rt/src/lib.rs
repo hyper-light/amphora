@@ -75,6 +75,7 @@ mod retire;
 pub mod runtime;
 pub mod shard;
 pub mod shard_loop;
+pub mod shm;
 pub mod signal;
 #[cfg(unix)]
 mod signal_protocol;
@@ -96,6 +97,8 @@ pub mod wakes;
 mod afd;
 #[cfg(target_os = "linux")]
 pub mod epoll;
+#[cfg(any(target_os = "linux", test))]
+mod epoll_state;
 #[cfg(target_os = "windows")]
 pub mod iocp;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
