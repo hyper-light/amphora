@@ -1713,6 +1713,32 @@ impl Database {
         guards: Option<Guards>,
         initialize: impl FnOnce(&mut Db) -> Result<(), Refusal>,
     ) -> Result<Self, Refusal> {
+        let resolved = match guards {
+            Some(_) => existing_path(path)?,
+            None => resolved_path(path)?,
+        };
+        let versioned_of = |p: &Path| {
+            let mut os = p.as_os_str().to_os_string();
+            os.push("-versioned");
+            PathBuf::from(os)
+        };
+        let resolved_versioned = versioned_of(&resolved);
+        let raw_versioned = versioned_of(path);
+        if resolved_versioned.is_dir() || raw_versioned.is_dir() {
+            let dir = if resolved_versioned.is_dir() {
+                resolved_versioned
+            } else {
+                raw_versioned
+            };
+            return Err(Refusal::Invalid {
+                what: "database storage".to_owned(),
+                why: format!(
+                    "{} uses versioned storage ({}); Database::open serves legacy Store storage only and refuses to open a versioned database",
+                    resolved.display(),
+                    dir.display(),
+                ),
+            });
+        }
         Self::owner(path, until, restoring, None, guards, |path, owner| {
             let mut db = open_db(path, &owner)?;
             db.hold_owner(owner.clone());

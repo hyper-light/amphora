@@ -448,36 +448,49 @@ pub fn max_local_socket_path_bytes() -> usize {
     lo
 }
 
-/// Reads the trailing diagnostic bytes of `log` within [`log_tail_byte_cap`], advancing to the
-/// next full line boundary when the file was truncated from the front.
+/// Reads the trailing diagnostic bytes of `log` within [`log_tail_byte_cap`], checking the byte
+/// immediately preceding the retained window so a complete line landing on the exact cap boundary
+/// is preserved while a genuinely partial leading line is skipped to the next newline.
 pub fn read_log_tail(log: &Path) -> String {
     let Ok(mut file) = std::fs::File::open(log) else {
         return String::new();
     };
     let cap = log_tail_byte_cap();
     let cap_u64 = u64::try_from(cap).unwrap_or(u64::MAX);
+    let mut read_limit = cap_u64;
     let mut truncated = false;
     if let Ok(meta) = file.metadata() {
         let len = meta.len();
-        if len > cap_u64 {
-            truncated = file
-                .seek(SeekFrom::Start(len.saturating_sub(cap_u64)))
-                .is_ok();
+        if len > cap_u64
+            && let Some(window) = cap_u64.checked_add(1)
+            && file
+                .seek(SeekFrom::Start(len.saturating_sub(window)))
+                .is_ok()
+        {
+            read_limit = window;
+            truncated = true;
         }
     }
     let mut raw = Vec::new();
-    if file.take(cap_u64).read_to_end(&mut raw).is_err() {
+    if file.take(read_limit).read_to_end(&mut raw).is_err() {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&raw);
-    let trimmed = text.trim_end_matches(['\r', '\n']);
-    if truncated
-        && let Some((_, rest)) = trimmed.split_once('\n')
-        && !rest.is_empty()
-    {
-        return rest.to_owned();
+    if truncated {
+        let Some((&preceding, tail_bytes)) = raw.split_first() else {
+            return String::new();
+        };
+        let text = String::from_utf8_lossy(tail_bytes);
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if preceding != b'\n'
+            && let Some((_, rest)) = trimmed.split_once('\n')
+            && !rest.is_empty()
+        {
+            return rest.to_owned();
+        }
+        return trimmed.to_owned();
     }
-    trimmed.to_owned()
+    let text = String::from_utf8_lossy(&raw);
+    text.trim_end_matches(['\r', '\n']).to_owned()
 }
 
 /// A spawned `amphora start`, killed when dropped. Started with the PostgreSQL listener off, the

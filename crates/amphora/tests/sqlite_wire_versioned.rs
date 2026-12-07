@@ -2623,3 +2623,162 @@ fn prepared_cache_charges_memory_footprint_refuses_tight_budget_and_refunds_zero
     drop(conn);
     wait_sessions_zero(&budget, "after close and disconnect");
 }
+
+/// REV-CP25-FIX-2-R2-CLAUDE P2: `open_sqlite` creates `state.db-versioned/` durably BEFORE
+/// `SqliteVersionedDb::open` can create `state.db`, so `state.db` never exists without
+/// `state.db-versioned/`, and an interrupted-first-start folder always resumes on `Versioned`.
+#[test]
+fn versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Deterministic ordering check: block `state.db-versioned` with a regular file. Because
+    //    `open_sqlite` creates `state.db-versioned/` BEFORE opening `state.db`, startup must fail
+    //    without ever creating `state.db` on disk.
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(blocked.join("state.db-versioned"), b"not-a-dir").unwrap();
+    let open_err = Daemon::start_versioned(spec(&blocked));
+    assert!(
+        open_err.is_err(),
+        "non-directory state.db-versioned must refuse startup"
+    );
+    assert!(
+        !blocked.join("state.db").exists(),
+        "state.db must NEVER be created before state.db-versioned/ exists"
+    );
+
+    // 2. Interrupted-first-start resume for both post-marker crash layouts:
+    //    (a) empty `state.db-versioned/`, no `state.db` yet
+    //    (b) empty `state.db-versioned/` plus 0-byte `state.db`
+    for (name, create_empty_state_db, row_id) in [
+        ("crash-before-state-db", false, 41i64),
+        ("crash-after-empty-state-db", true, 42i64),
+    ] {
+        let data = dir.path().join(name);
+        std::fs::create_dir_all(data.join("state.db-versioned")).unwrap();
+        if create_empty_state_db {
+            std::fs::write(data.join("state.db"), b"").unwrap();
+        }
+        let server = Server::start(&amphora_bin(), &data).unwrap();
+        let mut client = server.connect(Transport::Tcp).unwrap();
+        client
+            .write(vec![
+                st("CREATE TABLE resume_check (id INTEGER PRIMARY KEY)", vec![]),
+                st(
+                    "INSERT INTO resume_check VALUES (?1)",
+                    vec![Value::Integer(row_id)],
+                ),
+            ])
+            .unwrap();
+        let rows = client
+            .read(st("SELECT id FROM resume_check", vec![]))
+            .unwrap()
+            .rows;
+        assert_eq!(rows, vec![vec![Value::Integer(row_id)]], "{name}");
+        assert!(
+            data.join("state.db-versioned").join("data").is_file(),
+            "{name}: resumed server must run on Versioned storage"
+        );
+        assert!(
+            !data.join("state.db.client").exists(),
+            "{name}: resumed server must not create legacy Store artifacts"
+        );
+    }
+}
+
+/// REV-CP25-FIX-2-R2-CODEX P1: `Database::open` refuses a `Versioned`-owned `state.db` with a
+/// typed `Refusal::Invalid` instead of silently opening a second Store schema or mutating files.
+#[test]
+fn database_open_refuses_versioned_owned_state_db_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("versioned-node");
+    {
+        let daemon = Daemon::start_versioned(spec(&data)).unwrap();
+        let mut client = tcp(&daemon);
+        client
+            .write(vec![
+                st("CREATE TABLE owned (id INTEGER PRIMARY KEY)", vec![]),
+                st("INSERT INTO owned VALUES (17)", vec![]),
+            ])
+            .unwrap();
+        drop(client);
+        daemon.shutdown().unwrap();
+    }
+
+    let snapshot = |folder: &Path| -> BTreeMap<String, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let content = if entry.file_type().unwrap().is_dir() {
+                None
+            } else {
+                Some(std::fs::read(&path).unwrap())
+            };
+            entries.insert(entry.file_name().to_string_lossy().into_owned(), content);
+        }
+        entries
+    };
+    let before_root = snapshot(&data);
+    let before_ver = snapshot(&data.join("state.db-versioned"));
+    assert!(!before_root.contains_key("state.db.client"));
+
+    let state_db = data.join("state.db");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let err = amphora::database::Database::open(&state_db, until)
+        .err()
+        .expect("Database::open must refuse a Versioned-owned state.db");
+    match &err {
+        Refusal::Invalid { what, why } => {
+            assert!(
+                why.to_lowercase().contains("versioned"),
+                "refusal reason must mention versioned storage: what={what:?} why={why:?}"
+            );
+        }
+        other => panic!("expected Refusal::Invalid for Versioned-owned state.db, got {other:?}"),
+    }
+
+    assert_eq!(
+        snapshot(&data),
+        before_root,
+        "refused Database::open must not mutate any file or create Store sidecars in data folder"
+    );
+    assert_eq!(
+        snapshot(&data.join("state.db-versioned")),
+        before_ver,
+        "refused Database::open must not mutate state.db-versioned/"
+    );
+
+    // Also verify a Versioned-marked folder with no `state.db-wal` yet is refused without creating
+    // `state.db-wal` or `state.db.client`.
+    let no_wal = dir.path().join("versioned-no-wal");
+    std::fs::create_dir_all(no_wal.join("state.db-versioned")).unwrap();
+    let no_wal_db = no_wal.join("state.db");
+    std::fs::write(&no_wal_db, b"").unwrap();
+    let no_wal_err = amphora::database::Database::open(&no_wal_db, until)
+        .err()
+        .expect("Database::open must refuse when state.db-versioned/ exists");
+    assert!(
+        matches!(no_wal_err, Refusal::Invalid { .. }),
+        "expected Refusal::Invalid, got {no_wal_err:?}"
+    );
+    assert!(
+        !no_wal.join("state.db-wal").exists(),
+        "refused Database::open must not create state.db-wal"
+    );
+    assert!(
+        !no_wal.join("state.db.client").exists(),
+        "refused Database::open must not create state.db.client"
+    );
+
+    // Reopen on Versioned and verify committed row is untouched.
+    let reopened = Daemon::start_versioned(spec(&data)).unwrap();
+    let mut client = tcp(&reopened);
+    let rows = client
+        .read(st("SELECT id FROM owned", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows, vec![vec![Value::Integer(17)]]);
+    drop(client);
+    reopened.shutdown().unwrap();
+}

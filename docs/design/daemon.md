@@ -57,19 +57,35 @@ and the signal loop, not accept loops.
 - **Default standalone SQLite engine.** On a fresh standalone folder (no `--peers`, no `raft.log`,
   and no pre-existing non-versioned `state.db`), `amphora start` defaults to the versioned engine
   (`Daemon::start_versioned`, `state.db` + `state.db-versioned/`), running each native `Q`
-  connection directly on its `hyper-rt` shard with no store writer thread or worker hop. Any folder
-  that already holds `state.db-versioned/` stays on the versioned engine; replicated Raft nodes
-  (`--peers`), existing store folders, and explicit `--sqlite-engine store` open the store
-  (`Daemon::start`).
+  connection directly on its `hyper-rt` shard with no store writer thread or worker hop. On a fresh
+  folder, `open_sqlite` creates `state.db-versioned/` and fsyncs the data directory before opening
+  `state.db`, so an interrupted first start always resumes on the versioned engine. Any folder that
+  already holds `state.db-versioned/` stays on the versioned engine; starting `--peers` on an
+  existing standalone versioned folder returns a typed refusal (`DaemonStartError::VersionedRequiresStandalone`:
+  `"the versioned SQLite engine serves a standalone node only; a replicated node serves its group's store"`)
+  rather than falling back to the store. Replicated Raft nodes (`--peers`) on a fresh or store
+  folder, existing store folders, and explicit `--sqlite-engine store` on a non-versioned folder
+  open the store (`Daemon::start`). Legacy `Database::open` refuses any path whose sibling
+  `<path>-versioned/` directory exists with a typed `Refusal::Invalid` without mutating the folder.
 - **On-demand off-loop worker pool.** `DbExecutorPool` (used for Raft peer record forwarding,
   store `Q` calls, and control `C` commands) spawns zero OS threads at startup and creates workers
   only when a job arrives with no idle worker available, up to `shard_count`. An idle or
   wire-serving standalone versioned daemon therefore allocates zero worker threads or stacks.
+  Worker threads wrap each job in `std::panic::catch_unwind` so a panicking job always decrements
+  `busy`, wakes its caller with a closed-channel error, and leaves the worker alive without
+  stranding the pool. An OS thread-spawn failure when zero workers exist returns a typed
+  worker-unavailable refusal carrying the `io::ErrorKind`; when live workers already exist, the
+  growth failure is logged and the job queues onto them.
 
 Falsified by: `local_owner_sessions_are_served_on_more_than_one_shard` and
 `fresh_standalone_amphora_start_defaults_to_versioned_engine`
-(`crates/amphora/tests/daemon_lifecycle.rs`), and
-`db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`
+(`crates/amphora/tests/daemon_lifecycle.rs`),
+`versioned_dir_created_before_state_db_and_interrupted_first_start_resumes_versioned` and
+`database_open_refuses_versioned_owned_state_db_without_mutation`
+(`crates/amphora/tests/sqlite_wire_versioned.rs`), and
+`db_executor_pool_spawns_zero_idle_threads_and_grows_on_demand`,
+`db_executor_pool_survives_panicking_jobs_without_stranding_pool`, and
+`db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist`
 (`crates/amphora/src/daemon.rs`).
 
 ## 3. A PostgreSQL session reads in 8 KiB and answers once per burst

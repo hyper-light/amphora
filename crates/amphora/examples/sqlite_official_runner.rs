@@ -822,7 +822,47 @@ enum Suite {
     Speedtest1(PathBuf),
 }
 
-fn run(args: &[String]) -> anyhow::Result<String> {
+enum RunnerError {
+    Usage(anyhow::Error),
+    Runtime(anyhow::Error),
+}
+
+impl RunnerError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Usage(_) => ExitCode::from(2),
+            Self::Runtime(_) => ExitCode::from(1),
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Usage(err) | Self::Runtime(err) => err,
+        }
+    }
+}
+
+enum RunnerTarget {
+    EmbeddedKv {
+        data: PathBuf,
+        kv: Kv,
+    },
+    Wire {
+        amphora_bin: PathBuf,
+        data: PathBuf,
+        transport: Transport,
+        engine: SqliteEngine,
+        workload: WireWorkload,
+    },
+}
+
+enum WireWorkload {
+    Kvtest(Kv),
+    Threadtest3(Tt3),
+    Speedtest1(PathBuf),
+}
+
+fn parse_runner_args(args: &[String]) -> anyhow::Result<RunnerTarget> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -858,6 +898,12 @@ fn run(args: &[String]) -> anyhow::Result<String> {
             .copied()
             .ok_or_else(|| anyhow!("{name} is required"))
     };
+    let engine = SqliteEngine::parse(
+        flags
+            .get("--sqlite-engine")
+            .copied()
+            .unwrap_or(SqliteEngine::Versioned.name()),
+    )?;
     let seed: u64 = flags
         .get("--seed")
         .copied()
@@ -879,38 +925,70 @@ fn run(args: &[String]) -> anyhow::Result<String> {
         })
     };
     if get("--transport")? == "embedded" {
+        ensure!(
+            engine == SqliteEngine::Versioned,
+            "--transport embedded runs versioned storage only; --sqlite-engine {} is unsupported",
+            engine.name()
+        );
         return match suite {
-            Suite::Kvtest => kvtest_embedded(Path::new(get("--data")?), &kv()?),
+            Suite::Kvtest => Ok(RunnerTarget::EmbeddedKv {
+                data: PathBuf::from(get("--data")?),
+                kv: kv()?,
+            }),
             other => bail!("--transport embedded runs kvtest only; {other:?} runs over tcp or uds"),
         };
     }
     let transport = Transport::parse(get("--transport")?)?;
-    let engine = SqliteEngine::parse(
-        flags
-            .get("--sqlite-engine")
-            .copied()
-            .unwrap_or(SqliteEngine::Versioned.name()),
-    )?;
-    let server = Server::start_with(
-        Path::new(get("--amphora-bin")?),
-        Path::new(get("--data")?),
+    let amphora_bin = PathBuf::from(get("--amphora-bin")?);
+    let data = PathBuf::from(get("--data")?);
+    let workload = match suite {
+        Suite::Kvtest => WireWorkload::Kvtest(kv()?),
+        Suite::Threadtest3 => WireWorkload::Threadtest3(Tt3 {
+            threads: get("--threads")?.parse().context("--threads")?,
+            ops: get("--thread-ops")?.parse().context("--thread-ops")?,
+            rows: get("--thread-rows")?.parse().context("--thread-rows")?,
+            seed,
+        }),
+        Suite::Speedtest1(script) => WireWorkload::Speedtest1(script),
+    };
+    Ok(RunnerTarget::Wire {
+        amphora_bin,
+        data,
+        transport,
         engine,
-        transport == Transport::Uds,
-    )?;
-    match suite {
-        Suite::Kvtest => kvtest(&server, transport, &kv()?),
-        Suite::Threadtest3 => threadtest3(
-            &server,
+        workload,
+    })
+}
+
+fn execute_runner(args: &[String]) -> Result<String, RunnerError> {
+    let target = parse_runner_args(args).map_err(RunnerError::Usage)?;
+    match target {
+        RunnerTarget::EmbeddedKv { data, kv } => {
+            kvtest_embedded(&data, &kv).map_err(RunnerError::Runtime)
+        }
+        RunnerTarget::Wire {
+            amphora_bin,
+            data,
             transport,
-            &Tt3 {
-                threads: get("--threads")?.parse().context("--threads")?,
-                ops: get("--thread-ops")?.parse().context("--thread-ops")?,
-                rows: get("--thread-rows")?.parse().context("--thread-rows")?,
-                seed,
-            },
-        ),
-        Suite::Speedtest1(script) => speedtest1(&server, transport, &script),
+            engine,
+            workload,
+        } => {
+            let server =
+                Server::start_with(&amphora_bin, &data, engine, transport == Transport::Uds)
+                    .map_err(RunnerError::Runtime)?;
+            let outcome = match workload {
+                WireWorkload::Kvtest(kv) => kvtest(&server, transport, &kv),
+                WireWorkload::Threadtest3(tt3) => threadtest3(&server, transport, &tt3),
+                WireWorkload::Speedtest1(script) => speedtest1(&server, transport, &script),
+            };
+            outcome.map_err(RunnerError::Runtime)
+        }
     }
+}
+
+#[cfg(test)]
+fn run(args: &[String]) -> anyhow::Result<String> {
+    execute_runner(args).map_err(RunnerError::into_anyhow)
 }
 
 pub fn main() -> ExitCode {
@@ -919,16 +997,18 @@ pub fn main() -> ExitCode {
         .map(|a| a.into_string().ok())
         .collect();
     let outcome = args
-        .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| run(&args));
+        .ok_or_else(|| RunnerError::Usage(anyhow!("an argument that isn't Unicode")))
+        .and_then(|args| execute_runner(&args));
     match outcome {
         Ok(line) => {
             let _ = writeln!(std::io::stdout().lock(), "{line}");
             ExitCode::SUCCESS
         }
-        Err(why) => {
+        Err(err) => {
+            let code = err.exit_code();
+            let why = err.into_anyhow();
             let _ = writeln!(std::io::stderr().lock(), "sqlite_official_runner: {why:#}");
-            ExitCode::from(1)
+            code
         }
     }
 }
@@ -1097,5 +1177,109 @@ mod tests {
             lines.first()
         );
         assert_eq!(lines.last().copied(), Some(last_line.as_str()));
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P4 (`embedded_engine.py`): `--transport embedded` validates
+    /// `--sqlite-engine` before creating any files/dirs, rejecting unknown engines and `store`
+    /// while accepting `versioned` (and default omitted flag).
+    #[test]
+    fn embedded_transport_validates_sqlite_engine_before_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_engine in ["store", "bogus"] {
+            let data = dir.path().join(bad_engine);
+            let args: Vec<String> = [
+                "--transport",
+                "embedded",
+                "--data",
+                data.to_str().unwrap(),
+                "--suite",
+                "kvtest",
+                "--sqlite-engine",
+                bad_engine,
+                "--kv-count",
+                "4",
+                "--kv-blob-bytes",
+                "8",
+                "--kv-ops",
+                "2",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let err = execute_runner(&args).err().unwrap_or_else(|| {
+                panic!("embedded transport must reject --sqlite-engine {bad_engine}")
+            });
+            assert_eq!(
+                err.exit_code(),
+                ExitCode::from(2),
+                "rejected --sqlite-engine {bad_engine} must exit with code 2"
+            );
+            assert!(
+                !data.exists(),
+                "rejected --sqlite-engine {bad_engine} must not create {}",
+                data.display()
+            );
+        }
+
+        let ok_data = dir.path().join("versioned");
+        let ok_args: Vec<String> = [
+            "--transport",
+            "embedded",
+            "--data",
+            ok_data.to_str().unwrap(),
+            "--suite",
+            "kvtest",
+            "--sqlite-engine",
+            "versioned",
+            "--kv-count",
+            "4",
+            "--kv-blob-bytes",
+            "8",
+            "--kv-ops",
+            "2",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let line = run(&ok_args).unwrap();
+        assert!(line.contains("\"engine\":\"versioned\""), "{line}");
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P4 (`log_tail_boundary.py`): `read_log_tail` checks the byte
+    /// immediately preceding the retained `cap` window so a complete line landing exactly at the
+    /// `cap` boundary is preserved rather than discarded, while a genuinely partial first line is
+    /// still trimmed to the next newline.
+    #[test]
+    fn read_log_tail_preserves_complete_line_on_exact_cap_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = wire::log_tail_byte_cap();
+        let detail = "startup: cannot open the selected database";
+        let trailer = "driver context: ";
+        let mut suffix = format!("{detail}\n{trailer}");
+        let pad = cap - suffix.len() - 1;
+        suffix.extend(std::iter::repeat_n('x', pad));
+        suffix.push('\n');
+        assert_eq!(suffix.len(), cap);
+
+        for (name, prefix, expect_detail) in [
+            ("fits", "", true),
+            ("aligned-lf", "boot\n", true),
+            ("aligned-crlf", "boot\r\n", true),
+            ("mid-line-cut", "boot-partial-", false),
+        ] {
+            let log = dir.path().join(format!("{name}.log"));
+            std::fs::write(&log, format!("{prefix}{suffix}")).unwrap();
+            let tail = wire::read_log_tail(&log);
+            assert!(tail.len() <= cap, "{name}: tail {} > cap {cap}", tail.len());
+            assert_eq!(
+                tail.contains(detail),
+                expect_detail,
+                "{name}: detail presence mismatch in tail={tail:?}"
+            );
+            assert!(
+                tail.contains(trailer),
+                "{name}: trailer line must always be preserved"
+            );
+        }
     }
 }

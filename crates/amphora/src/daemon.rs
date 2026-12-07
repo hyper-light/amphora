@@ -33,6 +33,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::SocketAddr;
 #[cfg(feature = "cli")]
 use std::net::ToSocketAddrs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -570,6 +571,34 @@ impl SessionGate {
 
 type DbJob = Box<dyn FnOnce() + Send>;
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum PoolRefused {
+    #[error(transparent)]
+    Admission(#[from] Refused),
+    #[error("database worker thread unavailable ({kind})")]
+    WorkerUnavailable { kind: std::io::ErrorKind },
+}
+
+impl From<PoolRefused> for Refusal {
+    fn from(value: PoolRefused) -> Self {
+        match value {
+            PoolRefused::Admission(refused) => Self::from(refused),
+            PoolRefused::WorkerUnavailable { kind } => {
+                Self::Unavailable(format!("database worker thread unavailable ({kind})"))
+            }
+        }
+    }
+}
+
+fn spawn_db_worker(
+    spawn_idx: usize,
+    shared: Arc<(Mutex<DbPoolQueue>, Condvar)>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("amphora-db-worker-{spawn_idx}"))
+        .spawn(move || db_worker_loop(&shared))
+}
+
 struct DbPoolQueue {
     jobs: VecDeque<DbJob>,
     closed: bool,
@@ -617,12 +646,22 @@ impl DbExecutorPool {
             .spawned
     }
 
-    fn run_async<T, F>(&self, work: F) -> Result<OneshotReceiver<T>, Refused>
+    fn run_async<T, F>(&self, work: F) -> Result<OneshotReceiver<T>, PoolRefused>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let (tx, rx) = oneshot::<T>().map_err(|_| Refused::Full { limit: 0 })?;
+        self.run_async_with(work, spawn_db_worker)
+    }
+
+    fn run_async_with<T, F, S>(&self, work: F, spawn: S) -> Result<OneshotReceiver<T>, PoolRefused>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        S: FnOnce(usize, Arc<(Mutex<DbPoolQueue>, Condvar)>) -> std::io::Result<JoinHandle<()>>,
+    {
+        let (tx, rx) =
+            oneshot::<T>().map_err(|_| PoolRefused::Admission(Refused::Full { limit: 0 }))?;
         let job: DbJob = Box::new(move || {
             let result = work();
             let _ = tx.send(result);
@@ -631,12 +670,12 @@ impl DbExecutorPool {
         {
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.closed {
-                return Err(Refused::ShuttingDown);
+                return Err(PoolRefused::Admission(Refused::ShuttingDown));
             }
             if guard.jobs.len() >= guard.capacity {
-                return Err(Refused::Full {
+                return Err(PoolRefused::Admission(Refused::Full {
                     limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
-                });
+                }));
             }
             let available = guard.spawned.saturating_sub(guard.busy);
             if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
@@ -651,12 +690,12 @@ impl DbExecutorPool {
         let spawn_idx = {
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.closed {
-                return Err(Refused::ShuttingDown);
+                return Err(PoolRefused::Admission(Refused::ShuttingDown));
             }
             if guard.jobs.len() >= guard.capacity {
-                return Err(Refused::Full {
+                return Err(PoolRefused::Admission(Refused::Full {
                     limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
-                });
+                }));
             }
             let available = guard.spawned.saturating_sub(guard.busy);
             if guard.jobs.len() < available || guard.spawned >= guard.max_workers {
@@ -666,32 +705,40 @@ impl DbExecutorPool {
             }
             guard.spawned
         };
-        let shared = Arc::clone(&self.queue);
-        let spawned = std::thread::Builder::new()
-            .name(format!("amphora-db-worker-{spawn_idx}"))
-            .spawn(move || db_worker_loop(&shared));
+        let spawned = spawn(spawn_idx, Arc::clone(&self.queue));
         let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.closed {
-            drop(guard);
-            if let Ok(handle) = spawned {
-                let _ = handle.join();
-            }
-            return Err(Refused::ShuttingDown);
-        }
         match spawned {
             Ok(handle) => {
                 handles.push(handle);
                 guard.spawned = guard.spawned.saturating_add(1);
             }
-            Err(_) if guard.spawned == 0 => {
-                return Err(Refused::Full { limit: 0 });
+            Err(err) if guard.spawned == 0 => {
+                tracing::error!(
+                    target: TARGET,
+                    event = "db_worker_spawn_failed",
+                    spawned = 0usize,
+                    error_kind = ?err.kind(),
+                    error = %err,
+                    "failed to spawn initial database worker thread"
+                );
+                return Err(PoolRefused::WorkerUnavailable { kind: err.kind() });
             }
-            Err(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    target: TARGET,
+                    event = "db_worker_spawn_failed",
+                    spawned = guard.spawned,
+                    max_workers = guard.max_workers,
+                    error_kind = ?err.kind(),
+                    error = %err,
+                    "failed to grow database worker pool; queuing on existing workers"
+                );
+            }
         }
         if guard.jobs.len() >= guard.capacity {
-            return Err(Refused::Full {
+            return Err(PoolRefused::Admission(Refused::Full {
                 limit: u32::try_from(guard.capacity).unwrap_or(u32::MAX),
-            });
+            }));
         }
         guard.jobs.push_back(job);
         cv.notify_one();
@@ -743,7 +790,13 @@ fn db_worker_loop(shared: &(Mutex<DbPoolQueue>, Condvar)) {
         };
         match job {
             Some(run) => {
-                run();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                    tracing::error!(
+                        target: TARGET,
+                        event = "db_worker_job_panicked",
+                        "database worker job panicked; worker remains alive"
+                    );
+                }
                 ran_job = true;
             }
             None => return,
@@ -2027,17 +2080,26 @@ fn count_on(db: &SqliteVersionedDb, sql: &str, until: Instant) -> anyhow::Result
     let mut statement = conn
         .prepare(sql)
         .map_err(|e| anyhow!("refused read: {e}"))?;
-    let mut first = None;
+    let mut first: Option<anyhow::Result<i64>> = None;
     step_until(&mut statement, "read", until, |statement| {
-        if first.is_none() {
-            first = statement.row().and_then(|row| {
-                row.get_values()
-                    .next()
-                    .and_then(amphora_engine::Value::as_int)
-            });
-        }
+        let cell = statement.row().and_then(|row| row.get_values().next());
+        let parsed = match cell {
+            Some(value) => match value.as_int() {
+                Some(n) => Ok(n),
+                None => Err(anyhow!(
+                    "refused read: first column of first row is {:?}, expected integer",
+                    value.value_type()
+                )),
+            },
+            None => Err(anyhow!("refused read: first row has no columns")),
+        };
+        first = Some(parsed);
+        ControlFlow::Break(())
     })?;
-    first.ok_or_else(|| anyhow!("refused read: the query returned no integer"))
+    match first {
+        Some(result) => result,
+        None => bail!("refused read: the query returned no rows"),
+    }
 }
 
 /// `sql`'s statements run as one transaction on a connection of their own, each stopped at
@@ -2069,7 +2131,12 @@ fn run_each(
         let Some(mut statement) = statement.map_err(|e| anyhow!("refused write: {e}"))? else {
             continue;
         };
-        step_until(&mut statement, "write", until, |_| {})?;
+        step_until(
+            &mut statement,
+            "write",
+            until,
+            |_| ControlFlow::Continue(()),
+        )?;
     }
     ensure!(
         Instant::now() < until,
@@ -2078,13 +2145,14 @@ fn run_each(
     Ok(())
 }
 
-/// Steps `statement` to its end, stopped at `until` to the nanosecond, `row` given each row it
-/// yields: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes `until`.
+/// Steps `statement` until `Done` or `row` returns [`ControlFlow::Break`], stopped at `until` to
+/// the nanosecond: refused as a `verb` ("read", "write") when it fails, is interrupted, or passes
+/// `until`.
 fn step_until(
     statement: &mut amphora_engine::Statement,
     verb: &str,
     until: Instant,
-    mut row: impl FnMut(&amphora_engine::Statement),
+    mut row: impl FnMut(&amphora_engine::Statement) -> ControlFlow<()>,
 ) -> anyhow::Result<()> {
     let left = until
         .checked_duration_since(Instant::now())
@@ -2096,7 +2164,11 @@ fn step_until(
             .step()
             .map_err(|e| anyhow!("refused {verb}: {e}"))?
         {
-            amphora_engine::StepResult::Row => row(statement),
+            amphora_engine::StepResult::Row => {
+                if row(statement).is_break() {
+                    return Ok(());
+                }
+            }
             amphora_engine::StepResult::Done => return Ok(()),
             amphora_engine::StepResult::IO
             | amphora_engine::StepResult::Yield
@@ -2496,6 +2568,30 @@ fn open_records(spec: &ServerSpec, until: Instant) -> anyhow::Result<Opened<Arc<
     })
 }
 
+/// Returns the sibling `<path>-versioned` directory path for a database file without lossy UTF-8
+/// formatting.
+fn versioned_dir_of(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-versioned");
+    PathBuf::from(os)
+}
+
+/// Flushes directory entries to durable storage on Unix; Windows NTFS journals directory metadata
+/// and rejects unprivileged `FlushFileBuffers` on directories.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .with_context(|| format!("syncing directory {}", dir.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Opens a standalone node's `state.db` on the versioned engine in the SQLite dialect.
 fn open_sqlite(
     spec: &ServerSpec,
@@ -2506,6 +2602,17 @@ fn open_sqlite(
         DaemonStartError::VersionedRequiresStandalone
     );
     let state_db = spec.data_dir.join("state.db");
+    let versioned_dir = versioned_dir_of(&state_db);
+    if !versioned_dir.is_dir() {
+        ensure!(
+            !state_db.exists() && !spec.data_dir.join("raft.log").exists(),
+            "{} holds the store's state; versioned storage serves only a new folder or one already on versioned storage",
+            spec.data_dir.display()
+        );
+        std::fs::create_dir_all(&versioned_dir)
+            .with_context(|| format!("creating {}", versioned_dir.display()))?;
+        sync_dir(&spec.data_dir)?;
+    }
     let db = Arc::new(
         SqliteVersionedDb::open(&state_db, spec.memory())
             .with_context(|| format!("opening database {}", state_db.display()))?,
@@ -4237,17 +4344,7 @@ mod pg_backup {
     }
 
     fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-        #[cfg(unix)]
-        {
-            File::open(dir)
-                .and_then(|d| d.sync_all())
-                .with_context(|| format!("syncing directory {}", dir.display()))
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = dir;
-            Ok(())
-        }
+        super::sync_dir(dir)
     }
 
     fn encode_hex(bytes: &[u8]) -> String {
@@ -5210,15 +5307,44 @@ mod pg_backup {
 }
 
 #[cfg(feature = "cli")]
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    a == b
+}
+
+#[cfg(feature = "cli")]
+fn append_sibling_pg_notice(out: &mut String, db_path: &Path) {
+    let sibling_pg = pg_backup::parent_dir(db_path).join("postgres.db");
+    if paths_refer_to_same_file(db_path, &sibling_pg) {
+        return;
+    }
+    let sibling_pg_versioned = versioned_dir_of(&sibling_pg);
+    if sibling_pg_versioned.is_dir() {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
+            db_path.display(),
+            sibling_pg.display(),
+            sibling_pg.display(),
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
 fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
     let [db_arg, archive_arg] = rest else {
         bail!("usage: amphora backup DB ARCHIVE_DIR");
     };
     let db_path = Path::new(db_arg);
     let archive_path = Path::new(archive_arg);
-    let versioned_dir = PathBuf::from(format!("{}-versioned", db_path.display()));
+    let versioned_dir = versioned_dir_of(db_path);
     if versioned_dir.is_dir() {
-        return pg_backup::backup(db_path, &versioned_dir, archive_path);
+        let mut out = pg_backup::backup(db_path, &versioned_dir, archive_path)?;
+        append_sibling_pg_notice(&mut out, db_path);
+        return Ok(out);
     }
     let until = Instant::now()
         .checked_add(Duration::from_secs(60))
@@ -5267,18 +5393,7 @@ fn cli_backup(rest: &[String]) -> anyhow::Result<String> {
         "backup complete: archive={} through_second={second}\n",
         archive_path.display()
     );
-    let sibling_pg = pg_backup::parent_dir(db_path).join("postgres.db");
-    let sibling_pg_versioned = PathBuf::from(format!("{}-versioned", sibling_pg.display()));
-    if sibling_pg_versioned.is_dir() {
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            out,
-            "note: only {} was archived; sibling versioned PostgreSQL database {} must be backed up separately via `amphora backup {} <pg_archive>`",
-            db_path.display(),
-            sibling_pg.display(),
-            sibling_pg.display(),
-        );
-    }
+    append_sibling_pg_notice(&mut out, db_path);
     Ok(out)
 }
 
@@ -5491,7 +5606,226 @@ mod control_tests {
         pool.stop_and_join();
         assert!(matches!(
             pool.run_async(|| 0u32),
-            Err(Refused::ShuttingDown)
+            Err(PoolRefused::Admission(Refused::ShuttingDown))
         ));
+    }
+
+    /// REV-CP25-FIX-2-R2-CLAUDE P4: OS thread-spawn failure returns a typed
+    /// `PoolRefused::WorkerUnavailable` carrying the `io::ErrorKind` when `spawned == 0` (never
+    /// `Refused::Full { limit: 0 }`), and falls back cleanly to queuing on existing workers when
+    /// `spawned > 0`.
+    #[test]
+    fn db_executor_pool_reports_spawn_failure_and_degrades_when_workers_exist() {
+        let pool = DbExecutorPool::new(2, 8);
+        let initial_err = pool
+            .run_async_with(
+                || 1u32,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "EAGAIN",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            initial_err,
+            PoolRefused::WorkerUnavailable {
+                kind: std::io::ErrorKind::WouldBlock
+            }
+        );
+        assert_eq!(pool.spawned_workers(), 0);
+        let api_refusal = Refusal::from(initial_err);
+        assert!(
+            matches!(api_refusal, Refusal::Unavailable(ref msg) if msg.contains("would block")),
+            "expected Unavailable carrying OS error kind, got {api_refusal:?}"
+        );
+
+        // With 1 live worker busy, a failed attempt to grow to 2 workers queues cleanly and
+        // completes once worker 0 becomes idle.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        let e = Arc::clone(&entered);
+        let r = Arc::clone(&release);
+        let mut rx1 = pool
+            .run_async(move || {
+                e.wait();
+                r.wait();
+                10u32
+            })
+            .unwrap();
+        entered.wait();
+        let mut rx2 = pool
+            .run_async_with(
+                || 20u32,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "ENOMEM",
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(pool.spawned_workers(), 1);
+        release.wait();
+        assert_eq!(rx1.blocking_recv().unwrap(), 10);
+        assert_eq!(rx2.blocking_recv().unwrap(), 20);
+        assert_eq!(pool.spawned_workers(), 1);
+        pool.stop_and_join();
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P3: `count_on` evaluates strictly the first row and propagates
+    /// non-integer / `NULL` conversion errors instead of skipping to a later row.
+    #[test]
+    fn count_on_evaluates_strictly_first_row_and_propagates_non_integer_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteVersionedDb::open(&dir.path().join("count.db"), crate::memory::process())
+            .unwrap();
+        let far = Instant::now() + Duration::from_secs(60);
+
+        assert_eq!(count_on(&db, "SELECT 1", far).unwrap(), 1);
+        assert_eq!(
+            count_on(&db, "SELECT 5 UNION ALL SELECT 77", far).unwrap(),
+            5
+        );
+        assert!(
+            count_on(&db, "SELECT NULL", far).is_err(),
+            "NULL first row must fail"
+        );
+        assert!(
+            count_on(&db, "SELECT NULL UNION ALL SELECT 77", far).is_err(),
+            "NULL first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 'abc' UNION ALL SELECT 77", far).is_err(),
+            "text first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 1.5 UNION ALL SELECT 77", far).is_err(),
+            "float first row must fail instead of returning row 2 (77)"
+        );
+        assert!(
+            count_on(&db, "SELECT 1 WHERE 0", far).is_err(),
+            "zero rows must fail"
+        );
+    }
+
+    /// REV-CP25-FIX-2-R2-CLAUDE P4: a panicking job in `DbExecutorPool` catches the unwind,
+    /// decrements `busy`, wakes its caller with a closed channel error, and keeps the worker alive
+    /// for subsequent jobs.
+    #[test]
+    fn db_executor_pool_survives_panicking_jobs_without_stranding_pool() {
+        let pool = DbExecutorPool::new(1, 8);
+        let recv_with_guard = |mut rx: OneshotReceiver<u32>, label: &str| {
+            let (tx, done) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(rx.blocking_recv());
+            });
+            done.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("{label}: timed out waiting for worker pool"))
+        };
+
+        let rx1 = pool
+            .run_async(|| -> u32 { panic!("intentional panic 1") })
+            .unwrap();
+        assert!(
+            recv_with_guard(rx1, "panicking job 1").is_err(),
+            "panicking job 1 must return closed receiver error"
+        );
+
+        let rx2 = pool
+            .run_async(|| -> u32 { panic!("intentional panic 2") })
+            .unwrap();
+        assert!(
+            recv_with_guard(rx2, "panicking job 2").is_err(),
+            "panicking job 2 must still be executed and fail cleanly"
+        );
+
+        let rx3 = pool.run_async(|| 99u32).unwrap();
+        assert_eq!(
+            recv_with_guard(rx3, "healthy job after panics").unwrap(),
+            99
+        );
+        assert_eq!(pool.spawned_workers(), 1);
+        pool.stop_and_join();
+        assert_eq!(
+            pool.queue
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .busy,
+            0
+        );
+    }
+
+    /// REV-CP25-FIX-2-R2-CODEX P2: backing up a Versioned `state.db` beside sibling
+    /// `postgres.db-versioned/` emits the sibling `postgres.db` notice, while backing up
+    /// `postgres.db` itself (or a `state.db` with no sibling `postgres.db-versioned/`) does not.
+    #[cfg(feature = "cli")]
+    #[test]
+    fn cli_backup_versioned_state_db_emits_sibling_postgres_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("node");
+        std::fs::create_dir_all(&data).unwrap();
+        let state_db = data.join("state.db");
+        {
+            let db = SqliteVersionedDb::open(&state_db, crate::memory::process()).unwrap();
+            let far = Instant::now() + Duration::from_secs(60);
+            exec_on(
+                &db,
+                "CREATE TABLE r (id INTEGER PRIMARY KEY); INSERT INTO r VALUES (17);",
+                far,
+            )
+            .unwrap();
+        }
+        let pg_db = data.join("postgres.db");
+        {
+            let budget = crate::memory::process();
+            let pg = PgRuntime::open(&pg_db, &budget, 4, false).unwrap();
+            drop(pg);
+        }
+        assert!(data.join("state.db-versioned").is_dir());
+        assert!(data.join("postgres.db-versioned").is_dir());
+
+        let state_archive = dir.path().join("state-archive");
+        let out = cli_backup(&[
+            state_db.to_string_lossy().into_owned(),
+            state_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            out.contains("backup complete:") && out.contains("postgres.db"),
+            "Versioned state.db backup beside postgres.db-versioned must emit sibling notice: {out:?}"
+        );
+
+        let pg_archive = dir.path().join("pg-archive");
+        let pg_out = cli_backup(&[
+            pg_db.to_string_lossy().into_owned(),
+            pg_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            pg_out.contains("backup complete: kind=versioned-pg"),
+            "postgres.db backup must preserve versioned-pg summary: {pg_out:?}"
+        );
+        assert!(
+            !pg_out.contains("sibling versioned PostgreSQL database"),
+            "postgres.db backup must not warn about itself as a sibling: {pg_out:?}"
+        );
+
+        let solo_dir = dir.path().join("solo");
+        std::fs::create_dir_all(&solo_dir).unwrap();
+        let solo_db = solo_dir.join("state.db");
+        drop(SqliteVersionedDb::open(&solo_db, crate::memory::process()).unwrap());
+        let solo_archive = dir.path().join("solo-archive");
+        let solo_out = cli_backup(&[
+            solo_db.to_string_lossy().into_owned(),
+            solo_archive.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert!(
+            !solo_out.contains("postgres.db"),
+            "state.db backup without sibling postgres.db-versioned must not emit notice: {solo_out:?}"
+        );
     }
 }
