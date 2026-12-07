@@ -374,7 +374,7 @@ pub fn resolve_generics(actual: &[u32], declared: Vec<u32>) -> Result<Vec<u32>, 
 }
 
 /// `select_common_type_from_oids` (parse_coerce.c:1482) with `noerror`: none when the categories differ.
-fn common_type(types: &[u32]) -> Option<u32> {
+pub(crate) fn common_type(types: &[u32]) -> Option<u32> {
     let first = *types.first()?;
     if first != type_oid::UNKNOWN && types.iter().all(|t| *t == first) {
         return Some(first);

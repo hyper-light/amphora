@@ -107,8 +107,8 @@ pub fn utility(
         Node::VacuumStmt {
             options,
             rels,
-            is_vacuumcmd: true,
-        } => vacuum(tree, options, rels, session).map(Some),
+            is_vacuumcmd,
+        } => vacuum(tree, options, rels, *is_vacuumcmd, session).map(Some),
         _ => Ok(None),
     }
 }
@@ -714,15 +714,20 @@ fn truncate(
     })
 }
 
-/// VACUUM, or VACUUM ANALYZE, of tables (`ExecVacuum`, src/backend/commands/vacuum.c): the tables are looked up, and
-/// nothing is done: the versioned storage reclaims its own dead versions, and no statistics are kept that ANALYZE
-/// would write.
+/// VACUUM (`vacuumcmd`) or ANALYZE of tables (`ExecVacuum`, src/backend/commands/vacuum.c), every table's
+/// where none is named: the tables are looked up, VACUUM's dead versions are left to the versioned storage,
+/// which reclaims its own, and ANALYZE, alone or VACUUM's option, is the engine's of each table, whose
+/// statistics (`sqlite_stat1`) its planner chooses indexes by. Its tag is VACUUM's or ANALYZE's
+/// (`CreateCommandTag`, src/backend/tcop/utility.c).
 fn vacuum(
     tree: &Tree,
     options: &[NodeId],
     rels: &[NodeId],
+    vacuumcmd: bool,
     session: &Session<'_>,
 ) -> Result<Utility, Error> {
+    let mut analyze = !vacuumcmd;
+    let tag = if vacuumcmd { "VACUUM" } else { "ANALYZE" };
     for option in options {
         match tree.get(*option)? {
             Node::DefElem {
@@ -731,13 +736,23 @@ fn vacuum(
                 arg: None,
                 defaction: 0,
                 ..
-            } if defname == "analyze" => {}
-            _ => return Err(Error::unsupported("this VACUUM option")),
+            } if vacuumcmd && defname == "analyze" => analyze = true,
+            _ => return Err(Error::unsupported(&format!("this {tag} option"))),
         }
     }
     if rels.is_empty() {
-        return Err(Error::unsupported("VACUUM of every table"));
+        if !analyze {
+            return Err(Error::unsupported("VACUUM of every table"));
+        }
+        return Ok(Utility {
+            sql: vec!["ANALYZE".to_owned()],
+            notices: Vec::new(),
+            tag,
+            effect: Effect::None,
+        });
     }
+    let mut sql = Vec::new();
+    let mut analyzed: Vec<u32> = Vec::with_capacity(rels.len());
     for rel in rels {
         let Node::VacuumRelation {
             relation,
@@ -745,18 +760,22 @@ fn vacuum(
             va_cols,
         } = tree.get(*rel)?
         else {
-            return Err(Error::unsupported("this VACUUM"));
+            return Err(Error::unsupported(&format!("this {tag}")));
         };
         if !va_cols.is_empty() {
-            return Err(Error::unsupported("VACUUM of a list of columns"));
+            return Err(Error::unsupported(&format!("{tag} of a list of columns")));
         }
         let table = table_name(tree, *relation)?;
-        user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
+        let oid = user_table(session, None, table)?.ok_or_else(|| undefined_relation(table))?;
+        if analyze && !analyzed.contains(&oid) {
+            analyzed.push(oid);
+            sql.push(format!("ANALYZE {}", quoted(table)));
+        }
     }
     Ok(Utility {
-        sql: Vec::new(),
+        sql,
         notices: Vec::new(),
-        tag: "VACUUM",
+        tag,
         effect: Effect::None,
     })
 }
@@ -1264,6 +1283,51 @@ mod tests {
         ] {
             let refused = lowered(sql).map_err(|e| e.sqlstate);
             assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
+        }
+    }
+    /// T-PG.9.3: ANALYZE, alone or VACUUM's option, is the engine's ANALYZE of each table named once,
+    /// or of every table where none is: tagged ANALYZE alone and VACUUM as VACUUM's option
+    /// (`CreateCommandTag`); a plain VACUUM looks its tables up and runs nothing; a table that isn't
+    /// there is 42P01, and a column list or another option 0A000.
+    #[test]
+    fn t_pg_9_3_analyze_and_vacuum_analyze_lower_to_the_engines_analyze() {
+        let got = |sql: &str| {
+            let utility = lowered(sql).expect(sql).expect(sql);
+            (utility.sql, utility.tag)
+        };
+        let analyze = |tables: &[&str]| -> Vec<String> {
+            tables.iter().map(|t| format!("ANALYZE \"{t}\"")).collect()
+        };
+        assert_eq!(got("analyze t"), (analyze(&["t"]), "ANALYZE"));
+        assert_eq!(got("ANALYZE t, p, t"), (analyze(&["t", "p"]), "ANALYZE"));
+        assert_eq!(got("analyze"), (vec!["ANALYZE".to_owned()], "ANALYZE"));
+        assert_eq!(got("vacuum analyze t"), (analyze(&["t"]), "VACUUM"));
+        assert_eq!(
+            got("vacuum analyze"),
+            (vec!["ANALYZE".to_owned()], "VACUUM")
+        );
+        assert_eq!(got("vacuum t"), (Vec::<String>::new(), "VACUUM"));
+        for (sql, state) in [
+            ("analyze u", sqlstate::UNDEFINED_TABLE),
+            ("vacuum analyze u", sqlstate::UNDEFINED_TABLE),
+            ("analyze t (a)", sqlstate::FEATURE_NOT_SUPPORTED),
+            ("vacuum", sqlstate::FEATURE_NOT_SUPPORTED),
+        ] {
+            let refused = lowered(sql).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(state), "{sql}");
+        }
+        for (sql, message) in [
+            (
+                "analyze t (a)",
+                "ANALYZE of a list of columns is not supported yet",
+            ),
+            (
+                "vacuum analyze t (a)",
+                "VACUUM of a list of columns is not supported yet",
+            ),
+        ] {
+            let refused = lowered(sql).map(|_| ()).map_err(|e| e.message);
+            assert_eq!(refused, Err(message.to_owned()), "{sql}");
         }
     }
 }

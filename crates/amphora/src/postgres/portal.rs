@@ -605,12 +605,14 @@ fn query_held_bytes(query: &Query) -> usize {
             | ExprKind::Relabel { .. }
             | ExprKind::ViaIo { .. }
             | ExprKind::NullTest { .. }
+            | ExprKind::ScalarArrayOp { .. }
             | ExprKind::CurrentTimestamp => 0,
             ExprKind::Const(Some(value)) => value_heap_bytes(value),
             ExprKind::Agg { args, .. }
             | ExprKind::Op { args, .. }
             | ExprKind::Func { args, .. }
-            | ExprKind::Bool { args, .. } => copy_buffer_bytes(args),
+            | ExprKind::Bool { args, .. }
+            | ExprKind::Array { elements: args } => copy_buffer_bytes(args),
         };
         bytes = bytes
             .saturating_add(std::mem::size_of::<Expr>())

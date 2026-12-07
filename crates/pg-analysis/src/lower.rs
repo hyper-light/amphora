@@ -4,8 +4,9 @@
 //! An expression with no column in it is computed here, once, by [`func::eval`], a parameter of the
 //! client's with the value its Bind gave it, and its value is a parameter of the engine's. One over columns is the engine's own comparison where that compares what section 5 stores
 //! (integers, text, microseconds), else a call of the function [`PROC_FUNCTION`] names by its OID, which
-//! the engine's PostgreSQL dialect runs by [`func::call`]. `count` is the engine's, as joins, groups, orders and
-//! limits are; a subquery of expressions alone is those expressions in its columns' place. Anything else
+//! the engine's PostgreSQL dialect runs by [`func::call`]. `count`, `sum`, `min` and `max` are the engine's, as joins,
+//! groups, orders and limits are; `op ANY/ALL (array)` over a column is the engine's IN, NOT IN or comparison that
+//! gives its values; a subquery of expressions alone is those expressions in its columns' place. Anything else
 //! refuses `0A000`.
 
 use std::borrow::Cow;
@@ -662,14 +663,28 @@ impl Writer<'_> {
                 Some(output) => Piece::Expr(output),
                 None => Piece::Text(self.read_name(*table, *attnum)?.into()),
             }]),
-            ExprKind::Agg { args, .. } => Ok(match args.as_slice() {
-                [arg] => vec![
-                    Piece::Text("count(".into()),
-                    Piece::Expr(*arg),
-                    Piece::Text(")".into()),
-                ],
-                _ => vec![Piece::Text("count(*)".into())],
-            }),
+            ExprKind::Agg {
+                function,
+                args,
+                distinct,
+            } => {
+                let open = if *distinct { "(DISTINCT " } else { "(" };
+                let mut pieces = vec![Piece::Text(format!("{}{open}", function.name).into())];
+                pieces.push(match args.as_slice() {
+                    [arg] => Piece::Expr(*arg),
+                    _ => Piece::Text("*".into()),
+                });
+                pieces.push(Piece::Text(")".into()));
+                Ok(pieces)
+            }
+            ExprKind::ScalarArrayOp {
+                function,
+                use_or,
+                left,
+                right,
+                ..
+            } => self.scalar_array_op(function, *use_or, *left, *right, expr.location),
+            ExprKind::Array { .. } => refuse("an ARRAY over a column"),
             ExprKind::Op { function, args, .. } | ExprKind::Func { function, args, .. } => {
                 match (args.as_slice(), comparison(function.src)) {
                     ([left, right], Some(op)) if self.plain(*left) && self.plain(*right) => {
@@ -719,6 +734,118 @@ impl Writer<'_> {
         }
     }
 
+    /// `left op ANY (right)` where `use_or`, else `left op ALL (right)`, of a column `left` and an array
+    /// of constants and parameters `right`: the array is computed once, and the engine's own predicate
+    /// gives what `ExecEvalScalarArrayOp` (REL_19_0 src/backend/executor/execExprInterp.c) would, row
+    /// by row. Its comparison orders the elements' type wholly, so over the array's non-NULL elements
+    /// `= ANY` is `IN` and `<> ALL` is `NOT IN` (a NULL element in the list, as SQL's IN takes one);
+    /// `<`/`<=` ANY and `>`/`>=` ALL hold where they hold of the largest element, `>`/`>=` ANY and
+    /// `<`/`<=` ALL of the smallest; `<> ANY` and `= ALL` of one distinct element are that comparison,
+    /// and of several are TRUE and FALSE where the column isn't NULL. A NULL element makes what isn't
+    /// decided by the others NULL: ANY is `OR NULL`, ALL `AND NULL`. A NULL array is NULL, an empty
+    /// one FALSE for ANY and TRUE for ALL, and one of NULLs alone NULL. Each is a predicate the
+    /// engine's planner keys an index on: `IN` its seeks, a comparison its range.
+    fn scalar_array_op(
+        &mut self,
+        function: &'static Proc,
+        use_or: bool,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<Vec<Piece>, Error> {
+        let column = self.table_column(left)?;
+        let Some(op) = comparison(function.src).filter(|_| column) else {
+            return Err(Error::unsupported(&format!(
+                "op ANY/ALL (array) of function {} over this expression",
+                function.name
+            ))
+            .at(location));
+        };
+        if self.constant.get(right.index()) != Some(&true) {
+            return Err(
+                Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
+            );
+        }
+        let element =
+            coerce::element_type(coerce::base_type(self.query.exprs.get(right)?.type_oid));
+        let array = match self.value(right)? {
+            None => return Ok(vec![self.bind(type_oid::BOOL, None)]),
+            Some(Value::Array(array)) => array,
+            Some(_) => return Err(Error::internal("the array of op ANY/ALL isn't one")),
+        };
+        let mut null = false;
+        let mut sorted: Vec<(Key, Value)> = Vec::with_capacity(array.elements.len());
+        for value in array.elements {
+            match value {
+                Some(value) => sorted.push((key(element, &value)?, value)),
+                None => null = true,
+            }
+        }
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted.dedup_by(|a, b| a.0 == b.0);
+        let (Some((_, smallest)), Some((_, largest))) = (sorted.first(), sorted.last()) else {
+            let outcome = if null {
+                None
+            } else {
+                Some(Value::Bool(!use_or))
+            };
+            return Ok(vec![self.bind(type_oid::BOOL, outcome)]);
+        };
+        let (smallest, largest, several) = (smallest.clone(), largest.clone(), sorted.len() > 1);
+        let pivot = match (op, use_or) {
+            (" = ", true) | (" <> ", false) => {
+                let mut pieces = vec![
+                    Piece::Text("(".into()),
+                    Piece::Expr(left),
+                    Piece::Text(if use_or { " IN (" } else { " NOT IN (" }.into()),
+                ];
+                let mut first = true;
+                for (_, value) in sorted {
+                    if !first {
+                        pieces.push(Piece::Text(", ".into()));
+                    }
+                    first = false;
+                    pieces.push(self.bind(element, Some(value)));
+                }
+                if null {
+                    pieces.push(Piece::Text(", ".into()));
+                    pieces.push(self.bind(element, None));
+                }
+                pieces.push(Piece::Text("))".into()));
+                return Ok(pieces);
+            }
+            (" <> ", true) | (" = ", false) if several => {
+                let test = if use_or {
+                    " IS NOT NULL OR "
+                } else {
+                    " IS NULL AND "
+                };
+                return Ok(vec![
+                    Piece::Text("(".into()),
+                    Piece::Expr(left),
+                    Piece::Text(test.into()),
+                    self.bind(type_oid::BOOL, None),
+                    Piece::Text(")".into()),
+                ]);
+            }
+            (" <> " | " = ", _) => smallest,
+            (" < " | " <= ", true) | (" > " | " >= ", false) => largest,
+            _ => smallest,
+        };
+        let mut pieces = vec![
+            Piece::Text("(".into()),
+            Piece::Expr(left),
+            Piece::Text(op.into()),
+            self.bind(element, Some(pivot)),
+        ];
+        if null {
+            pieces.push(Piece::Text(if use_or { " OR " } else { " AND " }.into()));
+            pieces.push(self.bind(type_oid::BOOL, None));
+        }
+        pieces.push(Piece::Text(")".into()));
+        Ok(pieces)
+    }
+
     /// A parameter, with the value the engine is to bind to it.
     fn bind(&mut self, type_oid: u32, value: Option<Value>) -> Piece {
         self.binds.push((type_oid, value));
@@ -735,6 +862,24 @@ impl Writer<'_> {
             }
             Err(_) => false,
         }
+    }
+
+    /// Whether an expression is a table's own column, or one cast between `text` and `varchar`: what
+    /// section 5 stores, read with no error to raise, so `scalar_array_op` may leave it out where the
+    /// array alone decides. A subquery's column is its expression, which `ExecEvalScalarArrayOp`
+    /// computes, and its errors raises, before it looks at the array.
+    fn table_column(&self, id: ExprId) -> Result<bool, Error> {
+        let mut expr = self.query.exprs.get(id)?;
+        if let ExprKind::Relabel { arg, .. } = expr.kind {
+            let from = self.query.exprs.get(arg)?;
+            if text(expr.type_oid) && text(from.type_oid) {
+                expr = from;
+            }
+        }
+        Ok(match expr.kind {
+            ExprKind::Var { table, attnum } => self.output(table, attnum)?.is_none(),
+            _ => false,
+        })
     }
 
     fn call(&self, function: &'static Proc, args: &[ExprId]) -> Result<Vec<Piece>, Error> {
@@ -809,6 +954,28 @@ fn comparison(src: &str) -> Option<&'static str> {
     })
 }
 
+/// A value of a type [`comparison`] compares, as the engine orders it (section 5).
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Key {
+    Integer(i64),
+    Bytes(String),
+}
+
+/// `value`'s [`Key`], of type `type_oid`: integers, OIDs and microseconds by their value, text by its
+/// bytes and a `bpchar` by those before its trailing spaces.
+fn key(type_oid: u32, value: &Value) -> Result<Key, Error> {
+    Ok(match value {
+        Value::Int4(i) => Key::Integer(i64::from(*i)),
+        Value::Int8(i) | Value::Timestamp(i) => Key::Integer(*i),
+        Value::Oid(o) => Key::Integer(i64::from(*o)),
+        Value::Text(text) if type_oid == type_oid::BPCHAR => {
+            Key::Bytes(text.trim_end_matches(' ').to_owned())
+        }
+        Value::Text(text) => Key::Bytes(text.clone()),
+        _ => return Err(Error::internal("an array's element isn't of its type")),
+    })
+}
+
 /// Whether a function's value turns on more than its arguments: the session's `TimeZone` or its
 /// `search_path`, which the engine's dialect doesn't have.
 fn session_dependent(src: &str) -> bool {
@@ -845,30 +1012,38 @@ mod tests {
         fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
             match (namespace, name) {
                 (2200, "pgbench_accounts") => Some(16384),
+                (2200, "notes") => Some(16385),
                 _ => None,
             }
         }
 
         fn name(&self, oid: u32) -> Option<(u32, String)> {
-            (oid == 16384).then(|| (2200, "pgbench_accounts".to_owned()))
+            match oid {
+                16384 => Some((2200, "pgbench_accounts".to_owned())),
+                16385 => Some((2200, "notes".to_owned())),
+                _ => None,
+            }
         }
 
         fn namespace_name(&self, oid: u32) -> Option<String> {
             (oid == 2200).then(|| "public".to_owned())
         }
 
-        fn columns(&self, _oid: u32) -> Vec<Column> {
-            [
-                ("aid", type_oid::INT4, -1),
-                ("abalance", type_oid::INT4, -1),
-            ]
-            .map(|(name, type_oid, typmod)| Column {
-                name: name.to_owned(),
-                type_oid,
-                typmod,
-                not_null: name == "aid",
-            })
-            .to_vec()
+        fn columns(&self, oid: u32) -> Vec<Column> {
+            let columns: &[(&str, u32)] = if oid == 16385 {
+                &[("id", type_oid::INT4), ("vc", type_oid::VARCHAR)]
+            } else {
+                &[("aid", type_oid::INT4), ("abalance", type_oid::INT4)]
+            };
+            columns
+                .iter()
+                .map(|(name, type_oid)| Column {
+                    name: (*name).to_owned(),
+                    type_oid: *type_oid,
+                    typmod: -1,
+                    not_null: matches!(*name, "aid" | "id"),
+                })
+                .collect()
         }
     }
 
@@ -996,5 +1171,373 @@ mod tests {
         assert_eq!(hidden.sqlstate, crate::sqlstate::UNDEFINED_TABLE);
         let missing = lowered("DELETE FROM pgbench_accounts WHERE nope = 3").unwrap_err();
         assert_eq!(missing.sqlstate, crate::sqlstate::UNDEFINED_COLUMN);
+    }
+    /// The statement `sql` lowered with its parameters' values `params`, and the types analysis gave them.
+    fn bound(sql: &str, params: &[Option<Value>]) -> Result<(Lowered, Vec<u32>), Error> {
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| {
+            Accounts.namespace(name)
+        });
+        let session = Session {
+            path: &path,
+            relations: &Accounts,
+            time_zone: &zone,
+            now: Some(7),
+        };
+        let (tree, statements) = gram::parse(sql.as_bytes()).unwrap();
+        let query = analyze(&tree, statements[0], &session, &[])?;
+        Ok((lower(&query, &session, params)?, query.params))
+    }
+
+    fn int4s(values: &[Option<i32>]) -> Value {
+        let length = i32::try_from(values.len()).unwrap();
+        Value::Array(crate::array::Array {
+            element: type_oid::INT4,
+            dimensions: if values.is_empty() {
+                Vec::new()
+            } else {
+                vec![crate::array::Dimension { lower: 1, length }]
+            },
+            elements: values.iter().map(|v| v.map(Value::Int4)).collect(),
+        })
+    }
+
+    /// T-PG.9.2: op ANY/ALL (array) of constants is computed as `ExecEvalScalarArrayOp` (REL_19_0
+    /// execExprInterp.c) computes it: a NULL array is NULL; an empty one FALSE for ANY and TRUE for
+    /// ALL, whatever the scalar; a NULL scalar of a non-empty array NULL; a NULL element NULL unless
+    /// another element decides. Each expected value is 19's, worked by hand from that loop.
+    #[test]
+    fn t_pg_9_2_any_and_all_of_constants_answer_19s_truth_table() {
+        let cases: [(&str, Option<bool>); 18] = [
+            ("1 = ANY('{1,NULL}'::int4[])", Some(true)),
+            ("2 = ANY('{1,NULL}'::int4[])", None),
+            ("1 <> ALL('{2,NULL}'::int4[])", None),
+            ("2 <> ALL('{2,NULL}'::int4[])", Some(false)),
+            ("$1::int4 = ANY('{}'::int4[])", Some(false)),
+            ("$1::int4 = ALL('{}'::int4[])", Some(true)),
+            ("$1::int4 = ANY('{1}'::int4[])", None),
+            ("1 = ANY($1::int4[])", None),
+            ("1 = ALL($1::int4[])", None),
+            ("3 = ANY(ARRAY[1, 2, 3])", Some(true)),
+            ("4 = ANY(ARRAY[1, 2, 3])", Some(false)),
+            ("3 < ALL(ARRAY[4, 5])", Some(true)),
+            ("3 < ALL(ARRAY[4, 2])", Some(false)),
+            ("'b' = ANY(ARRAY['a', 'b'])", Some(true)),
+            ("5::int8 > ALL(ARRAY[1, 2])", Some(true)),
+            ("1 = ANY('{{1,2},{3,4}}'::int4[])", Some(true)),
+            ("2 = ANY(ARRAY[]::int8[])", Some(false)),
+            ("1 = ANY('{1,2}')", Some(true)),
+        ];
+        for (expr, want) in cases {
+            // `$1`, where there is one, is NULL.
+            let (got, _) = bound(&format!("SELECT {expr}"), &[None]).unwrap();
+            assert_eq!(got.sql, "SELECT ?1", "{expr}");
+            assert_eq!(
+                got.binds,
+                [(type_oid::BOOL, want.map(Value::Bool))],
+                "{expr}"
+            );
+        }
+    }
+
+    /// T-PG.9.2: `col op ANY/ALL ($1)` with its array bound lowers to the engine's own predicate on the
+    /// column, the array's values its parameters: `= ANY` an `IN` list the planner seeks each key of,
+    /// `<> ALL` `NOT IN`, an ordering comparison one bound against the largest or smallest element, a
+    /// NULL element `OR NULL`/`AND NULL` or a NULL in the list, and an empty, NULL or all-NULL array its
+    /// value. `$1`'s type is the array of the column's (`make_scalar_array_op`).
+    #[test]
+    fn t_pg_9_2_any_and_all_over_a_column_lower_to_indexable_engine_predicates() {
+        let from = "SELECT abalance FROM pgbench_accounts WHERE ";
+        let int4 = |i: i32| (type_oid::INT4, Some(Value::Int4(i)));
+        let null4 = (type_oid::INT4, None);
+        let boolean = |b: Option<bool>| (type_oid::BOOL, b.map(Value::Bool));
+        let cases = vec![
+            (
+                "aid = ANY($1)",
+                int4s(&[Some(3), Some(1), None, Some(3)]),
+                "(\"aid\" IN (?1, ?2, ?3))",
+                vec![int4(1), int4(3), null4.clone()],
+            ),
+            (
+                "aid <> ALL($1)",
+                int4s(&[Some(2), Some(1)]),
+                "(\"aid\" NOT IN (?1, ?2))",
+                vec![int4(1), int4(2)],
+            ),
+            (
+                "aid < ANY($1)",
+                int4s(&[Some(5), Some(9)]),
+                "(\"aid\" < ?1)",
+                vec![int4(9)],
+            ),
+            (
+                "aid >= ALL($1)",
+                int4s(&[Some(5), None, Some(9)]),
+                "(\"aid\" >= ?1 AND ?2)",
+                vec![int4(9), boolean(None)],
+            ),
+            (
+                "aid > ANY($1)",
+                int4s(&[Some(5), None, Some(9)]),
+                "(\"aid\" > ?1 OR ?2)",
+                vec![int4(5), boolean(None)],
+            ),
+            (
+                "aid <= ALL($1)",
+                int4s(&[Some(5), Some(9)]),
+                "(\"aid\" <= ?1)",
+                vec![int4(5)],
+            ),
+            (
+                "aid <> ANY($1)",
+                int4s(&[Some(1), Some(2)]),
+                "(\"aid\" IS NOT NULL OR ?1)",
+                vec![boolean(None)],
+            ),
+            (
+                "aid <> ANY($1)",
+                int4s(&[Some(4), Some(4)]),
+                "(\"aid\" <> ?1)",
+                vec![int4(4)],
+            ),
+            (
+                "aid = ALL($1)",
+                int4s(&[Some(1), Some(2)]),
+                "(\"aid\" IS NULL AND ?1)",
+                vec![boolean(None)],
+            ),
+            (
+                "aid = ALL($1)",
+                int4s(&[Some(4), None]),
+                "(\"aid\" = ?1 AND ?2)",
+                vec![int4(4), boolean(None)],
+            ),
+            (
+                "aid = ANY($1)",
+                int4s(&[]),
+                "?1",
+                vec![boolean(Some(false))],
+            ),
+            (
+                "aid <> ALL($1)",
+                int4s(&[]),
+                "?1",
+                vec![boolean(Some(true))],
+            ),
+            (
+                "aid = ANY($1)",
+                int4s(&[None, None]),
+                "?1",
+                vec![boolean(None)],
+            ),
+        ];
+        for (condition, array, want, binds) in cases {
+            let sql = format!("{from}{condition}");
+            let (got, params) = bound(&sql, &[Some(array)]).unwrap();
+            // `_int4`'s OID in REL_19_0 src/include/catalog/pg_type.dat.
+            assert_eq!(params, [1007], "{condition}");
+            assert_eq!(
+                got.sql,
+                format!("SELECT \"abalance\" FROM \"pgbench_accounts\" WHERE {want}"),
+                "{condition}"
+            );
+            assert_eq!(got.binds, binds, "{condition}");
+        }
+        let (null_array, _) = bound(&format!("{from}aid = ANY($1)"), &[None]).unwrap();
+        assert!(null_array.sql.ends_with("WHERE ?1"));
+        assert_eq!(null_array.binds, [boolean(None)]);
+        let (literal, _) = bound(&format!("{from}aid = ANY(ARRAY[7, 5])"), &[]).unwrap();
+        assert!(literal.sql.ends_with("WHERE (\"aid\" IN (?1, ?2))"));
+        assert_eq!(literal.binds, [int4(5), int4(7)]);
+    }
+
+    /// T-PG.9.2: a `varchar` column, stored as `text` is (section 5), is a column `= ANY` compares
+    /// through texteq's cast to `text`: the engine's IN over its distinct elements.
+    #[test]
+    fn t_pg_9_2_any_over_a_varchar_column_is_an_in_list() {
+        let text = |s: &str| Some(Value::Text(s.to_owned()));
+        let array = Value::Array(crate::array::Array {
+            element: type_oid::TEXT,
+            dimensions: vec![crate::array::Dimension {
+                lower: 1,
+                length: 3,
+            }],
+            elements: vec![text("b"), text("a"), text("b")],
+        });
+        let (got, _) = bound("SELECT id FROM notes WHERE vc = ANY($1)", &[Some(array)]).unwrap();
+        assert_eq!(
+            got.sql,
+            "SELECT \"id\" FROM \"notes\" WHERE (\"vc\" IN (?1, ?2))"
+        );
+        let values: Vec<Option<Value>> = got.binds.into_iter().map(|(_, v)| v).collect();
+        assert_eq!(values, [text("a"), text("b")]);
+    }
+
+    /// T-PG.9.2: what make_scalar_array_op and transformArrayExpr refuse, they refuse with 19's
+    /// SQLSTATE; what the engine can't compute over a column is refused 0A000, never answered wrongly.
+    /// An ARRAY of any array-typed element is 19's multidimensional array (parse_expr.c:2077), and a
+    /// subquery's column on the left is an expression 19 computes, and raises the errors of, even
+    /// where the array alone decides: both refuse 0A000.
+    #[test]
+    fn t_pg_9_2_any_all_and_array_refusals() {
+        let lateral = |array: &str| {
+            format!(
+                "SELECT o.n = ANY({array}) FROM pgbench_accounts CROSS JOIN LATERAL (SELECT pgbench_accounts.aid / 0) AS o(n)"
+            )
+        };
+        for (array, params) in [
+            ("'{}'::int4[]", vec![]),
+            ("'{NULL}'::int4[]", vec![]),
+            ("$1", vec![None]),
+        ] {
+            let sql = lateral(array);
+            let refused = bound(&sql, &params).map(|_| ()).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED), "{sql}");
+        }
+        for (sql, state) in [
+            ("SELECT 1 = ANY(1)", sqlstate::WRONG_OBJECT_TYPE),
+            ("SELECT 1 + ANY('{1}'::int4[])", sqlstate::WRONG_OBJECT_TYPE),
+            ("SELECT ARRAY[]", sqlstate::INDETERMINATE_DATATYPE),
+            ("SELECT ARRAY[1, 'a'::text]", sqlstate::DATATYPE_MISMATCH),
+            ("SELECT ARRAY[ARRAY[1]]", sqlstate::FEATURE_NOT_SUPPORTED),
+            (
+                "SELECT ARRAY['{1,2}'::int4[]]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT '1' = ANY(ARRAY['{1,2}'::int4[]]::text[])",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[current_schemas(true)]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY['{1,2}'::int4[], '{3,4}'::int4[]]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[ARRAY[1,2]::int4[]]::int4[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT ARRAY[$1::int4[]]::text[]",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT aid FROM pgbench_accounts WHERE aid + 1 = ANY('{1}')",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT aid FROM pgbench_accounts WHERE 1 = ANY(ARRAY[aid])",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+        ] {
+            let refused = bound(sql, &[]).map(|_| ()).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(state), "{sql}");
+        }
+    }
+
+    /// T-PG.9.2: count, sum of int4 (an int8, `int4_sum`), min and max are the engine's aggregates, each
+    /// with DISTINCT where it is written, their columns typed as pg_proc types them; avg and sum of int8
+    /// (numeric, which the engine stores no value of) refuse 0A000 after 19's own refusals (42803,
+    /// 42809).
+    #[test]
+    fn t_pg_9_2_aggregates_lower_to_the_engines_with_19s_types() {
+        let (got, _) = bound(
+            "SELECT count(DISTINCT abalance), sum(abalance), sum(DISTINCT abalance), min(aid), max(DISTINCT aid), count(*) FROM pgbench_accounts",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            got.sql,
+            "SELECT count(DISTINCT \"abalance\"), sum(\"abalance\"), sum(DISTINCT \"abalance\"), min(\"aid\"), max(DISTINCT \"aid\"), count(*) FROM \"pgbench_accounts\""
+        );
+        let types: Vec<u32> = got.fields.iter().map(|f| f.type_oid).collect();
+        assert_eq!(
+            types,
+            [
+                type_oid::INT8,
+                type_oid::INT8,
+                type_oid::INT8,
+                type_oid::INT4,
+                type_oid::INT4,
+                type_oid::INT8
+            ]
+        );
+        for (sql, state) in [
+            (
+                "SELECT avg(abalance) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT sum(abalance::int8) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT abs(DISTINCT aid) FROM pgbench_accounts",
+                sqlstate::WRONG_OBJECT_TYPE,
+            ),
+            (
+                "SELECT aid FROM pgbench_accounts WHERE avg(aid) > 1",
+                sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT aid, sum(abalance) FROM pgbench_accounts",
+                sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT avg(sum(aid)) FROM pgbench_accounts",
+                sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT aid, avg(aid) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT sum(avg(aid)) FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT avg(aid) FROM pgbench_accounts WHERE avg(aid) > 1",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            ("SELECT max(true)", sqlstate::UNDEFINED_FUNCTION),
+        ] {
+            let refused = bound(sql, &[]).map(|_| ()).map_err(|e| e.sqlstate);
+            assert_eq!(refused, Err(state), "{sql}");
+        }
+    }
+
+    /// T-PG.9.2: analysis, evaluation and lowering walk their own stacks (CLAUDE.md section 11): an
+    /// array's element nested thousands of operators deep, an aggregate over such an expression, and
+    /// ARRAYs nested thousands deep each finish on a 256 KiB thread stack.
+    #[test]
+    fn t_pg_9_2_deep_any_array_and_aggregate_expressions_need_no_deep_stack() {
+        let depth = 4000;
+        let sum = vec!["1"; depth].join(" + ");
+        let deep_array =
+            format!("SELECT abalance FROM pgbench_accounts WHERE aid = ANY(ARRAY[{sum}])");
+        let over_column = vec!["aid"; depth].join(" + ");
+        let deep_agg = format!("SELECT count(DISTINCT {over_column}) FROM pgbench_accounts");
+        let nested = format!(
+            "SELECT {}1{}",
+            "ARRAY[".repeat(depth / 4),
+            "]".repeat(depth / 4)
+        );
+        let done = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let (array, _) = bound(&deep_array, &[]).unwrap();
+                let want = i32::try_from(depth).unwrap();
+                assert_eq!(array.binds, [(type_oid::INT4, Some(Value::Int4(want)))]);
+                let (agg, _) = bound(&deep_agg, &[]).unwrap();
+                assert!(agg.sql.starts_with("SELECT count(DISTINCT pg_proc_177("));
+                let refused = bound(&nested, &[]).map(|_| ()).map_err(|e| e.sqlstate);
+                assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED));
+            })
+            .unwrap()
+            .join();
+        assert!(done.is_ok());
     }
 }

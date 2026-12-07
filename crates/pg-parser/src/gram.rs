@@ -1137,6 +1137,8 @@ fn ported(rule: i32) -> Option<(u64, Action)> {
         2154 => (0x299c_3568_049b_5c90, func_no_args),
         // func_application: func_name '(' func_arg_list opt_sort_clause ')'
         2155 => (0x568c_7c1f_de3b_fc0f, func_call),
+        // func_application: func_name '(' DISTINCT func_arg_list opt_sort_clause ')'
+        2159 => (0x3ec6_6a80_01a4_cbd9, func_distinct),
         // func_application: func_name '(' '*' ')'
         2160 => (0xcf2d_9dd1_bad0_1139, func_star),
         // func_expr: func_application within_group_clause filter_clause null_treatment over_clause
@@ -2106,6 +2108,22 @@ fn func_call(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
         funcname,
         args,
         agg_order,
+        location,
+        ..FuncCall::default()
+    })))
+}
+
+/// `func_application: func_name '(' DISTINCT func_arg_list opt_sort_clause ')'`: marked agg_distinct.
+fn func_distinct(r: &mut Reduce<'_>) -> Result<Value, Refusal> {
+    let funcname = r.list(1)?;
+    let args = r.list(4)?;
+    let agg_order = r.list(5)?;
+    let location = r.at(1)?;
+    r.make(Node::FuncCall(Box::new(FuncCall {
+        funcname,
+        args,
+        agg_order,
+        agg_distinct: true,
         location,
         ..FuncCall::default()
     })))
@@ -4058,7 +4076,7 @@ mod tests {
                 n += 1;
             }
         }
-        assert_eq!(n, 545);
+        assert_eq!(n, 546);
     }
 
     /// T-PG.6.3: DELETE parses to 19's DeleteStmt (parsenodes.h field order, outfuncs' text, byte
@@ -4651,6 +4669,16 @@ mod tests {
 
     /// T-PG.6.3: OVER's window is a WindowDef (FRAMEOPTION_DEFAULTS 1058 without a frame) at its
     /// '(' or its name; WINDOW's definitions are named WindowDefs; `OVER (w)` refers to one.
+    /// T-PG.6.3: an aggregate of DISTINCT arguments parses to 19's FuncCall, agg_distinct set
+    /// (gram.y's `func_name '(' DISTINCT func_arg_list opt_sort_clause ')'`).
+    #[test]
+    fn t_pg_6_3_an_aggregate_of_distinct_arguments_parses_to_19s_func_call() {
+        assert_eq!(
+            targets("SELECT count(DISTINCT a) FROM t"),
+            "({RESTARGET :name <> :indirection <> :val {FUNCCALL :funcname (\"count\") :args ({COLUMNREF :fields (\"a\") :location 22}) :agg_order <> :agg_filter <> :over <> :ignore_nulls 0 :agg_within_group false :agg_star false :agg_distinct true :func_variadic false :funcformat 0 :location 7} :location 7})"
+        );
+    }
+
     #[test]
     fn t_pg_6_3_windows_parse_to_19s_window_def() {
         assert_eq!(

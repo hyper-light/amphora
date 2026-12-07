@@ -1310,9 +1310,12 @@ pub(super) fn is_pure_coalesce_expr(exprs: &Exprs, root: ExprId) -> bool {
                 }
                 stack.extend(args.iter().copied());
             }
-            ExprKind::Bool { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Bool { args, .. } | ExprKind::Array { elements: args } => {
+                stack.extend(args.iter().copied());
+            }
             ExprKind::NullTest { arg, .. } => stack.push(*arg),
-            ExprKind::Param(_)
+            ExprKind::ScalarArrayOp { .. }
+            | ExprKind::Param(_)
             | ExprKind::Var { .. }
             | ExprKind::Agg { .. }
             | ExprKind::ViaIo { .. }

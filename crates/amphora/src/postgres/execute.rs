@@ -1777,8 +1777,8 @@ impl Executor {
             };
             if let Some(utility) = utility {
                 // ClassifyUtilityCommandAsReadOnly (REL_19_0 src/backend/tcop/utility.c): VACUUM
-                // changes nothing pg_dump would see.
-                if utility.tag != "VACUUM" {
+                // and ANALYZE change nothing pg_dump would see.
+                if !matches!(utility.tag, "VACUUM" | "ANALYZE") {
                     self.writable(utility.tag)?;
                 }
                 if !utility.sql.is_empty() {

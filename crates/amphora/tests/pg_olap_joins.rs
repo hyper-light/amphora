@@ -1,0 +1,726 @@
+//! End to end over the PostgreSQL wire core: `= ANY($1)` and `op ALL($1)` with their arrays bound in
+//! text and in binary, answering PostgreSQL 19's three-valued truth table and lowering to an index
+//! seek; `count`, `sum`, `min` and `max`, with and without DISTINCT, typed as 19 types them; and
+//! ANALYZE and VACUUM ANALYZE writing the engine's planner statistics.
+
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use std::sync::{Arc, OnceLock};
+
+use amphora::postgres::execute::{Executor, system_clock};
+use amphora::postgres::scram::{self, ScramSecret};
+use amphora::postgres::session::{Config, Next, Role, Roles, Seed, Session};
+use amphora::postgres::wire;
+use amphora_engine::{
+    ConnectOpts, Connection, DatabaseOpts, Numeric, OpenOptions, PlatformIO, PostgresDialect, Value,
+};
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+const PASSWORD: &str = "pencil";
+const SALT: [u8; 16] = *b"0123456789abcdef";
+/// `int4`'s and `int8`'s OIDs (REL_19_0 src/include/catalog/pg_type.dat).
+const INT4: u32 = 23;
+const INT8: u32 = 20;
+
+struct OneRole {
+    secret: ScramSecret,
+}
+
+impl Roles for OneRole {
+    fn role(&self, user: &str) -> Option<Role> {
+        (user == "ada").then(|| Role {
+            secret: self.secret.clone(),
+            superuser: true,
+        })
+    }
+}
+
+fn roles() -> &'static OneRole {
+    static ROLES: OnceLock<OneRole> = OnceLock::new();
+    ROLES.get_or_init(|| OneRole {
+        secret: ScramSecret::derive(PASSWORD.as_bytes(), &SALT, scram::DEFAULT_ITERATIONS).unwrap(),
+    })
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn salted_password() -> [u8; 32] {
+    let mut block = SALT.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac(PASSWORD.as_bytes(), &block);
+    let mut out = u;
+    for _ in 1..scram::DEFAULT_ITERATIONS {
+        u = hmac(PASSWORD.as_bytes(), &u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+fn frontend(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut message = vec![tag];
+    message.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    message.extend_from_slice(body);
+    message
+}
+
+fn query_msg(sql: &str) -> Vec<u8> {
+    let mut body = sql.as_bytes().to_vec();
+    body.push(0);
+    frontend(b'Q', &body)
+}
+
+fn startup_packet() -> Vec<u8> {
+    let mut body = wire::PROTOCOL_3_0.to_be_bytes().to_vec();
+    body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+    let mut packet = u32::try_from(body.len() + 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    packet.extend_from_slice(&body);
+    packet
+}
+
+fn messages(mut bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut all = Vec::new();
+    while !bytes.is_empty() {
+        let tag = bytes[0];
+        let len = usize::try_from(u32::from_be_bytes(bytes[1..5].try_into().unwrap())).unwrap();
+        all.push((tag, bytes[5..1 + len].to_vec()));
+        bytes = &bytes[1 + len..];
+    }
+    all
+}
+
+fn error_field(body: &[u8], code: u8) -> Option<String> {
+    body.split(|&b| b == 0)
+        .filter(|f| !f.is_empty())
+        .find(|f| f[0] == code)
+        .map(|f| String::from_utf8(f[1..].to_vec()).unwrap())
+}
+
+fn sqlstates(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    msgs.iter()
+        .filter(|(t, _)| *t == b'E')
+        .filter_map(|(_, b)| error_field(b, b'C'))
+        .collect()
+}
+
+fn command_tags(msgs: &[(u8, Vec<u8>)]) -> Vec<String> {
+    msgs.iter()
+        .filter(|(t, _)| *t == b'C')
+        .map(|(_, b)| String::from_utf8(b.strip_suffix(b"\0").unwrap().to_vec()).unwrap())
+        .collect()
+}
+
+/// Each DataRow's columns, as the bytes sent: NULL as `None`.
+fn data_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<Vec<u8>>>> {
+    let mut out = Vec::new();
+    for (tag, body) in msgs {
+        if *tag != b'D' {
+            continue;
+        }
+        let cols = usize::try_from(i16::from_be_bytes(body[0..2].try_into().unwrap())).unwrap();
+        let mut at = 2usize;
+        let mut row = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            let len = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+            at += 4;
+            if len == -1 {
+                row.push(None);
+            } else {
+                let n = usize::try_from(len).unwrap();
+                row.push(Some(body[at..at + n].to_vec()));
+                at += n;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// Each DataRow's columns as text.
+fn text_rows(msgs: &[(u8, Vec<u8>)]) -> Vec<Vec<Option<String>>> {
+    data_rows(msgs)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|c| c.map(|b| String::from_utf8(b).unwrap()))
+                .collect()
+        })
+        .collect()
+}
+
+/// Each RowDescription field's type OID.
+fn field_types(msgs: &[(u8, Vec<u8>)]) -> Vec<u32> {
+    let Some((_, body)) = msgs.iter().find(|(t, _)| *t == b'T') else {
+        return Vec::new();
+    };
+    let count = usize::try_from(i16::from_be_bytes(body[0..2].try_into().unwrap())).unwrap();
+    let mut at = 2usize;
+    let mut types = Vec::with_capacity(count);
+    for _ in 0..count {
+        let end = at + body[at..].iter().position(|b| *b == 0).unwrap();
+        at = end + 1 + 4 + 2;
+        types.push(u32::from_be_bytes(body[at..at + 4].try_into().unwrap()));
+        at += 4 + 2 + 4 + 2;
+    }
+    types
+}
+
+fn drive(session: &mut Session, input: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut held = Vec::new();
+    let mut fed = 0;
+    let mut out = Vec::new();
+    loop {
+        let step = session.step(&held, roles(), &mut out).unwrap();
+        held.drain(..step.consumed);
+        match step.next {
+            Next::Continue | Next::Flush => {}
+            Next::Need(total) => {
+                if fed == input.len() {
+                    return messages(&out);
+                }
+                let end = (fed + total - held.len()).min(input.len());
+                held.extend_from_slice(&input[fed..end]);
+                fed = end;
+            }
+            other => panic!("unexpected Next: {other:?}"),
+        }
+    }
+}
+
+fn scram_login(session: &mut Session) {
+    let msgs = drive(session, &startup_packet());
+    assert!(msgs.iter().any(|(t, _)| *t == b'R'));
+    let client_nonce = "rOprNGfwEbeRWgbNEkqO";
+    let bare = format!("n=ada,r={client_nonce}");
+    let first = format!("n,,{bare}");
+    let mut body = b"SCRAM-SHA-256\0".to_vec();
+    body.extend_from_slice(&i32::try_from(first.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(first.as_bytes());
+    let msgs = drive(session, &frontend(b'p', &body));
+    let server_first = msgs
+        .iter()
+        .find(|(t, _)| *t == b'R')
+        .map(|(_, b)| String::from_utf8(b[4..].to_vec()).unwrap())
+        .unwrap();
+    let server_nonce = server_first
+        .split(',')
+        .find_map(|part| part.strip_prefix("r="))
+        .unwrap();
+    let without_proof = format!("c=biws,r={server_nonce}");
+    let auth_msg = format!("{bare},{server_first},{without_proof}");
+    let salted = salted_password();
+    let client_key = hmac(&salted, b"Client Key");
+    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let client_sig = hmac(&stored_key, auth_msg.as_bytes());
+    let proof: Vec<u8> = client_key
+        .iter()
+        .zip(client_sig)
+        .map(|(k, s)| k ^ s)
+        .collect();
+    let client_final = format!("{without_proof},p={}", scram::base64_encode(&proof));
+    let msgs = drive(session, &frontend(b'p', client_final.as_bytes()));
+    assert_eq!(msgs.last().map(|(t, _)| *t), Some(b'Z'));
+}
+
+/// A logged-in session on a PostgreSQL-dialect database of its own, and the engine's connection to it.
+fn open(dir: &tempfile::TempDir) -> (Arc<Connection>, Session) {
+    let path = dir.path().join("olap.db");
+    let engine = amphora_engine::Database::open(
+        Arc::new(PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+    )
+    .unwrap();
+    let conn = engine
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+    let executor = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".into(),
+            mock_nonce: [7; 32],
+        },
+        Seed {
+            process_id: 707,
+            cancel_key: [3; 32],
+            scram_nonce: [5; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| Ok(Box::new(executor))));
+    scram_login(&mut session);
+    (conn, session)
+}
+
+fn simple(session: &mut Session, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    drive(session, &query_msg(sql))
+}
+
+/// Runs `sql` and asserts it raised nothing.
+fn ok(session: &mut Session, sql: &str) -> Vec<(u8, Vec<u8>)> {
+    let msgs = simple(session, sql);
+    assert!(sqlstates(&msgs).is_empty(), "{sql}: {:?}", sqlstates(&msgs));
+    msgs
+}
+
+/// One INSERT of each row into `target` (a table and its column list), all in one Query: analysis
+/// takes an INSERT of one row with its columns named.
+fn insert(session: &mut Session, target: &str, rows: &[&str]) {
+    let sql: Vec<String> = rows
+        .iter()
+        .map(|row| format!("INSERT INTO {target} VALUES {row}"))
+        .collect();
+    ok(session, &sql.join("; "));
+}
+
+/// A parameter's value in the format its Bind gives it.
+enum Param {
+    Text(Option<String>),
+    Binary(Option<Vec<u8>>),
+}
+
+/// Parse (with `types` for its parameters), Bind, Describe of the portal, Execute and Sync of `sql`,
+/// its results in `result_format`.
+fn extended(
+    session: &mut Session,
+    sql: &str,
+    types: &[u32],
+    params: &[Param],
+    result_format: i16,
+) -> Vec<(u8, Vec<u8>)> {
+    let mut parse = vec![0u8];
+    parse.extend_from_slice(sql.as_bytes());
+    parse.push(0);
+    parse.extend_from_slice(&i16::try_from(types.len()).unwrap().to_be_bytes());
+    for t in types {
+        parse.extend_from_slice(&t.to_be_bytes());
+    }
+    let mut bind = vec![0u8, 0u8];
+    bind.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        let format: i16 = match p {
+            Param::Text(_) => 0,
+            Param::Binary(_) => 1,
+        };
+        bind.extend_from_slice(&format.to_be_bytes());
+    }
+    bind.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+    for p in params {
+        let bytes = match p {
+            Param::Text(t) => t.as_ref().map(|t| t.as_bytes().to_vec()),
+            Param::Binary(b) => b.clone(),
+        };
+        match bytes {
+            None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(bytes) => {
+                bind.extend_from_slice(&i32::try_from(bytes.len()).unwrap().to_be_bytes());
+                bind.extend_from_slice(&bytes);
+            }
+        }
+    }
+    bind.extend_from_slice(&1i16.to_be_bytes());
+    bind.extend_from_slice(&result_format.to_be_bytes());
+    let mut input = frontend(b'P', &parse);
+    input.extend(frontend(b'B', &bind));
+    input.extend(frontend(b'D', b"P\0"));
+    input.extend(frontend(b'E', b"\0\0\0\0\0"));
+    input.extend(frontend(b'S', b""));
+    drive(session, &input)
+}
+
+/// `array_send` (REL_19_0 src/backend/utils/adt/arrayfuncs.c) of a one-dimensional `int4[]` or
+/// `int8[]` (`width` 4 or 8): its dimensions, a NULL flag, the element type and each element.
+fn binary_array(element: u32, width: usize, values: &[Option<i64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let dims: i32 = i32::from(!values.is_empty());
+    out.extend_from_slice(&dims.to_be_bytes());
+    out.extend_from_slice(&i32::from(values.iter().any(Option::is_none)).to_be_bytes());
+    out.extend_from_slice(&element.to_be_bytes());
+    if !values.is_empty() {
+        out.extend_from_slice(&i32::try_from(values.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&1i32.to_be_bytes());
+    }
+    for v in values {
+        match v {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(v) => {
+                out.extend_from_slice(&i32::try_from(width).unwrap().to_be_bytes());
+                if width == 4 {
+                    out.extend_from_slice(&i32::try_from(*v).unwrap().to_be_bytes());
+                } else {
+                    out.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One text column of each row.
+fn column(msgs: &[(u8, Vec<u8>)]) -> Vec<Option<String>> {
+    text_rows(msgs)
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+/// T-PG.10.1: `pk = ANY($1)`, `pk <> ALL($1)` and `= ANY(ARRAY[...])`, their `int4[]`, `int8[]` and
+/// `text[]` arrays bound in text and in binary, select the rows PostgreSQL 19 selects, and compute
+/// 19's truth table as values (`ExecEvalScalarArrayOp`: empty ANY FALSE, empty ALL TRUE, NULL array
+/// NULL, a NULL element NULL where no other element decides, a NULL scalar NULL past an empty
+/// array). The lowered `= ANY` is an IN list the engine's planner seeks the key of for each
+/// element: its plan searches the table, never scans it.
+#[test]
+fn any_and_all_of_bound_arrays_answer_19s_truth_table_and_seek_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, mut session) = open(&dir);
+    ok(
+        &mut session,
+        "CREATE TABLE acct (aid int4 NOT NULL, big int8 NOT NULL, tag text NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (aid)",
+    );
+    insert(
+        &mut session,
+        "acct (aid, big, tag)",
+        &[
+            "(1, 10, 'a')",
+            "(2, 20, 'b')",
+            "(3, 30, 'c')",
+            "(4, 40, 'd')",
+            "(5, 50, 'e')",
+        ],
+    );
+
+    let select = "SELECT aid FROM acct WHERE aid = ANY($1) ORDER BY aid";
+    let all = "SELECT aid FROM acct WHERE aid <> ALL($1) ORDER BY aid";
+    let ids =
+        |v: &[i64]| -> Vec<Option<String>> { v.iter().map(|i| Some(i.to_string())).collect() };
+    for (sql, text, binary, want) in [
+        (
+            select,
+            "{4,2,9}",
+            vec![Some(4), Some(2), Some(9)],
+            ids(&[2, 4]),
+        ),
+        (select, "{2,NULL}", vec![Some(2), None], ids(&[2])),
+        (select, "{}", vec![], ids(&[])),
+        (all, "{2,4}", vec![Some(2), Some(4)], ids(&[1, 3, 5])),
+        (all, "{2,NULL}", vec![Some(2), None], ids(&[])),
+        (all, "{}", vec![], ids(&[1, 2, 3, 4, 5])),
+    ] {
+        let by_text = extended(&mut session, sql, &[], &[Param::Text(Some(text.into()))], 0);
+        assert!(
+            sqlstates(&by_text).is_empty(),
+            "{sql} {text}: {:?}",
+            sqlstates(&by_text)
+        );
+        assert_eq!(column(&by_text), want, "{sql} {text} as text");
+        let bytes = binary_array(INT4, 4, &binary);
+        let by_binary = extended(&mut session, sql, &[], &[Param::Binary(Some(bytes))], 0);
+        assert_eq!(column(&by_binary), want, "{sql} {text} in binary");
+    }
+    let null_array = extended(&mut session, select, &[], &[Param::Text(None)], 0);
+    assert_eq!(column(&null_array), ids(&[]));
+
+    let by_big = "SELECT aid FROM acct WHERE big = ANY($1) ORDER BY aid";
+    let big = binary_array(INT8, 8, &[Some(50), Some(10), Some(7_000_000_000)]);
+    let got = extended(&mut session, by_big, &[], &[Param::Binary(Some(big))], 0);
+    assert_eq!(column(&got), ids(&[1, 5]));
+    let by_tag = "SELECT aid FROM acct WHERE tag = ANY($1) ORDER BY aid";
+    let got = extended(
+        &mut session,
+        by_tag,
+        &[],
+        &[Param::Text(Some("{c,zz,a}".into()))],
+        0,
+    );
+    assert_eq!(column(&got), ids(&[1, 3]));
+    let literal = ok(
+        &mut session,
+        "SELECT aid FROM acct WHERE aid = ANY(ARRAY[5, 3]) ORDER BY aid",
+    );
+    assert_eq!(column(&literal), ids(&[3, 5]));
+    let ranged = ok(
+        &mut session,
+        "SELECT aid FROM acct WHERE aid > ALL(ARRAY[1, 3]) ORDER BY aid",
+    );
+    assert_eq!(column(&ranged), ids(&[4, 5]));
+
+    // 19's truth table as values, the scalar a column (aid 2) or a bound NULL.
+    let truth = "SELECT aid = ANY($1), aid <> ALL($1) FROM acct WHERE aid = 2";
+    let t = |s: &str| Some(s.to_owned());
+    for (array, any, all) in [
+        (Some("{2,NULL}"), t("t"), t("f")),
+        (Some("{1,NULL}"), None, None),
+        (Some("{1,3}"), t("f"), t("t")),
+        (Some("{}"), t("f"), t("t")),
+        (Some("{NULL}"), None, None),
+        (None, None, None),
+    ] {
+        let got = extended(
+            &mut session,
+            truth,
+            &[],
+            &[Param::Text(array.map(str::to_owned))],
+            0,
+        );
+        assert!(
+            sqlstates(&got).is_empty(),
+            "{array:?}: {:?}",
+            sqlstates(&got)
+        );
+        assert_eq!(
+            text_rows(&got),
+            [vec![any.clone(), all.clone()]],
+            "{array:?}"
+        );
+    }
+    let null_scalar = "SELECT $1::int4 = ANY($2::int4[]), $1::int4 = ALL($2::int4[])";
+    for (array, want) in [("{}", vec![t("f"), t("t")]), ("{1}", vec![None, None])] {
+        let params = [Param::Text(None), Param::Text(Some(array.into()))];
+        let got = extended(&mut session, null_scalar, &[], &params, 0);
+        assert_eq!(text_rows(&got), [want], "NULL op ANY/ALL {array}");
+    }
+    let bool_result = extended(
+        &mut session,
+        truth,
+        &[],
+        &[Param::Text(Some("{2}".into()))],
+        1,
+    );
+    assert_eq!(
+        data_rows(&bool_result),
+        [vec![Some(vec![1u8]), Some(vec![0u8])]]
+    );
+
+    // The lowered predicate keys the primary key: an IN list is a search of it, never a scan.
+    let plan = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT \"aid\" FROM \"acct\" WHERE (\"aid\" IN (?1, ?2, ?3))")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let detail: Vec<String> = plan
+        .iter()
+        .filter_map(|row| match row.last() {
+            Some(Value::Text(t)) => Some(t.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(detail.iter().any(|d| d.starts_with("SEARCH")), "{detail:?}");
+    assert!(!detail.iter().any(|d| d.starts_with("SCAN")), "{detail:?}");
+
+    let refused = simple(&mut session, "SELECT aid FROM acct WHERE aid = ANY(1)");
+    assert_eq!(sqlstates(&refused), ["42809"]);
+    let refused = simple(
+        &mut session,
+        "SELECT aid FROM acct WHERE 1 = ANY(ARRAY[aid])",
+    );
+    assert_eq!(sqlstates(&refused), ["0A000"]);
+}
+
+/// T-PG.9.1: count, count(DISTINCT), sum (an int8 of int4s, past i32::MAX without overflow), min and
+/// max, with and without DISTINCT and GROUP BY, answer what PostgreSQL 19 answers over the same rows
+/// (hand-worked below), typed int8 for count and sum and as its argument for min and max; over no rows
+/// count is 0 and the rest NULL. avg, whose type is numeric, is refused 0A000; an aggregate in WHERE
+/// 42803.
+#[test]
+fn aggregates_answer_19s_values_and_types_over_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    ok(
+        &mut session,
+        "CREATE TABLE m (id int4 NOT NULL, g int4, v int4, s text); ALTER TABLE m ADD PRIMARY KEY (id)",
+    );
+    let s = |v: &str| Some(v.to_owned());
+    let empty = ok(
+        &mut session,
+        "SELECT count(*), count(v), sum(v), min(v), max(s) FROM m",
+    );
+    assert_eq!(text_rows(&empty), [vec![s("0"), s("0"), None, None, None]]);
+    assert_eq!(field_types(&empty), [INT8, INT8, INT8, INT4, 25]);
+    insert(
+        &mut session,
+        "m (id, g, v, s)",
+        &[
+            "(1, 1, 2147483647, 'b')",
+            "(2, 1, 2147483647, 'a')",
+            "(4, 2, -5, 'c')",
+            "(5, 2, -5, 'c')",
+            "(6, 2, 7, 'a')",
+        ],
+    );
+    // v and s NULL: the grammar has no NULL literal yet, so they are left out.
+    insert(&mut session, "m (id, g)", &["(3, 1)"]);
+    let whole = ok(
+        &mut session,
+        "SELECT count(*), count(v), count(DISTINCT v), sum(v), sum(DISTINCT v), min(v), max(v), min(s), max(DISTINCT s) FROM m",
+    );
+    // sum(v) = 2 * 2147483647 - 5 - 5 + 7 = 4294967291; DISTINCT {2147483647, -5, 7} = 2147483649.
+    assert_eq!(
+        text_rows(&whole),
+        [vec![
+            s("6"),
+            s("5"),
+            s("3"),
+            s("4294967291"),
+            s("2147483649"),
+            s("-5"),
+            s("2147483647"),
+            s("a"),
+            s("c")
+        ]]
+    );
+    assert_eq!(
+        field_types(&whole),
+        [INT8, INT8, INT8, INT8, INT8, INT4, INT4, 25, 25]
+    );
+    let grouped = ok(
+        &mut session,
+        "SELECT g, count(DISTINCT v), sum(v), min(s) FROM m GROUP BY g ORDER BY g",
+    );
+    assert_eq!(
+        text_rows(&grouped),
+        [
+            vec![s("1"), s("1"), s("4294967294"), s("a")],
+            vec![s("2"), s("2"), s("-3"), s("a")]
+        ]
+    );
+    let ordered = ok(
+        &mut session,
+        "SELECT g, max(v) FROM m GROUP BY g ORDER BY max(v) DESC",
+    );
+    assert_eq!(
+        text_rows(&ordered),
+        [vec![s("1"), s("2147483647")], vec![s("2"), s("7")]]
+    );
+    let binary = extended(
+        &mut session,
+        "SELECT sum(v), count(DISTINCT g) FROM m",
+        &[],
+        &[],
+        1,
+    );
+    assert_eq!(
+        data_rows(&binary),
+        [vec![
+            Some(4_294_967_291i64.to_be_bytes().to_vec()),
+            Some(2i64.to_be_bytes().to_vec())
+        ]]
+    );
+    for (sql, state) in [
+        ("SELECT avg(v) FROM m", "0A000"),
+        ("SELECT sum(v::int8) FROM m", "0A000"),
+        ("SELECT id FROM m WHERE sum(v) > 1", "42803"),
+        ("SELECT g, sum(v) FROM m", "42803"),
+        ("SELECT abs(DISTINCT v) FROM m", "42809"),
+    ] {
+        assert_eq!(sqlstates(&simple(&mut session, sql)), [state], "{sql}");
+    }
+}
+
+/// The engine's statistics rows (`sqlite_stat1`) for `table`.
+fn stat_rows(conn: &Arc<Connection>, table: &str) -> Vec<Vec<Value>> {
+    let has = conn
+        .prepare("SELECT count(*) FROM sqlite_schema WHERE name = 'sqlite_stat1'")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    if has[0][0] == Value::Numeric(Numeric::Integer(0)) {
+        return Vec::new();
+    }
+    conn.prepare(format!(
+        "SELECT tbl, idx, stat FROM sqlite_stat1 WHERE tbl = '{table}'"
+    ))
+    .unwrap()
+    .run_collect_rows()
+    .unwrap()
+}
+
+/// T-PG.9.3: ANALYZE t and VACUUM ANALYZE t over the wire answer tags ANALYZE and VACUUM and write the
+/// engine's statistics of t's index (`sqlite_stat1`: its row count and rows per key), which a plain
+/// VACUUM doesn't; ANALYZE runs inside BEGIN ... COMMIT and in a READ ONLY transaction (utility.c's
+/// `ClassifyUtilityCommandAsReadOnly`), while VACUUM ANALYZE inside a block is refused 25001.
+#[test]
+fn analyze_and_vacuum_analyze_write_the_engines_statistics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (conn, mut session) = open(&dir);
+    ok(
+        &mut session,
+        "CREATE TABLE s (id int4 NOT NULL, k int4 NOT NULL); ALTER TABLE s ADD PRIMARY KEY (id)",
+    );
+    // Analysis has no CREATE INDEX yet: the engine's own, on the connection the session runs on.
+    conn.execute("CREATE INDEX s_k ON s (k)").unwrap();
+    insert(
+        &mut session,
+        "s (id, k)",
+        &["(1, 1)", "(2, 1)", "(3, 2)", "(4, 2)", "(5, 3)", "(6, 3)"],
+    );
+    let vacuum = ok(&mut session, "VACUUM s");
+    assert_eq!(command_tags(&vacuum), ["VACUUM"]);
+    assert!(stat_rows(&conn, "s").is_empty());
+
+    let analyze = ok(&mut session, "ANALYZE s");
+    assert_eq!(command_tags(&analyze), ["ANALYZE"]);
+    let stats = stat_rows(&conn, "s");
+    // 6 rows, 2 per distinct k (sqlite_stat1's "nRow nAvgPerKey").
+    let index = stats
+        .iter()
+        .find(|row| row[1] == Value::build_text("s_k".to_owned()))
+        .unwrap_or_else(|| panic!("no statistics of s_k: {stats:?}"));
+    assert_eq!(index[2], Value::build_text("6 2".to_owned()));
+
+    insert(&mut session, "s (id, k)", &["(7, 4)", "(8, 4)"]);
+    let vacuum_analyze = ok(&mut session, "VACUUM ANALYZE s");
+    assert_eq!(command_tags(&vacuum_analyze), ["VACUUM"]);
+    let stats = stat_rows(&conn, "s");
+    let index = stats
+        .iter()
+        .find(|row| row[1] == Value::build_text("s_k".to_owned()))
+        .unwrap();
+    assert_eq!(index[2], Value::build_text("8 2".to_owned()));
+
+    let in_block = ok(&mut session, "BEGIN; ANALYZE s; COMMIT");
+    assert_eq!(command_tags(&in_block), ["BEGIN", "ANALYZE", "COMMIT"]);
+    insert(&mut session, "s (id, k)", &["(9, 5)", "(10, 5)"]);
+    let begun = ok(&mut session, "BEGIN READ ONLY");
+    assert_eq!(command_tags(&begun), ["BEGIN"]);
+    let mode = ok(&mut session, "SHOW transaction_read_only");
+    assert_eq!(text_rows(&mode), [vec![Some("on".to_owned())]]);
+    assert_eq!(command_tags(&ok(&mut session, "ANALYZE s")), ["ANALYZE"]);
+    assert_eq!(command_tags(&ok(&mut session, "COMMIT")), ["COMMIT"]);
+    let stats = stat_rows(&conn, "s");
+    let index = stats
+        .iter()
+        .find(|row| row[1] == Value::build_text("s_k".to_owned()))
+        .unwrap();
+    assert_eq!(index[2], Value::build_text("10 2".to_owned()));
+    let refused = simple(&mut session, "BEGIN; VACUUM ANALYZE s");
+    assert_eq!(sqlstates(&refused), ["25001"]);
+    ok(&mut session, "ROLLBACK");
+    let missing = simple(&mut session, "ANALYZE nope");
+    assert_eq!(sqlstates(&missing), ["42P01"]);
+}

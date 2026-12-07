@@ -387,8 +387,15 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   acted on, as 19's do, so a key of a table referencing itself or a cycle among the list never refuses them. DROP TABLE
   of a table a key of a table outside its list references is refused `2BP01` (`reportDependentObjects`), CASCADE
   included: the analysis does not carry it, and the engine would delete the referencing rows where 19 drops the key.
-- VACUUM, with or without ANALYZE, checks its tables and the block and does nothing: the versioned storage reclaims its own
-  dead versions, and the planner keeps its own statistics. FULL, FREEZE, VERBOSE and VACUUM of every table refuse `0A000`.
+- VACUUM checks its tables and the block and leaves dead versions to the versioned storage, which reclaims its own.
+  ANALYZE (`ANALYZE t, u`, or every table with none named), alone or VACUUM's option, runs the engine's `ANALYZE` of
+  each table named once, which writes the `sqlite_stat1` rows (rows, and rows per key of each index) the engine's
+  planner picks indexes by. Its tag is ANALYZE alone and VACUUM as VACUUM's option (`CreateCommandTag`); ANALYZE runs in
+  a transaction block and a READ ONLY one (`ClassifyUtilityCommandAsReadOnly`), VACUUM refuses a block `25001`. FULL,
+  FREEZE, VERBOSE, a column list, a parenthesized option list (the grammar's action isn't ported) and a plain VACUUM of
+  every table refuse `0A000`. Checked by `t_pg_9_3_analyze_and_vacuum_analyze_lower_to_the_engines_analyze`
+  (`crates/pg-analysis/src/utility.rs`) and `analyze_and_vacuum_analyze_write_the_engines_statistics`
+  (`crates/amphora/tests/pg_olap_joins.rs`).
 - ALTER TABLE ADD PRIMARY KEY of one NOT NULL column is a unique index named as 19's, refused as 19's on a duplicate
   (`23505`), a second key (`42P16`), a missing table or column; a key or NOT NULL refuses a row with 19's SQLSTATE and text.
 - CREATE TABLE's `WITH`: a heap's 26 storage parameters checked by name, type and range as `reloptions.c` does, none of
@@ -439,14 +446,43 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
   aliased join and a join on the right of a join refuse `0A000`.
 - A LATERAL subquery is a SELECT of expressions alone, which the writer puts in its columns' place, as 19's planner does
   (`pull_up_simple_subquery`). One of more, and one under an outer join, refuse `0A000`.
-- `count(*)` and `count(any)` are the only aggregates. Their levels, places and nesting, GROUP BY and ORDER BY by position, name or
-  expression, and the columns neither grouped by nor of a table whose primary key is (`check_functional_grouping`) are parse_agg.c's
-  and parse_clause.c's. HAVING, DISTINCT, FILTER, ORDER BY in a call, window functions and grouping sets refuse `0A000`, and
-  ORDER BY comes with a LIMIT: section 3's grammar has no other form of it yet.
-- The engine runs them: its joins, its `count`, GROUP BY, ORDER BY (NULLS LAST as 19 has them) and LIMIT.
+- The aggregates are those the engine computes into a value of 19's result type that section 5 stores: `count(*)` and
+  `count(any)` (`int8`), `sum` of `int2` and `int4` (`int8`, as `int4_sum`: past `i32::MAX` without overflow), and `min` and
+  `max` of `int4`, `int8`, `text`, `oid`, `timestamp` and `timestamptz` (their argument's type), each with DISTINCT where it is
+  written (`aggdistinct`). Over no rows `count` is 0 and the rest NULL, as the engine's. `avg` and `sum` of `int8` are
+  `numeric`, of which the engine's dialect stores no value (`to_engine`/`from_engine`, `crates/engine/dialect/postgres.rs`),
+  so they refuse `0A000` rather than answer a rounded float; `min` and `max` of `bpchar` refuse too, as the stored value has
+  lost the padding 19's keeps. A call's arguments are analyzed before it, then its nesting of another aggregate and its
+  level and place (`42803`, parse_agg.c's), and only then its own `0A000`: `avg(sum(aid))` is `42803`, `sum(avg(aid))`
+  `0A000`. The select list is analyzed before WHERE, and GROUP BY and ORDER BY by position, name or expression and the
+  columns neither grouped by nor of a table whose primary key is (`check_functional_grouping`, parse_clause.c's and
+  parse_agg.c's) are checked after it, so a select list with an aggregate that refuses `0A000` refuses so first:
+  `SELECT aid, avg(aid)` and `SELECT avg(aid) ... WHERE avg(aid) > 1` are `0A000` where 19 raises `42803`. HAVING, FILTER,
+  ORDER BY in a call, window functions and grouping sets refuse `0A000`. Checked by
+  `t_pg_9_2_aggregates_lower_to_the_engines_with_19s_types` (`crates/pg-analysis/src/lower.rs`).
+- The engine runs them: its joins, its `count`, `sum`, `min` and `max` (DISTINCT among them), GROUP BY, ORDER BY (NULLS
+  LAST as 19 has them) and LIMIT.
+- `left op ANY (array)` and `left op ALL (array)` are `make_scalar_array_op`'s (parse_oper.c): the operator is resolved
+  against the array's element type, an untyped `$1` taking the array of the left side's type (`aid = ANY($1)` types `$1`
+  `int4[]`), and refused as 19 refuses it (`42809` for no array or no boolean). Of constants and parameters alone it is
+  computed once as `ExecEvalScalarArrayOp` computes it (a NULL array NULL, an empty one FALSE for ANY and TRUE for ALL
+  whatever the scalar, a NULL element NULL unless another decides). Over a column, with the array of constants and
+  parameters, the array is computed at Bind and the engine's own predicate gives the same values: `= ANY` an `IN` list
+  of its distinct non-NULL elements (a NULL element a NULL in the list) the planner seeks the key of for each, `<> ALL`
+  `NOT IN`, `<`/`<=` ANY and `>`/`>=` ALL one comparison with the largest element, `>`/`>=` ANY and `<`/`<=` ALL with the
+  smallest, `<> ANY` and `= ALL` that comparison of one distinct element or a NULL test of several, and a NULL element
+  `OR NULL` (ANY) or `AND NULL` (ALL). The left side is a table's own column, or one cast between `text` and `varchar`
+  (`vc = ANY($1)` is an `IN`): read with no error to raise, it may go unread where the array alone decides. An operator
+  the engine doesn't compare as 19 does, a left side that isn't such a column (a subquery's column among them: 19
+  computes its expression, and raises its errors, before it looks at the array), and an array over a column refuse
+  `0A000`. Checked by `t_pg_9_2_any_and_all_*` (`crates/pg-analysis/src/lower.rs`) and
+  `any_and_all_of_bound_arrays_answer_19s_truth_table_and_seek_the_key` (`crates/amphora/tests/pg_olap_joins.rs`).
 - An array (`crates/pg-analysis/src/array.rs`) is read and written in text and in binary as arrayfuncs.c does, and stored under section
-  5's key. Built: its element types are the unit's, but `char(n)`'s. Not built: a column of an array type, a cast from
-  one element type to another, `ARRAY[...]`, subscripts and the array operators.
+  5's key. Built: its element types are the unit's, but `char(n)`'s; `ARRAY[...]` of one dimension (`transformArrayExpr`:
+  its elements' common type, or cast to the element type of `ARRAY[...]::type[]`; none is `42P18`). Not built: a column of
+  an array type, a cast from one element type to another, a multidimensional `ARRAY[...]` (one with an `ARRAY[...]` or
+  any element of an array type but `int2vector` and `oidvector`, as `transformArrayExpr`'s `multidims`, parse_expr.c:2077)
+  and an `ARRAY[...]` over a column (`0A000`), subscripts and the array operators.
 - `current_schemas` is the session's search path, computed once; `array_position` is a function of the engine's dialect,
   its call named by its OID and its arguments' types (`pg_proc_3277_1003_19`), since its parameters are polymorphic
   (`enforce_generic_type_consistency`, the anycompatible family only).
