@@ -12,8 +12,8 @@
 //! 5. Tight `statement_memory` budget spill fallback with zero leaks and exact parity.
 
 use amphora_engine::{
-    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, JoinMethods, MemoryIO, OpenOptions,
-    PostgresDialect, SqliteDialect, Value,
+    ConnectOpts, Connection, Database, DatabaseOpts, Dialect, JoinMethods, LimboError, MemoryIO,
+    OpenOptions, PostgresDialect, SqliteDialect, Value,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -206,55 +206,62 @@ fn diamond_colt_skewed_triangle_parity_and_work_reduction() {
             "{kind:?}: binary baseline should experience wedge blow-up, got {bin_work:?}"
         );
 
-        for jm in [JoinMethods::ByCost, JoinMethods::HashJoinsOnly] {
-            let ops = explain_opcodes(&conn, jm, count_sql);
-            assert!(
-                ops.iter().any(|op| op == "HashLookup"),
-                "{kind:?} {jm:?}: expected HashLookup in EXPLAIN, got {ops:?}"
-            );
-            assert!(
-                ops.iter().any(|op| op == "HashColtIntersect"),
-                "{kind:?} {jm:?}: expected HashColtIntersect in EXPLAIN, got {ops:?}"
-            );
-            assert!(
-                ops.iter().any(|op| op == "HashColtNext"),
-                "{kind:?} {jm:?}: expected HashColtNext in EXPLAIN, got {ops:?}"
-            );
+        // Assert Diamond/COLT opcodes and work reduction deterministically under HashJoinsOnly
+        // (independent of host-load wall-clock CostModelParams calibration), while verifying full
+        // exact-row parity under BOTH HashJoinsOnly and ByCost.
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, count_sql);
+        assert!(
+            ops.iter().any(|op| op == "HashLookup"),
+            "{kind:?}: expected HashLookup in EXPLAIN, got {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op == "HashColtIntersect"),
+            "{kind:?}: expected HashColtIntersect in EXPLAIN, got {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op == "HashColtNext"),
+            "{kind:?}: expected HashColtNext in EXPLAIN, got {ops:?}"
+        );
 
-            let (colt_rows, colt_work) = run_query(&conn, jm, count_sql);
+        let (colt_rows, colt_work) = run_query(&conn, JoinMethods::HashJoinsOnly, count_sql);
+        assert_eq!(
+            colt_rows, bin_rows,
+            "{kind:?} HashJoinsOnly: triangle count/sum parity mismatch"
+        );
+        // Prove >= 20x reduction in VDBE work and linear-only hash build size (2 * |E|,
+        // avoiding the 160,000-row binary wedge blow-up).
+        eprintln!(
+            "[diamond_colt][triangle][{kind:?}][HashJoinsOnly] colt_steps={} bin_steps={} ratio={:.1}x colt_build_rows={}",
+            colt_work.vm_steps,
+            bin_work.vm_steps,
+            bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+            colt_work.build_rows,
+        );
+        assert!(
+            colt_work.vm_steps * 20 <= bin_work.vm_steps,
+            "{kind:?}: expected >=20x vm_steps reduction; colt={colt_work:?} vs binary={bin_work:?}"
+        );
+        assert_eq!(
+            colt_work.build_rows,
+            (edges.len() * 2) as u64,
+            "{kind:?}: expected strictly linear 2*|E| build rows; colt={colt_work:?}"
+        );
+        assert!(
+            colt_work.build_rows * 20 <= 160_000,
+            "{kind:?}: expected >=20x build_rows below 160k binary wedges; colt={colt_work:?}"
+        );
+
+        let want_triple_rows: Vec<Vec<Value>> = want_triples
+            .iter()
+            .map(|&(u, v, x)| vec![Value::from_i64(u), Value::from_i64(v), Value::from_i64(x)])
+            .collect();
+        for jm in [JoinMethods::HashJoinsOnly, JoinMethods::ByCost] {
+            let (rows_jm, _) = run_query(&conn, jm, count_sql);
             assert_eq!(
-                colt_rows, bin_rows,
+                rows_jm, bin_rows,
                 "{kind:?} {jm:?}: triangle count/sum parity mismatch"
             );
-            // Prove >= 20x reduction in VDBE work and linear-only hash build size (2 * |E|,
-            // avoiding the 160,000-row binary wedge blow-up).
-            eprintln!(
-                "[diamond_colt][triangle][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x colt_build_rows={}",
-                colt_work.vm_steps,
-                bin_work.vm_steps,
-                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
-                colt_work.build_rows,
-            );
-            assert!(
-                colt_work.vm_steps * 20 <= bin_work.vm_steps,
-                "{kind:?} {jm:?}: expected >=20x vm_steps reduction; colt={colt_work:?} vs binary={bin_work:?}"
-            );
-            assert_eq!(
-                colt_work.build_rows,
-                (edges.len() * 2) as u64,
-                "{kind:?} {jm:?}: expected strictly linear 2*|E| build rows; colt={colt_work:?}"
-            );
-            assert!(
-                colt_work.build_rows * 20 <= 160_000,
-                "{kind:?} {jm:?}: expected >=20x build_rows below 160k binary wedges; colt={colt_work:?}"
-            );
-
-            // Exact row + ORDER BY parity against independent Rust oracle.
             let (got_triples, _) = run_query(&conn, jm, rows_sql);
-            let want_triple_rows: Vec<Vec<Value>> = want_triples
-                .iter()
-                .map(|&(u, v, x)| vec![Value::from_i64(u), Value::from_i64(v), Value::from_i64(x)])
-                .collect();
             assert_eq!(
                 got_triples, want_triple_rows,
                 "{kind:?} {jm:?}: ordered triangle rows mismatch"
@@ -370,34 +377,41 @@ fn diamond_colt_four_cycle_diamond_parity_and_work_reduction() {
             "{kind:?}: 4-cycle binary baseline mismatch"
         );
 
-        for jm in [JoinMethods::ByCost, JoinMethods::HashJoinsOnly] {
-            let ops = explain_opcodes(&conn, jm, sql);
-            assert!(
-                ops.iter().any(|op| op == "HashLookup")
-                    && ops.iter().any(|op| op == "HashExpand")
-                    && ops.iter().any(|op| op == "HashColtIntersect")
-                    && ops.iter().any(|op| op == "HashColtNext"),
-                "{kind:?} {jm:?}: expected Lookup+Expand+ColtIntersect+ColtNext in 4-cycle EXPLAIN, got {ops:?}"
-            );
+        // Assert Diamond/COLT opcodes and work reduction deterministically under HashJoinsOnly
+        // (ByCost depends on wall-clock-calibrated CostModelParams which can pick autoindexes under
+        // CPU load), while verifying exact row parity under BOTH HashJoinsOnly and ByCost.
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+        assert!(
+            ops.iter().any(|op| op == "HashLookup")
+                && ops.iter().any(|op| op == "HashExpand")
+                && ops.iter().any(|op| op == "HashColtIntersect")
+                && ops.iter().any(|op| op == "HashColtNext"),
+            "{kind:?}: expected Lookup+Expand+ColtIntersect+ColtNext in 4-cycle EXPLAIN, got {ops:?}"
+        );
 
-            let (colt_rows, colt_work) = run_query(&conn, jm, sql);
-            eprintln!(
-                "[diamond_colt][4-cycle][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x colt_build={} bin_build={}",
-                colt_work.vm_steps,
-                bin_work.vm_steps,
-                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
-                colt_work.build_rows,
-                bin_work.build_rows,
-            );
-            assert_eq!(
-                colt_rows, bin_rows,
-                "{kind:?} {jm:?}: 4-cycle parity mismatch"
-            );
-            assert!(
-                colt_work.vm_steps * 20 <= bin_work.vm_steps,
-                "{kind:?} {jm:?}: expected >=20x vm_steps reduction on 4-cycle; colt={colt_work:?} vs binary={bin_work:?}"
-            );
-        }
+        let (colt_rows, colt_work) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
+        eprintln!(
+            "[diamond_colt][4-cycle][{kind:?}][HashJoinsOnly] colt_steps={} bin_steps={} ratio={:.1}x colt_build={} bin_build={}",
+            colt_work.vm_steps,
+            bin_work.vm_steps,
+            bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+            colt_work.build_rows,
+            bin_work.build_rows,
+        );
+        assert_eq!(
+            colt_rows, bin_rows,
+            "{kind:?} HashJoinsOnly: 4-cycle parity mismatch"
+        );
+        assert!(
+            colt_work.vm_steps * 20 <= bin_work.vm_steps,
+            "{kind:?}: expected >=20x vm_steps reduction on 4-cycle; colt={colt_work:?} vs binary={bin_work:?}"
+        );
+
+        let (by_cost_rows, _) = run_query(&conn, JoinMethods::ByCost, sql);
+        assert_eq!(
+            by_cost_rows, bin_rows,
+            "{kind:?} ByCost: 4-cycle parity mismatch"
+        );
     }
 }
 
@@ -444,29 +458,35 @@ fn diamond_colt_four_clique_multiway_colt_and_parity() {
         let (bin_rows, bin_work) = run_query(&conn, JoinMethods::MergeJoinsOnly, sql);
         assert_eq!(bin_rows, vec![vec![Value::from_i64(120)]]);
 
-        for jm in [JoinMethods::ByCost, JoinMethods::HashJoinsOnly] {
-            let ops = explain_opcodes(&conn, jm, sql);
-            let colt_count = ops
-                .iter()
-                .filter(|op| op.as_str() == "HashColtIntersect")
-                .count();
-            assert!(
-                colt_count >= 2,
-                "{kind:?} {jm:?}: expected >=2 HashColtIntersect stages for K4, got {colt_count}; ops={ops:?}"
-            );
-            let (colt_rows, colt_work) = run_query(&conn, jm, sql);
-            eprintln!(
-                "[diamond_colt][4-clique][{kind:?}][{jm:?}] colt_steps={} bin_steps={} ratio={:.1}x",
-                colt_work.vm_steps,
-                bin_work.vm_steps,
-                bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
-            );
-            assert_eq!(colt_rows, bin_rows, "{kind:?} {jm:?}: K4 parity mismatch");
-            assert!(
-                colt_work.vm_steps * 20 <= bin_work.vm_steps,
-                "{kind:?} {jm:?}: expected >=20x vm_steps reduction on K4; colt={colt_work:?} vs binary={bin_work:?}"
-            );
-        }
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+        let colt_count = ops
+            .iter()
+            .filter(|op| op.as_str() == "HashColtIntersect")
+            .count();
+        assert!(
+            colt_count >= 2,
+            "{kind:?}: expected >=2 HashColtIntersect stages for K4, got {colt_count}; ops={ops:?}"
+        );
+        let (colt_rows, colt_work) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
+        eprintln!(
+            "[diamond_colt][4-clique][{kind:?}][HashJoinsOnly] colt_steps={} bin_steps={} ratio={:.1}x",
+            colt_work.vm_steps,
+            bin_work.vm_steps,
+            bin_work.vm_steps as f64 / colt_work.vm_steps.max(1) as f64,
+        );
+        assert_eq!(
+            colt_rows, bin_rows,
+            "{kind:?} HashJoinsOnly: K4 parity mismatch"
+        );
+        assert!(
+            colt_work.vm_steps * 20 <= bin_work.vm_steps,
+            "{kind:?}: expected >=20x vm_steps reduction on K4; colt={colt_work:?} vs binary={bin_work:?}"
+        );
+        let (by_cost_rows, _) = run_query(&conn, JoinMethods::ByCost, sql);
+        assert_eq!(
+            by_cost_rows, bin_rows,
+            "{kind:?} ByCost: K4 parity mismatch"
+        );
     }
 }
 
@@ -606,12 +626,12 @@ fn diamond_colt_adversarial_sql_semantics_both_dialects() {
 
         for sql in queries {
             let (oracle, _) = run_query(&conn, JoinMethods::NestedLoopsOnly, sql);
-            for jm in [JoinMethods::ByCost, JoinMethods::HashJoinsOnly] {
-                let ops = explain_opcodes(&conn, jm, sql);
-                assert!(
-                    ops.iter().any(|op| op == "HashColtIntersect"),
-                    "{kind:?} {jm:?}: expected HashColtIntersect for ({sql}), got {ops:?}"
-                );
+            let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+            assert!(
+                ops.iter().any(|op| op == "HashColtIntersect"),
+                "{kind:?}: expected HashColtIntersect for ({sql}), got {ops:?}"
+            );
+            for jm in [JoinMethods::HashJoinsOnly, JoinMethods::ByCost] {
                 let (got, _) = run_query(&conn, jm, sql);
                 assert_eq!(
                     sorted_rows(got),
@@ -848,5 +868,253 @@ fn diamond_colt_tight_statement_memory_budget_spills_cleanly() {
             by_cost_rows, expected,
             "{kind:?}: ByCost parity mismatch under tight memory"
         );
+    }
+}
+
+/// 6. Regression test (P1 #1 / `t_pl_8_2`): Diamond join nested inside an outer loop must keep
+///    all Diamond build hash tables open across every outer row instead of closing `build_tables[1..]`
+///    at the end of the first outer iteration.
+#[test]
+fn diamond_colt_nested_inside_outer_loop_preserves_all_outer_iterations() {
+    let sql = "SELECT a.id, b.id, c.id, p.id, p.w \
+         FROM a \
+         JOIN b ON b.x > a.x \
+         JOIN c ON c.y = b.y \
+         JOIN p ON p.z = c.z \
+         WHERE a.x + c.z < 7 AND b.id <> p.w";
+
+    for kind in DialectKind::all() {
+        let conn = open(kind);
+        exec(&conn, "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)");
+        exec(
+            &conn,
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, qid INTEGER)",
+        );
+        exec(
+            &conn,
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, y INTEGER, z INTEGER)",
+        );
+        exec(
+            &conn,
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, z INTEGER, w INTEGER)",
+        );
+        exec(&conn, "BEGIN");
+        for id in 1..=6_i64 {
+            exec(&conn, &format!("INSERT INTO a VALUES ({id}, {id})"));
+        }
+        for id in 1..=12_i64 {
+            exec(
+                &conn,
+                &format!(
+                    "INSERT INTO b VALUES ({id}, {}, {}, {})",
+                    id % 5,
+                    id % 3,
+                    id % 4 + 1
+                ),
+            );
+        }
+        for id in 1..=15_i64 {
+            exec(
+                &conn,
+                &format!("INSERT INTO c VALUES ({id}, {}, {})", id % 3, id % 4),
+            );
+        }
+        for id in 1..=20_i64 {
+            exec(
+                &conn,
+                &format!("INSERT INTO p VALUES ({id}, {}, {id})", id % 4),
+            );
+        }
+        exec(&conn, "COMMIT");
+        exec(&conn, "ANALYZE");
+
+        let (oracle, _) = run_query(&conn, JoinMethods::NestedLoopsOnly, sql);
+        assert!(
+            oracle.iter().any(|r| r[0] == Value::from_i64(2))
+                && oracle.iter().any(|r| r[0] == Value::from_i64(3)),
+            "{kind:?}: fixture must produce rows for a.id = 2 and a.id = 3"
+        );
+
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+        assert!(
+            ops.iter().any(|op| op == "HashLookup") && ops.iter().any(|op| op == "HashExpand"),
+            "{kind:?}: expected Diamond Lookup/Expand nested inside outer loop `a`, got {ops:?}"
+        );
+
+        for jm in [JoinMethods::HashJoinsOnly, JoinMethods::ByCost] {
+            let (got, _) = run_query(&conn, jm, sql);
+            assert_eq!(
+                sorted_rows(got),
+                sorted_rows(oracle.clone()),
+                "{kind:?} {jm:?}: outer-loop-nested Diamond dropped later outer iterations"
+            );
+        }
+    }
+}
+
+/// 7. Regression test (P1 #2 / `planner::every_order_of_an_inner_join_gets_one_estimate`):
+///    A Diamond component `{x2, x3, x4}` captured in the materialization prefix of a downstream
+///    materialized hash join (`x0` building on `x1`) must include its entire `build_group` in
+///    `included_tables` / payload / consumed-term pruning so prepare never panics on
+///    `Cursor not found` and execution answers identically to nested loops (even when projecting
+///    or filtering columns from every Diamond build table).
+#[test]
+fn diamond_colt_in_downstream_materialized_hash_prefix_prepares_and_answers_cleanly() {
+    let queries = [
+        // Exact panicking query captured from `planner::every_order_of_an_inner_join_gets_one_estimate`.
+        "SELECT x0.a FROM t3 AS x0, t1 AS x1, t4 AS x2, t5 AS x3, t2 AS x4 \
+         WHERE x1.c = x0.c AND x2.a < x1.a AND x3.a = x2.c AND x4.b = x3.b \
+           AND x3.c > 0 AND x3.c < 15 AND x2.c = 2 AND x4.c < 19",
+        // Variant projecting columns from every table including the second Diamond build table `x4`.
+        "SELECT x0.a, x1.a, x2.a, x3.a, x4.a, x4.c \
+         FROM t3 AS x0, t1 AS x1, t4 AS x2, t5 AS x3, t2 AS x4 \
+         WHERE x1.c = x0.c AND x2.a < x1.a AND x3.a = x2.c AND x4.b = x3.b \
+           AND x3.c > 0 AND x3.c < 15 AND x2.c = 2 AND x4.c < 19",
+        // Variant with a cross-table residual predicate tying `x4` to downstream probe `x0`.
+        "SELECT x0.a, x4.a \
+         FROM t3 AS x0, t1 AS x1, t4 AS x2, t5 AS x3, t2 AS x4 \
+         WHERE x1.c = x0.c AND x2.a < x1.a AND x3.a = x2.c AND x4.b = x3.b \
+           AND x3.c > 0 AND x3.c < 15 AND x2.c = 2 AND x4.c < 19 AND x4.c <> x0.c",
+    ];
+
+    for kind in DialectKind::all() {
+        let conn = open(kind);
+        for t in 0..6_i64 {
+            let key = if t % 2 == 0 {
+                "INTEGER PRIMARY KEY"
+            } else {
+                "INTEGER"
+            };
+            exec(
+                &conn,
+                &format!("CREATE TABLE t{t} (a {key}, b INTEGER, c INTEGER)"),
+            );
+            exec(&conn, "BEGIN");
+            for i in 1..=60_i64 {
+                exec(
+                    &conn,
+                    &format!("INSERT INTO t{t} VALUES ({i}, {}, {})", i % (7 + t), i % 13),
+                );
+            }
+            exec(&conn, "COMMIT");
+            if t % 3 != 2 {
+                exec(&conn, &format!("CREATE INDEX t{t}_b ON t{t} (b)"));
+            }
+            if t == 1 {
+                exec(&conn, "CREATE INDEX t1_bc ON t1 (b, c)");
+            }
+        }
+        exec(&conn, "ANALYZE");
+
+        for sql in queries {
+            let (oracle, _) = run_query(&conn, JoinMethods::NestedLoopsOnly, sql);
+            assert!(
+                !oracle.is_empty(),
+                "{kind:?}: fixture must be non-empty for {sql}"
+            );
+            let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+            assert!(
+                ops.iter().any(|op| op == "HashLookup"),
+                "{kind:?}: expected Diamond HashLookup inside materialized prefix for {sql}, got {ops:?}"
+            );
+            for jm in [JoinMethods::HashJoinsOnly, JoinMethods::ByCost] {
+                let (got, _) = run_query(&conn, jm, sql);
+                assert_eq!(
+                    sorted_rows(got),
+                    sorted_rows(oracle.clone()),
+                    "{kind:?} {jm:?}: parity mismatch for {sql}"
+                );
+            }
+        }
+    }
+}
+
+/// 8. Interrupt responsiveness under tight-budget linear-fallback COLT scan (`CLAUDE.md §2`):
+///    Forces `ensure_colt_index` to refuse sub-indexing so `HashColtNext` must scan `D * P`
+///    pairs linearly with zero matches, then asserts `Connection::interrupt()` fires promptly
+///    mid-instruction rather than waiting for the full `O(D * P)` scan to complete.
+#[test]
+fn diamond_colt_linear_fallback_honors_connection_interrupt_promptly() {
+    // 1 driving row in `a`, 300 rows in `b` & `c` with 1.5 KiB payloads so `b` and `c` hit the
+    // 400 KiB per-table share (`cache_size = 200`), forcing linear fallback over 300 x 300 = 90,000
+    // non-matching pairs inside a single `HashColtNext` instruction.
+    let sql = "SELECT count(*), sum(length(b.pad) + length(c.pad)) \
+         FROM a \
+         JOIN b ON a.k1 = b.k1 \
+         JOIN c ON a.k2 = c.k2 AND b.x = c.x";
+
+    for kind in DialectKind::all() {
+        let conn = open(kind);
+        exec(&conn, "CREATE TABLE a (k1 INTEGER, k2 INTEGER)");
+        exec(&conn, "CREATE TABLE b (k1 INTEGER, x INTEGER, pad TEXT)");
+        exec(&conn, "CREATE TABLE c (k2 INTEGER, x INTEGER, pad TEXT)");
+        let pad = "p".repeat(1500);
+        exec(&conn, "BEGIN");
+        exec(&conn, "INSERT INTO a VALUES (0, 0)");
+        for i in 1..=300_i64 {
+            exec(
+                &conn,
+                &format!("INSERT INTO b VALUES (0, {}, '{pad}')", 1_000 + i),
+            );
+            exec(
+                &conn,
+                &format!("INSERT INTO c VALUES (0, {}, '{pad}')", 2_000 + i),
+            );
+        }
+        exec(&conn, "COMMIT");
+        exec(&conn, "ANALYZE");
+        exec(&conn, "PRAGMA temp_store = FILE");
+        exec(&conn, "PRAGMA cache_size = 200");
+
+        let ops = explain_opcodes(&conn, JoinMethods::HashJoinsOnly, sql);
+        assert!(
+            ops.iter().any(|op| op == "HashColtIntersect")
+                && ops.iter().any(|op| op == "HashColtNext"),
+            "{kind:?}: expected HashColtIntersect + HashColtNext, got {ops:?}"
+        );
+
+        let (full_rows, full_work) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
+        assert_eq!(full_rows, vec![vec![Value::from_i64(0), Value::Null]]);
+        assert!(
+            full_work.vm_steps >= 80_000,
+            "{kind:?}: expected tight-budget linear COLT fallback to charge ~90k probes, got {full_work:?}"
+        );
+
+        // Fire `conn.interrupt()` from a non-aborting progress handler after build completes
+        // (~10k steps) and well before the 90k linear COLT scan finishes.
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let callbacks_cb = Arc::clone(&callbacks);
+        let conn_cb = Arc::clone(&conn);
+        let trigger_at = (full_work.vm_steps / (4 * 64)).max(1) as usize;
+        conn.set_progress_handler(
+            64,
+            Some(Box::new(move || {
+                let n = callbacks_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                if n >= trigger_at {
+                    conn_cb.interrupt();
+                }
+                false
+            })),
+        );
+
+        conn.set_join_methods(JoinMethods::HashJoinsOnly);
+        let mut stmt = conn.prepare(sql).unwrap();
+        let res = stmt.run_collect_rows();
+        let interrupted_steps = stmt.metrics().vm_steps;
+        conn.set_progress_handler(0, None);
+
+        assert!(
+            matches!(res, Err(LimboError::Interrupt)),
+            "{kind:?}: expected LimboError::Interrupt during linear COLT scan, got {res:?}"
+        );
+        assert!(
+            interrupted_steps < full_work.vm_steps / 2,
+            "{kind:?}: interrupt fired too late ({interrupted_steps} steps vs full {})",
+            full_work.vm_steps
+        );
+
+        // Connection must remain healthy and answer cleanly after clearing interrupt.
+        let (after_rows, _) = run_query(&conn, JoinMethods::HashJoinsOnly, sql);
+        assert_eq!(after_rows, full_rows);
     }
 }

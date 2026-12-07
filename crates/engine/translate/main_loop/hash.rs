@@ -1853,16 +1853,7 @@ impl GraceHashLoop {
         hash_ctx: &HashCtx,
         probe_cursor_id: CursorID,
     ) -> Result<()> {
-        if let Some(diamond) = hash_join_op.diamond_plan.as_deref() {
-            if !program.is_nested() {
-                for bt in diamond.build_tables.iter().skip(1) {
-                    let hash_table_id: usize = bt.table_id.into();
-                    if !program.should_keep_hash_table_open(hash_table_id) {
-                        program.emit_insn(Insn::HashClose { hash_table_id });
-                        program.clear_hash_build_signature(hash_table_id);
-                    }
-                }
-            }
+        if hash_join_op.diamond_plan.is_some() {
             return Ok(());
         }
         // Need grace_flag_reg + probe_rowid_reg for grace processing

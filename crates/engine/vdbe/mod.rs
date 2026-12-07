@@ -2303,6 +2303,13 @@ impl ProgramState {
         self.check_countdown = self.check_countdown.saturating_sub(steps).max(1);
     }
 
+    /// Remaining probe budget before the VDBE dispatch loop runs `periodic_checks`
+    /// (derived from `MAX_CHECK_INTERVAL` / `progress_ops`, zero picked constants).
+    #[inline]
+    pub(crate) const fn remaining_check_budget(&self) -> u64 {
+        self.check_countdown
+    }
+
     pub(crate) fn reset_stmt_status(&mut self, counter: crate::statement::StatementStatusCounter) {
         match counter {
             crate::statement::StatementStatusCounter::FullscanStep => {

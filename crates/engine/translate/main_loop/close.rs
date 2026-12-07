@@ -266,6 +266,17 @@ impl CloseLoop {
                         });
                         program.clear_hash_build_signature(hash_table_reg);
                     }
+                    if let Some(diamond) = hash_join_op.diamond_plan.as_deref() {
+                        for bt in diamond.build_tables.iter().skip(1) {
+                            let bt_id: usize = bt.table_id.into();
+                            if !program.should_keep_hash_table_open(bt_id) {
+                                program.emit_insn(Insn::HashClose {
+                                    hash_table_id: bt_id,
+                                });
+                                program.clear_hash_build_signature(bt_id);
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -48,8 +48,8 @@ use crate::vdbe::affinity::{
 };
 use crate::vdbe::group_table;
 use crate::vdbe::hash_table::{
-    colt_init_iter, colt_step_iter, table_share, HashEntry, HashInsertResult, HashTable,
-    HashTableConfig, PendingHashInsert,
+    colt_init_iter, colt_step_iter, table_share, ColtStepOutcome, HashEntry, HashInsertResult,
+    HashTable, HashTableConfig, PendingHashInsert,
 };
 use crate::vdbe::insn::InsertFlags;
 use crate::vdbe::metrics::HashJoinMetrics;
@@ -22098,42 +22098,54 @@ pub fn op_hash_colt_next(
         return Ok(InsnFunctionStepResult::Step);
     };
 
-    let step_res = colt_step_iter(&state.hash_tables, &mut iter);
+    let probe_budget = state.remaining_check_budget().max(1);
+    let step_res = colt_step_iter(&state.hash_tables, &mut iter, probe_budget);
     match step_res {
-        Ok(Some(matches)) => {
-            for m in &matches {
+        Ok(ColtStepOutcome::Matched { probes_used }) => {
+            let extra_steps = probes_used.saturating_sub(1);
+            if extra_steps > 0 {
+                state.charge_batched_vm_steps(extra_steps);
+            }
+            let mut write_err: Option<LimboError> = None;
+            for m in iter.current_match_entries() {
                 let Some(out) = data.outputs.get(m.member_pos) else {
-                    if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
-                        leader.set_colt_iter(iter);
-                    }
-                    return Err(LimboError::InternalError(
+                    write_err = Some(LimboError::InternalError(
                         "HashColtNext output slot out of range".to_string(),
-                    )
-                    .into());
+                    ));
+                    break;
                 };
                 let Some(entry) = state
                     .hash_tables
                     .get(&m.hash_table_id)
                     .and_then(|ht| ht.get_entry_by_handle(m.handle, m.entry_idx))
                 else {
-                    if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
-                        leader.set_colt_iter(iter);
-                    }
-                    return Err(LimboError::InternalError(
+                    write_err = Some(LimboError::InternalError(
                         "HashColtNext matched entry missing".to_string(),
-                    )
-                    .into());
+                    ));
+                    break;
                 };
-                let dest = state.registers.get_mut(out.dest_reg).ok_or_else(|| {
-                    LimboError::InternalError("HashColtNext dest register out of range".to_string())
-                })?;
+                let Some(dest) = state.registers.get_mut(out.dest_reg) else {
+                    write_err = Some(LimboError::InternalError(
+                        "HashColtNext dest register out of range".to_string(),
+                    ));
+                    break;
+                };
                 dest.set_int(entry.rowid);
-                write_hash_payload_checked(
+                if let Err(err) = write_hash_payload_checked(
                     &mut state.registers,
                     entry,
                     out.payload_dest_reg,
                     out.num_payload,
-                )?;
+                ) {
+                    write_err = Some(err);
+                    break;
+                }
+            }
+            if let Some(err) = write_err {
+                if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                    leader.set_colt_iter(iter);
+                }
+                return Err(err.into());
             }
             if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
                 leader.record_colt_row_yielded();
@@ -22143,7 +22155,23 @@ pub fn op_hash_colt_next(
             state.pc = next_pc(state)?;
             Ok(InsnFunctionStepResult::Step)
         }
-        Ok(None) => {
+        Ok(ColtStepOutcome::Yield { probes_used }) => {
+            let extra_steps = probes_used.saturating_sub(1);
+            if extra_steps > 0 {
+                state.charge_batched_vm_steps(extra_steps);
+            }
+            if let Some(leader) = state.hash_tables.get_mut(&data.leader_hash_table_id) {
+                leader.set_colt_iter(iter);
+            }
+            // Leave `state.pc` on `HashColtNext` so the VDBE dispatch loop runs `periodic_checks`
+            // (Connection::interrupt, query deadline, progress handler) before resuming.
+            Ok(InsnFunctionStepResult::Step)
+        }
+        Ok(ColtStepOutcome::Exhausted { probes_used }) => {
+            let extra_steps = probes_used.saturating_sub(1);
+            if extra_steps > 0 {
+                state.charge_batched_vm_steps(extra_steps);
+            }
             state.pc = data.target_pc.as_offset_int();
             Ok(InsnFunctionStepResult::Step)
         }

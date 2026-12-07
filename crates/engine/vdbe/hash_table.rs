@@ -770,6 +770,19 @@ struct ColtPeerState {
     mode: ColtPeerCursorMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColtIterPhase {
+    SeekingDriver,
+    MatchingPeers {
+        peer_pos: usize,
+        resume_cursor: usize,
+        resume_indexed: bool,
+    },
+    AdvancingGroup {
+        peer_pos: usize,
+    },
+}
+
 /// Iterative, zero-recursion multi-way Lazy `COLT` intersection iterator stored on the
 /// leader `HashTable` (`members[0]`) between `HashColtIntersect` and `HashColtNext`.
 #[derive(Debug, Clone)]
@@ -783,8 +796,35 @@ pub struct ColtIntersectionIter {
     current_key: Value,
     current_key_hash: u64,
     collation: CollationSeq,
-    has_active_group: bool,
+    phase: ColtIterPhase,
     peers: Vec<ColtPeerState>,
+}
+
+/// Outcome of one bounded [`colt_step_iter`] invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColtStepOutcome {
+    Matched { probes_used: u64 },
+    Yield { probes_used: u64 },
+    Exhausted { probes_used: u64 },
+}
+
+impl ColtIntersectionIter {
+    /// Iterate the currently matched tuple entries (`driver` followed by each peer) with zero
+    /// heap allocation and zero intermediate buffer copies.
+    pub(crate) fn current_match_entries(&self) -> impl Iterator<Item = ColtMatchEntry> + '_ {
+        std::iter::once(ColtMatchEntry {
+            member_pos: self.driver_member_pos,
+            hash_table_id: self.driver_hash_table_id,
+            handle: self.driver_handle,
+            entry_idx: self.driver_current_idx,
+        })
+        .chain(self.peers.iter().map(|peer| ColtMatchEntry {
+            member_pos: peer.member_pos,
+            hash_table_id: peer.hash_table_id,
+            handle: peer.handle,
+            entry_idx: peer.matched_entry_idx,
+        }))
+    }
 }
 
 /// One matched table entry yielded by [`colt_step_iter`].
@@ -4506,27 +4546,69 @@ pub(crate) fn colt_init_iter(
             current_key: Value::Null,
             current_key_hash: 0,
             collation,
-            has_active_group: false,
+            phase: ColtIterPhase::SeekingDriver,
             peers,
         },
     )))
 }
 
-fn find_peer_match_indexed(
+enum PeerSearchOutcome {
+    Matched {
+        entry_idx: usize,
+        next_cursor: usize,
+    },
+    Paused {
+        resume_cursor: usize,
+    },
+    Exhausted,
+}
+
+enum PeerInitOutcome {
+    Matched,
+    Paused {
+        resume_cursor: usize,
+        is_indexed: bool,
+    },
+    Exhausted,
+}
+
+enum PeerAdvanceOutcome {
+    Matched,
+    Paused,
+    Exhausted,
+}
+
+struct PeerProbeCtx<'a> {
+    probe_val: ValueRef<'a>,
+    probe_hash: u64,
+    collation: CollationSeq,
+    remaining_budget: &'a mut u64,
+    probes_used: &'a mut u64,
+}
+
+fn find_peer_match_indexed_bounded(
     ht: &HashTable,
     bucket: &HashBucket,
     handle: LookupHandle,
     sub_idx: &ColtSubIndex,
     mut slot_plus_one: u32,
-    probe_val: ValueRef,
-    probe_hash: u64,
-) -> Option<(usize, u32)> {
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerSearchOutcome {
     while slot_plus_one != 0 {
-        let node_idx = usize::try_from(slot_plus_one)
+        if *ctx.remaining_budget == 0 {
+            let resume_cursor = usize::try_from(slot_plus_one).unwrap_or(0);
+            return PeerSearchOutcome::Paused { resume_cursor };
+        }
+        *ctx.remaining_budget = ctx.remaining_budget.saturating_sub(1);
+        *ctx.probes_used = ctx.probes_used.saturating_add(1);
+        let Some(node_idx) = usize::try_from(slot_plus_one)
             .ok()
-            .and_then(|v| v.checked_sub(1))?;
+            .and_then(|v| v.checked_sub(1))
+        else {
+            return PeerSearchOutcome::Exhausted;
+        };
         let next_slot = sub_idx.sub_next.get(node_idx).copied().unwrap_or(0);
-        if sub_idx.sub_hashes.get(node_idx).copied() == Some(probe_hash) {
+        if sub_idx.sub_hashes.get(node_idx).copied() == Some(ctx.probe_hash) {
             if let Some(entry_idx) = sub_idx
                 .sub_entry_idxs
                 .get(node_idx)
@@ -4535,8 +4617,12 @@ fn find_peer_match_indexed(
                 if let Some(entry) = bucket.entries.get(entry_idx) {
                     if ht.entry_matches_active_key(bucket, handle, entry) {
                         if let Some(val) = entry.payload_values.get(sub_idx.payload_col_idx) {
-                            if values_equal(val.as_ref(), probe_val, sub_idx.collation) {
-                                return Some((entry_idx, next_slot));
+                            if values_equal(val.as_ref(), ctx.probe_val, sub_idx.collation) {
+                                let next_cursor = usize::try_from(next_slot).unwrap_or(0);
+                                return PeerSearchOutcome::Matched {
+                                    entry_idx,
+                                    next_cursor,
+                                };
                             }
                         }
                     }
@@ -4545,103 +4631,125 @@ fn find_peer_match_indexed(
         }
         slot_plus_one = next_slot;
     }
-    None
+    PeerSearchOutcome::Exhausted
 }
 
-fn find_peer_match_linear(
+fn find_peer_match_linear_bounded(
     ht: &HashTable,
     bucket: &HashBucket,
     handle: LookupHandle,
     payload_col_idx: usize,
     start_idx: usize,
-    probe_val: ValueRef,
-    collation: CollationSeq,
-) -> Option<(usize, usize)> {
-    let slice = bucket.entries.get(start_idx..)?;
-    for (rel, entry) in slice.iter().enumerate() {
-        if !ht.entry_matches_active_key(bucket, handle, entry) {
-            continue;
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerSearchOutcome {
+    let mut entry_idx = start_idx;
+    while let Some(entry) = bucket.entries.get(entry_idx) {
+        if *ctx.remaining_budget == 0 {
+            return PeerSearchOutcome::Paused {
+                resume_cursor: entry_idx,
+            };
         }
-        if let Some(val) = entry.payload_values.get(payload_col_idx) {
-            if values_equal(val.as_ref(), probe_val, collation) {
-                let entry_idx = start_idx.checked_add(rel)?;
-                let next_idx = entry_idx.checked_add(1)?;
-                return Some((entry_idx, next_idx));
+        *ctx.remaining_budget = ctx.remaining_budget.saturating_sub(1);
+        *ctx.probes_used = ctx.probes_used.saturating_add(1);
+        let Some(next_idx) = entry_idx.checked_add(1) else {
+            return PeerSearchOutcome::Exhausted;
+        };
+        if ht.entry_matches_active_key(bucket, handle, entry) {
+            if let Some(val) = entry.payload_values.get(payload_col_idx) {
+                if values_equal(val.as_ref(), ctx.probe_val, ctx.collation) {
+                    return PeerSearchOutcome::Matched {
+                        entry_idx,
+                        next_cursor: next_idx,
+                    };
+                }
             }
         }
+        entry_idx = next_idx;
     }
-    None
+    PeerSearchOutcome::Exhausted
 }
 
-fn init_peer_for_key(
+fn init_peer_for_key_bounded(
     peer: &mut ColtPeerState,
     ht: &HashTable,
-    probe_val: ValueRef,
-    probe_hash: u64,
-    collation: CollationSeq,
-) -> bool {
+    resume_cursor: usize,
+    resume_indexed: bool,
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerInitOutcome {
     let Some(bucket) = ht.bucket_by_handle(peer.handle) else {
-        return false;
+        return PeerInitOutcome::Exhausted;
     };
     if let Some(sub_pos) = peer.sub_index_pos {
         let Some(sub_idx) = bucket.colt_index_at(sub_pos) else {
-            return false;
+            return PeerInitOutcome::Exhausted;
         };
         if sub_idx.sub_buckets.is_empty() {
-            return false;
+            return PeerInitOutcome::Exhausted;
         }
-        let slot = HashTable::bucket_of(probe_hash, sub_idx.sub_buckets.len());
-        let head = sub_idx.sub_buckets.get(slot).copied().unwrap_or(0);
-        let Some((entry_idx, next_slot)) = find_peer_match_indexed(
-            ht,
-            bucket,
-            peer.handle,
-            sub_idx,
-            head,
-            probe_val,
-            probe_hash,
-        ) else {
-            return false;
+        let head = if resume_indexed {
+            u32::try_from(resume_cursor).unwrap_or(0)
+        } else {
+            let slot = HashTable::bucket_of(ctx.probe_hash, sub_idx.sub_buckets.len());
+            sub_idx.sub_buckets.get(slot).copied().unwrap_or(0)
         };
-        peer.matched_entry_idx = entry_idx;
-        peer.mode = ColtPeerCursorMode::Indexed {
-            sub_index_pos: sub_pos,
-            first_matched_entry_idx: entry_idx,
-            first_next_slot: next_slot,
-            next_slot,
-        };
-        true
+        match find_peer_match_indexed_bounded(ht, bucket, peer.handle, sub_idx, head, ctx) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                let next_slot = u32::try_from(next_cursor).unwrap_or(0);
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Indexed {
+                    sub_index_pos: sub_pos,
+                    first_matched_entry_idx: entry_idx,
+                    first_next_slot: next_slot,
+                    next_slot,
+                };
+                PeerInitOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => PeerInitOutcome::Paused {
+                resume_cursor,
+                is_indexed: true,
+            },
+            PeerSearchOutcome::Exhausted => PeerInitOutcome::Exhausted,
+        }
     } else {
-        let Some((entry_idx, next_idx)) = find_peer_match_linear(
+        match find_peer_match_linear_bounded(
             ht,
             bucket,
             peer.handle,
             peer.payload_col_idx,
-            0,
-            probe_val,
-            collation,
-        ) else {
-            return false;
-        };
-        peer.matched_entry_idx = entry_idx;
-        peer.mode = ColtPeerCursorMode::Linear {
-            first_matched_entry_idx: entry_idx,
-            first_next_entry_idx: next_idx,
-            next_entry_idx: next_idx,
-        };
-        true
+            resume_cursor,
+            ctx,
+        ) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx: entry_idx,
+                    first_next_entry_idx: next_cursor,
+                    next_entry_idx: next_cursor,
+                };
+                PeerInitOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => PeerInitOutcome::Paused {
+                resume_cursor,
+                is_indexed: false,
+            },
+            PeerSearchOutcome::Exhausted => PeerInitOutcome::Exhausted,
+        }
     }
 }
 
-fn advance_peer_for_key(
+fn advance_peer_for_key_bounded(
     peer: &mut ColtPeerState,
     ht: &HashTable,
-    probe_val: ValueRef,
-    probe_hash: u64,
-    collation: CollationSeq,
-) -> bool {
+    ctx: &mut PeerProbeCtx<'_>,
+) -> PeerAdvanceOutcome {
     let Some(bucket) = ht.bucket_by_handle(peer.handle) else {
-        return false;
+        return PeerAdvanceOutcome::Exhausted;
     };
     match peer.mode {
         ColtPeerCursorMode::Indexed {
@@ -4651,52 +4759,69 @@ fn advance_peer_for_key(
             next_slot,
         } => {
             let Some(sub_idx) = bucket.colt_index_at(sub_index_pos) else {
-                return false;
+                return PeerAdvanceOutcome::Exhausted;
             };
-            let Some((entry_idx, new_next_slot)) = find_peer_match_indexed(
-                ht,
-                bucket,
-                peer.handle,
-                sub_idx,
-                next_slot,
-                probe_val,
-                probe_hash,
-            ) else {
-                return false;
-            };
-            peer.matched_entry_idx = entry_idx;
-            peer.mode = ColtPeerCursorMode::Indexed {
-                sub_index_pos,
-                first_matched_entry_idx,
-                first_next_slot,
-                next_slot: new_next_slot,
-            };
-            true
+            match find_peer_match_indexed_bounded(ht, bucket, peer.handle, sub_idx, next_slot, ctx)
+            {
+                PeerSearchOutcome::Matched {
+                    entry_idx,
+                    next_cursor,
+                } => {
+                    peer.matched_entry_idx = entry_idx;
+                    peer.mode = ColtPeerCursorMode::Indexed {
+                        sub_index_pos,
+                        first_matched_entry_idx,
+                        first_next_slot,
+                        next_slot: u32::try_from(next_cursor).unwrap_or(0),
+                    };
+                    PeerAdvanceOutcome::Matched
+                }
+                PeerSearchOutcome::Paused { resume_cursor } => {
+                    peer.mode = ColtPeerCursorMode::Indexed {
+                        sub_index_pos,
+                        first_matched_entry_idx,
+                        first_next_slot,
+                        next_slot: u32::try_from(resume_cursor).unwrap_or(0),
+                    };
+                    PeerAdvanceOutcome::Paused
+                }
+                PeerSearchOutcome::Exhausted => PeerAdvanceOutcome::Exhausted,
+            }
         }
         ColtPeerCursorMode::Linear {
             first_matched_entry_idx,
             first_next_entry_idx,
             next_entry_idx,
-        } => {
-            let Some((entry_idx, new_next_idx)) = find_peer_match_linear(
-                ht,
-                bucket,
-                peer.handle,
-                peer.payload_col_idx,
-                next_entry_idx,
-                probe_val,
-                collation,
-            ) else {
-                return false;
-            };
-            peer.matched_entry_idx = entry_idx;
-            peer.mode = ColtPeerCursorMode::Linear {
-                first_matched_entry_idx,
-                first_next_entry_idx,
-                next_entry_idx: new_next_idx,
-            };
-            true
-        }
+        } => match find_peer_match_linear_bounded(
+            ht,
+            bucket,
+            peer.handle,
+            peer.payload_col_idx,
+            next_entry_idx,
+            ctx,
+        ) {
+            PeerSearchOutcome::Matched {
+                entry_idx,
+                next_cursor,
+            } => {
+                peer.matched_entry_idx = entry_idx;
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx,
+                    first_next_entry_idx,
+                    next_entry_idx: next_cursor,
+                };
+                PeerAdvanceOutcome::Matched
+            }
+            PeerSearchOutcome::Paused { resume_cursor } => {
+                peer.mode = ColtPeerCursorMode::Linear {
+                    first_matched_entry_idx,
+                    first_next_entry_idx,
+                    next_entry_idx: resume_cursor,
+                };
+                PeerAdvanceOutcome::Paused
+            }
+            PeerSearchOutcome::Exhausted => PeerAdvanceOutcome::Exhausted,
+        },
     }
 }
 
@@ -4731,108 +4856,171 @@ fn reset_peer_to_first(peer: &mut ColtPeerState) {
     }
 }
 
-fn collect_colt_match_tuple(iter: &ColtIntersectionIter) -> SmallVec<[ColtMatchEntry; 4]> {
-    let mut out: SmallVec<[ColtMatchEntry; 4]> =
-        SmallVec::with_capacity(iter.peers.len().saturating_add(1));
-    out.push(ColtMatchEntry {
-        member_pos: iter.driver_member_pos,
-        hash_table_id: iter.driver_hash_table_id,
-        handle: iter.driver_handle,
-        entry_idx: iter.driver_current_idx,
-    });
-    for peer in &iter.peers {
-        out.push(ColtMatchEntry {
-            member_pos: peer.member_pos,
-            hash_table_id: peer.hash_table_id,
-            handle: peer.handle,
-            entry_idx: peer.matched_entry_idx,
-        });
-    }
-    out
-}
-
-/// Advance a multi-way Lazy `COLT` intersection iterator by one output tuple, preserving
-/// exact multiset multiplicity with zero per-step heap allocations and zero recursion.
+/// Advance a multi-way Lazy `COLT` intersection iterator by at most one output tuple within
+/// `probe_budget` entry probes, preserving exact multiset multiplicity with zero per-step heap
+/// allocations and zero recursion. Yields resumable state on budget exhaustion so the VDBE loop
+/// checks `Connection::interrupt()`, deadlines, and progress handlers (`CLAUDE.md §2`).
 pub(crate) fn colt_step_iter(
     tables: &crate::vdbe::id_map::IdMap<HashTable>,
     iter: &mut ColtIntersectionIter,
-) -> Result<Option<SmallVec<[ColtMatchEntry; 4]>>> {
-    if iter.has_active_group {
-        let mut advanced_pos: Option<usize> = None;
-        for pos in (0..iter.peers.len()).rev() {
-            let Some(peer) = iter.peers.get_mut(pos) else {
-                break;
-            };
-            let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
-                return Ok(None);
-            };
-            if advance_peer_for_key(
-                peer,
-                peer_ht,
-                iter.current_key.as_ref(),
-                iter.current_key_hash,
-                iter.collation,
-            ) {
-                advanced_pos = Some(pos);
-                break;
-            }
-        }
-        if let Some(pos) = advanced_pos {
-            if let Some(tail) = iter.peers.get_mut(pos.saturating_add(1)..) {
-                for inner_peer in tail {
-                    reset_peer_to_first(inner_peer);
+    probe_budget: u64,
+) -> Result<ColtStepOutcome> {
+    let mut remaining_budget = probe_budget.max(1);
+    let mut probes_used: u64 = 0;
+
+    loop {
+        match iter.phase {
+            ColtIterPhase::AdvancingGroup { peer_pos } => {
+                let Some(peer) = iter.peers.get_mut(peer_pos) else {
+                    iter.phase = ColtIterPhase::SeekingDriver;
+                    continue;
+                };
+                let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut ctx = PeerProbeCtx {
+                    probe_val: iter.current_key.as_ref(),
+                    probe_hash: iter.current_key_hash,
+                    collation: iter.collation,
+                    remaining_budget: &mut remaining_budget,
+                    probes_used: &mut probes_used,
+                };
+                match advance_peer_for_key_bounded(peer, peer_ht, &mut ctx) {
+                    PeerAdvanceOutcome::Matched => {
+                        if let Some(tail) = iter.peers.get_mut(peer_pos.saturating_add(1)..) {
+                            for inner_peer in tail {
+                                reset_peer_to_first(inner_peer);
+                            }
+                        }
+                        iter.phase = ColtIterPhase::AdvancingGroup {
+                            peer_pos: iter.peers.len().saturating_sub(1),
+                        };
+                        return Ok(ColtStepOutcome::Matched { probes_used });
+                    }
+                    PeerAdvanceOutcome::Paused => {
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    PeerAdvanceOutcome::Exhausted => {
+                        if let Some(prev_pos) = peer_pos.checked_sub(1) {
+                            iter.phase = ColtIterPhase::AdvancingGroup { peer_pos: prev_pos };
+                        } else {
+                            iter.phase = ColtIterPhase::SeekingDriver;
+                        }
+                    }
                 }
             }
-            return Ok(Some(collect_colt_match_tuple(iter)));
-        }
-        iter.has_active_group = false;
-    }
-
-    let Some(driver_ht) = tables.get(&iter.driver_hash_table_id) else {
-        return Ok(None);
-    };
-    let Some(driver_bucket) = driver_ht.bucket_by_handle(iter.driver_handle) else {
-        return Ok(None);
-    };
-
-    while iter.driver_next_idx < driver_bucket.entries.len() {
-        let idx = iter.driver_next_idx;
-        iter.driver_next_idx = idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-        let Some(entry) = driver_bucket.entries.get(idx) else {
-            break;
-        };
-        if !driver_ht.entry_matches_active_key(driver_bucket, iter.driver_handle, entry) {
-            continue;
-        }
-        let Some(val) = entry.payload_values.get(iter.driver_payload_col_idx) else {
-            continue;
-        };
-        if matches!(val, Value::Null) {
-            continue;
-        }
-        let val_ref = val.as_ref();
-        let sub_hash = hash_single_colt_value(&val_ref, iter.collation);
-
-        let mut all_matched = true;
-        for peer in &mut iter.peers {
-            let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
-                return Ok(None);
-            };
-            if !init_peer_for_key(peer, peer_ht, val_ref, sub_hash, iter.collation) {
-                all_matched = false;
-                break;
+            ColtIterPhase::SeekingDriver => {
+                let Some(driver_ht) = tables.get(&iter.driver_hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_bucket) = driver_ht.bucket_by_handle(iter.driver_handle) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut found_driver = false;
+                while let Some(entry) = driver_bucket.entries.get(iter.driver_next_idx) {
+                    if remaining_budget == 0 {
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(1);
+                    probes_used = probes_used.saturating_add(1);
+                    let idx = iter.driver_next_idx;
+                    iter.driver_next_idx = idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    if !driver_ht.entry_matches_active_key(driver_bucket, iter.driver_handle, entry)
+                    {
+                        continue;
+                    }
+                    let Some(val) = entry.payload_values.get(iter.driver_payload_col_idx) else {
+                        continue;
+                    };
+                    if matches!(val, Value::Null) {
+                        continue;
+                    }
+                    iter.driver_current_idx = idx;
+                    iter.current_key_hash = hash_single_colt_value(&val.as_ref(), iter.collation);
+                    iter.phase = ColtIterPhase::MatchingPeers {
+                        peer_pos: 0,
+                        resume_cursor: 0,
+                        resume_indexed: false,
+                    };
+                    found_driver = true;
+                    break;
+                }
+                if !found_driver {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                }
+            }
+            ColtIterPhase::MatchingPeers {
+                peer_pos,
+                resume_cursor,
+                resume_indexed,
+            } => {
+                let Some(driver_ht) = tables.get(&iter.driver_hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_bucket) = driver_ht.bucket_by_handle(iter.driver_handle) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(driver_val) = driver_bucket
+                    .entries
+                    .get(iter.driver_current_idx)
+                    .and_then(|e| e.payload_values.get(iter.driver_payload_col_idx))
+                else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(peer) = iter.peers.get_mut(peer_pos) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let Some(peer_ht) = tables.get(&peer.hash_table_id) else {
+                    return Ok(ColtStepOutcome::Exhausted { probes_used });
+                };
+                let mut ctx = PeerProbeCtx {
+                    probe_val: driver_val.as_ref(),
+                    probe_hash: iter.current_key_hash,
+                    collation: iter.collation,
+                    remaining_budget: &mut remaining_budget,
+                    probes_used: &mut probes_used,
+                };
+                match init_peer_for_key_bounded(
+                    peer,
+                    peer_ht,
+                    resume_cursor,
+                    resume_indexed,
+                    &mut ctx,
+                ) {
+                    PeerInitOutcome::Matched => {
+                        let next_pos =
+                            peer_pos.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        if next_pos == iter.peers.len() {
+                            iter.current_key.try_clone_from(driver_val)?;
+                            iter.phase = ColtIterPhase::AdvancingGroup {
+                                peer_pos: iter.peers.len().saturating_sub(1),
+                            };
+                            return Ok(ColtStepOutcome::Matched { probes_used });
+                        }
+                        iter.phase = ColtIterPhase::MatchingPeers {
+                            peer_pos: next_pos,
+                            resume_cursor: 0,
+                            resume_indexed: false,
+                        };
+                    }
+                    PeerInitOutcome::Paused {
+                        resume_cursor,
+                        is_indexed,
+                    } => {
+                        iter.phase = ColtIterPhase::MatchingPeers {
+                            peer_pos,
+                            resume_cursor,
+                            resume_indexed: is_indexed,
+                        };
+                        return Ok(ColtStepOutcome::Yield { probes_used });
+                    }
+                    PeerInitOutcome::Exhausted => {
+                        iter.phase = ColtIterPhase::SeekingDriver;
+                    }
+                }
             }
         }
-        if all_matched {
-            iter.current_key.try_clone_from(val)?;
-            iter.current_key_hash = sub_hash;
-            iter.driver_current_idx = idx;
-            iter.has_active_group = true;
-            return Ok(Some(collect_colt_match_tuple(iter)));
-        }
     }
-
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -6996,7 +7184,11 @@ mod hashtests {
             if let Some((_, _, mut iter)) =
                 colt_init_iter(&mut tables_pk, &members, CollationSeq::Binary, cost).unwrap()
             {
-                while let Some(m) = colt_step_iter(&tables_pk, &mut iter).unwrap() {
+                while matches!(
+                    colt_step_iter(&tables_pk, &mut iter, u64::MAX).unwrap(),
+                    ColtStepOutcome::Matched { .. }
+                ) {
+                    let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
                     let r0 = tables_pk
                         .get(&m[0].hash_table_id)
                         .unwrap()
@@ -7090,7 +7282,11 @@ mod hashtests {
             assert_eq!(driver_pos, 0, "smaller bucket (40) must drive");
             assert!(avoided > 0, "expected avoided work on skewed hub");
             let mut count = 0usize;
-            while let Some(m) = colt_step_iter(&tables_skew, &mut iter).unwrap() {
+            while matches!(
+                colt_step_iter(&tables_skew, &mut iter, u64::MAX).unwrap(),
+                ColtStepOutcome::Matched { .. }
+            ) {
+                let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
                 let r0 = tables_skew
                     .get(&m[0].hash_table_id)
                     .unwrap()
@@ -7184,7 +7380,11 @@ mod hashtests {
             .unwrap()
             .unwrap();
         let mut count = 0usize;
-        while let Some(m) = colt_step_iter(&tables, &mut iter).unwrap() {
+        while matches!(
+            colt_step_iter(&tables, &mut iter, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
+            let m: Vec<ColtMatchEntry> = iter.current_match_entries().collect();
             let r0 = tables
                 .get(&m[0].hash_table_id)
                 .unwrap()
@@ -7320,7 +7520,10 @@ mod hashtests {
                 .unwrap()
                 .unwrap();
         let mut bin_count = 0usize;
-        while colt_step_iter(&tables, &mut iter_bin).unwrap().is_some() {
+        while matches!(
+            colt_step_iter(&tables, &mut iter_bin, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
             bin_count += 1;
         }
         assert_eq!(bin_count, 12);
@@ -7337,7 +7540,10 @@ mod hashtests {
             .unwrap()
             .unwrap();
         let mut nc_count = 0usize;
-        while colt_step_iter(&tables, &mut iter_nc).unwrap().is_some() {
+        while matches!(
+            colt_step_iter(&tables, &mut iter_nc, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
             nc_count += 1;
         }
         assert_eq!(nc_count, 13);
@@ -7402,10 +7608,151 @@ mod hashtests {
             .unwrap()
             .unwrap();
         let mut count = 0usize;
-        while colt_step_iter(&tables, &mut iter).unwrap().is_some() {
+        while matches!(
+            colt_step_iter(&tables, &mut iter, u64::MAX).unwrap(),
+            ColtStepOutcome::Matched { .. }
+        ) {
             count += 1;
         }
         // 600 rows across 50 values => 12 rows per value per side => 50 * 12 * 12 = 7200 matches.
         assert_eq!(count, 7200);
+    }
+
+    #[test]
+    fn colt_step_iter_yield_and_resume_matches_unbounded_for_linear_and_indexed() {
+        let cost = ColtCostParams {
+            hash_insert_cost: 0.025,
+            hash_lookup_cost: 0.015,
+            cpu_cost_per_where_step: 0.005,
+        };
+        for force_linear in [true, false] {
+            let mut tables = crate::vdbe::id_map::IdMap::default();
+            let mut h1 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            let mut h2 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            let mut h3 = make_diamond_ht(4 * 1024 * 1024, vec![CollationSeq::Binary]);
+            // Driver has 20 rows (half matching, half non-matching); peers have duplicates and non-matches.
+            for i in 0..20_i64 {
+                let _ = h1
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        i,
+                        vec![Value::from_i64(i % 10)],
+                        None,
+                    )
+                    .unwrap();
+            }
+            for j in 0..60_i64 {
+                let val = if j % 3 == 0 { j % 10 } else { 100 + j };
+                let _ = h2
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        1000 + j,
+                        vec![Value::from_i64(val)],
+                        None,
+                    )
+                    .unwrap();
+                let _ = h3
+                    .insert(
+                        vec![Value::from_i64(0)],
+                        2000 + j,
+                        vec![Value::from_i64(val)],
+                        None,
+                    )
+                    .unwrap();
+            }
+            let _ = h1.finalize_build(None).unwrap();
+            let _ = h2.finalize_build(None).unwrap();
+            let _ = h3.finalize_build(None).unwrap();
+            if force_linear {
+                h2.mem_budget = h2.mem_used;
+                h3.mem_budget = h3.mem_used;
+            }
+            tables.insert(1usize, h1);
+            tables.insert(2usize, h2);
+            tables.insert(3usize, h3);
+
+            let members = [
+                ColtMemberSpec {
+                    hash_table_id: 1,
+                    payload_col_idx: 0,
+                },
+                ColtMemberSpec {
+                    hash_table_id: 2,
+                    payload_col_idx: 0,
+                },
+                ColtMemberSpec {
+                    hash_table_id: 3,
+                    payload_col_idx: 0,
+                },
+            ];
+
+            let mut collect = |budget: u64| -> (Vec<(i64, i64, i64)>, usize) {
+                for id in [1usize, 2, 3] {
+                    let _ = tables
+                        .get_mut(&id)
+                        .unwrap()
+                        .lookup(vec![Value::from_i64(0)], None)
+                        .unwrap();
+                }
+                let (_, _, mut iter) =
+                    colt_init_iter(&mut tables, &members, CollationSeq::Binary, cost)
+                        .unwrap()
+                        .unwrap();
+                let mut rows = Vec::new();
+                let mut yields = 0usize;
+                loop {
+                    match colt_step_iter(&tables, &mut iter, budget).unwrap() {
+                        ColtStepOutcome::Matched { .. } => {
+                            let entries: Vec<ColtMatchEntry> =
+                                iter.current_match_entries().collect();
+                            let r0 = tables
+                                .get(&entries[0].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[0].handle, entries[0].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            let r1 = tables
+                                .get(&entries[1].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[1].handle, entries[1].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            let r2 = tables
+                                .get(&entries[2].hash_table_id)
+                                .unwrap()
+                                .get_entry_by_handle(entries[2].handle, entries[2].entry_idx)
+                                .unwrap()
+                                .rowid;
+                            rows.push((r0, r1, r2));
+                        }
+                        ColtStepOutcome::Yield { probes_used } => {
+                            assert!(probes_used >= 1, "yield must make forward progress");
+                            assert!(probes_used <= budget, "yield must respect probe_budget");
+                            yields += 1;
+                        }
+                        ColtStepOutcome::Exhausted { .. } => break,
+                    }
+                }
+                rows.sort_unstable();
+                (rows, yields)
+            };
+
+            let (expected, unbounded_yields) = collect(u64::MAX);
+            assert!(!expected.is_empty());
+            assert_eq!(unbounded_yields, 0);
+            for budget in [1_u64, 2, 3, 7, 19] {
+                let (got, yields) = collect(budget);
+                assert_eq!(
+                    got, expected,
+                    "force_linear={force_linear} budget={budget}: yield/resume diverged"
+                );
+                if force_linear || budget <= 3 {
+                    assert!(
+                        yields > 0,
+                        "force_linear={force_linear} budget={budget}: expected non-zero yields"
+                    );
+                }
+            }
+        }
     }
 }

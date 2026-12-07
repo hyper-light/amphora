@@ -210,18 +210,11 @@ pub(crate) fn apply_diamond_colt_plan(
         return Ok(false);
     };
 
-    let diamond_plan = match build_diamond_colt_plan(
-        plan,
-        &comp,
-        &graph,
-        base_rows,
-        filtered_rows,
-        params,
-        is_cyclic,
-    ) {
-        Some(dp) => dp,
-        None => return Ok(false),
-    };
+    let diamond_plan =
+        match build_diamond_colt_plan(plan, &comp, &graph, base_rows, filtered_rows, params) {
+            Some(dp) => dp,
+            None => return Ok(false),
+        };
 
     if is_cyclic && !diamond_plan.has_colt_intersection {
         // Still allow pure hoisted Lookup/Expand when a cycle has a multi-branch diamond,
@@ -394,6 +387,8 @@ fn estimate_diamond_cost(
         let spill_cost = if params.statement_memory > 0
             && filt * hash_params.hash_bytes_per_row > mem_budget as f64
         {
+            // External grace-spill I/O pass factor: 1 pass to write spilled partitions plus 1 pass
+            // to read them back (matching `cost::estimate_hash_join_cost`'s two-pass spill model).
             2.0 * (filt / bt_params.rows_per_table_page.max(1.0)).ceil()
         } else {
             0.0
@@ -627,10 +622,8 @@ fn is_eligible_acyclic_diamond(plan: &SelectPlan, comp: &[usize], edges: &[EquiE
 }
 
 struct JoinGraph {
-    nodes: Vec<AttrNode>,
     edges: Vec<EquiEdge>,
     classes: Vec<EquivClass>,
-    node_to_var: Vec<Option<usize>>,
 }
 
 fn expr_is_pure_single_table(
@@ -776,7 +769,6 @@ fn extract_join_graph(
 
     let mut root_to_var: Vec<(usize, usize)> = Vec::new();
     let mut classes: Vec<EquivClass> = Vec::new();
-    let mut node_to_var: Vec<Option<usize>> = vec![None; nodes.len()];
 
     for node_idx in 0..nodes.len() {
         let root = uf.find(node_idx);
@@ -799,17 +791,9 @@ fn extract_join_graph(
         if let (Some(class), Some(node)) = (classes.get_mut(var_id), nodes.get(node_idx)) {
             class.members.push((node.table_idx, node_idx));
         }
-        if let Some(slot) = node_to_var.get_mut(node_idx) {
-            *slot = Some(var_id);
-        }
     }
 
-    Ok(JoinGraph {
-        nodes,
-        edges,
-        classes,
-        node_to_var,
-    })
+    Ok(JoinGraph { edges, classes })
 }
 
 /// Iterative BFS connected components over `inner_tables` (zero runtime recursion).
@@ -1008,7 +992,6 @@ fn build_diamond_colt_plan(
     base_rows: &[f64],
     filtered_rows: &[f64],
     params: &CostModelParams,
-    is_cyclic: bool,
 ) -> Option<DiamondColtPlan> {
     let joined = plan.table_references.joined_tables();
     let eff: Vec<(usize, f64, usize)> = comp
@@ -1328,7 +1311,6 @@ fn build_diamond_colt_plan(
     if !remaining.is_empty() || build_tables.len() < 2 {
         return None;
     }
-    let _ = (is_cyclic, &graph.nodes, &graph.node_to_var);
 
     Some(DiamondColtPlan {
         driving_table_idx,
@@ -1352,10 +1334,23 @@ fn install_diamond_colt_plan(
 ) -> Result<()> {
     let comp_mask: TableMask = comp.iter().copied().try_collect()?;
 
-    // 1. Reset `consumed` for every non-outer WHERE term strictly within `comp` so no prior
-    //    binary-plan seek/hash consumption drops local filters or residual predicates.
-    for term in plan.where_clause.iter_mut() {
-        if term.origin.is_outer_join() {
+    // 1. Reset `consumed` for every non-outer WHERE term touching `comp` (unless owned by an
+    //    outside `HashJoin`'s `join_keys`) so overwriting component seeks/scans never drops
+    //    local filters, residual predicates, or cross-component constraints.
+    let outside_hj_keys: Vec<usize> = plan
+        .table_references
+        .joined_tables()
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !comp_mask.get(*idx))
+        .filter_map(|(_, t)| match &t.op {
+            Operation::HashJoin(hj) => Some(hj.join_keys.iter().map(|k| k.where_clause_idx)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    for (term_idx, term) in plan.where_clause.iter_mut().enumerate() {
+        if term.origin.is_outer_join() || outside_hj_keys.contains(&term_idx) {
             continue;
         }
         let mask = table_mask_from_expr(
@@ -1363,7 +1358,7 @@ fn install_diamond_colt_plan(
             &plan.table_references,
             &plan.non_from_clause_subqueries,
         )?;
-        if !mask.is_empty() && comp_mask.contains_all_set_bits_of(&mask) {
+        if !mask.is_empty() && mask.iter().any(|idx| comp_mask.get(idx)) {
             term.consumed = false;
         }
     }
