@@ -411,7 +411,7 @@ impl Statements {
         let pre_bytes = sql.len().saturating_add(std::mem::size_of::<Cached>());
         let mut charge = self.charge(pre_bytes)?;
         let statement = conn.prepare(sql).map_err(Ran::Engine)?;
-        let schema_cookie = storage.header_metadata().schema_cookie;
+        let schema_cookie = storage.schema_cookie();
         let columns = ColumnMeta::from_statement(&statement, schema_cookie);
         let key = sql.to_owned();
         let key_capacity = key.capacity();
@@ -683,7 +683,7 @@ impl Session {
             .conn
             .prepare(sql)
             .map_err(|e| Ran::Engine(e).refusal(0))?;
-        let schema_cookie = self.storage.header_metadata().schema_cookie;
+        let schema_cookie = self.storage.schema_cookie();
         let columns = ColumnMeta::from_statement(&statement, schema_cookie);
         crate::serve::columns_fit(&columns.names)?;
         let out_columns = columns.names.clone();
@@ -785,7 +785,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let prepared = self
             .statements
             .prepared_mut(id)
@@ -810,7 +810,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let prepared = self
             .statements
             .prepared_mut(id)
@@ -835,7 +835,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let cached = self
             .statements
             .touch_cached_mut(sql)
@@ -859,7 +859,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let prepared = self
             .statements
             .prepared_mut(id)
@@ -883,7 +883,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let cached = self
             .statements
             .touch_cached_mut(sql)
@@ -906,7 +906,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let prepared = self
             .statements
             .prepared_mut(id)
@@ -934,7 +934,7 @@ impl Session {
             .await;
         self.end_open_transaction("SQL read").await?;
         ran.map_err(|ran| ran.refusal(0))?;
-        let cookie = self.storage.header_metadata().schema_cookie;
+        let cookie = self.storage.schema_cookie();
         let cached = self
             .statements
             .touch_cached_mut(sql)
@@ -1255,7 +1255,7 @@ impl Session {
             Op::Sql(request) => {
                 self.step_sql_ref(&request.sql, &request.params, access, until, rows)
                     .await?;
-                let cookie = self.storage.header_metadata().schema_cookie;
+                let cookie = self.storage.schema_cookie();
                 let cached = self.statements.touch_cached_mut(&request.sql)?;
                 Statements::refresh_cached_columns(cached, cookie).map_err(Ran::Refused)?;
                 cached.columns.names.clone()
@@ -1263,7 +1263,7 @@ impl Session {
             Op::Prepared(id, params) => {
                 self.step_prepared_ref(id, params, access, until, rows)
                     .await?;
-                let cookie = self.storage.header_metadata().schema_cookie;
+                let cookie = self.storage.schema_cookie();
                 let prepared = self.statements.prepared_mut(id)?;
                 Statements::refresh_prepared_columns(prepared, cookie).map_err(Ran::Refused)?;
                 prepared.columns.names.clone()
@@ -1295,7 +1295,7 @@ impl Session {
             BoundTarget::Prepared(id) => {
                 self.step_already_bound_prepared(id, access, until, rows)
                     .await?;
-                let cookie = self.storage.header_metadata().schema_cookie;
+                let cookie = self.storage.schema_cookie();
                 let prepared = self.statements.prepared_mut(id)?;
                 Statements::refresh_prepared_columns(prepared, cookie).map_err(Ran::Refused)?;
                 prepared.columns.names.clone()
@@ -1303,7 +1303,7 @@ impl Session {
             BoundTarget::Sql(sql) => {
                 self.step_already_bound_sql(sql, access, until, rows)
                     .await?;
-                let cookie = self.storage.header_metadata().schema_cookie;
+                let cookie = self.storage.schema_cookie();
                 let cached = self.statements.touch_cached_mut(sql)?;
                 Statements::refresh_cached_columns(cached, cookie).map_err(Ran::Refused)?;
                 cached.columns.names.clone()

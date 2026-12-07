@@ -32,14 +32,16 @@ impl SqliteVersionedDb {
             .to_str()
             .ok_or_else(|| amphora_api::invalid("database path", "is not UTF-8"))?;
         let io = PlatformIO::new().map_err(|e| unavailable(&e))?;
+        let memory: Arc<dyn Source> = Arc::new(StorageMemory(budget));
         let engine = Database::open(
             Arc::new(io),
             name,
             OpenOptions::new(Arc::new(SqliteDialect))
-                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+                .db_opts(DatabaseOpts::new().with_without_rowid(true))
+                .with_versioned_storage()
+                .with_memory(Arc::clone(&memory)),
         )
         .map_err(|e| unavailable(&e))?;
-        let memory: Arc<dyn Source> = Arc::new(StorageMemory(budget));
         let first = engine
             .connect(
                 ConnectOpts::new()

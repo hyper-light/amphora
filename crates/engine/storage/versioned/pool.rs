@@ -417,6 +417,16 @@ pub struct Pool {
     disk: Option<Arc<dyn Disk>>,
     /// Pages handed out: page numbers `1..=allocated`.
     allocated: CachePadded<AtomicU64>,
+    /// Highest `allocated` already persisted in a checkpoint or open header: tail rewind of
+    /// discarded uncommitted pages never shrinks `allocated` below this floor.
+    checkpoint_allocated: AtomicU64,
+    /// Reclaimed page numbers from discarded uncommitted provisional trees awaiting reuse.
+    free_pages: Mutex<Vec<u64>>,
+    /// Lock-free mirror of `free_pages.len()` so steady-state `Pool::allocate` avoids locking.
+    free_page_count: AtomicUsize,
+    /// Uncommitted pages discarded while a checkpoint `copy_owed` pass was active (`copying != 0`),
+    /// drained once `copy_owed` clears `copying`.
+    deferred_free_pages: Mutex<Vec<u64>>,
     /// The epoch writes fall in now: moved on only by a checkpoint's pause, when no page is
     /// written.
     epoch: AtomicU64,
@@ -539,6 +549,9 @@ impl Drop for Pool {
         for shard in self.kept.iter() {
             drop(std::mem::take(&mut *shard.lock()));
         }
+        self.free_pages.lock().clear();
+        self.free_page_count.store(0, Ordering::Release);
+        self.deferred_free_pages.lock().clear();
         if let Some(source) = &self.source {
             let taken = self.taken.swap(0, Ordering::AcqRel);
             if taken > 0 {
@@ -1142,6 +1155,8 @@ impl Pool {
                 .store(checksum(&buf), Ordering::Relaxed);
         }
         pool.allocated.store(allocated, Ordering::Release);
+        pool.checkpoint_allocated
+            .store(allocated, Ordering::Release);
         Ok(pool)
     }
 
@@ -1217,6 +1232,10 @@ impl Pool {
             slots: Slots::new(),
             disk,
             allocated: CachePadded(AtomicU64::new(0)),
+            checkpoint_allocated: AtomicU64::new(0),
+            free_pages: Mutex::new(Vec::new()),
+            free_page_count: AtomicUsize::new(0),
+            deferred_free_pages: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(1),
             copying: AtomicU64::new(0),
             settled: AtomicU64::new(1),
@@ -1364,6 +1383,24 @@ impl Pool {
     /// holds a page; each failed exchange means another caller took a page, so the loop ends
     /// within the capacity.
     pub fn allocate(&self) -> Result<u64> {
+        if self.free_page_count.load(Ordering::Acquire) > 0 {
+            let popped = {
+                let mut free = self.free_pages.lock();
+                let page = free.pop();
+                self.free_page_count.store(free.len(), Ordering::Release);
+                page
+            };
+            if let Some(page) = popped {
+                let slot = self.slots.make(page)?;
+                if let Err(err) = self.bring(page, slot, true) {
+                    let mut free = self.free_pages.lock();
+                    free.push(page);
+                    self.free_page_count.store(free.len(), Ordering::Release);
+                    return Err(err);
+                }
+                return Ok(page);
+            }
+        }
         let page = if self.disk.is_some() {
             self.allocated
                 .fetch_add(1, Ordering::AcqRel)
@@ -3030,7 +3067,118 @@ impl Pool {
         for shard in self.kept.iter() {
             shard.lock().clear();
         }
+        let deferred = std::mem::take(&mut *self.deferred_free_pages.lock());
+        if !deferred.is_empty() {
+            self.discard_uncommitted_pages(&deferred);
+        }
         copied
+    }
+
+    /// Reclaims pages allocated strictly to a discarded uncommitted provisional tree so rolled-back
+    /// DDL never leaks frames, memory budget, or `VFile::Data` pages.
+    pub(crate) fn discard_uncommitted_pages(&self, pages: &[u64]) {
+        if pages.is_empty() {
+            return;
+        }
+        if self.copying.load(Ordering::Acquire) != 0 {
+            let mut deferred = self.deferred_free_pages.lock();
+            if self.copying.load(Ordering::Acquire) != 0 {
+                deferred.extend(pages.iter().copied().filter(|&p| p != 0));
+                return;
+            }
+            drop(deferred);
+        }
+        let mut sorted: Vec<u64> = pages.iter().copied().filter(|&p| p != 0).collect();
+        if sorted.is_empty() {
+            return;
+        }
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.reverse();
+
+        for &page in &sorted {
+            let Some(slot) = self.slots.get(page) else {
+                continue;
+            };
+            if let Some(i) = slot.frame() {
+                if let Ok(fr) = self.frame(i) {
+                    let mut g = fr.page.write();
+                    if fr.tag.load(Ordering::Acquire) == page {
+                        fr.dirty.store(false, Ordering::Release);
+                        if let Some(fid) = *g {
+                            if let Ok(opt) = self.slab_frame(fid) {
+                                if let Some(wl) = opt.try_write_lock() {
+                                    if let Ok((_, shard, local)) = self.eviction_shard_of(i) {
+                                        let mut ring = shard.ring.lock();
+                                        shard.locks.fetch_add(1, Ordering::Relaxed);
+                                        let _ = ring.remove(local, true);
+                                    }
+                                    let evicted_ver = wl.unlock_seq() >> 1;
+                                    wl.retag_page(None);
+                                    drop(wl);
+                                    self.evicted_version
+                                        .fetch_max(evicted_ver, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                        slot.frame.store(0, Ordering::Release);
+                        fr.tag.store(0, Ordering::Release);
+                        let detached = self.detach_page(fr, &mut g);
+                        drop(g);
+                        if let Some(fid) = detached {
+                            self.finish_detach(fid);
+                            self.push_empty(i);
+                        }
+                    }
+                }
+            }
+            slot.written.store(0, Ordering::Release);
+            slot.copied.store(0, Ordering::Release);
+            slot.flags.fetch_and(!SPILLED, Ordering::Release);
+            slot.left.store(0, Ordering::Release);
+        }
+
+        let floor = self.checkpoint_allocated.load(Ordering::Acquire);
+        let mut free = self.free_pages.lock();
+        for &page in &sorted {
+            if page > floor
+                && self.copying.load(Ordering::Acquire) == 0
+                && self
+                    .allocated
+                    .compare_exchange(
+                        page,
+                        page.saturating_sub(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                continue;
+            }
+            free.push(page);
+        }
+        if !free.is_empty() && self.copying.load(Ordering::Acquire) == 0 {
+            free.sort_unstable();
+            free.dedup();
+            while let Some(&tail) = free.last() {
+                if tail > floor
+                    && self
+                        .allocated
+                        .compare_exchange(
+                            tail,
+                            tail.saturating_sub(1),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    let _ = free.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.free_page_count.store(free.len(), Ordering::Release);
     }
 
     /// [`Pool::copy_owed`]'s pages, each handed to `each`.
@@ -3116,6 +3264,7 @@ impl Pool {
         if clean > 0 {
             self.reusable_skip.store(0, Ordering::Release);
         }
+        self.checkpoint_allocated.fetch_max(pages, Ordering::AcqRel);
         self.settled.store(
             epoch.checked_add(1).ok_or(LimboError::IntegerOverflow)?,
             Ordering::Release,
