@@ -957,7 +957,10 @@ impl Batched {
         let fd = socket.raw_id();
         let from = from.filter(|_| self.local_addresses);
         match linux::send_one(fd, to, from, bytes, segment, &mut self.linux.send) {
-            Ok(()) => SendStep::Took(1),
+            Ok(()) => {
+                socket.note_ready(crate::interests::Readiness::WRITE);
+                SendStep::Took(1)
+            }
             Err(failed) => match failed.error.raw_os_error() {
                 Some(libc::EAGAIN) => {
                     socket.note_eagain(crate::interests::Readiness::WRITE);
@@ -1055,7 +1058,10 @@ impl Batched {
         let fd = socket.raw_id();
         let slots = self.slots.get(self.sent..self.queued).unwrap_or(&[]);
         match linux::send(fd, slots, self.stats.gso, &mut self.linux.send) {
-            Ok(count) => SendStep::Took(count),
+            Ok(count) => {
+                socket.note_ready(crate::interests::Readiness::WRITE);
+                SendStep::Took(count)
+            }
             Err(failed) => match failed.error.raw_os_error() {
                 Some(libc::EAGAIN) => {
                     socket.note_eagain(crate::interests::Readiness::WRITE);
@@ -1280,11 +1286,19 @@ impl Batched {
         } = self;
         linux.received.clear();
         let offered = buffers.len();
+        let epoch_before = crate::registry::with_current(|ctx| {
+            if ctx.persistent_sockets() {
+                ctx.wait_epoch()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
         let filled = match linux::receive(fd, buffers, &mut linux.receive, &mut linux.received) {
             Ok(filled) => filled,
             Err(error) => {
                 if error.raw_os_error() == Some(libc::EAGAIN) {
-                    socket.note_eagain(crate::interests::Readiness::READ);
+                    socket.note_eagain_at(crate::interests::Readiness::READ, epoch_before);
                 }
                 return receive_failed("recvmmsg", &error);
             }
@@ -1304,7 +1318,9 @@ impl Batched {
         let now_ns = shard_now()?;
         let drained = filled < offered.min(linux.receive.places());
         if drained {
-            socket.note_eagain(crate::interests::Readiness::READ);
+            socket.note_eagain_at(crate::interests::Readiness::READ, epoch_before);
+        } else {
+            socket.note_ready(crate::interests::Readiness::READ);
         }
         let carry = if stats.kernel_stamps {
             let carry = linux

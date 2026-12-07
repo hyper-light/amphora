@@ -11,10 +11,14 @@
 //! - **Locally validated bounded indices:** each endpoint caches its local head/tail cursors and
 //!   validates the peer's atomic cursor for monotonicity and ring-capacity bounds before every read
 //!   or write; corrupt indices or frame lengths return typed [`ShmError`] values without panicking.
-//! - **Kernel-enforced mapping immutability:** Linux enforces `F_SEAL_SHRINK` on `memfd_create`
-//!   before `mmap`; macOS verifies XNU POSIX `shm_open` immutability (`fstat` + `ftruncate == EINVAL`)
-//!   before `mmap`; Windows uses pagefile-backed `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` and
-//!   verifies `VirtualQuery` (`MEM_MAPPED`, `RegionSize >= expected`).
+//! - **Kernel-enforced mapping immutability & boundary:** Linux enforces `F_SEAL_SHRINK` on
+//!   `memfd_create` before `mmap`; macOS verifies XNU POSIX `shm_open` immutability (`fstat` +
+//!   `ftruncate == EINVAL`) before `mmap`; Windows creates a session-local (`Local\`) pagefile-backed
+//!   section via `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` with an unguessable 128-bit CSPRNG
+//!   name (rejecting `ERROR_ALREADY_EXISTS` to prevent name squatting), verifies `VirtualQuery`
+//!   (`MEM_MAPPED`, `RegionSize >= expected`) on open, and relies on the authenticated same-user
+//!   `AF_UNIX` control socket (directory ACL + [`ShmChannel::peer_identity`]) since Win32
+//!   `VirtualQuery` does not distinguish pagefile-backed from file-backed `MEM_MAPPED` sections.
 //! - **Zero-spin cross-process wakes:** Linux uses `eventfd` + paired `AF_UNIX` liveness socket;
 //!   macOS and Windows use a paired `AF_UNIX` control socket (`poll`/`kqueue`/`WSAPoll`/IOCP AFD —
 //!   never Windows process-local `WaitOnAddress`), delivering 0% idle CPU while parked and immediate

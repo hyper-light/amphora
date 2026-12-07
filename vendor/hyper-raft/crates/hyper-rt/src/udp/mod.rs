@@ -481,8 +481,14 @@ impl UdpSocket {
                         });
                     }
                 };
-                if matches!(io, netsys::Io::WouldBlock) {
-                    socket.note_eagain(crate::interests::Readiness::WRITE);
+                match &io {
+                    netsys::Io::Ready(_) => {
+                        socket.note_ready(crate::interests::Readiness::WRITE);
+                    }
+                    netsys::Io::WouldBlock => {
+                        socket.note_eagain(crate::interests::Readiness::WRITE);
+                    }
+                    netsys::Io::Interrupted | netsys::Io::Astray => {}
                 }
                 Ok(self.outcome(io))
             }
@@ -497,8 +503,14 @@ impl UdpSocket {
         match &self.inner {
             Inner::Real { socket } => {
                 let io = netsys::recv_from(socket, buf)?;
-                if matches!(io, netsys::Io::WouldBlock) {
-                    socket.note_eagain(crate::interests::Readiness::READ);
+                match &io {
+                    netsys::Io::Ready(_) => {
+                        socket.note_ready(crate::interests::Readiness::READ);
+                    }
+                    netsys::Io::WouldBlock => {
+                        socket.note_eagain(crate::interests::Readiness::READ);
+                    }
+                    netsys::Io::Interrupted | netsys::Io::Astray => {}
                 }
                 Ok(self.outcome(io))
             }

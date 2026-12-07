@@ -182,12 +182,13 @@ mod unix_imp {
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::path::Path;
     use std::ptr::NonNull;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use rustix::io::Errno;
     use rustix::net::{
-        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-        SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, sendmsg, socketpair,
+        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg,
+        sendmsg, socketpair,
     };
 
     use super::{Mapping, PairParts};
@@ -396,6 +397,45 @@ mod unix_imp {
         rustix::io::ioctl_fionbio(fd, true).map_err(|e| errno_err("ioctl(FIONBIO)", e))
     }
 
+    /// Suppresses `SIGPIPE` on macOS/FreeBSD control sockets (Linux passes `MSG_NOSIGNAL` per send).
+    fn set_no_sigpipe(fd: &OwnedFd) -> Result<(), ShmError> {
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        {
+            let one: libc::c_int = 1;
+            let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .unwrap_or(libc::socklen_t::MAX);
+            // SAFETY: `fd` is our open socket; `&one` is a live `c_int` of size `len`.
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&raw const one).cast::<libc::c_void>(),
+                    len,
+                )
+            };
+            if rc != 0 {
+                return Err(last_os("setsockopt(SO_NOSIGPIPE)"));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+        let _ = fd;
+        Ok(())
+    }
+
+    fn prepare_ctrl_socket(fd: &OwnedFd) -> Result<(), ShmError> {
+        set_nonblock_cloexec(fd)?;
+        set_no_sigpipe(fd)
+    }
+
+    fn check_socket_error(fd: &OwnedFd, call: &'static str) -> Result<(), ShmError> {
+        match rustix::net::sockopt::socket_error(fd) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(errno_err(call, err)),
+            Err(err) => Err(errno_err("getsockopt(SO_ERROR)", err)),
+        }
+    }
+
     fn timeout_to_poll_ms(timeout: Option<Duration>) -> libc::c_int {
         match timeout {
             None => -1,
@@ -410,25 +450,47 @@ mod unix_imp {
         }
     }
 
-    fn poll_one_fd(raw: i32, events: i16, timeout: Option<Duration>) -> Result<i16, ShmError> {
-        let mut pfd = libc::pollfd {
-            fd: raw,
-            events,
-            revents: 0,
-        };
-        let ms = timeout_to_poll_ms(timeout);
+    /// Polls `pfds` until ready or `timeout` elapses, recomputing the remaining deadline on `EINTR`.
+    fn poll_fds(
+        pfds: &mut [libc::pollfd],
+        timeout: Option<Duration>,
+    ) -> Result<libc::c_int, ShmError> {
+        let nfds = libc::nfds_t::try_from(pfds.len()).map_err(|_| os_err("poll", None))?;
+        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+        let mut remaining = timeout;
         loop {
-            // SAFETY: `&mut pfd` is a valid single-element `pollfd` array.
-            let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+            let ms = timeout_to_poll_ms(remaining);
+            // SAFETY: `pfds` is a live slice of `nfds` `pollfd` entries for open descriptors.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, ms) };
             if rc < 0 {
                 let code = std::io::Error::last_os_error().raw_os_error();
                 if code == Some(libc::EINTR) {
+                    if let Some(end) = deadline {
+                        let now = Instant::now();
+                        if now >= end {
+                            return Ok(0);
+                        }
+                        remaining = Some(end.saturating_duration_since(now));
+                    }
                     continue;
                 }
                 return Err(os_err("poll", code));
             }
-            return Ok(pfd.revents);
+            return Ok(rc);
         }
+    }
+
+    fn poll_one_fd(raw: i32, events: i16, timeout: Option<Duration>) -> Result<i16, ShmError> {
+        let mut pfds = [libc::pollfd {
+            fd: raw,
+            events,
+            revents: 0,
+        }];
+        let rc = poll_fds(&mut pfds, timeout)?;
+        if rc == 0 {
+            return Ok(0);
+        }
+        Ok(pfds.first().map_or(0, |p| p.revents))
     }
 
     impl WakeChannel {
@@ -532,19 +594,7 @@ mod unix_imp {
                         revents: 0,
                     },
                 ];
-                let ms = timeout_to_poll_ms(timeout);
-                let rc = loop {
-                    // SAFETY: `pfds` is a live 2-element `pollfd` array of our open fds.
-                    let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
-                    if r < 0 {
-                        let code = std::io::Error::last_os_error().raw_os_error();
-                        if code == Some(libc::EINTR) {
-                            continue;
-                        }
-                        return Err(os_err("poll", code));
-                    }
-                    break r;
-                };
+                let rc = poll_fds(&mut pfds, timeout)?;
                 if rc == 0 {
                     return Ok(false);
                 }
@@ -603,28 +653,133 @@ mod unix_imp {
         }
     }
 
+    fn ctrl_send_flags() -> SendFlags {
+        #[cfg(target_os = "linux")]
+        {
+            SendFlags::NOSIGNAL
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            SendFlags::empty()
+        }
+    }
+
+    fn ctrl_recv_flags() -> RecvFlags {
+        #[cfg(target_os = "linux")]
+        {
+            RecvFlags::CMSG_CLOEXEC
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            RecvFlags::empty()
+        }
+    }
+
+    fn try_send_step(
+        ctrl: &OwnedFd,
+        payload: &[u8],
+        fds: &[BorrowedFd<'_>],
+        sent: usize,
+    ) -> Result<Option<usize>, ShmError> {
+        let Some(rest) = payload.get(sent..) else {
+            return Ok(Some(0));
+        };
+        let flags = ctrl_send_flags();
+        let outcome = if sent == 0 {
+            let mut space =
+                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            let mut control = SendAncillaryBuffer::new(&mut space);
+            if !control.push(SendAncillaryMessage::ScmRights(fds)) {
+                return Err(os_err("sendmsg(cmsg)", None));
+            }
+            let iov = [IoSlice::new(rest)];
+            sendmsg(ctrl, &iov, &mut control, flags)
+        } else {
+            rustix::net::send(ctrl, rest, flags)
+        };
+        match outcome {
+            Ok(0) => Err(ShmError::PeerDisconnected),
+            Ok(n) => Ok(Some(n)),
+            Err(Errno::AGAIN) => Ok(None),
+            Err(Errno::INTR) => Ok(Some(0)),
+            Err(Errno::PIPE | Errno::CONNRESET) => Err(ShmError::PeerDisconnected),
+            Err(e) => Err(errno_err("sendmsg", e)),
+        }
+    }
+
     fn send_with_fds(
         ctrl: &OwnedFd,
         payload: &[u8],
         fds: &[BorrowedFd<'_>],
     ) -> Result<(), ShmError> {
-        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        if !control.push(SendAncillaryMessage::ScmRights(fds)) {
-            return Err(os_err("sendmsg(cmsg)", None));
-        }
-        let iov = [IoSlice::new(payload)];
-        loop {
-            match sendmsg(ctrl, &iov, &mut control, SendFlags::empty()) {
-                Ok(n) if n == payload.len() => return Ok(()),
-                Ok(_) => return Err(os_err("sendmsg(short)", None)),
-                Err(Errno::AGAIN) => {
+        let mut sent = 0usize;
+        while sent < payload.len() {
+            match try_send_step(ctrl, payload, fds, sent)? {
+                Some(n) => sent = sent.saturating_add(n),
+                None => {
                     let _ = poll_one_fd(ctrl.as_raw_fd(), libc::POLLOUT, None)?;
                 }
-                Err(Errno::INTR) => continue,
-                Err(Errno::PIPE | Errno::CONNRESET) => return Err(ShmError::PeerDisconnected),
-                Err(e) => return Err(errno_err("sendmsg", e)),
             }
+        }
+        Ok(())
+    }
+
+    async fn send_with_fds_async(
+        ctrl: &OwnedFd,
+        payload: &[u8],
+        fds: &[BorrowedFd<'_>],
+    ) -> Result<(), ShmError> {
+        let mut sent = 0usize;
+        while sent < payload.len() {
+            match try_send_step(ctrl, payload, fds, sent)? {
+                Some(n) => sent = sent.saturating_add(n),
+                None => {
+                    crate::readiness::writable(ctrl.as_raw_fd()).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_recv_step(
+        ctrl: &OwnedFd,
+        rem: &mut [u8],
+        fds: &mut Vec<OwnedFd>,
+        expected_fds: usize,
+    ) -> Result<Option<usize>, ShmError> {
+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut iov = [IoSliceMut::new(rem)];
+        match recvmsg(ctrl, &mut iov, &mut control, ctrl_recv_flags()) {
+            Ok(msg) => {
+                let truncated = msg.flags.contains(ReturnFlags::CTRUNC);
+                for cmsg in control.drain() {
+                    if let RecvAncillaryMessage::ScmRights(iter) = cmsg {
+                        for fd in iter {
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+                            }
+                            if !truncated && fds.len() < expected_fds {
+                                fds.push(fd);
+                            } else {
+                                return Err(ShmError::InvalidHeader);
+                            }
+                        }
+                    }
+                }
+                if truncated {
+                    return Err(ShmError::InvalidHeader);
+                }
+                if msg.bytes == 0 {
+                    return Err(ShmError::PeerDisconnected);
+                }
+                Ok(Some(msg.bytes))
+            }
+            Err(Errno::AGAIN) => Ok(None),
+            Err(Errno::INTR) => Ok(Some(0)),
+            Err(Errno::CONNRESET | Errno::PIPE) => Err(ShmError::PeerDisconnected),
+            Err(e) => Err(errno_err("recvmsg", e)),
         }
     }
 
@@ -633,23 +788,15 @@ mod unix_imp {
         buf: &mut [u8],
         expected_fds: usize,
     ) -> Result<Vec<OwnedFd>, ShmError> {
-        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let flags = {
-            #[cfg(target_os = "linux")]
-            {
-                RecvFlags::CMSG_CLOEXEC
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                RecvFlags::empty()
-            }
-        };
-        let mut iov = [IoSliceMut::new(buf)];
-        let received = loop {
-            match recvmsg(ctrl, &mut iov, &mut control, flags) {
-                Ok(msg) => break msg,
-                Err(Errno::AGAIN) => {
+        let mut fds = Vec::new();
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            let Some(rem) = buf.get_mut(read_total..) else {
+                break;
+            };
+            match try_recv_step(ctrl, rem, &mut fds, expected_fds)? {
+                Some(n) => read_total = read_total.saturating_add(n),
+                None => {
                     let revents = poll_one_fd(
                         ctrl.as_raw_fd(),
                         libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -661,26 +808,29 @@ mod unix_imp {
                         return Err(ShmError::PeerDisconnected);
                     }
                 }
-                Err(Errno::INTR) => continue,
-                Err(Errno::CONNRESET | Errno::PIPE) => return Err(ShmError::PeerDisconnected),
-                Err(e) => return Err(errno_err("recvmsg", e)),
             }
-        };
-        if received.bytes == 0 {
-            return Err(ShmError::PeerDisconnected);
         }
-        if received.bytes != buf.len() {
+        if fds.len() != expected_fds {
             return Err(ShmError::InvalidHeader);
         }
+        Ok(fds)
+    }
+
+    async fn recv_with_fds_async(
+        ctrl: &OwnedFd,
+        buf: &mut [u8],
+        expected_fds: usize,
+    ) -> Result<Vec<OwnedFd>, ShmError> {
         let mut fds = Vec::new();
-        for msg in control.drain() {
-            if let RecvAncillaryMessage::ScmRights(iter) = msg {
-                for fd in iter {
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
-                    }
-                    fds.push(fd);
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            let Some(rem) = buf.get_mut(read_total..) else {
+                break;
+            };
+            match try_recv_step(ctrl, rem, &mut fds, expected_fds)? {
+                Some(n) => read_total = read_total.saturating_add(n),
+                None => {
+                    crate::readiness::readable(ctrl.as_raw_fd()).await?;
                 }
             }
         }
@@ -717,8 +867,8 @@ mod unix_imp {
             None,
         )
         .map_err(|e| errno_err("socketpair", e))?;
-        set_nonblock_cloexec(&ctrl_a)?;
-        set_nonblock_cloexec(&ctrl_b)?;
+        prepare_ctrl_socket(&ctrl_a)?;
+        prepare_ctrl_socket(&ctrl_b)?;
 
         #[cfg(target_os = "linux")]
         let (wake_a, wake_b) = {
@@ -766,7 +916,7 @@ mod unix_imp {
         pub(crate) fn accept_nonblock(&self) -> Result<Option<OwnedFd>, ShmError> {
             match rustix::net::accept(&self.fd) {
                 Ok(fd) => {
-                    set_nonblock_cloexec(&fd)?;
+                    prepare_ctrl_socket(&fd)?;
                     Ok(Some(fd))
                 }
                 Err(Errno::AGAIN | Errno::INTR | Errno::CONNABORTED) => Ok(None),
@@ -784,7 +934,7 @@ mod unix_imp {
         }
     }
 
-    /// Server-side handshake: allocates sealed SHM, initializes header, sends fds over `ctrl`.
+    /// Server-side handshake (blocking): allocates sealed SHM, initializes header, sends fds over `ctrl`.
     pub(crate) fn server_handshake(
         ctrl: OwnedFd,
         ring_bytes: usize,
@@ -799,7 +949,6 @@ mod unix_imp {
         {
             let efd_ab = make_eventfd()?;
             let efd_ba = make_eventfd()?;
-            // Pass [shm_fd, peer_rx = efd_ab, peer_tx = efd_ba].
             let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
             send_with_fds(&ctrl, &payload, &fds)?;
             Ok((
@@ -819,11 +968,47 @@ mod unix_imp {
         }
     }
 
+    /// Server-side handshake (async): allocates sealed SHM and sends fds via shard readiness without blocking.
+    pub(crate) async fn server_handshake_async(
+        ctrl: OwnedFd,
+        ring_bytes: usize,
+        init_header: impl FnOnce(&Mapping),
+    ) -> Result<(Mapping, WakeChannel), ShmError> {
+        let total_bytes = validate_capacity(ring_bytes)?;
+        let (shm_fd, mapping) = create_sealed_shm(total_bytes)?;
+        init_header(&mapping);
+        let payload = encode_handshake(ring_bytes)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let efd_ab = make_eventfd()?;
+            let efd_ba = make_eventfd()?;
+            let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
+            send_with_fds_async(&ctrl, &payload, &fds).await?;
+            Ok((
+                mapping,
+                WakeChannel {
+                    ctrl,
+                    tx_efd: efd_ab,
+                    rx_efd: efd_ba,
+                },
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let fds = [shm_fd.as_fd()];
+            send_with_fds_async(&ctrl, &payload, &fds).await?;
+            Ok((mapping, WakeChannel { ctrl }))
+        }
+    }
+
     /// Connects a non-blocking `AF_UNIX` control socket to `path`.
     pub(crate) fn connect_ctrl_blocking(path: &Path) -> Result<OwnedFd, ShmError> {
         let (fd, started) = localsys::connect(path)?;
+        set_no_sigpipe(&fd)?;
         if !matches!(started, crate::netsys::Io::Ready(())) {
             let _ = poll_one_fd(fd.as_raw_fd(), libc::POLLOUT, None)?;
+            check_socket_error(&fd, "connect(AF_UNIX)")?;
         }
         Ok(fd)
     }
@@ -831,24 +1016,31 @@ mod unix_imp {
     /// Async connect of a non-blocking `AF_UNIX` control socket to `path`.
     pub(crate) async fn connect_ctrl_async(path: &Path) -> Result<OwnedFd, ShmError> {
         let (fd, started) = localsys::connect(path)?;
+        set_no_sigpipe(&fd)?;
         if !matches!(started, crate::netsys::Io::Ready(())) {
             crate::readiness::writable(fd.as_raw_fd()).await?;
+            check_socket_error(&fd, "connect(AF_UNIX)")?;
         }
         Ok(fd)
     }
 
-    /// Client-side handshake: receives handshake + fds, validates seal/size BEFORE `mmap`, maps SHM.
-    pub(crate) fn client_handshake(
-        ctrl: OwnedFd,
-    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
-        let mut payload = [0u8; HANDSHAKE_BYTES];
+    fn expected_handshake_fds() -> usize {
         #[cfg(target_os = "linux")]
-        let expected_fds = 3usize;
+        {
+            3
+        }
         #[cfg(not(target_os = "linux"))]
-        let expected_fds = 1usize;
+        {
+            1
+        }
+    }
 
-        let mut fds = recv_with_fds(&ctrl, &mut payload, expected_fds)?;
-        let (ring_bytes, total_bytes) = decode_handshake(&payload)?;
+    fn finish_client_handshake(
+        ctrl: OwnedFd,
+        payload: &[u8; HANDSHAKE_BYTES],
+        mut fds: Vec<OwnedFd>,
+    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
+        let (ring_bytes, total_bytes) = decode_handshake(payload)?;
         let mut iter = fds.drain(..);
         let Some(shm_fd) = iter.next() else {
             return Err(ShmError::InvalidHeader);
@@ -878,23 +1070,43 @@ mod unix_imp {
 
         Ok((mapping, wake, ring_bytes))
     }
+
+    /// Client-side handshake (blocking): receives handshake + fds, validates seal/size BEFORE `mmap`.
+    pub(crate) fn client_handshake(
+        ctrl: OwnedFd,
+    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
+        let mut payload = [0u8; HANDSHAKE_BYTES];
+        let fds = recv_with_fds(&ctrl, &mut payload, expected_handshake_fds())?;
+        finish_client_handshake(ctrl, &payload, fds)
+    }
+
+    /// Client-side handshake (async): awaits shard readiness for handshake + fds, validates seal/size BEFORE `mmap`.
+    pub(crate) async fn client_handshake_async(
+        ctrl: OwnedFd,
+    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
+        let mut payload = [0u8; HANDSHAKE_BYTES];
+        let fds = recv_with_fds_async(&ctrl, &mut payload, expected_handshake_fds()).await?;
+        finish_client_handshake(ctrl, &payload, fds)
+    }
 }
 
 // ============================================================================== Windows
 
 #[cfg(windows)]
 mod windows_imp {
+    use std::fmt::Write as _;
     use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
     use std::path::Path;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE, NTSTATUS,
+    };
     use windows_sys::Win32::Networking::WinSock::{
-        POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SD_SEND, SOCKET, SOCKET_ERROR, WSAEWOULDBLOCK,
-        WSAGetLastError, WSAPOLLFD, WSAPoll, accept as ws_accept, recv as ws_recv, send as ws_send,
-        shutdown as ws_shutdown,
+        POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SD_SEND, SO_ERROR, SOCKET, SOCKET_ERROR,
+        SOL_SOCKET, WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll, accept as ws_accept,
+        recv as ws_recv, send as ws_send, shutdown as ws_shutdown,
     };
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
@@ -907,6 +1119,55 @@ mod windows_imp {
     use crate::shm::layout::{
         HANDSHAKE_BYTES, ShmError, decode_handshake, encode_handshake, validate_capacity,
     };
+
+    /// Win32 `BCRYPT_USE_SYSTEM_PREFERRED_RNG` flag for `BCryptGenRandom`.
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    /// Bounded collision retries when creating a 128-bit CSPRNG named section (matches macOS `shm_open`).
+    const CREATE_MAPPING_RETRIES: u32 = 16;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            algorithm: *mut core::ffi::c_void,
+            buffer: *mut u8,
+            count: u32,
+            flags: u32,
+        ) -> NTSTATUS;
+    }
+
+    fn random_hex_128() -> Result<String, ShmError> {
+        let mut bytes = [0u8; 16];
+        let len = u32::try_from(bytes.len()).unwrap_or(16);
+        // SAFETY: `bytes` is a live 16-byte writable buffer; null algorithm with
+        // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` fills it from the Windows system CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(os_err("BCryptGenRandom", Some(status)));
+        }
+        let mut hex = String::with_capacity(32);
+        for byte in bytes {
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(hex)
+    }
+
+    fn check_socket_error(sock: SOCKET, call: &'static str) -> Result<(), ShmError> {
+        let code =
+            crate::netsys::winsock::int_option(sock, SOL_SOCKET, SO_ERROR, "getsockopt(SO_ERROR)")
+                .map_err(ShmError::from)?;
+        if code != 0 {
+            return Err(os_err(call, Some(code)));
+        }
+        Ok(())
+    }
 
     fn os_err(call: &'static str, code: Option<i32>) -> ShmError {
         ShmError::Os { call, code }
@@ -935,40 +1196,59 @@ mod windows_imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn create_named_mapping(name: &str, total_bytes: usize) -> Result<Mapping, ShmError> {
-        let wide = wide_nul(name);
+    /// Creates a fresh session-local (`Local\`) pagefile-backed mapping with an unguessable 128-bit
+    /// CSPRNG name, rejecting `ERROR_ALREADY_EXISTS` (closing and retrying) to defeat name squatting.
+    fn create_unique_named_mapping(total_bytes: usize) -> Result<(String, Mapping), ShmError> {
         let len_u64 = u64::try_from(total_bytes).map_err(|_| ShmError::BadCapacity {
             requested: total_bytes,
         })?;
-        let high = u32::try_from(len_u64 >> 32).unwrap_or(0);
+        let high = u32::try_from(len_u64.checked_shr(32).unwrap_or(0)).unwrap_or(0);
         let low = u32::try_from(len_u64 & u64::from(u32::MAX)).unwrap_or(0);
-        // SAFETY: pagefile-backed (`INVALID_HANDLE_VALUE`) named section object with valid UTF-16 name;
-        // cannot be truncated by a peer because no backing file exists.
-        let section = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                high,
-                low,
-                wide.as_ptr(),
-            )
-        };
-        if section.is_null() {
-            return Err(last_os("CreateFileMappingW"));
+        for _ in 0..CREATE_MAPPING_RETRIES {
+            let suffix = random_hex_128()?;
+            let name = format!("Local\\hyper-rt-shm-{suffix}");
+            let wide = wide_nul(&name);
+            // SAFETY: pagefile-backed (`INVALID_HANDLE_VALUE`) named section with NUL-terminated UTF-16 name.
+            let section = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    high,
+                    low,
+                    wide.as_ptr(),
+                )
+            };
+            if section.is_null() {
+                return Err(last_os("CreateFileMappingW"));
+            }
+            // SAFETY: pure read of thread-local Win32 last error immediately following CreateFileMappingW.
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                // SAFETY: refuse attaching to a pre-existing section; close and retry with a fresh random name.
+                unsafe { CloseHandle(section) };
+                continue;
+            }
+            // SAFETY: `section` is a newly created file-mapping handle of size `total_bytes`.
+            let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
+            let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
+                // SAFETY: closing `section` on mapping failure.
+                unsafe { CloseHandle(section) };
+                return Err(last_os("MapViewOfFile"));
+            };
+            return Ok((
+                name,
+                Mapping {
+                    ptr,
+                    len: total_bytes,
+                    section,
+                },
+            ));
         }
-        // SAFETY: `section` is a valid newly created file-mapping handle of size `total_bytes`.
-        let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
-        let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
-            // SAFETY: closing `section` on mapping failure.
-            unsafe { CloseHandle(section) };
-            return Err(last_os("MapViewOfFile"));
-        };
-        Ok(Mapping {
-            ptr,
-            len: total_bytes,
-            section,
-        })
+        Err(os_err(
+            "CreateFileMappingW",
+            i32::try_from(ERROR_ALREADY_EXISTS).ok(),
+        ))
     }
 
     fn open_and_verify_mapping(name: &str, expected_bytes: usize) -> Result<Mapping, ShmError> {
@@ -1088,6 +1368,54 @@ mod windows_imp {
         Ok(())
     }
 
+    async fn write_all_ctrl_async(ctrl: &OwnedSocket, mut data: &[u8]) -> Result<(), ShmError> {
+        let sock = raw_socket(ctrl);
+        while !data.is_empty() {
+            let chunk = i32::try_from(data.len()).unwrap_or(i32::MAX);
+            // SAFETY: `sock` is open; `data` has at least `chunk` readable bytes.
+            let n = unsafe { ws_send(sock, data.as_ptr(), chunk, 0) };
+            if n == SOCKET_ERROR {
+                // SAFETY: pure thread-local error read.
+                let code = unsafe { WSAGetLastError() };
+                if code == WSAEWOULDBLOCK {
+                    crate::readiness::writable(raw_id(ctrl)).await?;
+                    continue;
+                }
+                return Err(ShmError::PeerDisconnected);
+            }
+            let taken = usize::try_from(n).unwrap_or(0);
+            if taken == 0 {
+                return Err(ShmError::PeerDisconnected);
+            }
+            data = data.get(taken..).unwrap_or(&[]);
+        }
+        Ok(())
+    }
+
+    async fn read_exact_ctrl_async(ctrl: &OwnedSocket, mut buf: &mut [u8]) -> Result<(), ShmError> {
+        let sock = raw_socket(ctrl);
+        while !buf.is_empty() {
+            let chunk = i32::try_from(buf.len()).unwrap_or(i32::MAX);
+            // SAFETY: `sock` is open; `buf` has at least `chunk` writable bytes.
+            let n = unsafe { ws_recv(sock, buf.as_mut_ptr(), chunk, 0) };
+            if n == 0 {
+                return Err(ShmError::PeerDisconnected);
+            }
+            if n == SOCKET_ERROR {
+                // SAFETY: pure thread-local error read.
+                let code = unsafe { WSAGetLastError() };
+                if code == WSAEWOULDBLOCK {
+                    crate::readiness::readable(raw_id(ctrl)).await?;
+                    continue;
+                }
+                return Err(ShmError::PeerDisconnected);
+            }
+            let taken = usize::try_from(n).unwrap_or(0);
+            buf = buf.get_mut(taken..).unwrap_or(&mut []);
+        }
+        Ok(())
+    }
+
     /// Paired `AF_UNIX` cross-process wake + liveness channel on Windows (NEVER `WaitOnAddress`).
     #[derive(Debug)]
     pub(crate) struct WakeChannel {
@@ -1152,32 +1480,17 @@ mod windows_imp {
         }
     }
 
-    fn unique_mapping_seq() -> u64 {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn unique_mapping_name() -> String {
-        let pid = std::process::id();
-        let seq = unique_mapping_seq();
-        format!("Local\\hyper-rt-shm-{pid}-{seq}")
-    }
-
     pub(crate) fn create_pair(
         ring_bytes: usize,
         init_header: impl FnOnce(&Mapping),
     ) -> Result<PairParts, ShmError> {
         let total_bytes = validate_capacity(ring_bytes)?;
-        let name = unique_mapping_name();
-        let map_a = create_named_mapping(&name, total_bytes)?;
+        let (name, map_a) = create_unique_named_mapping(total_bytes)?;
         init_header(&map_a);
         let map_b = open_and_verify_mapping(&name, total_bytes)?;
 
-        let sock_path = std::env::temp_dir().join(format!(
-            "hyper-rt-shm-pair-{}-{}.sock",
-            std::process::id(),
-            unique_mapping_seq()
-        ));
+        let sock_suffix = random_hex_128()?;
+        let sock_path = std::env::temp_dir().join(format!("hyper-rt-shm-pair-{sock_suffix}.sock"));
         let _ = std::fs::remove_file(&sock_path);
         let listener = OsListener::bind(&sock_path)?;
         let ctrl_b = connect_ctrl_blocking(&sock_path)?;
@@ -1244,8 +1557,7 @@ mod windows_imp {
         init_header: impl FnOnce(&Mapping),
     ) -> Result<(Mapping, WakeChannel), ShmError> {
         let total_bytes = validate_capacity(ring_bytes)?;
-        let name = unique_mapping_name();
-        let mapping = create_named_mapping(&name, total_bytes)?;
+        let (name, mapping) = create_unique_named_mapping(total_bytes)?;
         init_header(&mapping);
         let header = encode_handshake(ring_bytes)?;
         let name_bytes = name.as_bytes();
@@ -1259,10 +1571,30 @@ mod windows_imp {
         Ok((mapping, WakeChannel { ctrl }))
     }
 
+    pub(crate) async fn server_handshake_async(
+        ctrl: OwnedSocket,
+        ring_bytes: usize,
+        init_header: impl FnOnce(&Mapping),
+    ) -> Result<(Mapping, WakeChannel), ShmError> {
+        let total_bytes = validate_capacity(ring_bytes)?;
+        let (name, mapping) = create_unique_named_mapping(total_bytes)?;
+        init_header(&mapping);
+        let header = encode_handshake(ring_bytes)?;
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| ShmError::InvalidHeader)?;
+        write_all_ctrl_async(&ctrl, &header).await?;
+        write_all_ctrl_async(&ctrl, &name_len.to_le_bytes()).await?;
+        write_all_ctrl_async(&ctrl, name_bytes).await?;
+        let mut ack = [0u8; 1];
+        read_exact_ctrl_async(&ctrl, &mut ack).await?;
+        Ok((mapping, WakeChannel { ctrl }))
+    }
+
     pub(crate) fn connect_ctrl_blocking(path: &Path) -> Result<OwnedSocket, ShmError> {
         let (sock, started) = localsys::connect(path)?;
         if !matches!(started, crate::netsys::Io::Ready(())) {
             let _ = poll_socket(raw_socket(&sock), POLLWRNORM, None)?;
+            check_socket_error(raw_socket(&sock), "connect(AF_UNIX)")?;
         }
         Ok(sock)
     }
@@ -1271,6 +1603,7 @@ mod windows_imp {
         let (sock, started) = localsys::connect(path)?;
         if !matches!(started, crate::netsys::Io::Ready(())) {
             crate::readiness::writable(raw_id(&sock)).await?;
+            check_socket_error(raw_socket(&sock), "connect(AF_UNIX)")?;
         }
         Ok(sock)
     }
@@ -1293,6 +1626,26 @@ mod windows_imp {
         let name = std::str::from_utf8(&name_bytes).map_err(|_| ShmError::InvalidHeader)?;
         let mapping = open_and_verify_mapping(name, total_bytes)?;
         write_all_ctrl(sock, &[0xACu8])?;
+        Ok((mapping, WakeChannel { ctrl }, ring_bytes))
+    }
+
+    pub(crate) async fn client_handshake_async(
+        ctrl: OwnedSocket,
+    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
+        let mut header = [0u8; HANDSHAKE_BYTES];
+        read_exact_ctrl_async(&ctrl, &mut header).await?;
+        let (ring_bytes, total_bytes) = decode_handshake(&header)?;
+        let mut len_buf = [0u8; 2];
+        read_exact_ctrl_async(&ctrl, &mut len_buf).await?;
+        let name_len = usize::from(u16::from_le_bytes(len_buf));
+        if name_len == 0 || name_len > 256 {
+            return Err(ShmError::InvalidHeader);
+        }
+        let mut name_bytes = vec![0u8; name_len];
+        read_exact_ctrl_async(&ctrl, &mut name_bytes).await?;
+        let name = std::str::from_utf8(&name_bytes).map_err(|_| ShmError::InvalidHeader)?;
+        let mapping = open_and_verify_mapping(name, total_bytes)?;
+        write_all_ctrl_async(&ctrl, &[0xACu8]).await?;
         Ok((mapping, WakeChannel { ctrl }, ring_bytes))
     }
 }

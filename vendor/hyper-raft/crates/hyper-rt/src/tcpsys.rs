@@ -42,7 +42,7 @@ mod imp {
     /// A non-blocking, close-on-exec TCP socket owned here (closed on drop, by `OwnedFd`).
     #[derive(Debug)]
     pub(crate) struct Stream {
-        /// Declared first so persistent driver deregistration runs before `fd` closes.
+        /// Queues persistent driver deregistration when this stream drops or moves via `into_owned`.
         registration: SocketRegistration,
         fd: OwnedFd,
     }
@@ -71,12 +71,17 @@ mod imp {
             self.registration.note_eagain(direction);
         }
 
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
         /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
                 raw: self.raw_id(),
                 generation: self.registration.generation(),
-                clear_ready: self.registration.take_eagain_and_arm(direction),
+                clear_epoch: self.registration.prepare_target(direction),
             }
         }
     }
@@ -547,12 +552,17 @@ mod imp {
             self.registration.note_eagain(direction);
         }
 
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
         /// Builds a generation-tagged readiness target for `direction`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
                 raw: self.raw_id(),
                 generation: self.registration.generation(),
-                clear_ready: self.registration.take_eagain_and_arm(direction),
+                clear_epoch: self.registration.prepare_target(direction),
             }
         }
     }

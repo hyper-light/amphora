@@ -392,6 +392,7 @@ impl Shard {
         driver.set_timer_slack_ns(config.timer_tick_ns.max(1))?;
         registry::bind_cleanup_thread(seed.holder)?;
         let is_sim = driver.kind() == DriverKind::Simulation;
+        let persistent_sockets = driver.kind() == DriverKind::Epoll;
         let generation_base = registry::entry(seed.id).map_or(0, |entry| entry.generation_base);
         let desk = Box::new(ShardContext::new(
             seed.id,
@@ -405,6 +406,7 @@ impl Shard {
                 page_bytes: config.page_bytes,
             },
             is_sim,
+            persistent_sockets,
             driver.clock(),
         ));
         desk.grow_first()?;
@@ -716,10 +718,38 @@ impl Shard {
         while let Some(slot) = self.desk.dirty_timers.pop() {
             self.apply_timer(slot);
         }
+        self.drain_deregisters();
         while let Some(interest) = self.desk.interests.pop() {
             self.apply_interest(interest);
         }
         self.refresh_due();
+    }
+
+    /// Applies queued local and foreign persistent-socket deregistrations before arming new waits so
+    /// closed slots are reclaimed immediately and never compete with `ShardContext::interests`.
+    fn drain_deregisters(&mut self) {
+        let mut local = self.desk.deregisters.take();
+        if !local.is_empty() {
+            for (raw, generation) in local.drain(..) {
+                if !self.core.driver_lost {
+                    self.core
+                        .driver
+                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
+                }
+            }
+        }
+        self.desk.deregisters.set(local);
+        if let Some(entry) = self.desk.entry
+            && entry.foreign_deregisters.has_pending()
+        {
+            entry.foreign_deregisters.drain(|raw, generation| {
+                if !self.core.driver_lost {
+                    self.core
+                        .driver
+                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
+                }
+            });
+        }
     }
 
     /// Keeps the desk's `due_ns`, the earliest time the loop has timed work of its own (docs/runtime.md
@@ -935,11 +965,6 @@ impl Shard {
     /// withdraws a wait its future dropped. A refusal (the table's bound, the driver's) is handed to the task.
     fn apply_interest(&mut self, interest: crate::shard::Interest) {
         match interest.op {
-            crate::shard::InterestOp::Deregister => {
-                if !self.core.driver_lost {
-                    self.core.driver.deregister(interest.raw, interest.tag);
-                }
-            }
             crate::shard::InterestOp::Withdraw {
                 writable, ticket, ..
             } => {
@@ -958,7 +983,7 @@ impl Shard {
                 writable,
                 word,
                 ticket,
-                clear_ready,
+                clear_epoch,
             } => {
                 if self.core.driver_lost {
                     self.desk.refuse_wait(ticket, word, RtError::DriverLost);
@@ -969,7 +994,7 @@ impl Shard {
                     self.desk.withdrawn(ticket);
                     return;
                 }
-                if clear_ready {
+                if clear_epoch != 0 && self.desk.wait_epoch.get() == clear_epoch {
                     self.core.driver.clear_readiness(
                         interest.raw,
                         interests::Readiness::of(writable),
@@ -1069,6 +1094,7 @@ impl Shard {
     fn receive_completions(&mut self, timeout_ns: Option<u64>) -> bool {
         let mut completions = std::mem::take(&mut self.core.completions);
         let result = self.core.driver.wait(timeout_ns, &mut completions);
+        self.desk.advance_wait_epoch();
         if result == Err(RtError::DriverLost) {
             completions.clear();
             self.core.completions = completions;
@@ -1735,6 +1761,16 @@ impl Shard {
         {
             let visited = self.desk.sweep_abandoned();
             count(&self.desk.live.abandons_swept, visited);
+            drained = drained.saturating_add(1);
+        }
+        if entry.foreign_deregisters.has_pending() {
+            entry.foreign_deregisters.drain(|raw, generation| {
+                if !self.core.driver_lost {
+                    self.core
+                        .driver
+                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
+                }
+            });
             drained = drained.saturating_add(1);
         }
         // The runtime's stop, after this batch's messages: a Shutdown at the back of the batch that took no

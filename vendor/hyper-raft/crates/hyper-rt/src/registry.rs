@@ -18,8 +18,12 @@
 //! ring was full).
 #![allow(unsafe_code)]
 
+#[cfg(loom)]
+use loom::sync::atomic::AtomicPtr;
 use std::cell::Cell;
 use std::sync::OnceLock;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::Thread;
 
@@ -104,6 +108,88 @@ pub struct Entry {
     pub(crate) abandoned: AbandonedMarks,
     /// Set with a mark; the shard sweeps the marks when it takes this.
     pub(crate) abandons_marked: AtomicBool,
+    /// Persistent-socket deregistrations (`(raw, generation)`) queued by drops on other threads or
+    /// other shards; drained lock-free by the owning shard without competing with `interests`.
+    pub(crate) foreign_deregisters: ForeignDeregisters,
+}
+
+/// One node in the lock-free MPSC swap-stack of foreign persistent-socket deregistrations.
+struct DeregisterNode {
+    raw: i32,
+    generation: u32,
+    next: *mut DeregisterNode,
+}
+
+/// Lock-free multi-producer, single-consumer swap-stack of off-shard persistent-socket
+/// deregistrations. Zero heap footprint while unused; consumer detaches the entire list in one
+/// wait-free `swap(null)`, so ABA cannot occur.
+#[derive(Debug)]
+pub(crate) struct ForeignDeregisters {
+    head: AtomicPtr<DeregisterNode>,
+}
+
+impl ForeignDeregisters {
+    fn new() -> Self {
+        Self {
+            head: AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// Whether at least one foreign deregistration awaits draining (one `Acquire` load).
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.head.load(Ordering::Acquire).is_null()
+    }
+
+    /// Pushes `(raw, generation)` from any thread without blocking. Returns `false` only on OOM.
+    fn push(&self, raw: i32, generation: u32) -> bool {
+        let layout = std::alloc::Layout::new::<DeregisterNode>();
+        // SAFETY: `DeregisterNode` has non-zero size (`>= 16` bytes); null is checked immediately.
+        let ptr = unsafe { std::alloc::alloc(layout) }.cast::<DeregisterNode>();
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `ptr` is freshly allocated and exclusively owned until published via CAS.
+        unsafe {
+            ptr.write(DeregisterNode {
+                raw,
+                generation,
+                next: std::ptr::null_mut(),
+            });
+        }
+        let mut cur = self.head.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `ptr` is not yet visible to any other thread.
+            unsafe { (*ptr).next = cur };
+            match self
+                .head
+                .compare_exchange_weak(cur, ptr, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    /// Detaches and visits all queued `(raw, generation)` pairs iteratively (zero recursion).
+    pub(crate) fn drain(&self, mut visit: impl FnMut(i32, u32)) {
+        let mut ptr = self.head.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        let layout = std::alloc::Layout::new::<DeregisterNode>();
+        while !ptr.is_null() {
+            // SAFETY: `swap(null, AcqRel)` transferred exclusive ownership of every node in the
+            // chain, each allocated with `layout` and fully initialized in `push`.
+            let node = unsafe { ptr.read() };
+            // SAFETY: `ptr` was allocated with `layout` via `std::alloc::alloc` in `push`.
+            unsafe { std::alloc::dealloc(ptr.cast::<u8>(), layout) };
+            visit(node.raw, node.generation);
+            ptr = node.next;
+        }
+    }
+}
+
+impl Drop for ForeignDeregisters {
+    fn drop(&mut self) {
+        self.drain(|_, _| {});
+    }
 }
 
 /// One page-sized chunk of foreign-abandoned wait marks and its 1-bit-per-slot summary words.
@@ -122,13 +208,10 @@ impl AbandonedChunk {
         let mut summary = Vec::new();
         summary.try_reserve_exact(summary_words).ok()?;
         summary.resize_with(summary_words, || AtomicU64::new(0));
-        let mut boxed = Vec::new();
-        boxed.try_reserve_exact(1).ok()?;
-        boxed.push(Self {
+        Some(Box::new(Self {
             marks: marks.into_boxed_slice(),
             summary: summary.into_boxed_slice(),
-        });
-        boxed.into_iter().next().map(Box::new)
+        }))
     }
 }
 
@@ -323,6 +406,7 @@ impl Entry {
     /// its drop.
     pub(crate) fn close_control(&self) {
         self.control.close();
+        self.foreign_deregisters.drain(|_, _| {});
     }
 
     /// Called inside the existing parking fence protocol, after payload publication.
@@ -350,6 +434,18 @@ impl Entry {
         self.control_pending.publish();
         self.kick_parked();
         true
+    }
+
+    /// Queues persistent driver deregistration for `(raw, generation)` from a foreign thread or
+    /// another shard and wakes the owning shard if parked.
+    pub(crate) fn push_foreign_deregister(&self, raw: i32, generation: u32) {
+        if self.exited.load(Ordering::Acquire) {
+            return;
+        }
+        if self.foreign_deregisters.push(raw, generation) {
+            self.control_pending.publish();
+            self.kick_parked();
+        }
     }
 }
 
@@ -689,6 +785,7 @@ pub(crate) fn register_runtime_slot(
             exited: AtomicBool::new(false),
             abandoned,
             abandons_marked: AtomicBool::new(false),
+            foreign_deregisters: ForeignDeregisters::new(),
         });
         entry.kick = match kick {
             RegisterKick::Kick(kick) => kick,
@@ -1101,6 +1198,24 @@ impl SlotHolder {
     /// The shard id.
     pub fn shard(&self) -> u16 {
         self.shard
+    }
+
+    /// Packs `(shard, generation)` into a non-zero `u64` (bit 0 set as occupied marker).
+    pub(crate) fn pack(self) -> u64 {
+        u64::from(self.generation).checked_shl(17).unwrap_or(0)
+            | u64::from(self.shard).checked_shl(1).unwrap_or(0)
+            | 1
+    }
+
+    /// Unpacks a value produced by [`SlotHolder::pack`]; `0` returns `None`.
+    pub(crate) fn unpack(word: u64) -> Option<Self> {
+        if word & 1 == 0 {
+            return None;
+        }
+        let shard = u16::try_from(word.checked_shr(1).unwrap_or(0) & u64::from(u16::MAX)).ok()?;
+        let generation =
+            u32::try_from(word.checked_shr(17).unwrap_or(0) & u64::from(u32::MAX)).ok()?;
+        Some(Self { shard, generation })
     }
 }
 

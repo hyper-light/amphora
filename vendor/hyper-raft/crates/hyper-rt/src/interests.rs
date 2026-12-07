@@ -24,7 +24,7 @@
 //! nothing is reallocated.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::error::RtError;
 use crate::shard::Ticket;
@@ -68,35 +68,75 @@ pub(crate) fn socket_gen_of(tag: u64) -> u32 {
     u32::try_from((tag >> SOCKET_GEN_SHIFT) & u64::from(SOCKET_GEN_MASK)).unwrap_or(0)
 }
 
-/// Mints a non-zero 30-bit socket generation with zero cross-thread contention on the hot path
-/// (a one-time 10-bit thread prefix paired with a thread-local 20-bit counter).
+/// Mints a non-zero 30-bit socket generation with amortized zero cross-thread contention on the hot
+/// path: each thread claims a disjoint batch of 1,024 generations from a global counter so spawning
+/// thousands of ephemeral threads never wraps onto an earlier thread's prefix.
 pub(crate) fn next_socket_gen() -> u32 {
-    static THREAD_PREFIX: AtomicU32 = AtomicU32::new(1);
+    const BATCH: u32 = 1024;
+    static NEXT_BASE: AtomicU32 = AtomicU32::new(1);
     thread_local! {
-        static LOCAL_GEN: Cell<u32> = Cell::new(
-            (THREAD_PREFIX.fetch_add(1, Ordering::Relaxed) & 0x3FF) << 20
-        );
+        static LOCAL_RANGE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     }
-    LOCAL_GEN.with(|cell| {
-        let prev = cell.get();
-        let prefix = prev & (0x3FF << 20);
-        let low = prev.wrapping_add(1) & 0xF_FFFF;
-        let combined = (prefix | low) & SOCKET_GEN_MASK;
-        let next = if combined == 0 { 1 } else { combined };
-        cell.set(next);
-        next
+    LOCAL_RANGE.with(|cell| {
+        let (mut next, mut remaining) = cell.get();
+        if remaining == 0 {
+            next = NEXT_BASE.fetch_add(BATCH, Ordering::Relaxed);
+            remaining = BATCH;
+        }
+        let mut candidate = next & SOCKET_GEN_MASK;
+        next = next.wrapping_add(1);
+        remaining = remaining.saturating_sub(1);
+        if candidate == 0 {
+            if remaining == 0 {
+                next = NEXT_BASE.fetch_add(BATCH, Ordering::Relaxed);
+                remaining = BATCH;
+            }
+            candidate = next & SOCKET_GEN_MASK;
+            next = next.wrapping_add(1);
+            remaining = remaining.saturating_sub(1);
+            if candidate == 0 {
+                candidate = 1;
+            }
+        }
+        cell.set((next, remaining));
+        candidate
     })
 }
 
+/// Routes a persistent-driver deregistration for `(raw, generation)` to `packed_holder`: directly
+/// onto the current shard's local deregister queue when running on `packed_holder`, else onto that
+/// shard's lock-free foreign deregister inbox.
+fn route_deregister(packed_holder: u64, raw: i32, generation: u32) {
+    let Some(holder) = crate::registry::SlotHolder::unpack(packed_holder) else {
+        return;
+    };
+    let queued_local = crate::registry::with_current(|ctx| {
+        if ctx.incarnation() == Some(holder) {
+            ctx.deregister_socket(raw, generation);
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if !queued_local {
+        let _ = crate::registry::with_holder(holder, |entry| {
+            entry.push_foreign_deregister(raw, generation);
+        });
+    }
+}
+
 /// Per-socket readiness registration metadata owned by crate-managed OS sockets (`tcpsys::Stream`,
-/// `netsys::Socket`): tracks a unique non-zero generation, pending `EAGAIN`/`WouldBlock` direction bits,
-/// and whether the socket was ever armed with a driver so its drop or `into_owned` queues deregistration.
+/// `netsys::Socket`): tracks a unique non-zero generation, the owning persistent-driver shard
+/// incarnation (for local or off-shard deregistration), and the shard wait epoch at which each
+/// direction last observed `WouldBlock`/`EAGAIN`.
 #[derive(Debug)]
 pub(crate) struct SocketRegistration {
     raw: i32,
     generation: u32,
-    eagain: AtomicU8,
-    registered: AtomicBool,
+    owner: AtomicU64,
+    read_eagain_epoch: AtomicU64,
+    write_eagain_epoch: AtomicU64,
 }
 
 impl SocketRegistration {
@@ -105,8 +145,9 @@ impl SocketRegistration {
         Self {
             raw,
             generation: next_socket_gen(),
-            eagain: AtomicU8::new(0),
-            registered: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
+            read_eagain_epoch: AtomicU64::new(0),
+            write_eagain_epoch: AtomicU64::new(0),
         }
     }
 
@@ -115,28 +156,102 @@ impl SocketRegistration {
         self.generation
     }
 
-    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN`.
+    #[inline]
+    fn eagain_slot(&self, direction: Readiness) -> Option<&AtomicU64> {
+        if direction == Readiness::READ {
+            Some(&self.read_eagain_epoch)
+        } else if direction == Readiness::WRITE {
+            Some(&self.write_eagain_epoch)
+        } else {
+            None
+        }
+    }
+
+    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN` during the
+    /// current shard wait epoch. No-op on non-persistent drivers or off-shard threads.
     #[inline]
     pub(crate) fn note_eagain(&self, direction: Readiness) {
-        self.eagain.fetch_or(direction.bits_u8(), Ordering::Relaxed);
+        let Some(slot) = self.eagain_slot(direction) else {
+            return;
+        };
+        let epoch = crate::registry::with_current(|ctx| {
+            if ctx.persistent_sockets() {
+                ctx.wait_epoch()
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
+        if epoch != 0 {
+            slot.store(epoch, Ordering::Relaxed);
+        }
     }
 
-    /// Consumes whether `direction` observed `WouldBlock`/`EAGAIN` since the previous arm and marks
-    /// this socket as registered with the shard's driver.
+    /// Records `WouldBlock`/`EAGAIN` tagged with an explicit `epoch` captured before the syscall
+    /// (used by batched Linux `recvmmsg`).
+    #[cfg(target_os = "linux")]
     #[inline]
-    pub(crate) fn take_eagain_and_arm(&self, direction: Readiness) -> bool {
-        self.registered.store(true, Ordering::Relaxed);
-        let mask = direction.bits_u8();
-        let prev = self.eagain.fetch_and(!mask, Ordering::Relaxed);
-        prev & mask != 0
+    pub(crate) fn note_eagain_at(&self, direction: Readiness, epoch: u64) {
+        if epoch != 0
+            && let Some(slot) = self.eagain_slot(direction)
+        {
+            slot.store(epoch, Ordering::Relaxed);
+        }
     }
 
-    /// Queues persistent driver deregistration if this socket was ever registered on a shard.
+    /// Clears any pending `EAGAIN` marker for `direction` when a non-blocking syscall succeeded, so
+    /// a partial read/write never leaves a stale clear pending for a subsequent await.
+    #[inline]
+    pub(crate) fn note_ready(&self, direction: Readiness) {
+        if let Some(slot) = self.eagain_slot(direction)
+            && slot.load(Ordering::Relaxed) != 0
+        {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Consumes any recorded `EAGAIN` epoch for `direction` and binds this socket to the current
+    /// persistent-driver shard (deregistering any previous persistent shard owner). Returns the
+    /// shard wait epoch to check before clearing cached edge readiness (`0` = do not clear).
+    #[inline]
+    pub(crate) fn prepare_target(&self, direction: Readiness) -> u64 {
+        let recorded = self.eagain_slot(direction).map_or(0, |slot| {
+            if slot.load(Ordering::Relaxed) != 0 {
+                slot.swap(0, Ordering::Relaxed)
+            } else {
+                0
+            }
+        });
+        crate::registry::with_current(|ctx| {
+            if !ctx.persistent_sockets() {
+                return 0;
+            }
+            let epoch = ctx.wait_epoch();
+            let mut switched_shard = false;
+            if let Some(holder) = ctx.incarnation() {
+                let packed = holder.pack();
+                if self.owner.load(Ordering::Relaxed) != packed {
+                    let prev = self.owner.swap(packed, Ordering::AcqRel);
+                    if prev != 0 && prev != packed {
+                        route_deregister(prev, self.raw, self.generation);
+                        switched_shard = true;
+                    }
+                }
+            }
+            if !switched_shard && recorded == epoch {
+                epoch
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0)
+    }
+
+    /// Queues persistent driver deregistration on this socket's owning shard, if any.
     pub(crate) fn deregister(&self) {
-        if self.registered.swap(false, Ordering::Relaxed) {
-            let raw = self.raw;
-            let generation = self.generation;
-            crate::registry::with_current(|ctx| ctx.deregister_socket(raw, generation));
+        let prev = self.owner.swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            route_deregister(prev, self.raw, self.generation);
         }
     }
 }
@@ -204,11 +319,6 @@ impl Readiness {
     #[must_use]
     pub const fn difference(self, other: Readiness) -> Readiness {
         Readiness(self.0 & !other.0)
-    }
-
-    /// Raw direction bitmask (`0..=3`).
-    pub(crate) const fn bits_u8(self) -> u8 {
-        self.0
     }
 
     /// The set as bits, for a completion's `result`.
@@ -997,6 +1107,17 @@ mod tests {
                 );
             }
             assert_eq!(table.used, model.len());
+        }
+    }
+
+    #[test]
+    fn next_socket_gen_is_nonzero_and_unique_past_1024_threads() {
+        let mut seen = std::collections::HashSet::with_capacity(1100);
+        for _ in 0..1100 {
+            let g = std::thread::spawn(next_socket_gen).join().unwrap();
+            assert_ne!(g, 0);
+            assert!(g <= SOCKET_GEN_MASK);
+            assert!(seen.insert(g), "duplicate socket generation {g}");
         }
     }
 }

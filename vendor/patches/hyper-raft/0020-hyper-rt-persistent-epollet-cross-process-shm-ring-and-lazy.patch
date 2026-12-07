@@ -1,5 +1,5 @@
 Subject: hyper-rt persistent EPOLLET, cross-process shm ring, and lazy high-ulimit tables
-Why: Wave 4 W4-C1: eliminate Linux per-await epoll_ctl(MOD) via generation-tagged persistent EPOLLET|EPOLLRDHUP, add safe untrusted-peer cross-process hyper_rt::shm SPSC ring (copy-out-before-parse, bounded monotonic cursors, F_SEAL_SHRINK/XNU/pagefile immutability, zero-CPU eventfd/AF_UNIX wakes), and eliminate +3.1 MiB idle RSS and 36 MALLOC_LARGE regions under ulimit -n 1048576 via two-level lazy Slab/Stage/AbandonedMarks and lazy driver/interest tables
+Why: Wave 4 W4-C1 (+ W4-C1-FIX-1): eliminate Linux per-await epoll_ctl(MOD) via generation-tagged persistent EPOLLET|EPOLLRDHUP with wait-epoch EAGAIN clearing and dedicated local/lock-free foreign deregister queues, add safe untrusted-peer cross-process hyper_rt::shm SPSC ring (copy-out-before-parse, bounded monotonic cursors, F_SEAL_SHRINK/XNU/pagefile-CSPRNG immutability, async readiness handshakes with partial-IO/CTRUNC/SO_ERROR/EINTR-deadline, SIGPIPE-safe sockets, Dekker SeqCst RAII ParkGuard, zero-CPU eventfd/AF_UNIX wakes), and eliminate +3.1 MiB idle RSS and 36 MALLOC_LARGE regions under ulimit -n 1048576 via two-level lazy Slab/Stage/AbandonedMarks and lazy driver/interest tables
 
 diff --git a/crates/hyper-rt/src/cells.rs b/crates/hyper-rt/src/cells.rs
 index 047a729d2aa122da0a3452d3d71a92db57041b5b..e6ee09ff166e725c05d411e89bbc019e8a9c5b7e 100644
@@ -1526,7 +1526,7 @@ index 0000000000000000000000000000000000000000..37902c71e23616fd4eee141a44b92df0
 +    }
 +}
 diff --git a/crates/hyper-rt/src/interests.rs b/crates/hyper-rt/src/interests.rs
-index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b283246a8d86ec 100644
+index a5bc9152783d544910a3c8750f57537e90603c8e..ef077f48c628fc2a3a0939367eb30b0702f87879 100644
 --- a/crates/hyper-rt/src/interests.rs
 +++ b/crates/hyper-rt/src/interests.rs
 @@ -23,6 +23,9 @@
@@ -1534,7 +1534,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
  //! nothing is reallocated.
  
 +use std::cell::Cell;
-+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 +
  use crate::error::RtError;
  use crate::shard::Ticket;
@@ -1552,7 +1552,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
  /// The tag a handle's readiness completions carry.
  pub fn tag_of(raw: i32) -> u64 {
      HANDLE_TAG | u64::from(u32::from_ne_bytes(raw.to_ne_bytes()))
-@@ -47,6 +56,97 @@ pub fn socket_tag_of(raw: i32) -> u64 {
+@@ -47,6 +56,212 @@ pub fn socket_tag_of(raw: i32) -> u64 {
      tag_of(raw) | SOCKET_TAG
  }
  
@@ -1568,35 +1568,75 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
 +    u32::try_from((tag >> SOCKET_GEN_SHIFT) & u64::from(SOCKET_GEN_MASK)).unwrap_or(0)
 +}
 +
-+/// Mints a non-zero 30-bit socket generation with zero cross-thread contention on the hot path
-+/// (a one-time 10-bit thread prefix paired with a thread-local 20-bit counter).
++/// Mints a non-zero 30-bit socket generation with amortized zero cross-thread contention on the hot
++/// path: each thread claims a disjoint batch of 1,024 generations from a global counter so spawning
++/// thousands of ephemeral threads never wraps onto an earlier thread's prefix.
 +pub(crate) fn next_socket_gen() -> u32 {
-+    static THREAD_PREFIX: AtomicU32 = AtomicU32::new(1);
++    const BATCH: u32 = 1024;
++    static NEXT_BASE: AtomicU32 = AtomicU32::new(1);
 +    thread_local! {
-+        static LOCAL_GEN: Cell<u32> = Cell::new(
-+            (THREAD_PREFIX.fetch_add(1, Ordering::Relaxed) & 0x3FF) << 20
-+        );
++        static LOCAL_RANGE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
 +    }
-+    LOCAL_GEN.with(|cell| {
-+        let prev = cell.get();
-+        let prefix = prev & (0x3FF << 20);
-+        let low = prev.wrapping_add(1) & 0xF_FFFF;
-+        let combined = (prefix | low) & SOCKET_GEN_MASK;
-+        let next = if combined == 0 { 1 } else { combined };
-+        cell.set(next);
-+        next
++    LOCAL_RANGE.with(|cell| {
++        let (mut next, mut remaining) = cell.get();
++        if remaining == 0 {
++            next = NEXT_BASE.fetch_add(BATCH, Ordering::Relaxed);
++            remaining = BATCH;
++        }
++        let mut candidate = next & SOCKET_GEN_MASK;
++        next = next.wrapping_add(1);
++        remaining = remaining.saturating_sub(1);
++        if candidate == 0 {
++            if remaining == 0 {
++                next = NEXT_BASE.fetch_add(BATCH, Ordering::Relaxed);
++                remaining = BATCH;
++            }
++            candidate = next & SOCKET_GEN_MASK;
++            next = next.wrapping_add(1);
++            remaining = remaining.saturating_sub(1);
++            if candidate == 0 {
++                candidate = 1;
++            }
++        }
++        cell.set((next, remaining));
++        candidate
 +    })
 +}
 +
++/// Routes a persistent-driver deregistration for `(raw, generation)` to `packed_holder`: directly
++/// onto the current shard's local deregister queue when running on `packed_holder`, else onto that
++/// shard's lock-free foreign deregister inbox.
++fn route_deregister(packed_holder: u64, raw: i32, generation: u32) {
++    let Some(holder) = crate::registry::SlotHolder::unpack(packed_holder) else {
++        return;
++    };
++    let queued_local = crate::registry::with_current(|ctx| {
++        if ctx.incarnation() == Some(holder) {
++            ctx.deregister_socket(raw, generation);
++            true
++        } else {
++            false
++        }
++    })
++    .unwrap_or(false);
++    if !queued_local {
++        let _ = crate::registry::with_holder(holder, |entry| {
++            entry.push_foreign_deregister(raw, generation);
++        });
++    }
++}
++
 +/// Per-socket readiness registration metadata owned by crate-managed OS sockets (`tcpsys::Stream`,
-+/// `netsys::Socket`): tracks a unique non-zero generation, pending `EAGAIN`/`WouldBlock` direction bits,
-+/// and whether the socket was ever armed with a driver so its drop or `into_owned` queues deregistration.
++/// `netsys::Socket`): tracks a unique non-zero generation, the owning persistent-driver shard
++/// incarnation (for local or off-shard deregistration), and the shard wait epoch at which each
++/// direction last observed `WouldBlock`/`EAGAIN`.
 +#[derive(Debug)]
 +pub(crate) struct SocketRegistration {
 +    raw: i32,
 +    generation: u32,
-+    eagain: AtomicU8,
-+    registered: AtomicBool,
++    owner: AtomicU64,
++    read_eagain_epoch: AtomicU64,
++    write_eagain_epoch: AtomicU64,
 +}
 +
 +impl SocketRegistration {
@@ -1605,8 +1645,9 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
 +        Self {
 +            raw,
 +            generation: next_socket_gen(),
-+            eagain: AtomicU8::new(0),
-+            registered: AtomicBool::new(false),
++            owner: AtomicU64::new(0),
++            read_eagain_epoch: AtomicU64::new(0),
++            write_eagain_epoch: AtomicU64::new(0),
 +        }
 +    }
 +
@@ -1615,28 +1656,102 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
 +        self.generation
 +    }
 +
-+    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN`.
++    #[inline]
++    fn eagain_slot(&self, direction: Readiness) -> Option<&AtomicU64> {
++        if direction == Readiness::READ {
++            Some(&self.read_eagain_epoch)
++        } else if direction == Readiness::WRITE {
++            Some(&self.write_eagain_epoch)
++        } else {
++            None
++        }
++    }
++
++    /// Records that a non-blocking syscall in `direction` returned `WouldBlock`/`EAGAIN` during the
++    /// current shard wait epoch. No-op on non-persistent drivers or off-shard threads.
 +    #[inline]
 +    pub(crate) fn note_eagain(&self, direction: Readiness) {
-+        self.eagain.fetch_or(direction.bits_u8(), Ordering::Relaxed);
++        let Some(slot) = self.eagain_slot(direction) else {
++            return;
++        };
++        let epoch = crate::registry::with_current(|ctx| {
++            if ctx.persistent_sockets() {
++                ctx.wait_epoch()
++            } else {
++                0
++            }
++        })
++        .unwrap_or(0);
++        if epoch != 0 {
++            slot.store(epoch, Ordering::Relaxed);
++        }
 +    }
 +
-+    /// Consumes whether `direction` observed `WouldBlock`/`EAGAIN` since the previous arm and marks
-+    /// this socket as registered with the shard's driver.
++    /// Records `WouldBlock`/`EAGAIN` tagged with an explicit `epoch` captured before the syscall
++    /// (used by batched Linux `recvmmsg`).
++    #[cfg(target_os = "linux")]
 +    #[inline]
-+    pub(crate) fn take_eagain_and_arm(&self, direction: Readiness) -> bool {
-+        self.registered.store(true, Ordering::Relaxed);
-+        let mask = direction.bits_u8();
-+        let prev = self.eagain.fetch_and(!mask, Ordering::Relaxed);
-+        prev & mask != 0
++    pub(crate) fn note_eagain_at(&self, direction: Readiness, epoch: u64) {
++        if epoch != 0
++            && let Some(slot) = self.eagain_slot(direction)
++        {
++            slot.store(epoch, Ordering::Relaxed);
++        }
 +    }
 +
-+    /// Queues persistent driver deregistration if this socket was ever registered on a shard.
++    /// Clears any pending `EAGAIN` marker for `direction` when a non-blocking syscall succeeded, so
++    /// a partial read/write never leaves a stale clear pending for a subsequent await.
++    #[inline]
++    pub(crate) fn note_ready(&self, direction: Readiness) {
++        if let Some(slot) = self.eagain_slot(direction)
++            && slot.load(Ordering::Relaxed) != 0
++        {
++            slot.store(0, Ordering::Relaxed);
++        }
++    }
++
++    /// Consumes any recorded `EAGAIN` epoch for `direction` and binds this socket to the current
++    /// persistent-driver shard (deregistering any previous persistent shard owner). Returns the
++    /// shard wait epoch to check before clearing cached edge readiness (`0` = do not clear).
++    #[inline]
++    pub(crate) fn prepare_target(&self, direction: Readiness) -> u64 {
++        let recorded = self.eagain_slot(direction).map_or(0, |slot| {
++            if slot.load(Ordering::Relaxed) != 0 {
++                slot.swap(0, Ordering::Relaxed)
++            } else {
++                0
++            }
++        });
++        crate::registry::with_current(|ctx| {
++            if !ctx.persistent_sockets() {
++                return 0;
++            }
++            let epoch = ctx.wait_epoch();
++            let mut switched_shard = false;
++            if let Some(holder) = ctx.incarnation() {
++                let packed = holder.pack();
++                if self.owner.load(Ordering::Relaxed) != packed {
++                    let prev = self.owner.swap(packed, Ordering::AcqRel);
++                    if prev != 0 && prev != packed {
++                        route_deregister(prev, self.raw, self.generation);
++                        switched_shard = true;
++                    }
++                }
++            }
++            if !switched_shard && recorded == epoch {
++                epoch
++            } else {
++                0
++            }
++        })
++        .unwrap_or(0)
++    }
++
++    /// Queues persistent driver deregistration on this socket's owning shard, if any.
 +    pub(crate) fn deregister(&self) {
-+        if self.registered.swap(false, Ordering::Relaxed) {
-+            let raw = self.raw;
-+            let generation = self.generation;
-+            crate::registry::with_current(|ctx| ctx.deregister_socket(raw, generation));
++        let prev = self.owner.swap(0, Ordering::AcqRel);
++        if prev != 0 {
++            route_deregister(prev, self.raw, self.generation);
 +        }
 +    }
 +}
@@ -1650,7 +1765,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
  /// Whether a handle's tag says it is a socket.
  pub fn is_socket_tag(tag: u64) -> bool {
      tag & (HANDLE_TAG | SOCKET_TAG) == HANDLE_TAG | SOCKET_TAG
-@@ -94,6 +194,23 @@ impl Readiness {
+@@ -94,6 +309,18 @@ impl Readiness {
          Readiness(self.0 | other.0)
      }
  
@@ -1666,15 +1781,10 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
 +        Readiness(self.0 & !other.0)
 +    }
 +
-+    /// Raw direction bitmask (`0..=3`).
-+    pub(crate) const fn bits_u8(self) -> u8 {
-+        self.0
-+    }
-+
      /// The set as bits, for a completion's `result`.
      pub fn bits(self) -> i32 {
          i32::from(self.0)
-@@ -266,6 +383,8 @@ pub(crate) struct Interests {
+@@ -266,6 +493,8 @@ pub(crate) struct Interests {
      /// Handles in the table now.
      used: usize,
      bound: usize,
@@ -1683,7 +1793,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
  }
  
  /// A handle table of `slots` vacant slots, or the allocator's refusal.
-@@ -291,17 +410,26 @@ fn home(raw: i32, slots: usize) -> usize {
+@@ -291,17 +520,26 @@ fn home(raw: i32, slots: usize) -> usize {
  }
  
  impl Interests {
@@ -1714,7 +1824,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
          // At most `bound` handles at a load of a half or less: probes stay short and one is always vacant.
          let max_slots = bound
              .max(1)
-@@ -323,6 +451,7 @@ impl Interests {
+@@ -323,6 +561,7 @@ impl Interests {
              max_slots,
              used: 0,
              bound,
@@ -1722,7 +1832,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
          })
      }
  
-@@ -470,7 +599,7 @@ impl Interests {
+@@ -470,7 +709,7 @@ impl Interests {
          self.used = self.used.saturating_sub(1);
      }
  
@@ -1731,7 +1841,7 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
      fn node(&mut self, word: u64, ticket: Ticket, next: u32) -> Result<u32, RtError> {
          let fresh = Node { word, ticket, next };
          if let Some(index) = self.free.pop()
-@@ -488,6 +617,36 @@ impl Interests {
+@@ -488,6 +727,36 @@ impl Interests {
          if self.nodes.len() >= self.bound {
              return Err(refused);
          }
@@ -1768,6 +1878,22 @@ index a5bc9152783d544910a3c8750f57537e90603c8e..5161d1e05bb5f90d786b285067b28324
          let index = u32::try_from(self.nodes.len()).map_err(|_| refused)?;
          // Within the reservation: no allocation.
          self.nodes.push(fresh);
+@@ -840,4 +1109,15 @@ mod tests {
+             assert_eq!(table.used, model.len());
+         }
+     }
++
++    #[test]
++    fn next_socket_gen_is_nonzero_and_unique_past_1024_threads() {
++        let mut seen = std::collections::HashSet::with_capacity(1100);
++        for _ in 0..1100 {
++            let g = std::thread::spawn(next_socket_gen).join().unwrap();
++            assert_ne!(g, 0);
++            assert!(g <= SOCKET_GEN_MASK);
++            assert!(seen.insert(g), "duplicate socket generation {g}");
++        }
++    }
+ }
 diff --git a/crates/hyper-rt/src/iocp.rs b/crates/hyper-rt/src/iocp.rs
 index f7ba42e7c163b1fab2b18e52de097cd380435790..81d0eceea3addebaaea9c1d3bb107d13b1d43bf4 100644
 --- a/crates/hyper-rt/src/iocp.rs
@@ -1894,7 +2020,7 @@ index b06c0b7ff10e1779e33e2d2f4da0f585a9d277de..d20b705f257312e326cdc205cdad433b
  pub mod iocp;
  #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 diff --git a/crates/hyper-rt/src/local.rs b/crates/hyper-rt/src/local.rs
-index 2fad79e789a4ab160a41a545289c38edd828899f..52e56d9a5b9b935a201881b20c5f0b9d0ca2c287 100644
+index 2fad79e789a4ab160a41a545289c38edd828899f..924f3f59de47e25acded900c790af95d5d98835e 100644
 --- a/crates/hyper-rt/src/local.rs
 +++ b/crates/hyper-rt/src/local.rs
 @@ -18,14 +18,15 @@ use std::path::{Path, PathBuf};
@@ -1916,15 +2042,19 @@ index 2fad79e789a4ab160a41a545289c38edd828899f..52e56d9a5b9b935a201881b20c5f0b9d
  };
  use crate::tcpsys::{self, Stream};
  
-@@ -92,10 +93,15 @@ impl LocalListener {
+@@ -92,10 +93,18 @@ impl LocalListener {
      /// of attempts before it yields to the driver.
      pub async fn accept(&self) -> Result<LocalStream, RtError> {
          loop {
 +            let mut blocked = false;
              for _ in 0..self.backlog {
                  let accepted = match tcpsys::accept(&self.stream)? {
-                     Io::Ready(accepted) => accepted,
+-                    Io::Ready(accepted) => accepted,
 -                    Io::WouldBlock => break,
++                    Io::Ready(accepted) => {
++                        self.stream.note_ready(Readiness::READ);
++                        accepted
++                    }
 +                    Io::WouldBlock => {
 +                        self.stream.note_eagain(Readiness::READ);
 +                        blocked = true;
@@ -1933,7 +2063,7 @@ index 2fad79e789a4ab160a41a545289c38edd828899f..52e56d9a5b9b935a201881b20c5f0b9d
                      Io::Interrupted | Io::Astray => continue,
                  };
                  // Refused: closed by the drop, the refusal a client sees as an end of stream.
-@@ -107,7 +113,11 @@ impl LocalListener {
+@@ -107,7 +116,11 @@ impl LocalListener {
                      return Ok(LocalStream { inner });
                  }
              }
@@ -1946,7 +2076,7 @@ index 2fad79e789a4ab160a41a545289c38edd828899f..52e56d9a5b9b935a201881b20c5f0b9d
          }
      }
  }
-@@ -124,7 +134,8 @@ impl LocalStream {
+@@ -124,7 +137,8 @@ impl LocalStream {
          let (owned, started) = localsys::connect(path)?;
          let stream = tcpsys::adopt(owned)?;
          if let Io::WouldBlock | Io::Interrupted | Io::Astray = started {
@@ -1957,10 +2087,10 @@ index 2fad79e789a4ab160a41a545289c38edd828899f..52e56d9a5b9b935a201881b20c5f0b9d
                  return Err(RtError::DriverRefused {
                      call: "connect(AF_UNIX)",
 diff --git a/crates/hyper-rt/src/netsys.rs b/crates/hyper-rt/src/netsys.rs
-index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a02730d18a 100644
+index d94f6b5802b183b7258b31f08d48802fe13ce4ca..f52b2d168213a2912b4a7c430e5174317dd8b5d4 100644
 --- a/crates/hyper-rt/src/netsys.rs
 +++ b/crates/hyper-rt/src/netsys.rs
-@@ -100,19 +100,45 @@ mod imp {
+@@ -100,19 +100,56 @@ mod imp {
      use super::{Family, Io, Ipv4Addr, SocketAddrV4};
      use crate::driver::refused;
      use crate::error::RtError;
@@ -1969,7 +2099,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
      /// A non-blocking OS UDP socket owned here (closed on drop, by `OwnedFd`), and its family.
      #[derive(Debug)]
      pub(crate) struct Socket {
-+        /// Declared first so persistent driver deregistration runs before `fd` closes.
++        /// Queues persistent driver deregistration when this socket drops.
 +        registration: SocketRegistration,
          fd: OwnedFd,
          family: Family,
@@ -1995,18 +2125,29 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
 +            self.registration.note_eagain(direction);
 +        }
 +
++        /// Records `WouldBlock`/`EAGAIN` tagged with an explicit `epoch` captured before `recvmmsg`.
++        #[cfg(target_os = "linux")]
++        pub(crate) fn note_eagain_at(&self, direction: Readiness, epoch: u64) {
++            self.registration.note_eagain_at(direction, epoch);
++        }
++
++        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
++        pub(crate) fn note_ready(&self, direction: Readiness) {
++            self.registration.note_ready(direction);
++        }
++
 +        /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
 +        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
 +            crate::readiness::Target::Socket {
 +                raw: self.raw_id(),
 +                generation: self.registration.generation(),
-+                clear_ready: self.registration.take_eagain_and_arm(direction),
++                clear_epoch: self.registration.prepare_target(direction),
 +            }
 +        }
      }
  
      /// The `Io` a failed non-blocking call maps to, or the refusal it is.
-@@ -362,7 +388,7 @@ mod imp {
+@@ -362,7 +399,7 @@ mod imp {
                  .map_err(|e| refused("setsockopt(IPV6_V6ONLY)", e))?;
          }
          set_dont_fragment(&fd, family)?;
@@ -2015,7 +2156,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
      }
  
      /// Sets the don't-fragment bit on every datagram the socket sends, and has the kernel leave the
-@@ -489,7 +515,7 @@ mod imp {
+@@ -489,7 +526,7 @@ mod imp {
              .map_err(|e| refused("fcntl(CLOEXEC)", e))?;
          rustix::io::ioctl_fionbio(&fd, true).map_err(|e| refused("ioctl(FIONBIO)", e))?;
          set_dont_fragment(&fd, family)?;
@@ -2024,7 +2165,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
      }
  
      /// The owned OS handle [`adopt`] takes: a file descriptor.
-@@ -498,6 +524,7 @@ mod imp {
+@@ -498,6 +535,7 @@ mod imp {
      /// Gives up the socket's descriptor — the counterpart to [`adopt`], for a supervisor that binds a
      /// socket and hands it to the process it spawns.
      pub(crate) fn into_owned(socket: Socket) -> OwnedDatagram {
@@ -2032,7 +2173,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
          socket.fd
      }
  
-@@ -593,17 +620,20 @@ pub(crate) mod imp {
+@@ -593,17 +631,20 @@ pub(crate) mod imp {
  
      use super::{Family, Io, Ipv4Addr, SocketAddr, SocketAddrV4};
      use crate::error::RtError;
@@ -2053,7 +2194,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
              // SAFETY: our socket, created by `socket()`; closed exactly once here.
              unsafe { closesocket(self.socket) };
          }
-@@ -658,6 +688,16 @@ pub(crate) mod imp {
+@@ -658,6 +699,16 @@ pub(crate) mod imp {
      }
  
      impl Socket {
@@ -2070,7 +2211,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
          /// The readiness handle a `crate::readiness` future registers. A Winsock `SOCKET` is pointer-width
          /// but a kernel handle-table value that fits in a positive `i32` in practice; the readiness seam
          /// (and the AFD reactor that reconstructs it) carry it as that `i32`, the width a Unix fd uses.
-@@ -668,6 +708,20 @@ pub(crate) mod imp {
+@@ -668,6 +719,25 @@ pub(crate) mod imp {
              let low = u32::try_from(self.socket).unwrap_or(u32::MAX);
              i32::from_ne_bytes(low.to_ne_bytes())
          }
@@ -2080,18 +2221,23 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
 +            self.registration.note_eagain(direction);
 +        }
 +
++        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
++        pub(crate) fn note_ready(&self, direction: Readiness) {
++            self.registration.note_ready(direction);
++        }
++
 +        /// Builds a generation-tagged readiness target for `direction`.
 +        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
 +            crate::readiness::Target::Socket {
 +                raw: self.raw_id(),
 +                generation: self.registration.generation(),
-+                clear_ready: self.registration.take_eagain_and_arm(direction),
++                clear_epoch: self.registration.prepare_target(direction),
 +            }
 +        }
      }
  
      /// A non-blocking datagram socket of `family`, IPv6 only when IPv6, sending with the don't-fragment
-@@ -683,10 +737,7 @@ pub(crate) mod imp {
+@@ -683,10 +753,7 @@ pub(crate) mod imp {
          if raw == INVALID_SOCKET {
              return Err(last("socket(DGRAM)"));
          }
@@ -2103,7 +2249,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
          set_nonblocking(socket.socket)?;
          set_no_connreset(socket.socket)?;
          if family == Family::V6 {
-@@ -993,10 +1044,7 @@ pub(crate) mod imp {
+@@ -993,10 +1060,7 @@ pub(crate) mod imp {
          };
          // Owned from here: the drop closes it once, on every refusal below too. The family is read from
          // the bound address before anything family-specific is set.
@@ -2115,7 +2261,7 @@ index d94f6b5802b183b7258b31f08d48802fe13ce4ca..ea33634effc611c5c299e1e37c0576a0
          let kind = int_option(socket.socket, SOL_SOCKET, SO_TYPE, "getsockopt(SO_TYPE)")?;
          if kind != SOCK_DGRAM {
              return Err(RtError::DriverRefused {
-@@ -1018,6 +1066,7 @@ pub(crate) mod imp {
+@@ -1018,6 +1082,7 @@ pub(crate) mod imp {
      pub(crate) fn into_owned(socket: Socket) -> OwnedDatagram {
          use std::os::windows::io::{FromRawSocket, RawSocket};
          // The drop must not close what is handed over: the handle moves to the `OwnedSocket` instead.
@@ -2150,7 +2296,7 @@ index 067698504f6fa5727c000feeaa0c052c5094c07f..a47fff39567f3ddbab75f9c1d482d258
      /// `Mem` when the allocator refuses; the queue is unchanged for the slots it had room for.
      pub fn reserve(&self, slot: usize) -> Result<(), RtError> {
 diff --git a/crates/hyper-rt/src/readiness.rs b/crates/hyper-rt/src/readiness.rs
-index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51d807d687 100644
+index 634ff5652d6c19201dd590c5676593a621961672..1b4c70b72055c81f24631d9508273ccc065f4469 100644
 --- a/crates/hyper-rt/src/readiness.rs
 +++ b/crates/hyper-rt/src/readiness.rs
 @@ -53,8 +53,13 @@ pub(crate) enum Target {
@@ -2159,12 +2305,12 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
      Os(i32),
 -    /// A socket this crate opened, which the driver watches as one ([`crate::interests::SOCKET_TAG`]).
 -    Socket(i32),
-+    /// A socket this crate opened, carrying its generation and whether `WouldBlock`/`EAGAIN` was observed
-+    /// since the prior wake ([`crate::interests::SOCKET_TAG`]).
++    /// A socket this crate opened, carrying its generation and the shard wait epoch at which
++    /// `WouldBlock`/`EAGAIN` was observed (`0` = do not clear cached edge readiness).
 +    Socket {
 +        raw: i32,
 +        generation: u32,
-+        clear_ready: bool,
++        clear_epoch: u64,
 +    },
      /// A simulated socket's index on the shard's desk.
      Sim(u16),
@@ -2186,8 +2332,8 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
 +            Target::Socket {
 +                raw,
 +                generation,
-+                clear_ready,
-+            } => ctx.register_socket_interest(raw, generation, writable, clear_ready, word),
++                clear_epoch,
++            } => ctx.register_socket_interest(raw, generation, writable, clear_epoch, word),
              Target::Sim(index) => ctx.take_wait(None, writable, word).and_then(|ticket| {
                  crate::sim::sim_register(index, writable, word, ticket)
                      .map(|()| ticket)
@@ -2195,8 +2341,8 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
                      })
              }),
          });
-+        if let Target::Socket { clear_ready, .. } = &mut self.target {
-+            *clear_ready = false;
++        if let Target::Socket { clear_epoch, .. } = &mut self.target {
++            *clear_epoch = 0;
 +        }
          match registered {
              Some(Ok(ticket)) => {
@@ -2206,7 +2352,7 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
              Target::Os(raw) => ctx.group_member(
                  group,
 -                Some((raw, crate::interests::tag_of(raw))),
-+                Some((raw, crate::interests::tag_of(raw), false)),
++                Some((raw, crate::interests::tag_of(raw), 0)),
                  writable,
                  word,
                  key,
@@ -2215,14 +2361,14 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
 +            Target::Socket {
 +                raw,
 +                generation,
-+                clear_ready,
++                clear_epoch,
 +            } => ctx.group_member(
                  group,
 -                Some((raw, crate::interests::socket_tag_of(raw))),
 +                Some((
 +                    raw,
 +                    crate::interests::socket_tag_of_gen(raw, generation),
-+                    clear_ready,
++                    clear_epoch,
 +                )),
                  writable,
                  word,
@@ -2245,10 +2391,23 @@ index 634ff5652d6c19201dd590c5676593a621961672..538fb90df8efa4f99ce8e3911e7bdc51
  pub(crate) fn ready(target: Target, writable: bool) -> Ready {
      Ready {
 diff --git a/crates/hyper-rt/src/registry.rs b/crates/hyper-rt/src/registry.rs
-index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5ee2f0640e 100644
+index 30a08e1690fa2065fcea6ba7823565936faab9a8..0d3cd8217d625a710d3bdec127f01ea5920d42ee 100644
 --- a/crates/hyper-rt/src/registry.rs
 +++ b/crates/hyper-rt/src/registry.rs
-@@ -99,17 +99,220 @@ pub struct Entry {
+@@ -18,8 +18,12 @@
+ //! ring was full).
+ #![allow(unsafe_code)]
+ 
++#[cfg(loom)]
++use loom::sync::atomic::AtomicPtr;
+ use std::cell::Cell;
+ use std::sync::OnceLock;
++#[cfg(not(loom))]
++use std::sync::atomic::AtomicPtr;
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::thread::Thread;
+ 
+@@ -99,15 +103,297 @@ pub struct Entry {
      pub exited: AtomicBool,
      /// Readiness waits of this shard dropped on another shard or off any: per wait slot, the dropped wait's
      /// generation plus one (zero: none), swept by the shard's next control drain (mantle's final review,
@@ -2264,8 +2423,90 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 +    pub(crate) abandoned: AbandonedMarks,
      /// Set with a mark; the shard sweeps the marks when it takes this.
      pub(crate) abandons_marked: AtomicBool,
- }
- 
++    /// Persistent-socket deregistrations (`(raw, generation)`) queued by drops on other threads or
++    /// other shards; drained lock-free by the owning shard without competing with `interests`.
++    pub(crate) foreign_deregisters: ForeignDeregisters,
++}
++
++/// One node in the lock-free MPSC swap-stack of foreign persistent-socket deregistrations.
++struct DeregisterNode {
++    raw: i32,
++    generation: u32,
++    next: *mut DeregisterNode,
++}
++
++/// Lock-free multi-producer, single-consumer swap-stack of off-shard persistent-socket
++/// deregistrations. Zero heap footprint while unused; consumer detaches the entire list in one
++/// wait-free `swap(null)`, so ABA cannot occur.
++#[derive(Debug)]
++pub(crate) struct ForeignDeregisters {
++    head: AtomicPtr<DeregisterNode>,
++}
++
++impl ForeignDeregisters {
++    fn new() -> Self {
++        Self {
++            head: AtomicPtr::new(std::ptr::null_mut()),
++        }
++    }
++
++    /// Whether at least one foreign deregistration awaits draining (one `Acquire` load).
++    pub(crate) fn has_pending(&self) -> bool {
++        !self.head.load(Ordering::Acquire).is_null()
++    }
++
++    /// Pushes `(raw, generation)` from any thread without blocking. Returns `false` only on OOM.
++    fn push(&self, raw: i32, generation: u32) -> bool {
++        let layout = std::alloc::Layout::new::<DeregisterNode>();
++        // SAFETY: `DeregisterNode` has non-zero size (`>= 16` bytes); null is checked immediately.
++        let ptr = unsafe { std::alloc::alloc(layout) }.cast::<DeregisterNode>();
++        if ptr.is_null() {
++            return false;
++        }
++        // SAFETY: `ptr` is freshly allocated and exclusively owned until published via CAS.
++        unsafe {
++            ptr.write(DeregisterNode {
++                raw,
++                generation,
++                next: std::ptr::null_mut(),
++            });
++        }
++        let mut cur = self.head.load(Ordering::Relaxed);
++        loop {
++            // SAFETY: `ptr` is not yet visible to any other thread.
++            unsafe { (*ptr).next = cur };
++            match self
++                .head
++                .compare_exchange_weak(cur, ptr, Ordering::Release, Ordering::Relaxed)
++            {
++                Ok(_) => return true,
++                Err(observed) => cur = observed,
++            }
++        }
++    }
++
++    /// Detaches and visits all queued `(raw, generation)` pairs iteratively (zero recursion).
++    pub(crate) fn drain(&self, mut visit: impl FnMut(i32, u32)) {
++        let mut ptr = self.head.swap(std::ptr::null_mut(), Ordering::AcqRel);
++        let layout = std::alloc::Layout::new::<DeregisterNode>();
++        while !ptr.is_null() {
++            // SAFETY: `swap(null, AcqRel)` transferred exclusive ownership of every node in the
++            // chain, each allocated with `layout` and fully initialized in `push`.
++            let node = unsafe { ptr.read() };
++            // SAFETY: `ptr` was allocated with `layout` via `std::alloc::alloc` in `push`.
++            unsafe { std::alloc::dealloc(ptr.cast::<u8>(), layout) };
++            visit(node.raw, node.generation);
++            ptr = node.next;
++        }
++    }
++}
++
++impl Drop for ForeignDeregisters {
++    fn drop(&mut self) {
++        self.drain(|_, _| {});
++    }
++}
++
 +/// One page-sized chunk of foreign-abandoned wait marks and its 1-bit-per-slot summary words.
 +#[derive(Debug)]
 +struct AbandonedChunk {
@@ -2282,13 +2523,10 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 +        let mut summary = Vec::new();
 +        summary.try_reserve_exact(summary_words).ok()?;
 +        summary.resize_with(summary_words, || AtomicU64::new(0));
-+        let mut boxed = Vec::new();
-+        boxed.try_reserve_exact(1).ok()?;
-+        boxed.push(Self {
++        Some(Box::new(Self {
 +            marks: marks.into_boxed_slice(),
 +            summary: summary.into_boxed_slice(),
-+        });
-+        boxed.into_iter().next().map(Box::new)
++        }))
 +    }
 +}
 +
@@ -2471,12 +2709,18 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 +        }
 +        visited
 +    }
-+}
-+
+ }
+ 
  impl Entry {
-     /// The next control message while the queue is open: the shard's drain.
-     pub(crate) fn take_control(&self) -> Option<Control> {
-@@ -140,22 +343,9 @@ impl Entry {
+@@ -120,6 +406,7 @@ impl Entry {
+     /// its drop.
+     pub(crate) fn close_control(&self) {
+         self.control.close();
++        self.foreign_deregisters.drain(|_, _| {});
+     }
+ 
+     /// Called inside the existing parking fence protocol, after payload publication.
+@@ -140,27 +427,26 @@ impl Entry {
      /// would: the mark, then the flag, then the control mark and a kick. False only for a slot past the
      /// marks, which no ticket of this shard names.
      pub(crate) fn mark_abandoned(&self, slot: u32, generation: u32) -> bool {
@@ -2484,8 +2728,7 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 -            .ok()
 -            .and_then(|slot| self.abandoned.get(slot))
 -        else {
-+        if !self.abandoned.mark(slot, generation) {
-             return false;
+-            return false;
 -        };
 -        mark.store(u64::from(generation).saturating_add(1), Ordering::Release);
 -        // The slot's summary bit after its mark: a sweep that takes the bit then finds the mark.
@@ -2494,14 +2737,32 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 -            .ok()
 -            .and_then(|word| self.abandoned_summary.get(word))
 -        else {
--            return false;
++        if !self.abandoned.mark(slot, generation) {
+             return false;
 -        };
 -        summary.fetch_or(1u64 << bit, Ordering::AcqRel);
 +        }
          self.abandons_marked.store(true, Ordering::Release);
          self.control_pending.publish();
          self.kick_parked();
-@@ -423,7 +613,7 @@ pub(crate) fn register_slot(
+         true
+     }
++
++    /// Queues persistent driver deregistration for `(raw, generation)` from a foreign thread or
++    /// another shard and wakes the owning shard if parked.
++    pub(crate) fn push_foreign_deregister(&self, raw: i32, generation: u32) {
++        if self.exited.load(Ordering::Acquire) {
++            return;
++        }
++        if self.foreign_deregisters.push(raw, generation) {
++            self.control_pending.publish();
++            self.kick_parked();
++        }
++    }
+ }
+ 
+ /// A shard's forward-progress pulse, readable from any thread with no shard round-trip (§4.14; the same
+@@ -423,7 +709,7 @@ pub(crate) fn register_slot(
      waits: usize,
      kick: RegisterKick,
  ) -> Result<SlotHolder, RtError> {
@@ -2510,7 +2771,7 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
  }
  
  /// Registers the cold resources; the shard binds its cleanup thread at its build.
-@@ -431,12 +621,14 @@ pub(crate) fn register_runtime_slot(
+@@ -431,12 +717,14 @@ pub(crate) fn register_runtime_slot(
      wake_slots: usize,
      control_bound: usize,
      waits: usize,
@@ -2527,7 +2788,7 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
      for (index, slot) in SLOTS.iter().enumerate() {
          let free = slot.generation.load(Ordering::Acquire);
          if free & 1 == 0 {
-@@ -465,6 +657,11 @@ pub(crate) fn register_runtime_slot(
+@@ -465,6 +753,11 @@ pub(crate) fn register_runtime_slot(
                  what: "a registration's control queue taken twice",
              });
          };
@@ -2539,7 +2800,7 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
          let wakes = WakeBitmap::new(wake_slots);
          let holder = SlotHolder {
              shard: id,
-@@ -490,8 +687,7 @@ pub(crate) fn register_runtime_slot(
+@@ -490,9 +783,9 @@ pub(crate) fn register_runtime_slot(
              parking: Parking::new(),
              pulse: Pulse::default(),
              exited: AtomicBool::new(false),
@@ -2547,13 +2808,40 @@ index 30a08e1690fa2065fcea6ba7823565936faab9a8..e56819df67aec6dbe9bf82f0d4810f5e
 -            abandoned_summary: (0..waits.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
 +            abandoned,
              abandons_marked: AtomicBool::new(false),
++            foreign_deregisters: ForeignDeregisters::new(),
          });
          entry.kick = match kick {
+             RegisterKick::Kick(kick) => kick,
+@@ -906,6 +1199,24 @@ impl SlotHolder {
+     pub fn shard(&self) -> u16 {
+         self.shard
+     }
++
++    /// Packs `(shard, generation)` into a non-zero `u64` (bit 0 set as occupied marker).
++    pub(crate) fn pack(self) -> u64 {
++        u64::from(self.generation).checked_shl(17).unwrap_or(0)
++            | u64::from(self.shard).checked_shl(1).unwrap_or(0)
++            | 1
++    }
++
++    /// Unpacks a value produced by [`SlotHolder::pack`]; `0` returns `None`.
++    pub(crate) fn unpack(word: u64) -> Option<Self> {
++        if word & 1 == 0 {
++            return None;
++        }
++        let shard = u16::try_from(word.checked_shr(1).unwrap_or(0) & u64::from(u16::MAX)).ok()?;
++        let generation =
++            u32::try_from(word.checked_shr(17).unwrap_or(0) & u64::from(u32::MAX)).ok()?;
++        Some(Self { shard, generation })
++    }
+ }
+ 
+ /// The registration currently holding `shard`'s slot; `None` for a free slot.
 diff --git a/crates/hyper-rt/src/shard.rs b/crates/hyper-rt/src/shard.rs
-index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1cc5f34cb8 100644
+index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..787037041ded961aaf7fa5c6acdf0bab40577588 100644
 --- a/crates/hyper-rt/src/shard.rs
 +++ b/crates/hyper-rt/src/shard.rs
-@@ -174,18 +174,35 @@ impl TaskCell {
+@@ -174,18 +174,33 @@ impl TaskCell {
      }
  }
  
@@ -2561,13 +2849,13 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
 +/// What action an [`Interest`] asks the shard loop to perform on a handle.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(crate) enum InterestOp {
-+    /// Arm a readiness wait; `clear_ready` is true when the caller observed `WouldBlock`/`EAGAIN`
-+    /// since the prior wake so edge-triggered drivers clear cached readiness before arming.
++    /// Arm a readiness wait; when `clear_epoch` is non-zero and still matches the shard's
++    /// `wait_epoch`, edge-triggered drivers clear cached readiness before arming.
 +    Register {
 +        writable: bool,
 +        word: Encoded,
 +        ticket: Ticket,
-+        clear_ready: bool,
++        clear_epoch: u64,
 +    },
 +    /// Withdraw an abandoned wait whose future dropped before firing.
 +    Withdraw {
@@ -2575,11 +2863,9 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
 +        word: Encoded,
 +        ticket: Ticket,
 +    },
-+    /// Release a crate-owned socket's persistent driver registration on close or handoff.
-+    Deregister,
 +}
 +
-+/// A readiness registration a task asked for, the withdrawal of a dropped wait, or a socket close.
++/// A readiness registration a task asked for, or the withdrawal of a dropped wait.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub(crate) struct Interest {
      pub(crate) raw: i32,
@@ -2597,7 +2883,26 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
  }
  
  /// One readiness wait's name: its slot in the desk's wait table and that slot's generation when the wait
-@@ -506,17 +523,26 @@ impl ShardContext {
+@@ -440,6 +455,14 @@ pub struct ShardContext {
+     pub(crate) interests: CellRing<Interest>,
+     /// The readiness waits, one slot each, bounded by `interests_per_shard`.
+     waits: SlotTable<WaitCell>,
++    /// Persistent-socket deregistrations (`(raw, generation)`) queued by local drops during a poll,
++    /// kept strictly separate from wait-slot-bounded `interests` and lazily allocated (0 B idle).
++    pub(crate) deregisters: Cell<Vec<(i32, u32)>>,
++    /// Monotonic counter incremented after every `driver.wait()` call (never 0) so `EAGAIN`
++    /// readiness-clear intents captured before a kernel event wait cannot erase a newer edge.
++    pub(crate) wait_epoch: Cell<u64>,
++    /// Whether this shard's driver holds persistent per-socket registrations (e.g. Linux `EPOLLET`).
++    persistent_sockets: bool,
+     /// The loop's task slots, a chunk grown here as the desk hands out its first slot and moved into the
+     /// loop's table at the loop's next look: a growth the allocator refuses is the spawn's refusal, and the
+     /// loop never asks the allocator for a slot.
+@@ -503,20 +526,33 @@ impl ShardContext {
+         id: u16,
+         shape: &DeskShape,
+         is_sim: bool,
++        persistent_sockets: bool,
          clock: crate::driver::Clock,
      ) -> Self {
          let page_bytes = shape.page_bytes;
@@ -2629,10 +2934,13 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
 +                wait_step.saturating_mul(2),
 +            ),
 +            waits,
++            deregisters: Cell::new(Vec::new()),
++            wait_epoch: Cell::new(1),
++            persistent_sockets,
              core_tasks: Stage::new(shape.tasks, page_bytes, TaskSlot::empty),
              wheel_entries: Stage::new(shape.timers, page_bytes, crate::timer::Entry::idle),
              generation_base: shape.generation_base,
-@@ -1077,53 +1103,20 @@ impl ShardContext {
+@@ -1077,53 +1113,20 @@ impl ShardContext {
          let (Some(entry), Some(owner)) = (self.entry, self.incarnation) else {
              return 0;
          };
@@ -2700,24 +3008,56 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
      }
  
      /// Gives a wait's slot back: its generation moves on, so the ended wait's ticket names nothing.
-@@ -1151,18 +1144,47 @@ impl ShardContext {
+@@ -1142,6 +1145,31 @@ impl ShardContext {
+         }
+     }
+ 
++    /// Whether this shard's driver holds persistent per-socket registrations (Linux `EPOLLET`).
++    #[inline]
++    pub(crate) fn persistent_sockets(&self) -> bool {
++        self.persistent_sockets
++    }
++
++    /// Current non-zero wait epoch (incremented after every `driver.wait()`).
++    #[inline]
++    pub(crate) fn wait_epoch(&self) -> u64 {
++        self.wait_epoch.get()
++    }
++
++    /// Advances the wait epoch after a `driver.wait()` call, keeping `0` reserved for "no EAGAIN".
++    #[inline]
++    pub(crate) fn advance_wait_epoch(&self) {
++        let next = self.wait_epoch.get().wrapping_add(1);
++        self.wait_epoch.set(if next == 0 { 1 } else { next });
++    }
++
++    /// This shard's live registry incarnation, if registered.
++    #[inline]
++    pub(crate) fn incarnation(&self) -> Option<SlotHolder> {
++        self.incarnation
++    }
++
+     /// Registers one-shot interest in `raw`'s readability (or writability) for the task `word` names: the
+     /// wait's ticket. When the handle fires in that direction the loop marks the wait fired and wakes the
+     /// task. Refused `Capacity` when every wait slot is taken.
+@@ -1151,18 +1179,40 @@ impl ShardContext {
          writable: bool,
          word: Encoded,
      ) -> Result<Ticket, RtError> {
 -        self.register_tagged(raw, crate::interests::tag_of(raw), writable, word)
-+        self.register_tagged(raw, crate::interests::tag_of(raw), writable, false, word)
++        self.register_tagged(raw, crate::interests::tag_of(raw), writable, 0, word)
      }
  
 -    /// [`ShardContext::register_interest`] on a socket this crate opened, which the driver arms as one
 -    /// ([`crate::interests::socket_tag_of`]).
 +    /// [`ShardContext::register_interest`] on a socket this crate opened, carrying its generation tag
-+    /// and whether the caller observed `WouldBlock`/`EAGAIN` since the previous wake.
++    /// and the wait epoch at which `WouldBlock`/`EAGAIN` was observed (`0` = do not clear readiness).
      pub(crate) fn register_socket_interest(
          &self,
          raw: i32,
 +        generation: u32,
          writable: bool,
-+        clear_ready: bool,
++        clear_epoch: u64,
          word: Encoded,
      ) -> Result<Ticket, RtError> {
 -        self.register_tagged(raw, crate::interests::socket_tag_of(raw), writable, word)
@@ -2725,38 +3065,31 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
 +            raw,
 +            crate::interests::socket_tag_of_gen(raw, generation),
 +            writable,
-+            clear_ready,
++            clear_epoch,
 +            word,
 +        )
 +    }
 +
-+    /// Queues persistent driver deregistration for a crate-owned socket that is closing or moving off
-+    /// this shard. Allocation-free: if the interest ring is full, fd-reuse generation checks still
-+    /// guarantee stale-event safety.
++    /// Queues persistent driver deregistration for a crate-owned socket closing or moving off this
++    /// shard into the dedicated `deregisters` queue, never competing with wait-slot `interests`.
 +    pub(crate) fn deregister_socket(&self, raw: i32, generation: u32) {
-+        if self.driver_lost() {
++        if !self.persistent_sockets || self.driver_lost() {
 +            return;
 +        }
-+        let tag = crate::interests::socket_tag_of_gen(raw, generation);
-+        if self
-+            .interests
-+            .push(Interest {
-+                raw,
-+                tag,
-+                op: InterestOp::Deregister,
-+            })
-+            .is_ok()
-+        {
++        let mut queue = self.deregisters.take();
++        if queue.try_reserve(1).is_ok() {
++            queue.push((raw, generation));
 +            self.asked.set(true);
 +        }
++        self.deregisters.set(queue);
      }
  
      fn register_tagged(
-@@ -1170,13 +1192,14 @@ impl ShardContext {
+@@ -1170,13 +1220,14 @@ impl ShardContext {
          raw: i32,
          tag: u64,
          writable: bool,
-+        clear_ready: bool,
++        clear_epoch: u64,
          word: Encoded,
      ) -> Result<Ticket, RtError> {
          if self.driver_lost() {
@@ -2764,15 +3097,15 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
          }
          let ticket = self.take_wait(Some(raw), writable, word)?;
 -        self.push_interest(raw, tag, writable, word, ticket)
-+        self.push_interest(raw, tag, writable, clear_ready, word, ticket)
++        self.push_interest(raw, tag, writable, clear_epoch, word, ticket)
      }
  
      /// Queues the wait `ticket` names for the loop to arm on `raw` with `tag`: its ticket, or `Capacity`
-@@ -1186,16 +1209,19 @@ impl ShardContext {
+@@ -1186,16 +1237,19 @@ impl ShardContext {
          raw: i32,
          tag: u64,
          writable: bool,
-+        clear_ready: bool,
++        clear_epoch: u64,
          word: Encoded,
          ticket: Ticket,
      ) -> Result<Ticket, RtError> {
@@ -2787,12 +3120,12 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
 +                writable,
 +                word,
 +                ticket,
-+                clear_ready,
++                clear_epoch,
 +            },
          });
          self.asked.set(true);
          if pushed.is_err() {
-@@ -1259,10 +1285,11 @@ impl ShardContext {
+@@ -1259,10 +1313,11 @@ impl ShardContext {
                  let pushed = self.interests.push(Interest {
                      raw,
                      tag: crate::interests::tag_of(raw),
@@ -2808,16 +3141,16 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
                  });
                  self.asked.set(true);
                  // Unreachable by the ring's sizing (see `interests`). Were it refused, the slot would stay
-@@ -1358,7 +1385,7 @@ impl ShardContext {
+@@ -1358,7 +1413,7 @@ impl ShardContext {
      pub(crate) fn group_member(
          &self,
          group: Ticket,
 -        handle: Option<(i32, u64)>,
-+        handle: Option<(i32, u64, bool)>,
++        handle: Option<(i32, u64, u64)>,
          writable: bool,
          word: Encoded,
          key: u64,
-@@ -1369,13 +1396,15 @@ impl ShardContext {
+@@ -1369,13 +1424,15 @@ impl ShardContext {
          if !self.group_live(group) {
              return Err(RtError::NotOnShardThread);
          }
@@ -2829,14 +3162,14 @@ index 612ec4321619efcb0cdb2f3089ff7c1696f980f0..22bcfaba17002549a2a662777831db1c
          }
          match handle {
 -            Some((raw, tag)) => self.push_interest(raw, tag, writable, word, ticket),
-+            Some((raw, tag, clear_ready)) => {
-+                self.push_interest(raw, tag, writable, clear_ready, word, ticket)
++            Some((raw, tag, clear_epoch)) => {
++                self.push_interest(raw, tag, writable, clear_epoch, word, ticket)
 +            }
              None => Ok(ticket),
          }
      }
 diff --git a/crates/hyper-rt/src/shard_loop.rs b/crates/hyper-rt/src/shard_loop.rs
-index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266ed61a5ad7 100644
+index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..476a23dac36fb0e418a36ef1b0a8fc191a673c0c 100644
 --- a/crates/hyper-rt/src/shard_loop.rs
 +++ b/crates/hyper-rt/src/shard_loop.rs
 @@ -221,6 +221,7 @@ impl ShardSeed {
@@ -2847,7 +3180,23 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
              kick,
          )?;
          let id = holder.shard();
-@@ -415,7 +416,11 @@ impl Shard {
+@@ -391,6 +392,7 @@ impl Shard {
+         driver.set_timer_slack_ns(config.timer_tick_ns.max(1))?;
+         registry::bind_cleanup_thread(seed.holder)?;
+         let is_sim = driver.kind() == DriverKind::Simulation;
++        let persistent_sockets = driver.kind() == DriverKind::Epoll;
+         let generation_base = registry::entry(seed.id).map_or(0, |entry| entry.generation_base);
+         let desk = Box::new(ShardContext::new(
+             seed.id,
+@@ -404,6 +406,7 @@ impl Shard {
+                 page_bytes: config.page_bytes,
+             },
+             is_sim,
++            persistent_sockets,
+             driver.clock(),
+         ));
+         desk.grow_first()?;
+@@ -415,7 +418,11 @@ impl Shard {
          let core = Core {
              tasks: desk.core_tasks.table(),
              timers: Wheel::staged(config.timer_tick_ns, &desk.wheel_entries, now_ns),
@@ -2860,7 +3209,48 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
              completions: Vec::with_capacity(config.ring_entries),
              waiting: Interests::new(config.interests_per_shard, config.page_bytes)?,
              pollers: Vec::new(),
-@@ -929,56 +934,68 @@ impl Shard {
+@@ -711,12 +718,40 @@ impl Shard {
+         while let Some(slot) = self.desk.dirty_timers.pop() {
+             self.apply_timer(slot);
+         }
++        self.drain_deregisters();
+         while let Some(interest) = self.desk.interests.pop() {
+             self.apply_interest(interest);
+         }
+         self.refresh_due();
+     }
+ 
++    /// Applies queued local and foreign persistent-socket deregistrations before arming new waits so
++    /// closed slots are reclaimed immediately and never compete with `ShardContext::interests`.
++    fn drain_deregisters(&mut self) {
++        let mut local = self.desk.deregisters.take();
++        if !local.is_empty() {
++            for (raw, generation) in local.drain(..) {
++                if !self.core.driver_lost {
++                    self.core
++                        .driver
++                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
++                }
++            }
++        }
++        self.desk.deregisters.set(local);
++        if let Some(entry) = self.desk.entry
++            && entry.foreign_deregisters.has_pending()
++        {
++            entry.foreign_deregisters.drain(|raw, generation| {
++                if !self.core.driver_lost {
++                    self.core
++                        .driver
++                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
++                }
++            });
++        }
++    }
++
+     /// Keeps the desk's `due_ns`, the earliest time the loop has timed work of its own (docs/runtime.md
+     /// §3.10), after every change to it (an input read, an applied intent): 0 while the driver holds a
+     /// completion or a poller is registered, both looked at every turn; else the earlier of the wheel's next
+@@ -929,56 +964,63 @@ impl Shard {
      /// Adds a task's readiness wait to the table and arms the handle for every direction now waited for, or
      /// withdraws a wait its future dropped. A refusal (the table's bound, the driver's) is handed to the task.
      fn apply_interest(&mut self, interest: crate::shard::Interest) {
@@ -2871,12 +3261,7 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
 -            } else {
 -                self.desk
 -                    .refuse_wait(interest.ticket, interest.word, RtError::DriverLost);
-+        match interest.op {
-+            crate::shard::InterestOp::Deregister => {
-+                if !self.core.driver_lost {
-+                    self.core.driver.deregister(interest.raw, interest.tag);
-+                }
-             }
+-            }
 -            return;
 -        }
 -        if interest.withdraw {
@@ -2887,6 +3272,7 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
 -                .remove(interest.raw, interest.writable, interest.ticket);
 -            if left.is_empty() {
 -                self.core.driver.disarm(interest.raw);
++        match interest.op {
 +            crate::shard::InterestOp::Withdraw {
 +                writable, ticket, ..
 +            } => {
@@ -2936,7 +3322,7 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
 +                writable,
 +                word,
 +                ticket,
-+                clear_ready,
++                clear_epoch,
 +            } => {
 +                if self.core.driver_lost {
 +                    self.desk.refuse_wait(ticket, word, RtError::DriverLost);
@@ -2947,7 +3333,7 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
 +                    self.desk.withdrawn(ticket);
 +                    return;
 +                }
-+                if clear_ready {
++                if clear_epoch != 0 && self.desk.wait_epoch.get() == clear_epoch {
 +                    self.core.driver.clear_readiness(
 +                        interest.raw,
 +                        interests::Readiness::of(writable),
@@ -2977,6 +3363,31 @@ index 9b7b0006fbe1fe588551e966ac6ea00fd93d34aa..d5724653484a2912186b286260f9266e
              }
          }
      }
+@@ -1052,6 +1094,7 @@ impl Shard {
+     fn receive_completions(&mut self, timeout_ns: Option<u64>) -> bool {
+         let mut completions = std::mem::take(&mut self.core.completions);
+         let result = self.core.driver.wait(timeout_ns, &mut completions);
++        self.desk.advance_wait_epoch();
+         if result == Err(RtError::DriverLost) {
+             completions.clear();
+             self.core.completions = completions;
+@@ -1720,6 +1763,16 @@ impl Shard {
+             count(&self.desk.live.abandons_swept, visited);
+             drained = drained.saturating_add(1);
+         }
++        if entry.foreign_deregisters.has_pending() {
++            entry.foreign_deregisters.drain(|raw, generation| {
++                if !self.core.driver_lost {
++                    self.core
++                        .driver
++                        .deregister(raw, interests::socket_tag_of_gen(raw, generation));
++                }
++            });
++            drained = drained.saturating_add(1);
++        }
+         // The runtime's stop, after this batch's messages: a Shutdown at the back of the batch that took no
+         // channel slot (`registry::request_stop`). Messages drained later are refused as at any shutdown.
+         if entry.stop.load(std::sync::atomic::Ordering::Acquire) && !self.core.shutting_down {
 diff --git a/crates/hyper-rt/src/shm/layout.rs b/crates/hyper-rt/src/shm/layout.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..a8b1ac0ea16e222a6c83e6387cd057b8ab44c64f
@@ -3308,10 +3719,10 @@ index 0000000000000000000000000000000000000000..a8b1ac0ea16e222a6c83e6387cd057b8
 +}
 diff --git a/crates/hyper-rt/src/shm/mod.rs b/crates/hyper-rt/src/shm/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..bd3590be3522d2b0c818d634b83fcf4663588d4f
+index 0000000000000000000000000000000000000000..e1292c1fbb67d08c6ad2a5e285ab2be89b4f836d
 --- /dev/null
 +++ b/crates/hyper-rt/src/shm/mod.rs
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,34 @@
 +//! Safe, portable cross-process shared-memory SPSC ring transport.
 +//!
 +//! All operating-system `unsafe` (shared-memory mapping, seal verification, descriptor transfer,
@@ -3325,10 +3736,14 @@ index 0000000000000000000000000000000000000000..bd3590be3522d2b0c818d634b83fcf46
 +//! - **Locally validated bounded indices:** each endpoint caches its local head/tail cursors and
 +//!   validates the peer's atomic cursor for monotonicity and ring-capacity bounds before every read
 +//!   or write; corrupt indices or frame lengths return typed [`ShmError`] values without panicking.
-+//! - **Kernel-enforced mapping immutability:** Linux enforces `F_SEAL_SHRINK` on `memfd_create`
-+//!   before `mmap`; macOS verifies XNU POSIX `shm_open` immutability (`fstat` + `ftruncate == EINVAL`)
-+//!   before `mmap`; Windows uses pagefile-backed `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` and
-+//!   verifies `VirtualQuery` (`MEM_MAPPED`, `RegionSize >= expected`).
++//! - **Kernel-enforced mapping immutability & boundary:** Linux enforces `F_SEAL_SHRINK` on
++//!   `memfd_create` before `mmap`; macOS verifies XNU POSIX `shm_open` immutability (`fstat` +
++//!   `ftruncate == EINVAL`) before `mmap`; Windows creates a session-local (`Local\`) pagefile-backed
++//!   section via `CreateFileMappingW(INVALID_HANDLE_VALUE, ...)` with an unguessable 128-bit CSPRNG
++//!   name (rejecting `ERROR_ALREADY_EXISTS` to prevent name squatting), verifies `VirtualQuery`
++//!   (`MEM_MAPPED`, `RegionSize >= expected`) on open, and relies on the authenticated same-user
++//!   `AF_UNIX` control socket (directory ACL + [`ShmChannel::peer_identity`]) since Win32
++//!   `VirtualQuery` does not distinguish pagefile-backed from file-backed `MEM_MAPPED` sections.
 +//! - **Zero-spin cross-process wakes:** Linux uses `eventfd` + paired `AF_UNIX` liveness socket;
 +//!   macOS and Windows use a paired `AF_UNIX` control socket (`poll`/`kqueue`/`WSAPoll`/IOCP AFD —
 +//!   never Windows process-local `WaitOnAddress`), delivering 0% idle CPU while parked and immediate
@@ -3344,10 +3759,10 @@ index 0000000000000000000000000000000000000000..bd3590be3522d2b0c818d634b83fcf46
 +pub use ring::{ShmChannel, ShmListener};
 diff --git a/crates/hyper-rt/src/shm/os.rs b/crates/hyper-rt/src/shm/os.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399e0bd99e9
+index 0000000000000000000000000000000000000000..0801b05b68c3f5d353c76136c280666f9f805cf9
 --- /dev/null
 +++ b/crates/hyper-rt/src/shm/os.rs
-@@ -0,0 +1,1298 @@
+@@ -0,0 +1,1651 @@
 +//! OS-specific shared-memory mapping, immutability/seal verification, descriptor/name handshake,
 +//! and cross-process wake primitives for Linux, macOS, and Windows.
 +//!
@@ -3532,12 +3947,13 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 +    use std::path::Path;
 +    use std::ptr::NonNull;
-+    use std::time::Duration;
++    use std::time::{Duration, Instant};
 +
 +    use rustix::io::Errno;
 +    use rustix::net::{
-+        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-+        SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, sendmsg, socketpair,
++        AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
++        SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg,
++        sendmsg, socketpair,
 +    };
 +
 +    use super::{Mapping, PairParts};
@@ -3746,6 +4162,45 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        rustix::io::ioctl_fionbio(fd, true).map_err(|e| errno_err("ioctl(FIONBIO)", e))
 +    }
 +
++    /// Suppresses `SIGPIPE` on macOS/FreeBSD control sockets (Linux passes `MSG_NOSIGNAL` per send).
++    fn set_no_sigpipe(fd: &OwnedFd) -> Result<(), ShmError> {
++        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
++        {
++            let one: libc::c_int = 1;
++            let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
++                .unwrap_or(libc::socklen_t::MAX);
++            // SAFETY: `fd` is our open socket; `&one` is a live `c_int` of size `len`.
++            let rc = unsafe {
++                libc::setsockopt(
++                    fd.as_raw_fd(),
++                    libc::SOL_SOCKET,
++                    libc::SO_NOSIGPIPE,
++                    (&raw const one).cast::<libc::c_void>(),
++                    len,
++                )
++            };
++            if rc != 0 {
++                return Err(last_os("setsockopt(SO_NOSIGPIPE)"));
++            }
++        }
++        #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
++        let _ = fd;
++        Ok(())
++    }
++
++    fn prepare_ctrl_socket(fd: &OwnedFd) -> Result<(), ShmError> {
++        set_nonblock_cloexec(fd)?;
++        set_no_sigpipe(fd)
++    }
++
++    fn check_socket_error(fd: &OwnedFd, call: &'static str) -> Result<(), ShmError> {
++        match rustix::net::sockopt::socket_error(fd) {
++            Ok(Ok(())) => Ok(()),
++            Ok(Err(err)) => Err(errno_err(call, err)),
++            Err(err) => Err(errno_err("getsockopt(SO_ERROR)", err)),
++        }
++    }
++
 +    fn timeout_to_poll_ms(timeout: Option<Duration>) -> libc::c_int {
 +        match timeout {
 +            None => -1,
@@ -3760,25 +4215,47 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        }
 +    }
 +
-+    fn poll_one_fd(raw: i32, events: i16, timeout: Option<Duration>) -> Result<i16, ShmError> {
-+        let mut pfd = libc::pollfd {
-+            fd: raw,
-+            events,
-+            revents: 0,
-+        };
-+        let ms = timeout_to_poll_ms(timeout);
++    /// Polls `pfds` until ready or `timeout` elapses, recomputing the remaining deadline on `EINTR`.
++    fn poll_fds(
++        pfds: &mut [libc::pollfd],
++        timeout: Option<Duration>,
++    ) -> Result<libc::c_int, ShmError> {
++        let nfds = libc::nfds_t::try_from(pfds.len()).map_err(|_| os_err("poll", None))?;
++        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
++        let mut remaining = timeout;
 +        loop {
-+            // SAFETY: `&mut pfd` is a valid single-element `pollfd` array.
-+            let rc = unsafe { libc::poll(&raw mut pfd, 1, ms) };
++            let ms = timeout_to_poll_ms(remaining);
++            // SAFETY: `pfds` is a live slice of `nfds` `pollfd` entries for open descriptors.
++            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, ms) };
 +            if rc < 0 {
 +                let code = std::io::Error::last_os_error().raw_os_error();
 +                if code == Some(libc::EINTR) {
++                    if let Some(end) = deadline {
++                        let now = Instant::now();
++                        if now >= end {
++                            return Ok(0);
++                        }
++                        remaining = Some(end.saturating_duration_since(now));
++                    }
 +                    continue;
 +                }
 +                return Err(os_err("poll", code));
 +            }
-+            return Ok(pfd.revents);
++            return Ok(rc);
 +        }
++    }
++
++    fn poll_one_fd(raw: i32, events: i16, timeout: Option<Duration>) -> Result<i16, ShmError> {
++        let mut pfds = [libc::pollfd {
++            fd: raw,
++            events,
++            revents: 0,
++        }];
++        let rc = poll_fds(&mut pfds, timeout)?;
++        if rc == 0 {
++            return Ok(0);
++        }
++        Ok(pfds.first().map_or(0, |p| p.revents))
 +    }
 +
 +    impl WakeChannel {
@@ -3882,19 +4359,7 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +                        revents: 0,
 +                    },
 +                ];
-+                let ms = timeout_to_poll_ms(timeout);
-+                let rc = loop {
-+                    // SAFETY: `pfds` is a live 2-element `pollfd` array of our open fds.
-+                    let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, ms) };
-+                    if r < 0 {
-+                        let code = std::io::Error::last_os_error().raw_os_error();
-+                        if code == Some(libc::EINTR) {
-+                            continue;
-+                        }
-+                        return Err(os_err("poll", code));
-+                    }
-+                    break r;
-+                };
++                let rc = poll_fds(&mut pfds, timeout)?;
 +                if rc == 0 {
 +                    return Ok(false);
 +                }
@@ -3953,28 +4418,133 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        }
 +    }
 +
++    fn ctrl_send_flags() -> SendFlags {
++        #[cfg(target_os = "linux")]
++        {
++            SendFlags::NOSIGNAL
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            SendFlags::empty()
++        }
++    }
++
++    fn ctrl_recv_flags() -> RecvFlags {
++        #[cfg(target_os = "linux")]
++        {
++            RecvFlags::CMSG_CLOEXEC
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            RecvFlags::empty()
++        }
++    }
++
++    fn try_send_step(
++        ctrl: &OwnedFd,
++        payload: &[u8],
++        fds: &[BorrowedFd<'_>],
++        sent: usize,
++    ) -> Result<Option<usize>, ShmError> {
++        let Some(rest) = payload.get(sent..) else {
++            return Ok(Some(0));
++        };
++        let flags = ctrl_send_flags();
++        let outcome = if sent == 0 {
++            let mut space =
++                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
++            let mut control = SendAncillaryBuffer::new(&mut space);
++            if !control.push(SendAncillaryMessage::ScmRights(fds)) {
++                return Err(os_err("sendmsg(cmsg)", None));
++            }
++            let iov = [IoSlice::new(rest)];
++            sendmsg(ctrl, &iov, &mut control, flags)
++        } else {
++            rustix::net::send(ctrl, rest, flags)
++        };
++        match outcome {
++            Ok(0) => Err(ShmError::PeerDisconnected),
++            Ok(n) => Ok(Some(n)),
++            Err(Errno::AGAIN) => Ok(None),
++            Err(Errno::INTR) => Ok(Some(0)),
++            Err(Errno::PIPE | Errno::CONNRESET) => Err(ShmError::PeerDisconnected),
++            Err(e) => Err(errno_err("sendmsg", e)),
++        }
++    }
++
 +    fn send_with_fds(
 +        ctrl: &OwnedFd,
 +        payload: &[u8],
 +        fds: &[BorrowedFd<'_>],
 +    ) -> Result<(), ShmError> {
-+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
-+        let mut control = SendAncillaryBuffer::new(&mut space);
-+        if !control.push(SendAncillaryMessage::ScmRights(fds)) {
-+            return Err(os_err("sendmsg(cmsg)", None));
-+        }
-+        let iov = [IoSlice::new(payload)];
-+        loop {
-+            match sendmsg(ctrl, &iov, &mut control, SendFlags::empty()) {
-+                Ok(n) if n == payload.len() => return Ok(()),
-+                Ok(_) => return Err(os_err("sendmsg(short)", None)),
-+                Err(Errno::AGAIN) => {
++        let mut sent = 0usize;
++        while sent < payload.len() {
++            match try_send_step(ctrl, payload, fds, sent)? {
++                Some(n) => sent = sent.saturating_add(n),
++                None => {
 +                    let _ = poll_one_fd(ctrl.as_raw_fd(), libc::POLLOUT, None)?;
 +                }
-+                Err(Errno::INTR) => continue,
-+                Err(Errno::PIPE | Errno::CONNRESET) => return Err(ShmError::PeerDisconnected),
-+                Err(e) => return Err(errno_err("sendmsg", e)),
 +            }
++        }
++        Ok(())
++    }
++
++    async fn send_with_fds_async(
++        ctrl: &OwnedFd,
++        payload: &[u8],
++        fds: &[BorrowedFd<'_>],
++    ) -> Result<(), ShmError> {
++        let mut sent = 0usize;
++        while sent < payload.len() {
++            match try_send_step(ctrl, payload, fds, sent)? {
++                Some(n) => sent = sent.saturating_add(n),
++                None => {
++                    crate::readiness::writable(ctrl.as_raw_fd()).await?;
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn try_recv_step(
++        ctrl: &OwnedFd,
++        rem: &mut [u8],
++        fds: &mut Vec<OwnedFd>,
++        expected_fds: usize,
++    ) -> Result<Option<usize>, ShmError> {
++        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
++        let mut control = RecvAncillaryBuffer::new(&mut space);
++        let mut iov = [IoSliceMut::new(rem)];
++        match recvmsg(ctrl, &mut iov, &mut control, ctrl_recv_flags()) {
++            Ok(msg) => {
++                let truncated = msg.flags.contains(ReturnFlags::CTRUNC);
++                for cmsg in control.drain() {
++                    if let RecvAncillaryMessage::ScmRights(iter) = cmsg {
++                        for fd in iter {
++                            #[cfg(not(target_os = "linux"))]
++                            {
++                                let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
++                            }
++                            if !truncated && fds.len() < expected_fds {
++                                fds.push(fd);
++                            } else {
++                                return Err(ShmError::InvalidHeader);
++                            }
++                        }
++                    }
++                }
++                if truncated {
++                    return Err(ShmError::InvalidHeader);
++                }
++                if msg.bytes == 0 {
++                    return Err(ShmError::PeerDisconnected);
++                }
++                Ok(Some(msg.bytes))
++            }
++            Err(Errno::AGAIN) => Ok(None),
++            Err(Errno::INTR) => Ok(Some(0)),
++            Err(Errno::CONNRESET | Errno::PIPE) => Err(ShmError::PeerDisconnected),
++            Err(e) => Err(errno_err("recvmsg", e)),
 +        }
 +    }
 +
@@ -3983,23 +4553,15 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        buf: &mut [u8],
 +        expected_fds: usize,
 +    ) -> Result<Vec<OwnedFd>, ShmError> {
-+        let mut space = [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
-+        let mut control = RecvAncillaryBuffer::new(&mut space);
-+        let flags = {
-+            #[cfg(target_os = "linux")]
-+            {
-+                RecvFlags::CMSG_CLOEXEC
-+            }
-+            #[cfg(not(target_os = "linux"))]
-+            {
-+                RecvFlags::empty()
-+            }
-+        };
-+        let mut iov = [IoSliceMut::new(buf)];
-+        let received = loop {
-+            match recvmsg(ctrl, &mut iov, &mut control, flags) {
-+                Ok(msg) => break msg,
-+                Err(Errno::AGAIN) => {
++        let mut fds = Vec::new();
++        let mut read_total = 0usize;
++        while read_total < buf.len() {
++            let Some(rem) = buf.get_mut(read_total..) else {
++                break;
++            };
++            match try_recv_step(ctrl, rem, &mut fds, expected_fds)? {
++                Some(n) => read_total = read_total.saturating_add(n),
++                None => {
 +                    let revents = poll_one_fd(
 +                        ctrl.as_raw_fd(),
 +                        libc::POLLIN | libc::POLLHUP | libc::POLLERR,
@@ -4011,26 +4573,29 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +                        return Err(ShmError::PeerDisconnected);
 +                    }
 +                }
-+                Err(Errno::INTR) => continue,
-+                Err(Errno::CONNRESET | Errno::PIPE) => return Err(ShmError::PeerDisconnected),
-+                Err(e) => return Err(errno_err("recvmsg", e)),
 +            }
-+        };
-+        if received.bytes == 0 {
-+            return Err(ShmError::PeerDisconnected);
 +        }
-+        if received.bytes != buf.len() {
++        if fds.len() != expected_fds {
 +            return Err(ShmError::InvalidHeader);
 +        }
++        Ok(fds)
++    }
++
++    async fn recv_with_fds_async(
++        ctrl: &OwnedFd,
++        buf: &mut [u8],
++        expected_fds: usize,
++    ) -> Result<Vec<OwnedFd>, ShmError> {
 +        let mut fds = Vec::new();
-+        for msg in control.drain() {
-+            if let RecvAncillaryMessage::ScmRights(iter) = msg {
-+                for fd in iter {
-+                    #[cfg(not(target_os = "linux"))]
-+                    {
-+                        let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
-+                    }
-+                    fds.push(fd);
++        let mut read_total = 0usize;
++        while read_total < buf.len() {
++            let Some(rem) = buf.get_mut(read_total..) else {
++                break;
++            };
++            match try_recv_step(ctrl, rem, &mut fds, expected_fds)? {
++                Some(n) => read_total = read_total.saturating_add(n),
++                None => {
++                    crate::readiness::readable(ctrl.as_raw_fd()).await?;
 +                }
 +            }
 +        }
@@ -4067,8 +4632,8 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +            None,
 +        )
 +        .map_err(|e| errno_err("socketpair", e))?;
-+        set_nonblock_cloexec(&ctrl_a)?;
-+        set_nonblock_cloexec(&ctrl_b)?;
++        prepare_ctrl_socket(&ctrl_a)?;
++        prepare_ctrl_socket(&ctrl_b)?;
 +
 +        #[cfg(target_os = "linux")]
 +        let (wake_a, wake_b) = {
@@ -4116,7 +4681,7 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        pub(crate) fn accept_nonblock(&self) -> Result<Option<OwnedFd>, ShmError> {
 +            match rustix::net::accept(&self.fd) {
 +                Ok(fd) => {
-+                    set_nonblock_cloexec(&fd)?;
++                    prepare_ctrl_socket(&fd)?;
 +                    Ok(Some(fd))
 +                }
 +                Err(Errno::AGAIN | Errno::INTR | Errno::CONNABORTED) => Ok(None),
@@ -4134,7 +4699,7 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        }
 +    }
 +
-+    /// Server-side handshake: allocates sealed SHM, initializes header, sends fds over `ctrl`.
++    /// Server-side handshake (blocking): allocates sealed SHM, initializes header, sends fds over `ctrl`.
 +    pub(crate) fn server_handshake(
 +        ctrl: OwnedFd,
 +        ring_bytes: usize,
@@ -4149,7 +4714,6 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        {
 +            let efd_ab = make_eventfd()?;
 +            let efd_ba = make_eventfd()?;
-+            // Pass [shm_fd, peer_rx = efd_ab, peer_tx = efd_ba].
 +            let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
 +            send_with_fds(&ctrl, &payload, &fds)?;
 +            Ok((
@@ -4169,11 +4733,47 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        }
 +    }
 +
++    /// Server-side handshake (async): allocates sealed SHM and sends fds via shard readiness without blocking.
++    pub(crate) async fn server_handshake_async(
++        ctrl: OwnedFd,
++        ring_bytes: usize,
++        init_header: impl FnOnce(&Mapping),
++    ) -> Result<(Mapping, WakeChannel), ShmError> {
++        let total_bytes = validate_capacity(ring_bytes)?;
++        let (shm_fd, mapping) = create_sealed_shm(total_bytes)?;
++        init_header(&mapping);
++        let payload = encode_handshake(ring_bytes)?;
++
++        #[cfg(target_os = "linux")]
++        {
++            let efd_ab = make_eventfd()?;
++            let efd_ba = make_eventfd()?;
++            let fds = [shm_fd.as_fd(), efd_ab.as_fd(), efd_ba.as_fd()];
++            send_with_fds_async(&ctrl, &payload, &fds).await?;
++            Ok((
++                mapping,
++                WakeChannel {
++                    ctrl,
++                    tx_efd: efd_ab,
++                    rx_efd: efd_ba,
++                },
++            ))
++        }
++        #[cfg(not(target_os = "linux"))]
++        {
++            let fds = [shm_fd.as_fd()];
++            send_with_fds_async(&ctrl, &payload, &fds).await?;
++            Ok((mapping, WakeChannel { ctrl }))
++        }
++    }
++
 +    /// Connects a non-blocking `AF_UNIX` control socket to `path`.
 +    pub(crate) fn connect_ctrl_blocking(path: &Path) -> Result<OwnedFd, ShmError> {
 +        let (fd, started) = localsys::connect(path)?;
++        set_no_sigpipe(&fd)?;
 +        if !matches!(started, crate::netsys::Io::Ready(())) {
 +            let _ = poll_one_fd(fd.as_raw_fd(), libc::POLLOUT, None)?;
++            check_socket_error(&fd, "connect(AF_UNIX)")?;
 +        }
 +        Ok(fd)
 +    }
@@ -4181,24 +4781,31 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +    /// Async connect of a non-blocking `AF_UNIX` control socket to `path`.
 +    pub(crate) async fn connect_ctrl_async(path: &Path) -> Result<OwnedFd, ShmError> {
 +        let (fd, started) = localsys::connect(path)?;
++        set_no_sigpipe(&fd)?;
 +        if !matches!(started, crate::netsys::Io::Ready(())) {
 +            crate::readiness::writable(fd.as_raw_fd()).await?;
++            check_socket_error(&fd, "connect(AF_UNIX)")?;
 +        }
 +        Ok(fd)
 +    }
 +
-+    /// Client-side handshake: receives handshake + fds, validates seal/size BEFORE `mmap`, maps SHM.
-+    pub(crate) fn client_handshake(
-+        ctrl: OwnedFd,
-+    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
-+        let mut payload = [0u8; HANDSHAKE_BYTES];
++    fn expected_handshake_fds() -> usize {
 +        #[cfg(target_os = "linux")]
-+        let expected_fds = 3usize;
++        {
++            3
++        }
 +        #[cfg(not(target_os = "linux"))]
-+        let expected_fds = 1usize;
++        {
++            1
++        }
++    }
 +
-+        let mut fds = recv_with_fds(&ctrl, &mut payload, expected_fds)?;
-+        let (ring_bytes, total_bytes) = decode_handshake(&payload)?;
++    fn finish_client_handshake(
++        ctrl: OwnedFd,
++        payload: &[u8; HANDSHAKE_BYTES],
++        mut fds: Vec<OwnedFd>,
++    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
++        let (ring_bytes, total_bytes) = decode_handshake(payload)?;
 +        let mut iter = fds.drain(..);
 +        let Some(shm_fd) = iter.next() else {
 +            return Err(ShmError::InvalidHeader);
@@ -4228,23 +4835,43 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +
 +        Ok((mapping, wake, ring_bytes))
 +    }
++
++    /// Client-side handshake (blocking): receives handshake + fds, validates seal/size BEFORE `mmap`.
++    pub(crate) fn client_handshake(
++        ctrl: OwnedFd,
++    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
++        let mut payload = [0u8; HANDSHAKE_BYTES];
++        let fds = recv_with_fds(&ctrl, &mut payload, expected_handshake_fds())?;
++        finish_client_handshake(ctrl, &payload, fds)
++    }
++
++    /// Client-side handshake (async): awaits shard readiness for handshake + fds, validates seal/size BEFORE `mmap`.
++    pub(crate) async fn client_handshake_async(
++        ctrl: OwnedFd,
++    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
++        let mut payload = [0u8; HANDSHAKE_BYTES];
++        let fds = recv_with_fds_async(&ctrl, &mut payload, expected_handshake_fds()).await?;
++        finish_client_handshake(ctrl, &payload, fds)
++    }
 +}
 +
 +// ============================================================================== Windows
 +
 +#[cfg(windows)]
 +mod windows_imp {
++    use std::fmt::Write as _;
 +    use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 +    use std::path::Path;
 +    use std::ptr::NonNull;
-+    use std::sync::atomic::{AtomicU64, Ordering};
 +    use std::time::Duration;
 +
-+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++    use windows_sys::Win32::Foundation::{
++        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE, NTSTATUS,
++    };
 +    use windows_sys::Win32::Networking::WinSock::{
-+        POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SD_SEND, SOCKET, SOCKET_ERROR, WSAEWOULDBLOCK,
-+        WSAGetLastError, WSAPOLLFD, WSAPoll, accept as ws_accept, recv as ws_recv, send as ws_send,
-+        shutdown as ws_shutdown,
++        POLLERR, POLLHUP, POLLRDNORM, POLLWRNORM, SD_SEND, SO_ERROR, SOCKET, SOCKET_ERROR,
++        SOL_SOCKET, WSAEWOULDBLOCK, WSAGetLastError, WSAPOLLFD, WSAPoll, accept as ws_accept,
++        recv as ws_recv, send as ws_send, shutdown as ws_shutdown,
 +    };
 +    use windows_sys::Win32::System::Memory::{
 +        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_MAPPED, MEMORY_BASIC_INFORMATION,
@@ -4257,6 +4884,55 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +    use crate::shm::layout::{
 +        HANDSHAKE_BYTES, ShmError, decode_handshake, encode_handshake, validate_capacity,
 +    };
++
++    /// Win32 `BCRYPT_USE_SYSTEM_PREFERRED_RNG` flag for `BCryptGenRandom`.
++    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
++
++    /// Bounded collision retries when creating a 128-bit CSPRNG named section (matches macOS `shm_open`).
++    const CREATE_MAPPING_RETRIES: u32 = 16;
++
++    #[link(name = "bcrypt")]
++    unsafe extern "system" {
++        fn BCryptGenRandom(
++            algorithm: *mut core::ffi::c_void,
++            buffer: *mut u8,
++            count: u32,
++            flags: u32,
++        ) -> NTSTATUS;
++    }
++
++    fn random_hex_128() -> Result<String, ShmError> {
++        let mut bytes = [0u8; 16];
++        let len = u32::try_from(bytes.len()).unwrap_or(16);
++        // SAFETY: `bytes` is a live 16-byte writable buffer; null algorithm with
++        // `BCRYPT_USE_SYSTEM_PREFERRED_RNG` fills it from the Windows system CSPRNG.
++        let status = unsafe {
++            BCryptGenRandom(
++                std::ptr::null_mut(),
++                bytes.as_mut_ptr(),
++                len,
++                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
++            )
++        };
++        if status != 0 {
++            return Err(os_err("BCryptGenRandom", Some(status)));
++        }
++        let mut hex = String::with_capacity(32);
++        for byte in bytes {
++            let _ = write!(&mut hex, "{byte:02x}");
++        }
++        Ok(hex)
++    }
++
++    fn check_socket_error(sock: SOCKET, call: &'static str) -> Result<(), ShmError> {
++        let code =
++            crate::netsys::winsock::int_option(sock, SOL_SOCKET, SO_ERROR, "getsockopt(SO_ERROR)")
++                .map_err(ShmError::from)?;
++        if code != 0 {
++            return Err(os_err(call, Some(code)));
++        }
++        Ok(())
++    }
 +
 +    fn os_err(call: &'static str, code: Option<i32>) -> ShmError {
 +        ShmError::Os { call, code }
@@ -4285,40 +4961,59 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        s.encode_utf16().chain(std::iter::once(0)).collect()
 +    }
 +
-+    fn create_named_mapping(name: &str, total_bytes: usize) -> Result<Mapping, ShmError> {
-+        let wide = wide_nul(name);
++    /// Creates a fresh session-local (`Local\`) pagefile-backed mapping with an unguessable 128-bit
++    /// CSPRNG name, rejecting `ERROR_ALREADY_EXISTS` (closing and retrying) to defeat name squatting.
++    fn create_unique_named_mapping(total_bytes: usize) -> Result<(String, Mapping), ShmError> {
 +        let len_u64 = u64::try_from(total_bytes).map_err(|_| ShmError::BadCapacity {
 +            requested: total_bytes,
 +        })?;
-+        let high = u32::try_from(len_u64 >> 32).unwrap_or(0);
++        let high = u32::try_from(len_u64.checked_shr(32).unwrap_or(0)).unwrap_or(0);
 +        let low = u32::try_from(len_u64 & u64::from(u32::MAX)).unwrap_or(0);
-+        // SAFETY: pagefile-backed (`INVALID_HANDLE_VALUE`) named section object with valid UTF-16 name;
-+        // cannot be truncated by a peer because no backing file exists.
-+        let section = unsafe {
-+            CreateFileMappingW(
-+                INVALID_HANDLE_VALUE,
-+                std::ptr::null(),
-+                PAGE_READWRITE,
-+                high,
-+                low,
-+                wide.as_ptr(),
-+            )
-+        };
-+        if section.is_null() {
-+            return Err(last_os("CreateFileMappingW"));
++        for _ in 0..CREATE_MAPPING_RETRIES {
++            let suffix = random_hex_128()?;
++            let name = format!("Local\\hyper-rt-shm-{suffix}");
++            let wide = wide_nul(&name);
++            // SAFETY: pagefile-backed (`INVALID_HANDLE_VALUE`) named section with NUL-terminated UTF-16 name.
++            let section = unsafe {
++                CreateFileMappingW(
++                    INVALID_HANDLE_VALUE,
++                    std::ptr::null(),
++                    PAGE_READWRITE,
++                    high,
++                    low,
++                    wide.as_ptr(),
++                )
++            };
++            if section.is_null() {
++                return Err(last_os("CreateFileMappingW"));
++            }
++            // SAFETY: pure read of thread-local Win32 last error immediately following CreateFileMappingW.
++            let last_err = unsafe { GetLastError() };
++            if last_err == ERROR_ALREADY_EXISTS {
++                // SAFETY: refuse attaching to a pre-existing section; close and retry with a fresh random name.
++                unsafe { CloseHandle(section) };
++                continue;
++            }
++            // SAFETY: `section` is a newly created file-mapping handle of size `total_bytes`.
++            let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
++            let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
++                // SAFETY: closing `section` on mapping failure.
++                unsafe { CloseHandle(section) };
++                return Err(last_os("MapViewOfFile"));
++            };
++            return Ok((
++                name,
++                Mapping {
++                    ptr,
++                    len: total_bytes,
++                    section,
++                },
++            ));
 +        }
-+        // SAFETY: `section` is a valid newly created file-mapping handle of size `total_bytes`.
-+        let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes) };
-+        let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
-+            // SAFETY: closing `section` on mapping failure.
-+            unsafe { CloseHandle(section) };
-+            return Err(last_os("MapViewOfFile"));
-+        };
-+        Ok(Mapping {
-+            ptr,
-+            len: total_bytes,
-+            section,
-+        })
++        Err(os_err(
++            "CreateFileMappingW",
++            i32::try_from(ERROR_ALREADY_EXISTS).ok(),
++        ))
 +    }
 +
 +    fn open_and_verify_mapping(name: &str, expected_bytes: usize) -> Result<Mapping, ShmError> {
@@ -4438,6 +5133,54 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        Ok(())
 +    }
 +
++    async fn write_all_ctrl_async(ctrl: &OwnedSocket, mut data: &[u8]) -> Result<(), ShmError> {
++        let sock = raw_socket(ctrl);
++        while !data.is_empty() {
++            let chunk = i32::try_from(data.len()).unwrap_or(i32::MAX);
++            // SAFETY: `sock` is open; `data` has at least `chunk` readable bytes.
++            let n = unsafe { ws_send(sock, data.as_ptr(), chunk, 0) };
++            if n == SOCKET_ERROR {
++                // SAFETY: pure thread-local error read.
++                let code = unsafe { WSAGetLastError() };
++                if code == WSAEWOULDBLOCK {
++                    crate::readiness::writable(raw_id(ctrl)).await?;
++                    continue;
++                }
++                return Err(ShmError::PeerDisconnected);
++            }
++            let taken = usize::try_from(n).unwrap_or(0);
++            if taken == 0 {
++                return Err(ShmError::PeerDisconnected);
++            }
++            data = data.get(taken..).unwrap_or(&[]);
++        }
++        Ok(())
++    }
++
++    async fn read_exact_ctrl_async(ctrl: &OwnedSocket, mut buf: &mut [u8]) -> Result<(), ShmError> {
++        let sock = raw_socket(ctrl);
++        while !buf.is_empty() {
++            let chunk = i32::try_from(buf.len()).unwrap_or(i32::MAX);
++            // SAFETY: `sock` is open; `buf` has at least `chunk` writable bytes.
++            let n = unsafe { ws_recv(sock, buf.as_mut_ptr(), chunk, 0) };
++            if n == 0 {
++                return Err(ShmError::PeerDisconnected);
++            }
++            if n == SOCKET_ERROR {
++                // SAFETY: pure thread-local error read.
++                let code = unsafe { WSAGetLastError() };
++                if code == WSAEWOULDBLOCK {
++                    crate::readiness::readable(raw_id(ctrl)).await?;
++                    continue;
++                }
++                return Err(ShmError::PeerDisconnected);
++            }
++            let taken = usize::try_from(n).unwrap_or(0);
++            buf = buf.get_mut(taken..).unwrap_or(&mut []);
++        }
++        Ok(())
++    }
++
 +    /// Paired `AF_UNIX` cross-process wake + liveness channel on Windows (NEVER `WaitOnAddress`).
 +    #[derive(Debug)]
 +    pub(crate) struct WakeChannel {
@@ -4502,32 +5245,17 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        }
 +    }
 +
-+    fn unique_mapping_seq() -> u64 {
-+        static SEQ: AtomicU64 = AtomicU64::new(1);
-+        SEQ.fetch_add(1, Ordering::Relaxed)
-+    }
-+
-+    fn unique_mapping_name() -> String {
-+        let pid = std::process::id();
-+        let seq = unique_mapping_seq();
-+        format!("Local\\hyper-rt-shm-{pid}-{seq}")
-+    }
-+
 +    pub(crate) fn create_pair(
 +        ring_bytes: usize,
 +        init_header: impl FnOnce(&Mapping),
 +    ) -> Result<PairParts, ShmError> {
 +        let total_bytes = validate_capacity(ring_bytes)?;
-+        let name = unique_mapping_name();
-+        let map_a = create_named_mapping(&name, total_bytes)?;
++        let (name, map_a) = create_unique_named_mapping(total_bytes)?;
 +        init_header(&map_a);
 +        let map_b = open_and_verify_mapping(&name, total_bytes)?;
 +
-+        let sock_path = std::env::temp_dir().join(format!(
-+            "hyper-rt-shm-pair-{}-{}.sock",
-+            std::process::id(),
-+            unique_mapping_seq()
-+        ));
++        let sock_suffix = random_hex_128()?;
++        let sock_path = std::env::temp_dir().join(format!("hyper-rt-shm-pair-{sock_suffix}.sock"));
 +        let _ = std::fs::remove_file(&sock_path);
 +        let listener = OsListener::bind(&sock_path)?;
 +        let ctrl_b = connect_ctrl_blocking(&sock_path)?;
@@ -4594,8 +5322,7 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        init_header: impl FnOnce(&Mapping),
 +    ) -> Result<(Mapping, WakeChannel), ShmError> {
 +        let total_bytes = validate_capacity(ring_bytes)?;
-+        let name = unique_mapping_name();
-+        let mapping = create_named_mapping(&name, total_bytes)?;
++        let (name, mapping) = create_unique_named_mapping(total_bytes)?;
 +        init_header(&mapping);
 +        let header = encode_handshake(ring_bytes)?;
 +        let name_bytes = name.as_bytes();
@@ -4609,10 +5336,30 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        Ok((mapping, WakeChannel { ctrl }))
 +    }
 +
++    pub(crate) async fn server_handshake_async(
++        ctrl: OwnedSocket,
++        ring_bytes: usize,
++        init_header: impl FnOnce(&Mapping),
++    ) -> Result<(Mapping, WakeChannel), ShmError> {
++        let total_bytes = validate_capacity(ring_bytes)?;
++        let (name, mapping) = create_unique_named_mapping(total_bytes)?;
++        init_header(&mapping);
++        let header = encode_handshake(ring_bytes)?;
++        let name_bytes = name.as_bytes();
++        let name_len = u16::try_from(name_bytes.len()).map_err(|_| ShmError::InvalidHeader)?;
++        write_all_ctrl_async(&ctrl, &header).await?;
++        write_all_ctrl_async(&ctrl, &name_len.to_le_bytes()).await?;
++        write_all_ctrl_async(&ctrl, name_bytes).await?;
++        let mut ack = [0u8; 1];
++        read_exact_ctrl_async(&ctrl, &mut ack).await?;
++        Ok((mapping, WakeChannel { ctrl }))
++    }
++
 +    pub(crate) fn connect_ctrl_blocking(path: &Path) -> Result<OwnedSocket, ShmError> {
 +        let (sock, started) = localsys::connect(path)?;
 +        if !matches!(started, crate::netsys::Io::Ready(())) {
 +            let _ = poll_socket(raw_socket(&sock), POLLWRNORM, None)?;
++            check_socket_error(raw_socket(&sock), "connect(AF_UNIX)")?;
 +        }
 +        Ok(sock)
 +    }
@@ -4621,6 +5368,7 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        let (sock, started) = localsys::connect(path)?;
 +        if !matches!(started, crate::netsys::Io::Ready(())) {
 +            crate::readiness::writable(raw_id(&sock)).await?;
++            check_socket_error(raw_socket(&sock), "connect(AF_UNIX)")?;
 +        }
 +        Ok(sock)
 +    }
@@ -4645,20 +5393,40 @@ index 0000000000000000000000000000000000000000..cdb9a75a2651a49092f8f1813d7dc399
 +        write_all_ctrl(sock, &[0xACu8])?;
 +        Ok((mapping, WakeChannel { ctrl }, ring_bytes))
 +    }
++
++    pub(crate) async fn client_handshake_async(
++        ctrl: OwnedSocket,
++    ) -> Result<(Mapping, WakeChannel, usize), ShmError> {
++        let mut header = [0u8; HANDSHAKE_BYTES];
++        read_exact_ctrl_async(&ctrl, &mut header).await?;
++        let (ring_bytes, total_bytes) = decode_handshake(&header)?;
++        let mut len_buf = [0u8; 2];
++        read_exact_ctrl_async(&ctrl, &mut len_buf).await?;
++        let name_len = usize::from(u16::from_le_bytes(len_buf));
++        if name_len == 0 || name_len > 256 {
++            return Err(ShmError::InvalidHeader);
++        }
++        let mut name_bytes = vec![0u8; name_len];
++        read_exact_ctrl_async(&ctrl, &mut name_bytes).await?;
++        let name = std::str::from_utf8(&name_bytes).map_err(|_| ShmError::InvalidHeader)?;
++        let mapping = open_and_verify_mapping(name, total_bytes)?;
++        write_all_ctrl_async(&ctrl, &[0xACu8]).await?;
++        Ok((mapping, WakeChannel { ctrl }, ring_bytes))
++    }
 +}
 diff --git a/crates/hyper-rt/src/shm/ring.rs b/crates/hyper-rt/src/shm/ring.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0cc9fc376
+index 0000000000000000000000000000000000000000..2d8c50822fdcd1462fc68342a0a25c2cf297469e
 --- /dev/null
 +++ b/crates/hyper-rt/src/shm/ring.rs
-@@ -0,0 +1,742 @@
+@@ -0,0 +1,851 @@
 +//! Safe, `unsafe`-free bidirectional shared-memory SPSC ring channel and listener.
 +//!
 +//! All reads and writes go through [`super::os::Mapping`]'s atomic copy-out/copy-in primitives and
 +//! locally validated monotonic ring cursors.
 +
 +use std::path::Path;
-+use std::sync::atomic::{Ordering, fence};
++use std::sync::atomic::{AtomicU32, Ordering, fence};
 +use std::time::{Duration, Instant};
 +
 +use super::layout::{
@@ -4667,10 +5435,38 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    frame_wire_bytes, max_payload_bytes, validate_capacity,
 +};
 +use super::os::{
-+    Mapping, OsListener, WakeChannel, client_handshake, connect_ctrl_async, connect_ctrl_blocking,
-+    create_pair, server_handshake,
++    Mapping, OsListener, WakeChannel, client_handshake, client_handshake_async, connect_ctrl_async,
++    connect_ctrl_blocking, create_pair, server_handshake, server_handshake_async,
 +};
 +use crate::local::PeerIdentity;
++
++/// Stack RAII guard for Dekker park/wake publication: announces parked (`1` with Release +
++/// `SeqCst` fence so the following ring cursor `Acquire` load cannot reorder before it) and
++/// unconditionally clears the flag back to `0` (`Release`) on every exit path, including async
++/// future cancellation.
++struct ParkGuard<'a> {
++    flag: Option<&'a AtomicU32>,
++}
++
++impl<'a> ParkGuard<'a> {
++    #[inline]
++    fn arm(flag: Option<&'a AtomicU32>) -> Self {
++        if let Some(f) = flag {
++            f.store(1, Ordering::Release);
++            fence(Ordering::SeqCst);
++        }
++        Self { flag }
++    }
++}
++
++impl Drop for ParkGuard<'_> {
++    #[inline]
++    fn drop(&mut self) {
++        if let Some(f) = self.flag {
++            f.store(0, Ordering::Release);
++        }
++    }
++}
 +
 +fn init_shm_header(mapping: &Mapping, ring_bytes: usize) {
 +    let cap = u32::try_from(ring_bytes).unwrap_or(0);
@@ -4762,7 +5558,8 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +            if let Some(ctrl) = self.inner.accept_nonblock()? {
 +                let ring_bytes = self.ring_bytes;
 +                let (mapping, wake) =
-+                    server_handshake(ctrl, ring_bytes, |m| init_shm_header(m, ring_bytes))?;
++                    server_handshake_async(ctrl, ring_bytes, |m| init_shm_header(m, ring_bytes))
++                        .await?;
 +                return Ok(ShmChannel::from_parts(
 +                    mapping,
 +                    wake,
@@ -4775,15 +5572,10 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    }
 +}
 +
-+/// Bidirectional cross-process shared-memory SPSC ring channel.
-+///
-+/// Every read atomically copies frame headers and payloads into caller-owned buffers before any
-+/// validation or parsing, and every peer head/tail cursor is bounds- and monotonicity-checked
-+/// against locally cached shadow cursors.
++/// Local validated shadow cursors and ring offsets, kept separate from [`Mapping`] and
++/// [`WakeChannel`] so a [`ParkGuard`] borrowing `&Mapping` stays live across rechecks and awaits.
 +#[derive(Debug)]
-+pub struct ShmChannel {
-+    mapping: Mapping,
-+    wake: WakeChannel,
++struct RingState {
 +    side: RingSide,
 +    ring_bytes: usize,
 +    tx: RingOffsets,
@@ -4799,17 +5591,27 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    closed: bool,
 +}
 +
++/// Bidirectional cross-process shared-memory SPSC ring channel.
++///
++/// Every read atomically copies frame headers and payloads into caller-owned buffers before any
++/// validation or parsing, and every peer head/tail cursor is bounds- and monotonicity-checked
++/// against locally cached shadow cursors.
++#[derive(Debug)]
++pub struct ShmChannel {
++    mapping: Mapping,
++    wake: WakeChannel,
++    state: RingState,
++}
++
 +impl Drop for ShmChannel {
 +    fn drop(&mut self) {
 +        self.close();
 +    }
 +}
 +
-+impl ShmChannel {
-+    fn from_parts(mapping: Mapping, wake: WakeChannel, side: RingSide, ring_bytes: usize) -> Self {
++impl RingState {
++    fn new(side: RingSide, ring_bytes: usize) -> Self {
 +        Self {
-+            mapping,
-+            wake,
 +            side,
 +            ring_bytes,
 +            tx: side.tx_offsets(ring_bytes),
@@ -4819,6 +5621,247 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +            rx_head: 0,
 +            rx_peer_tail: 0,
 +            closed: false,
++        }
++    }
++
++    const fn max_message_bytes(&self) -> usize {
++        max_payload_bytes(self.ring_bytes)
++    }
++
++    fn peer_closed(&self, mapping: &Mapping) -> bool {
++        mapping
++            .atomic_u32(self.side.peer_closed_offset())
++            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
++    }
++
++    fn load_validated_tx_peer_head(&mut self, mapping: &Mapping) -> Result<u64, ShmError> {
++        let head = mapping
++            .atomic_u64(self.tx.head)
++            .ok_or(ShmError::InvalidHeader)?
++            .load(Ordering::Acquire);
++        let cap = u64::try_from(self.ring_bytes).map_err(|_| ShmError::CorruptIndex)?;
++        if head < self.tx_peer_head
++            || head > self.tx_tail
++            || self.tx_tail.saturating_sub(head) > cap
++        {
++            return Err(ShmError::CorruptIndex);
++        }
++        self.tx_peer_head = head;
++        Ok(head)
++    }
++
++    fn load_validated_rx_peer_tail(&mut self, mapping: &Mapping) -> Result<u64, ShmError> {
++        let tail = mapping
++            .atomic_u64(self.rx.tail)
++            .ok_or(ShmError::InvalidHeader)?
++            .load(Ordering::Acquire);
++        let cap = u64::try_from(self.ring_bytes).map_err(|_| ShmError::CorruptIndex)?;
++        if tail < self.rx_peer_tail
++            || tail < self.rx_head
++            || tail.saturating_sub(self.rx_head) > cap
++        {
++            return Err(ShmError::CorruptIndex);
++        }
++        self.rx_peer_tail = tail;
++        Ok(tail)
++    }
++
++    fn copy_ring_write(
++        &self,
++        mapping: &Mapping,
++        base: usize,
++        cursor: u64,
++        src: &[u8],
++    ) -> Result<(), ShmError> {
++        let mask = self.ring_bytes.saturating_sub(1);
++        let start = usize::try_from(cursor & u64::try_from(mask).unwrap_or(0))
++            .map_err(|_| ShmError::CorruptIndex)?;
++        let first_len = self.ring_bytes.saturating_sub(start).min(src.len());
++        let first = src.get(..first_len).ok_or(ShmError::CorruptIndex)?;
++        if !mapping.copy_to_shm(base.saturating_add(start), first) {
++            return Err(ShmError::CorruptIndex);
++        }
++        let rest_len = src.len().saturating_sub(first_len);
++        if rest_len > 0 {
++            let rest = src.get(first_len..).ok_or(ShmError::CorruptIndex)?;
++            if !mapping.copy_to_shm(base, rest) {
++                return Err(ShmError::CorruptIndex);
++            }
++        }
++        Ok(())
++    }
++
++    fn copy_ring_read(
++        &self,
++        mapping: &Mapping,
++        base: usize,
++        cursor: u64,
++        dst: &mut [u8],
++    ) -> Result<(), ShmError> {
++        let mask = self.ring_bytes.saturating_sub(1);
++        let start = usize::try_from(cursor & u64::try_from(mask).unwrap_or(0))
++            .map_err(|_| ShmError::CorruptIndex)?;
++        let first_len = self.ring_bytes.saturating_sub(start).min(dst.len());
++        let first = dst.get_mut(..first_len).ok_or(ShmError::CorruptIndex)?;
++        if !mapping.copy_from_shm(base.saturating_add(start), first) {
++            return Err(ShmError::CorruptIndex);
++        }
++        let rest_len = dst.len().saturating_sub(first_len);
++        if rest_len > 0 {
++            let rest = dst.get_mut(first_len..).ok_or(ShmError::CorruptIndex)?;
++            if !mapping.copy_from_shm(base, rest) {
++                return Err(ShmError::CorruptIndex);
++            }
++        }
++        Ok(())
++    }
++
++    fn try_send(
++        &mut self,
++        mapping: &Mapping,
++        wake: &WakeChannel,
++        payload: &[u8],
++    ) -> Result<(), ShmError> {
++        if self.closed || self.peer_closed(mapping) {
++            return Err(ShmError::PeerDisconnected);
++        }
++        let max = self.max_message_bytes();
++        if payload.len() > max {
++            return Err(ShmError::MessageTooLarge {
++                len: payload.len(),
++                max,
++            });
++        }
++        let wire_bytes = frame_wire_bytes(payload.len()).ok_or(ShmError::MessageTooLarge {
++            len: payload.len(),
++            max,
++        })?;
++        let head = self.load_validated_tx_peer_head(mapping)?;
++        let used = usize::try_from(self.tx_tail.saturating_sub(head))
++            .map_err(|_| ShmError::CorruptIndex)?;
++        let free = self.ring_bytes.saturating_sub(used);
++        if wire_bytes > free {
++            return Err(ShmError::WouldBlock);
++        }
++
++        let len_u32 = u32::try_from(payload.len()).map_err(|_| ShmError::MessageTooLarge {
++            len: payload.len(),
++            max,
++        })?;
++        let mut hdr = [0u8; FRAME_HEADER_BYTES];
++        if let Some(s) = hdr.get_mut(0..4) {
++            s.copy_from_slice(&len_u32.to_le_bytes());
++        }
++        if let Some(s) = hdr.get_mut(4..8) {
++            s.copy_from_slice(&FRAME_MAGIC.to_le_bytes());
++        }
++        let cursor = self.tx_tail;
++        self.copy_ring_write(mapping, self.tx.data, cursor, &hdr)?;
++        let payload_cursor = cursor.saturating_add(u64::try_from(FRAME_HEADER_BYTES).unwrap_or(8));
++        self.copy_ring_write(mapping, self.tx.data, payload_cursor, payload)?;
++
++        let new_tail = cursor
++            .checked_add(u64::try_from(wire_bytes).map_err(|_| ShmError::CorruptIndex)?)
++            .ok_or(ShmError::CorruptIndex)?;
++        self.tx_tail = new_tail;
++        mapping
++            .atomic_u64(self.tx.tail)
++            .ok_or(ShmError::InvalidHeader)?
++            .store(new_tail, Ordering::Release);
++        fence(Ordering::SeqCst);
++        if mapping
++            .atomic_u32(self.tx.cons_parked)
++            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
++        {
++            wake.wake();
++        }
++        Ok(())
++    }
++
++    fn peek_next_frame(&mut self, mapping: &Mapping) -> Result<Option<(usize, usize)>, ShmError> {
++        let tail = self.load_validated_rx_peer_tail(mapping)?;
++        let available = usize::try_from(tail.saturating_sub(self.rx_head))
++            .map_err(|_| ShmError::CorruptIndex)?;
++        if available == 0 {
++            return Ok(None);
++        }
++        if available < FRAME_HEADER_BYTES {
++            return Err(ShmError::CorruptFrame);
++        }
++        // Copy-out-before-parse: copy 8-byte header into private stack array first.
++        let mut hdr = [0u8; FRAME_HEADER_BYTES];
++        self.copy_ring_read(mapping, self.rx.data, self.rx_head, &mut hdr)?;
++        let len_bytes: [u8; 4] = hdr
++            .get(0..4)
++            .and_then(|s| s.try_into().ok())
++            .ok_or(ShmError::CorruptFrame)?;
++        let magic_bytes: [u8; 4] = hdr
++            .get(4..8)
++            .and_then(|s| s.try_into().ok())
++            .ok_or(ShmError::CorruptFrame)?;
++        let payload_len =
++            usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|_| ShmError::CorruptFrame)?;
++        let magic = u32::from_le_bytes(magic_bytes);
++        if magic != FRAME_MAGIC || payload_len > self.max_message_bytes() {
++            return Err(ShmError::CorruptFrame);
++        }
++        let wire_bytes = frame_wire_bytes(payload_len).ok_or(ShmError::CorruptFrame)?;
++        if wire_bytes > available {
++            return Err(ShmError::CorruptFrame);
++        }
++        Ok(Some((payload_len, wire_bytes)))
++    }
++
++    fn try_recv_into(
++        &mut self,
++        mapping: &Mapping,
++        wake: &WakeChannel,
++        dst: &mut [u8],
++    ) -> Result<Option<usize>, ShmError> {
++        let Some((payload_len, wire_bytes)) = self.peek_next_frame(mapping)? else {
++            if self.peer_closed(mapping) {
++                return Err(ShmError::PeerDisconnected);
++            }
++            return Ok(None);
++        };
++        if dst.len() < payload_len {
++            return Err(ShmError::BufferTooSmall {
++                needed: payload_len,
++                available: dst.len(),
++            });
++        }
++        let payload_cursor = self
++            .rx_head
++            .saturating_add(u64::try_from(FRAME_HEADER_BYTES).unwrap_or(8));
++        let slice = dst.get_mut(..payload_len).ok_or(ShmError::CorruptFrame)?;
++        self.copy_ring_read(mapping, self.rx.data, payload_cursor, slice)?;
++
++        let new_head = self
++            .rx_head
++            .checked_add(u64::try_from(wire_bytes).map_err(|_| ShmError::CorruptIndex)?)
++            .ok_or(ShmError::CorruptIndex)?;
++        self.rx_head = new_head;
++        mapping
++            .atomic_u64(self.rx.head)
++            .ok_or(ShmError::InvalidHeader)?
++            .store(new_head, Ordering::Release);
++        fence(Ordering::SeqCst);
++        if mapping
++            .atomic_u32(self.rx.prod_parked)
++            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
++        {
++            wake.wake();
++        }
++        Ok(Some(payload_len))
++    }
++}
++
++impl ShmChannel {
++    fn from_parts(mapping: Mapping, wake: WakeChannel, side: RingSide, ring_bytes: usize) -> Self {
++        Self {
++            mapping,
++            wake,
++            state: RingState::new(side, ring_bytes),
 +        }
 +    }
 +
@@ -4845,7 +5888,7 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    /// Connects to a [`ShmListener`] bound at `path` on the current `hyper-rt` shard.
 +    pub async fn connect(path: &Path) -> Result<Self, ShmError> {
 +        let ctrl = connect_ctrl_async(path).await?;
-+        let (mapping, wake, ring_bytes) = client_handshake(ctrl)?;
++        let (mapping, wake, ring_bytes) = client_handshake_async(ctrl).await?;
 +        verify_shm_header(&mapping, ring_bytes)?;
 +        Ok(Self::from_parts(mapping, wake, RingSide::Peer, ring_bytes))
 +    }
@@ -4853,13 +5896,13 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    /// Per-direction ring byte capacity.
 +    #[must_use]
 +    pub const fn capacity(&self) -> usize {
-+        self.ring_bytes
++        self.state.ring_bytes
 +    }
 +
 +    /// Maximum single-frame payload size in bytes accepted by [`Self::try_send`] / [`Self::send`].
 +    #[must_use]
 +    pub const fn max_message_bytes(&self) -> usize {
-+        max_payload_bytes(self.ring_bytes)
++        self.state.max_message_bytes()
 +    }
 +
 +    /// Kernel-verified identity of the connected peer process.
@@ -4869,101 +5912,16 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +
 +    /// Explicitly closes this endpoint, publishing the closed bit and waking a parked peer.
 +    pub fn close(&mut self) {
-+        if self.closed {
++        if self.state.closed {
 +            return;
 +        }
-+        self.closed = true;
-+        if let Some(flag) = self.mapping.atomic_u32(self.side.own_closed_offset()) {
++        self.state.closed = true;
++        if let Some(flag) = self.mapping.atomic_u32(self.state.side.own_closed_offset()) {
 +            flag.store(1, Ordering::Release);
 +        }
 +        fence(Ordering::SeqCst);
 +        self.wake.wake();
 +        self.wake.shutdown();
-+    }
-+
-+    fn peer_closed(&self) -> bool {
-+        self.mapping
-+            .atomic_u32(self.side.peer_closed_offset())
-+            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
-+    }
-+
-+    /// Loads and validates the peer's RX head (for our TX ring).
-+    fn load_validated_tx_peer_head(&mut self) -> Result<u64, ShmError> {
-+        let head = self
-+            .mapping
-+            .atomic_u64(self.tx.head)
-+            .ok_or(ShmError::InvalidHeader)?
-+            .load(Ordering::Acquire);
-+        let cap = u64::try_from(self.ring_bytes).map_err(|_| ShmError::CorruptIndex)?;
-+        if head < self.tx_peer_head
-+            || head > self.tx_tail
-+            || self.tx_tail.saturating_sub(head) > cap
-+        {
-+            return Err(ShmError::CorruptIndex);
-+        }
-+        self.tx_peer_head = head;
-+        Ok(head)
-+    }
-+
-+    /// Loads and validates the peer's TX tail (for our RX ring).
-+    fn load_validated_rx_peer_tail(&mut self) -> Result<u64, ShmError> {
-+        let tail = self
-+            .mapping
-+            .atomic_u64(self.rx.tail)
-+            .ok_or(ShmError::InvalidHeader)?
-+            .load(Ordering::Acquire);
-+        let cap = u64::try_from(self.ring_bytes).map_err(|_| ShmError::CorruptIndex)?;
-+        if tail < self.rx_peer_tail
-+            || tail < self.rx_head
-+            || tail.saturating_sub(self.rx_head) > cap
-+        {
-+            return Err(ShmError::CorruptIndex);
-+        }
-+        self.rx_peer_tail = tail;
-+        Ok(tail)
-+    }
-+
-+    /// Atomically writes `src` into a wrap-around ring starting at monotonic byte cursor `cursor`.
-+    fn copy_ring_write(&self, base: usize, cursor: u64, src: &[u8]) -> Result<(), ShmError> {
-+        let mask = self.ring_bytes.saturating_sub(1);
-+        let start = usize::try_from(cursor & u64::try_from(mask).unwrap_or(0))
-+            .map_err(|_| ShmError::CorruptIndex)?;
-+        let first_len = self.ring_bytes.saturating_sub(start).min(src.len());
-+        let first = src.get(..first_len).ok_or(ShmError::CorruptIndex)?;
-+        if !self.mapping.copy_to_shm(base.saturating_add(start), first) {
-+            return Err(ShmError::CorruptIndex);
-+        }
-+        let rest_len = src.len().saturating_sub(first_len);
-+        if rest_len > 0 {
-+            let rest = src.get(first_len..).ok_or(ShmError::CorruptIndex)?;
-+            if !self.mapping.copy_to_shm(base, rest) {
-+                return Err(ShmError::CorruptIndex);
-+            }
-+        }
-+        Ok(())
-+    }
-+
-+    /// Atomically copies `dst.len()` bytes out of a wrap-around ring starting at `cursor`.
-+    fn copy_ring_read(&self, base: usize, cursor: u64, dst: &mut [u8]) -> Result<(), ShmError> {
-+        let mask = self.ring_bytes.saturating_sub(1);
-+        let start = usize::try_from(cursor & u64::try_from(mask).unwrap_or(0))
-+            .map_err(|_| ShmError::CorruptIndex)?;
-+        let first_len = self.ring_bytes.saturating_sub(start).min(dst.len());
-+        let first = dst.get_mut(..first_len).ok_or(ShmError::CorruptIndex)?;
-+        if !self
-+            .mapping
-+            .copy_from_shm(base.saturating_add(start), first)
-+        {
-+            return Err(ShmError::CorruptIndex);
-+        }
-+        let rest_len = dst.len().saturating_sub(first_len);
-+        if rest_len > 0 {
-+            let rest = dst.get_mut(first_len..).ok_or(ShmError::CorruptIndex)?;
-+            if !self.mapping.copy_from_shm(base, rest) {
-+                return Err(ShmError::CorruptIndex);
-+            }
-+        }
-+        Ok(())
 +    }
 +
 +    /// Attempts to enqueue one framed message without blocking.
@@ -4972,61 +5930,7 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    /// `Err(ShmError::PeerDisconnected)` if the peer closed, or `Err(ShmError::CorruptIndex)` if
 +    /// the peer corrupted its shared head cursor.
 +    pub fn try_send(&mut self, payload: &[u8]) -> Result<(), ShmError> {
-+        if self.closed || self.peer_closed() {
-+            return Err(ShmError::PeerDisconnected);
-+        }
-+        let max = self.max_message_bytes();
-+        if payload.len() > max {
-+            return Err(ShmError::MessageTooLarge {
-+                len: payload.len(),
-+                max,
-+            });
-+        }
-+        let wire_bytes = frame_wire_bytes(payload.len()).ok_or(ShmError::MessageTooLarge {
-+            len: payload.len(),
-+            max,
-+        })?;
-+        let head = self.load_validated_tx_peer_head()?;
-+        let used = usize::try_from(self.tx_tail.saturating_sub(head))
-+            .map_err(|_| ShmError::CorruptIndex)?;
-+        let free = self.ring_bytes.saturating_sub(used);
-+        if wire_bytes > free {
-+            return Err(ShmError::WouldBlock);
-+        }
-+
-+        let len_u32 = u32::try_from(payload.len()).map_err(|_| ShmError::MessageTooLarge {
-+            len: payload.len(),
-+            max,
-+        })?;
-+        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-+        if let Some(s) = hdr.get_mut(0..4) {
-+            s.copy_from_slice(&len_u32.to_le_bytes());
-+        }
-+        if let Some(s) = hdr.get_mut(4..8) {
-+            s.copy_from_slice(&FRAME_MAGIC.to_le_bytes());
-+        }
-+        let cursor = self.tx_tail;
-+        self.copy_ring_write(self.tx.data, cursor, &hdr)?;
-+        let payload_cursor = cursor.saturating_add(u64::try_from(FRAME_HEADER_BYTES).unwrap_or(8));
-+        self.copy_ring_write(self.tx.data, payload_cursor, payload)?;
-+
-+        let new_tail = cursor
-+            .checked_add(u64::try_from(wire_bytes).map_err(|_| ShmError::CorruptIndex)?)
-+            .ok_or(ShmError::CorruptIndex)?;
-+        self.tx_tail = new_tail;
-+        self.mapping
-+            .atomic_u64(self.tx.tail)
-+            .ok_or(ShmError::InvalidHeader)?
-+            .store(new_tail, Ordering::Release);
-+        fence(Ordering::SeqCst);
-+        if self
-+            .mapping
-+            .atomic_u32(self.tx.cons_parked)
-+            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
-+        {
-+            self.wake.wake();
-+        }
-+        Ok(())
++        self.state.try_send(&self.mapping, &self.wake, payload)
 +    }
 +
 +    /// Sends one framed message, parking in the OS kernel (`0%` idle CPU) when the ring is full.
@@ -5042,14 +5946,9 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +                Err(ShmError::WouldBlock) => {}
 +                Err(e) => return Err(e),
 +            }
-+            if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                flag.store(1, Ordering::SeqCst);
-+            }
-+            let retry = self.try_send(payload);
++            let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.tx.prod_parked));
++            let retry = self.state.try_send(&self.mapping, &self.wake, payload);
 +            if !matches!(retry, Err(ShmError::WouldBlock)) {
-+                if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                    flag.store(0, Ordering::Release);
-+                }
 +                return retry;
 +            }
 +            let rem = match deadline {
@@ -5057,19 +5956,12 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +                Some(end) => {
 +                    let now = Instant::now();
 +                    if now >= end {
-+                        if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                            flag.store(0, Ordering::Release);
-+                        }
 +                        return Err(ShmError::WouldBlock);
 +                    }
 +                    Some(end.saturating_duration_since(now))
 +                }
 +            };
-+            let waited = self.wake.wait_blocking(rem);
-+            if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                flag.store(0, Ordering::Release);
-+            }
-+            if !waited? {
++            if !self.wake.wait_blocking(rem)? {
 +                return Err(ShmError::WouldBlock);
 +            }
 +        }
@@ -5084,58 +5976,13 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +                Err(ShmError::WouldBlock) => {}
 +                Err(e) => return Err(e),
 +            }
-+            if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                flag.store(1, Ordering::SeqCst);
-+            }
-+            let retry = self.try_send(payload);
++            let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.tx.prod_parked));
++            let retry = self.state.try_send(&self.mapping, &self.wake, payload);
 +            if !matches!(retry, Err(ShmError::WouldBlock)) {
-+                if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                    flag.store(0, Ordering::Release);
-+                }
 +                return retry;
 +            }
-+            let waited = self.wake.wait_async().await;
-+            if let Some(flag) = self.mapping.atomic_u32(self.tx.prod_parked) {
-+                flag.store(0, Ordering::Release);
-+            }
-+            waited?;
++            self.wake.wait_async().await?;
 +        }
-+    }
-+
-+    /// Inspects and validates the next queued frame header via copy-out without advancing `rx_head`.
-+    /// Returns `Ok(None)` when empty, or `Ok(Some((payload_len, wire_bytes)))`.
-+    fn peek_next_frame(&mut self) -> Result<Option<(usize, usize)>, ShmError> {
-+        let tail = self.load_validated_rx_peer_tail()?;
-+        let available = usize::try_from(tail.saturating_sub(self.rx_head))
-+            .map_err(|_| ShmError::CorruptIndex)?;
-+        if available == 0 {
-+            return Ok(None);
-+        }
-+        if available < FRAME_HEADER_BYTES {
-+            return Err(ShmError::CorruptFrame);
-+        }
-+        // Copy-out-before-parse: copy 8-byte header into private stack array first.
-+        let mut hdr = [0u8; FRAME_HEADER_BYTES];
-+        self.copy_ring_read(self.rx.data, self.rx_head, &mut hdr)?;
-+        let len_bytes: [u8; 4] = hdr
-+            .get(0..4)
-+            .and_then(|s| s.try_into().ok())
-+            .ok_or(ShmError::CorruptFrame)?;
-+        let magic_bytes: [u8; 4] = hdr
-+            .get(4..8)
-+            .and_then(|s| s.try_into().ok())
-+            .ok_or(ShmError::CorruptFrame)?;
-+        let payload_len =
-+            usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|_| ShmError::CorruptFrame)?;
-+        let magic = u32::from_le_bytes(magic_bytes);
-+        if magic != FRAME_MAGIC || payload_len > self.max_message_bytes() {
-+            return Err(ShmError::CorruptFrame);
-+        }
-+        let wire_bytes = frame_wire_bytes(payload_len).ok_or(ShmError::CorruptFrame)?;
-+        if wire_bytes > available {
-+            return Err(ShmError::CorruptFrame);
-+        }
-+        Ok(Some((payload_len, wire_bytes)))
 +    }
 +
 +    /// Attempts to receive one framed message by atomic copy-out into caller-owned `dst`.
@@ -5144,48 +5991,13 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +    /// is queued yet, `Err(ShmError::BufferTooSmall { needed, available })` without consuming the
 +    /// frame if `dst` is too short, or a typed corruption/disconnect error.
 +    pub fn try_recv_into(&mut self, dst: &mut [u8]) -> Result<Option<usize>, ShmError> {
-+        let Some((payload_len, wire_bytes)) = self.peek_next_frame()? else {
-+            if self.peer_closed() {
-+                return Err(ShmError::PeerDisconnected);
-+            }
-+            return Ok(None);
-+        };
-+        if dst.len() < payload_len {
-+            return Err(ShmError::BufferTooSmall {
-+                needed: payload_len,
-+                available: dst.len(),
-+            });
-+        }
-+        let payload_cursor = self
-+            .rx_head
-+            .saturating_add(u64::try_from(FRAME_HEADER_BYTES).unwrap_or(8));
-+        let slice = dst.get_mut(..payload_len).ok_or(ShmError::CorruptFrame)?;
-+        self.copy_ring_read(self.rx.data, payload_cursor, slice)?;
-+
-+        let new_head = self
-+            .rx_head
-+            .checked_add(u64::try_from(wire_bytes).map_err(|_| ShmError::CorruptIndex)?)
-+            .ok_or(ShmError::CorruptIndex)?;
-+        self.rx_head = new_head;
-+        self.mapping
-+            .atomic_u64(self.rx.head)
-+            .ok_or(ShmError::InvalidHeader)?
-+            .store(new_head, Ordering::Release);
-+        fence(Ordering::SeqCst);
-+        if self
-+            .mapping
-+            .atomic_u32(self.rx.prod_parked)
-+            .is_some_and(|p| p.load(Ordering::Acquire) != 0)
-+        {
-+            self.wake.wake();
-+        }
-+        Ok(Some(payload_len))
++        self.state.try_recv_into(&self.mapping, &self.wake, dst)
 +    }
 +
 +    /// Attempts to receive one framed message into a newly allocated owned `Vec<u8>`.
 +    pub fn try_recv_vec(&mut self) -> Result<Option<Vec<u8>>, ShmError> {
-+        let Some((payload_len, _)) = self.peek_next_frame()? else {
-+            if self.peer_closed() {
++        let Some((payload_len, _)) = self.state.peek_next_frame(&self.mapping)? else {
++            if self.state.peer_closed(&self.mapping) {
 +                return Err(ShmError::PeerDisconnected);
 +            }
 +            return Ok(None);
@@ -5218,42 +6030,23 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +            if let Some(n) = self.try_recv_into(dst)? {
 +                return Ok(n);
 +            }
-+            if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                flag.store(1, Ordering::SeqCst);
-+            }
-+            let recheck = self.try_recv_into(dst);
-+            match recheck {
-+                Ok(Some(n)) => {
-+                    if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                        flag.store(0, Ordering::Release);
-+                    }
++            let waited = {
++                let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.rx.cons_parked));
++                if let Some(n) = self.state.try_recv_into(&self.mapping, &self.wake, dst)? {
 +                    return Ok(n);
 +                }
-+                Err(e) => {
-+                    if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                        flag.store(0, Ordering::Release);
-+                    }
-+                    return Err(e);
-+                }
-+                Ok(None) => {}
-+            }
-+            let rem = match deadline {
-+                None => None,
-+                Some(end) => {
-+                    let now = Instant::now();
-+                    if now >= end {
-+                        if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                            flag.store(0, Ordering::Release);
++                let rem = match deadline {
++                    None => None,
++                    Some(end) => {
++                        let now = Instant::now();
++                        if now >= end {
++                            return Err(ShmError::WouldBlock);
 +                        }
-+                        return Err(ShmError::WouldBlock);
++                        Some(end.saturating_duration_since(now))
 +                    }
-+                    Some(end.saturating_duration_since(now))
-+                }
++                };
++                self.wake.wait_blocking(rem)
 +            };
-+            let waited = self.wake.wait_blocking(rem);
-+            if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                flag.store(0, Ordering::Release);
-+            }
 +            match waited {
 +                Ok(true) => {}
 +                Ok(false) => return Err(ShmError::WouldBlock),
@@ -5274,29 +6067,13 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +            if let Some(n) = self.try_recv_into(dst)? {
 +                return Ok(n);
 +            }
-+            if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                flag.store(1, Ordering::SeqCst);
-+            }
-+            let recheck = self.try_recv_into(dst);
-+            match recheck {
-+                Ok(Some(n)) => {
-+                    if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                        flag.store(0, Ordering::Release);
-+                    }
++            let waited = {
++                let _guard = ParkGuard::arm(self.mapping.atomic_u32(self.state.rx.cons_parked));
++                if let Some(n) = self.state.try_recv_into(&self.mapping, &self.wake, dst)? {
 +                    return Ok(n);
 +                }
-+                Err(e) => {
-+                    if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                        flag.store(0, Ordering::Release);
-+                    }
-+                    return Err(e);
-+                }
-+                Ok(None) => {}
-+            }
-+            let waited = self.wake.wait_async().await;
-+            if let Some(flag) = self.mapping.atomic_u32(self.rx.cons_parked) {
-+                flag.store(0, Ordering::Release);
-+            }
++                self.wake.wait_async().await
++            };
 +            match waited {
 +                Ok(()) => {}
 +                Err(ShmError::PeerDisconnected) => {
@@ -5354,7 +6131,7 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +
 +        // 1. Out-of-bounds tail (> capacity) -> CorruptIndex.
 +        a.mapping
-+            .atomic_u64(a.tx.tail)
++            .atomic_u64(a.state.tx.tail)
 +            .unwrap()
 +            .store(8192, Ordering::Release);
 +        assert_eq!(b.try_recv_into(&mut buf), Err(ShmError::CorruptIndex));
@@ -5362,9 +6139,11 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +        // Reset tail to valid 16 bytes, write bad frame magic -> CorruptFrame.
 +        let (a2, mut b2) = ShmChannel::pair(4096).unwrap();
 +        let bad_hdr = [8u8, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF];
-+        a2.copy_ring_write(a2.tx.data, 0, &bad_hdr).unwrap();
++        a2.state
++            .copy_ring_write(&a2.mapping, a2.state.tx.data, 0, &bad_hdr)
++            .unwrap();
 +        a2.mapping
-+            .atomic_u64(a2.tx.tail)
++            .atomic_u64(a2.state.tx.tail)
 +            .unwrap()
 +            .store(16, Ordering::Release);
 +        assert_eq!(b2.try_recv_into(&mut buf), Err(ShmError::CorruptFrame));
@@ -5374,9 +6153,11 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +        let mut over_hdr = [0u8; 8];
 +        over_hdr[0..4].copy_from_slice(&1024u32.to_le_bytes());
 +        over_hdr[4..8].copy_from_slice(&FRAME_MAGIC.to_le_bytes());
-+        a3.copy_ring_write(a3.tx.data, 0, &over_hdr).unwrap();
++        a3.state
++            .copy_ring_write(&a3.mapping, a3.state.tx.data, 0, &over_hdr)
++            .unwrap();
 +        a3.mapping
-+            .atomic_u64(a3.tx.tail)
++            .atomic_u64(a3.state.tx.tail)
 +            .unwrap()
 +            .store(16, Ordering::Release);
 +        assert_eq!(b3.try_recv_into(&mut buf), Err(ShmError::CorruptFrame));
@@ -5393,9 +6174,105 @@ index 0000000000000000000000000000000000000000..8f45459d9b19e879c2fbbdc98f2dc7a0
 +            ShmError::BadCapacity { requested: 5000 }
 +        );
 +    }
++
++    #[test]
++    fn park_guard_sets_and_clears_flag_on_drop() {
++        let flag = AtomicU32::new(0);
++        {
++            let _guard = ParkGuard::arm(Some(&flag));
++            assert_eq!(flag.load(Ordering::Acquire), 1);
++        }
++        assert_eq!(flag.load(Ordering::Acquire), 0);
++    }
++
++    #[test]
++    fn cancelled_async_recv_and_send_clear_parked_flags() {
++        let mut rt = crate::runtime::LocalRuntime::new(&crate::runtime::RuntimeConfig {
++            shards: 1,
++            tasks_per_shard: 32,
++            timers_per_shard: 32,
++            interests_per_shard: 32,
++            ring_entries: 64,
++            step_budget_ns: 1_000_000_000,
++            timer_tick_ns: 100_000,
++            batch: 32,
++            pin: false,
++            cores: Vec::new(),
++            page_bytes: 4096,
++            spin_ns: 0,
++            wake_tracking: None,
++            latency_objective_ns: None,
++        })
++        .unwrap();
++
++        rt.block_on(async move {
++            let (mut a, mut b) = ShmChannel::pair(4096).unwrap();
++            // Cancel parked recv_into -> cons_parked MUST return to 0.
++            let mut buf = [0u8; 64];
++            let res =
++                crate::combine::race2(b.recv_into(&mut buf), crate::futures::sleep(10_000_000))
++                    .await;
++            assert!(matches!(res, crate::combine::Either::Second(Ok(()))));
++            assert_eq!(
++                b.mapping
++                    .atomic_u32(b.state.rx.cons_parked)
++                    .unwrap()
++                    .load(Ordering::Acquire),
++                0,
++                "cancelled async recv_into must clear cons_parked via ParkGuard"
++            );
++
++            // Fill TX ring completely, then cancel parked send -> prod_parked MUST return to 0.
++            let chunk = [0xABu8; 256];
++            while a.try_send(&chunk).is_ok() {}
++            let res_send =
++                crate::combine::race2(a.send(&chunk), crate::futures::sleep(10_000_000)).await;
++            assert!(matches!(res_send, crate::combine::Either::Second(Ok(()))));
++            assert_eq!(
++                a.mapping
++                    .atomic_u32(a.state.tx.prod_parked)
++                    .unwrap()
++                    .load(Ordering::Acquire),
++                0,
++                "cancelled async send must clear prod_parked via ParkGuard"
++            );
++        })
++        .unwrap();
++    }
++
++    #[cfg(loom)]
++    #[test]
++    fn dekker_park_guard_protocol_has_zero_lost_wakes() {
++        use loom::sync::Arc as LArc;
++        use loom::sync::atomic::{
++            AtomicU32 as LAtomicU32, AtomicU64 as LAtomicU64, Ordering as LO, fence as lfence,
++        };
++        use loom::thread;
++
++        loom::model(|| {
++            let tail = LArc::new(LAtomicU64::new(0));
++            let cons_parked = LArc::new(LAtomicU32::new(0));
++            let t_p = LArc::clone(&tail);
++            let p_p = LArc::clone(&cons_parked);
++
++            let producer = thread::spawn(move || {
++                t_p.store(1, LO::Release);
++                lfence(LO::SeqCst);
++                p_p.load(LO::Acquire)
++            });
++
++            // Matches ParkGuard::arm + load_validated_rx_peer_tail:
++            cons_parked.store(1, LO::Release);
++            lfence(LO::SeqCst);
++            let observed_tail = tail.load(LO::Acquire);
++
++            let observed_parked = producer.join().unwrap();
++            assert!(!(observed_parked == 0 && observed_tail == 0));
++        });
++    }
 +}
 diff --git a/crates/hyper-rt/src/tcp/mod.rs b/crates/hyper-rt/src/tcp/mod.rs
-index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f72149c3cd 100644
+index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..1a52fdae65639d97401171b626a82424b8a0da9a 100644
 --- a/crates/hyper-rt/src/tcp/mod.rs
 +++ b/crates/hyper-rt/src/tcp/mod.rs
 @@ -39,8 +39,9 @@ use std::io::{IoSlice, IoSliceMut};
@@ -5409,15 +6286,19 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
  use crate::sync::cell::{CellRef, claim};
  use crate::tcpsys::{self, Stream};
  
-@@ -257,10 +258,15 @@ impl TcpListener {
+@@ -257,10 +258,18 @@ impl TcpListener {
      /// listener ready at once if more wait.
      pub async fn accept(&self) -> Result<TcpStream, RtError> {
          loop {
 +            let mut blocked = false;
              for _ in 0..self.backlog {
                  let accepted = match tcpsys::accept(&self.stream)? {
-                     Io::Ready(accepted) => accepted,
+-                    Io::Ready(accepted) => accepted,
 -                    Io::WouldBlock => break,
++                    Io::Ready(accepted) => {
++                        self.stream.note_ready(Readiness::READ);
++                        accepted
++                    }
 +                    Io::WouldBlock => {
 +                        self.stream.note_eagain(Readiness::READ);
 +                        blocked = true;
@@ -5426,7 +6307,7 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
                      Io::Interrupted | Io::Astray => continue,
                  };
                  // Refused: closed by the drop, the refusal a client sees as a reset.
-@@ -277,7 +283,11 @@ impl TcpListener {
+@@ -277,7 +286,11 @@ impl TcpListener {
                      slot,
                  });
              }
@@ -5439,7 +6320,7 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
          }
      }
  }
-@@ -299,7 +309,8 @@ impl TcpStream {
+@@ -299,7 +312,8 @@ impl TcpStream {
          let addr = addr.into();
          let stream = tcpsys::stream_socket(Family::of(addr))?;
          if let Io::WouldBlock | Io::Interrupted | Io::Astray = tcpsys::connect(&stream, addr)? {
@@ -5449,7 +6330,7 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
              if let Some(code) = tcpsys::take_error(&stream)? {
                  return Err(RtError::DriverRefused {
                      call: "connect",
-@@ -332,7 +343,10 @@ impl TcpStream {
+@@ -332,7 +346,10 @@ impl TcpStream {
      /// A connected local (`AF_UNIX`) stream and its budget slot: [`crate::local`] reads and writes through
      /// this type, with no `TCP_NODELAY` (a local socket has no Nagle, and refuses the option) and no
      /// `SIGPIPE`.
@@ -5461,7 +6342,7 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
          tcpsys::set_no_sigpipe(&stream)?;
          Ok(TcpStream { stream, slot })
      }
-@@ -419,15 +433,12 @@ impl TcpStream {
+@@ -419,23 +436,27 @@ impl TcpStream {
  
      /// Awaits read readiness once (or a spurious wake).
      pub fn readable(&self) -> crate::readiness::Ready {
@@ -5479,11 +6360,15 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
      }
  
      /// Reads into `buf` without waiting: the byte count (zero at end of stream), or `None` when nothing is
-@@ -435,7 +446,11 @@ impl TcpStream {
+     /// ready now.
      pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
          Ok(match tcpsys::read(&self.stream, buf)? {
-             Io::Ready(n) => Some(n),
+-            Io::Ready(n) => Some(n),
 -            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
++            Io::Ready(n) => {
++                self.stream.note_ready(Readiness::READ);
++                Some(n)
++            }
 +            Io::WouldBlock => {
 +                self.stream.note_eagain(Readiness::READ);
 +                None
@@ -5492,14 +6377,17 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
          })
      }
  
-@@ -443,10 +458,14 @@ impl TcpStream {
+@@ -443,10 +464,17 @@ impl TcpStream {
      /// stream (the peer closed its write half).
      pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
          loop {
 -            if let Some(n) = self.try_read(buf)? {
 -                return Ok(n);
 +            match tcpsys::read(&self.stream, buf)? {
-+                Io::Ready(n) => return Ok(n),
++                Io::Ready(n) => {
++                    self.stream.note_ready(Readiness::READ);
++                    return Ok(n);
++                }
 +                Io::WouldBlock => {
 +                    self.stream.note_eagain(Readiness::READ);
 +                    self.readable().await?;
@@ -5510,12 +6398,17 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
          }
      }
  
-@@ -455,9 +474,11 @@ impl TcpStream {
+@@ -454,10 +482,15 @@ impl TcpStream {
+     pub async fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, RtError> {
          loop {
              match tcpsys::read_vectored(&self.stream, bufs)? {
-                 Io::Ready(n) => return Ok(n),
+-                Io::Ready(n) => return Ok(n),
 -                Io::WouldBlock | Io::Interrupted | Io::Astray => {
 -                    readable(self.stream.raw_id()).await?;
++                Io::Ready(n) => {
++                    self.stream.note_ready(Readiness::READ);
++                    return Ok(n);
++                }
 +                Io::WouldBlock => {
 +                    self.stream.note_eagain(Readiness::READ);
 +                    self.readable().await?;
@@ -5524,11 +6417,16 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
              }
          }
      }
-@@ -466,17 +487,25 @@ impl TcpStream {
+@@ -465,18 +498,32 @@ impl TcpStream {
+     /// Writes from `buf` without waiting: the bytes the kernel took, or `None` when the send buffer is full.
      pub fn try_write(&self, buf: &[u8]) -> Result<Option<usize>, RtError> {
          Ok(match tcpsys::write(&self.stream, buf)? {
-             Io::Ready(n) => Some(n),
+-            Io::Ready(n) => Some(n),
 -            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
++            Io::Ready(n) => {
++                self.stream.note_ready(Readiness::WRITE);
++                Some(n)
++            }
 +            Io::WouldBlock => {
 +                self.stream.note_eagain(Readiness::WRITE);
 +                None
@@ -5543,7 +6441,10 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
 -            if let Some(n) = self.try_write(buf)? {
 -                return Ok(n);
 +            match tcpsys::write(&self.stream, buf)? {
-+                Io::Ready(n) => return Ok(n),
++                Io::Ready(n) => {
++                    self.stream.note_ready(Readiness::WRITE);
++                    return Ok(n);
++                }
 +                Io::WouldBlock => {
 +                    self.stream.note_eagain(Readiness::WRITE);
 +                    self.writable().await?;
@@ -5554,11 +6455,16 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
          }
      }
  
-@@ -486,17 +515,25 @@ impl TcpStream {
+@@ -485,18 +532,32 @@ impl TcpStream {
+     /// `Some(0)` for no slices, or `None` when the send buffer is full.
      pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
          Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
-             Io::Ready(n) => Some(n),
+-            Io::Ready(n) => Some(n),
 -            Io::WouldBlock | Io::Interrupted | Io::Astray => None,
++            Io::Ready(n) => {
++                self.stream.note_ready(Readiness::WRITE);
++                Some(n)
++            }
 +            Io::WouldBlock => {
 +                self.stream.note_eagain(Readiness::WRITE);
 +                None
@@ -5573,7 +6479,10 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
 -            if let Some(n) = self.try_write_vectored(bufs)? {
 -                return Ok(n);
 +            match tcpsys::write_vectored(&self.stream, bufs)? {
-+                Io::Ready(n) => return Ok(n),
++                Io::Ready(n) => {
++                    self.stream.note_ready(Readiness::WRITE);
++                    return Ok(n);
++                }
 +                Io::WouldBlock => {
 +                    self.stream.note_eagain(Readiness::WRITE);
 +                    self.writable().await?;
@@ -5585,7 +6494,7 @@ index b4dd08fb33cb531bd13735cf2d53926a3d3e92e8..34968a33d78be8c7c7fad21c325131f7
      }
  
 diff --git a/crates/hyper-rt/src/tcpsys.rs b/crates/hyper-rt/src/tcpsys.rs
-index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc56285533538f 100644
+index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..d33028169f1c19cbf8d117de9c4348e7f04d3771 100644
 --- a/crates/hyper-rt/src/tcpsys.rs
 +++ b/crates/hyper-rt/src/tcpsys.rs
 @@ -36,11 +36,14 @@ mod imp {
@@ -5598,7 +6507,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
      /// A non-blocking, close-on-exec TCP socket owned here (closed on drop, by `OwnedFd`).
      #[derive(Debug)]
      pub(crate) struct Stream {
-+        /// Declared first so persistent driver deregistration runs before `fd` closes.
++        /// Queues persistent driver deregistration when this stream drops or moves via `into_owned`.
 +        registration: SocketRegistration,
          fd: OwnedFd,
      }
@@ -5615,7 +6524,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          /// The readiness handle a `crate::readiness` future registers (the raw fd).
          pub(crate) fn raw_id(&self) -> i32 {
              self.fd.as_raw_fd()
-@@ -57,6 +65,20 @@ mod imp {
+@@ -57,6 +65,25 @@ mod imp {
          pub(crate) fn raw_handle(&self) -> i32 {
              self.fd.as_raw_fd()
          }
@@ -5625,18 +6534,23 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
 +            self.registration.note_eagain(direction);
 +        }
 +
++        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
++        pub(crate) fn note_ready(&self, direction: Readiness) {
++            self.registration.note_ready(direction);
++        }
++
 +        /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
 +        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
 +            crate::readiness::Target::Socket {
 +                raw: self.raw_id(),
 +                generation: self.registration.generation(),
-+                clear_ready: self.registration.take_eagain_and_arm(direction),
++                clear_epoch: self.registration.prepare_target(direction),
 +            }
 +        }
      }
  
      /// The `Io` a failed non-blocking call maps to, or the refusal it is.
-@@ -88,7 +110,7 @@ mod imp {
+@@ -88,7 +115,7 @@ mod imp {
              rustix::net::sockopt::set_ipv6_v6only(&fd, true)
                  .map_err(|e| refused("setsockopt(IPV6_V6ONLY)", e))?;
          }
@@ -5645,7 +6559,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
      }
  
      /// Adopts a stream socket the caller owns (accepted elsewhere, or inherited), making it non-blocking.
-@@ -99,10 +121,11 @@ mod imp {
+@@ -99,10 +126,11 @@ mod imp {
              return Err(refused("adopt(SO_TYPE)", Errno::PROTOTYPE));
          }
          prepare(&fd)?;
@@ -5658,7 +6572,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          stream.fd
      }
  
-@@ -127,7 +150,7 @@ mod imp {
+@@ -127,7 +155,7 @@ mod imp {
          match rustix::net::accept(&stream.fd) {
              Ok(fd) => {
                  prepare(&fd)?;
@@ -5667,7 +6581,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
              }
              // A connection that died in the queue, and the errors accept(2) on Linux says to treat as
              // EAGAIN (a pending network error of the new socket, or a firewall's refusal): one client's
-@@ -474,6 +497,7 @@ mod imp {
+@@ -474,6 +502,7 @@ mod imp {
  
      use super::Shutdown;
      use crate::error::RtError;
@@ -5675,7 +6589,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
      use crate::netsys::winsock::{
          ensure_started, from_sockaddr, int_option, last, length, set_int, set_nonblocking, sockaddr,
      };
-@@ -482,11 +506,13 @@ mod imp {
+@@ -482,11 +511,13 @@ mod imp {
      /// A non-blocking Winsock TCP socket owned here (closed on drop).
      #[derive(Debug)]
      pub(crate) struct Stream {
@@ -5689,7 +6603,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
              // SAFETY: our socket, created by `socket()` or `accept()`; closed exactly once here.
              unsafe { closesocket(self.socket) };
          }
-@@ -496,6 +522,15 @@ mod imp {
+@@ -496,6 +527,15 @@ mod imp {
      pub(crate) type OwnedStream = std::os::windows::io::OwnedSocket;
  
      impl Stream {
@@ -5705,7 +6619,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          /// The readiness handle (see `crate::netsys`'s Windows `raw_id`).
          pub(crate) fn raw_id(&self) -> i32 {
              let low = u32::try_from(self.socket).unwrap_or(u32::MAX);
-@@ -506,6 +541,20 @@ mod imp {
+@@ -506,6 +546,25 @@ mod imp {
          pub(crate) fn raw_handle(&self) -> SOCKET {
              self.socket
          }
@@ -5715,18 +6629,23 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
 +            self.registration.note_eagain(direction);
 +        }
 +
++        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
++        pub(crate) fn note_ready(&self, direction: Readiness) {
++            self.registration.note_ready(direction);
++        }
++
 +        /// Builds a generation-tagged readiness target for `direction`.
 +        pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
 +            crate::readiness::Target::Socket {
 +                raw: self.raw_id(),
 +                generation: self.registration.generation(),
-+                clear_ready: self.registration.take_eagain_and_arm(direction),
++                clear_epoch: self.registration.prepare_target(direction),
 +            }
 +        }
      }
  
      /// The `Io` the last failed non-blocking call maps to, or the refusal it is.
-@@ -544,7 +593,7 @@ mod imp {
+@@ -544,7 +603,7 @@ mod imp {
          if raw == INVALID_SOCKET {
              return Err(last("socket(STREAM)"));
          }
@@ -5735,7 +6654,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          set_nonblocking(stream.socket)?;
          if family == Family::V6 {
              set_int(
-@@ -566,7 +615,7 @@ mod imp {
+@@ -566,7 +625,7 @@ mod imp {
                  code: None,
              });
          };
@@ -5744,7 +6663,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          let kind = int_option(stream.socket, SOL_SOCKET, SO_TYPE, "getsockopt(SO_TYPE)")?;
          if kind != SOCK_STREAM {
              return Err(RtError::DriverRefused {
-@@ -579,6 +628,7 @@ mod imp {
+@@ -579,6 +638,7 @@ mod imp {
      }
  
      pub(crate) fn into_owned(stream: Stream) -> OwnedStream {
@@ -5752,7 +6671,7 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          let stream = std::mem::ManuallyDrop::new(stream);
          let raw = RawSocket::try_from(stream.socket).unwrap_or(RawSocket::MAX);
          // SAFETY: `raw` is this seam's open socket, whose drop is suppressed above, so the `OwnedSocket`
-@@ -626,7 +676,7 @@ mod imp {
+@@ -626,7 +686,7 @@ mod imp {
              }
              return classify("accept");
          }
@@ -5762,12 +6681,18 @@ index 70123c7aa2fe792d5cc6de0aca8d4c4f99ca3e0e..f32444206030fd843a765009e1cc5628
          Ok(Io::Ready(accepted))
      }
 diff --git a/crates/hyper-rt/src/udp/batched.rs b/crates/hyper-rt/src/udp/batched.rs
-index 249a178f566265f6ea65ce94e35ca35d394bc427..9616b974a189feb9f6574a98b9fd668633737b8f 100644
+index 249a178f566265f6ea65ce94e35ca35d394bc427..bc9638b380e51a9a77ddd75d299895f0ece247ec 100644
 --- a/crates/hyper-rt/src/udp/batched.rs
 +++ b/crates/hyper-rt/src/udp/batched.rs
-@@ -959,7 +959,11 @@ impl Batched {
+@@ -957,9 +957,16 @@ impl Batched {
+         let fd = socket.raw_id();
+         let from = from.filter(|_| self.local_addresses);
          match linux::send_one(fd, to, from, bytes, segment, &mut self.linux.send) {
-             Ok(()) => SendStep::Took(1),
+-            Ok(()) => SendStep::Took(1),
++            Ok(()) => {
++                socket.note_ready(crate::interests::Readiness::WRITE);
++                SendStep::Took(1)
++            }
              Err(failed) => match failed.error.raw_os_error() {
 -                Some(libc::EAGAIN | libc::EINTR) => SendStep::NotNow,
 +                Some(libc::EAGAIN) => {
@@ -5778,9 +6703,15 @@ index 249a178f566265f6ea65ce94e35ca35d394bc427..9616b974a189feb9f6574a98b9fd6686
                  Some(
                      libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH,
                  ) => {
-@@ -1053,7 +1057,11 @@ impl Batched {
+@@ -1051,9 +1058,16 @@ impl Batched {
+         let fd = socket.raw_id();
+         let slots = self.slots.get(self.sent..self.queued).unwrap_or(&[]);
          match linux::send(fd, slots, self.stats.gso, &mut self.linux.send) {
-             Ok(count) => SendStep::Took(count),
+-            Ok(count) => SendStep::Took(count),
++            Ok(count) => {
++                socket.note_ready(crate::interests::Readiness::WRITE);
++                SendStep::Took(count)
++            }
              Err(failed) => match failed.error.raw_os_error() {
 -                Some(libc::EAGAIN | libc::EINTR) => SendStep::NotNow,
 +                Some(libc::EAGAIN) => {
@@ -5791,35 +6722,47 @@ index 249a178f566265f6ea65ce94e35ca35d394bc427..9616b974a189feb9f6574a98b9fd6686
                  Some(
                      libc::ECONNREFUSED | libc::ECONNRESET | libc::EHOSTUNREACH | libc::ENETUNREACH,
                  ) => {
-@@ -1274,7 +1282,12 @@ impl Batched {
+@@ -1272,9 +1286,22 @@ impl Batched {
+         } = self;
+         linux.received.clear();
          let offered = buffers.len();
++        let epoch_before = crate::registry::with_current(|ctx| {
++            if ctx.persistent_sockets() {
++                ctx.wait_epoch()
++            } else {
++                0
++            }
++        })
++        .unwrap_or(0);
          let filled = match linux::receive(fd, buffers, &mut linux.receive, &mut linux.received) {
              Ok(filled) => filled,
 -            Err(error) => return receive_failed("recvmmsg", &error),
 +            Err(error) => {
 +                if error.raw_os_error() == Some(libc::EAGAIN) {
-+                    socket.note_eagain(crate::interests::Readiness::READ);
++                    socket.note_eagain_at(crate::interests::Readiness::READ, epoch_before);
 +                }
 +                return receive_failed("recvmmsg", &error);
 +            }
          };
          stats.receive_calls = stats.receive_calls.saturating_add(1);
          // The stamps' clock first, then the shard's: a stamp is carried by the offset between them
-@@ -1290,6 +1303,9 @@ impl Batched {
+@@ -1290,6 +1317,11 @@ impl Batched {
          };
          let now_ns = shard_now()?;
          let drained = filled < offered.min(linux.receive.places());
 +        if drained {
-+            socket.note_eagain(crate::interests::Readiness::READ);
++            socket.note_eagain_at(crate::interests::Readiness::READ, epoch_before);
++        } else {
++            socket.note_ready(crate::interests::Readiness::READ);
 +        }
          let carry = if stats.kernel_stamps {
              let carry = linux
                  .carry
 diff --git a/crates/hyper-rt/src/udp/mod.rs b/crates/hyper-rt/src/udp/mod.rs
-index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f03653ab55 100644
+index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..8fcbf8f0f13b02d86938aad3d9e273c4da11dcac 100644
 --- a/crates/hyper-rt/src/udp/mod.rs
 +++ b/crates/hyper-rt/src/udp/mod.rs
-@@ -471,13 +471,21 @@ impl UdpSocket {
+@@ -471,13 +471,27 @@ impl UdpSocket {
      /// One non-blocking send.
      fn send_once(&self, buf: &[u8], addr: SocketAddr) -> Result<Outcome<usize>, RtError> {
          match &self.inner {
@@ -5840,30 +6783,42 @@ index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f0
 +                        });
 +                    }
 +                };
-+                if matches!(io, netsys::Io::WouldBlock) {
-+                    socket.note_eagain(crate::interests::Readiness::WRITE);
++                match &io {
++                    netsys::Io::Ready(_) => {
++                        socket.note_ready(crate::interests::Readiness::WRITE);
++                    }
++                    netsys::Io::WouldBlock => {
++                        socket.note_eagain(crate::interests::Readiness::WRITE);
++                    }
++                    netsys::Io::Interrupted | netsys::Io::Astray => {}
 +                }
 +                Ok(self.outcome(io))
 +            }
              Inner::Sim { index, .. } => Ok(crate::sim::sim_send(*index, addr.port(), buf)?
                  .map_or(Outcome::NotNow, Outcome::Done)),
              Inner::Moved => Err(moved()),
-@@ -487,7 +495,13 @@ impl UdpSocket {
+@@ -487,7 +501,19 @@ impl UdpSocket {
      /// One non-blocking receive.
      fn recv_once(&self, buf: &mut [u8]) -> Result<Outcome<(usize, SocketAddr)>, RtError> {
          match &self.inner {
 -            Inner::Real { socket } => Ok(self.outcome(netsys::recv_from(socket, buf)?)),
 +            Inner::Real { socket } => {
 +                let io = netsys::recv_from(socket, buf)?;
-+                if matches!(io, netsys::Io::WouldBlock) {
-+                    socket.note_eagain(crate::interests::Readiness::READ);
++                match &io {
++                    netsys::Io::Ready(_) => {
++                        socket.note_ready(crate::interests::Readiness::READ);
++                    }
++                    netsys::Io::WouldBlock => {
++                        socket.note_eagain(crate::interests::Readiness::READ);
++                    }
++                    netsys::Io::Interrupted | netsys::Io::Astray => {}
 +                }
 +                Ok(self.outcome(io))
 +            }
              Inner::Sim { index, .. } => Ok(crate::sim::sim_recv(*index, buf)
                  .map_or(Outcome::NotNow, |(n, from)| {
                      Outcome::Done((n, SocketAddr::from((Ipv4Addr::LOCALHOST, from))))
-@@ -548,22 +562,22 @@ impl UdpSocket {
+@@ -548,22 +574,22 @@ impl UdpSocket {
      /// Awaits the socket's write readiness through the driver (send-buffer space), or a spurious wake — so a
      /// caller follows it with [`UdpSocket::try_send_to`] and loops on `None`.
      pub fn writable(&self) -> crate::readiness::Ready {
@@ -5893,7 +6848,7 @@ index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f0
              Inner::Sim { index, .. } => Target::Sim(*index),
              Inner::Moved => Target::Os(-1),
          }
-@@ -587,7 +601,7 @@ impl UdpSocket {
+@@ -587,7 +613,7 @@ impl UdpSocket {
      /// names the socket by its descriptor (or fabric port), not by a borrow, so a task that reaches the socket
      /// through a handle (a kept demultiplexer, AUD-29-08) can await it outside the handle's borrow.
      pub fn readable(&self) -> crate::readiness::Ready {
@@ -5902,7 +6857,7 @@ index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f0
      }
  
      /// Arms a one-shot wait on the socket's read readiness in `group` for the task polling with `cx`, a
-@@ -599,7 +613,12 @@ impl UdpSocket {
+@@ -599,7 +625,12 @@ impl UdpSocket {
          cx: &std::task::Context<'_>,
          key: u64,
      ) -> Result<crate::readiness::Member, RtError> {
@@ -5916,7 +6871,7 @@ index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f0
      }
  
      /// [`UdpSocket::readable_in`] for the socket's write readiness (send-buffer space).
-@@ -609,7 +628,12 @@ impl UdpSocket {
+@@ -609,7 +640,12 @@ impl UdpSocket {
          cx: &std::task::Context<'_>,
          key: u64,
      ) -> Result<crate::readiness::Member, RtError> {
@@ -5930,6 +6885,559 @@ index 53d0bd0b9670e875172137276bd69b6bf5dfc3c2..0840e70d32cb3b5e14fd5b837a13e4f0
      }
  
      /// Takes one waiting datagram into `buf` without blocking: the byte count and the sender, or `None`
+diff --git a/crates/hyper-rt/tests/epoll_et.rs b/crates/hyper-rt/tests/epoll_et.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6cae523f378d6726a6ea9b0abfe45e18f9cd5dd
+--- /dev/null
++++ b/crates/hyper-rt/tests/epoll_et.rs
+@@ -0,0 +1,547 @@
++//! Regression tests for persistent `EPOLLET` socket registration semantics:
++//! - Stale `EAGAIN` epoch filtering (Cases A, A2, B, fresh EAGAIN clear, UDP partial drain).
++//! - Separation of socket deregistration from wait-slot-bounded `ShardContext::interests`.
++//! - Off-shard, cross-shard drop, and cross-shard move reclamation of persistent `EdgeTable` slots.
++
++#![allow(
++    clippy::unwrap_used,
++    clippy::expect_used,
++    clippy::panic,
++    clippy::indexing_slicing,
++    clippy::arithmetic_side_effects,
++    clippy::disallowed_macros,
++    clippy::disallowed_methods,
++    clippy::cognitive_complexity
++)]
++
++use std::collections::HashMap;
++use std::future::Future;
++use std::sync::{Arc, Mutex};
++use std::task::Poll;
++use std::time::{Duration, Instant};
++
++use hyper_rt::RtError;
++use hyper_rt::combine::{Either, race2};
++use hyper_rt::driver::{Clock, Completion, Driver, DriverKind, Kick};
++use hyper_rt::futures::{sleep, yield_now};
++use hyper_rt::interests::{Readiness, is_socket_tag};
++use hyper_rt::registry;
++use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
++use hyper_rt::tcp::TcpStream;
++use hyper_rt::udp::{Ipv4Addr, SocketAddr, UdpSocket};
++
++fn config(interests_per_shard: usize) -> RuntimeConfig {
++    RuntimeConfig {
++        shards: 1,
++        tasks_per_shard: 64,
++        timers_per_shard: 64,
++        interests_per_shard,
++        ring_entries: 64,
++        step_budget_ns: 1_000_000_000,
++        timer_tick_ns: 100_000,
++        batch: 64,
++        pin: false,
++        cores: Vec::new(),
++        page_bytes: 4096,
++        spin_ns: 0,
++        wake_tracking: None,
++        latency_objective_ns: None,
++    }
++}
++
++#[derive(Default)]
++struct EdgeLog {
++    clear_calls: Vec<(i32, Readiness, u64)>,
++    arm_calls: Vec<(i32, Readiness, u64)>,
++    deregister_calls: Vec<(i32, u64)>,
++}
++
++type SharedLog = Arc<Mutex<EdgeLog>>;
++type SharedInject = Arc<Mutex<Vec<(i32, Readiness)>>>;
++
++/// Public-`Driver`-trait mock modeling Linux persistent `EPOLLET` `EdgeTable` semantics so every
++/// host OS exercises the exact `ShardLoop`/`SocketRegistration` contract.
++struct EpollEtSimDriver {
++    epoch: Instant,
++    log: SharedLog,
++    /// Maps raw fd -> (socket_gen, cached_ready, wanted, tag)
++    entries: HashMap<i32, (u32, Readiness, Readiness, u64)>,
++    bound: usize,
++    pending: Vec<Completion>,
++    inject_edges: SharedInject,
++}
++
++impl EpollEtSimDriver {
++    fn sock_gen(tag: u64) -> u32 {
++        u32::try_from((tag >> 32) & ((1u64 << 30) - 1)).unwrap_or(0)
++    }
++
++    fn runtime(interests_per_shard: usize) -> (LocalRuntime, SharedLog, SharedInject) {
++        let log = Arc::new(Mutex::new(EdgeLog::default()));
++        let inject = Arc::new(Mutex::new(Vec::new()));
++        let log_d = Arc::clone(&log);
++        let inject_d = Arc::clone(&inject);
++        let rt = LocalRuntime::with_driver(
++            &config(interests_per_shard),
++            Box::new(move |_kick| {
++                Ok(Box::new(EpollEtSimDriver {
++                    epoch: Instant::now(),
++                    log: log_d,
++                    entries: HashMap::new(),
++                    bound: interests_per_shard,
++                    pending: Vec::new(),
++                    inject_edges: inject_d,
++                }))
++            }),
++            Kick::None,
++        )
++        .unwrap();
++        (rt, log, inject)
++    }
++}
++
++impl Driver for EpollEtSimDriver {
++    fn kind(&self) -> DriverKind {
++        DriverKind::Epoll
++    }
++    fn kick_handle(&self) -> Kick {
++        Kick::None
++    }
++    fn now_ns(&self) -> u64 {
++        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
++    }
++    fn clock(&self) -> Clock {
++        Clock::Published
++    }
++    fn reserve_handles(&mut self, handles: usize) -> Result<(), RtError> {
++        self.bound = handles;
++        Ok(())
++    }
++    fn clear_readiness(&mut self, raw: i32, direction: Readiness, tag: u64) {
++        self.log
++            .lock()
++            .unwrap()
++            .clear_calls
++            .push((raw, direction, tag));
++        let sgen = Self::sock_gen(tag);
++        if let Some((eg, ready, _, _)) = self.entries.get_mut(&raw)
++            && *eg == sgen
++        {
++            *ready = ready.difference(direction);
++        }
++    }
++    fn arm(&mut self, raw: i32, want: Readiness, tag: u64) -> Result<(), RtError> {
++        if let Ok(mut guard) = self.log.lock() {
++            guard.arm_calls.push((raw, want, tag));
++        }
++        if is_socket_tag(tag) && Self::sock_gen(tag) != 0 {
++            let sgen = Self::sock_gen(tag);
++            if let Some((eg, ready, wanted, etag)) = self.entries.get_mut(&raw) {
++                if *eg == sgen {
++                    *etag = tag;
++                    *wanted = want;
++                    let imm = wanted.intersection(*ready);
++                    if !imm.is_empty() {
++                        *wanted = wanted.difference(imm);
++                        self.pending.push(Completion {
++                            user_data: tag,
++                            result: imm.bits(),
++                        });
++                    }
++                    return Ok(());
++                }
++                *eg = sgen;
++                *ready = Readiness::NONE;
++                *wanted = want;
++                *etag = tag;
++                return Ok(());
++            }
++            if self.entries.len() >= self.bound {
++                return Err(RtError::Capacity {
++                    what: "epoll edge handles",
++                    bound: self.bound,
++                });
++            }
++            self.entries.insert(raw, (sgen, Readiness::NONE, want, tag));
++        }
++        Ok(())
++    }
++    fn disarm(&mut self, raw: i32) {
++        if let Some((_, _, wanted, _)) = self.entries.get_mut(&raw) {
++            *wanted = Readiness::NONE;
++        }
++    }
++    fn deregister(&mut self, raw: i32, tag: u64) {
++        self.log.lock().unwrap().deregister_calls.push((raw, tag));
++        let sgen = Self::sock_gen(tag);
++        if self
++            .entries
++            .get(&raw)
++            .is_some_and(|(eg, _, _, _)| *eg == sgen)
++        {
++            self.entries.remove(&raw);
++        }
++    }
++    fn has_pending(&self) -> bool {
++        !self.pending.is_empty() || !self.inject_edges.lock().unwrap().is_empty()
++    }
++    fn wait(&mut self, timeout_ns: Option<u64>, out: &mut Vec<Completion>) -> Result<(), RtError> {
++        out.append(&mut self.pending);
++        let injected: Vec<_> = match self.inject_edges.lock() {
++            Ok(mut guard) => guard.drain(..).collect(),
++            Err(_) => Vec::new(),
++        };
++        for (raw, fired) in injected {
++            if let Some((_, ready, wanted, tag)) = self.entries.get_mut(&raw) {
++                *ready = ready.union(fired);
++                let deliv = wanted.intersection(*ready);
++                if !deliv.is_empty() {
++                    *wanted = wanted.difference(deliv);
++                    out.push(Completion {
++                        user_data: *tag,
++                        result: deliv.bits(),
++                    });
++                }
++            }
++        }
++        if out.is_empty()
++            && let Some(ns) = timeout_ns
++            && ns > 0
++        {
++            std::thread::sleep(Duration::from_nanos(ns.min(5_000_000)));
++        }
++        Ok(())
++    }
++    fn submit_nop(&mut self, _user_data: u64) -> Result<(), RtError> {
++        Ok(())
++    }
++}
++
++async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
++    std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx))).await
++}
++
++fn tcp_pair() -> (std::net::TcpStream, TcpStream) {
++    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++    let addr = listener.local_addr().unwrap();
++    let peer = std::net::TcpStream::connect(addr).unwrap();
++    let (accepted, _) = listener.accept().unwrap();
++    let stream = TcpStream::from_owned(accepted.into()).unwrap();
++    (peer, stream)
++}
++
++async fn register_persistent_tcp(stream: &TcpStream) {
++    let mut init_ready = Box::pin(stream.readable());
++    let _ = poll_once(&mut init_ready).await;
++    yield_now().await;
++    drop(init_ready);
++    yield_now().await;
++}
++
++/// EP-1 Cases A, A2, B, and fresh-EAGAIN clear:
++/// - Case A: `try_read() -> None` (EAGAIN), intervening `driver.wait()` harvests kernel `EPOLLIN`,
++///   then `stream.readable().await` MUST NOT emit a stale `clear_readiness` and MUST return immediately.
++/// - Case A2: `let fut = stream.readable()` created right after `EAGAIN`, then intervening `driver.wait()`
++///   harvests `EPOLLIN`, then `fut.await` MUST NOT emit a stale `clear_readiness`.
++/// - Case B: `try_read() -> None`, partial `try_read() -> Some(4)` in same epoch clears pending `EAGAIN`,
++///   then `stream.readable().await` MUST NOT emit `clear_readiness`.
++/// - Fresh EAGAIN: `try_read() -> None` immediately followed by `stream.readable().await` (same epoch)
++///   DOES emit `clear_readiness` once and parks cleanly.
++#[test]
++fn ep1_stale_eagain_never_wipes_cached_epollet_edge_and_fresh_eagain_clears() {
++    use std::io::Write;
++    let (mut rt, log, inject) = EpollEtSimDriver::runtime(32);
++
++    rt.block_on(async move {
++        let (mut peer, stream) = tcp_pair();
++        let raw = stream.readiness_handle();
++        register_persistent_tcp(&stream).await;
++
++        // Case A: EAGAIN -> intervening wait harvests EPOLLIN -> readable().await succeeds immediately.
++        let mut buf4 = [0u8; 4];
++        assert_eq!(stream.try_read(&mut buf4).unwrap(), None);
++        peer.write_all(b"0123456789abcdef").unwrap();
++        inject.lock().unwrap().push((raw, Readiness::READ));
++        sleep(1_000_000).await.unwrap();
++        assert!(inject.lock().unwrap().is_empty());
++
++        let outcome_a = race2(stream.readable(), sleep(150_000_000)).await;
++        assert!(
++            matches!(outcome_a, Either::First(Ok(()))),
++            "Case A hung: {outcome_a:?}"
++        );
++        assert_eq!(log.lock().unwrap().clear_calls.len(), 0);
++
++        // Drain the 16 bytes so socket is empty again.
++        let mut drain = [0u8; 16];
++        let mut read_n = 0;
++        while read_n < 16 {
++            if let Some(n) = stream.try_read(&mut drain[read_n..]).unwrap() {
++                read_n += n;
++            } else {
++                std::thread::sleep(Duration::from_micros(100));
++            }
++        }
++        assert_eq!(&drain, b"0123456789abcdef");
++
++        // Fresh EAGAIN in the same epoch MUST clear cached readiness and park cleanly.
++        assert_eq!(stream.try_read(&mut buf4).unwrap(), None);
++        let outcome_park = race2(stream.readable(), sleep(20_000_000)).await;
++        assert!(
++            matches!(outcome_park, Either::Second(Ok(()))),
++            "fresh EAGAIN should clear cached readiness and park: {outcome_park:?}"
++        );
++        assert_eq!(log.lock().unwrap().clear_calls.len(), 1);
++
++        // Case A2: EAGAIN -> future constructed before sleep -> sleep harvests EPOLLIN -> fut.await succeeds.
++        assert_eq!(stream.try_read(&mut buf4).unwrap(), None);
++        let deferred_fut = stream.readable();
++        inject.lock().unwrap().push((raw, Readiness::READ));
++        sleep(1_000_000).await.unwrap();
++        let outcome_a2 = race2(deferred_fut, sleep(150_000_000)).await;
++        assert!(
++            matches!(outcome_a2, Either::First(Ok(()))),
++            "Case A2 hung: {outcome_a2:?}"
++        );
++        assert_eq!(log.lock().unwrap().clear_calls.len(), 1);
++
++        // Case B: EAGAIN -> data arrives -> partial try_read returns Some(4) -> readable().await succeeds
++        // even without an intervening driver.wait() because Io::Ready cleared pending EAGAIN.
++        assert_eq!(stream.try_read(&mut buf4).unwrap(), None);
++        peer.write_all(b"ABCDEFGHIJKLMNOP").unwrap();
++        let mut got = None;
++        for _ in 0..1000 {
++            if let Some(n) = stream.try_read(&mut buf4).unwrap() {
++                got = Some(n);
++                break;
++            }
++            std::thread::sleep(Duration::from_micros(100));
++        }
++        assert_eq!(got, Some(4));
++        assert_eq!(&buf4, b"ABCD");
++        let outcome_b = race2(stream.readable(), sleep(150_000_000)).await;
++        assert!(
++            matches!(outcome_b, Either::First(Ok(()))),
++            "Case B hung with 12 unread bytes: {outcome_b:?}"
++        );
++        assert_eq!(log.lock().unwrap().clear_calls.len(), 1);
++    })
++    .unwrap();
++}
++
++/// EP-1 UDP partial drain: `try_recv_from -> None (EAGAIN)`, then two datagrams arrive and `try_recv_from`
++/// returns `Some(...)` (clearing pending `EAGAIN`), then `readable().await` sees the cached edge immediately.
++#[test]
++fn ep1_udp_partial_try_recv_from_clears_pending_eagain() {
++    let (mut rt, log, inject) = EpollEtSimDriver::runtime(32);
++    rt.block_on(async move {
++        let rx = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++        let tx = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++        let rx_addr = rx.local_addr().unwrap();
++        let raw = rx.readiness_handle();
++
++        // Register persistent entry.
++        let mut init_r = Box::pin(rx.readable());
++        let _ = poll_once(&mut init_r).await;
++        yield_now().await;
++        drop(init_r);
++        yield_now().await;
++
++        let mut buf = [0u8; 32];
++        assert_eq!(rx.try_recv_from(&mut buf).unwrap(), None);
++        tx.send_to(b"one", rx_addr).unwrap();
++        tx.send_to(b"two", rx_addr).unwrap();
++        inject.lock().unwrap().push((raw, Readiness::READ));
++        sleep(1_000_000).await.unwrap();
++
++        let (n, _) = rx.try_recv_from(&mut buf).unwrap().unwrap();
++        assert_eq!(&buf[..n], b"one");
++
++        let outcome = race2(rx.readable(), sleep(150_000_000)).await;
++        assert!(
++            matches!(outcome, Either::First(Ok(()))),
++            "UDP readable() hung with second datagram queued: {outcome:?}"
++        );
++        assert_eq!(log.lock().unwrap().clear_calls.len(), 0);
++    })
++    .unwrap();
++}
++
++/// EP-2a: Dropping > `2 * interests_per_shard` armed sockets in a single poll NEVER overflows
++/// `ShardContext::interests`, NEVER triggers spurious `RtError::Capacity`, and NEVER drops `Withdraw`
++/// or leaks wait slots — verified on BOTH the native OS driver and `DriverKind::Epoll`.
++#[test]
++fn ep2a_bulk_socket_drop_never_overflows_interests_or_leaks_waits() {
++    async fn run_bulk_drop_scenario() {
++        let mut socks = Vec::new();
++        for _ in 0..40 {
++            let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++            let mut r = Box::pin(s.readable());
++            let _ = poll_once(&mut r).await;
++            drop(r);
++            yield_now().await;
++            socks.push(s);
++        }
++        let extra = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++        let leaked_sock = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++
++        let mut live_ready = Box::pin(leaked_sock.readable());
++        let _ = poll_once(&mut live_ready).await;
++        yield_now().await;
++        assert_eq!(
++            registry::with_current(hyper_rt::shard::ShardContext::waits_held),
++            Some(1)
++        );
++
++        // Drop all 40 sockets in one poll (exceeds interests ring cap = 2 * 16 = 32).
++        drop(socks);
++
++        // Arming `extra` in the same poll MUST succeed (Pending, never Capacity).
++        let mut extra_ready = Box::pin(extra.readable());
++        let extra_poll = poll_once(&mut extra_ready).await;
++        assert!(
++            matches!(extra_poll, Poll::Pending),
++            "expected Poll::Pending, got {extra_poll:?}"
++        );
++        assert_eq!(
++            registry::with_current(hyper_rt::shard::ShardContext::waits_held),
++            Some(2)
++        );
++
++        // Drop `live_ready` in the same poll -> Withdraw MUST NOT be lost.
++        drop(live_ready);
++        for _ in 0..3 {
++            yield_now().await;
++        }
++        assert_eq!(
++            registry::with_current(hyper_rt::shard::ShardContext::waits_held),
++            Some(1),
++            "only extra_ready should remain held after live_ready dropped"
++        );
++
++        drop(extra_ready);
++        for _ in 0..3 {
++            yield_now().await;
++        }
++        assert_eq!(
++            registry::with_current(hyper_rt::shard::ShardContext::waits_held),
++            Some(0),
++            "all wait slots must be reclaimed cleanly"
++        );
++    }
++
++    // 1. Native host OS driver (kqueue on macOS, epoll on Linux, IOCP on Windows).
++    let mut native_rt = LocalRuntime::new(&config(16)).unwrap();
++    native_rt.block_on(run_bulk_drop_scenario()).unwrap();
++
++    // 2. Persistent EPOLLET driver (exercises dedicated `deregisters` queue draining before `interests`).
++    let (mut epoll_rt, log, _inject) = EpollEtSimDriver::runtime(16);
++    epoll_rt.block_on(run_bulk_drop_scenario()).unwrap();
++    assert!(
++        log.lock().unwrap().deregister_calls.len() >= 40,
++        "all 40 dropped persistent sockets must reach driver.deregister"
++    );
++}
++
++/// EP-2b: Dropping armed sockets on another thread, dropping on another shard, or moving & arming
++/// on another shard deterministically routes deregistration back to the owning shard so its
++/// persistent `EdgeTable` never leaks slots or hits `RtError::Capacity`.
++#[test]
++fn ep2b_off_shard_and_cross_shard_drops_reclaim_persistent_edge_entries() {
++    // Part 1: Off-shard thread drop.
++    let (mut rt0, log0, _inject0) = EpollEtSimDriver::runtime(8);
++    rt0.block_on(async move {
++        let mut batch = Vec::new();
++        for _ in 0..8 {
++            let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++            let mut r = Box::pin(s.readable());
++            let _ = poll_once(&mut r).await;
++            yield_now().await;
++            drop(r);
++            yield_now().await;
++            batch.push(s);
++        }
++        let mut pin_fds = Vec::new();
++        for _ in 0..8 {
++            pin_fds.push(UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap());
++        }
++        std::thread::spawn(move || drop(batch)).join().unwrap();
++        yield_now().await;
++
++        assert_eq!(
++            log0.lock().unwrap().deregister_calls.len(),
++            8,
++            "all 8 off-shard drops must deregister on Shard 0"
++        );
++        let mut r = Box::pin(pin_fds[0].readable());
++        let _ = poll_once(&mut r).await;
++        yield_now().await;
++        let res = poll_once(&mut r).await;
++        assert!(
++            matches!(res, Poll::Pending),
++            "fresh socket must arm cleanly after off-shard drops: {res:?}"
++        );
++    })
++    .unwrap();
++
++    // Part 2: Cross-shard drop AND cross-shard re-arm (Shard A -> Shard B).
++    let (mut rt_a, log_a, _inject_a) = EpollEtSimDriver::runtime(8);
++    let (mut rt_b, log_b, _inject_b) = EpollEtSimDriver::runtime(8);
++
++    let moved_socks: Vec<UdpSocket> = rt_a
++        .block_on(async move {
++            let mut batch = Vec::new();
++            for _ in 0..8 {
++                let s = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++                let mut r = Box::pin(s.readable());
++                let _ = poll_once(&mut r).await;
++                yield_now().await;
++                drop(r);
++                yield_now().await;
++                batch.push(s);
++            }
++            batch
++        })
++        .unwrap();
++
++    // On Shard B: re-arm socket 0 (switches owner A -> B), drop sockets 1..8 (deregisters on A).
++    rt_b.block_on(async move {
++        let mut iter = moved_socks.into_iter();
++        let rearmed = iter.next().unwrap();
++        let mut r = Box::pin(rearmed.readable());
++        let _ = poll_once(&mut r).await;
++        yield_now().await;
++        drop(r);
++        drop(rearmed);
++        for s in iter {
++            drop(s);
++        }
++        yield_now().await;
++    })
++    .unwrap();
++
++    // Shard A processes its foreign deregister inbox and can arm a fresh socket with zero leaks.
++    rt_a.block_on(async move {
++        yield_now().await;
++        assert_eq!(
++            log_a.lock().unwrap().deregister_calls.len(),
++            8,
++            "Shard A must receive deregisters for both re-armed and cross-shard dropped sockets"
++        );
++        let fresh = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
++        let mut r = Box::pin(fresh.readable());
++        let _ = poll_once(&mut r).await;
++        yield_now().await;
++        let res = poll_once(&mut r).await;
++        assert!(
++            matches!(res, Poll::Pending),
++            "Shard A leaked slots: {res:?}"
++        );
++    })
++    .unwrap();
++    assert_eq!(
++        log_b.lock().unwrap().deregister_calls.len(),
++        1,
++        "Shard B must deregister the single socket that was re-armed on it"
++    );
++}
 diff --git a/crates/hyper-rt/tests/lazy_slabs.rs b/crates/hyper-rt/tests/lazy_slabs.rs
 index c887cd6a7f5a7ef08dc9ebd416ced7a411fd9a5c..3950f3201ae9712d0ba0f3675667009d2783f869 100644
 --- a/crates/hyper-rt/tests/lazy_slabs.rs
@@ -5989,10 +7497,10 @@ index c887cd6a7f5a7ef08dc9ebd416ced7a411fd9a5c..3950f3201ae9712d0ba0f3675667009d
 +}
 diff --git a/crates/hyper-rt/tests/shm_ring.rs b/crates/hyper-rt/tests/shm_ring.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..86fb74c7fe2147a410c7485f50cf4da14a49a9dc
+index 0000000000000000000000000000000000000000..e8cac69ddf9d4d621b038741a22473296d66f428
 --- /dev/null
 +++ b/crates/hyper-rt/tests/shm_ring.rs
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,673 @@
 +//! Native two-process integration tests for [`hyper_rt::shm`]:
 +//! 1. Bidirectional wrap-around round-trip + zero-idle-CPU park-then-wake.
 +//! 2. Hostile peer truncation refusal, unsealed regular-file rejection, and out-of-bounds index /
@@ -6072,12 +7580,12 @@ index 0000000000000000000000000000000000000000..86fb74c7fe2147a410c7485f50cf4da1
 +    // SAFETY: zeroed rusage is a valid out-parameter filled by getrusage.
 +    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
 +    // SAFETY: RUSAGE_SELF fills `ru` for this process.
-+    assert_eq!(
-+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut ru) },
-+        0
-+    );
-+    let user = (ru.ru_utime.tv_sec as u64) * 1_000_000 + (ru.ru_utime.tv_usec as u64);
-+    let sys = (ru.ru_stime.tv_sec as u64) * 1_000_000 + (ru.ru_stime.tv_usec as u64);
++    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut ru) };
++    assert_eq!(rc, 0);
++    let user = u64::try_from(ru.ru_utime.tv_sec).unwrap_or(0) * 1_000_000
++        + u64::try_from(ru.ru_utime.tv_usec).unwrap_or(0);
++    let sys = u64::try_from(ru.ru_stime.tv_sec).unwrap_or(0) * 1_000_000
++        + u64::try_from(ru.ru_stime.tv_usec).unwrap_or(0);
 +    user + sys
 +}
 +
@@ -6426,4 +7934,243 @@ index 0000000000000000000000000000000000000000..86fb74c7fe2147a410c7485f50cf4da1
 +    })
 +    .unwrap();
 +    let _ = child2.wait();
++}
++
++/// SHM-1: `ShmChannel::connect` and `ShmListener::accept` run genuinely async via shard readiness
++/// so joining them on a single shard completes cleanly without blocking `poll(-1)`.
++#[test]
++fn shm1_async_connect_and_accept_join_on_single_shard_without_deadlock() {
++    let dir = TempDir::new("shm1_async");
++    let sock = dir.sock("ipc.sock");
++    let listener = ShmListener::bind(&sock, RING_BYTES).unwrap();
++
++    let sock_bg = sock.clone();
++    let handle = std::thread::spawn(move || {
++        let mut rt = LocalRuntime::new(&runtime_config()).unwrap();
++        rt.block_on(async move {
++            let (client_res, server_res) =
++                hyper_rt::combine::join2(ShmChannel::connect(&sock_bg), listener.accept()).await;
++            let mut client = client_res.unwrap();
++            let mut server = server_res.unwrap();
++
++            client.send(b"hello-single-shard").await.unwrap();
++            let mut buf = [0u8; 64];
++            let n = server.recv_into(&mut buf).await.unwrap();
++            assert_eq!(&buf[..n], b"hello-single-shard");
++
++            server.send(b"ack-single-shard").await.unwrap();
++            let m = client.recv_into(&mut buf).await.unwrap();
++            assert_eq!(&buf[..m], b"ack-single-shard");
++        })
++        .unwrap();
++    });
++
++    let deadline = Instant::now() + Duration::from_secs(3);
++    while Instant::now() < deadline {
++        if handle.is_finished() {
++            handle.join().unwrap();
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(10));
++    }
++    panic!("SHM-1 regression: async connect+accept deadlocked single-shard LocalRuntime");
++}
++
++/// SHM-3: With default OS `SIGPIPE` disposition (`SIG_DFL`), peer close/drop never terminates the
++/// process with signal 13 (`SIGPIPE`) on `WakeChannel::wake()` or `ShmChannel::close()`.
++#[test]
++fn shm3_sigpipe_default_disposition_survives_peer_close() {
++    if std::env::var(ENV_ROLE).as_deref() == Ok("sigpipe_child") {
++        // SAFETY: restoring default OS SIGPIPE disposition in isolated child test process.
++        unsafe {
++            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
++        }
++        let (mut a, b) = ShmChannel::pair(RING_BYTES).unwrap();
++        drop(b);
++        a.close();
++        return;
++    }
++
++    let dir = TempDir::new("shm3_sigpipe");
++    let sock = dir.sock("unused.sock");
++    let mut child = spawn_child(
++        "shm3_sigpipe_default_disposition_survives_peer_close",
++        "sigpipe_child",
++        &sock,
++    );
++    let status = child.wait().unwrap();
++    use std::os::unix::process::ExitStatusExt;
++    assert_ne!(
++        status.signal(),
++        Some(libc::SIGPIPE),
++        "child killed by SIGPIPE (signal {})",
++        libc::SIGPIPE
++    );
++    assert!(status.success(), "child exited non-zero: {status:?}");
++}
++
++/// Partial-read Unix `SOCK_STREAM` handshake preserves `SCM_RIGHTS` fds across split writes for
++/// both `ShmChannel::connect_blocking` and async `ShmChannel::connect`.
++#[test]
++fn partial_handshake_writes_with_scm_rights_succeed_blocking_and_async() {
++    use rustix::net::{
++        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
++        SocketFlags, SocketType, accept, bind, listen, send, sendmsg, socket_with,
++    };
++    use std::io::IoSlice;
++
++    let dir = TempDir::new("partial_hs");
++    let sock = dir.sock("split.sock");
++    let lfd = socket_with(
++        AddressFamily::UNIX,
++        SocketType::STREAM,
++        SocketFlags::empty(),
++        None,
++    )
++    .unwrap();
++    bind(&lfd, &SocketAddrUnix::new(&sock).unwrap()).unwrap();
++    listen(&lfd, 8).unwrap();
++
++    // Helper server thread that serves 2 split handshakes (one for blocking, one for async).
++    let srv = std::thread::spawn(move || {
++        for _ in 0..2 {
++            let conn = accept(&lfd).unwrap();
++            let total_bytes = HEADER_BYTES + 2 * RING_BYTES;
++            let shm_fd = create_test_sealed_shm(total_bytes);
++
++            // Build exact 16-byte handshake header (magic, version, ring_bytes).
++            let mut hdr = [0u8; 16];
++            hdr[0..8].copy_from_slice(&0x4852_5453_484D_3031u64.to_le_bytes());
++            hdr[8..12].copy_from_slice(&1u32.to_le_bytes());
++            hdr[12..16].copy_from_slice(&u32::try_from(RING_BYTES).unwrap().to_le_bytes());
++
++            // Chunk 1: first 5 bytes + SCM_RIGHTS fd(s).
++            let mut space =
++                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
++            let mut control = SendAncillaryBuffer::new(&mut space);
++            #[cfg(target_os = "linux")]
++            let (efd1, efd2) = (
++                rustix::event::eventfd(
++                    0,
++                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
++                )
++                .unwrap(),
++                rustix::event::eventfd(
++                    0,
++                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
++                )
++                .unwrap(),
++            );
++            #[cfg(target_os = "linux")]
++            let fds = [shm_fd.as_fd(), efd1.as_fd(), efd2.as_fd()];
++            #[cfg(not(target_os = "linux"))]
++            let fds = [shm_fd.as_fd()];
++            assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
++            let iov = [IoSlice::new(&hdr[..5])];
++            assert_eq!(
++                sendmsg(&conn, &iov, &mut control, SendFlags::empty()).unwrap(),
++                5
++            );
++
++            // Pause briefly so client observes the short 5-byte read and loops for the remaining 11 bytes.
++            std::thread::sleep(Duration::from_millis(15));
++            assert_eq!(send(&conn, &hdr[5..], SendFlags::empty()).unwrap(), 11);
++        }
++    });
++
++    // 1. Blocking connect handles split 5+11 handshake cleanly.
++    let ch_blocking = ShmChannel::connect_blocking(&sock).unwrap();
++    assert_eq!(ch_blocking.capacity(), RING_BYTES);
++    drop(ch_blocking);
++
++    // 2. Async connect handles split 5+11 handshake cleanly.
++    let sock_async = sock.clone();
++    let mut rt = LocalRuntime::new(&runtime_config()).unwrap();
++    rt.block_on(async move {
++        let ch_async = ShmChannel::connect(&sock_async).await.unwrap();
++        assert_eq!(ch_async.capacity(), RING_BYTES);
++    })
++    .unwrap();
++
++    srv.join().unwrap();
++}
++
++fn create_test_sealed_shm(total_bytes: usize) -> OwnedFd {
++    use std::os::fd::FromRawFd;
++    let total_off = libc::off_t::try_from(total_bytes).unwrap();
++    #[cfg(target_os = "linux")]
++    let fd = {
++        // SAFETY: static NUL-terminated memfd name for test fixture.
++        let raw = unsafe {
++            libc::memfd_create(
++                c"hyper_rt_test".as_ptr(),
++                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
++            )
++        };
++        assert!(raw >= 0);
++        // SAFETY: `raw` is a fresh valid fd from `memfd_create`.
++        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
++        // SAFETY: sizing freshly created memfd.
++        let rc_trunc = unsafe { libc::ftruncate(fd.as_raw_fd(), total_off) };
++        assert_eq!(rc_trunc, 0);
++        // SAFETY: sealing freshly created memfd against shrinking/growing.
++        let rc_seal = unsafe {
++            libc::fcntl(
++                fd.as_raw_fd(),
++                libc::F_ADD_SEALS,
++                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
++            )
++        };
++        assert_eq!(rc_seal, 0);
++        fd
++    };
++    #[cfg(target_os = "macos")]
++    let fd = {
++        static SEQ: AtomicU64 = AtomicU64::new(1);
++        let name = std::ffi::CString::new(format!(
++            "/ht{}_{}",
++            std::process::id(),
++            SEQ.fetch_add(1, Ordering::Relaxed)
++        ))
++        .unwrap();
++        // SAFETY: NUL-terminated POSIX SHM name with O_CREAT | O_EXCL | O_RDWR.
++        let raw = unsafe {
++            libc::shm_open(
++                name.as_ptr(),
++                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
++                libc::c_uint::from(0o600u16),
++            )
++        };
++        assert!(raw >= 0);
++        // SAFETY: immediately unlink POSIX SHM name just created.
++        unsafe { libc::shm_unlink(name.as_ptr()) };
++        // SAFETY: `raw` is a fresh valid fd from `shm_open`.
++        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
++        // SAFETY: sizing freshly created XNU POSIX SHM object once.
++        let rc_trunc = unsafe { libc::ftruncate(fd.as_raw_fd(), total_off) };
++        assert_eq!(rc_trunc, 0);
++        fd
++    };
++
++    // SAFETY: mapping freshly sized sealed SHM fd of length `total_bytes`.
++    let ptr = unsafe {
++        libc::mmap(
++            std::ptr::null_mut(),
++            total_bytes,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_SHARED,
++            fd.as_raw_fd(),
++            0,
++        )
++    };
++    assert_ne!(ptr, libc::MAP_FAILED);
++    // SAFETY: `ptr` points to `total_bytes` writable bytes; header offsets 0, 8, 12 are aligned and in bounds.
++    unsafe {
++        std::ptr::write_bytes(ptr.cast::<u8>(), 0, total_bytes);
++        *(ptr.cast::<u8>().add(8).cast::<u32>()) = 1;
++        *(ptr.cast::<u8>().add(12).cast::<u32>()) = u32::try_from(RING_BYTES).unwrap();
++        *(ptr.cast::<u8>().cast::<u64>()) = 0x4852_5453_484D_3031u64;
++        libc::munmap(ptr, total_bytes);
++    }
++    fd
 +}

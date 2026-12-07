@@ -177,13 +177,13 @@ impl TaskCell {
 /// What action an [`Interest`] asks the shard loop to perform on a handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InterestOp {
-    /// Arm a readiness wait; `clear_ready` is true when the caller observed `WouldBlock`/`EAGAIN`
-    /// since the prior wake so edge-triggered drivers clear cached readiness before arming.
+    /// Arm a readiness wait; when `clear_epoch` is non-zero and still matches the shard's
+    /// `wait_epoch`, edge-triggered drivers clear cached readiness before arming.
     Register {
         writable: bool,
         word: Encoded,
         ticket: Ticket,
-        clear_ready: bool,
+        clear_epoch: u64,
     },
     /// Withdraw an abandoned wait whose future dropped before firing.
     Withdraw {
@@ -191,11 +191,9 @@ pub(crate) enum InterestOp {
         word: Encoded,
         ticket: Ticket,
     },
-    /// Release a crate-owned socket's persistent driver registration on close or handoff.
-    Deregister,
 }
 
-/// A readiness registration a task asked for, the withdrawal of a dropped wait, or a socket close.
+/// A readiness registration a task asked for, or the withdrawal of a dropped wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Interest {
     pub(crate) raw: i32,
@@ -457,6 +455,14 @@ pub struct ShardContext {
     pub(crate) interests: CellRing<Interest>,
     /// The readiness waits, one slot each, bounded by `interests_per_shard`.
     waits: SlotTable<WaitCell>,
+    /// Persistent-socket deregistrations (`(raw, generation)`) queued by local drops during a poll,
+    /// kept strictly separate from wait-slot-bounded `interests` and lazily allocated (0 B idle).
+    pub(crate) deregisters: Cell<Vec<(i32, u32)>>,
+    /// Monotonic counter incremented after every `driver.wait()` call (never 0) so `EAGAIN`
+    /// readiness-clear intents captured before a kernel event wait cannot erase a newer edge.
+    pub(crate) wait_epoch: Cell<u64>,
+    /// Whether this shard's driver holds persistent per-socket registrations (e.g. Linux `EPOLLET`).
+    persistent_sockets: bool,
     /// The loop's task slots, a chunk grown here as the desk hands out its first slot and moved into the
     /// loop's table at the loop's next look: a growth the allocator refuses is the spawn's refusal, and the
     /// loop never asks the allocator for a slot.
@@ -520,6 +526,7 @@ impl ShardContext {
         id: u16,
         shape: &DeskShape,
         is_sim: bool,
+        persistent_sockets: bool,
         clock: crate::driver::Clock,
     ) -> Self {
         let page_bytes = shape.page_bytes;
@@ -543,6 +550,9 @@ impl ShardContext {
                 wait_step.saturating_mul(2),
             ),
             waits,
+            deregisters: Cell::new(Vec::new()),
+            wait_epoch: Cell::new(1),
+            persistent_sockets,
             core_tasks: Stage::new(shape.tasks, page_bytes, TaskSlot::empty),
             wheel_entries: Stage::new(shape.timers, page_bytes, crate::timer::Entry::idle),
             generation_base: shape.generation_base,
@@ -1135,6 +1145,31 @@ impl ShardContext {
         }
     }
 
+    /// Whether this shard's driver holds persistent per-socket registrations (Linux `EPOLLET`).
+    #[inline]
+    pub(crate) fn persistent_sockets(&self) -> bool {
+        self.persistent_sockets
+    }
+
+    /// Current non-zero wait epoch (incremented after every `driver.wait()`).
+    #[inline]
+    pub(crate) fn wait_epoch(&self) -> u64 {
+        self.wait_epoch.get()
+    }
+
+    /// Advances the wait epoch after a `driver.wait()` call, keeping `0` reserved for "no EAGAIN".
+    #[inline]
+    pub(crate) fn advance_wait_epoch(&self) {
+        let next = self.wait_epoch.get().wrapping_add(1);
+        self.wait_epoch.set(if next == 0 { 1 } else { next });
+    }
+
+    /// This shard's live registry incarnation, if registered.
+    #[inline]
+    pub(crate) fn incarnation(&self) -> Option<SlotHolder> {
+        self.incarnation
+    }
+
     /// Registers one-shot interest in `raw`'s readability (or writability) for the task `word` names: the
     /// wait's ticket. When the handle fires in that direction the loop marks the wait fired and wakes the
     /// task. Refused `Capacity` when every wait slot is taken.
@@ -1144,47 +1179,40 @@ impl ShardContext {
         writable: bool,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
-        self.register_tagged(raw, crate::interests::tag_of(raw), writable, false, word)
+        self.register_tagged(raw, crate::interests::tag_of(raw), writable, 0, word)
     }
 
     /// [`ShardContext::register_interest`] on a socket this crate opened, carrying its generation tag
-    /// and whether the caller observed `WouldBlock`/`EAGAIN` since the previous wake.
+    /// and the wait epoch at which `WouldBlock`/`EAGAIN` was observed (`0` = do not clear readiness).
     pub(crate) fn register_socket_interest(
         &self,
         raw: i32,
         generation: u32,
         writable: bool,
-        clear_ready: bool,
+        clear_epoch: u64,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
         self.register_tagged(
             raw,
             crate::interests::socket_tag_of_gen(raw, generation),
             writable,
-            clear_ready,
+            clear_epoch,
             word,
         )
     }
 
-    /// Queues persistent driver deregistration for a crate-owned socket that is closing or moving off
-    /// this shard. Allocation-free: if the interest ring is full, fd-reuse generation checks still
-    /// guarantee stale-event safety.
+    /// Queues persistent driver deregistration for a crate-owned socket closing or moving off this
+    /// shard into the dedicated `deregisters` queue, never competing with wait-slot `interests`.
     pub(crate) fn deregister_socket(&self, raw: i32, generation: u32) {
-        if self.driver_lost() {
+        if !self.persistent_sockets || self.driver_lost() {
             return;
         }
-        let tag = crate::interests::socket_tag_of_gen(raw, generation);
-        if self
-            .interests
-            .push(Interest {
-                raw,
-                tag,
-                op: InterestOp::Deregister,
-            })
-            .is_ok()
-        {
+        let mut queue = self.deregisters.take();
+        if queue.try_reserve(1).is_ok() {
+            queue.push((raw, generation));
             self.asked.set(true);
         }
+        self.deregisters.set(queue);
     }
 
     fn register_tagged(
@@ -1192,14 +1220,14 @@ impl ShardContext {
         raw: i32,
         tag: u64,
         writable: bool,
-        clear_ready: bool,
+        clear_epoch: u64,
         word: Encoded,
     ) -> Result<Ticket, RtError> {
         if self.driver_lost() {
             return Err(RtError::DriverLost);
         }
         let ticket = self.take_wait(Some(raw), writable, word)?;
-        self.push_interest(raw, tag, writable, clear_ready, word, ticket)
+        self.push_interest(raw, tag, writable, clear_epoch, word, ticket)
     }
 
     /// Queues the wait `ticket` names for the loop to arm on `raw` with `tag`: its ticket, or `Capacity`
@@ -1209,7 +1237,7 @@ impl ShardContext {
         raw: i32,
         tag: u64,
         writable: bool,
-        clear_ready: bool,
+        clear_epoch: u64,
         word: Encoded,
         ticket: Ticket,
     ) -> Result<Ticket, RtError> {
@@ -1220,7 +1248,7 @@ impl ShardContext {
                 writable,
                 word,
                 ticket,
-                clear_ready,
+                clear_epoch,
             },
         });
         self.asked.set(true);
@@ -1385,7 +1413,7 @@ impl ShardContext {
     pub(crate) fn group_member(
         &self,
         group: Ticket,
-        handle: Option<(i32, u64, bool)>,
+        handle: Option<(i32, u64, u64)>,
         writable: bool,
         word: Encoded,
         key: u64,
@@ -1402,8 +1430,8 @@ impl ShardContext {
             cell.key.set(key);
         }
         match handle {
-            Some((raw, tag, clear_ready)) => {
-                self.push_interest(raw, tag, writable, clear_ready, word, ticket)
+            Some((raw, tag, clear_epoch)) => {
+                self.push_interest(raw, tag, writable, clear_epoch, word, ticket)
             }
             None => Ok(ticket),
         }

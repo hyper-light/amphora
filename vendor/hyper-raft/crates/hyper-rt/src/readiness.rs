@@ -53,12 +53,12 @@ pub(crate) enum Target {
     /// A descriptor the driver watches, of a kind the driver may have to ask the OS about (a FIFO, a
     /// pipe, a bridge queue's doorbell).
     Os(i32),
-    /// A socket this crate opened, carrying its generation and whether `WouldBlock`/`EAGAIN` was observed
-    /// since the prior wake ([`crate::interests::SOCKET_TAG`]).
+    /// A socket this crate opened, carrying its generation and the shard wait epoch at which
+    /// `WouldBlock`/`EAGAIN` was observed (`0` = do not clear cached edge readiness).
     Socket {
         raw: i32,
         generation: u32,
-        clear_ready: bool,
+        clear_epoch: u64,
     },
     /// A simulated socket's index on the shard's desk.
     Sim(u16),
@@ -105,8 +105,8 @@ impl Future for Ready {
             Target::Socket {
                 raw,
                 generation,
-                clear_ready,
-            } => ctx.register_socket_interest(raw, generation, writable, clear_ready, word),
+                clear_epoch,
+            } => ctx.register_socket_interest(raw, generation, writable, clear_epoch, word),
             Target::Sim(index) => ctx.take_wait(None, writable, word).and_then(|ticket| {
                 crate::sim::sim_register(index, writable, word, ticket)
                     .map(|()| ticket)
@@ -115,8 +115,8 @@ impl Future for Ready {
                     })
             }),
         });
-        if let Target::Socket { clear_ready, .. } = &mut self.target {
-            *clear_ready = false;
+        if let Target::Socket { clear_epoch, .. } = &mut self.target {
+            *clear_epoch = 0;
         }
         match registered {
             Some(Ok(ticket)) => {
@@ -235,7 +235,7 @@ impl ReadyGroup {
         let registered = registry::with_current(|ctx| match target {
             Target::Os(raw) => ctx.group_member(
                 group,
-                Some((raw, crate::interests::tag_of(raw), false)),
+                Some((raw, crate::interests::tag_of(raw), 0)),
                 writable,
                 word,
                 key,
@@ -243,13 +243,13 @@ impl ReadyGroup {
             Target::Socket {
                 raw,
                 generation,
-                clear_ready,
+                clear_epoch,
             } => ctx.group_member(
                 group,
                 Some((
                     raw,
                     crate::interests::socket_tag_of_gen(raw, generation),
-                    clear_ready,
+                    clear_epoch,
                 )),
                 writable,
                 word,

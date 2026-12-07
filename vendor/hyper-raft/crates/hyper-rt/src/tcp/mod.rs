@@ -261,7 +261,10 @@ impl TcpListener {
             let mut blocked = false;
             for _ in 0..self.backlog {
                 let accepted = match tcpsys::accept(&self.stream)? {
-                    Io::Ready(accepted) => accepted,
+                    Io::Ready(accepted) => {
+                        self.stream.note_ready(Readiness::READ);
+                        accepted
+                    }
                     Io::WouldBlock => {
                         self.stream.note_eagain(Readiness::READ);
                         blocked = true;
@@ -445,7 +448,10 @@ impl TcpStream {
     /// ready now.
     pub fn try_read(&self, buf: &mut [u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::read(&self.stream, buf)? {
-            Io::Ready(n) => Some(n),
+            Io::Ready(n) => {
+                self.stream.note_ready(Readiness::READ);
+                Some(n)
+            }
             Io::WouldBlock => {
                 self.stream.note_eagain(Readiness::READ);
                 None
@@ -459,7 +465,10 @@ impl TcpStream {
     pub async fn read(&self, buf: &mut [u8]) -> Result<usize, RtError> {
         loop {
             match tcpsys::read(&self.stream, buf)? {
-                Io::Ready(n) => return Ok(n),
+                Io::Ready(n) => {
+                    self.stream.note_ready(Readiness::READ);
+                    return Ok(n);
+                }
                 Io::WouldBlock => {
                     self.stream.note_eagain(Readiness::READ);
                     self.readable().await?;
@@ -473,7 +482,10 @@ impl TcpStream {
     pub async fn read_vectored(&self, bufs: &mut [IoSliceMut<'_>]) -> Result<usize, RtError> {
         loop {
             match tcpsys::read_vectored(&self.stream, bufs)? {
-                Io::Ready(n) => return Ok(n),
+                Io::Ready(n) => {
+                    self.stream.note_ready(Readiness::READ);
+                    return Ok(n);
+                }
                 Io::WouldBlock => {
                     self.stream.note_eagain(Readiness::READ);
                     self.readable().await?;
@@ -486,7 +498,10 @@ impl TcpStream {
     /// Writes from `buf` without waiting: the bytes the kernel took, or `None` when the send buffer is full.
     pub fn try_write(&self, buf: &[u8]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write(&self.stream, buf)? {
-            Io::Ready(n) => Some(n),
+            Io::Ready(n) => {
+                self.stream.note_ready(Readiness::WRITE);
+                Some(n)
+            }
             Io::WouldBlock => {
                 self.stream.note_eagain(Readiness::WRITE);
                 None
@@ -499,7 +514,10 @@ impl TcpStream {
     pub async fn write(&self, buf: &[u8]) -> Result<usize, RtError> {
         loop {
             match tcpsys::write(&self.stream, buf)? {
-                Io::Ready(n) => return Ok(n),
+                Io::Ready(n) => {
+                    self.stream.note_ready(Readiness::WRITE);
+                    return Ok(n);
+                }
                 Io::WouldBlock => {
                     self.stream.note_eagain(Readiness::WRITE);
                     self.writable().await?;
@@ -514,7 +532,10 @@ impl TcpStream {
     /// `Some(0)` for no slices, or `None` when the send buffer is full.
     pub fn try_write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<Option<usize>, RtError> {
         Ok(match tcpsys::write_vectored(&self.stream, bufs)? {
-            Io::Ready(n) => Some(n),
+            Io::Ready(n) => {
+                self.stream.note_ready(Readiness::WRITE);
+                Some(n)
+            }
             Io::WouldBlock => {
                 self.stream.note_eagain(Readiness::WRITE);
                 None
@@ -527,7 +548,10 @@ impl TcpStream {
     pub async fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> Result<usize, RtError> {
         loop {
             match tcpsys::write_vectored(&self.stream, bufs)? {
-                Io::Ready(n) => return Ok(n),
+                Io::Ready(n) => {
+                    self.stream.note_ready(Readiness::WRITE);
+                    return Ok(n);
+                }
                 Io::WouldBlock => {
                     self.stream.note_eagain(Readiness::WRITE);
                     self.writable().await?;

@@ -105,7 +105,7 @@ mod imp {
     /// A non-blocking OS UDP socket owned here (closed on drop, by `OwnedFd`), and its family.
     #[derive(Debug)]
     pub(crate) struct Socket {
-        /// Declared first so persistent driver deregistration runs before `fd` closes.
+        /// Queues persistent driver deregistration when this socket drops.
         registration: SocketRegistration,
         fd: OwnedFd,
         family: Family,
@@ -131,12 +131,23 @@ mod imp {
             self.registration.note_eagain(direction);
         }
 
+        /// Records `WouldBlock`/`EAGAIN` tagged with an explicit `epoch` captured before `recvmmsg`.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn note_eagain_at(&self, direction: Readiness, epoch: u64) {
+            self.registration.note_eagain_at(direction, epoch);
+        }
+
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
         /// Builds a generation-tagged readiness target for `direction`, consuming any pending `EAGAIN`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
                 raw: self.raw_id(),
                 generation: self.registration.generation(),
-                clear_ready: self.registration.take_eagain_and_arm(direction),
+                clear_epoch: self.registration.prepare_target(direction),
             }
         }
     }
@@ -714,12 +725,17 @@ pub(crate) mod imp {
             self.registration.note_eagain(direction);
         }
 
+        /// Clears any pending `EAGAIN` marker for `direction` after a non-blocking syscall made progress.
+        pub(crate) fn note_ready(&self, direction: Readiness) {
+            self.registration.note_ready(direction);
+        }
+
         /// Builds a generation-tagged readiness target for `direction`.
         pub(crate) fn target(&self, direction: Readiness) -> crate::readiness::Target {
             crate::readiness::Target::Socket {
                 raw: self.raw_id(),
                 generation: self.registration.generation(),
-                clear_ready: self.registration.take_eagain_and_arm(direction),
+                clear_epoch: self.registration.prepare_target(direction),
             }
         }
     }

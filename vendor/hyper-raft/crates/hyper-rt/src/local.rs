@@ -96,7 +96,10 @@ impl LocalListener {
             let mut blocked = false;
             for _ in 0..self.backlog {
                 let accepted = match tcpsys::accept(&self.stream)? {
-                    Io::Ready(accepted) => accepted,
+                    Io::Ready(accepted) => {
+                        self.stream.note_ready(Readiness::READ);
+                        accepted
+                    }
                     Io::WouldBlock => {
                         self.stream.note_eagain(Readiness::READ);
                         blocked = true;
