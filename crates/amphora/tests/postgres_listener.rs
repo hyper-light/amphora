@@ -1461,6 +1461,155 @@ fn t_pg_10_1_answers_before_a_commit_the_disk_refuses_leave_intact() {
     );
 }
 
+/// A holder with row 2 of `lk(a, b)` locked in its open transaction, and a waiter whose
+/// `lock_timeout` (30 s) only guards the test from hanging.
+#[cfg(unix)]
+async fn row_two_held(addr: SocketAddr) -> (Client, Client) {
+    let mut holder = Client::connect(addr).await;
+    holder.log_in().await;
+    for sql in [
+        "create table lk(a int not null, b int)",
+        "insert into lk(a, b) values (1, 10)",
+        "insert into lk(a, b) values (2, 20)",
+        "begin",
+        "update lk set b = 21 where a = 2",
+    ] {
+        assert_eq!(refused_with(&holder.query(sql).await), None, "{sql}");
+    }
+    let mut waiter = Client::connect(addr).await;
+    waiter.log_in().await;
+    assert_eq!(
+        refused_with(&waiter.query("set lock_timeout = '30s'").await),
+        None
+    );
+    (holder, waiter)
+}
+
+/// The answers to the next `cycles` cycles `client` reads, each through its ReadyForQuery.
+#[cfg(unix)]
+async fn answered_cycles(client: &mut Client, cycles: usize) -> Vec<Vec<(u8, Vec<u8>)>> {
+    let mut answered = Vec::new();
+    for _ in 0..cycles {
+        let mut cycle = Vec::new();
+        while let Some(message) = client.recv().await {
+            let ready = message.0 == b'Z';
+            cycle.push(message);
+            if ready {
+                break;
+            }
+        }
+        answered.push(cycle);
+    }
+    answered
+}
+
+/// The ErrorResponses in `cycle`, each by its SQLSTATE.
+#[cfg(unix)]
+fn refusals(cycle: &[(u8, Vec<u8>)]) -> Vec<String> {
+    cycle
+        .iter()
+        .filter(|(tag, _)| *tag == b'E')
+        .filter_map(|(_, body)| {
+            fields(body)
+                .into_iter()
+                .find(|(field, _)| *field == b'C')
+                .map(|(_, value)| value)
+        })
+        .collect()
+}
+
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R3-GEMINI P2): a Query whose statement waits for a
+/// row lock, refused because the disk refused a commit answered before it, is answered once. Do:
+/// a holder keeps row 2 locked; on a disk that refuses every write, a waiter sends in one write an
+/// UPDATE of row 1, `select 1; update` of row 2, and `select 42`. Expect, while the holder is
+/// open: the first two Queries each answered by exactly one ErrorResponse 58030 and ReadyForQuery
+/// `I`, the third answered, and no `UPDATE 1`.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once() {
+    on_a_refusing_disk(
+        "t_pg_14_3_a_query_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let open = refuse_every_write();
+                let mut burst = frontend(b'Q', b"update lk set b = 11 where a = 1\0");
+                burst.extend(frontend(
+                    b'Q',
+                    b"select 1; update lk set b = 99 where a = 2\0",
+                ));
+                burst.extend(frontend(b'Q', b"select 42\0"));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 3).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                for cycle in &cycles[..2] {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', b"I".to_vec())), "{cycles:?}");
+                    assert!(cycle.iter().all(|(tag, _)| *tag != b'C'), "{cycles:?}");
+                }
+                assert!(refusals(&cycles[2]).len() <= 1, "{cycles:?}");
+                assert!(
+                    cycles[2].iter().any(|(tag, _)| matches!(*tag, b'C' | b'E')),
+                    "{cycles:?}"
+                );
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
+/// AC-T1.1.1, T-PG.14.3, T-PG.10.1 (REV-W4-A1-R3-GEMINI P2): an Execute that waits for a row lock,
+/// refused because the disk refused a commit answered before it, is answered once and skips to its
+/// Sync. Do: a holder keeps row 2 locked; the waiter prepares an UPDATE of row 1 and one of row 2;
+/// on a disk that refuses every write, it sends in one write Bind/Execute/Sync of the first, then
+/// Bind/Execute of the second, a Parse and a Sync. Expect, while the holder is open: the first
+/// cycle BindComplete, one ErrorResponse 58030 and ReadyForQuery `I`; the second one
+/// ErrorResponse 58030 and ReadyForQuery `I`, its Parse skipped; and no `UPDATE 1`.
+#[cfg(unix)]
+#[test]
+fn t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once() {
+    on_a_refusing_disk(
+        "t_pg_14_3_an_execute_waiting_for_a_lock_refused_by_an_earlier_commit_is_answered_once",
+        |dir| {
+            let budget = Budget::new(Box::new(Limit(u64::MAX)));
+            run(listener_in(dir, &budget, 4), |addr| async move {
+                let (mut holder, mut waiter) = row_two_held(addr).await;
+                let mut prepare = frontend(b'P', b"u1\0update lk set b = 11 where a = 1\0\0\0");
+                prepare.extend(frontend(
+                    b'P',
+                    b"u2\0update lk set b = 99 where a = 2\0\0\0",
+                ));
+                prepare.extend(frontend(b'S', b""));
+                waiter.send(&prepare).await;
+                for tag in *b"11Z" {
+                    assert_eq!(waiter.recv().await.unwrap().0, tag);
+                }
+                let open = refuse_every_write();
+                let mut burst = bind_execute_sync("u1");
+                let mut waits = bind_execute_sync("u2");
+                waits.truncate(waits.len() - 5);
+                burst.extend(waits);
+                burst.extend(frontend(b'P', b"s3\0select 1\0\0\0"));
+                burst.extend(frontend(b'S', b""));
+                waiter.send(&burst).await;
+                let cycles = answered_cycles(&mut waiter, 2).await;
+                rustix::process::setrlimit(rustix::process::Resource::Fsize, open).unwrap();
+                let tags: Vec<Vec<u8>> = cycles
+                    .iter()
+                    .map(|cycle| cycle.iter().map(|(tag, _)| *tag).collect())
+                    .collect();
+                assert_eq!(tags, [b"2EZ".to_vec(), b"EZ".to_vec()], "{cycles:?}");
+                for cycle in &cycles {
+                    assert_eq!(refusals(cycle), ["58030"], "{cycles:?}");
+                    assert_eq!(cycle.last(), Some(&(b'Z', b"I".to_vec())), "{cycles:?}");
+                }
+                holder.query("rollback").await;
+            });
+        },
+    );
+}
+
 /// AC-MB.1.1, AC-MB.1.2, T-PG.2.3: a session refused 53200 gives back all it held. Do: under a
 /// 64 KiB budget, log one session in and let it wait; log a second in and send the header of a
 /// 128 KiB Query. Expect: the second is refused 53200 and closed, and the sessions then hold exactly
