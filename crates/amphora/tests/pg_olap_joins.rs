@@ -705,8 +705,19 @@ fn analyze_and_vacuum_analyze_write_the_engines_statistics() {
 
     let in_block = ok(&mut session, "BEGIN; ANALYZE s; COMMIT");
     assert_eq!(command_tags(&in_block), ["BEGIN", "ANALYZE", "COMMIT"]);
-    let read_only = ok(&mut session, "BEGIN READ ONLY; ANALYZE s; COMMIT");
-    assert_eq!(command_tags(&read_only), ["BEGIN", "ANALYZE", "COMMIT"]);
+    insert(&mut session, "s (id, k)", &["(9, 5)", "(10, 5)"]);
+    let begun = ok(&mut session, "BEGIN READ ONLY");
+    assert_eq!(command_tags(&begun), ["BEGIN"]);
+    let mode = ok(&mut session, "SHOW transaction_read_only");
+    assert_eq!(text_rows(&mode), [vec![Some("on".to_owned())]]);
+    assert_eq!(command_tags(&ok(&mut session, "ANALYZE s")), ["ANALYZE"]);
+    assert_eq!(command_tags(&ok(&mut session, "COMMIT")), ["COMMIT"]);
+    let stats = stat_rows(&conn, "s");
+    let index = stats
+        .iter()
+        .find(|row| row[1] == Value::build_text("s_k".to_owned()))
+        .unwrap();
+    assert_eq!(index[2], Value::build_text("10 2".to_owned()));
     let refused = simple(&mut session, "BEGIN; VACUUM ANALYZE s");
     assert_eq!(sqlstates(&refused), ["25001"]);
     ok(&mut session, "ROLLBACK");
