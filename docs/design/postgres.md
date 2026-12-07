@@ -396,8 +396,13 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   every table refuse `0A000`. Checked by `t_pg_9_3_analyze_and_vacuum_analyze_lower_to_the_engines_analyze`
   (`crates/pg-analysis/src/utility.rs`) and `analyze_and_vacuum_analyze_write_the_engines_statistics`
   (`crates/amphora/tests/pg_olap_joins.rs`).
-- ALTER TABLE ADD PRIMARY KEY of one NOT NULL column is a unique index named as 19's, refused as 19's on a duplicate
-  (`23505`), a second key (`42P16`), a missing table or column; a key or NOT NULL refuses a row with 19's SQLSTATE and text.
+- ALTER TABLE ADD PRIMARY KEY of one column (NOT NULL or nullable: a nullable column is first rewritten via
+  `ALTER TABLE ... ALTER COLUMN ... NOT NULL`, raising `23502` if existing rows contain NULLs) creates a unique index
+  named `<table>_pkey`, refused as 19's on a duplicate (`23505`), a second key (`42P16`), a missing table (`42P01`) or
+  column (`42703`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
+  checking table (`42P01`), system catalogs (`42501`), columns (`42703`), duplicate relations (`42P07`, or NOTICE when
+  `IF NOT EXISTS`) and refusing unsupported options (`CONCURRENTLY`, `INCLUDE`, `WHERE`, non-btree, expressions) with
+  `0A000`.
 - CREATE TABLE's `WITH`: a heap's 26 storage parameters checked by name, type and range as `reloptions.c` does, none of
   which changes anything here; `toast.`'s refuse `0A000`.
 - generate_series of integers in FROM, aliased or not by a column list, its bounds and step constants or parameters: the
@@ -440,10 +445,38 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
 `simple-update`, `select-only`) start and run as on a 19.0 server. They ask `GetTableInfo`'s queries first
 (REL_19_0 src/bin/pgbench/pgbench.c:5411): the count of the branches and the partition query.
 
-- FROM is an item, or INNER, CROSS and LEFT joins of them with ON (`transformFromClauseItem`, parse_clause.c:1056), over
-  a range table whose names resolve by parse_relation.c's rules: a join's condition sees its two sides, a LATERAL item its
-  left ones, and what can't be referenced is refused as 19 refuses it. A FROM of several items, RIGHT, FULL, NATURAL, USING, an
-  aliased join and a join on the right of a join refuse `0A000`.
+- FROM is one or more items (comma-separated items lower as implicit `CROSS JOIN`), or INNER, CROSS and LEFT joins of
+  them with ON (`transformFromClauseItem`, parse_clause.c:1056), over a range table whose names resolve by
+  parse_relation.c's rules: a join's condition sees its two sides, a LATERAL item its left ones, and what can't be
+  referenced is refused as 19 refuses it. RIGHT, FULL, NATURAL, USING, an aliased join and a join on the right of a
+  join refuse `0A000`.
+- Projection, filtering, grouping, CTEs, subqueries, expressions, types and DML (W4-B4a2):
+  - `SELECT *` and `SELECT t.*` (`A_Star`, `42601` with no FROM, `42P01` for missing alias), `SELECT DISTINCT`
+    (`42P10` when `ORDER BY` is not in the select list; `DISTINCT ON` refuses `0A000`), and `HAVING` (aggregates allowed,
+    `42803` grouping check over both targets and `HAVING`).
+  - `CASE WHEN ... THEN ... ELSE ... END` (searched & simple, `42804` type unification, short-circuit evaluation),
+    `COALESCE(...)` (`42804`, short-circuit evaluation), `BETWEEN` / `NOT BETWEEN` / `[NOT] BETWEEN SYMMETRIC`,
+    `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`, `22025` on invalid/trailing escape, `bpchar` padding
+    preserved), `IN (list)` / `NOT IN (list)` (3VL NULL semantics; column LHS + constant RHS uses index-seekable
+    `ScalarArrayOp`), `NULL`, `IS NULL` / `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, and
+    `NULLIF`.
+  - Non-recursive `WITH` CTEs (`CommonTableExpr`, column aliases, chained CTEs, `42712` duplicate name, `42P10` too
+    many aliases; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink` subqueries (`EXISTS`, `x IN (SELECT
+    ...)`, and scalar `(SELECT ...)` with exact `21000` cardinality violation on >1 row and `42601` on wrong column
+    count), analyzed and lowered on explicit heap stacks with zero Rust call-stack recursion.
+  - `BOOL` and `VARCHAR`/`VARCHAR(n)` columns (with `22001` overflow check and trailing-space trimming on assignment,
+    plus text and binary wire codecs). `FLOAT4`, `FLOAT8`, `NUMERIC`/`DECIMAL`, and `DATE` parse and resolve through
+    `pg_catalog` but refuse `0A000` when stored or returned because `crates/engine/dialect/postgres.rs` (`to_engine`/
+    `from_engine`) does not yet store those OIDs.
+  - Multi-column `UPDATE ... SET a = ..., b = ...` (`42601` duplicate target), single- and multi-row `INSERT INTO t
+    [(cols)] VALUES (...), (...)` (`42601` length mismatch), and `INSERT ... ON CONFLICT [(cols) | ON CONSTRAINT name]
+    DO NOTHING / DO UPDATE SET ... [WHERE ...]` (`42702` bare-column ambiguity vs `excluded`, `42601` duplicate SET,
+    `42704` unknown constraint).
+  - Remaining wire-executor boundaries (refused `0A000`): DML `RETURNING` (`execute.rs`/`portal.rs` discard non-SELECT
+    rows), and `SELECT ... FOR UPDATE` through Extended `Bind` (`portal.rs:1627`, though `pg-analysis` analyzes and
+    lowers parameterized `FOR UPDATE`). Checked by `t_pg_9_2_olap2_lowering_and_sqlstates`,
+    `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack` (`crates/pg-analysis/src/lower.rs`), and
+    `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
 - A LATERAL subquery is a SELECT of expressions alone, which the writer puts in its columns' place, as 19's planner does
   (`pull_up_simple_subquery`). One of more, and one under an outer join, refuse `0A000`.
 - The aggregates are those the engine computes into a value of 19's result type that section 5 stores: `count(*)` and
@@ -457,7 +490,7 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
   `0A000`. The select list is analyzed before WHERE, and GROUP BY and ORDER BY by position, name or expression and the
   columns neither grouped by nor of a table whose primary key is (`check_functional_grouping`, parse_clause.c's and
   parse_agg.c's) are checked after it, so a select list with an aggregate that refuses `0A000` refuses so first:
-  `SELECT aid, avg(aid)` and `SELECT avg(aid) ... WHERE avg(aid) > 1` are `0A000` where 19 raises `42803`. HAVING, FILTER,
+  `SELECT aid, avg(aid)` and `SELECT avg(aid) ... WHERE avg(aid) > 1` are `0A000` where 19 raises `42803`. FILTER,
   ORDER BY in a call, window functions and grouping sets refuse `0A000`. Checked by
   `t_pg_9_2_aggregates_lower_to_the_engines_with_19s_types` (`crates/pg-analysis/src/lower.rs`).
 - The engine runs them: its joins, its `count`, `sum`, `min` and `max` (DISTINCT among them), GROUP BY, ORDER BY (NULLS

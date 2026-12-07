@@ -121,7 +121,9 @@ fn plain_receive(type_oid: u32, bytes: &[u8]) -> Result<(Value, usize), Error> {
         "int4recv" => (Value::Int4(i32::from_be_bytes(head(bytes)?)), 4),
         "int8recv" => (Value::Int8(i64::from_be_bytes(head(bytes)?)), 8),
         "oidrecv" | "regclassrecv" => (Value::Oid(u32::from_be_bytes(head(bytes)?)), 4),
-        "textrecv" | "bpcharrecv" => (Value::Text(text(bytes)?.to_owned()), bytes.len()),
+        "textrecv" | "bpcharrecv" | "varcharrecv" => {
+            (Value::Text(text(bytes)?.to_owned()), bytes.len())
+        }
         "namerecv" => {
             if bytes.len() >= NAMEDATALEN {
                 return Err(Error::new(
@@ -156,7 +158,9 @@ fn plain_send(type_oid: u32, value: &Value) -> Result<Vec<u8>, Error> {
         ("int4send", Value::Int4(i)) => i.to_be_bytes().to_vec(),
         ("int8send", Value::Int8(i)) => i.to_be_bytes().to_vec(),
         ("oidsend" | "regclasssend", Value::Oid(o)) => o.to_be_bytes().to_vec(),
-        ("textsend" | "bpcharsend" | "namesend", Value::Text(s)) => s.as_bytes().to_vec(),
+        ("textsend" | "bpcharsend" | "varcharsend" | "namesend", Value::Text(s)) => {
+            s.as_bytes().to_vec()
+        }
         ("timestamp_send" | "timestamptz_send", Value::Timestamp(t)) => t.to_be_bytes().to_vec(),
         _ => return Err(unbuilt(type_oid)),
     })

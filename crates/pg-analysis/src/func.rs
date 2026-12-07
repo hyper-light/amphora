@@ -69,6 +69,8 @@ pub fn has_body(function: &Proc) -> bool {
                 | "nameout"
                 | "bpcharin"
                 | "bpcharout"
+                | "varcharin"
+                | "varcharout"
                 | "timestamp_in"
                 | "timestamp_out"
                 | "timestamptz_in"
@@ -305,6 +307,19 @@ fn body(src: &str) -> Option<Body> {
             |a, _| texts(a, O::is_ge)
         }
         "text_starts_with" => |a, _| Ok(Value::Bool(text(a.first())?.starts_with(text(a.get(1))?))),
+        "textlike" | "namelike" => {
+            |a, _| like_match(text(a.first())?, text(a.get(1))?, false).map(Value::Bool)
+        }
+        "textnlike" | "namenlike" => {
+            |a, _| like_match(text(a.first())?, text(a.get(1))?, false).map(|m| Value::Bool(!m))
+        }
+        "texticlike" | "nameiclike" => {
+            |a, _| like_match(text(a.first())?, text(a.get(1))?, true).map(Value::Bool)
+        }
+        "texticnlike" | "nameicnlike" => {
+            |a, _| like_match(text(a.first())?, text(a.get(1))?, true).map(|m| Value::Bool(!m))
+        }
+        "like_escape" => |a, _| like_escape(text(a.first())?, text(a.get(1))?).map(Value::Text),
         "textcat" => |a, _| {
             let mut s = text(a.first())?.to_owned();
             s.push_str(text(a.get(1))?);
@@ -375,7 +390,9 @@ fn body(src: &str) -> Option<Body> {
             let trimmed = text(a.first())?.trim_end_matches(' ');
             Ok(Value::Text(trimmed.to_owned()))
         },
+        "name_text" | "name_bpchar" => |a, _| Ok(Value::Text(text(a.first())?.to_owned())),
         "bpchar" => |a, _| bpchar(text(a.first())?, int4(a.get(1))?, boolean(a.get(2))?),
+        "varchar" => |a, _| varchar(text(a.first())?, int4(a.get(1))?, boolean(a.get(2))?),
         "current_schemas" => |a, s| current_schemas(boolean(a.first())?, s),
         "text_regclass" => |a, s| regclass(text(a.first())?, s),
         "timestamp_timestamptz" => |a, s| {
@@ -465,10 +482,136 @@ fn bpchar(source: &str, typmod: i32, explicit: bool) -> Result<Value, Error> {
     Ok(Value::Text(padded))
 }
 
-/// A value under its column's type modifier (`bpchar_input`, varchar.c; a `char(n)`'s n characters).
+/// `varchar` (varchar.c:628): a value fitted to `varchar(n)`'s n characters, its typmod less
+/// VARHDRSZ. Trailing spaces past `n` are trimmed; any non-space past `n` raises 22001 unless the
+/// cast is explicit. Unlike `bpchar`, shorter values are never right-padded.
+fn varchar(source: &str, typmod: i32, explicit: bool) -> Result<Value, Error> {
+    let Some(length) = typmod.checked_sub(4).and_then(|n| usize::try_from(n).ok()) else {
+        return Ok(Value::Text(source.to_owned()));
+    };
+    let characters = source.chars().count();
+    if characters > length {
+        if !explicit && source.chars().skip(length).any(|c| c != ' ') {
+            return Err(Error::new(
+                sqlstate::STRING_DATA_RIGHT_TRUNCATION,
+                format!("value too long for type character varying({length})"),
+            ));
+        }
+        return Ok(Value::Text(source.chars().take(length).collect()));
+    }
+    Ok(Value::Text(source.to_owned()))
+}
+
+/// Iterative O(n * m) SQL LIKE / ILIKE matcher (REL_19_0 `like_match.c`, zero recursion).
+/// Uses `\` as escape character and ASCII case folding for ILIKE under C / C.UTF-8 collation.
+fn like_match(input: &str, pattern: &str, case_insensitive: bool) -> Result<bool, Error> {
+    let chars_eq = |a: char, b: char| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    let text_chars: Vec<char> = input.chars().collect();
+    let pat_chars: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while let Some(&tc) = text_chars.get(ti) {
+        if let Some(&pc) = pat_chars.get(pi) {
+            if pc == '%' {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi = pi.saturating_add(1);
+                continue;
+            }
+            if pc == '_' {
+                ti = ti.saturating_add(1);
+                pi = pi.saturating_add(1);
+                continue;
+            }
+            if pc == '\\' {
+                let next_pi = pi.saturating_add(1);
+                let Some(&escaped) = pat_chars.get(next_pi) else {
+                    return Err(Error::new(
+                        sqlstate::INVALID_ESCAPE_SEQUENCE,
+                        "LIKE pattern must not end with escape character".to_owned(),
+                    ));
+                };
+                if chars_eq(tc, escaped) {
+                    ti = ti.saturating_add(1);
+                    pi = next_pi.saturating_add(1);
+                    continue;
+                }
+            } else if chars_eq(tc, pc) {
+                ti = ti.saturating_add(1);
+                pi = pi.saturating_add(1);
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti = star_ti.saturating_add(1);
+            ti = star_ti;
+            pi = sp.saturating_add(1);
+        } else {
+            return Ok(false);
+        }
+    }
+    while pat_chars.get(pi) == Some(&'%') {
+        pi = pi.saturating_add(1);
+    }
+    Ok(pi == pat_chars.len())
+}
+
+/// `do_like_escape` (REL_19_0 `like_match.c:409`): translates a custom ESCAPE string into PG's
+/// default backslash-escaped pattern.
+fn like_escape(pattern: &str, escape: &str) -> Result<String, Error> {
+    let mut esc_chars = escape.chars();
+    let Some(esc) = esc_chars.next() else {
+        let mut out = String::with_capacity(pattern.len());
+        for c in pattern.chars() {
+            if c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        return Ok(out);
+    };
+    if esc_chars.next().is_some() {
+        return Err(Error::new(
+            sqlstate::INVALID_ESCAPE_SEQUENCE,
+            "invalid escape string".to_owned(),
+        ));
+    }
+    if esc == '\\' {
+        return Ok(pattern.to_owned());
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut after_escape = false;
+    for c in pattern.chars() {
+        if c == esc && !after_escape {
+            out.push('\\');
+            after_escape = true;
+        } else if c == '\\' {
+            out.push('\\');
+            if !after_escape {
+                out.push('\\');
+            }
+            after_escape = false;
+        } else {
+            out.push(c);
+            after_escape = false;
+        }
+    }
+    Ok(out)
+}
+
+/// A value under its column's type modifier (`bpchar_input`, `varchar_input`, varchar.c).
 pub fn fitted(type_oid: u32, typmod: i32, value: Value) -> Result<Value, Error> {
     match value {
         Value::Text(text) if type_oid == type_oid::BPCHAR => bpchar(&text, typmod, false),
+        Value::Text(text) if type_oid == type_oid::VARCHAR => varchar(&text, typmod, false),
         value => Ok(value),
     }
 }
@@ -705,7 +848,7 @@ fn plain_input(target: u32, s: &str, session: &Session<'_>) -> Result<Value, Err
         "int8in" => i64::try_from(integer(s, "bigint")?)
             .map(Value::Int8)
             .map_err(|_| integer_range(s, "bigint")),
-        "textin" | "bpcharin" => Ok(Value::Text(s.to_owned())),
+        "textin" | "bpcharin" | "varcharin" => Ok(Value::Text(s.to_owned())),
         "namein" => Ok(Value::Text(clipped(s).to_owned())),
         "charin" => Ok(Value::Char(text_char(s))),
         "boolin" => parse_bool(s).map(Value::Bool).ok_or_else(|| {
@@ -797,6 +940,16 @@ enum Step {
         done: usize,
         null: bool,
     },
+    /// A WHEN condition of a CASE expression (`[c0, r0, c1, r1, ..., default]`) just evaluated.
+    CaseWhen {
+        id: ExprId,
+        pair: usize,
+    },
+    /// One argument of COALESCE just evaluated; short-circuit on the first non-NULL.
+    Coalesce {
+        id: ExprId,
+        done: usize,
+    },
 }
 
 /// An expression's value, as the executor computes it (execExprInterp.c): a strict function of a NULL
@@ -826,6 +979,31 @@ pub fn eval(
                             )
                         })?;
                     values.push(value.clone());
+                }
+                ExprKind::Func { function, args, .. }
+                    if function.oid == 0 && function.src == crate::expr::CASE_SRC =>
+                {
+                    let Some(&first) = args.first() else {
+                        return Err(Error::internal("a CASE expression is empty"));
+                    };
+                    if args.len() == 1 {
+                        steps.push(Step::Enter(first));
+                    } else {
+                        steps.push(Step::CaseWhen { id, pair: 0 });
+                        steps.push(Step::Enter(first));
+                    }
+                }
+                ExprKind::Func { function, args, .. }
+                    if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
+                {
+                    let Some(&first) = args.first() else {
+                        return Err(Error::internal("a COALESCE expression is empty"));
+                    };
+                    steps.push(Step::Coalesce { id, done: 0 });
+                    steps.push(Step::Enter(first));
+                }
+                ExprKind::Func { function, .. } if function.oid == 0 => {
+                    return Err(Error::unsupported("a subquery outside a query"));
                 }
                 ExprKind::Op { args, .. }
                 | ExprKind::Func { args, .. }
@@ -899,6 +1077,56 @@ pub fn eval(
                     values.push(None);
                 } else {
                     values.push(value.map(Value::Bool));
+                }
+            }
+            Step::CaseWhen { id, pair } => {
+                let ExprKind::Func { args, .. } = &exprs.get(id)?.kind else {
+                    return Err(Error::internal("a CASE expression is missing"));
+                };
+                let matched = match values.pop().flatten() {
+                    Some(v) => boolean(Some(&v))?,
+                    None => false,
+                };
+                let result_idx = pair.saturating_mul(2).saturating_add(1);
+                if matched {
+                    let result = args
+                        .get(result_idx)
+                        .ok_or_else(|| Error::internal("a CASE result is missing"))?;
+                    steps.push(Step::Enter(*result));
+                } else {
+                    let next_pair = pair.saturating_add(1);
+                    let next_cond_idx = next_pair.saturating_mul(2);
+                    if next_cond_idx.saturating_add(1) < args.len() {
+                        let cond = args
+                            .get(next_cond_idx)
+                            .ok_or_else(|| Error::internal("a CASE condition is missing"))?;
+                        steps.push(Step::CaseWhen {
+                            id,
+                            pair: next_pair,
+                        });
+                        steps.push(Step::Enter(*cond));
+                    } else if let Some(&default) = args.last() {
+                        steps.push(Step::Enter(default));
+                    } else {
+                        values.push(None);
+                    }
+                }
+            }
+            Step::Coalesce { id, done } => {
+                let ExprKind::Func { args, .. } = &exprs.get(id)?.kind else {
+                    return Err(Error::internal("a COALESCE expression is missing"));
+                };
+                match values.pop().flatten() {
+                    Some(v) => values.push(Some(v)),
+                    None => {
+                        let next_idx = done.saturating_add(1);
+                        if let Some(&next) = args.get(next_idx) {
+                            steps.push(Step::Coalesce { id, done: next_idx });
+                            steps.push(Step::Enter(next));
+                        } else {
+                            values.push(None);
+                        }
+                    }
                 }
             }
         }
@@ -1014,6 +1242,15 @@ pub fn call(
     args: &[Option<Value>],
     session: &Session<'_>,
 ) -> Result<Option<Value>, Error> {
+    // Internal zero-arg cardinality violation trigger emitted exclusively by `lower.rs` for
+    // scalar subqueries returning >1 row (`count()` aggregate OID 2803 is never reachable as a
+    // user scalar function because `has_body` is false and `kind == b'a'`).
+    if function.oid == 2803 && function.kind == b'a' && args.is_empty() {
+        return Err(Error::new(
+            sqlstate::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression".to_owned(),
+        ));
+    }
     if let (false, Some(body)) = (function.strict, open_body(function.src)) {
         return body(args);
     }

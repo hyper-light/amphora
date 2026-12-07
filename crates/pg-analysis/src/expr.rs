@@ -11,6 +11,101 @@ use crate::func::{self, Value};
 use crate::resolve::{self, Call, Name};
 use crate::{Error, Session, format_type, sqlstate};
 
+/// Internal `Proc.src` tags for special expression constructs represented inside `ExprKind::Func`
+/// without altering the public `ExprKind` enum matched exhaustively by external crates.
+pub(crate) const CASE_SRC: &str = "__pg_case";
+pub(crate) const COALESCE_SRC: &str = "__pg_coalesce";
+pub(crate) const SUBLINK_EXISTS_SRC: &str = "__pg_sublink_exists";
+pub(crate) const SUBLINK_IN_SRC: &str = "__pg_sublink_in";
+pub(crate) const SUBLINK_SCALAR_SRC: &str = "__pg_sublink_scalar";
+
+pub(crate) static CASE_PROC: Proc = Proc {
+    oid: 0,
+    name: "case",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: CASE_SRC,
+};
+
+pub(crate) static COALESCE_PROC: Proc = Proc {
+    oid: 0,
+    name: "coalesce",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: COALESCE_SRC,
+};
+
+pub(crate) static SUBLINK_EXISTS_PROC: Proc = Proc {
+    oid: 0,
+    name: "exists",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: type_oid::BOOL,
+    args: &[],
+    src: SUBLINK_EXISTS_SRC,
+};
+
+pub(crate) static SUBLINK_IN_PROC: Proc = Proc {
+    oid: 0,
+    name: "in_subquery",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: type_oid::BOOL,
+    args: &[],
+    src: SUBLINK_IN_SRC,
+};
+
+pub(crate) static SUBLINK_SCALAR_PROC: Proc = Proc {
+    oid: 0,
+    name: "scalar_subquery",
+    namespace: 0,
+    kind: b'f',
+    strict: false,
+    retset: false,
+    volatile: b'v',
+    variadic: 0,
+    defaults: 0,
+    result: 0,
+    args: &[],
+    src: SUBLINK_SCALAR_SRC,
+};
+
+pub(crate) fn is_conditional_proc(function: &Proc) -> bool {
+    function.oid == 0 && matches!(function.src, CASE_SRC | COALESCE_SRC)
+}
+
+pub(crate) fn is_sublink_proc(function: &Proc) -> bool {
+    function.oid == 0
+        && matches!(
+            function.src,
+            SUBLINK_EXISTS_SRC | SUBLINK_IN_SRC | SUBLINK_SCALAR_SRC
+        )
+}
+
 /// An expression's place in its [`Exprs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExprId(u32);
@@ -126,6 +221,23 @@ pub struct Expr {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Exprs {
     nodes: Vec<Expr>,
+    /// Whether the top-level SELECT has `DISTINCT`.
+    pub(crate) distinct: bool,
+    /// The top-level SELECT's `HAVING` predicate, if any.
+    pub(crate) having: Option<ExprId>,
+    /// Non-recursive `WITH` CTEs attached to the statement, in declaration order.
+    pub(crate) ctes: Vec<crate::stmt::Cte>,
+    /// Range-table index -> CTE index (in `ctes`), for tables referring to a CTE.
+    pub(crate) cte_refs: Vec<(usize, usize)>,
+    /// Range-table index of `ON CONFLICT ... DO UPDATE`'s `excluded` pseudo-table, if any.
+    pub(crate) excluded_table: Option<usize>,
+    /// `INSERT ... ON CONFLICT` clause metadata, if any.
+    pub(crate) on_conflict: Option<crate::stmt::OnConflict>,
+    /// Analyzed `SubLink` subqueries (`EXISTS`, `IN`, scalar), indexed by `SubLink` ID.
+    pub(crate) subqueries: Vec<crate::stmt::SubQuery>,
+    /// For multi-row `INSERT ... VALUES (...), (...)`, the number of columns per row (0 when
+    /// single-row INSERT or other command).
+    pub(crate) values_width: usize,
 }
 
 impl Exprs {
@@ -164,7 +276,11 @@ impl Exprs {
     /// For each expression, whether it is computed from constants and parameters alone: there is no
     /// column in it. Analysis makes an expression after its arguments.
     pub(crate) fn constant(&self) -> Vec<bool> {
-        self.each(|expr| !matches!(expr.kind, ExprKind::Var { .. } | ExprKind::Agg { .. }))
+        self.each(|expr| match &expr.kind {
+            ExprKind::Var { .. } | ExprKind::Agg { .. } => false,
+            ExprKind::Func { function, .. } => !is_sublink_proc(function),
+            _ => true,
+        })
     }
 
     /// `equal` (src/backend/nodes/equalfuncs.c): whether two expressions are the same, their locations
@@ -279,7 +395,7 @@ impl Exprs {
     pub(crate) fn first(
         &self,
         root: ExprId,
-        is: impl Fn(&Expr) -> bool,
+        mut is: impl FnMut(&Expr) -> bool,
         past: impl Fn(ExprId, &Expr) -> Result<bool, Error>,
     ) -> Result<Option<ExprId>, Error> {
         let mut rest = vec![root];
@@ -304,9 +420,10 @@ impl Exprs {
         let io = |oid: u32| proc_by_oid(oid).is_some_and(immutable);
         self.each(|expr| match &expr.kind {
             ExprKind::Var { .. } | ExprKind::Agg { .. } | ExprKind::CurrentTimestamp => false,
-            ExprKind::Op { function, .. }
-            | ExprKind::Func { function, .. }
-            | ExprKind::ScalarArrayOp { function, .. } => immutable(function),
+            ExprKind::Op { function, .. } | ExprKind::ScalarArrayOp { function, .. } => {
+                immutable(function)
+            }
+            ExprKind::Func { function, .. } => immutable(function) || is_conditional_proc(function),
             ExprKind::ViaIo { arg, .. } => {
                 let output = self.get(*arg).ok().and_then(|e| type_by_oid(e.type_oid));
                 let input = type_by_oid(expr.type_oid);
@@ -387,6 +504,7 @@ pub(crate) struct Scope {
 pub(crate) enum Place {
     Target,
     Where,
+    Having,
     JoinOn,
     Function,
     Subselect,
@@ -433,6 +551,66 @@ enum Step {
     Leave(NodeId),
 }
 
+/// Iterative expression walker state that yields whenever a `Node::SubLink` requires analyzing a
+/// nested `SelectStmt`, allowing `stmt.rs` to drive arbitrarily nested subqueries on an explicit
+/// heap stack with zero Rust call-stack recursion (CLAUDE.md section 11).
+pub(crate) struct ExprState {
+    steps: Vec<Step>,
+    made: Vec<ExprId>,
+}
+
+pub(crate) enum ExprYield {
+    Done(ExprId),
+    SubLink {
+        node: NodeId,
+        testexpr: Option<ExprId>,
+    },
+}
+
+impl ExprState {
+    pub(crate) fn new(root: NodeId) -> Self {
+        Self {
+            steps: vec![Step::Enter(root)],
+            made: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_result(&mut self, id: ExprId) {
+        self.made.push(id);
+    }
+
+    pub(crate) fn advance(&mut self, a: &mut Analysis<'_>) -> Result<ExprYield, Error> {
+        while let Some(step) = self.steps.pop() {
+            match step {
+                Step::Enter(id) => {
+                    if let Some(leaf) = a.leaf(id)? {
+                        self.made.push(leaf);
+                        continue;
+                    }
+                    self.steps.push(Step::Leave(id));
+                    for child in a.children(id)?.into_iter().rev() {
+                        self.steps.push(Step::Enter(child));
+                    }
+                }
+                Step::Leave(id) => {
+                    let n = a.children(id)?.len();
+                    let at = self.made.len().saturating_sub(n);
+                    let args = self.made.split_off(at);
+                    if matches!(a.node(id)?, Node::SubLink { .. }) {
+                        let testexpr = args.first().copied();
+                        return Ok(ExprYield::SubLink { node: id, testexpr });
+                    }
+                    self.made.push(a.make(id, args)?);
+                }
+            }
+        }
+        self.made
+            .pop()
+            .map(ExprYield::Done)
+            .ok_or_else(|| Error::internal("an expression has no value"))
+    }
+}
+
 /// `MaxAllocSize / sizeof(Oid)` (src/include/utils/memutils.h): the highest parameter number.
 const MAX_PARAMS: i32 = 0x3fff_ffff / 4;
 
@@ -441,36 +619,13 @@ impl Analysis<'_> {
         Ok(self.tree.get(id)?)
     }
 
-    fn type_of(&self, id: ExprId) -> Result<u32, Error> {
+    pub(crate) fn type_of(&self, id: ExprId) -> Result<u32, Error> {
         Ok(self.exprs.get(id)?.type_oid)
     }
 
     /// `transformExprRecurse` (parse_expr.c): a raw expression's typed one.
     pub fn expression(&mut self, root: NodeId) -> Result<ExprId, Error> {
-        let mut steps = vec![Step::Enter(root)];
-        let mut made: Vec<ExprId> = Vec::new();
-        while let Some(step) = steps.pop() {
-            match step {
-                Step::Enter(id) => {
-                    if let Some(leaf) = self.leaf(id)? {
-                        made.push(leaf);
-                        continue;
-                    }
-                    steps.push(Step::Leave(id));
-                    for child in self.children(id)?.into_iter().rev() {
-                        steps.push(Step::Enter(child));
-                    }
-                }
-                Step::Leave(id) => {
-                    let n = self.children(id)?.len();
-                    let at = made.len().saturating_sub(n);
-                    let args = made.split_off(at);
-                    made.push(self.make(id, args)?);
-                }
-            }
-        }
-        made.pop()
-            .ok_or_else(|| Error::internal("an expression has no value"))
+        self.eval_expr_iter(root)
     }
 
     /// The raw expressions a node's own is made of, in the order 19 transforms them.
@@ -478,11 +633,77 @@ impl Analysis<'_> {
         Ok(match self.node(id)? {
             Node::AExprOp { lexpr, rexpr, .. }
             | Node::AExpr {
-                kind: AExprKind::OpAny | AExprKind::OpAll,
+                kind:
+                    AExprKind::OpAny
+                    | AExprKind::OpAll
+                    | AExprKind::Like
+                    | AExprKind::ILike
+                    | AExprKind::NullIf
+                    | AExprKind::Distinct
+                    | AExprKind::NotDistinct,
                 lexpr,
                 rexpr,
                 ..
             } => lexpr.iter().chain(rexpr).copied().collect(),
+            Node::AExpr {
+                kind:
+                    AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym
+                    | AExprKind::In,
+                lexpr,
+                rexpr,
+                ..
+            } => {
+                let mut out: Vec<NodeId> = lexpr.iter().copied().collect();
+                if let Some(list_id) = rexpr {
+                    let Node::List(items) = self.node(*list_id)? else {
+                        return Err(Error::internal("BETWEEN/IN right side is not a List"));
+                    };
+                    for item in items {
+                        let Some(node) = item else {
+                            return Err(Error::internal("BETWEEN/IN list element is missing"));
+                        };
+                        out.push(*node);
+                    }
+                }
+                out
+            }
+            Node::CaseExpr {
+                arg,
+                args,
+                defresult,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(
+                    usize::from(arg.is_some())
+                        .saturating_add(args.len().saturating_mul(2))
+                        .saturating_add(usize::from(defresult.is_some())),
+                );
+                if let Some(arg) = arg {
+                    out.push(*arg);
+                }
+                for when_id in args {
+                    let Node::CaseWhen {
+                        expr: Some(expr),
+                        result: Some(result),
+                        ..
+                    } = self.node(*when_id)?
+                    else {
+                        return Err(Error::internal("a CASE WHEN clause is malformed"));
+                    };
+                    out.push(*expr);
+                    out.push(*result);
+                }
+                if let Some(defresult) = defresult {
+                    out.push(*defresult);
+                }
+                out
+            }
+            Node::CoalesceExpr { args, .. } => args.clone(),
+            Node::BooleanTest { arg, .. } => arg.iter().copied().collect(),
+            Node::SubLink { testexpr, .. } => testexpr.iter().copied().collect(),
             Node::AArrayExpr { elements, .. } => elements.clone(),
             Node::TypeCast { arg, type_name, .. } => match self.array_cast(*arg, *type_name)? {
                 Some(cast) => cast.elements,
@@ -500,6 +721,10 @@ impl Analysis<'_> {
         let node = self.tree.get(id)?;
         Ok(Some(match node {
             Node::AConst { val, location } => self.constant(val, *location)?,
+            Node::NullConst { location } => {
+                self.exprs
+                    .push(ExprKind::Const(None), type_oid::UNKNOWN, -1, *location)?
+            }
             Node::ParamRef { number, location } => self.param(*number, *location)?,
             Node::ColumnRef { fields, location } => {
                 let fields = self.strings(fields)?;
@@ -536,9 +761,25 @@ impl Analysis<'_> {
             }
             Node::AExprOp { .. }
             | Node::AExpr {
-                kind: AExprKind::OpAny | AExprKind::OpAll,
+                kind:
+                    AExprKind::OpAny
+                    | AExprKind::OpAll
+                    | AExprKind::Like
+                    | AExprKind::ILike
+                    | AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym
+                    | AExprKind::In
+                    | AExprKind::NullIf
+                    | AExprKind::Distinct
+                    | AExprKind::NotDistinct,
                 ..
             }
+            | Node::CaseExpr { .. }
+            | Node::CoalesceExpr { .. }
+            | Node::BooleanTest { .. }
+            | Node::SubLink { .. }
             | Node::BoolExpr { .. }
             | Node::NullTest { .. }
             | Node::FuncCall(_) => return Ok(None),
@@ -605,6 +846,97 @@ impl Analysis<'_> {
                 let use_or = *kind == AExprKind::OpAny;
                 self.scalar_array_op(&name, use_or, *left, *right, *location)
             }
+            // LIKE / ILIKE / NOT LIKE / NOT ILIKE (parse_expr.c:1066).
+            Node::AExpr {
+                kind: AExprKind::Like | AExprKind::ILike,
+                name,
+                location,
+                ..
+            } => {
+                let name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("LIKE/ILIKE has no two arguments"));
+                };
+                self.make_op(&name, Some(*left), *right, *location)
+            }
+            // transformAExprBetween (parse_expr.c:1295).
+            Node::AExpr {
+                kind:
+                    kind @ (AExprKind::Between
+                    | AExprKind::NotBetween
+                    | AExprKind::BetweenSym
+                    | AExprKind::NotBetweenSym),
+                location,
+                ..
+            } => {
+                let [val, lo, hi] = args.as_slice() else {
+                    return Err(Error::internal("BETWEEN has no three arguments"));
+                };
+                self.make_between(*kind, *val, *lo, *hi, *location)
+            }
+            // transformAExprIn (parse_expr.c:1126).
+            Node::AExpr {
+                kind: AExprKind::In,
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let Some((&left, rhs)) = args.split_first() else {
+                    return Err(Error::internal("IN expression has no left argument"));
+                };
+                self.make_in_list(&op_name, left, rhs, *location)
+            }
+            // transformAExprNullIf (parse_expr.c:1080).
+            Node::AExpr {
+                kind: AExprKind::NullIf,
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("NULLIF has no two arguments"));
+                };
+                self.make_nullif(&op_name, *left, *right, *location)
+            }
+            // transformAExprDistinct (parse_expr.c:1032).
+            Node::AExpr {
+                kind: kind @ (AExprKind::Distinct | AExprKind::NotDistinct),
+                name,
+                location,
+                ..
+            } => {
+                let op_name = self.name(name)?;
+                let [left, right] = args.as_slice() else {
+                    return Err(Error::internal("IS DISTINCT FROM has no two arguments"));
+                };
+                self.make_distinct_from(
+                    &op_name,
+                    *kind == AExprKind::NotDistinct,
+                    *left,
+                    *right,
+                    *location,
+                )
+            }
+            Node::CaseExpr {
+                arg,
+                args: whens,
+                defresult,
+                location,
+            } => self.make_case(
+                arg.is_some(),
+                whens.len(),
+                defresult.is_some(),
+                args,
+                *location,
+            ),
+            Node::CoalesceExpr { location, .. } => self.make_coalesce(args, *location),
+            Node::BooleanTest {
+                booltesttype,
+                location,
+                ..
+            } => self.make_boolean_test(single(&args)?, *booltesttype, *location),
             Node::AArrayExpr { location, .. } => self.array(args, None, *location),
             Node::TypeCast {
                 arg,
@@ -768,7 +1100,11 @@ impl Analysis<'_> {
         }
     }
 
-    fn var(&mut self, (table, attnum): (usize, usize), location: i32) -> Result<ExprId, Error> {
+    pub(crate) fn var(
+        &mut self,
+        (table, attnum): (usize, usize),
+        location: i32,
+    ) -> Result<ExprId, Error> {
         let column = self
             .tables
             .get(table)
@@ -824,7 +1160,7 @@ impl Analysis<'_> {
     }
 
     /// `refnameNamespaceItem` (parse_relation.c:130): the table a name means.
-    fn table_named(
+    pub(crate) fn table_named(
         &self,
         schema: Option<&str>,
         name: &str,
@@ -875,7 +1211,7 @@ impl Analysis<'_> {
     }
 
     /// `errorMissingRTE` (parse_relation.c:3723).
-    fn no_table(&self, schema: Option<&str>, name: &str) -> Error {
+    pub(crate) fn no_table(&self, schema: Option<&str>, name: &str) -> Error {
         let oid = match self.session.relation(schema, name) {
             Ok(oid) => oid,
             Err(failed) => return failed,
@@ -907,7 +1243,7 @@ impl Analysis<'_> {
     }
 
     /// `DeconstructQualifiedName` (src/backend/catalog/namespace.c) of a list of String nodes.
-    fn name(&self, list: &[NodeId]) -> Result<Name, Error> {
+    pub(crate) fn name(&self, list: &[NodeId]) -> Result<Name, Error> {
         match <[String; 1]>::try_from(self.strings(list)?) {
             Ok([name]) => Ok(Name { schema: None, name }),
             Err(parts) => match <[String; 2]>::try_from(parts) {
@@ -1004,7 +1340,7 @@ impl Analysis<'_> {
     }
 
     /// `make_op` (parse_oper.c:705).
-    fn make_op(
+    pub(crate) fn make_op(
         &mut self,
         name: &Name,
         left: Option<ExprId>,
@@ -1053,17 +1389,17 @@ impl Analysis<'_> {
         self.exprs.push(kind, operator.result, -1, location)
     }
 
-    /// A function in FROM (`transformRangeFunction`, parse_clause.c): `generate_series` of integers, whose rows are a
-    /// column of the same name as its alias or its own (`addRangeTableEntryForFunction`, parse_relation.c).
-    pub(crate) fn function_table(&mut self, id: NodeId) -> Result<Table, Error> {
+    /// Extract the raw argument `NodeId`s of a `RangeFunction` in FROM (e.g. `generate_series`),
+    /// validating its structural shape before evaluating its arguments iteratively.
+    pub(crate) fn function_table_args(&self, id: NodeId) -> Result<(NodeId, Vec<NodeId>), Error> {
         let refuse = || Error::unsupported("this function in FROM");
         let Node::RangeFunction {
             lateral: false,
             ordinality: false,
             is_rowsfrom: false,
             functions,
-            alias,
             coldeflist,
+            ..
         } = self.tree.get(id)?
         else {
             return Err(refuse());
@@ -1090,14 +1426,24 @@ impl Analysis<'_> {
         {
             return Err(refuse().at(f.location));
         }
+        Ok((*call, f.args.clone()))
+    }
+
+    /// Finish `transformRangeFunction` once its arguments have been evaluated iteratively.
+    pub(crate) fn finish_function_table(
+        &mut self,
+        id: NodeId,
+        call_id: NodeId,
+        args: Vec<ExprId>,
+    ) -> Result<Table, Error> {
+        let refuse = || Error::unsupported("this function in FROM");
+        let Node::RangeFunction { alias, .. } = self.tree.get(id)? else {
+            return Err(refuse());
+        };
+        let Node::FuncCall(f) = self.tree.get(call_id)? else {
+            return Err(refuse());
+        };
         let name = self.name(&f.funcname)?;
-        // transformRangeFunction: a function's arguments are LATERAL, said or not.
-        self.lateral(true);
-        let mut args = Vec::with_capacity(f.args.len());
-        for arg in &f.args {
-            args.push(self.expression(*arg)?);
-        }
-        self.lateral(false);
         let mut inputs = Vec::with_capacity(args.len());
         for arg in &args {
             inputs.push(self.type_of(*arg)?);
@@ -1286,7 +1632,7 @@ impl Analysis<'_> {
             }
         }
         let place = match self.place {
-            Place::Target | Place::OrderBy => None,
+            Place::Target | Place::OrderBy | Place::Having => None,
             Place::Where => Some("WHERE"),
             Place::JoinOn => Some("JOIN conditions"),
             Place::Function => Some("functions in FROM"),
@@ -1513,6 +1859,517 @@ impl Analysis<'_> {
         }
         let kind = ExprKind::Array { elements: coerced };
         self.exprs.push(kind, array, typmod, location)
+    }
+
+    /// `coerce_to_common_type` (parse_coerce.c:1566) for ARRAY, CASE, COALESCE.
+    fn coerce_to_common_type(
+        &mut self,
+        id: ExprId,
+        target: u32,
+        context: &str,
+    ) -> Result<ExprId, Error> {
+        let (input, at) = {
+            let made = self.exprs.get(id)?;
+            (made.type_oid, made.location)
+        };
+        if input == target {
+            return Ok(id);
+        }
+        if coerce::can_coerce(&[input], &[target], Context::Implicit) {
+            return self.coerce_type(id, Cast::implicit(target));
+        }
+        Err(Error::new(
+            sqlstate::CANNOT_COERCE,
+            format!(
+                "{context} could not convert type {} to {}",
+                format_type(input),
+                format_type(target)
+            ),
+        )
+        .at(at))
+    }
+
+    /// `select_common_typmod` (parse_coerce.c:1600): common typmod if every expression agrees.
+    fn common_typmod(&self, exprs: &[ExprId], target: u32) -> Result<i32, Error> {
+        let Some(&first) = exprs.first() else {
+            return Ok(-1);
+        };
+        let first_expr = self.exprs.get(first)?;
+        if first_expr.type_oid != target || first_expr.typmod < 0 {
+            return Ok(-1);
+        }
+        let typmod = first_expr.typmod;
+        for &id in exprs.iter().skip(1) {
+            let e = self.exprs.get(id)?;
+            if e.type_oid != target || e.typmod != typmod {
+                return Ok(-1);
+            }
+        }
+        Ok(typmod)
+    }
+
+    /// `transformCaseExpr` (REL_19_0 parse_expr.c:1645): searched and simple CASE expressions,
+    /// packed as `[cond0, res0, cond1, res1, ..., default]` inside `ExprKind::Func(&CASE_PROC)`.
+    fn make_case(
+        &mut self,
+        has_arg: bool,
+        when_count: usize,
+        has_default: bool,
+        args: Vec<ExprId>,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let mut iter = args.into_iter();
+        let arg = if has_arg {
+            let mut a = iter
+                .next()
+                .ok_or_else(|| Error::internal("simple CASE arg is missing"))?;
+            if self.type_of(a)? == type_oid::UNKNOWN {
+                a = self.coerce_type(a, Cast::implicit(type_oid::TEXT))?;
+            }
+            Some(a)
+        } else {
+            None
+        };
+        let eq_name = Name {
+            schema: None,
+            name: "=".to_owned(),
+        };
+        let mut conds = Vec::with_capacity(when_count);
+        let mut results = Vec::with_capacity(when_count.saturating_add(1));
+        for _ in 0..when_count {
+            let when_expr = iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE WHEN expr is missing"))?;
+            let result_expr = iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE THEN expr is missing"))?;
+            let cond = match arg {
+                Some(a) => {
+                    let at = self.exprs.get(when_expr)?.location;
+                    let eq = self.make_op(&eq_name, Some(a), when_expr, at)?;
+                    self.coerce_to_boolean(eq, "CASE/WHEN")?
+                }
+                None => self.coerce_to_boolean(when_expr, "CASE/WHEN")?,
+            };
+            conds.push(cond);
+            results.push(result_expr);
+        }
+        let default = if has_default {
+            iter.next()
+                .ok_or_else(|| Error::internal("CASE ELSE expr is missing"))?
+        } else {
+            self.exprs
+                .push(ExprKind::Const(None), type_oid::UNKNOWN, -1, location)?
+        };
+        results.push(default);
+        let casetype = self.common_type(&results, "CASE")?;
+        let mut coerced_results = Vec::with_capacity(results.len());
+        for r in results {
+            coerced_results.push(self.coerce_to_common_type(r, casetype, "CASE")?);
+        }
+        let typmod = self.common_typmod(&coerced_results, casetype)?;
+        let mut packed = Vec::with_capacity(when_count.saturating_mul(2).saturating_add(1));
+        let mut res_iter = coerced_results.into_iter();
+        for cond in conds {
+            packed.push(cond);
+            packed.push(
+                res_iter
+                    .next()
+                    .ok_or_else(|| Error::internal("CASE result missing"))?,
+            );
+        }
+        packed.push(
+            res_iter
+                .next()
+                .ok_or_else(|| Error::internal("CASE default missing"))?,
+        );
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: packed,
+                form: Form::ExplicitCall,
+            },
+            casetype,
+            typmod,
+            location,
+        )
+    }
+
+    /// `transformCoalesceExpr` (REL_19_0 parse_expr.c:1770).
+    fn make_coalesce(&mut self, args: Vec<ExprId>, location: i32) -> Result<ExprId, Error> {
+        let common = self.common_type(&args, "COALESCE")?;
+        let mut coerced = Vec::with_capacity(args.len());
+        for a in args {
+            coerced.push(self.coerce_to_common_type(a, common, "COALESCE")?);
+        }
+        let typmod = self.common_typmod(&coerced, common)?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &COALESCE_PROC,
+                args: coerced,
+                form: Form::ExplicitCall,
+            },
+            common,
+            typmod,
+            location,
+        )
+    }
+
+    /// `transformAExprBetween` (REL_19_0 parse_expr.c:1295): expands BETWEEN / NOT BETWEEN /
+    /// BETWEEN SYMMETRIC / NOT BETWEEN SYMMETRIC into comparison operators and BoolExpr.
+    fn make_between(
+        &mut self,
+        kind: AExprKind,
+        val: ExprId,
+        lo: ExprId,
+        hi: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let op = |s: &str| Name {
+            schema: None,
+            name: s.to_owned(),
+        };
+        let (cmp_lo, cmp_hi, inner_op, outer_op) = match kind {
+            AExprKind::Between => (">=", "<=", BoolOp::And, None),
+            AExprKind::NotBetween => ("<", ">", BoolOp::Or, None),
+            AExprKind::BetweenSym => (">=", "<=", BoolOp::And, Some(BoolOp::Or)),
+            AExprKind::NotBetweenSym => ("<", ">", BoolOp::Or, Some(BoolOp::And)),
+            _ => return Err(Error::internal("unexpected BETWEEN kind")),
+        };
+        let a = self.make_op(&op(cmp_lo), Some(val), lo, location)?;
+        let a = self.coerce_to_boolean(a, "BETWEEN")?;
+        let b = self.make_op(&op(cmp_hi), Some(val), hi, location)?;
+        let b = self.coerce_to_boolean(b, "BETWEEN")?;
+        let first = self.exprs.push(
+            ExprKind::Bool {
+                op: inner_op,
+                args: vec![a, b],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let Some(outer) = outer_op else {
+            return Ok(first);
+        };
+        let c = self.make_op(&op(cmp_lo), Some(val), hi, location)?;
+        let c = self.coerce_to_boolean(c, "BETWEEN")?;
+        let d = self.make_op(&op(cmp_hi), Some(val), lo, location)?;
+        let d = self.coerce_to_boolean(d, "BETWEEN")?;
+        let second = self.exprs.push(
+            ExprKind::Bool {
+                op: inner_op,
+                args: vec![c, d],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        self.exprs.push(
+            ExprKind::Bool {
+                op: outer,
+                args: vec![first, second],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// `transformAExprIn` (REL_19_0 parse_expr.c:1126): uses `ScalarArrayOpExpr` (index-seekable
+    /// `IN (?1, ?2)` in `lower.rs`) when LHS is a table column and RHS items are constants with a
+    /// common array type, otherwise expands to `Or` of `=` / `And` of `<>` with exact 3VL NULLs.
+    fn make_in_list(
+        &mut self,
+        op_name: &Name,
+        left: ExprId,
+        rhs: &[ExprId],
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let use_or = op_name.name != "<>";
+        if self.can_use_scalar_array_in(left, rhs)? {
+            let mut all_types = Vec::with_capacity(rhs.len().saturating_add(1));
+            all_types.push(self.type_of(left)?);
+            for &r in rhs {
+                all_types.push(self.type_of(r)?);
+            }
+            if let Some(common) = coerce::common_type(&all_types) {
+                let arr_oid = type_by_oid(common).map_or(0, |t| t.array);
+                if arr_oid != 0
+                    && rhs.iter().all(|&r| {
+                        self.type_of(r).is_ok_and(|t| {
+                            t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
+                        })
+                    })
+                {
+                    let mut elems = Vec::with_capacity(rhs.len());
+                    let mut coerced_ok = true;
+                    for &r in rhs {
+                        match self.coerce_to_common_type(r, common, "IN") {
+                            Ok(c) => elems.push(c),
+                            Err(_) => {
+                                coerced_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if coerced_ok {
+                        let arr = self.exprs.push(
+                            ExprKind::Array { elements: elems },
+                            arr_oid,
+                            -1,
+                            location,
+                        )?;
+                        let cmp_name = Name {
+                            schema: op_name.schema.clone(),
+                            name: op_name.name.clone(),
+                        };
+                        if let Ok(sao) =
+                            self.scalar_array_op(&cmp_name, use_or, left, arr, location)
+                        {
+                            return Ok(sao);
+                        }
+                    }
+                }
+            }
+        }
+        let mut parts = Vec::with_capacity(rhs.len());
+        for &item in rhs {
+            let cmp = self.make_op(op_name, Some(left), item, location)?;
+            parts.push(self.coerce_to_boolean(cmp, "IN")?);
+        }
+        if parts.len() == 1 {
+            return parts
+                .pop()
+                .ok_or_else(|| Error::internal("IN list is empty"));
+        }
+        self.exprs.push(
+            ExprKind::Bool {
+                op: if use_or { BoolOp::Or } else { BoolOp::And },
+                args: parts,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// Whether `left IN (rhs...)` can use `ScalarArrayOpExpr` cleanly in `lower.rs` (table column
+    /// LHS with constant RHS items and an engine-comparable type).
+    fn can_use_scalar_array_in(&self, left: ExprId, rhs: &[ExprId]) -> Result<bool, Error> {
+        let lhs = self.exprs.get(left)?;
+        let ExprKind::Var { table, .. } = lhs.kind else {
+            return Ok(false);
+        };
+        if self.tables.get(table).is_none_or(|t| t.outputs.is_some()) {
+            return Ok(false);
+        }
+        let supported_type = matches!(
+            coerce::base_type(lhs.type_oid),
+            type_oid::BOOL
+                | type_oid::INT4
+                | type_oid::INT8
+                | type_oid::OID
+                | type_oid::REGCLASS
+                | type_oid::TEXT
+                | type_oid::VARCHAR
+                | type_oid::BPCHAR
+                | type_oid::NAME
+                | type_oid::TIMESTAMP
+        );
+        if !supported_type {
+            return Ok(false);
+        }
+        let constant = self.exprs.constant();
+        Ok(rhs.iter().all(|r| constant.get(r.index()) == Some(&true)))
+    }
+
+    /// `transformAExprNullIf` (REL_19_0 parse_expr.c:1080): `CASE WHEN a = b THEN NULL ELSE a END`.
+    fn make_nullif(
+        &mut self,
+        op_name: &Name,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let eq = self.make_op(op_name, Some(left), right, location)?;
+        let cond = self.coerce_to_boolean(eq, "NULLIF")?;
+        let left_val = match &self.exprs.get(eq)?.kind {
+            ExprKind::Op { args, .. } => *args
+                .first()
+                .ok_or_else(|| Error::internal("NULLIF operator has no left arg"))?,
+            _ => left,
+        };
+        let res_type = self.type_of(left_val)?;
+        let res_typmod = self.exprs.get(left_val)?.typmod;
+        let null_val = self
+            .exprs
+            .push(ExprKind::Const(None), res_type, res_typmod, location)?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: vec![cond, null_val, left_val],
+                form: Form::ExplicitCall,
+            },
+            res_type,
+            res_typmod,
+            location,
+        )
+    }
+
+    /// `transformAExprDistinct` (REL_19_0 parse_expr.c:1032).
+    fn make_distinct_from(
+        &mut self,
+        op_name: &Name,
+        not_distinct: bool,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let eq = self.make_op(op_name, Some(left), right, location)?;
+        let eq = self.coerce_to_boolean(eq, "IS DISTINCT FROM")?;
+        let l_null = self.exprs.push(
+            ExprKind::NullTest {
+                arg: left,
+                not: false,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let r_null = self.exprs.push(
+            ExprKind::NullTest {
+                arg: right,
+                not: false,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let both_null = self.exprs.push(
+            ExprKind::Bool {
+                op: BoolOp::And,
+                args: vec![l_null, r_null],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let either_null = self.exprs.push(
+            ExprKind::Bool {
+                op: BoolOp::Or,
+                args: vec![l_null, r_null],
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let t = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(true))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let f = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(false))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let args = if not_distinct {
+            vec![both_null, t, either_null, f, eq]
+        } else {
+            let neq = self.exprs.push(
+                ExprKind::Bool {
+                    op: BoolOp::Not,
+                    args: vec![eq],
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            )?;
+            vec![both_null, f, either_null, t, neq]
+        };
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args,
+                form: Form::ExplicitCall,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
+    }
+
+    /// `transformBooleanTest` (REL_19_0 parse_expr.c:1602).
+    fn make_boolean_test(
+        &mut self,
+        arg: ExprId,
+        booltesttype: i32,
+        location: i32,
+    ) -> Result<ExprId, Error> {
+        let construct = match booltesttype {
+            0 => "IS TRUE",
+            1 => "IS NOT TRUE",
+            2 => "IS FALSE",
+            3 => "IS NOT FALSE",
+            4 => "IS UNKNOWN",
+            5 => "IS NOT UNKNOWN",
+            _ => return Err(Error::internal("unknown BooleanTest type")),
+        };
+        let b = self.coerce_to_boolean(arg, construct)?;
+        if booltesttype == 4 || booltesttype == 5 {
+            return self.exprs.push(
+                ExprKind::NullTest {
+                    arg: b,
+                    not: booltesttype == 5,
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            );
+        }
+        let cond = if booltesttype == 2 || booltesttype == 3 {
+            self.exprs.push(
+                ExprKind::Bool {
+                    op: BoolOp::Not,
+                    args: vec![b],
+                },
+                type_oid::BOOL,
+                -1,
+                location,
+            )?
+        } else {
+            b
+        };
+        let (then_val, else_val) = if booltesttype == 0 || booltesttype == 2 {
+            (true, false)
+        } else {
+            (false, true)
+        };
+        let t = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(then_val))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        let e = self.exprs.push(
+            ExprKind::Const(Some(Value::Bool(else_val))),
+            type_oid::BOOL,
+            -1,
+            location,
+        )?;
+        self.exprs.push(
+            ExprKind::Func {
+                function: &CASE_PROC,
+                args: vec![cond, t, e],
+                form: Form::ExplicitCall,
+            },
+            type_oid::BOOL,
+            -1,
+            location,
+        )
     }
 
     /// `select_common_type` (parse_coerce.c:1336) of expressions, for the construct `context`.

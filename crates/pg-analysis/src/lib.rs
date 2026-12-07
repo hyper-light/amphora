@@ -52,6 +52,8 @@ pub mod sqlstate {
     pub const DIVISION_BY_ZERO: &str = "22012";
     pub const STRING_DATA_RIGHT_TRUNCATION: &str = "22001";
     pub const INVALID_PARAMETER_VALUE: &str = "22023";
+    pub const INVALID_ESCAPE_SEQUENCE: &str = "22025";
+    pub const CARDINALITY_VIOLATION: &str = "21000";
     pub const INVALID_TEXT_REPRESENTATION: &str = "22P02";
     pub const INVALID_SCHEMA_NAME: &str = "3F000";
     pub const INVALID_NAME: &str = "42602";

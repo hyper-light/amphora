@@ -17,7 +17,7 @@ use amphora_pg_parser::tree::{BoolOp, LockStrength, LockWait};
 
 use crate::expr::{ExprId, ExprKind, Table};
 use crate::func::{self, Value};
-use crate::stmt::{Command, Join, Locking, Query, Target};
+use crate::stmt::{Command, Join, Locking, OnConflictAction, Query, SelectCore, Target};
 use crate::{Error, Session, coerce, sqlstate};
 
 /// The prefix of the names the engine's PostgreSQL dialect knows built-in functions by: an OID follows, and
@@ -103,26 +103,37 @@ pub fn lower_without_fields(
         params,
         constant: query.exprs.constant(),
         folded: query.exprs.folded(),
-        aliased: read > 1,
+        aliased: read > 1 || !query.exprs.subqueries.is_empty() || !query.exprs.ctes.is_empty(),
         conditions: Vec::new(),
         sql: String::new(),
         binds: Vec::new(),
         bound: vec![0; query.exprs.iter().count()],
+        cond_depth: 0,
+        in_upsert_update: false,
     };
     let mut lock = None;
-    writer.with_series()?;
+    writer.with_preamble()?;
     match query.command {
         Command::Select => {
             if query.targets.iter().all(|target| target.junk) {
                 return Err(Error::unsupported("a SELECT of no columns"));
             }
-            writer.list("SELECT ", &query.targets, |w, target| w.expr(target.expr))?;
+            let head = if query.exprs.distinct {
+                "SELECT DISTINCT "
+            } else {
+                "SELECT "
+            };
+            writer.list(head, &query.targets, |w, target| w.expr(target.expr))?;
             if query.locking.is_some() {
                 writer.sql.push_str(", rowid");
             }
             writer.from()?;
             writer.filter()?;
             writer.grouped()?;
+            if let Some(having) = query.exprs.having {
+                writer.sql.push_str(" HAVING ");
+                writer.expr(having)?;
+            }
             writer.ordered()?;
             match query.locking {
                 None => writer.limit()?,
@@ -155,15 +166,34 @@ pub fn lower_without_fields(
             writer.sql.push_str(&table);
             writer.list(" (", &query.targets, |w, target| w.assigned_name(target))?;
             if query.from.is_none() {
-                writer.list(") VALUES (", &query.targets, |w, target| {
-                    w.expr(target.expr)
-                })?;
-                writer.sql.push(')');
+                if query.exprs.values_width > 0 {
+                    writer.sql.push_str(") VALUES ");
+                    for (row_idx, row) in query.targets.chunks(query.exprs.values_width).enumerate()
+                    {
+                        if row_idx > 0 {
+                            writer.sql.push_str(", ");
+                        }
+                        writer.sql.push('(');
+                        for (col_idx, target) in row.iter().enumerate() {
+                            if col_idx > 0 {
+                                writer.sql.push_str(", ");
+                            }
+                            writer.expr(target.expr)?;
+                        }
+                        writer.sql.push(')');
+                    }
+                } else {
+                    writer.list(") VALUES (", &query.targets, |w, target| {
+                        w.expr(target.expr)
+                    })?;
+                    writer.sql.push(')');
+                }
             } else {
                 writer.list(") SELECT ", &query.targets, |w, target| w.expr(target.expr))?;
                 writer.from()?;
                 writer.filter()?;
             }
+            writer.on_conflict()?;
         }
     }
     Ok(Lowered {
@@ -202,6 +232,8 @@ fn row_lock(
         sql: String::new(),
         binds: Vec::new(),
         bound: vec![0; query.exprs.iter().count()],
+        cond_depth: 0,
+        in_upsert_update: false,
     };
     let table = writer.table(locking.table)?;
     let name = writer.name(table)?;
@@ -282,10 +314,24 @@ fn origin(query: &Query, root: ExprId) -> Result<(u32, usize), Error> {
     Err(Error::internal("a subquery's column is of its own"))
 }
 
-/// A piece of an expression's text.
+/// Which nested `SelectCore` to expand iteratively onto the `Piece` stack.
+#[derive(Clone, Copy)]
+enum SelectRef {
+    Cte(usize),
+    SubQuery(usize),
+    SubQueryScalarAliased(usize),
+    SubQueryScalarOffsetCheck(usize),
+}
+
+/// A piece of an expression's or nested SELECT's text.
 enum Piece {
     Text(Cow<'static, str>),
     Expr(ExprId),
+    Select(SelectRef),
+    EnterCond,
+    LeaveCond,
+    EnterUpsert,
+    LeaveUpsert,
 }
 
 /// A piece of FROM's text.
@@ -313,6 +359,12 @@ struct Writer<'a> {
     binds: Vec<(u32, Option<Value>)>,
     /// Each expression's parameter's number, 0 for one that isn't bound.
     bound: Vec<usize>,
+    /// Depth inside conditional branches (`CASE` / `COALESCE`) where a constant subexpression that
+    /// raises an error must stay un-folded so runtime short-circuiting skips dead branches.
+    cond_depth: usize,
+    /// True while lowering `ON CONFLICT DO UPDATE SET/WHERE` so target table columns qualify by
+    /// table name (`"t"."col"`) alongside `excluded."col"`.
+    in_upsert_update: bool,
 }
 
 impl Writer<'_> {
@@ -415,28 +467,82 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// A table of FROM's, under its alias where there are several.
-    fn relation(&mut self, at: usize) -> Result<(), Error> {
+    /// A table of FROM's, under its alias where there are several (or subqueries/CTEs are present).
+    fn relation_sql(&self, at: usize) -> Result<String, Error> {
         let table = self.table(at)?;
-        let name = match table.series {
-            Some(_) => SERIES.to_owned(),
-            None => self.name(table)?,
+        let name = if table.series.is_some() {
+            SERIES.to_owned()
+        } else if let Some((_, cte_idx)) = self.query.exprs.cte_refs.iter().find(|(t, _)| *t == at)
+        {
+            let cte = self
+                .query
+                .exprs
+                .ctes
+                .get(*cte_idx)
+                .ok_or_else(|| Error::internal("a CTE reference is missing"))?;
+            quoted(&cte.name)
+        } else {
+            self.name(table)?
         };
-        self.sql.push_str(&name);
-        if self.aliased {
-            self.sql.push_str(&format!(" AS {}", alias(at)));
-        }
+        Ok(if self.aliased {
+            format!("{name} AS {}", alias(at))
+        } else {
+            name
+        })
+    }
+
+    fn relation(&mut self, at: usize) -> Result<(), Error> {
+        let text = self.relation_sql(at)?;
+        self.sql.push_str(&text);
         Ok(())
     }
 
-    /// `generate_series_step_int8` (src/backend/utils/adt/int8.c) as the engine's own rows, ahead of the statement that
-    /// reads them: a NULL bound or step has none, and a step of 0 is refused as it runs. One whose next value would
-    /// pass the largest bigint is refused, as the engine's sum of integers would then be a number that isn't one.
-    fn with_series(&mut self) -> Result<(), Error> {
+    /// Emit `WITH [RECURSIVE] ...` preamble combining user non-recursive CTEs and any
+    /// `generate_series` recursive CTE.
+    fn with_preamble(&mut self) -> Result<(), Error> {
+        let has_ctes = !self.query.exprs.ctes.is_empty();
+        let has_series = self.query.tables.iter().any(|t| t.series.is_some());
+        if !has_ctes && !has_series {
+            return Ok(());
+        }
+        let series_def = self.series_cte_def()?;
+        let mut pieces: Vec<Piece> = Vec::new();
+        pieces.push(Piece::Text(
+            if series_def.is_some() {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            }
+            .into(),
+        ));
+        for (i, cte) in self.query.exprs.ctes.iter().enumerate() {
+            if i > 0 {
+                pieces.push(Piece::Text(", ".into()));
+            }
+            let cols: Vec<String> = cte.columns.iter().map(|c| quoted(&c.name)).collect();
+            pieces.push(Piece::Text(
+                format!("{}({}) AS (", quoted(&cte.name), cols.join(", ")).into(),
+            ));
+            pieces.push(Piece::Select(SelectRef::Cte(i)));
+            pieces.push(Piece::Text(")".into()));
+        }
+        if let Some(series_sql) = series_def {
+            if has_ctes {
+                pieces.push(Piece::Text(", ".into()));
+            }
+            pieces.push(Piece::Text(series_sql.into()));
+        }
+        pieces.push(Piece::Text(" ".into()));
+        self.drain_pieces(pieces)
+    }
+
+    /// `generate_series_step_int8` (src/backend/utils/adt/int8.c) CTE definition, without leading
+    /// `WITH RECURSIVE `.
+    fn series_cte_def(&mut self) -> Result<Option<String>, Error> {
         let query = self.query;
         let mut given = query.tables.iter().filter_map(|t| t.series.as_ref());
         let Some(series) = given.next() else {
-            return Ok(());
+            return Ok(None);
         };
         if given.next().is_some() {
             return Err(Error::unsupported("several generate_series"));
@@ -478,10 +584,51 @@ impl Writer<'_> {
         };
         let (first, last, by) = (bind(start), bind(stop), bind(step));
         let within = if step > 0 { "<=" } else { ">=" };
-        self.sql.push_str(&format!(
-            "WITH RECURSIVE {SERIES}(value) AS (SELECT {first} WHERE {first} {within} {last} UNION ALL SELECT value + {by} FROM {SERIES} WHERE value + {by} {within} {last}) "
-        ));
-        Ok(())
+        Ok(Some(format!(
+            "{SERIES}(value) AS (SELECT {first} WHERE {first} {within} {last} UNION ALL SELECT value + {by} FROM {SERIES} WHERE value + {by} {within} {last})"
+        )))
+    }
+
+    /// Emit `ON CONFLICT ... DO NOTHING / DO UPDATE ...` after INSERT.
+    fn on_conflict(&mut self) -> Result<(), Error> {
+        let Some(oc) = self.query.exprs.on_conflict.as_ref() else {
+            return Ok(());
+        };
+        let mut pieces = vec![Piece::Text(" ON CONFLICT".into())];
+        if !oc.arbiter_cols.is_empty() {
+            let cols: Vec<String> = oc.arbiter_cols.iter().map(|c| quoted(c)).collect();
+            pieces.push(Piece::Text(format!(" ({})", cols.join(", ")).into()));
+            if let Some(w) = oc.arbiter_where {
+                pieces.push(Piece::Text(" WHERE ".into()));
+                pieces.push(Piece::Expr(w));
+            }
+        }
+        match &oc.action {
+            OnConflictAction::Nothing => {
+                pieces.push(Piece::Text(" DO NOTHING".into()));
+            }
+            OnConflictAction::Update {
+                targets,
+                where_clause,
+            } => {
+                pieces.push(Piece::Text(" DO UPDATE SET ".into()));
+                pieces.push(Piece::EnterUpsert);
+                for (i, target) in targets.iter().enumerate() {
+                    if i > 0 {
+                        pieces.push(Piece::Text(", ".into()));
+                    }
+                    let col_name = self.column(target.attnum)?;
+                    pieces.push(Piece::Text(format!("{} = ", quoted(&col_name)).into()));
+                    pieces.push(Piece::Expr(target.expr));
+                }
+                if let Some(w) = where_clause {
+                    pieces.push(Piece::Text(" WHERE ".into()));
+                    pieces.push(Piece::Expr(*w));
+                }
+                pieces.push(Piece::LeaveUpsert);
+            }
+        }
+        self.drain_pieces(pieces)
     }
 
     fn list(
@@ -520,6 +667,12 @@ impl Writer<'_> {
             Some(_) => "value".to_owned(),
             None => column_of(Some(table), attnum)?,
         };
+        if self.query.exprs.excluded_table == Some(at) {
+            return Ok(format!("excluded.{}", quoted(&name)));
+        }
+        if self.in_upsert_update && at == 0 {
+            return Ok(format!("{}.{}", self.name(table)?, quoted(&name)));
+        }
         Ok(if self.aliased {
             format!("{}.{}", alias(at), quoted(&name))
         } else {
@@ -599,9 +752,9 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// `recompute_limits` (src/backend/executor/nodeLimit.c): a NULL is no limit.
-    fn limit_value(&self) -> Result<Option<i64>, Error> {
-        let Some(limit) = self.query.limit else {
+    /// Evaluate an optional LIMIT expression into a non-negative `i64`.
+    fn eval_limit_opt(&self, limit: Option<ExprId>) -> Result<Option<i64>, Error> {
+        let Some(limit) = limit else {
             return Ok(None);
         };
         let value = match self.value(limit)? {
@@ -619,6 +772,11 @@ impl Writer<'_> {
         Ok(Some(value))
     }
 
+    /// `recompute_limits` (src/backend/executor/nodeLimit.c): a NULL is no limit.
+    fn limit_value(&self) -> Result<Option<i64>, Error> {
+        self.eval_limit_opt(self.query.limit)
+    }
+
     /// The value of an expression with no column in it: where 19's planner computes it, its refusal is the planner's.
     fn value(&self, id: ExprId) -> Result<Option<Value>, Error> {
         let folded = self.folded.get(id.index()) == Some(&true);
@@ -628,18 +786,240 @@ impl Writer<'_> {
 
     /// An expression's text: a flat walk, whose stack is its own (CLAUDE.md section 11).
     fn expr(&mut self, root: ExprId) -> Result<(), Error> {
-        let mut pieces = vec![Piece::Expr(root)];
+        self.drain_pieces(vec![Piece::Expr(root)])
+    }
+
+    /// Expand pieces iteratively onto `self.sql` (handles nested expressions, CTEs, and SubLinks
+    /// with zero Rust call-stack recursion).
+    fn drain_pieces(&mut self, mut initial: Vec<Piece>) -> Result<(), Error> {
+        initial.reverse();
+        let mut pieces = initial;
         while let Some(piece) = pieces.pop() {
             match piece {
                 Piece::Text(text) => self.sql.push_str(&text),
+                Piece::EnterCond => self.cond_depth = self.cond_depth.saturating_add(1),
+                Piece::LeaveCond => self.cond_depth = self.cond_depth.saturating_sub(1),
+                Piece::EnterUpsert => self.in_upsert_update = true,
+                Piece::LeaveUpsert => self.in_upsert_update = false,
                 Piece::Expr(id) => {
                     let mut made = self.pieces(id)?;
+                    made.reverse();
+                    pieces.append(&mut made);
+                }
+                Piece::Select(which) => {
+                    let mut made = self.select_pieces(which)?;
                     made.reverse();
                     pieces.append(&mut made);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Build `FROM` pieces and pulled-up one-row subquery conditions for any `from` join root.
+    fn build_from_pieces(&self, from: Option<usize>) -> Result<(Vec<Piece>, Vec<ExprId>), Error> {
+        let Some(root) = from else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if self.one_row(root)? {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut out = Vec::new();
+        let mut pulled = Vec::new();
+        let mut places = vec![Place::Join(root), Place::Text(" FROM ")];
+        while let Some(place) = places.pop() {
+            match place {
+                Place::Text(text) => out.push(Piece::Text(text.into())),
+                Place::Condition(on) => {
+                    out.push(Piece::Text(" ON ".into()));
+                    out.push(Piece::Expr(on));
+                }
+                Place::Join(at) => match self.join(at)? {
+                    Join::Table(table) => out.push(Piece::Text(self.relation_sql(table)?.into())),
+                    Join::Of {
+                        left,
+                        right,
+                        outer,
+                        on,
+                    } => {
+                        let rest = match (self.one_row(left)?, self.one_row(right)?) {
+                            (true, true) => {
+                                return Err(Error::unsupported("a join of two subqueries"));
+                            }
+                            (true, false) => Some(right),
+                            (false, true) => Some(left),
+                            (false, false) => None,
+                        };
+                        if let Some(rest) = rest {
+                            if outer {
+                                return Err(Error::unsupported(
+                                    "an outer join with a subquery of expressions",
+                                ));
+                            }
+                            pulled.extend(on);
+                            places.push(Place::Join(rest));
+                            continue;
+                        }
+                        if matches!(self.join(right)?, Join::Of { .. }) {
+                            return Err(Error::unsupported("a join on the right of a join"));
+                        }
+                        places.extend(on.map(Place::Condition));
+                        places.push(Place::Join(right));
+                        places.push(Place::Text(match (outer, on) {
+                            (true, _) => " LEFT JOIN ",
+                            (false, Some(_)) => " JOIN ",
+                            (false, None) => " CROSS JOIN ",
+                        }));
+                        places.push(Place::Join(left));
+                    }
+                },
+            }
+        }
+        Ok((out, pulled))
+    }
+
+    /// Expand a `SelectCore` (for CTE or SubLink) into flat `Piece`s without recursion.
+    fn select_pieces(&mut self, which: SelectRef) -> Result<Vec<Piece>, Error> {
+        let (core, alias_first, force_limit) = match which {
+            SelectRef::Cte(idx) => {
+                let cte = self
+                    .query
+                    .exprs
+                    .ctes
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("CTE missing during lowering"))?;
+                (&cte.query, None, None)
+            }
+            SelectRef::SubQuery(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (&subq.query, None, None)
+            }
+            SelectRef::SubQueryScalarAliased(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (&subq.query, Some("_pg_s"), Some(" LIMIT 2"))
+            }
+            SelectRef::SubQueryScalarOffsetCheck(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (&subq.query, None, Some(" LIMIT 1 OFFSET 1"))
+            }
+        };
+        self.expand_select_core(core, alias_first, force_limit)
+    }
+
+    fn expand_select_core(
+        &mut self,
+        core: &SelectCore,
+        alias_first: Option<&'static str>,
+        force_limit: Option<&'static str>,
+    ) -> Result<Vec<Piece>, Error> {
+        if core.targets.iter().all(|t| t.junk) {
+            return Err(Error::unsupported("a SELECT of no columns"));
+        }
+        let mut pieces = vec![Piece::Text(
+            if core.distinct {
+                "SELECT DISTINCT "
+            } else {
+                "SELECT "
+            }
+            .into(),
+        )];
+        let mut first = true;
+        for target in core.targets.iter().filter(|t| !t.junk) {
+            if !first {
+                pieces.push(Piece::Text(", ".into()));
+            }
+            if first && let Some(alias_name) = alias_first {
+                pieces.push(Piece::Text("(".into()));
+                pieces.push(Piece::Expr(target.expr));
+                pieces.push(Piece::Text(format!(") AS {alias_name}").into()));
+            } else {
+                pieces.push(Piece::Expr(target.expr));
+            }
+            first = false;
+        }
+        let (from_pcs, mut pulled) = self.build_from_pieces(core.from)?;
+        pieces.extend(from_pcs);
+        pulled.extend(core.filter);
+        for (i, cond) in pulled.into_iter().enumerate() {
+            pieces.push(Piece::Text(if i == 0 { " WHERE " } else { " AND " }.into()));
+            pieces.push(Piece::Expr(cond));
+        }
+        for (i, &target_idx) in core.group.iter().enumerate() {
+            pieces.push(Piece::Text(if i == 0 { " GROUP BY " } else { ", " }.into()));
+            let target = core
+                .targets
+                .get(target_idx)
+                .ok_or_else(|| Error::internal("GROUP BY target missing"))?;
+            if target.junk {
+                pieces.push(Piece::Expr(target.expr));
+            } else {
+                pieces.push(Piece::Text(target_idx.saturating_add(1).to_string().into()));
+            }
+        }
+        if let Some(having) = core.having {
+            pieces.push(Piece::Text(" HAVING ".into()));
+            pieces.push(Piece::Expr(having));
+        }
+        for (i, sort) in core.sort.iter().enumerate() {
+            pieces.push(Piece::Text(if i == 0 { " ORDER BY " } else { ", " }.into()));
+            let target = core
+                .targets
+                .get(sort.target)
+                .ok_or_else(|| Error::internal("ORDER BY target missing"))?;
+            if target.junk {
+                pieces.push(Piece::Expr(target.expr));
+            } else {
+                pieces.push(Piece::Text(
+                    sort.target.saturating_add(1).to_string().into(),
+                ));
+            }
+            pieces.push(Piece::Text(
+                match (sort.descending, sort.nulls_first) {
+                    (false, false) => " ASC NULLS LAST",
+                    (false, true) => " ASC NULLS FIRST",
+                    (true, false) => " DESC NULLS LAST",
+                    (true, true) => " DESC NULLS FIRST",
+                }
+                .into(),
+            ));
+        }
+        if let Some(override_limit) = force_limit {
+            pieces.push(Piece::Text(override_limit.into()));
+        } else if let Some(limit_val) = self.eval_limit_opt(core.limit)? {
+            let lim_piece = self.bind(type_oid::INT8, Some(Value::Int8(limit_val)));
+            pieces.push(Piece::Text(" LIMIT ".into()));
+            pieces.push(lim_piece);
+        }
+        Ok(pieces)
+    }
+
+    /// Extract the `SubQuery` index encoded as `args[0] = Const(Int4(idx))` on a SubLink node.
+    fn sublink_index(&self, args: &[ExprId]) -> Result<usize, Error> {
+        let id = args
+            .first()
+            .copied()
+            .ok_or_else(|| Error::internal("SubLink missing index"))?;
+        match self.query.exprs.get(id)?.kind {
+            ExprKind::Const(Some(Value::Int4(idx))) => {
+                usize::try_from(idx).map_err(|_| Error::internal("SubLink index out of range"))
+            }
+            _ => Err(Error::internal("SubLink index is not an int4")),
+        }
     }
 
     /// One expression's pieces, in order.
@@ -650,12 +1030,26 @@ impl Writer<'_> {
             if let Some(number) = self.bound.get(id.index()).filter(|number| **number > 0) {
                 return Ok(vec![Piece::Text(format!("?{number}").into())]);
             }
-            let value = self.value(id)?;
-            let piece = self.bind(expr.type_oid, value);
-            if let Some(number) = self.bound.get_mut(id.index()) {
-                *number = self.binds.len();
+            match self.value(id) {
+                Ok(value) => {
+                    let piece = self.bind(expr.type_oid, value);
+                    if let Some(number) = self.bound.get_mut(id.index()) {
+                        *number = self.binds.len();
+                    }
+                    return Ok(vec![piece]);
+                }
+                Err(_)
+                    if self.cond_depth > 0
+                        && !matches!(
+                            expr.kind,
+                            ExprKind::Const(_) | ExprKind::Param(_) | ExprKind::CurrentTimestamp
+                        ) =>
+                {
+                    // Inside a non-constant CASE/COALESCE branch, defer failing constant
+                    // expressions to SQL execution so untaken branches short-circuit cleanly.
+                }
+                Err(error) => return Err(error),
             }
-            return Ok(vec![piece]);
         }
         let refuse = |what: &str| Err(Error::unsupported(what).at(expr.location));
         match &expr.kind {
@@ -685,6 +1079,130 @@ impl Writer<'_> {
                 ..
             } => self.scalar_array_op(function, *use_or, *left, *right, expr.location),
             ExprKind::Array { .. } => refuse("an ARRAY over a column"),
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_EXISTS_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                Ok(vec![
+                    Piece::Text("(EXISTS (".into()),
+                    Piece::Select(SelectRef::SubQuery(idx)),
+                    Piece::Text("))".into()),
+                ])
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_IN_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                let lhs = args
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| Error::internal("IN SubLink missing LHS"))?;
+                Ok(vec![
+                    Piece::Text("(".into()),
+                    Piece::Expr(lhs),
+                    Piece::Text(" IN (".into()),
+                    Piece::Select(SelectRef::SubQuery(idx)),
+                    Piece::Text("))".into()),
+                ])
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_SCALAR_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("scalar SubQuery missing"))?;
+                let provably_at_most_one = subq.query.from.is_none()
+                    || (subq.query.has_aggregates && subq.query.group.is_empty())
+                    || matches!(self.eval_limit_opt(subq.query.limit)?, Some(n) if n <= 1);
+                if provably_at_most_one {
+                    Ok(vec![
+                        Piece::Text("(".into()),
+                        Piece::Select(SelectRef::SubQuery(idx)),
+                        Piece::Text(")".into()),
+                    ])
+                } else if !subq.correlated {
+                    Ok(vec![
+                        Piece::Text(
+                            format!(
+                                "(SELECT CASE WHEN count(*) > 1 THEN {PROC_FUNCTION}2803() ELSE max(_pg_s) END FROM ("
+                            )
+                            .into(),
+                        ),
+                        Piece::Select(SelectRef::SubQueryScalarAliased(idx)),
+                        Piece::Text("))".into()),
+                    ])
+                } else {
+                    Ok(vec![
+                        Piece::Text("(CASE WHEN EXISTS (".into()),
+                        Piece::Select(SelectRef::SubQueryScalarOffsetCheck(idx)),
+                        Piece::Text(format!(") THEN {PROC_FUNCTION}2803() ELSE (").into()),
+                        Piece::Select(SelectRef::SubQuery(idx)),
+                        Piece::Text(") END)".into()),
+                    ])
+                }
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::CASE_SRC =>
+            {
+                let mut pieces = vec![Piece::Text("(CASE".into())];
+                let pairs = args.len() / 2;
+                for i in 0..pairs {
+                    let Some(&cond) = args.get(i.saturating_mul(2)) else {
+                        return Err(Error::internal("CASE condition missing"));
+                    };
+                    let Some(&res) = args.get(i.saturating_mul(2).saturating_add(1)) else {
+                        return Err(Error::internal("CASE result missing"));
+                    };
+                    pieces.push(Piece::Text(" WHEN ".into()));
+                    if i > 0 {
+                        pieces.push(Piece::EnterCond);
+                    }
+                    pieces.push(Piece::Expr(cond));
+                    if i > 0 {
+                        pieces.push(Piece::LeaveCond);
+                    }
+                    pieces.push(Piece::Text(" THEN ".into()));
+                    pieces.push(Piece::EnterCond);
+                    pieces.push(Piece::Expr(res));
+                    pieces.push(Piece::LeaveCond);
+                }
+                if let Some(&default) = args.last() {
+                    pieces.push(Piece::Text(" ELSE ".into()));
+                    pieces.push(Piece::EnterCond);
+                    pieces.push(Piece::Expr(default));
+                    pieces.push(Piece::LeaveCond);
+                }
+                pieces.push(Piece::Text(" END)".into()));
+                Ok(pieces)
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
+            {
+                if let [only] = args.as_slice() {
+                    return Ok(vec![
+                        Piece::Text("(".into()),
+                        Piece::Expr(*only),
+                        Piece::Text(")".into()),
+                    ]);
+                }
+                let mut pieces = vec![Piece::Text("COALESCE(".into())];
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        pieces.push(Piece::Text(", ".into()));
+                        pieces.push(Piece::EnterCond);
+                        pieces.push(Piece::Expr(arg));
+                        pieces.push(Piece::LeaveCond);
+                    } else {
+                        pieces.push(Piece::Expr(arg));
+                    }
+                }
+                pieces.push(Piece::Text(")".into()));
+                Ok(pieces)
+            }
             ExprKind::Op { function, args, .. } | ExprKind::Func { function, args, .. } => {
                 match (args.as_slice(), comparison(function.src)) {
                     ([left, right], Some(op)) if self.plain(*left) && self.plain(*right) => {
@@ -882,7 +1400,7 @@ impl Writer<'_> {
         })
     }
 
-    fn call(&self, function: &'static Proc, args: &[ExprId]) -> Result<Vec<Piece>, Error> {
+    fn call(&mut self, function: &'static Proc, args: &[ExprId]) -> Result<Vec<Piece>, Error> {
         let mut name = format!("{PROC_FUNCTION}{}", function.oid);
         if function.args.iter().any(|t| coerce::is_polymorphic(*t)) {
             for arg in args {
@@ -891,14 +1409,33 @@ impl Writer<'_> {
             }
         }
         name.push('(');
+        let pad_bpchar = matches!(function.oid, 1631 | 1632 | 1660 | 1661);
         let mut pieces = vec![Piece::Text(name.into())];
-        let mut first = true;
-        for arg in args {
-            if !first {
+        for (i, &arg) in args.iter().enumerate() {
+            if i > 0 {
                 pieces.push(Piece::Text(", ".into()));
             }
-            first = false;
-            pieces.push(Piece::Expr(*arg));
+            if i == 0 && pad_bpchar {
+                let arg_expr = self.query.exprs.get(arg)?;
+                if arg_expr.type_oid == type_oid::BPCHAR
+                    && arg_expr.typmod >= 4
+                    && self.constant.get(arg.index()) != Some(&true)
+                {
+                    // Restore PG 19 char(n) right-padding stripped by engine storage before LIKE.
+                    let typmod_piece =
+                        self.bind(type_oid::INT4, Some(Value::Int4(arg_expr.typmod)));
+                    let explicit_piece = self.bind(type_oid::BOOL, Some(Value::Bool(true)));
+                    pieces.push(Piece::Text(format!("{PROC_FUNCTION}668(").into()));
+                    pieces.push(Piece::Expr(arg));
+                    pieces.push(Piece::Text(", ".into()));
+                    pieces.push(typmod_piece);
+                    pieces.push(Piece::Text(", ".into()));
+                    pieces.push(explicit_piece);
+                    pieces.push(Piece::Text(")".into()));
+                    continue;
+                }
+            }
+            pieces.push(Piece::Expr(arg));
         }
         pieces.push(Piece::Text(")".into()));
         Ok(pieces)
@@ -933,23 +1470,28 @@ fn joined(args: &[ExprId], operator: &'static str) -> Vec<Piece> {
     pieces
 }
 
+/// Whether a PG function's `prosrc` is lowered to a direct engine comparison operator.
+pub(crate) fn is_engine_comparison(src: &str) -> bool {
+    comparison(src).is_some()
+}
+
 /// The engine's operator of a comparison whose arguments are stored as it compares them: the integers,
 /// the text types (a `bpchar`'s trailing spaces stripped, as it is stored and bound), timestamps and OIDs. A
 /// text type's is its bytes', as the C and builtin C.UTF-8 collations have it (section 5).
 fn comparison(src: &str) -> Option<&'static str> {
     Some(match src {
-        "int4eq" | "int8eq" | "int48eq" | "int84eq" | "texteq" | "bpchareq" | "timestamp_eq"
-        | "oideq" | "nameeq" | "nameeqtext" | "texteqname" => " = ",
-        "int4ne" | "int8ne" | "int48ne" | "int84ne" | "textne" | "bpcharne" | "timestamp_ne"
-        | "oidne" | "namene" | "namenetext" | "textnename" => " <> ",
-        "int4lt" | "int8lt" | "int48lt" | "int84lt" | "text_lt" | "bpcharlt" | "timestamp_lt"
-        | "oidlt" | "namelt" | "namelttext" | "textltname" => " < ",
-        "int4le" | "int8le" | "int48le" | "int84le" | "text_le" | "bpcharle" | "timestamp_le"
-        | "oidle" | "namele" | "nameletext" | "textlename" => " <= ",
-        "int4gt" | "int8gt" | "int48gt" | "int84gt" | "text_gt" | "bpchargt" | "timestamp_gt"
-        | "oidgt" | "namegt" | "namegttext" | "textgtname" => " > ",
-        "int4ge" | "int8ge" | "int48ge" | "int84ge" | "text_ge" | "bpcharge" | "timestamp_ge"
-        | "oidge" | "namege" | "namegetext" | "textgename" => " >= ",
+        "booleq" | "int4eq" | "int8eq" | "int48eq" | "int84eq" | "texteq" | "bpchareq"
+        | "timestamp_eq" | "oideq" | "nameeq" | "nameeqtext" | "texteqname" => " = ",
+        "boolne" | "int4ne" | "int8ne" | "int48ne" | "int84ne" | "textne" | "bpcharne"
+        | "timestamp_ne" | "oidne" | "namene" | "namenetext" | "textnename" => " <> ",
+        "boollt" | "int4lt" | "int8lt" | "int48lt" | "int84lt" | "text_lt" | "bpcharlt"
+        | "timestamp_lt" | "oidlt" | "namelt" | "namelttext" | "textltname" => " < ",
+        "boolle" | "int4le" | "int8le" | "int48le" | "int84le" | "text_le" | "bpcharle"
+        | "timestamp_le" | "oidle" | "namele" | "nameletext" | "textlename" => " <= ",
+        "boolgt" | "int4gt" | "int8gt" | "int48gt" | "int84gt" | "text_gt" | "bpchargt"
+        | "timestamp_gt" | "oidgt" | "namegt" | "namegttext" | "textgtname" => " > ",
+        "boolge" | "int4ge" | "int8ge" | "int48ge" | "int84ge" | "text_ge" | "bpcharge"
+        | "timestamp_ge" | "oidge" | "namege" | "namegetext" | "textgename" => " >= ",
         _ => return None,
     })
 }
@@ -965,6 +1507,7 @@ enum Key {
 /// bytes and a `bpchar` by those before its trailing spaces.
 fn key(type_oid: u32, value: &Value) -> Result<Key, Error> {
     Ok(match value {
+        Value::Bool(b) => Key::Integer(i64::from(*b)),
         Value::Int4(i) => Key::Integer(i64::from(*i)),
         Value::Int8(i) | Value::Timestamp(i) => Key::Integer(*i),
         Value::Oid(o) => Key::Integer(i64::from(*o)),
@@ -1004,6 +1547,7 @@ mod tests {
     impl Relations for Accounts {
         fn namespace(&self, name: &str) -> Option<u32> {
             match name {
+                "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
                 "public" => Some(2200),
                 _ => None,
             }
@@ -1535,6 +2079,228 @@ mod tests {
                 assert!(agg.sql.starts_with("SELECT count(DISTINCT pg_proc_177("));
                 let refused = bound(&nested, &[]).map(|_| ()).map_err(|e| e.sqlstate);
                 assert_eq!(refused, Err(sqlstate::FEATURE_NOT_SUPPORTED));
+            })
+            .unwrap()
+            .join();
+        assert!(done.is_ok());
+    }
+
+    /// W4-B4a2: SELECT */t.*, DISTINCT, HAVING, CASE, COALESCE, BETWEEN, LIKE/ILIKE/ESCAPE,
+    /// IN (list), non-recursive WITH CTEs, EXISTS/IN/scalar SubLinks, multi-column UPDATE,
+    /// multi-row INSERT, ON CONFLICT DO NOTHING/UPDATE, and parameterized FOR UPDATE lower cleanly
+    /// and enforce PG 19 SQLSTATEs.
+    #[test]
+    fn t_pg_9_2_olap2_lowering_and_sqlstates() {
+        let star = lowered("SELECT * FROM pgbench_accounts").unwrap();
+        assert_eq!(
+            star.sql,
+            "SELECT \"aid\", \"abalance\" FROM \"pgbench_accounts\""
+        );
+        let qstar = lowered("SELECT a.* FROM pgbench_accounts AS a").unwrap();
+        assert_eq!(
+            qstar.sql,
+            "SELECT \"aid\", \"abalance\" FROM \"pgbench_accounts\""
+        );
+        let dist =
+            lowered("SELECT DISTINCT abalance FROM pgbench_accounts ORDER BY abalance").unwrap();
+        assert_eq!(
+            dist.sql,
+            "SELECT DISTINCT \"abalance\" FROM \"pgbench_accounts\" ORDER BY 1 ASC NULLS LAST"
+        );
+        let hav = lowered(
+            "SELECT abalance, count(*) FROM pgbench_accounts GROUP BY abalance HAVING count(*) > 1",
+        )
+        .unwrap();
+        assert!(hav.sql.contains("GROUP BY 1 HAVING "));
+        assert!(hav.sql.contains("count(*)"));
+
+        // CASE & COALESCE short-circuit constant folding and column lowering.
+        let case_sc = lowered("SELECT CASE WHEN true THEN 1 ELSE 1 / 0 END").unwrap();
+        assert_eq!(case_sc.binds, [(type_oid::INT4, Some(Value::Int4(1)))]);
+        let coal_sc = lowered("SELECT COALESCE(42, 1 / 0)").unwrap();
+        assert_eq!(coal_sc.binds, [(type_oid::INT4, Some(Value::Int4(42)))]);
+        let case_col =
+            lowered("SELECT CASE WHEN aid = 1 THEN 10 ELSE 1 / 0 END FROM pgbench_accounts")
+                .unwrap();
+        assert!(
+            case_col
+                .sql
+                .contains("CASE WHEN (\"aid\" = ?1) THEN ?2 ELSE pg_proc_154(")
+        );
+
+        // BETWEEN / LIKE / ILIKE / IN (list).
+        let bet = lowered(
+            "SELECT aid FROM pgbench_accounts WHERE aid BETWEEN 1 AND 10 AND abalance NOT BETWEEN SYMMETRIC 5 AND 2",
+        )
+        .unwrap();
+        assert!(bet.sql.contains("(\"aid\" >= ?1) AND (\"aid\" <= ?2)"));
+        let like =
+            lowered("SELECT vc FROM notes WHERE vc LIKE 'a!%b' ESCAPE '!' AND vc NOT ILIKE 'Z%'")
+                .unwrap();
+        assert!(like.sql.contains("pg_proc_850("));
+        assert!(like.sql.contains("pg_proc_1634("));
+        let in_list = lowered("SELECT aid FROM pgbench_accounts WHERE aid IN (1, 2, 3)").unwrap();
+        assert_eq!(
+            in_list.sql,
+            "SELECT \"aid\" FROM \"pgbench_accounts\" WHERE (\"aid\" IN (?1, ?2, ?3))"
+        );
+
+        // Non-recursive WITH CTEs & SubLinks.
+        let cte = lowered(
+            "WITH a(x) AS (SELECT aid FROM pgbench_accounts), b AS (SELECT x FROM a) SELECT x FROM b",
+        )
+        .unwrap();
+        assert!(cte.sql.starts_with(
+            "WITH \"a\"(\"x\") AS (SELECT t0.\"aid\" FROM \"pgbench_accounts\" AS t0), \"b\"(\"x\") AS (SELECT t1.\"x\" FROM \"a\" AS t1) SELECT t2.\"x\" FROM \"b\" AS t2"
+        ));
+        let sub = lowered(
+            "SELECT aid, (SELECT count(*) FROM notes), (SELECT abalance FROM pgbench_accounts) FROM pgbench_accounts WHERE EXISTS (SELECT 1 FROM notes) AND aid IN (SELECT id FROM notes)",
+        )
+        .unwrap();
+        assert!(sub.sql.contains("pg_proc_2803()"));
+        assert!(sub.sql.contains("EXISTS (SELECT ?"));
+        assert!(sub.sql.contains(" IN (SELECT "));
+
+        // Multi-col UPDATE, multi-row INSERT, ON CONFLICT DO NOTHING / DO UPDATE.
+        let upd =
+            lowered("UPDATE pgbench_accounts SET aid = 1, abalance = abalance + 2 WHERE aid = 3")
+                .unwrap();
+        assert!(
+            upd.sql
+                .contains("SET \"aid\" = ?1, \"abalance\" = pg_proc_177(\"abalance\", ?2)")
+        );
+        let ins = lowered("INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 10), (2, 20)")
+            .unwrap();
+        assert_eq!(
+            ins.sql,
+            "INSERT INTO \"pgbench_accounts\" (\"aid\", \"abalance\") VALUES (?1, ?2), (?3, ?4)"
+        );
+        let upsert = lowered(
+            "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 5) ON CONFLICT (aid) DO UPDATE SET abalance = pgbench_accounts.abalance + excluded.abalance WHERE pgbench_accounts.abalance > 0",
+        )
+        .unwrap();
+        assert!(upsert.sql.contains(
+            "ON CONFLICT (\"aid\") DO UPDATE SET \"abalance\" = pg_proc_177(\"pgbench_accounts\".\"abalance\", excluded.\"abalance\") WHERE (\"pgbench_accounts\".\"abalance\" > ?3)"
+        ));
+
+        // Parameterized SELECT ... FOR UPDATE analyzes and lowers cleanly in pg-analysis.
+        let zone = crate::tz::time_zone("UTC").unwrap();
+        let path = SearchPath::new(&["public"], "postgres", None, |name| {
+            Accounts.namespace(name)
+        });
+        let session = Session {
+            path: &path,
+            relations: &Accounts,
+            time_zone: &zone,
+            now: Some(7),
+        };
+        let (tree, statements) =
+            gram::parse(b"SELECT abalance FROM pgbench_accounts WHERE aid = $1 FOR UPDATE")
+                .unwrap();
+        let lock_query = analyze(&tree, statements[0], &session, &[]).unwrap();
+        let lock_q = lower(&lock_query, &session, &[Some(Value::Int4(7))]).unwrap();
+        assert!(lock_q.lock.is_some());
+
+        // Exact PG 19 error SQLSTATEs.
+        for (sql, expected) in [
+            ("SELECT *", sqlstate::SYNTAX_ERROR),
+            (
+                "SELECT DISTINCT abalance FROM pgbench_accounts ORDER BY aid",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "SELECT DISTINCT ON (abalance) abalance FROM pgbench_accounts",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT aid FROM pgbench_accounts HAVING count(*) > 0",
+                sqlstate::GROUPING_ERROR,
+            ),
+            (
+                "SELECT CASE WHEN true THEN 1 ELSE true END",
+                sqlstate::DATATYPE_MISMATCH,
+            ),
+            ("SELECT COALESCE(1, true)", sqlstate::DATATYPE_MISMATCH),
+            (
+                "SELECT 'a' LIKE 'a' ESCAPE '!!'",
+                sqlstate::INVALID_ESCAPE_SEQUENCE,
+            ),
+            (
+                "WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c",
+                sqlstate::DUPLICATE_ALIAS,
+            ),
+            (
+                "WITH c(a, b) AS (SELECT 1) SELECT * FROM c",
+                sqlstate::INVALID_COLUMN_REFERENCE,
+            ),
+            (
+                "WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+            ),
+            (
+                "SELECT (SELECT aid, abalance FROM pgbench_accounts LIMIT 1)",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "SELECT 1 IN (SELECT aid, abalance FROM pgbench_accounts)",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "UPDATE pgbench_accounts SET abalance = 1, abalance = 2",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 2), (3, 4, 5)",
+                sqlstate::SYNTAX_ERROR,
+            ),
+            (
+                "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 2) ON CONFLICT (aid) DO UPDATE SET abalance = abalance + 1",
+                sqlstate::AMBIGUOUS_COLUMN,
+            ),
+            (
+                "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 2) ON CONFLICT ON CONSTRAINT nope DO NOTHING",
+                sqlstate::UNDEFINED_OBJECT,
+            ),
+        ] {
+            let err = lowered(sql).unwrap_err();
+            assert_eq!(err.sqlstate, expected, "{sql}: {}", err.message);
+        }
+    }
+
+    /// Deeply nested CASE, COALESCE, and scalar SubLinks take O(1) Rust call stack (CLAUDE.md §11).
+    #[test]
+    fn t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack() {
+        let mut case_sql = String::from("aid");
+        for _ in 0..200 {
+            case_sql = format!("CASE WHEN aid > 0 THEN {case_sql} ELSE 0 END");
+        }
+        let case_query = format!("SELECT {case_sql} FROM pgbench_accounts");
+
+        let mut coal_sql = String::from("aid");
+        for _ in 0..200 {
+            coal_sql = format!("COALESCE(NULL, {coal_sql})");
+        }
+        let coal_query = format!("SELECT {coal_sql} FROM pgbench_accounts");
+
+        let mut sub_sql = String::from("1");
+        for _ in 0..80 {
+            sub_sql = format!("(SELECT {sub_sql})");
+        }
+        let sub_query = format!("SELECT {sub_sql}");
+
+        let done = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let c = lowered(&case_query).unwrap();
+                assert!(c.sql.starts_with("SELECT (CASE WHEN "));
+                let k = lowered(&coal_query).unwrap();
+                assert!(k.sql.starts_with("SELECT COALESCE("));
+                let s = lowered(&sub_query).unwrap();
+                assert!(s.sql.starts_with("SELECT (SELECT "));
             })
             .unwrap()
             .join();

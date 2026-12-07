@@ -724,3 +724,313 @@ fn analyze_and_vacuum_analyze_write_the_engines_statistics() {
     let missing = simple(&mut session, "ANALYZE nope");
     assert_eq!(sqlstates(&missing), ["42P01"]);
 }
+
+/// W4-B4a2 E2E PG wire parity: SELECT */t.*, DISTINCT, HAVING, CASE, COALESCE, BETWEEN,
+/// LIKE/ILIKE/ESCAPE, IN (list), NULL/IS NULL/IS DISTINCT FROM, BOOL & VARCHAR(n) text+binary,
+/// WITH non-recursive CTEs, EXISTS/IN/scalar SubLinks (including exact 21000 cardinality error),
+/// CREATE [UNIQUE] INDEX [IF NOT EXISTS], ALTER TABLE ADD PRIMARY KEY on nullable column,
+/// multi-col UPDATE, multi-row INSERT, and INSERT ... ON CONFLICT DO NOTHING / DO UPDATE.
+#[test]
+fn olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_conn, mut session) = open(&dir);
+    let s = |v: &str| Some(v.to_owned());
+
+    // 1. BOOL, VARCHAR(n), CHAR(n) DDL + multi-row INSERT (omitted & explicit column lists) +
+    //    VARCHAR(4) trailing space trim & 22001 overflow + ALTER TABLE ADD PRIMARY KEY on nullable col.
+    ok(
+        &mut session,
+        "CREATE TABLE items (id integer, grp integer, name text, code char(4), tag varchar(4), active boolean)",
+    );
+    ok(
+        &mut session,
+        "INSERT INTO items VALUES \
+         (1, 10, 'Alpha', 'ab', 'xy  ', true), \
+         (2, 10, 'beta', 'cd  ', 'zw', false), \
+         (3, 20, 'ALPHA', 'ef', NULL, NULL), \
+         (4, 20, 'a%b_c', 'gh', 'ok', true)",
+    );
+    // VARCHAR(4) overflow with non-space refuses 22001.
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, tag) VALUES (99, 'abcde')"
+        )),
+        ["22001"]
+    );
+    // ALTER TABLE ADD PRIMARY KEY on nullable column with non-NULL rows adds NOT NULL + unique index.
+    ok(&mut session, "ALTER TABLE items ADD PRIMARY KEY (id)");
+    // Subsequent NULL insert into PK column refuses 23502; duplicate refuses 23505.
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, grp) VALUES (NULL, 1)"
+        )),
+        ["23502"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, grp) VALUES (1, 1)"
+        )),
+        ["23505"]
+    );
+    // Nullable column containing NULL refuses ALTER TABLE ADD PRIMARY KEY with 23502.
+    ok(
+        &mut session,
+        "CREATE TABLE has_nulls (k integer, v integer); INSERT INTO has_nulls VALUES (1, 10), (NULL, 20)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "ALTER TABLE has_nulls ADD PRIMARY KEY (k)"
+        )),
+        ["23502"]
+    );
+
+    // Binary & text round-trip for BOOL and VARCHAR(4).
+    let bin_bt = extended(
+        &mut session,
+        "SELECT active, tag FROM items WHERE id = $1",
+        &[INT4],
+        &[Param::Binary(Some(1i32.to_be_bytes().to_vec()))],
+        1,
+    );
+    assert_eq!(
+        data_rows(&bin_bt),
+        [vec![Some(vec![1u8]), Some(b"xy".to_vec())]]
+    );
+
+    // 2. SELECT * / t.*, DISTINCT, HAVING.
+    let star = ok(&mut session, "SELECT i.* FROM items AS i WHERE i.id = 1");
+    assert_eq!(
+        text_rows(&star),
+        [vec![
+            s("1"),
+            s("10"),
+            s("Alpha"),
+            s("ab  "),
+            s("xy"),
+            s("t")
+        ]]
+    );
+    let distinct = ok(&mut session, "SELECT DISTINCT grp FROM items ORDER BY grp");
+    assert_eq!(text_rows(&distinct), [vec![s("10")], vec![s("20")]]);
+    let having = ok(
+        &mut session,
+        "SELECT grp, count(*), sum(id) FROM items GROUP BY grp HAVING sum(id) > 3 ORDER BY grp",
+    );
+    assert_eq!(text_rows(&having), [vec![s("20"), s("2"), s("7")]]);
+
+    // 3. CASE (searched & simple + short-circuit), COALESCE (1-arg, multi-arg, short-circuit),
+    //    BETWEEN / NOT BETWEEN / SYMMETRIC, LIKE / ILIKE / ESCAPE (incl. bpchar padded LIKE),
+    //    IN / NOT IN (3VL NULLs), IS NULL / IS DISTINCT FROM / NULLIF.
+    let exprs_out = ok(
+        &mut session,
+        "SELECT \
+         CASE WHEN id = 1 THEN 'one' WHEN id = 2 THEN 'two' ELSE 'other' END, \
+         CASE grp WHEN 10 THEN 100 ELSE 200 END, \
+         CASE WHEN id > 0 THEN id ELSE 1 / 0 END, \
+         COALESCE(tag, 'none'), \
+         COALESCE(id) \
+         FROM items WHERE id IN (1, 3) ORDER BY id",
+    );
+    assert_eq!(
+        text_rows(&exprs_out),
+        [
+            vec![s("one"), s("100"), s("1"), s("xy"), s("1")],
+            vec![s("other"), s("200"), s("3"), s("none"), s("3")],
+        ]
+    );
+    let preds = ok(
+        &mut session,
+        "SELECT \
+         5 BETWEEN 1 AND 10, \
+         5 BETWEEN SYMMETRIC 10 AND 1, \
+         5 NOT BETWEEN SYMMETRIC 10 AND 1, \
+         1 IN (1, NULL), \
+         2 IN (1, NULL), \
+         1 NOT IN (2, NULL), \
+         1 NOT IN (1, NULL), \
+         NULL IS NULL, \
+         1 IS DISTINCT FROM NULL, \
+         NULLIF(5, 5)",
+    );
+    assert_eq!(
+        text_rows(&preds),
+        [vec![
+            s("t"),
+            s("t"),
+            s("f"),
+            s("t"),
+            None,
+            None,
+            s("f"),
+            s("t"),
+            s("t"),
+            None,
+        ]]
+    );
+    let likes = ok(
+        &mut session,
+        "SELECT id FROM items WHERE name ILIKE 'alpha' ORDER BY id",
+    );
+    assert_eq!(text_rows(&likes), [vec![s("1")], vec![s("3")]]);
+    let esc = ok(
+        &mut session,
+        "SELECT id FROM items WHERE name LIKE 'a!%b!_c' ESCAPE '!'",
+    );
+    assert_eq!(text_rows(&esc), [vec![s("4")]]);
+    let bp_like = ok(
+        &mut session,
+        "SELECT code LIKE 'ab', code LIKE 'ab  ', code LIKE 'ab%' FROM items WHERE id = 1",
+    );
+    assert_eq!(text_rows(&bp_like), [vec![s("f"), s("t"), s("t")]]);
+
+    // 4. Non-recursive WITH CTEs (column aliases & chaining).
+    let cte = ok(
+        &mut session,
+        "WITH g(group_id, total) AS (SELECT grp, sum(id) FROM items GROUP BY grp), \
+         big AS (SELECT group_id, total FROM g WHERE total > 3) \
+         SELECT * FROM big ORDER BY group_id",
+    );
+    assert_eq!(text_rows(&cte), [vec![s("20"), s("7")]]);
+
+    // 5. SubLink: EXISTS (correlated), IN / NOT IN (subquery), scalar (0, 1, and >1 -> 21000).
+    let sub_ok = ok(
+        &mut session,
+        "SELECT id, (SELECT count(*) FROM items AS inner_i WHERE inner_i.grp = outer_i.grp) \
+         FROM items AS outer_i \
+         WHERE EXISTS (SELECT 1 FROM items AS e WHERE e.grp = outer_i.grp AND e.active = true) \
+         AND id IN (SELECT id FROM items WHERE grp = 10) \
+         ORDER BY id",
+    );
+    assert_eq!(
+        text_rows(&sub_ok),
+        [vec![s("1"), s("2")], vec![s("2"), s("2")]]
+    );
+    let scalar_01 = ok(
+        &mut session,
+        "SELECT (SELECT name FROM items WHERE id = 999), (SELECT name FROM items WHERE id = 1)",
+    );
+    assert_eq!(text_rows(&scalar_01), [vec![None, s("Alpha")]]);
+    // Uncorrelated scalar subquery returning >1 row -> exact PG 19 SQLSTATE 21000!
+    assert_eq!(
+        sqlstates(&simple(&mut session, "SELECT (SELECT id FROM items)")),
+        ["21000"]
+    );
+    // Correlated scalar subquery returning >1 row -> exact PG 19 SQLSTATE 21000!
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT id, (SELECT inner_i.id FROM items AS inner_i WHERE inner_i.grp = outer_i.grp) FROM items AS outer_i"
+        )),
+        ["21000"]
+    );
+
+    // 6. CREATE [UNIQUE] INDEX [IF NOT EXISTS] + duplicate 42P07 + missing col 42703.
+    let cidx = ok(
+        &mut session,
+        "CREATE INDEX idx_items_grp ON items(grp DESC)",
+    );
+    assert_eq!(command_tags(&cidx), ["CREATE INDEX"]);
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX idx_items_grp ON items(grp)"
+        )),
+        ["42P07"]
+    );
+    let cidx_ine = ok(
+        &mut session,
+        "CREATE INDEX IF NOT EXISTS idx_items_grp ON items(grp)",
+    );
+    assert_eq!(command_tags(&cidx_ine), ["CREATE INDEX"]);
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "CREATE INDEX idx_bad ON items(nosuch)"
+        )),
+        ["42703"]
+    );
+    ok(
+        &mut session,
+        "CREATE UNIQUE INDEX idx_items_name ON items(name)",
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "INSERT INTO items (id, name) VALUES (9, 'Alpha')"
+        )),
+        ["23505"]
+    );
+
+    // 7. Multi-column UPDATE + INSERT ... ON CONFLICT DO NOTHING / DO UPDATE (column & ON CONSTRAINT).
+    let upd = ok(
+        &mut session,
+        "UPDATE items SET grp = grp + 1, active = false WHERE id = 1",
+    );
+    assert_eq!(command_tags(&upd), ["UPDATE 1"]);
+    let after_upd = ok(&mut session, "SELECT grp, active FROM items WHERE id = 1");
+    assert_eq!(text_rows(&after_upd), [vec![s("11"), s("f")]]);
+
+    let dn = ok(
+        &mut session,
+        "INSERT INTO items (id, grp, name) VALUES (1, 99, 'dup') ON CONFLICT ON CONSTRAINT items_pkey DO NOTHING",
+    );
+    assert_eq!(command_tags(&dn), ["INSERT 0 0"]);
+    let du = ok(
+        &mut session,
+        "INSERT INTO items (id, grp, name) VALUES (1, 5, 'Alpha') ON CONFLICT (id) DO UPDATE SET grp = items.grp + excluded.grp, active = true WHERE items.grp < 20",
+    );
+    assert_eq!(command_tags(&du), ["INSERT 0 1"]);
+    let after_du = ok(&mut session, "SELECT grp, active FROM items WHERE id = 1");
+    assert_eq!(text_rows(&after_du), [vec![s("16"), s("t")]]);
+
+    // 8. Exact PG 19 error SQLSTATEs and honest fail-closed 0A000 boundaries.
+    for (sql, expected) in [
+        ("SELECT *", "42601"),
+        ("SELECT DISTINCT grp FROM items ORDER BY id", "42P10"),
+        ("SELECT DISTINCT ON (grp) grp FROM items", "0A000"),
+        ("SELECT grp FROM items HAVING count(*) > 0", "42803"),
+        ("SELECT CASE WHEN true THEN 1 ELSE true END", "42804"),
+        ("SELECT COALESCE(1, true)", "42804"),
+        ("SELECT 'a' LIKE 'a' ESCAPE '!!'", "22025"),
+        (
+            "WITH c AS (SELECT 1), c AS (SELECT 2) SELECT * FROM c",
+            "42712",
+        ),
+        ("WITH c(a, b) AS (SELECT 1) SELECT * FROM c", "42P10"),
+        ("WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c", "0A000"),
+        ("SELECT (SELECT id, grp FROM items LIMIT 1)", "42601"),
+        ("SELECT 1 IN (SELECT id, grp FROM items)", "42601"),
+        ("UPDATE items SET grp = 1, grp = 2 WHERE id = 1", "42601"),
+        (
+            "INSERT INTO items (id, grp) VALUES (50, 1), (51, 2, 3)",
+            "42601",
+        ),
+        (
+            "INSERT INTO items (id, grp) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET grp = grp + 1",
+            "42702",
+        ),
+        (
+            "INSERT INTO items (id, grp) VALUES (1, 2) ON CONFLICT ON CONSTRAINT nope DO NOTHING",
+            "42704",
+        ),
+        ("CREATE TABLE flt (x float8)", "0A000"),
+        ("CREATE TABLE num (x numeric(10, 2))", "0A000"),
+        ("CREATE TABLE dt (x date)", "0A000"),
+        ("DELETE FROM items WHERE id = 1 RETURNING id", "0A000"),
+    ] {
+        assert_eq!(sqlstates(&simple(&mut session, sql)), [expected], "{sql}");
+    }
+    // Extended Bind of SELECT ... FOR UPDATE remains explicitly refused 0A000 by portal.rs.
+    let resp = extended(
+        &mut session,
+        "SELECT id FROM items WHERE id = $1 FOR UPDATE",
+        &[INT4],
+        &[Param::Binary(Some(1i32.to_be_bytes().to_vec()))],
+        0,
+    );
+    assert_eq!(sqlstates(&resp), ["0A000"]);
+}
