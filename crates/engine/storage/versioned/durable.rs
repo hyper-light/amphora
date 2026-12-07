@@ -2719,8 +2719,10 @@ impl Database {
         self.register_escrow_column_if(d, tree, key, col_idx, domain, || true)
     }
 
-    /// Like [`Database::register_escrow_column`], evaluating `allow` atomically under
-    /// `EscrowState::keys.write()` before claiming a slot or publishing the row.
+    /// Like [`Database::register_escrow_column`], gating registration on `allow`: an already
+    /// registered column checks `allow` under `self.gate.write()` (publishing nothing new), while
+    /// a new registration evaluates `allow` atomically under `EscrowState::keys.write()` before
+    /// claiming a slot or publishing the row.
     pub(crate) fn register_escrow_column_if(
         &self,
         d: &mut Descender,

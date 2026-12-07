@@ -8899,7 +8899,7 @@ impl VTree {
                             Writer::Open(_) => return Err(LimboError::WriteWriteConflict),
                             Writer::Committed(w_ts) => (
                                 if w_ts <= lwm { 0 } else { w_ts },
-                                page::unstamped(w).then_some(w),
+                                if page::unstamped(w) { Some(w) } else { None },
                             ),
                             Writer::Aborted => return Ok((Change::Keep, ())),
                         }
@@ -11596,6 +11596,14 @@ fn not_escrowed(tree: u64, col_idx: u16) -> LimboError {
 
 fn escrow_not_enabled() -> LimboError {
     LimboError::InvalidArgument("versioned storage: escrow table is not enabled".into())
+}
+
+/// Outcome of [`Versioned::try_escrow_add`]: either the delta was reserved on an active escrow
+/// slot, or the target row/column is not currently registered (e.g., concurrently quiesced).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowAddOutcome {
+    Applied,
+    NotRegistered,
 }
 
 /// A database's versioned trees, their pool, their clock, and how its commits are validated.
@@ -17092,51 +17100,50 @@ impl Versioned {
             .and_then(|active| column_slot(&active.columns, col_idx))
     }
 
-    /// Reserves `delta` (with its bounds, [`EscrowSlot::reserve`]) on the registered escrow
-    /// column `col_idx` of row `(tree, key)` for `txn`, taking no row lock. Refused with the
-    /// slot's typed refusal (a bound's [`LimboError::Constraint`], the column type's
-    /// [`LimboError::IntegerOverflow`]), with [`LimboError::WriteWriteConflict`] while the row is
-    /// being quiesced, with [`LimboError::InvalidArgument`] for a column not registered, and with
-    /// [`LimboError::MemoryBudget`] when the budget cannot hold the history entry its commit
-    /// keeps; a refusal leaves `txn` as it was. The reservation commits at `txn`'s commit
-    /// timestamp, under the clock's publish lock, logged as one [`Op::EscrowAdd`]; `txn`'s abort,
-    /// a rollback to a [`Savepoint`] taken before it, or its drop gives its headroom back.
-    pub fn escrow_add(
+    /// Like [`Versioned::escrow_add`], returning [`EscrowAddOutcome::NotRegistered`] instead of
+    /// [`LimboError::InvalidArgument`] when `(tree, key, col_idx)` is not currently registered
+    /// (for instance after a concurrent quiesce between registration check and add). Other
+    /// invalid-argument errors (escrow disabled, or a transaction holding escrow reservations of
+    /// another store) still return `Err(LimboError::InvalidArgument(_))`.
+    pub fn try_escrow_add(
         &self,
         txn: &mut Txn,
         tree: u64,
         key: &[u8],
         col_idx: u16,
         delta: EscrowDelta,
-    ) -> Result<()> {
+    ) -> Result<EscrowAddOutcome> {
         txn.check_budget(&self.clock.budget)?;
         let state = self.escrow.get().ok_or_else(escrow_not_enabled)?;
         let op_len = redo::escrow_add_encoded_len(key.len())?;
-        match txn.escrow_state.as_ref() {
-            Some(held) if Arc::ptr_eq(held, state) => {}
+        let needs_state = match txn.escrow_state.as_ref() {
+            Some(held) if Arc::ptr_eq(held, state) => false,
             Some(_) if txn.holds_escrow() => {
                 return Err(LimboError::InvalidArgument(
                     "versioned storage: a transaction's escrow reservations are of another store"
                         .into(),
                 ));
             }
-            _ => txn.escrow_state = Some(Arc::clone(state)),
-        }
+            _ => true,
+        };
         let budget = self.clock.budget.credit_budget();
         // Hold `state.keys.read()` across `slot.reserve_held` so a concurrent `quiesce_escrow_*`
         // (which takes `state.keys.write()`) either sees `holds_reservations() == true` or marks
         // `quiescing = true` before this lookup — zero reservation/quiesce race.
         let (slot_id, slot, held, prev_cap) = {
             let by_tree = state.keys.read();
-            let active = by_tree
+            let Some(active) = by_tree
                 .get(&tree)
                 .and_then(|escrowed| escrowed.rows.get(key))
-                .ok_or_else(|| not_escrowed(tree, col_idx))?;
+            else {
+                return Ok(EscrowAddOutcome::NotRegistered);
+            };
             if active.quiescing {
                 return Err(LimboError::WriteWriteConflict);
             }
-            let slot_id =
-                column_slot(&active.columns, col_idx).ok_or_else(|| not_escrowed(tree, col_idx))?;
+            let Some(slot_id) = column_slot(&active.columns, col_idx) else {
+                return Ok(EscrowAddOutcome::NotRegistered);
+            };
             let slot = state.table.slot(slot_id)?;
             let (held, prev_cap) = slot.reserve_held(delta, budget, &state.history_bytes)?;
             (slot_id, slot, held, prev_cap)
@@ -17168,42 +17175,70 @@ impl Versioned {
             }
             return Err(e);
         }
+        if needs_state {
+            txn.escrow_state = Some(Arc::clone(state));
+        }
         txn.escrow.push(EscrowEntry {
             slot: slot_id,
             delta: held,
         });
         txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
-        Ok(())
+        Ok(EscrowAddOutcome::Applied)
     }
 
-    /// The value `txn` reads in escrow column `col_idx` of row `(tree, key)`: the committed value
-    /// its snapshot holds ([`EscrowSlot::value_at`]; REPEATABLE READ and SERIALIZABLE keep the
-    /// snapshot they began with, a READ COMMITTED statement's is renewed to the newest commit),
-    /// plus every delta `txn` itself holds on the column. The read is kept as a point read of the
-    /// row ([`Versioned::keep_point`]) under every validation but snapshot isolation, so a
-    /// concurrent delta's commit conflicts with `txn` as a concurrent put of the row would.
-    /// The sum is taken exactly and refused with [`LimboError::IntegerOverflow`] only when it
-    /// falls outside the column's [`IntDomain`]; a transaction of another store is refused with
-    /// [`LimboError::InvalidArgument`]. A dropped tree's column is read by a snapshot begun
-    /// before the drop and refused (`no tree`) to one begun at or past it, as the tree is
-    /// ([`Versioned::with_tree_at`]).
-    pub fn escrow_value(&self, txn: &mut Txn, tree: u64, key: &[u8], col_idx: u16) -> Result<i64> {
+    /// Reserves `delta` (with its bounds, [`EscrowSlot::reserve`]) on the registered escrow
+    /// column `col_idx` of row `(tree, key)` for `txn`, taking no row lock. Refused with the
+    /// slot's typed refusal (a bound's [`LimboError::Constraint`], the column type's
+    /// [`LimboError::IntegerOverflow`]), with [`LimboError::WriteWriteConflict`] while the row is
+    /// being quiesced, with [`LimboError::InvalidArgument`] for a column not registered, and with
+    /// [`LimboError::MemoryBudget`] when the budget cannot hold the history entry its commit
+    /// keeps; a refusal leaves `txn` as it was. The reservation commits at `txn`'s commit
+    /// timestamp, under the clock's publish lock, logged as one [`Op::EscrowAdd`]; `txn`'s abort,
+    /// a rollback to a [`Savepoint`] taken before it, or its drop gives its headroom back.
+    pub fn escrow_add(
+        &self,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+        delta: EscrowDelta,
+    ) -> Result<()> {
+        match self.try_escrow_add(txn, tree, key, col_idx, delta)? {
+            EscrowAddOutcome::Applied => Ok(()),
+            EscrowAddOutcome::NotRegistered => Err(not_escrowed(tree, col_idx)),
+        }
+    }
+
+    /// Like [`Versioned::escrow_value`], returning `Ok(None)` instead of
+    /// [`LimboError::InvalidArgument`] when `(tree, key, col_idx)` has neither an active slot nor
+    /// a quiesced history entry covering `txn`'s snapshot.
+    pub fn try_escrow_value(
+        &self,
+        txn: &mut Txn,
+        tree: u64,
+        key: &[u8],
+        col_idx: u16,
+    ) -> Result<Option<i64>> {
         txn.check_budget(&self.clock.budget)?;
         let state = self.escrow.get().ok_or_else(escrow_not_enabled)?;
         let snap = txn.snapshot();
         self.with_tree_at(tree, &snap, |_| Ok(()))?;
         let slot_id = {
             let by_tree = state.keys.read();
-            let escrowed = by_tree
-                .get(&tree)
-                .ok_or_else(|| not_escrowed(tree, col_idx))?;
+            let Some(escrowed) = by_tree.get(&tree) else {
+                return Ok(None);
+            };
             let quiesced_match = || {
                 escrowed.quiesced.get(key).and_then(|cols| {
                     cols.iter().find_map(|q| {
-                        (q.col_idx == col_idx
+                        if q.col_idx == col_idx
                             && snap.start >= q.reg_at
-                            && snap.start < q.quiesced_at)
-                            .then_some(q.slot_id)
+                            && snap.start < q.quiesced_at
+                        {
+                            Some(q.slot_id)
+                        } else {
+                            None
+                        }
                     })
                 })
             };
@@ -17219,12 +17254,12 @@ impl Versioned {
                 } else if let Some(q_slot) = quiesced_match() {
                     q_slot
                 } else {
-                    return Err(not_escrowed(tree, col_idx));
+                    return Ok(None);
                 }
             } else if let Some(q_slot) = quiesced_match() {
                 q_slot
             } else {
-                return Err(not_escrowed(tree, col_idx));
+                return Ok(None);
             }
         };
         let slot = state.table.slot(slot_id)?;
@@ -17241,7 +17276,23 @@ impl Versioned {
                     .ok_or(LimboError::IntegerOverflow)?;
             }
         }
-        slot.in_domain(value)
+        slot.in_domain(value).map(Some)
+    }
+
+    /// The value `txn` reads in escrow column `col_idx` of row `(tree, key)`: the committed value
+    /// its snapshot holds ([`EscrowSlot::value_at`]; REPEATABLE READ and SERIALIZABLE keep the
+    /// snapshot they began with, a READ COMMITTED statement's is renewed to the newest commit),
+    /// plus every delta `txn` itself holds on the column. The read is kept as a point read of the
+    /// row ([`Versioned::keep_point`]) under every validation but snapshot isolation, so a
+    /// concurrent delta's commit conflicts with `txn` as a concurrent put of the row would.
+    /// The sum is taken exactly and refused with [`LimboError::IntegerOverflow`] only when it
+    /// falls outside the column's [`IntDomain`]; a transaction of another store is refused with
+    /// [`LimboError::InvalidArgument`]. A dropped tree's column is read by a snapshot begun
+    /// before the drop and refused (`no tree`) to one begun at or past it, as the tree is
+    /// ([`Versioned::with_tree_at`]).
+    pub fn escrow_value(&self, txn: &mut Txn, tree: u64, key: &[u8], col_idx: u16) -> Result<i64> {
+        self.try_escrow_value(txn, tree, key, col_idx)?
+            .ok_or_else(|| not_escrowed(tree, col_idx))
     }
 
     /// Checks, under the publish lock and before `txn` is logged, that every escrow reservation

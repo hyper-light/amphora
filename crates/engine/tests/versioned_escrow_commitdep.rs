@@ -20,7 +20,7 @@ use amphora_engine::storage::versioned::{
     memory::{Capped, Source},
     overflow,
     pool::Pool,
-    version::{Rules, Validation, Versioned},
+    version::{EscrowAddOutcome, Rules, Validation, Versioned},
 };
 use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
@@ -2687,6 +2687,79 @@ fn quiesce_escrow_row_preserves_snapshots_recovery_and_reclaims_budget() {
     reopened.v.clock.close(snap.start);
 }
 
+/// W3-2-FIX-R4 (`P3`, §16.8): deterministic storage-layer TOCTOU regression test proving
+/// `Versioned::try_escrow_add` and `Versioned::try_escrow_value` return typed `NotRegistered`
+/// / `None` once a concurrent quiesce removes the registration (while preserving
+/// `Versioned::escrow_add`'s `InvalidArgument` contract and never swallowing genuine
+/// cross-store `InvalidArgument` errors).
+#[test]
+fn try_escrow_add_and_value_return_not_registered_after_quiesce_and_keep_real_invalid_arg() {
+    let disk: Arc<dyn Disk> = Arc::new(Simulated::new(940, 1).unwrap());
+    let db = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    assert!(db.v.escrow_registered_at(1, BRANCH, BBALANCE).is_some());
+
+    // Inject concurrent quiesce after the caller observed the active registration.
+    assert!(db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+
+    let mut txn = db.begin().unwrap();
+    assert_eq!(
+        db.v.try_escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::NotRegistered,
+        "try_escrow_add must report NotRegistered after concurrent quiesce"
+    );
+    assert!(
+        !txn.holds_escrow(),
+        "NotRegistered must leave txn without escrow reservations"
+    );
+    assert_eq!(
+        db.v.try_escrow_value(&mut txn, 1, BRANCH, BBALANCE)
+            .unwrap(),
+        None,
+        "try_escrow_value must report None when quiesced without prior deltas"
+    );
+    assert!(
+        matches!(
+            db.v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::InvalidArgument(_))
+        ),
+        "low-level escrow_add keeps its InvalidArgument contract for unregistered columns"
+    );
+    db.abort(txn, &mut d).unwrap();
+
+    // Cross-store txn holding reservations from a different `Versioned` store MUST still fail
+    // with `InvalidArgument`, never `NotRegistered`.
+    let other = Versioned::new(64, 1, |_| cmp()).unwrap();
+    other.enable_escrow(4).unwrap();
+    other
+        .register_escrow_column(0, b"other", BBALANCE, IntDomain::Int8, Some(50))
+        .unwrap()
+        .unwrap();
+    let mut foreign = other.clock.begin().unwrap();
+    other
+        .escrow_add(&mut foreign, 0, b"other", BBALANCE, plain(1))
+        .unwrap();
+    assert!(
+        matches!(
+            db.v.try_escrow_add(&mut foreign, 1, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::InvalidArgument(_))
+        ),
+        "cross-store InvalidArgument must never be reclassified as NotRegistered"
+    );
+    other.abort(foreign, &mut d).unwrap();
+}
+
 mod read_ref_in_write_stmt {
     use std::num::NonZeroUsize;
     use std::sync::{Arc, Barrier};
@@ -2998,6 +3071,133 @@ mod read_ref_in_write_stmt {
                 vec![vec![Value::build_text("ok")]],
                 "{d:?}: integrity_check must pass after CREATE INDEX + UPDATE on escrowed table"
             );
+        }
+    }
+
+    /// W3-2-FIX-R4 (`P3`, §16.8): concurrent hot-row delta adders racing general writers that
+    /// continuously quiesce row 1 plus `INSERT..SELECT` copiers must lose zero deltas, keep
+    /// monotonic copies, hit escrow, and return ZERO `InvalidArgument` errors across both
+    /// SQLite and PostgreSQL dialects (matching `rev_w3_2_r3_read_in_write_stmt`).
+    #[test]
+    fn concurrent_hot_row_adds_racing_quiesces_and_copiers_never_return_invalid_argument() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        for (dialect, rounds, iters) in [
+            (Dialect::Sqlite, 3usize, 60usize),
+            (Dialect::Postgres, 1usize, 40usize),
+        ] {
+            for round in 0..rounds {
+                let dir = tempfile::tempdir().unwrap();
+                let (db, conn) = open_acct_and_cp(dialect, &dir);
+                promote_row_1(&db);
+                let base = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let h0 = hits(&conn);
+                let adds = Arc::new(AtomicU64::new(0));
+                let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let threads = 8usize; // 4 adders + 2 general/quiescing writers + 2 copiers
+                let start = Arc::new(Barrier::new(threads));
+                let mut handles = Vec::with_capacity(threads);
+
+                for t in 0..threads {
+                    let db = Arc::clone(&db);
+                    let adds = Arc::clone(&adds);
+                    let bad = Arc::clone(&bad);
+                    let start = Arc::clone(&start);
+                    handles.push(std::thread::spawn(move || {
+                        let c = connect(&db);
+                        warm(&c);
+                        start.wait();
+                        for i in 0..iters {
+                            let (sql, is_add) = match t {
+                                0..=3 => {
+                                    ("UPDATE acct SET bal = bal + 1 WHERE id = 1".to_string(), true)
+                                }
+                                4 | 5 if i % 3 == 0 => (
+                                    format!("UPDATE acct SET note = 'g{t}_{i}' WHERE id = 1"),
+                                    false,
+                                ),
+                                4 | 5 => (
+                                    "UPDATE acct SET bal = bal + 0 WHERE id = 2".to_string(),
+                                    false,
+                                ),
+                                _ => (
+                                    format!(
+                                        "INSERT INTO cp (id, bal, note) SELECT {}, bal, 'c{t}_{i:03}' FROM acct WHERE id = 1",
+                                        (t as i64) * 1000 + (i as i64) + 10
+                                    ),
+                                    false,
+                                ),
+                            };
+                            match exec(&c, &sql) {
+                                Ok(()) => {
+                                    if is_add {
+                                        adds.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(
+                                    LimboError::WriteWriteConflict
+                                    | LimboError::Busy
+                                    | LimboError::SerializationFailure,
+                                ) => {}
+                                Err(e) => {
+                                    bad.lock()
+                                        .unwrap()
+                                        .push(format!("{dialect:?} r{round} t{t} i{i} `{sql}`: {e}"));
+                                }
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+
+                let h1 = hits(&conn);
+                let fin = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let ok_adds = adds.load(Ordering::SeqCst) as i64;
+                let unexpected = bad.lock().unwrap().clone();
+                assert!(
+                    unexpected.is_empty(),
+                    "{dialect:?} round {round}: unexpected errors (must be 0 InvalidArgument): {unexpected:?}"
+                );
+                assert_eq!(
+                    fin,
+                    base + ok_adds,
+                    "{dialect:?} round {round}: final {fin} != base {base} + adds {ok_adds}"
+                );
+                assert!(
+                    h1 > h0,
+                    "{dialect:?} round {round}: vacuous — escrow_direct_hits did not advance ({h0}->{h1})"
+                );
+                for t in 6..threads {
+                    let copied = rows(
+                        &conn,
+                        &format!("SELECT bal FROM cp WHERE note LIKE 'c{t}_%' ORDER BY note"),
+                    );
+                    let vals: Vec<i64> = copied
+                        .into_iter()
+                        .map(|r| match r.first() {
+                            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => *v,
+                            other => panic!("unexpected copied value: {other:?}"),
+                        })
+                        .collect();
+                    for w in vals.windows(2) {
+                        assert!(
+                            w[1] >= w[0],
+                            "{dialect:?} round {round}: copier t{t} went backwards {} -> {}",
+                            w[0],
+                            w[1]
+                        );
+                    }
+                    if let (Some(&lo), Some(&hi)) = (vals.first(), vals.last()) {
+                        assert!(
+                            lo >= base && hi <= fin,
+                            "{dialect:?} round {round}: copier t{t} out of range [{lo}, {hi}] vs [{base}, {fin}]"
+                        );
+                    }
+                }
+            }
         }
     }
 }
