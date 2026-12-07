@@ -73,6 +73,14 @@ fn validate_delete(
     Ok(table)
 }
 
+pub(crate) struct DeleteDirectArgs<'a> {
+    pub(crate) tbl_name: &'a QualifiedName,
+    pub(crate) where_clause: Option<Box<Expr>>,
+    pub(crate) returning: Vec<ResultColumn>,
+    pub(crate) indexed: Option<amphora_engine_parser::ast::Indexed>,
+    pub(crate) with: Option<With>,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[amphora_engine_macros::trace_stack]
 pub fn translate_delete(
@@ -85,6 +93,36 @@ pub fn translate_delete(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
+    translate_delete_with_direct(
+        DeleteDirectArgs {
+            tbl_name,
+            where_clause,
+            returning,
+            indexed,
+            with,
+        },
+        resolver,
+        program,
+        connection,
+        None,
+    )
+}
+
+#[amphora_engine_macros::trace_stack]
+pub(crate) fn translate_delete_with_direct(
+    args: DeleteDirectArgs<'_>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    direct_plan: Option<&mut Option<super::direct::DirectPlan>>,
+) -> Result<()> {
+    let DeleteDirectArgs {
+        tbl_name,
+        where_clause,
+        returning,
+        indexed,
+        with,
+    } = args;
     let database_id = resolver.resolve_existing_table_database_id_qualified(tbl_name)?;
     let normalized_table_name = normalize_ident(tbl_name.name.as_str());
     let table = validate_delete(
@@ -181,6 +219,9 @@ pub fn translate_delete(
     let Plan::Delete(ref delete) = delete_plan else {
         panic!("delete_plan is not a DeletePlan");
     };
+    if let Some(slot) = direct_plan {
+        *slot = super::direct::try_build_delete_direct_plan(delete, resolver, program, connection);
+    }
     super::stmt_journal::set_delete_stmt_journal_flags(
         program,
         delete,

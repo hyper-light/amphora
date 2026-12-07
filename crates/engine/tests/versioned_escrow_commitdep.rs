@@ -20,7 +20,7 @@ use amphora_engine::storage::versioned::{
     memory::{Capped, Source},
     overflow,
     pool::Pool,
-    version::{Rules, Validation, Versioned},
+    version::{EscrowAddOutcome, Rules, Validation, Versioned},
 };
 use amphora_engine::types::{ImmutableRecord, Value};
 use amphora_engine::LimboError;
@@ -2559,4 +2559,645 @@ fn drops_racing_collections_give_back_every_escrow_registration() {
         v.budget_held()
     };
     assert_eq!(held_after(true), held_after(false));
+}
+
+/// W3-2-FIX (`P1`, §16.6): `Database::quiesce_escrow_row` / `quiesce_escrow_tree` refuse with
+/// retryable `WriteWriteConflict` while a transaction holds an open reservation, fold committed
+/// deltas into the B-link cell at `effective_ts` once idle (including net-zero `+25/-25` sequences),
+/// preserve pre-quiesce snapshot reads via `EscrowTree::quiesced`, allow subsequent general
+/// `put`/`lock`/`remove` and checkpoint + power-cut recovery, and reclaim 100% of quiesced budget
+/// bytes on `collect()` once old snapshots close.
+#[test]
+fn quiesce_escrow_row_preserves_snapshots_recovery_and_reclaims_budget() {
+    let disk: Arc<dyn Disk> = Arc::new(Simulated::new(910, 1).unwrap());
+    let db = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+
+    db.v.enable_escrow(4).unwrap();
+    db.v.collect(&mut d).unwrap();
+    let budget_baseline = db.v.budget_held();
+
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+
+    // Commit +10 -> 110, capture txn s_110; commit +25 -> 135, capture txn s_135; commit -25 -> 110 (net-zero!).
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(10))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+    let mut s_110 = db.begin().unwrap();
+
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(25))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+    let mut s_135 = db.begin().unwrap();
+
+    {
+        let mut t = db.begin().unwrap();
+        db.v.escrow_add(&mut t, 1, BRANCH, BBALANCE, plain(-25))
+            .unwrap();
+        db.commit(t, &mut d, db.lane(), true).unwrap();
+    }
+
+    // Open in-flight holder reserving +5 -> both row and tree quiesce return WriteWriteConflict.
+    let mut holder = db.begin().unwrap();
+    db.v.escrow_add(&mut holder, 1, BRANCH, BBALANCE, plain(5))
+        .unwrap();
+    assert!(matches!(
+        db.quiesce_escrow_row(&mut d, 1, BRANCH),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    assert!(matches!(
+        db.quiesce_escrow_tree(&mut d, 1),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    db.commit(holder, &mut d, db.lane(), true).unwrap(); // committed = 115
+
+    // Now quiesce succeeds and unlocks general put / lock / remove.
+    assert!(db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+    assert!(!db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+
+    // Pre-quiesce snapshots STILL resolve exact historical escrow values!
+    assert_eq!(
+        db.v.escrow_value(&mut s_110, 1, BRANCH, BBALANCE).unwrap(),
+        110
+    );
+    assert_eq!(
+        db.v.escrow_value(&mut s_135, 1, BRANCH, BBALANCE).unwrap(),
+        135
+    );
+
+    // General lock + put now succeed on the quiesced row.
+    let mut w = db.begin().unwrap();
+    let seen = w.snapshot().start;
+    db.lock(&mut d, &mut w, 1, BRANCH, seen).unwrap();
+    let got_before = db.get(&mut d, &w.snapshot(), 1, BRANCH).unwrap().unwrap();
+    assert_eq!(
+        got_before,
+        branch_row(115),
+        "quiesce must materialize committed escrow value 115 into the B-link cell"
+    );
+    db.put(&mut d, &mut w, 1, BRANCH, &branch_row(777)).unwrap();
+    db.commit(w, &mut d, db.lane(), true).unwrap();
+
+    // Old snapshots STILL see 110 and 135 even after general put(777)!
+    assert_eq!(
+        db.v.escrow_value(&mut s_110, 1, BRANCH, BBALANCE).unwrap(),
+        110
+    );
+    assert_eq!(
+        db.v.escrow_value(&mut s_135, 1, BRANCH, BBALANCE).unwrap(),
+        135
+    );
+
+    // Close old snapshots and collect -> quiesced history & budget fully reclaimed.
+    db.abort(s_110, &mut d).unwrap();
+    db.abort(s_135, &mut d).unwrap();
+    db.v.collect(&mut d).unwrap();
+    assert!(!db.v.has_escrow());
+    assert!(
+        db.v.budget_held() <= budget_baseline,
+        "budget must not leak after quiesce + collect: held={} baseline={}",
+        db.v.budget_held(),
+        budget_baseline
+    );
+
+    // Checkpoint + simulated power-cut reopen recovers exact final value 777!
+    db.checkpoint().unwrap();
+    drop(db);
+    let reopened = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let snap = reopened.snapshot().unwrap();
+    assert_eq!(
+        reopened
+            .get(&mut Descender::new(), &snap, 1, BRANCH)
+            .unwrap(),
+        Some(branch_row(777))
+    );
+    reopened.v.clock.close(snap.start);
+}
+
+/// W3-2-FIX-R4 (`P3`, §16.8): deterministic storage-layer TOCTOU regression test proving
+/// `Versioned::try_escrow_add` and `Versioned::try_escrow_value` return typed `NotRegistered`
+/// / `None` once a concurrent quiesce removes the registration (while preserving
+/// `Versioned::escrow_add`'s `InvalidArgument` contract and never swallowing genuine
+/// cross-store `InvalidArgument` errors).
+#[test]
+fn try_escrow_add_and_value_return_not_registered_after_quiesce_and_keep_real_invalid_arg() {
+    let disk: Arc<dyn Disk> = Arc::new(Simulated::new(940, 1).unwrap());
+    let db = Database::open(Arc::clone(&disk), 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(100))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    assert!(db.v.escrow_registered_at(1, BRANCH, BBALANCE).is_some());
+
+    // Inject concurrent quiesce after the caller observed the active registration.
+    assert!(db.quiesce_escrow_row(&mut d, 1, BRANCH).unwrap());
+
+    let mut txn = db.begin().unwrap();
+    assert_eq!(
+        db.v.try_escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::NotRegistered,
+        "try_escrow_add must report NotRegistered after concurrent quiesce"
+    );
+    assert!(
+        !txn.holds_escrow(),
+        "NotRegistered must leave txn without escrow reservations"
+    );
+    assert_eq!(
+        db.v.try_escrow_value(&mut txn, 1, BRANCH, BBALANCE)
+            .unwrap(),
+        None,
+        "try_escrow_value must report None when quiesced without prior deltas"
+    );
+    assert!(
+        matches!(
+            db.v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::InvalidArgument(_))
+        ),
+        "low-level escrow_add keeps its InvalidArgument contract for unregistered columns"
+    );
+    db.abort(txn, &mut d).unwrap();
+
+    // Cross-store txn holding reservations from a different `Versioned` store MUST still fail
+    // with `InvalidArgument`, never `NotRegistered`.
+    let other = Versioned::new(64, 1, |_| cmp()).unwrap();
+    other.enable_escrow(4).unwrap();
+    other
+        .register_escrow_column(0, b"other", BBALANCE, IntDomain::Int8, Some(50))
+        .unwrap()
+        .unwrap();
+    let mut foreign = other.clock.begin().unwrap();
+    other
+        .escrow_add(&mut foreign, 0, b"other", BBALANCE, plain(1))
+        .unwrap();
+    assert!(
+        matches!(
+            db.v.try_escrow_add(&mut foreign, 1, BRANCH, BBALANCE, plain(1)),
+            Err(LimboError::InvalidArgument(_))
+        ),
+        "cross-store InvalidArgument must never be reclassified as NotRegistered"
+    );
+    other.abort(foreign, &mut d).unwrap();
+}
+
+mod read_ref_in_write_stmt {
+    use std::num::NonZeroUsize;
+    use std::sync::{Arc, Barrier};
+
+    use amphora_engine::{
+        ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
+        PostgresDialect, SqliteDialect, Statement, StepResult, Value,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Dialect {
+        Sqlite,
+        Postgres,
+    }
+
+    const DIALECTS: [Dialect; 2] = [Dialect::Sqlite, Dialect::Postgres];
+
+    fn connect(db: &Arc<Database>) -> Arc<Connection> {
+        db.connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap()
+    }
+
+    fn open_acct_and_cp(d: Dialect, dir: &tempfile::TempDir) -> (Arc<Database>, Arc<Connection>) {
+        let path = dir.path().join("escrow_read_ref.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let opts = match d {
+            Dialect::Sqlite => OpenOptions::new(Arc::new(SqliteDialect))
+                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
+            Dialect::Postgres => OpenOptions::new(Arc::new(PostgresDialect::new())),
+        };
+        let db = Database::open(io, path.to_str().unwrap(), opts).unwrap();
+        let conn = connect(&db);
+        let pk = match d {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+        conn.execute(format!(
+            "CREATE TABLE acct (id {pk}, bal INT NOT NULL, note TEXT)"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100, 'a'), (2, 100, 'b')")
+            .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE cp (id {pk}, bal INT NOT NULL, note TEXT)"
+        ))
+        .unwrap();
+        warm(&conn);
+        (db, conn)
+    }
+
+    fn warm(conn: &Arc<Connection>) {
+        let mut s = conn.prepare("SELECT COUNT(*) FROM acct").unwrap();
+        let _ = s.run_collect_rows().unwrap();
+    }
+
+    fn run_dml(stmt: &mut Statement) -> Result<(), LimboError> {
+        loop {
+            match stmt.step() {
+                Ok(StepResult::Done) => return Ok(()),
+                Ok(StepResult::Row) => {}
+                Ok(StepResult::IO) | Ok(StepResult::Yield) | Ok(StepResult::Sleep { .. }) => {
+                    stmt._io().step()?;
+                }
+                Ok(StepResult::Interrupt) => return Err(LimboError::Interrupt),
+                Ok(StepResult::Busy) => return Err(LimboError::Busy),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn exec(conn: &Arc<Connection>, sql: &str) -> Result<(), LimboError> {
+        let mut s = conn.prepare(sql)?;
+        run_dml(&mut s)
+    }
+
+    fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+        let mut s = conn.prepare(sql).unwrap();
+        s.run_collect_rows().unwrap()
+    }
+
+    fn query_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+        let r = rows(conn, sql);
+        assert_eq!(r.len(), 1, "expected 1 row for `{sql}`, got {r:?}");
+        r[0][0]
+            .as_int()
+            .unwrap_or_else(|| panic!("expected int for `{sql}`, got {:?}", r[0][0]))
+    }
+
+    fn hits(conn: &Arc<Connection>) -> u64 {
+        conn.versioned_storage().unwrap().escrow_direct_hits()
+    }
+
+    fn promote_row_1(db: &Arc<Database>) {
+        let b = Arc::new(Barrier::new(2));
+        let (db1, db2) = (Arc::clone(db), Arc::clone(db));
+        let (b1, b2) = (Arc::clone(&b), Arc::clone(&b));
+        let p1 = NonZeroUsize::new(1).unwrap();
+        let p2 = NonZeroUsize::new(2).unwrap();
+        let t1 = std::thread::spawn(move || {
+            let c = connect(&db1);
+            warm(&c);
+            c.execute("BEGIN").unwrap();
+            let mut s = c
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s.bind_at(p1, Value::from_i64(1)).unwrap();
+            s.bind_at(p2, Value::from_i64(1)).unwrap();
+            run_dml(&mut s).unwrap();
+            b1.wait();
+            b1.wait();
+            c.execute("COMMIT").unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            let c = connect(&db2);
+            warm(&c);
+            b2.wait();
+            let mut s = c
+                .prepare("UPDATE acct SET bal = bal + ?1 WHERE id = ?2")
+                .unwrap();
+            s.bind_at(p1, Value::from_i64(1)).unwrap();
+            s.bind_at(p2, Value::from_i64(1)).unwrap();
+            let _ = run_dml(&mut s);
+            b2.wait();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): write statements that only READ an escrowed table (`INSERT INTO
+    /// cp SELECT ... FROM acct`, scalar subquery in `VALUES`) must succeed without
+    /// `WriteWriteConflict` while another session holds an uncommitted escrow delta on `acct`,
+    /// match the non-promoted oracle, and leave `acct` hot in escrow (`escrow_direct_hits` climbs).
+    #[test]
+    fn write_stmt_reading_escrowed_table_not_refused_by_other_escrow_holder() {
+        let stmts = [
+            "INSERT INTO cp SELECT * FROM acct WHERE id = 2",
+            "INSERT INTO cp SELECT id + 10, bal, note FROM acct WHERE id = 1",
+            "INSERT INTO cp VALUES (20, (SELECT bal FROM acct WHERE id = 2), 'z')",
+        ];
+        for d in DIALECTS {
+            for sql in stmts {
+                // Oracle: no promotion; holder A keeps an ordinary uncommitted update on row 1.
+                let odir = tempfile::tempdir().unwrap();
+                let (odb, oconn) = open_acct_and_cp(d, &odir);
+                let oa = connect(&odb);
+                warm(&oa);
+                exec(&oa, "BEGIN").unwrap();
+                exec(&oa, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let ores = exec(&oconn, sql);
+                exec(&oa, "COMMIT").unwrap();
+                assert!(ores.is_ok(), "{d:?} oracle `{sql}` failed: {ores:?}");
+                let ocp = rows(&oconn, "SELECT id, bal, note FROM cp ORDER BY id");
+
+                // Subject: row 1 promoted; holder A keeps an uncommitted escrow delta on row 1.
+                let dir = tempfile::tempdir().unwrap();
+                let (db, conn) = open_acct_and_cp(d, &dir);
+                promote_row_1(&db);
+                // Baseline balance after promote_row_1 is 101 (t1 committed +1).
+                let bal_before_holder = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let a = connect(&db);
+                warm(&a);
+                let h0 = hits(&conn);
+                exec(&a, "BEGIN").unwrap();
+                exec(&a, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let sres = exec(&conn, sql);
+                let holder_commit = exec(&a, "COMMIT");
+                let h1 = hits(&conn);
+                assert!(
+                    sres.is_ok(),
+                    "{d:?} `{sql}` must not fail while another txn holds escrow delta: {sres:?}"
+                );
+                assert!(
+                    holder_commit.is_ok(),
+                    "{d:?} holder commit failed after `{sql}`: {holder_commit:?}"
+                );
+                assert!(
+                    h1 > h0,
+                    "{d:?} holder escrow delta must commit through escrow ({h0}->{h1})"
+                );
+                let scp = rows(&conn, "SELECT id, bal, note FROM cp ORDER BY id");
+                assert_eq!(scp.len(), ocp.len(), "{d:?} `{sql}` row count mismatch");
+                if sql.contains("WHERE id = 1") {
+                    assert_eq!(
+                        query_i64(&conn, "SELECT bal FROM cp WHERE id = 11"),
+                        bal_before_holder,
+                        "{d:?} `{sql}` must observe committed pre-holder balance"
+                    );
+                } else {
+                    assert_eq!(scp, ocp, "{d:?} `{sql}` copied row must match oracle");
+                }
+                // Confirm row 1 stayed hot in escrow after the read-only write statement.
+                exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let h2 = hits(&conn);
+                assert!(
+                    h2 > h1,
+                    "{d:?} `{sql}` must not quiesce acct row 1 (hits {h1}->{h2})"
+                );
+            }
+        }
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): `BEGIN; UPDATE acct SET bal = bal + 1 WHERE id = 1; INSERT INTO
+    /// cp SELECT * FROM acct WHERE id = 1; COMMIT` must succeed on first try on a promoted row,
+    /// observe its own uncommitted escrow delta in `cp`, and keep serving through escrow across
+    /// repeated promotions in both SQLite and PostgreSQL.
+    #[test]
+    fn delta_then_audit_insert_select_in_same_txn_commits_and_keeps_escrow_hot() {
+        for d in DIALECTS {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = open_acct_and_cp(d, &dir);
+            let mut prev_hits = hits(&conn);
+            for attempt in 0..3i64 {
+                promote_row_1(&db);
+                let bal_before = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                exec(&conn, "BEGIN").unwrap();
+                exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+                let cp_id = 100 * (attempt + 1);
+                let ins = exec(
+                    &conn,
+                    &format!(
+                        "INSERT INTO cp SELECT id + {cp_id}, bal, note FROM acct WHERE id = 1"
+                    ),
+                );
+                assert!(
+                    ins.is_ok(),
+                    "{d:?} attempt {attempt}: INSERT..SELECT reading own escrow delta failed: {ins:?}"
+                );
+                let commit = exec(&conn, "COMMIT");
+                assert!(
+                    commit.is_ok(),
+                    "{d:?} attempt {attempt}: COMMIT failed: {commit:?}"
+                );
+                let now_hits = hits(&conn);
+                assert!(
+                    now_hits > prev_hits,
+                    "{d:?} attempt {attempt}: escrow_direct_hits must keep climbing ({prev_hits}->{now_hits})"
+                );
+                prev_hits = now_hits;
+                assert_eq!(
+                    query_i64(&conn, &format!("SELECT bal FROM cp WHERE id = {}", cp_id + 1)),
+                    bal_before + 1,
+                    "{d:?} attempt {attempt}: audit row in cp must see own uncommitted escrow delta"
+                );
+                assert_eq!(
+                    query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"),
+                    bal_before + 1
+                );
+            }
+        }
+    }
+
+    /// W3-2-FIX-R3 (`P2`, §16.8): read-only references to an escrowed table inside write
+    /// statements (`INSERT INTO cp SELECT ... FROM acct`) must leave the hot row active in escrow
+    /// so subsequent deltas continue hitting escrow, while copying exact overlaid balances, and
+    /// `CREATE INDEX` on an escrowed column remains consistent on subsequent updates.
+    #[test]
+    fn read_only_reference_in_write_statement_keeps_escrow_and_overlays_exact_value() {
+        for d in DIALECTS {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = open_acct_and_cp(d, &dir);
+            promote_row_1(&db);
+
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h1 = hits(&conn);
+            assert!(h1 >= 1, "{d:?}: initial delta must hit escrow");
+
+            exec(&conn, "INSERT INTO cp SELECT * FROM acct WHERE id = 2").unwrap();
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h2 = hits(&conn);
+            assert!(
+                h2 > h1,
+                "{d:?}: INSERT..SELECT reading row 2 must not quiesce row 1 (hits {h1}->{h2})"
+            );
+
+            exec(
+                &conn,
+                "INSERT INTO cp SELECT id + 10, bal, note FROM acct WHERE id = 1",
+            )
+            .unwrap();
+            let live_bal = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM cp WHERE id = 11"),
+                live_bal,
+                "{d:?}: INSERT..SELECT must copy overlaid escrowed balance"
+            );
+
+            exec(&conn, "UPDATE acct SET bal = bal + 1 WHERE id = 1").unwrap();
+            let h3 = hits(&conn);
+            assert!(
+                h3 > h2,
+                "{d:?}: INSERT..SELECT reading row 1 must not quiesce row 1 (hits {h2}->{h3})"
+            );
+
+            // Secondary index on the escrowed column must see the overlaid balance and stay
+            // consistent on subsequent updates (which fall back to VDBE OpenWrite and quiesce).
+            exec(&conn, "CREATE INDEX acct_bal_idx ON acct(bal)").unwrap();
+            let expected_after_idx = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1") + 5;
+            exec(&conn, "UPDATE acct SET bal = bal + 5 WHERE id = 1").unwrap();
+            assert_eq!(
+                query_i64(
+                    &conn,
+                    &format!("SELECT bal FROM acct WHERE bal = {expected_after_idx}")
+                ),
+                expected_after_idx,
+                "{d:?}: secondary index built over escrowed column must stay consistent"
+            );
+            assert_eq!(
+                rows(&conn, "PRAGMA integrity_check"),
+                vec![vec![Value::build_text("ok")]],
+                "{d:?}: integrity_check must pass after CREATE INDEX + UPDATE on escrowed table"
+            );
+        }
+    }
+
+    /// W3-2-FIX-R4 (`P3`, §16.8): concurrent hot-row delta adders racing general writers that
+    /// continuously quiesce row 1 plus `INSERT..SELECT` copiers must lose zero deltas, keep
+    /// monotonic copies, hit escrow, and return ZERO `InvalidArgument` errors across both
+    /// SQLite and PostgreSQL dialects (matching `rev_w3_2_r3_read_in_write_stmt`).
+    #[test]
+    fn concurrent_hot_row_adds_racing_quiesces_and_copiers_never_return_invalid_argument() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+
+        for (dialect, rounds, iters) in [
+            (Dialect::Sqlite, 3usize, 60usize),
+            (Dialect::Postgres, 1usize, 40usize),
+        ] {
+            for round in 0..rounds {
+                let dir = tempfile::tempdir().unwrap();
+                let (db, conn) = open_acct_and_cp(dialect, &dir);
+                promote_row_1(&db);
+                let base = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let h0 = hits(&conn);
+                let adds = Arc::new(AtomicU64::new(0));
+                let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let threads = 8usize; // 4 adders + 2 general/quiescing writers + 2 copiers
+                let start = Arc::new(Barrier::new(threads));
+                let mut handles = Vec::with_capacity(threads);
+
+                for t in 0..threads {
+                    let db = Arc::clone(&db);
+                    let adds = Arc::clone(&adds);
+                    let bad = Arc::clone(&bad);
+                    let start = Arc::clone(&start);
+                    handles.push(std::thread::spawn(move || {
+                        let c = connect(&db);
+                        warm(&c);
+                        start.wait();
+                        for i in 0..iters {
+                            let (sql, is_add) = match t {
+                                0..=3 => {
+                                    ("UPDATE acct SET bal = bal + 1 WHERE id = 1".to_string(), true)
+                                }
+                                4 | 5 if i % 3 == 0 => (
+                                    format!("UPDATE acct SET note = 'g{t}_{i}' WHERE id = 1"),
+                                    false,
+                                ),
+                                4 | 5 => (
+                                    "UPDATE acct SET bal = bal + 0 WHERE id = 2".to_string(),
+                                    false,
+                                ),
+                                _ => (
+                                    format!(
+                                        "INSERT INTO cp (id, bal, note) SELECT {}, bal, 'c{t}_{i:03}' FROM acct WHERE id = 1",
+                                        (t as i64) * 1000 + (i as i64) + 10
+                                    ),
+                                    false,
+                                ),
+                            };
+                            match exec(&c, &sql) {
+                                Ok(()) => {
+                                    if is_add {
+                                        adds.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(
+                                    LimboError::WriteWriteConflict
+                                    | LimboError::Busy
+                                    | LimboError::SerializationFailure,
+                                ) => {}
+                                Err(e) => {
+                                    bad.lock()
+                                        .unwrap()
+                                        .push(format!("{dialect:?} r{round} t{t} i{i} `{sql}`: {e}"));
+                                }
+                            }
+                        }
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+
+                let h1 = hits(&conn);
+                let fin = query_i64(&conn, "SELECT bal FROM acct WHERE id = 1");
+                let ok_adds = adds.load(Ordering::SeqCst) as i64;
+                let unexpected = bad.lock().unwrap().clone();
+                assert!(
+                    unexpected.is_empty(),
+                    "{dialect:?} round {round}: unexpected errors (must be 0 InvalidArgument): {unexpected:?}"
+                );
+                assert_eq!(
+                    fin,
+                    base + ok_adds,
+                    "{dialect:?} round {round}: final {fin} != base {base} + adds {ok_adds}"
+                );
+                assert!(
+                    h1 > h0,
+                    "{dialect:?} round {round}: vacuous — escrow_direct_hits did not advance ({h0}->{h1})"
+                );
+                for t in 6..threads {
+                    let copied = rows(
+                        &conn,
+                        &format!("SELECT bal FROM cp WHERE note LIKE 'c{t}_%' ORDER BY note"),
+                    );
+                    let vals: Vec<i64> = copied
+                        .into_iter()
+                        .map(|r| match r.first() {
+                            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => *v,
+                            other => panic!("unexpected copied value: {other:?}"),
+                        })
+                        .collect();
+                    for w in vals.windows(2) {
+                        assert!(
+                            w[1] >= w[0],
+                            "{dialect:?} round {round}: copier t{t} went backwards {} -> {}",
+                            w[0],
+                            w[1]
+                        );
+                    }
+                    if let (Some(&lo), Some(&hi)) = (vals.first(), vals.last()) {
+                        assert!(
+                            lo >= base && hi <= fin,
+                            "{dialect:?} round {round}: copier t{t} out of range [{lo}, {hi}] vs [{base}, {fin}]"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

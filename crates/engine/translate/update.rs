@@ -59,12 +59,27 @@ addr  opcode         p1    p2    p3    p4             p5  comment
 17    Integer        5     7     0                    0   r[7]=5
 18    Goto           0     1     0                    0
 */
-pub fn translate_update(
+pub(crate) fn translate_update_with_direct(
     body: ast::Update,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    direct_plan: Option<&mut Option<super::direct::DirectPlan>>,
 ) -> crate::Result<()> {
+    let (raw_single_set, raw_where) = if direct_plan.is_some()
+        && body.sets.len() == 1
+        && body.where_clause.is_some()
+        && body.returning.is_empty()
+        && body.from.is_none()
+        && body.with.is_none()
+    {
+        (
+            body.sets.first().map(|s| (*s.expr).clone()),
+            body.where_clause.as_deref().cloned(),
+        )
+    } else {
+        (None, None)
+    };
     let plan = prepare_and_optimize_update_plan(program, resolver, body, connection, false, None)?;
     let Plan::Update(ref update_plan) = plan else {
         unreachable!("prepare_and_optimize_update_plan must return Plan::Update");
@@ -80,6 +95,16 @@ pub fn translate_update(
         if let Plan::Update(update) = plan {
             return super::without_rowid::emit_update(connection, resolver, program, *update);
         }
+    }
+    if let Some(slot) = direct_plan {
+        *slot = super::direct::try_build_update_direct_plan(
+            update_plan,
+            raw_single_set.as_ref(),
+            raw_where.as_ref(),
+            resolver,
+            program,
+            connection,
+        );
     }
     let opts = ProgramBuilderOpts::new(1, 20, 4);
     program.extend(&opts);

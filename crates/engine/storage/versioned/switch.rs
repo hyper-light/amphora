@@ -22,21 +22,29 @@ use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::Database as VDatabase;
 use super::epoch_slots::WorkerTable;
+use super::escrow_bamboo::{self, EscrowDelta, IntDomain};
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
 use super::txn_arena::HeaderMetadata;
 use super::version::{
-    Clock, HeldTree, Rules, Savepoint, Snapshot, Ts, Txn, TxnScratch, UnwrittenRefusal, Validation,
+    Clock, HeldTree, RowidTryAlloc, Rules, Savepoint, Snapshot, Ts, Txn, TxnScratch,
+    UnwrittenRefusal, Validation,
 };
 use crate::error::LimboError;
 use crate::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::translate::collate::CollationSeq;
-use crate::types::{IndexInfo, KeyInfo};
+use crate::translate::direct::{
+    coerce_and_validate_column, eval_direct_value, not_null_error, unique_pk_error,
+    CommutativeDeltaPlan, InsertRowidSource, PgIntDomain, PointDeletePlan, PointInsertPlan,
+    PointLookupRoute, PointUpdatePlan,
+};
+use crate::types::{ImmutableRecord, IndexInfo, KeyInfo, Value, ValueIterator};
 use crate::{Pager, Result};
 use amphora_engine_parser::ast::{NullsOrder, SortOrder};
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 /// The environment variable that turns the switch on for every connection: `versioned`.
 pub const ENV: &str = "AMPHORA_STORAGE";
@@ -109,6 +117,62 @@ pub struct Storage {
     /// Backing [`Simulated`] disk for deterministic fault-injection tests on in-memory storage.
     #[cfg(test)]
     sim: Option<Arc<Simulated>>,
+    /// Non-vacuous counter of committed lock-free [`super::version::Versioned::escrow_add`]
+    /// deltas served by [`crate::translate::direct::DirectPlan::CommutativeDeltaUpdate`].
+    escrow_hits: AtomicU64,
+    /// Cold lifecycle serializer pairing escrow promotion with general-write pinning/quiescing so
+    /// a concurrent promotion can never land on a tree while a general write cursor is active.
+    escrow_transition: Mutex<()>,
+    /// Per-tree active general-write pin counts (`tree -> active connections with a write cursor`).
+    general_write_pins: RwLock<FxHashMap<u64, AtomicUsize>>,
+    /// Lock-free flag indicating hot-row promotions queued on contention and ready to register once
+    /// the conflicting open writer finishes in [`Switch::end`].
+    pending_escrow_flag: AtomicBool,
+    /// Bounded pending hot-row escrow promotions (`len <= escrow_capacity`).
+    pending_escrow: Mutex<Vec<PendingEscrowPromotion>>,
+    /// Derived escrow slot capacity once lazily initialized (`0` until enabled).
+    escrow_capacity: AtomicUsize,
+    /// Monotonic highest published timestamp at which an escrow slot was registered (`0` if none):
+    /// forces `FULL` readers/transactions to snapshot at `visible` until durability reaches it so
+    /// every transaction opening after registration has `txn.start >= registered_at`.
+    escrow_registered_at: AtomicU64,
+}
+
+/// Access intent for opening or rebinding a [`VersionedCursor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorIntent {
+    /// Read-only cursor in a read-only statement: eligible for zero-`Txn` durable snapshots and
+    /// never pins or quiesces escrow on the target tree.
+    ReadOnly,
+    /// Read-only cursor in a write statement (e.g., `INSERT INTO dst SELECT ... FROM src`): joins
+    /// the write transaction's snapshot so own writes and uncommitted escrow deltas are visible,
+    /// without pinning or quiescing escrow on the read-only source tree.
+    ReadInWriteStmt,
+    /// Write or row-locking cursor (`OpenWrite`, `ClearBtree`, zone-map scan): joins the write
+    /// transaction and pins/quiesces active escrow on the target tree before access.
+    WriteTree,
+}
+
+impl CursorIntent {
+    #[inline]
+    fn opens_write_txn(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    #[inline]
+    fn mutates_tree(self) -> bool {
+        matches!(self, Self::WriteTree)
+    }
+}
+
+/// One contended hot commutative column queued for lazy escrow registration once the open writer
+/// on `(tree, rowid)` commits or rolls back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingEscrowPromotion {
+    tree: u64,
+    rowid: i64,
+    col_idx: u16,
+    domain: IntDomain,
 }
 
 /// RAII guard marking an in-flight pager header write on a versioned [`Storage`]: bumps
@@ -221,6 +285,13 @@ pub fn open(path: &str, memory: bool, source: Option<Arc<dyn Source>>) -> Result
         fast_read_pause: Mutex::new(None),
         #[cfg(test)]
         sim: sim_handle,
+        escrow_hits: AtomicU64::new(0),
+        escrow_transition: Mutex::new(()),
+        general_write_pins: RwLock::new(FxHashMap::default()),
+        pending_escrow_flag: AtomicBool::new(false),
+        pending_escrow: Mutex::new(Vec::new()),
+        escrow_capacity: AtomicUsize::new(0),
+        escrow_registered_at: AtomicU64::new(0),
     }))
 }
 
@@ -350,6 +421,134 @@ impl Storage {
     /// Newest published commit timestamp.
     pub fn newest(&self) -> Ts {
         self.db.newest()
+    }
+
+    /// Total lock-free [`super::version::Versioned::escrow_add`] hits executed by
+    /// [`crate::translate::direct::DirectPlan::CommutativeDeltaUpdate`] (`AC-NS.2.1`).
+    #[inline]
+    pub fn escrow_direct_hits(&self) -> u64 {
+        self.escrow_hits.load(Ordering::Relaxed)
+    }
+
+    /// Whether `tree` currently has any active or quiesced escrow columns requiring read overlays.
+    #[inline]
+    pub(crate) fn tree_has_escrow(&self, tree: u64) -> bool {
+        self.db.v.tree_has_escrow(tree)
+    }
+
+    fn note_escrow_registered_at(&self, registered_at: Ts) {
+        self.escrow_registered_at
+            .fetch_max(registered_at, Ordering::AcqRel);
+    }
+
+    fn pin_general_write_tree(&self, tree: u64) {
+        if let Some(pin) = self.general_write_pins.read().get(&tree) {
+            pin.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        let mut pins = self.general_write_pins.write();
+        pins.entry(tree)
+            .or_insert_with(|| AtomicUsize::new(0))
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn unpin_general_write_tree(&self, tree: u64) {
+        if let Some(pin) = self.general_write_pins.read().get(&tree) {
+            let _ = pin.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        }
+    }
+
+    fn unpin_general_write_trees(&self, trees: &[u64]) {
+        if trees.is_empty() {
+            return;
+        }
+        let pins = self.general_write_pins.read();
+        for &tree in trees {
+            if let Some(pin) = pins.get(&tree) {
+                let _ = pin.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            }
+        }
+    }
+
+    fn is_general_write_pinned(&self, tree: u64) -> bool {
+        self.general_write_pins
+            .read()
+            .get(&tree)
+            .is_some_and(|pin| pin.load(Ordering::SeqCst) > 0)
+    }
+
+    fn prune_retired_escrow(&self, dropped: &[u64]) {
+        if !dropped.is_empty() && self.pending_escrow_flag.load(Ordering::Acquire) {
+            let mut pending = self.pending_escrow.lock();
+            pending.retain(|p| !dropped.contains(&p.tree));
+            self.pending_escrow_flag
+                .store(!pending.is_empty(), Ordering::Release);
+        }
+        if !dropped.is_empty() {
+            let mut pins = self.general_write_pins.write();
+            for tree in dropped {
+                if pins
+                    .get(tree)
+                    .is_some_and(|p| p.load(Ordering::Acquire) == 0)
+                {
+                    pins.remove(tree);
+                }
+            }
+        }
+    }
+
+    /// Hardware- and OS-page-derived escrow slot capacity: one OS VM page of 128-byte isolated
+    /// [`super::escrow_bamboo::EscrowSlot`]s per hardware redo lane (`no-picked-constants`).
+    fn derived_escrow_capacity(&self) -> usize {
+        let slot_bytes = size_of::<escrow_bamboo::EscrowSlot>().max(1);
+        let os_page = crate::storage::machine_profile::MachineProfile::current()
+            .map_or(super::page::PAGE_SIZE, |p| p.os_page_bytes);
+        let page_bytes = if os_page >= slot_bytes {
+            os_page
+        } else {
+            super::page::PAGE_SIZE
+        };
+        let per_page = page_bytes.checked_div(slot_bytes).unwrap_or(1).max(1);
+        per_page.saturating_mul(self.db.lane_count().max(1)).max(1)
+    }
+
+    fn ensure_escrow_enabled(&self) -> Option<usize> {
+        let existing = self.escrow_capacity.load(Ordering::Acquire);
+        if existing > 0 && self.db.v.escrow_table().is_some() {
+            return Some(existing);
+        }
+        if self.db.v.escrow_table().is_some() {
+            let cap = self.derived_escrow_capacity();
+            self.escrow_capacity.store(cap, Ordering::Release);
+            return Some(cap);
+        }
+        let mut cap = self.derived_escrow_capacity();
+        while cap >= 1 {
+            match self.db.v.enable_escrow(cap) {
+                Ok(_) => {
+                    self.escrow_capacity.store(cap, Ordering::Release);
+                    return Some(cap);
+                }
+                Err(LimboError::MemoryBudget(_)) if cap > 1 => {
+                    cap >>= 1;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn queue_pending_escrow(&self, promo: PendingEscrowPromotion) {
+        let cap = self
+            .escrow_capacity
+            .load(Ordering::Acquire)
+            .max(self.derived_escrow_capacity());
+        let mut pending = self.pending_escrow.lock();
+        if pending.len() >= cap || pending.contains(&promo) {
+            return;
+        }
+        pending.push(promo);
+        self.pending_escrow_flag.store(true, Ordering::Release);
     }
 
     /// [`Storage::newest`] without the publish gate, so a read fence never waits on a writer:
@@ -855,17 +1054,18 @@ pub(crate) enum FastRowidOutcome {
     Fallback,
 }
 
-/// Context passed to [`Switch::read_rowid_point_batch_fast`].
+/// Context passed to [`Switch::read_rowid_point_batch_fast`] and
+/// [`Switch::read_rowid_point_batch_in_burst`].
 pub(crate) struct FastBatchSpec<'a> {
     pub(crate) in_txn: bool,
-    pub(crate) route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+    pub(crate) route: PointLookupRoute,
     pub(crate) schema_cookie: u32,
     pub(crate) keys: &'a [i64],
 }
 
 /// Internal per-batch execution state shared across wave loops in [`Switch::read_point_batch_on_route`].
 struct BatchExecCtx<'a> {
-    route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+    route: PointLookupRoute,
     keys: &'a [i64],
     snap: &'a Snapshot,
     track: Option<(&'a SharedTxn, u64)>,
@@ -988,6 +1188,9 @@ struct SwitchState {
     /// (`CLAUDE.md §2`).
     local_orders: FxHashMap<u64, KeyOrder>,
     local_orders_epoch: u64,
+    /// Trees pinned by this connection's active transaction against concurrent escrow promotion
+    /// while a general write cursor is open; unpinned on [`Switch::end`] / [`Switch::drop`].
+    general_write_trees: SmallVec<[u64; 2]>,
 }
 
 impl SwitchState {
@@ -1192,7 +1395,14 @@ impl Drop for Switch {
             self.db.v.clock.leave_deferred_writer();
             self.db.wake_background_collect_if_due();
         }
-        let tx = std::mem::replace(&mut self.state.lock().tx, ActiveTx::None);
+        let (tx, pinned) = {
+            let mut state = self.state.lock();
+            (
+                std::mem::replace(&mut state.tx, ActiveTx::None),
+                std::mem::take(&mut state.general_write_trees),
+            )
+        };
+        self.storage.unpin_general_write_trees(&pinned);
         if let ActiveTx::ReadOnlySnap { slot, .. } = tx {
             self.db.v.clock.close_snapshot_slot(slot);
         }
@@ -1413,6 +1623,7 @@ impl Switch {
             || self.db.unflushed_external_ts() > durable_ts
             || self.db.v.catalog_changed_at() > durable_ts
             || self.db.header_content_ts() > durable_ts
+            || self.storage.escrow_registered_at.load(Ordering::Acquire) > durable_ts
     }
 
     /// Whether an SSI read-only snapshot at `start` may serve reads without a transaction (Ports &
@@ -2360,7 +2571,7 @@ impl Switch {
         &self,
         cursor: &mut VersionedCursor,
         root_page: i64,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<bool> {
         let tree = tree_of(root_page)?;
@@ -2368,9 +2579,12 @@ impl Switch {
         if !cursor.can_reuse_for(&self.db, tree, catalog_epoch) {
             return Ok(false);
         }
+        if intent.mutates_tree() {
+            self.prepare_general_write_tree(tree)?;
+        }
         let access = {
             let mut state = self.state.lock();
-            self.access_for_open(&mut state, for_write, opening)?
+            self.access_for_open(&mut state, intent.opens_write_txn(), opening)?
         };
         cursor.rebind(access)?;
         Ok(true)
@@ -2390,23 +2604,30 @@ impl Switch {
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         schema_cookie: u32,
         key: i64,
+        is_postgres: bool,
         cache: &mut FastRowidCache,
-        decode: impl FnMut(i64, &[u8]) -> Result<()>,
+        mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         let mode = self.sync_mode();
         let durable_read = match mode {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if self.db.v.escrow_table().is_some()
-            || (durable_read && self.owes.load(Ordering::Acquire) != 0)
+        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
             || !self.storage.schema_cookie_matches(schema_cookie)
         {
             return Ok(FastRowidOutcome::Fallback);
         }
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(FastRowidOutcome::Fallback),
+            },
+        };
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
@@ -2449,7 +2670,42 @@ impl Switch {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let (outcome, _) = self.read_point_on_route_with_rowid(route, key, &snap, cache, decode)?;
+        let outcome = if !self.storage.tree_has_escrow(table_tree) {
+            let (outcome, _) = self.read_point_on_route_with_rowid(
+                route,
+                key,
+                &snap,
+                cache,
+                |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+            )?;
+            outcome
+        } else {
+            let mut copied = Vec::new();
+            let mut found_rowid = key;
+            let (outcome, _) = self.read_point_on_route_with_rowid(
+                route,
+                key,
+                &snap,
+                cache,
+                |rowid, val_bytes| {
+                    found_rowid = rowid;
+                    copied.clear();
+                    copied.extend_from_slice(val_bytes);
+                    Ok(())
+                },
+            )?;
+            if outcome == FastRowidOutcome::Found {
+                let overrides = self.escrow_overrides_for_row(
+                    table_tree,
+                    found_rowid,
+                    snap.start,
+                    None,
+                    is_postgres,
+                )?;
+                decode(found_rowid, &copied, &overrides)?;
+            }
+            outcome
+        };
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
             return Ok(outcome);
@@ -2494,8 +2750,7 @@ impl Switch {
     /// `BEGIN` block (`Statement::fast_point_eligibility`).
     #[inline]
     pub(crate) fn can_fast_read_in_txn(&self, schema_cookie: u32) -> bool {
-        if self.db.v.escrow_table().is_some() || !self.storage.schema_cookie_matches(schema_cookie)
-        {
+        if !self.storage.schema_cookie_matches(schema_cookie) {
             return false;
         }
         let state = self.state.lock();
@@ -2549,8 +2804,7 @@ impl Switch {
     /// `schema_cookie` after snapshot pinning. Rolls back any newly opened transaction on decline
     /// or failure so callers never observe a half-open state.
     fn prepare_txn_fast_read(&self, schema_cookie: u32) -> Result<Option<PreparedTxnRead>> {
-        if self.db.v.escrow_table().is_some() || !self.storage.schema_cookie_matches(schema_cookie)
-        {
+        if !self.storage.schema_cookie_matches(schema_cookie) {
             return Ok(None);
         }
         let (shared, opened_txn) = {
@@ -2579,7 +2833,7 @@ impl Switch {
                 self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
             };
-            if txn.has_buffered_writes() || txn.holds_escrow() || txn.takes_unsealed_renewal() {
+            if txn.has_buffered_writes() || txn.takes_unsealed_renewal() {
                 drop(guard);
                 self.rollback_opened_for_fallback(opened_txn)?;
                 return Ok(None);
@@ -2626,11 +2880,10 @@ impl Switch {
     fn record_point_read_on_txn(
         &self,
         txn: &mut Txn,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         key: i64,
         found_rowid: Option<i64>,
     ) -> Result<()> {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         match route {
             PointLookupRoute::Rowid { table_root } => {
                 let tree = tree_of(table_root)?;
@@ -2662,26 +2915,107 @@ impl Switch {
     /// opened_txn)` so the caller can atomically roll back a statement-#1 open on interrupt.
     pub(crate) fn read_rowid_point_in_txn(
         &self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         schema_cookie: u32,
         key: i64,
+        is_postgres: bool,
         cache: &mut FastRowidCache,
-        decode: impl FnMut(i64, &[u8]) -> Result<()>,
+        mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, bool)> {
         let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
             return Ok((FastRowidOutcome::Fallback, false));
         };
-        let res = self.read_point_on_route_with_rowid(route, key, &prep.snap, cache, decode);
-        let (outcome, found_rowid) = match res {
-            Ok((FastRowidOutcome::Fallback, _)) => {
-                self.rollback_opened_for_fallback(prep.opened_txn)?;
-                return Ok((FastRowidOutcome::Fallback, false));
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => {
+                    self.rollback_opened_for_fallback(prep.opened_txn)?;
+                    return Ok((FastRowidOutcome::Fallback, false));
+                }
+            },
+        };
+        let (outcome, found_rowid) = if !self.storage.tree_has_escrow(table_tree) {
+            let res = self.read_point_on_route_with_rowid(
+                route,
+                key,
+                &prep.snap,
+                cache,
+                |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+            );
+            match res {
+                Ok((FastRowidOutcome::Fallback, _)) => {
+                    self.rollback_opened_for_fallback(prep.opened_txn)?;
+                    return Ok((FastRowidOutcome::Fallback, false));
+                }
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.rollback_opened_after_error(prep.opened_txn, "read_rowid_point_in_txn");
+                    return Err(err);
+                }
             }
-            Ok(pair) => pair,
-            Err(err) => {
-                self.rollback_opened_after_error(prep.opened_txn, "read_rowid_point_in_txn");
-                return Err(err);
+        } else {
+            let mut copied = Vec::new();
+            let mut hit_rowid = key;
+            let res = self.read_point_on_route_with_rowid(
+                route,
+                key,
+                &prep.snap,
+                cache,
+                |rowid, val_bytes| {
+                    hit_rowid = rowid;
+                    copied.clear();
+                    copied.extend_from_slice(val_bytes);
+                    Ok(())
+                },
+            );
+            let (outcome, found_rowid) = match res {
+                Ok((FastRowidOutcome::Fallback, _)) => {
+                    self.rollback_opened_for_fallback(prep.opened_txn)?;
+                    return Ok((FastRowidOutcome::Fallback, false));
+                }
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.rollback_opened_after_error(prep.opened_txn, "read_rowid_point_in_txn");
+                    return Err(err);
+                }
+            };
+            if outcome == FastRowidOutcome::Found {
+                let overrides_res = {
+                    let mut guard = prep.shared.lock();
+                    match guard.as_mut() {
+                        Some(txn) if txn.id == prep.txn_id => self.escrow_overrides_for_row(
+                            table_tree,
+                            hit_rowid,
+                            prep.snap.start,
+                            Some(txn),
+                            is_postgres,
+                        ),
+                        _ => Err(LimboError::TxError(
+                            "versioned storage: transaction ended during point read".into(),
+                        )),
+                    }
+                };
+                match overrides_res {
+                    Ok(overrides) => {
+                        if let Err(err) = decode(hit_rowid, &copied, &overrides) {
+                            self.rollback_opened_after_error(
+                                prep.opened_txn,
+                                "read_rowid_point_in_txn_decode",
+                            );
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => {
+                        self.rollback_opened_after_error(
+                            prep.opened_txn,
+                            "read_rowid_point_in_txn_escrow",
+                        );
+                        return Err(err);
+                    }
+                }
             }
+            (outcome, found_rowid)
         };
         if prep.tracks_reads {
             let tracked = {
@@ -2727,6 +3061,16 @@ impl Switch {
             schema_cookie,
             keys,
         } = spec;
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(BatchPointOutcome::Fallback),
+            },
+        };
+        if self.storage.tree_has_escrow(table_tree) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
         let mut on_row = on_row;
         if in_txn {
             let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
@@ -2781,8 +3125,7 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if self.db.v.escrow_table().is_some()
-            || (durable_read && self.owes.load(Ordering::Acquire) != 0)
+        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
             || !self.storage.schema_cookie_matches(schema_cookie)
         {
             return Ok(BatchPointOutcome::Fallback);
@@ -2859,11 +3202,10 @@ impl Switch {
     /// routes, verifies `KeyOrder::UniqueIntBe8` on the index tree) BEFORE a batch emits any row.
     fn ensure_route_trees(
         &self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
     ) -> bool {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         match route {
             PointLookupRoute::Rowid { table_root } => {
                 let Ok(tree) = tree_of(table_root) else {
@@ -2974,7 +3316,6 @@ impl Switch {
         row_buf: &mut Vec<u8>,
         mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
     ) -> Result<usize> {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         let BatchExecCtx {
             route,
             keys,
@@ -3544,13 +3885,12 @@ impl Switch {
     #[inline]
     fn read_point_on_route_with_rowid(
         &self,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         key: i64,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, Option<i64>)> {
-        use crate::vdbe::rowid_point_lookup::PointLookupRoute;
         match route {
             PointLookupRoute::Rowid { table_root } => {
                 let Ok(tree) = tree_of(table_root) else {
@@ -3699,9 +4039,6 @@ impl Switch {
     /// `Ok(None)` when the connection is in a transaction, a schema change is under way or the
     /// snapshot can't be pinned or isn't safe under SSI: the caller reads statement by statement.
     pub fn begin_read_burst(&self) -> Result<Option<ReadBurstGuard<'_>>> {
-        if self.db.v.escrow_table().is_some() {
-            return Ok(None);
-        }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(None);
@@ -3777,11 +4114,11 @@ impl Switch {
     pub(crate) fn read_rowid_point_in_burst(
         &self,
         burst: &ReadBurstGuard<'_>,
-        route: crate::vdbe::rowid_point_lookup::PointLookupRoute,
+        route: PointLookupRoute,
         schema_cookie: u32,
         key: i64,
         cache: &mut FastRowidCache,
-        decode: impl FnMut(i64, &[u8]) -> Result<()>,
+        mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         if !std::ptr::eq(burst.switch, self)
             || schema_cookie != burst.schema_cookie_at_pin
@@ -3795,8 +4132,23 @@ impl Switch {
         {
             return Ok(FastRowidOutcome::Fallback);
         }
-        let (outcome, _) =
-            self.read_point_on_route_with_rowid(route, key, &burst.snap, cache, decode)?;
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(FastRowidOutcome::Fallback),
+            },
+        };
+        if self.storage.tree_has_escrow(table_tree) {
+            return Ok(FastRowidOutcome::Fallback);
+        }
+        let (outcome, _) = self.read_point_on_route_with_rowid(
+            route,
+            key,
+            &burst.snap,
+            cache,
+            |rowid, val_bytes| decode(rowid, val_bytes, &[]),
+        )?;
         if outcome != FastRowidOutcome::Fallback {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {
@@ -3804,6 +4156,87 @@ impl Switch {
             }
         }
         Ok(outcome)
+    }
+
+    /// Runs a staged batch of integer point lookups for `keys` directly on `burst`'s already-pinned
+    /// lock-free snapshot with zero publish locks, zero redo flushes, and zero per-batch snapshot
+    /// pinning (`AC-NS.2.1`, `T-T1.3.1`). Returns [`BatchPointOutcome::Fallback`] if `burst` does
+    /// not match this connection/schema/state, if `table_tree` has active/quiesced escrow columns,
+    /// or if the route trees cannot be pinned at `burst.snap`.
+    pub(crate) fn read_rowid_point_batch_in_burst(
+        &self,
+        burst: &ReadBurstGuard<'_>,
+        spec: FastBatchSpec<'_>,
+        cache: &mut FastRowidCache,
+        row_buf: &mut Vec<u8>,
+        is_interrupted: &dyn Fn() -> bool,
+        mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
+    ) -> Result<BatchPointOutcome> {
+        let FastBatchSpec {
+            in_txn,
+            route,
+            schema_cookie,
+            keys,
+        } = spec;
+        if in_txn
+            || !std::ptr::eq(burst.switch, self)
+            || schema_cookie != burst.schema_cookie_at_pin
+            || self.state.fast_flags() != (true, burst.pinned_ssi)
+            || self.sync_mode() != burst.pinned_mode
+            || self.last_commit_ts() != burst.pinned_commit_ts
+            || (burst.pinned_mode != SyncMode::Off
+                && self.owes.load(Ordering::Acquire) > burst.snap.start)
+            || self.last_read_snapshot_ts() > burst.snap.start
+            || self.last_dependency_ts() > burst.snap.start
+        {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        let table_tree = match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
+                Ok(t) => t,
+                Err(_) => return Ok(BatchPointOutcome::Fallback),
+            },
+        };
+        if self.storage.tree_has_escrow(table_tree) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        if !self.ensure_route_trees(route, &burst.snap, cache) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
+        if keys.is_empty() {
+            return Ok(BatchPointOutcome::Served { found: 0 });
+        }
+        let mut recorded_served = false;
+        let found = self.read_point_batch_on_route(
+            BatchExecCtx {
+                route,
+                keys,
+                snap: &burst.snap,
+                track: None,
+                ssi_seq_before: burst.ssi_seq_before,
+                is_interrupted,
+            },
+            cache,
+            row_buf,
+            |key_idx, key, rowid, record_bytes| {
+                if !recorded_served {
+                    recorded_served = true;
+                    burst.served.store(true, Ordering::Relaxed);
+                    if burst.pinned_mode == SyncMode::Off {
+                        self.db.record_unflushed_external(burst.snap.start);
+                    }
+                }
+                on_row(key_idx, key, rowid, record_bytes)
+            },
+        )?;
+        if !recorded_served {
+            burst.served.store(true, Ordering::Relaxed);
+            if burst.pinned_mode == SyncMode::Off {
+                self.db.record_unflushed_external(burst.snap.start);
+            }
+        }
+        Ok(BatchPointOutcome::Served { found })
     }
 
     /// A cursor on the tree at `root_page`, in the connection's transaction: keyed by rowid, or by
@@ -3814,26 +4247,33 @@ impl Switch {
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
     ) -> Result<VersionedCursor> {
-        self.cursor_with_access(root_page, index, pager, true, Opening::InTransaction)
+        self.cursor_with_access(
+            root_page,
+            index,
+            pager,
+            CursorIntent::WriteTree,
+            Opening::InTransaction,
+        )
     }
 
-    /// [`Switch::cursor`], passing whether the statement may write (`for_write`) and how it stands
-    /// to its transaction ([`Opening`]): clean read-only autocommit `FULL` statements
-    /// use `Access::Read(Snapshot)` with zero `Txn` allocation, zero per-row locks, and zero
-    /// flushes, whereas write and explicit-transaction statements open a full `SharedTxn`.
+    /// [`Switch::cursor`], passing the cursor's [`CursorIntent`] and how it stands to its
+    /// transaction ([`Opening`]): clean read-only autocommit `FULL` statements use
+    /// `Access::Read(Snapshot)` with zero `Txn` allocation, read-only cursors in write statements
+    /// join the write `SharedTxn` without quiescing escrow on their source tree, and write cursors
+    /// pin and quiesce active escrow on the target tree before opening.
     pub fn cursor_with_access(
         &self,
         root_page: i64,
         index: Option<Arc<IndexInfo>>,
         pager: Arc<Pager>,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
         self.cursor_with_access_lazy(
             root_page,
             index.map(|info| move || Ok(Some(info))),
             pager,
-            for_write,
+            intent,
             opening,
         )
     }
@@ -3847,10 +4287,14 @@ impl Switch {
         root_page: i64,
         make_index: Option<impl FnOnce() -> Result<Option<Arc<IndexInfo>>>>,
         pager: Arc<Pager>,
-        for_write: bool,
+        intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
         let tree = tree_of(root_page)?;
+        if intent.mutates_tree() {
+            self.prepare_general_write_tree(tree)?;
+        }
+        let for_write = intent.opens_write_txn();
         let (order, access) = {
             let mut state = self.state.lock();
             let catalog_epoch = self.db.v.catalog_epoch();
@@ -3975,7 +4419,7 @@ impl Switch {
         if trees.is_empty() {
             return Ok(());
         }
-        for tree in trees {
+        for &tree in &trees {
             self.db.drop_tree(&mut self.d.lock(), tree)?;
             self.state.lock().local_orders.remove(&tree);
             self.storage.copies.forget(&self.db, tree);
@@ -3986,6 +4430,7 @@ impl Switch {
             .orders
             .write()
             .retain(|&tree, _| !self.db.v.tree_retired(tree));
+        self.storage.prune_retired_escrow(&trees);
         Ok(())
     }
 
@@ -4056,6 +4501,7 @@ impl Switch {
     /// Removes every row of the tree at `root_page` in the connection's transaction: how many.
     pub fn clear(&self, root_page: i64, pager: Arc<Pager>) -> Result<u64> {
         let tree = tree_of(root_page)?;
+        self.prepare_general_write_tree(tree)?;
         let slot = self.storage.orders.read().get(&tree).cloned();
         let order = match slot.as_ref().and_then(|s| s.get()) {
             Some(order) => order.clone(),
@@ -4228,8 +4674,9 @@ impl Switch {
         let durable = mode == SyncMode::Full;
         let mut pending_durable_ts: Option<Ts> = None;
         let mut in_place_done: Option<Result<()>> = None;
-        let (made, dropped, mut gone, active_tx) = {
+        let (made, dropped, mut gone, active_tx, pinned_write_trees) = {
             let mut state = self.state.lock();
+            let pinned_write_trees = std::mem::take(&mut state.general_write_trees);
             let clean_meta = state.made.is_empty()
                 && state.dropped.is_empty()
                 && state.undone.is_empty()
@@ -4244,6 +4691,7 @@ impl Switch {
                 {
                     state.tx = ActiveTx::None;
                     drop(state);
+                    self.storage.unpin_general_write_trees(&pinned_write_trees);
                     self.db.v.clock.close_snapshot_slot(slot);
                     // A durable snapshot closed by a rollback answers nothing: the refusal that
                     // rolled it back, if any, is recorded where it is returned (`Program::abort`).
@@ -4267,6 +4715,7 @@ impl Switch {
                             if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
                                 if let Some(txn) = slot_opt.as_mut() {
                                     if txn.wrote() && txn.can_recycle_in_place() {
+                                        let escrow_deltas = txn.escrow_reservation_count();
                                         let durability = match mode {
                                             SyncMode::Full => {
                                                 super::durable::CommitDurability::GroupFlusher
@@ -4289,6 +4738,13 @@ impl Switch {
                                         };
                                         match res {
                                             Ok((ts, _)) => {
+                                                if escrow_deltas > 0 {
+                                                    self.storage.escrow_hits.fetch_add(
+                                                        u64::try_from(escrow_deltas)
+                                                            .unwrap_or(u64::MAX),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                }
                                                 self.committed(ts);
                                                 match durability {
                                                 super::durable::CommitDurability::GroupFlusher => {
@@ -4330,16 +4786,40 @@ impl Switch {
                                         SpareTxn::Empty(s)
                                     });
                             }
-                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::None)
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                ActiveTx::None,
+                                pinned_write_trees,
+                            )
                         } else {
-                            (Vec::new(), Vec::new(), Vec::new(), ActiveTx::Txn(s))
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                ActiveTx::Txn(s),
+                                pinned_write_trees,
+                            )
                         }
                     } else {
-                        (Vec::new(), Vec::new(), Vec::new(), prev_tx)
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            prev_tx,
+                            pinned_write_trees,
+                        )
                     }
                 } else {
                     let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    (Vec::new(), Vec::new(), Vec::new(), active_tx)
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        active_tx,
+                        pinned_write_trees,
+                    )
                 }
             } else {
                 state.statements.clear();
@@ -4348,7 +4828,7 @@ impl Switch {
                 let dropped = std::mem::take(&mut state.dropped);
                 let gone = std::mem::take(&mut state.undone);
                 let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                (made, dropped, gone, active_tx)
+                (made, dropped, gone, active_tx, pinned_write_trees)
             }
         };
         let (shared, read_snap_ended) = match active_tx {
@@ -4371,6 +4851,7 @@ impl Switch {
                 {
                     if let Some(txn) = slot_opt.as_mut() {
                         if txn.wrote() && txn.can_recycle_in_place() {
+                            let escrow_deltas = txn.escrow_reservation_count();
                             let durability = match mode {
                                 SyncMode::Full => super::durable::CommitDurability::GroupFlusher,
                                 SyncMode::Deferred => super::durable::CommitDurability::Deferred,
@@ -4387,6 +4868,12 @@ impl Switch {
                             };
                             match res {
                                 Ok((ts, _)) => {
+                                    if escrow_deltas > 0 {
+                                        self.storage.escrow_hits.fetch_add(
+                                            u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                            Ordering::Relaxed,
+                                        );
+                                    }
                                     self.committed(ts);
                                     match durability {
                                         super::durable::CommitDurability::GroupFlusher => {
@@ -4466,6 +4953,7 @@ impl Switch {
                         };
                         match unwritten {
                             Ok((Some(txn), _)) => {
+                                let escrow_deltas = txn.escrow_reservation_count();
                                 let durability = match mode {
                                     SyncMode::Full if with.is_none() => {
                                         super::durable::CommitDurability::GroupFlusher
@@ -4482,6 +4970,12 @@ impl Switch {
                                         txn, &mut d, durability, with,
                                     )
                                     .map(|(ts, _, scratch)| {
+                                        if escrow_deltas > 0 {
+                                            self.storage.escrow_hits.fetch_add(
+                                                u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
                                         returned_scratch = scratch;
                                         self.committed(ts);
                                         match durability {
@@ -4545,8 +5039,22 @@ impl Switch {
             gone.extend(dropped);
         }
         let dropping = self.drop_now(gone);
+        self.storage.unpin_general_write_trees(&pinned_write_trees);
+        if self.db.v.has_pending_escrow_quiesces() {
+            if let Err(error) = self.drain_pending_escrow_quiesces() {
+                tracing::warn!(
+                    target: "amphora.versioned",
+                    event = "escrow_quiesce_drain_failed",
+                    %error,
+                    "deferred escrow tree quiesce failed"
+                );
+            }
+        }
         ended?;
         dropping?;
+        if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
+            self.drain_pending_escrow_promotions();
+        }
         if let Some(ts) = pending_durable_ts {
             if self.db.durable_published() >= ts {
                 self.clear_owed_through(ts);
@@ -4564,6 +5072,1915 @@ impl Switch {
         }
         Ok(None)
     }
+
+    /// Lock-free check of whether any row/column on this storage has active or quiesced
+    /// transactional escrow entries (`docs/design/engine.md §16.8`).
+    #[inline]
+    pub(crate) fn has_active_escrow(&self) -> bool {
+        self.db.v.has_escrow()
+    }
+
+    /// Reads any active or pre-quiesce escrow column overrides for `(tree, rowid)` at `snap_start`
+    /// (plus own uncommitted escrow deltas when `txn` is `Some`).
+    fn escrow_overrides_for_row(
+        &self,
+        tree: u64,
+        rowid: i64,
+        snap_start: Ts,
+        txn: Option<&mut Txn>,
+        is_postgres: bool,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        let rowid8 = rowid_key(rowid);
+        self.db
+            .v
+            .escrow_overrides_for_snapshot(tree, &rowid8, snap_start, txn, |domain| {
+                if is_postgres {
+                    PgIntDomain::from_escrow_domain(domain).overflow_error()
+                } else {
+                    LimboError::IntegerOverflow
+                }
+            })
+    }
+
+    /// Reads an escrowed column value for the connection's currently active transaction or
+    /// read-only snapshot (used by the VDBE's cold `Insn::Column` / `Insn::ColumnRange` overlay so
+    /// scans, joins, and aggregates always see exact transactional escrow values).
+    pub(crate) fn read_escrow_column_current(
+        &self,
+        tree: u64,
+        rowid: i64,
+        col_idx: u16,
+        is_postgres: bool,
+    ) -> Result<Option<i64>> {
+        if !self.db.v.tree_has_escrow(tree) {
+            return Ok(None);
+        }
+        let active = {
+            let state = self.state.lock();
+            match &state.tx {
+                ActiveTx::Txn(shared) => ActiveEscrowRead::Txn(shared.clone()),
+                ActiveTx::ReadOnlySnap { snap, .. } => ActiveEscrowRead::Snap(snap.start),
+                ActiveTx::None => return Ok(None),
+            }
+        };
+        let rowid8 = rowid_key(rowid);
+        let on_overflow = |domain| {
+            if is_postgres {
+                PgIntDomain::from_escrow_domain(domain).overflow_error()
+            } else {
+                LimboError::IntegerOverflow
+            }
+        };
+        match active {
+            ActiveEscrowRead::Txn(shared) => {
+                let mut guard = shared.lock();
+                let Some(txn) = guard.as_mut() else {
+                    return Ok(None);
+                };
+                let start = txn.snapshot().start;
+                self.db.v.escrow_column_override_at(
+                    tree,
+                    &rowid8,
+                    col_idx,
+                    start,
+                    Some(txn),
+                    on_overflow,
+                )
+            }
+            ActiveEscrowRead::Snap(start) => self.db.v.escrow_column_override_at(
+                tree,
+                &rowid8,
+                col_idx,
+                start,
+                None,
+                on_overflow,
+            ),
+        }
+    }
+
+    /// Reads all active or pre-quiesce escrow column overrides for `(tree, rowid)` in the
+    /// connection's current transaction or read-only snapshot (used by the VDBE's cold
+    /// `Insn::RowData` overlay so xfer-style `INSERT ... SELECT *` copies exact escrow values).
+    pub(crate) fn read_escrow_overrides_current(
+        &self,
+        tree: u64,
+        rowid: i64,
+        is_postgres: bool,
+    ) -> Result<SmallVec<[(u16, i64); 2]>> {
+        if !self.db.v.tree_has_escrow(tree) {
+            return Ok(SmallVec::new());
+        }
+        let active = {
+            let state = self.state.lock();
+            match &state.tx {
+                ActiveTx::Txn(shared) => ActiveEscrowRead::Txn(shared.clone()),
+                ActiveTx::ReadOnlySnap { snap, .. } => ActiveEscrowRead::Snap(snap.start),
+                ActiveTx::None => return Ok(SmallVec::new()),
+            }
+        };
+        match active {
+            ActiveEscrowRead::Txn(shared) => {
+                let mut guard = shared.lock();
+                let Some(txn) = guard.as_mut() else {
+                    return Ok(SmallVec::new());
+                };
+                let start = txn.snapshot().start;
+                self.escrow_overrides_for_row(tree, rowid, start, Some(txn), is_postgres)
+            }
+            ActiveEscrowRead::Snap(start) => {
+                self.escrow_overrides_for_row(tree, rowid, start, None, is_postgres)
+            }
+        }
+    }
+
+    fn pin_general_write_tree_for_txn(&self, tree: u64) -> bool {
+        let mut state = self.state.lock();
+        if state.general_write_trees.contains(&tree) {
+            return false;
+        }
+        self.storage.pin_general_write_tree(tree);
+        state.general_write_trees.push(tree);
+        true
+    }
+
+    fn unpin_newly_pinned_write_tree(&self, tree: u64, newly_pinned: bool) {
+        if !newly_pinned {
+            return;
+        }
+        let mut state = self.state.lock();
+        if let Some(pos) = state.general_write_trees.iter().position(|&t| t == tree) {
+            state.general_write_trees.remove(pos);
+            drop(state);
+            self.storage.unpin_general_write_tree(tree);
+        }
+    }
+
+    /// Pins `tree` against concurrent escrow promotion for this transaction and quiesces any
+    /// active escrowed rows on `tree` before opening a general VDBE write cursor or `clear`.
+    fn prepare_general_write_tree(&self, tree: u64) -> Result<()> {
+        if self.db.v.escrow_table().is_none() {
+            return Ok(());
+        }
+        let newly_pinned = self.pin_general_write_tree_for_txn(tree);
+        if !self.db.v.tree_has_active_escrow(tree) {
+            return Ok(());
+        }
+        let res = {
+            let _trans = self.storage.escrow_transition.lock();
+            let mut d = self.d.lock();
+            self.db.quiesce_escrow_tree(&mut d, tree)
+        };
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.unpin_newly_pinned_write_tree(tree, newly_pinned);
+                if matches!(err, LimboError::WriteWriteConflict) && self.own_txn_holds_escrow() {
+                    self.db.v.request_escrow_tree_quiesce(tree);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn own_txn_holds_escrow(&self) -> bool {
+        let shared = {
+            let state = self.state.lock();
+            state.shared_txn().cloned()
+        };
+        shared
+            .as_ref()
+            .is_some_and(|s| s.lock().as_ref().is_some_and(Txn::holds_escrow))
+    }
+
+    /// Quiesces a single active escrowed row `(tree, rowid)` before a direct `PointUpdate`,
+    /// `PointDelete`, or `PointInsert`.
+    fn quiesce_escrow_row_for_write(
+        &self,
+        tree: u64,
+        rowid: i64,
+        own_holds_escrow: bool,
+    ) -> Result<()> {
+        let rowid8 = rowid_key(rowid);
+        if !self.db.v.row_has_active_escrow(tree, &rowid8) {
+            return Ok(());
+        }
+        let res = {
+            let _trans = self.storage.escrow_transition.lock();
+            let mut d = self.d.lock();
+            self.db.quiesce_escrow_row(&mut d, tree, &rowid8)
+        };
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if matches!(err, LimboError::WriteWriteConflict) && own_holds_escrow {
+                    self.db.v.request_escrow_tree_quiesce(tree);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Lazily enables escrow and registers `(tree, rowid, col_idx)` with `domain` when `tree`
+    /// has no kept `COLUMNAR` feed and no active general write cursor.
+    fn try_register_escrow_slot(
+        &self,
+        tree: u64,
+        rowid: i64,
+        col_idx: u16,
+        domain: IntDomain,
+    ) -> Result<EscrowRegOutcome> {
+        if self.db.has_column_feed(tree) {
+            return Ok(EscrowRegOutcome::Declined);
+        }
+        if self.storage.ensure_escrow_enabled().is_none() {
+            return Ok(EscrowRegOutcome::Declined);
+        }
+        let _trans = self.storage.escrow_transition.lock();
+        if self.db.has_column_feed(tree) || self.storage.is_general_write_pinned(tree) {
+            return Ok(EscrowRegOutcome::Declined);
+        }
+        let rowid8 = rowid_key(rowid);
+        if self
+            .db
+            .v
+            .escrow_column_for(tree, &rowid8, col_idx)
+            .is_some()
+        {
+            if let Some(reg_at) = self.db.v.escrow_registered_at(tree, &rowid8, col_idx) {
+                self.storage.note_escrow_registered_at(reg_at);
+            }
+            return Ok(EscrowRegOutcome::Registered);
+        }
+        let registered = {
+            let mut d = self.d.lock();
+            self.db
+                .register_escrow_column_if(&mut d, tree, &rowid8, col_idx, domain, || {
+                    !self.storage.is_general_write_pinned(tree)
+                })
+        };
+        match registered {
+            Ok(Some(_)) => {
+                let reg_at = self
+                    .db
+                    .v
+                    .escrow_registered_at(tree, &rowid8, col_idx)
+                    .unwrap_or_else(|| self.db.v.clock.published());
+                self.storage.note_escrow_registered_at(reg_at);
+                Ok(EscrowRegOutcome::Registered)
+            }
+            Err(LimboError::WriteWriteConflict) => Ok(EscrowRegOutcome::OpenWriter),
+            Ok(None)
+            | Err(
+                LimboError::InvalidArgument(_)
+                | LimboError::MemoryBudget(_)
+                | LimboError::IntegerOverflow,
+            ) => Ok(EscrowRegOutcome::Declined),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn drain_pending_escrow_quiesces(&self) -> Result<()> {
+        let drained = self.db.v.take_pending_escrow_quiesce_trees();
+        if drained.is_empty() {
+            return Ok(());
+        }
+        let mut first_err: Option<LimboError> = None;
+        for tree in drained {
+            if !self.db.v.tree_has_active_escrow(tree) {
+                continue;
+            }
+            let res = {
+                let _trans = self.storage.escrow_transition.lock();
+                let mut d = self.d.lock();
+                self.db.quiesce_escrow_tree(&mut d, tree)
+            };
+            match res {
+                Ok(_) => {}
+                Err(LimboError::WriteWriteConflict) => {
+                    self.db.v.request_escrow_tree_quiesce(tree);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn drain_pending_escrow_promotions(&self) {
+        let drained = {
+            let mut pending = self.storage.pending_escrow.lock();
+            self.storage
+                .pending_escrow_flag
+                .store(false, Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for promo in drained {
+            if matches!(
+                self.try_register_escrow_slot(promo.tree, promo.rowid, promo.col_idx, promo.domain),
+                Ok(EscrowRegOutcome::OpenWriter)
+            ) {
+                self.storage.queue_pending_escrow(promo);
+            }
+        }
+    }
+
+    /// Verifies (or initializes on a newly created table before its first cursor open) that
+    /// `index_tree` uses [`KeyOrder::UniqueIntBe8`].
+    fn ensure_unique_int_index_order(&self, index_tree: u64) -> Result<bool> {
+        let slot = match self.storage.orders.read().get(&index_tree).cloned() {
+            Some(slot) => slot,
+            None => return Ok(false),
+        };
+        if let Some(existing) = slot.get() {
+            return Ok(matches!(existing, KeyOrder::UniqueIntBe8(_)));
+        }
+        let key_info = KeyInfo {
+            sort_order: SortOrder::Asc,
+            collation: CollationSeq::Binary,
+            nulls_order: None,
+        };
+        let info = match IndexInfo::new([key_info, key_info], true, 2, true) {
+            Ok(info) => Arc::new(info.with_unique_int_be8(true)),
+            Err(_) => return Err(LimboError::OutOfMemory),
+        };
+        let order = KeyOrder::unique_int_be8(info);
+        self.db
+            .order_tree(&mut self.d.lock(), index_tree, encode_order(&order)?)?;
+        self.db.v.mark_tree_byte_order(index_tree);
+        let installed = slot.get_or_init(|| order);
+        Ok(matches!(installed, KeyOrder::UniqueIntBe8(_)))
+    }
+
+    fn begin_direct_write_txn(
+        &self,
+        schema_cookie: u32,
+        in_txn: bool,
+    ) -> Result<Option<PreparedDirectWrite>> {
+        // Mirror `vdbe/execute.rs` autocommit write fast path: capture `published()` BEFORE
+        // validating the cached schema cookie so a prior DDL on this connection does not leave a
+        // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
+        // this point is still caught at commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
+        let autocommit_header_at = (!in_txn).then(|| self.db.v.clock.published());
+        if !self.storage.schema_cookie_matches(schema_cookie) {
+            return Ok(None);
+        }
+        let (shared, opened_txn, is_read_committed) = {
+            let mut state = self.state.lock();
+            if in_txn {
+                if matches!(state.tx, ActiveTx::ReadOnlySnap { .. })
+                    || state.failed.is_some()
+                    || !state.made.is_empty()
+                    || !state.dropped.is_empty()
+                    || !state.undone.is_empty()
+                {
+                    return Ok(None);
+                }
+                let is_rc = state.level.is_some_and(Level::statement_snapshots);
+                match &state.tx {
+                    ActiveTx::Txn(t) => (t.clone(), false, is_rc),
+                    ActiveTx::None => (
+                        self.txn_locked(&mut state, true, Opening::InTransaction)?,
+                        true,
+                        is_rc,
+                    ),
+                    ActiveTx::ReadOnlySnap { .. } => return Ok(None),
+                }
+            } else {
+                if !matches!(state.tx, ActiveTx::None)
+                    || state.failed.is_some()
+                    || !state.statements.is_empty()
+                    || !state.named.is_empty()
+                    || !state.made.is_empty()
+                    || !state.dropped.is_empty()
+                    || !state.undone.is_empty()
+                {
+                    return Ok(None);
+                }
+                if let Some(at) = autocommit_header_at {
+                    self.header_at.store(at, Ordering::Release);
+                }
+                let is_rc = state.level.is_some_and(Level::statement_snapshots);
+                (
+                    self.txn_locked(&mut state, true, Opening::Autocommit)?,
+                    true,
+                    is_rc,
+                )
+            }
+        };
+        let sp = {
+            let guard = shared.lock();
+            let Some(txn) = guard.as_ref() else {
+                drop(guard);
+                self.rollback_opened_for_fallback(opened_txn)?;
+                return Ok(None);
+            };
+            if txn.has_buffered_writes() || txn.takes_unsealed_renewal() {
+                drop(guard);
+                self.rollback_opened_for_fallback(opened_txn)?;
+                return Ok(None);
+            }
+            if in_txn {
+                Some(txn.savepoint())
+            } else {
+                None
+            }
+        };
+        if !self.storage.schema_cookie_matches(schema_cookie) {
+            self.rollback_opened_for_fallback(opened_txn)?;
+            return Ok(None);
+        }
+        Ok(Some(PreparedDirectWrite {
+            shared,
+            opened_txn,
+            sp,
+            is_read_committed,
+        }))
+    }
+
+    fn rollback_direct_write_for_fallback(&self, prep: &PreparedDirectWrite) -> Result<()> {
+        if prep.opened_txn {
+            self.finish(true)?;
+        } else if let Some(sp) = prep.sp {
+            let mut guard = prep.shared.lock();
+            if let Some(txn) = guard.as_mut() {
+                let mut d = self.d.lock();
+                self.db.rollback_to(&mut d, txn, sp)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback_direct_write_after_error(
+        &self,
+        prep: &PreparedDirectWrite,
+        in_txn: bool,
+        rollback_whole_txn: bool,
+        context: &'static str,
+    ) {
+        self.refused();
+        if !in_txn || rollback_whole_txn {
+            self.rollback_opened_after_error(true, context);
+        } else if let Some(sp) = prep.sp {
+            let mut guard = prep.shared.lock();
+            if let Some(txn) = guard.as_mut() {
+                let mut d = self.d.lock();
+                if let Err(error) = self.db.rollback_to(&mut d, txn, sp) {
+                    tracing::warn!(
+                        target: "amphora.versioned",
+                        event = "statement_rollback_failed",
+                        context,
+                        %error,
+                        "failed to roll back direct write statement savepoint"
+                    );
+                }
+            }
+        }
+    }
+
+    fn finish_direct_write(
+        &self,
+        in_txn: bool,
+        async_durable: bool,
+        changes: i64,
+        last_insert_rowid: Option<i64>,
+    ) -> Result<DirectWriteOutcome> {
+        if !in_txn {
+            let pending_durable_ts = self.finish_with_durability(false, async_durable)?;
+            Ok(DirectWriteOutcome::Done {
+                changes,
+                last_insert_rowid,
+                pending_durable_ts,
+            })
+        } else {
+            self.settle_open_snapshot()?;
+            Ok(DirectWriteOutcome::Done {
+                changes,
+                last_insert_rowid,
+                pending_durable_ts: None,
+            })
+        }
+    }
+
+    fn resolve_direct_write_target(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+        route: PointLookupRoute,
+        key: i64,
+    ) -> Result<ResolvedWriteTarget> {
+        match route {
+            PointLookupRoute::Rowid { table_root } => {
+                let Ok(table_tree) = tree_of(table_root) else {
+                    return Ok(ResolvedWriteTarget::Fallback);
+                };
+                Ok(ResolvedWriteTarget::Found {
+                    table_tree,
+                    rowid: key,
+                    index_tree: None,
+                })
+            }
+            PointLookupRoute::UniqueIntIndex {
+                index_root,
+                table_root,
+            } => {
+                let (Ok(index_tree), Ok(table_tree)) = (tree_of(index_root), tree_of(table_root))
+                else {
+                    return Ok(ResolvedWriteTarget::Fallback);
+                };
+                let key8 = rowid_key(key);
+                let found = self.db.get(d, &txn.snapshot(), index_tree, &key8)?;
+                if txn.tracks_reads() {
+                    self.db.v.keep_point(txn, index_tree, &key8)?;
+                }
+                match found {
+                    None => Ok(ResolvedWriteTarget::Missing),
+                    Some(val_bytes) => {
+                        let bytes: [u8; 8] = val_bytes.as_slice().try_into().map_err(|_| {
+                            LimboError::Corrupt(
+                                "versioned storage: unique integer index value not 8 bytes".into(),
+                            )
+                        })?;
+                        let rowid = i64::from_be_bytes(bytes);
+                        Ok(ResolvedWriteTarget::Found {
+                            table_tree,
+                            rowid,
+                            index_tree: Some(index_tree),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs `try_escrow_add` on an expected-registered slot, returning
+    /// [`EscrowApplyOutcome::NotRegistered`] if a concurrent quiesce unregistered the column in
+    /// the TOCTOU window, translating `Constraint` into unmatched `WHERE` (`changes = 0`),
+    /// `CHECK` failure (`23514`), or transient headroom contention (`WriteWriteConflict`), and
+    /// mapping `IntegerOverflow` to `22003` on PG.
+    fn apply_escrow_add_on_txn(
+        &self,
+        txn: &mut Txn,
+        plan: &CommutativeDeltaPlan,
+        table_tree: u64,
+        rowid: i64,
+        delta: EscrowDelta,
+    ) -> Result<EscrowApplyOutcome> {
+        let rowid8 = rowid_key(rowid);
+        if txn.tracks_reads() && (delta.where_min.is_some() || delta.where_max.is_some()) {
+            self.db.v.keep_point(txn, table_tree, &rowid8)?;
+        }
+        match self
+            .db
+            .v
+            .try_escrow_add(txn, table_tree, &rowid8, plan.target_col_idx, delta)
+        {
+            Ok(super::version::EscrowAddOutcome::Applied) => Ok(EscrowApplyOutcome::Applied(1)),
+            Ok(super::version::EscrowAddOutcome::NotRegistered) => {
+                Ok(EscrowApplyOutcome::NotRegistered)
+            }
+            Err(LimboError::Constraint(_)) => {
+                let Some(cur) =
+                    self.db
+                        .v
+                        .try_escrow_value(txn, table_tree, &rowid8, plan.target_col_idx)?
+                else {
+                    return Ok(EscrowApplyOutcome::NotRegistered);
+                };
+                let outcome = i128::from(cur)
+                    .checked_add(i128::from(delta.delta))
+                    .ok_or_else(|| plan.overflow_error())?;
+                if delta.where_min.is_some_and(|m| outcome < i128::from(m))
+                    || delta.where_max.is_some_and(|m| outcome > i128::from(m))
+                {
+                    return Ok(EscrowApplyOutcome::Applied(0));
+                }
+                let (least, greatest) = plan.domain.range();
+                if outcome < i128::from(least) || outcome > i128::from(greatest) {
+                    return Err(plan.overflow_error());
+                }
+                if delta.min_bound.is_some_and(|m| outcome < i128::from(m))
+                    || delta.max_bound.is_some_and(|m| outcome > i128::from(m))
+                {
+                    return Err(plan.check_violation_error());
+                }
+                Err(LimboError::WriteWriteConflict)
+            }
+            Err(LimboError::IntegerOverflow) => Err(plan.overflow_error()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn execute_direct_escrow_step(
+        &self,
+        txn: &mut Txn,
+        plan: &CommutativeDeltaPlan,
+        target: DirectEscrowTarget,
+        delta: EscrowDelta,
+        can_renew: bool,
+    ) -> DeltaStepResult {
+        if txn.start < target.reg_at {
+            if can_renew {
+                if let Err(err) = self.db.v.clock.renew(txn) {
+                    return DeltaStepResult::Error {
+                        err,
+                        rollback_whole_txn: true,
+                    };
+                }
+            } else {
+                return DeltaStepResult::Error {
+                    err: LimboError::WriteWriteConflict,
+                    rollback_whole_txn: true,
+                };
+            }
+        }
+        match self.apply_escrow_add_on_txn(txn, plan, target.table_tree, target.rowid, delta) {
+            Ok(EscrowApplyOutcome::Applied(changes)) => DeltaStepResult::Done(changes),
+            Ok(EscrowApplyOutcome::NotRegistered) => DeltaStepResult::Fallback,
+            Err(err) => DeltaStepResult::Error {
+                rollback_whole_txn: matches!(
+                    err,
+                    LimboError::WriteWriteConflict
+                        | LimboError::SchemaConflict
+                        | LimboError::SerializationFailure
+                ),
+                err,
+            },
+        }
+    }
+
+    /// Executes [`crate::translate::direct::DirectPlan::CommutativeDeltaUpdate`] with zero VDBE
+    /// instructions: uses lock-free [`super::version::Versioned::escrow_add`] on registered hot
+    /// rows, and executes direct B-link delta patching on cold rows with automatic zero-knob
+    /// contention-triggered escrow promotion (`docs/design/engine.md §16.8`).
+    pub(crate) fn execute_direct_delta_update(
+        &self,
+        plan: &CommutativeDeltaPlan,
+        key: i64,
+        delta: EscrowDelta,
+        in_txn: bool,
+        async_durable: bool,
+    ) -> Result<DirectWriteOutcome> {
+        if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
+            let Ok(index_tree) = tree_of(index_root) else {
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            if !self.ensure_unique_int_index_order(index_tree)? {
+                return Ok(DirectWriteOutcome::Fallback);
+            }
+        }
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, in_txn)? else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+        let step_result = {
+            let mut guard = prep.shared.lock();
+            let Some(txn) = guard.as_mut() else {
+                drop(guard);
+                self.rollback_direct_write_for_fallback(&prep)?;
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            let mut d = self.d.lock();
+            let target = self.resolve_direct_write_target(&mut d, txn, plan.route, key)?;
+            match target {
+                ResolvedWriteTarget::Fallback => DeltaStepResult::Fallback,
+                ResolvedWriteTarget::Missing => DeltaStepResult::Done(0),
+                ResolvedWriteTarget::Found {
+                    table_tree, rowid, ..
+                } => {
+                    let rowid8 = rowid_key(rowid);
+                    if let Some(reg_at) =
+                        self.db
+                            .v
+                            .escrow_registered_at(table_tree, &rowid8, plan.target_col_idx)
+                    {
+                        drop(d);
+                        self.execute_direct_escrow_step(
+                            txn,
+                            plan,
+                            DirectEscrowTarget {
+                                table_tree,
+                                rowid,
+                                reg_at,
+                            },
+                            delta,
+                            !in_txn || prep.is_read_committed,
+                        )
+                    } else {
+                        let existing =
+                            match self.db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
+                                Ok(row) => row,
+                                Err(err) => {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error(
+                                        &prep,
+                                        in_txn,
+                                        matches!(
+                                            err,
+                                            LimboError::WriteWriteConflict
+                                                | LimboError::SchemaConflict
+                                                | LimboError::SerializationFailure
+                                        ),
+                                        "execute_direct_delta_update_get",
+                                    );
+                                    return Err(err);
+                                }
+                            };
+                        if txn.tracks_reads() {
+                            if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
+                                drop(d);
+                                drop(guard);
+                                self.rollback_direct_write_after_error(
+                                    &prep,
+                                    in_txn,
+                                    true,
+                                    "execute_direct_delta_update_keep_point",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        match existing {
+                            None => DeltaStepResult::Done(0),
+                            Some(row_bytes) if overflow::continues(&rowid8, &row_bytes) => {
+                                DeltaStepResult::Fallback
+                            }
+                            Some(row_bytes) => {
+                                match escrow_bamboo::decode_record_int_column(
+                                    &row_bytes,
+                                    plan.target_col_idx,
+                                ) {
+                                    Ok(escrow_bamboo::RecordIntColumn::Null) => {
+                                        if delta.where_min.is_some() || delta.where_max.is_some() {
+                                            DeltaStepResult::Done(0)
+                                        } else if plan.target_col_notnull {
+                                            DeltaStepResult::Error {
+                                                err: not_null_error(
+                                                    &plan.table_name,
+                                                    &plan.target_col_name,
+                                                    plan.is_postgres,
+                                                ),
+                                                rollback_whole_txn: false,
+                                            }
+                                        } else {
+                                            match self
+                                                .db
+                                                .put(&mut d, txn, table_tree, &rowid8, &row_bytes)
+                                            {
+                                                Ok(_) => DeltaStepResult::Done(1),
+                                                Err(err) => DeltaStepResult::Error {
+                                                    rollback_whole_txn: matches!(
+                                                        err,
+                                                        LimboError::WriteWriteConflict
+                                                            | LimboError::SchemaConflict
+                                                            | LimboError::SerializationFailure
+                                                    ),
+                                                    err,
+                                                },
+                                            }
+                                        }
+                                    }
+                                    Ok(escrow_bamboo::RecordIntColumn::Int {
+                                        value: cur, ..
+                                    }) => {
+                                        let outcome_opt =
+                                            i128::from(cur).checked_add(i128::from(delta.delta));
+                                        let Some(outcome) = outcome_opt else {
+                                            drop(d);
+                                            drop(guard);
+                                            if plan.is_postgres {
+                                                let err = plan.overflow_error();
+                                                self.rollback_direct_write_after_error(
+                                                    &prep,
+                                                    in_txn,
+                                                    false,
+                                                    "execute_direct_delta_update_overflow",
+                                                );
+                                                return Err(err);
+                                            }
+                                            self.rollback_direct_write_for_fallback(&prep)?;
+                                            return Ok(DirectWriteOutcome::Fallback);
+                                        };
+                                        if delta.where_min.is_some_and(|m| outcome < i128::from(m))
+                                            || delta
+                                                .where_max
+                                                .is_some_and(|m| outcome > i128::from(m))
+                                        {
+                                            DeltaStepResult::Done(0)
+                                        } else {
+                                            let (least, greatest) = plan.domain.range();
+                                            if outcome < i128::from(least)
+                                                || outcome > i128::from(greatest)
+                                            {
+                                                if plan.is_postgres {
+                                                    DeltaStepResult::Error {
+                                                        err: plan.overflow_error(),
+                                                        rollback_whole_txn: false,
+                                                    }
+                                                } else {
+                                                    DeltaStepResult::Fallback
+                                                }
+                                            } else if delta
+                                                .min_bound
+                                                .is_some_and(|m| outcome < i128::from(m))
+                                                || delta
+                                                    .max_bound
+                                                    .is_some_and(|m| outcome > i128::from(m))
+                                            {
+                                                DeltaStepResult::Error {
+                                                    err: plan.check_violation_error(),
+                                                    rollback_whole_txn: false,
+                                                }
+                                            } else {
+                                                match i64::try_from(outcome)
+                                                    .map_err(|_| ())
+                                                    .and_then(|new_val| {
+                                                        escrow_bamboo::patch_record_int_column(
+                                                            &row_bytes,
+                                                            plan.target_col_idx,
+                                                            |_| Ok(new_val),
+                                                        )
+                                                        .map_err(|_| ())
+                                                    }) {
+                                                    Err(()) => DeltaStepResult::Fallback,
+                                                    Ok(patched) => {
+                                                        match self.db.put(
+                                                            &mut d,
+                                                            txn,
+                                                            table_tree,
+                                                            &rowid8,
+                                                            &patched,
+                                                        ) {
+                                                            Ok(_) => DeltaStepResult::Done(1),
+                                                            Err(
+                                                                err @ (LimboError::WriteWriteConflict
+                                                                | LimboError::RowTaken(_)),
+                                                            ) => DeltaStepResult::Contended {
+                                                                table_tree,
+                                                                rowid,
+                                                                err,
+                                                            },
+                                                            Err(LimboError::InvalidArgument(_))
+                                                                if self
+                                                                    .db
+                                                                    .v
+                                                                    .escrow_column_for(
+                                                                        table_tree,
+                                                                        &rowid8,
+                                                                        plan.target_col_idx,
+                                                                    )
+                                                                    .is_some() =>
+                                                            {
+                                                                DeltaStepResult::Contended {
+                                                                    table_tree,
+                                                                    rowid,
+                                                                    err: LimboError::WriteWriteConflict,
+                                                                }
+                                                            }
+                                                            Err(err) => DeltaStepResult::Error {
+                                                                rollback_whole_txn: matches!(
+                                                                    err,
+                                                                    LimboError::SchemaConflict
+                                                                        | LimboError::SerializationFailure
+                                                                ),
+                                                                err,
+                                                            },
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(LimboError::InvalidArgument(_)) => {
+                                        DeltaStepResult::Fallback
+                                    }
+                                    Err(err) => DeltaStepResult::Error {
+                                        err,
+                                        rollback_whole_txn: false,
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match step_result {
+            DeltaStepResult::Fallback => {
+                self.rollback_direct_write_for_fallback(&prep)?;
+                Ok(DirectWriteOutcome::Fallback)
+            }
+            DeltaStepResult::Done(changes) => {
+                self.finish_direct_write(in_txn, async_durable, changes, None)
+            }
+            DeltaStepResult::Error {
+                err,
+                rollback_whole_txn,
+            } => {
+                self.rollback_direct_write_after_error(
+                    &prep,
+                    in_txn,
+                    rollback_whole_txn,
+                    "execute_direct_delta_update_err",
+                );
+                Err(err)
+            }
+            DeltaStepResult::Contended {
+                table_tree,
+                rowid,
+                err,
+            } => {
+                let reg_outcome = self
+                    .try_register_escrow_slot(table_tree, rowid, plan.target_col_idx, plan.domain)
+                    .unwrap_or(EscrowRegOutcome::Declined);
+                let promoted = reg_outcome == EscrowRegOutcome::Registered;
+                if promoted && (!in_txn || prep.is_read_committed) {
+                    if !in_txn {
+                        self.rollback_opened_after_error(
+                            true,
+                            "execute_direct_delta_update_promote_autocommit",
+                        );
+                        let Some(fresh) = self.begin_direct_write_txn(plan.schema_cookie, false)?
+                        else {
+                            return Ok(DirectWriteOutcome::Fallback);
+                        };
+                        let res = {
+                            let mut guard = fresh.shared.lock();
+                            match guard.as_mut() {
+                                Some(txn) => self
+                                    .apply_escrow_add_on_txn(txn, plan, table_tree, rowid, delta),
+                                None => Err(err),
+                            }
+                        };
+                        match res {
+                            Ok(EscrowApplyOutcome::Applied(changes)) => {
+                                return self.finish_direct_write(
+                                    false,
+                                    async_durable,
+                                    changes,
+                                    None,
+                                );
+                            }
+                            Ok(EscrowApplyOutcome::NotRegistered) => {
+                                self.rollback_direct_write_for_fallback(&fresh)?;
+                                return Ok(DirectWriteOutcome::Fallback);
+                            }
+                            Err(e) => {
+                                self.rollback_direct_write_after_error(
+                                    &fresh,
+                                    false,
+                                    true,
+                                    "execute_direct_delta_update_promoted_retry",
+                                );
+                                return Err(e);
+                            }
+                        }
+                    }
+                    // Explicit READ COMMITTED: roll back statement savepoint, renew snapshot,
+                    // and execute `escrow_add` cleanly without aborting the transaction.
+                    let retry_res = {
+                        let mut guard = prep.shared.lock();
+                        match guard.as_mut() {
+                            Some(txn) => {
+                                if let Some(sp) = prep.sp {
+                                    let mut d = self.d.lock();
+                                    let _ = self.db.rollback_to(&mut d, txn, sp);
+                                }
+                                self.db.v.clock.renew(txn).and_then(|()| {
+                                    self.apply_escrow_add_on_txn(
+                                        txn, plan, table_tree, rowid, delta,
+                                    )
+                                })
+                            }
+                            None => Err(err),
+                        }
+                    };
+                    match retry_res {
+                        Ok(EscrowApplyOutcome::Applied(changes)) => {
+                            return self.finish_direct_write(true, async_durable, changes, None);
+                        }
+                        Ok(EscrowApplyOutcome::NotRegistered) => {
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        }
+                        Err(e) => {
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                true,
+                                matches!(
+                                    e,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_delta_update_rc_retry",
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+                let rollback_whole_txn = matches!(err, LimboError::WriteWriteConflict);
+                self.rollback_direct_write_after_error(
+                    &prep,
+                    in_txn,
+                    rollback_whole_txn,
+                    "execute_direct_delta_update_contended",
+                );
+                // Queue AFTER rolling back this contender's own transaction so our own
+                // `Switch::end(rollback = true)` never drains and retries while the holder is open.
+                if reg_outcome == EscrowRegOutcome::OpenWriter {
+                    self.storage.queue_pending_escrow(PendingEscrowPromotion {
+                        tree: table_tree,
+                        rowid,
+                        col_idx: plan.target_col_idx,
+                        domain: plan.domain,
+                    });
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Executes [`crate::translate::direct::DirectPlan::PointUpdate`] with zero VDBE instructions.
+    pub(crate) fn execute_direct_point_update<'a>(
+        &self,
+        plan: &PointUpdatePlan,
+        key: i64,
+        get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
+        opts: DirectWriteOpts,
+    ) -> Result<DirectWriteOutcome> {
+        if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
+            let Ok(index_tree) = tree_of(index_root) else {
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            if !self.ensure_unique_int_index_order(index_tree)? {
+                return Ok(DirectWriteOutcome::Fallback);
+            }
+        }
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, opts.in_txn)? else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+        let step_result = {
+            let mut guard = prep.shared.lock();
+            let Some(mut txn) = guard.as_mut() else {
+                drop(guard);
+                self.rollback_direct_write_for_fallback(&prep)?;
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            let mut d = self.d.lock();
+            match self.resolve_direct_write_target(&mut d, txn, plan.route, key)? {
+                ResolvedWriteTarget::Fallback => SimpleWriteStep::Fallback,
+                ResolvedWriteTarget::Missing => SimpleWriteStep::Done(0, None),
+                ResolvedWriteTarget::Found {
+                    table_tree, rowid, ..
+                } => {
+                    let rowid8 = rowid_key(rowid);
+                    if self.db.v.escrow_table().is_some()
+                        && self.db.v.row_has_active_escrow(table_tree, &rowid8)
+                    {
+                        let own_holds_escrow = txn.holds_escrow();
+                        drop(d);
+                        drop(guard);
+                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
+                        if let Err(err) =
+                            self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
+                        {
+                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                opts.in_txn,
+                                matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_point_update_escrow_quiesce",
+                            );
+                            return Err(err);
+                        }
+                        guard = prep.shared.lock();
+                        let Some(txn_ref) = guard.as_mut() else {
+                            drop(guard);
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        };
+                        if !opts.in_txn || prep.is_read_committed {
+                            if let Err(err) = self.db.v.clock.renew(txn_ref) {
+                                drop(guard);
+                                self.rollback_direct_write_after_error(
+                                    &prep,
+                                    opts.in_txn,
+                                    true,
+                                    "execute_direct_point_update_renew",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        txn = txn_ref;
+                        d = self.d.lock();
+                    }
+                    let existing = match self.db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
+                        Ok(row) => row,
+                        Err(err) => {
+                            drop(d);
+                            drop(guard);
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                opts.in_txn,
+                                matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_point_update_get",
+                            );
+                            return Err(err);
+                        }
+                    };
+                    if txn.tracks_reads() {
+                        if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
+                            drop(d);
+                            drop(guard);
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                opts.in_txn,
+                                true,
+                                "execute_direct_point_update_keep_point",
+                            );
+                            return Err(err);
+                        }
+                    }
+                    match existing {
+                        None => SimpleWriteStep::Done(0, None),
+                        Some(row_bytes) if overflow::continues(&rowid8, &row_bytes) => {
+                            SimpleWriteStep::Fallback
+                        }
+                        Some(row_bytes) => {
+                            let mut existing_vals: SmallVec<[Value; 8]> =
+                                SmallVec::with_capacity(plan.columns.len());
+                            let iter_res = ValueIterator::new(&row_bytes);
+                            let mut iter = match iter_res {
+                                Ok(it) => it,
+                                Err(err) => {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error(
+                                        &prep,
+                                        opts.in_txn,
+                                        false,
+                                        "execute_direct_point_update_iter",
+                                    );
+                                    return Err(err);
+                                }
+                            };
+                            for col_meta in plan.columns.iter() {
+                                let val = match iter.next() {
+                                    Some(Ok(vref)) => match vref.to_owned() {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            drop(d);
+                                            drop(guard);
+                                            self.rollback_direct_write_after_error(
+                                                &prep,
+                                                opts.in_txn,
+                                                false,
+                                                "execute_direct_point_update_oom",
+                                            );
+                                            return Err(LimboError::OutOfMemory);
+                                        }
+                                    },
+                                    Some(Err(err)) => {
+                                        drop(d);
+                                        drop(guard);
+                                        self.rollback_direct_write_after_error(
+                                            &prep,
+                                            opts.in_txn,
+                                            false,
+                                            "execute_direct_point_update_decode",
+                                        );
+                                        return Err(err);
+                                    }
+                                    None => col_meta.default.clone().unwrap_or(Value::Null),
+                                };
+                                existing_vals.push(val);
+                            }
+                            let mut updates: SmallVec<[(usize, Value); 4]> =
+                                SmallVec::with_capacity(plan.assignments.len());
+                            let mut eval_outcome: Option<SimpleWriteStep> = None;
+                            for (phys_col, expr) in plan.assignments.iter() {
+                                let Some(col_meta) = plan.columns.get(*phys_col) else {
+                                    eval_outcome = Some(SimpleWriteStep::Fallback);
+                                    break;
+                                };
+                                match eval_direct_value(
+                                    expr,
+                                    Some(&existing_vals),
+                                    &get_param,
+                                    plan.is_postgres,
+                                ) {
+                                    Ok(Some(mut new_val)) => {
+                                        match coerce_and_validate_column(
+                                            &plan.table_name,
+                                            col_meta,
+                                            &mut new_val,
+                                            plan.is_postgres,
+                                            plan.is_strict,
+                                            opts.fp_digits,
+                                        ) {
+                                            Ok(true) => updates.push((*phys_col, new_val)),
+                                            Ok(false) => {
+                                                eval_outcome = Some(SimpleWriteStep::Fallback);
+                                                break;
+                                            }
+                                            Err(err) => {
+                                                eval_outcome = Some(SimpleWriteStep::Error {
+                                                    err,
+                                                    rollback_whole_txn: false,
+                                                });
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        eval_outcome = Some(SimpleWriteStep::Fallback);
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        eval_outcome = Some(SimpleWriteStep::Error {
+                                            err,
+                                            rollback_whole_txn: false,
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(early) = eval_outcome {
+                                early
+                            } else {
+                                for (phys_col, new_val) in updates {
+                                    if let Some(slot) = existing_vals.get_mut(phys_col) {
+                                        *slot = new_val;
+                                    }
+                                }
+                                match ImmutableRecord::from_values(
+                                    existing_vals.iter(),
+                                    existing_vals.len(),
+                                ) {
+                                    Err(err) => SimpleWriteStep::Error {
+                                        err,
+                                        rollback_whole_txn: false,
+                                    },
+                                    Ok(record) => {
+                                        match self.db.put(
+                                            &mut d,
+                                            txn,
+                                            table_tree,
+                                            &rowid8,
+                                            record.get_payload(),
+                                        ) {
+                                            Ok(_) => SimpleWriteStep::Done(1, None),
+                                            Err(LimboError::InvalidArgument(_))
+                                                if self
+                                                    .db
+                                                    .v
+                                                    .row_has_active_escrow(table_tree, &rowid8) =>
+                                            {
+                                                SimpleWriteStep::Error {
+                                                    err: LimboError::WriteWriteConflict,
+                                                    rollback_whole_txn: true,
+                                                }
+                                            }
+                                            Err(err) => SimpleWriteStep::Error {
+                                                rollback_whole_txn: matches!(
+                                                    err,
+                                                    LimboError::WriteWriteConflict
+                                                        | LimboError::SchemaConflict
+                                                        | LimboError::SerializationFailure
+                                                ),
+                                                err,
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        self.finalize_simple_write(step_result, &prep, opts.in_txn, opts.async_durable)
+    }
+
+    /// Executes [`crate::translate::direct::DirectPlan::PointDelete`] with zero VDBE instructions.
+    pub(crate) fn execute_direct_point_delete(
+        &self,
+        plan: &PointDeletePlan,
+        key: i64,
+        in_txn: bool,
+        async_durable: bool,
+    ) -> Result<DirectWriteOutcome> {
+        if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
+            let Ok(index_tree) = tree_of(index_root) else {
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            if !self.ensure_unique_int_index_order(index_tree)? {
+                return Ok(DirectWriteOutcome::Fallback);
+            }
+        }
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, in_txn)? else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+        let step_result = {
+            let mut guard = prep.shared.lock();
+            let Some(mut txn) = guard.as_mut() else {
+                drop(guard);
+                self.rollback_direct_write_for_fallback(&prep)?;
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            let mut d = self.d.lock();
+            match self.resolve_direct_write_target(&mut d, txn, plan.route, key)? {
+                ResolvedWriteTarget::Fallback => SimpleWriteStep::Fallback,
+                ResolvedWriteTarget::Missing => SimpleWriteStep::Done(0, None),
+                ResolvedWriteTarget::Found {
+                    table_tree,
+                    rowid,
+                    index_tree,
+                } => {
+                    let rowid8 = rowid_key(rowid);
+                    if self.db.v.escrow_table().is_some()
+                        && self.db.v.row_has_active_escrow(table_tree, &rowid8)
+                    {
+                        let own_holds_escrow = txn.holds_escrow();
+                        drop(d);
+                        drop(guard);
+                        let newly_pinned = self.pin_general_write_tree_for_txn(table_tree);
+                        if let Err(err) =
+                            self.quiesce_escrow_row_for_write(table_tree, rowid, own_holds_escrow)
+                        {
+                            self.unpin_newly_pinned_write_tree(table_tree, newly_pinned);
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                in_txn,
+                                matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                "execute_direct_point_delete_escrow_quiesce",
+                            );
+                            return Err(err);
+                        }
+                        guard = prep.shared.lock();
+                        let Some(txn_ref) = guard.as_mut() else {
+                            drop(guard);
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        };
+                        if !in_txn || prep.is_read_committed {
+                            if let Err(err) = self.db.v.clock.renew(txn_ref) {
+                                drop(guard);
+                                self.rollback_direct_write_after_error(
+                                    &prep,
+                                    in_txn,
+                                    true,
+                                    "execute_direct_point_delete_renew",
+                                );
+                                return Err(err);
+                            }
+                        }
+                        txn = txn_ref;
+                        d = self.d.lock();
+                    }
+                    let removed_table = self.db.remove(&mut d, txn, table_tree, &rowid8);
+                    match removed_table {
+                        Ok(Some(_)) => {
+                            if let Some(idx_tree) = index_tree {
+                                let key8 = rowid_key(key);
+                                match self.db.remove(&mut d, txn, idx_tree, &key8) {
+                                    Ok(_) => SimpleWriteStep::Done(1, None),
+                                    Err(err) => SimpleWriteStep::Error {
+                                        rollback_whole_txn: matches!(
+                                            err,
+                                            LimboError::WriteWriteConflict
+                                                | LimboError::SchemaConflict
+                                                | LimboError::SerializationFailure
+                                        ),
+                                        err,
+                                    },
+                                }
+                            } else {
+                                SimpleWriteStep::Done(1, None)
+                            }
+                        }
+                        Ok(None) => {
+                            if txn.tracks_reads() {
+                                if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
+                                    drop(d);
+                                    drop(guard);
+                                    self.rollback_direct_write_after_error(
+                                        &prep,
+                                        in_txn,
+                                        true,
+                                        "execute_direct_point_delete_keep_point",
+                                    );
+                                    return Err(err);
+                                }
+                            }
+                            SimpleWriteStep::Done(0, None)
+                        }
+                        Err(LimboError::InvalidArgument(_))
+                            if self.db.v.row_has_active_escrow(table_tree, &rowid8) =>
+                        {
+                            SimpleWriteStep::Error {
+                                err: LimboError::WriteWriteConflict,
+                                rollback_whole_txn: true,
+                            }
+                        }
+                        Err(err) => SimpleWriteStep::Error {
+                            rollback_whole_txn: matches!(
+                                err,
+                                LimboError::WriteWriteConflict
+                                    | LimboError::SchemaConflict
+                                    | LimboError::SerializationFailure
+                            ),
+                            err,
+                        },
+                    }
+                }
+            }
+        };
+        self.finalize_simple_write(step_result, &prep, in_txn, async_durable)
+    }
+
+    /// Executes [`crate::translate::direct::DirectPlan::PointInsert`] with zero VDBE instructions.
+    pub(crate) fn execute_direct_point_insert<'a>(
+        &self,
+        plan: &PointInsertPlan,
+        get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
+        opts: DirectWriteOpts,
+        pager: &Arc<Pager>,
+    ) -> Result<DirectWriteOutcome> {
+        let Ok(table_tree) = tree_of(plan.table_root) else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+        let mut vals: SmallVec<[Value; 8]> = SmallVec::with_capacity(plan.values.len());
+        for (col_meta, expr) in plan.columns.iter().zip(plan.values.iter()) {
+            let Some(mut val) = eval_direct_value(expr, None, &get_param, plan.is_postgres)? else {
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            if !coerce_and_validate_column(
+                &plan.table_name,
+                col_meta,
+                &mut val,
+                plan.is_postgres,
+                plan.is_strict,
+                opts.fp_digits,
+            )? {
+                return Ok(DirectWriteOutcome::Fallback);
+            }
+            vals.push(val);
+        }
+        let (explicit_rowid, rowid_pk_name) = match &plan.rowid_source {
+            InsertRowidSource::AutoGenerated => (None, "rowid"),
+            InsertRowidSource::Explicit {
+                expr,
+                forbids_null,
+                pk_col_name,
+                pg_int_domain,
+            } => {
+                let Some(val) = eval_direct_value(expr, None, &get_param, plan.is_postgres)? else {
+                    return Ok(DirectWriteOutcome::Fallback);
+                };
+                match val {
+                    Value::Null => {
+                        if *forbids_null {
+                            return Err(not_null_error(
+                                &plan.table_name,
+                                pk_col_name,
+                                plan.is_postgres,
+                            ));
+                        }
+                        (None, pk_col_name.as_ref())
+                    }
+                    Value::Numeric(crate::numeric::Numeric::Integer(i)) => {
+                        if let Some(domain) = *pg_int_domain {
+                            let _ = domain.check_i64(i)?;
+                        }
+                        (Some(i), pk_col_name.as_ref())
+                    }
+                    _ => return Ok(DirectWriteOutcome::Fallback),
+                }
+            }
+        };
+        let unique_pk = match &plan.unique_int_pk {
+            None => None,
+            Some(pk_meta) => {
+                let Ok(idx_tree) = tree_of(pk_meta.index_root) else {
+                    return Ok(DirectWriteOutcome::Fallback);
+                };
+                let Some(Value::Numeric(crate::numeric::Numeric::Integer(pk_val))) =
+                    vals.get(pk_meta.pk_col_idx)
+                else {
+                    return Ok(DirectWriteOutcome::Fallback);
+                };
+                if !self.ensure_unique_int_index_order(idx_tree)? {
+                    return Ok(DirectWriteOutcome::Fallback);
+                }
+                Some((idx_tree, *pk_val, pk_meta.pk_col_name.as_ref()))
+            }
+        };
+        let record = ImmutableRecord::from_values(vals.iter(), vals.len())?;
+        let Some(prep) = self.begin_direct_write_txn(plan.schema_cookie, opts.in_txn)? else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+
+        // Pre-seed the tree's lock-free RowidAllocator outside `shared.lock()` on first auto-rowid
+        // insert into a cold/reopened table.
+        let mut allocated_rowid = explicit_rowid;
+        if allocated_rowid.is_none() {
+            let alloc_probe = {
+                let mut guard = prep.shared.lock();
+                match guard.as_mut() {
+                    Some(txn) => match self
+                        .db
+                        .v
+                        .try_next_rowid_after_for_txn(txn, table_tree, None)
+                    {
+                        Ok(RowidTryAlloc::Ready(Some((r, _)))) => Ok(Some(r)),
+                        Ok(RowidTryAlloc::Ready(None)) => {
+                            drop(guard);
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        }
+                        Ok(RowidTryAlloc::Uninitialized) => Ok(None),
+                        Err(err) => Err(err),
+                    },
+                    None => {
+                        drop(guard);
+                        self.rollback_direct_write_for_fallback(&prep)?;
+                        return Ok(DirectWriteOutcome::Fallback);
+                    }
+                }
+            };
+            match alloc_probe {
+                Ok(Some(r)) => allocated_rowid = Some(r),
+                Ok(None) => {
+                    let committed_snap = {
+                        let guard = prep.shared.lock();
+                        match guard.as_ref() {
+                            Some(txn) => txn.snapshot().committed_only(),
+                            None => {
+                                drop(guard);
+                                self.rollback_direct_write_for_fallback(&prep)?;
+                                return Ok(DirectWriteOutcome::Fallback);
+                            }
+                        }
+                    };
+                    let seed = match self.largest_committed_rowid_for_seed(
+                        table_tree,
+                        committed_snap,
+                        pager,
+                    ) {
+                        Ok(seed) => seed,
+                        Err(err) => {
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                opts.in_txn,
+                                false,
+                                "execute_direct_point_insert_seed",
+                            );
+                            return Err(err);
+                        }
+                    };
+                    let seeded = {
+                        let mut guard = prep.shared.lock();
+                        match guard.as_mut() {
+                            Some(txn) => self
+                                .db
+                                .v
+                                .init_and_next_rowid_after_for_txn(txn, table_tree, seed, None),
+                            None => Ok(None),
+                        }
+                    };
+                    match seeded {
+                        Ok(Some((r, _))) => allocated_rowid = Some(r),
+                        Ok(None) => {
+                            self.rollback_direct_write_for_fallback(&prep)?;
+                            return Ok(DirectWriteOutcome::Fallback);
+                        }
+                        Err(err) => {
+                            self.rollback_direct_write_after_error(
+                                &prep,
+                                opts.in_txn,
+                                false,
+                                "execute_direct_point_insert_init_alloc",
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.rollback_direct_write_after_error(
+                        &prep,
+                        opts.in_txn,
+                        false,
+                        "execute_direct_point_insert_alloc",
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        let Some(rowid) = allocated_rowid else {
+            self.rollback_direct_write_for_fallback(&prep)?;
+            return Ok(DirectWriteOutcome::Fallback);
+        };
+        let step_result = {
+            let mut guard = prep.shared.lock();
+            let Some(txn) = guard.as_mut() else {
+                drop(guard);
+                self.rollback_direct_write_for_fallback(&prep)?;
+                return Ok(DirectWriteOutcome::Fallback);
+            };
+            let mut d = self.d.lock();
+            let mut early: Option<SimpleWriteStep> = None;
+            if let Some((idx_tree, pk_val, pk_col_name)) = unique_pk {
+                let pk_key8 = rowid_key(pk_val);
+                match self.db.get(&mut d, &txn.snapshot(), idx_tree, &pk_key8) {
+                    Ok(Some(_)) => {
+                        if txn.tracks_reads() {
+                            let _ = self.db.v.keep_point(txn, idx_tree, &pk_key8);
+                        }
+                        early = Some(SimpleWriteStep::Error {
+                            err: unique_pk_error(&plan.table_name, pk_col_name, plan.is_postgres),
+                            rollback_whole_txn: false,
+                        });
+                    }
+                    Ok(None) => {
+                        if txn.tracks_reads() {
+                            if let Err(err) = self.db.v.keep_point(txn, idx_tree, &pk_key8) {
+                                early = Some(SimpleWriteStep::Error {
+                                    err,
+                                    rollback_whole_txn: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        early = Some(SimpleWriteStep::Error {
+                            rollback_whole_txn: matches!(
+                                err,
+                                LimboError::WriteWriteConflict
+                                    | LimboError::SchemaConflict
+                                    | LimboError::SerializationFailure
+                            ),
+                            err,
+                        });
+                    }
+                }
+            }
+            if let Some(step) = early {
+                step
+            } else {
+                let rowid8 = rowid_key(rowid);
+                if explicit_rowid.is_some() {
+                    match self.db.get(&mut d, &txn.snapshot(), table_tree, &rowid8) {
+                        Ok(Some(_)) => {
+                            if txn.tracks_reads() {
+                                let _ = self.db.v.keep_point(txn, table_tree, &rowid8);
+                            }
+                            early = Some(SimpleWriteStep::Error {
+                                err: unique_pk_error(
+                                    &plan.table_name,
+                                    rowid_pk_name,
+                                    plan.is_postgres,
+                                ),
+                                rollback_whole_txn: false,
+                            });
+                        }
+                        Ok(None) => {
+                            if txn.tracks_reads() {
+                                if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
+                                    early = Some(SimpleWriteStep::Error {
+                                        err,
+                                        rollback_whole_txn: true,
+                                    });
+                                }
+                            }
+                            if early.is_none() {
+                                if let Err(err) =
+                                    self.db.v.observe_rowid_for_txn(txn, table_tree, rowid)
+                                {
+                                    early = Some(SimpleWriteStep::Error {
+                                        err,
+                                        rollback_whole_txn: false,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            early = Some(SimpleWriteStep::Error {
+                                rollback_whole_txn: matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                err,
+                            });
+                        }
+                    }
+                }
+                if let Some(step) = early {
+                    step
+                } else {
+                    match self
+                        .db
+                        .put(&mut d, txn, table_tree, &rowid8, record.get_payload())
+                    {
+                        Ok(_) => {
+                            if let Some((idx_tree, pk_val, _)) = unique_pk {
+                                let pk_key8 = rowid_key(pk_val);
+                                let rowid_be = rowid.to_be_bytes();
+                                match self.db.put(&mut d, txn, idx_tree, &pk_key8, &rowid_be) {
+                                    Ok(_) => SimpleWriteStep::Done(1, Some(rowid)),
+                                    Err(err) => SimpleWriteStep::Error {
+                                        rollback_whole_txn: matches!(
+                                            err,
+                                            LimboError::WriteWriteConflict
+                                                | LimboError::SchemaConflict
+                                                | LimboError::SerializationFailure
+                                        ),
+                                        err,
+                                    },
+                                }
+                            } else {
+                                SimpleWriteStep::Done(1, Some(rowid))
+                            }
+                        }
+                        Err(err) => SimpleWriteStep::Error {
+                            rollback_whole_txn: matches!(
+                                err,
+                                LimboError::WriteWriteConflict
+                                    | LimboError::SchemaConflict
+                                    | LimboError::SerializationFailure
+                            ),
+                            err,
+                        },
+                    }
+                }
+            }
+        };
+        self.finalize_simple_write(step_result, &prep, opts.in_txn, opts.async_durable)
+    }
+
+    fn largest_committed_rowid_for_seed(
+        &self,
+        table_tree: u64,
+        committed_snap: Snapshot,
+        pager: &Arc<Pager>,
+    ) -> Result<Option<i64>> {
+        use crate::storage::btree::CursorTrait;
+        let mut cursor = VersionedCursor::new(
+            self.db.clone(),
+            table_tree,
+            KeyOrder::rowid(),
+            Access::Read(committed_snap),
+            Arc::clone(pager),
+        )?;
+        match cursor.last().map_err(|e| *e)? {
+            crate::types::IOResult::Done(()) => match cursor.rowid().map_err(|e| *e)? {
+                crate::types::IOResult::Done(rowid) => Ok(rowid),
+                crate::types::IOResult::IO(_) => Ok(None),
+            },
+            crate::types::IOResult::IO(_) => Ok(None),
+        }
+    }
+
+    fn finalize_simple_write(
+        &self,
+        step: SimpleWriteStep,
+        prep: &PreparedDirectWrite,
+        in_txn: bool,
+        async_durable: bool,
+    ) -> Result<DirectWriteOutcome> {
+        match step {
+            SimpleWriteStep::Fallback => {
+                self.rollback_direct_write_for_fallback(prep)?;
+                Ok(DirectWriteOutcome::Fallback)
+            }
+            SimpleWriteStep::Done(changes, last_insert_rowid) => {
+                self.finish_direct_write(in_txn, async_durable, changes, last_insert_rowid)
+            }
+            SimpleWriteStep::Error {
+                err,
+                rollback_whole_txn,
+            } => {
+                self.rollback_direct_write_after_error(
+                    prep,
+                    in_txn,
+                    rollback_whole_txn,
+                    "finalize_simple_write",
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Outcome of a 0-VDBE direct write execution on [`Switch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectWriteOutcome {
+    Done {
+        changes: i64,
+        last_insert_rowid: Option<i64>,
+        pending_durable_ts: Option<Ts>,
+    },
+    Fallback,
+}
+
+/// Execution options shared by direct `PointUpdate` and `PointInsert`.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectWriteOpts {
+    pub(crate) in_txn: bool,
+    pub(crate) async_durable: bool,
+    pub(crate) fp_digits: crate::numeric::fp::FpDigits,
+}
+
+struct PreparedDirectWrite {
+    shared: SharedTxn,
+    opened_txn: bool,
+    sp: Option<Savepoint>,
+    is_read_committed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscrowRegOutcome {
+    Registered,
+    OpenWriter,
+    Declined,
+}
+
+enum ActiveEscrowRead {
+    Txn(SharedTxn),
+    Snap(Ts),
+}
+
+enum ResolvedWriteTarget {
+    Found {
+        table_tree: u64,
+        rowid: i64,
+        index_tree: Option<u64>,
+    },
+    Missing,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscrowApplyOutcome {
+    Applied(i64),
+    NotRegistered,
+}
+
+#[derive(Clone, Copy)]
+struct DirectEscrowTarget {
+    table_tree: u64,
+    rowid: i64,
+    reg_at: Ts,
+}
+
+enum DeltaStepResult {
+    Done(i64),
+    Fallback,
+    Error {
+        err: LimboError,
+        rollback_whole_txn: bool,
+    },
+    Contended {
+        table_tree: u64,
+        rowid: i64,
+        err: LimboError,
+    },
+}
+
+enum SimpleWriteStep {
+    Done(i64, Option<i64>),
+    Fallback,
+    Error {
+        err: LimboError,
+        rollback_whole_txn: bool,
+    },
 }
 
 #[cfg(test)]
@@ -7690,5 +10107,428 @@ mod tests {
             Some(1500),
             "2-hop batch lookup must see evacuated aid 150 identically to VDBE oracle"
         );
+    }
+
+    /// W3-2-FIX-R3 (`P4`, §16.8): `Database::register_escrow_column_if` and
+    /// `Switch::try_register_escrow_slot` decline atomically under `state.keys.write()` when the
+    /// tree is pinned for general writes, claiming zero slots, exposing zero active rows, and
+    /// leaving zero budget leaks so no third session can grab a reservation on a declined slot.
+    #[test]
+    fn register_escrow_column_if_declines_atomically_when_pinned() {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
+        let root = conn
+            .schema
+            .read()
+            .get_btree_table("acct")
+            .unwrap()
+            .root_page;
+        let tree = super::tree_of(root).unwrap();
+        let sw = conn.main_versioned().unwrap();
+        sw.storage.ensure_escrow_enabled().unwrap();
+        let budget_before = sw.db.v.budget_held();
+
+        let key1 = super::rowid_key(1);
+        let mut d = super::Descender::new();
+        let res = sw
+            .db
+            .register_escrow_column_if(&mut d, tree, &key1, 1, super::IntDomain::Int8, || false)
+            .unwrap();
+        assert_eq!(res, None, "declined allow() must return Ok(None)");
+        assert!(!sw.db.v.tree_has_active_escrow(tree));
+        assert!(!sw.db.v.has_escrow());
+        assert_eq!(sw.db.v.budget_held(), budget_before);
+
+        // Pin `tree` as a concurrent general writer would, then run `try_register_escrow_slot`.
+        assert!(sw.pin_general_write_tree_for_txn(tree));
+        let outcome = sw
+            .try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+            .unwrap();
+        assert_eq!(outcome, super::EscrowRegOutcome::Declined);
+        assert!(!sw.db.v.tree_has_active_escrow(tree));
+        assert!(!sw.db.v.has_escrow());
+        sw.unpin_newly_pinned_write_tree(tree, true);
+
+        // Once unpinned, registration succeeds cleanly.
+        let outcome = sw
+            .try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+            .unwrap();
+        assert_eq!(outcome, super::EscrowRegOutcome::Registered);
+        assert!(sw.db.v.tree_has_active_escrow(tree));
+    }
+
+    /// W3-2-FIX-R3 (`P5`, `CLAUDE.md §2–3`): deferred quiescing lives on `EscrowTree` itself
+    /// (`quiesce_pending`), so every active escrowed tree up to 100% of `EscrowTable::capacity()`
+    /// is retained with zero separate queue and zero silent drops, and cleared automatically when
+    /// a tree quiesces or drops.
+    #[test]
+    fn escrow_tree_pending_quiesce_flag_bounded_by_active_trees_with_zero_drops() {
+        let disk: Arc<dyn super::super::disk::Disk> =
+            Arc::new(super::super::disk::Simulated::new(931, 1).unwrap());
+        let cmp = || -> super::super::blink::Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+        let db = super::super::durable::Database::open(disk, 64, 1, cmp).unwrap();
+        let mut d = super::Descender::new();
+        let cap = 4usize;
+        db.v.enable_escrow(cap).unwrap();
+
+        let mut trees = Vec::new();
+        for i in 0..cap {
+            let tree = db.make_tree(&mut d, cmp()).unwrap();
+            let mut tx = db.begin().unwrap();
+            let rec = crate::types::ImmutableRecord::from_values(
+                &[
+                    crate::Value::from_i64(1),
+                    crate::Value::from_i64(100 + i as i64),
+                ],
+                2,
+            )
+            .expect("encode test record");
+            db.put(&mut d, &mut tx, tree, b"k", rec.get_payload())
+                .unwrap();
+            db.commit(tx, &mut d, db.lane(), true).unwrap();
+            db.register_escrow_column(&mut d, tree, b"k", 1, super::IntDomain::Int8)
+                .unwrap()
+                .unwrap();
+            trees.push(tree);
+        }
+
+        // Request deferred quiesce on ALL `cap` active trees plus an unregistered tree id.
+        for &tree in &trees {
+            db.v.request_escrow_tree_quiesce(tree);
+            // Idempotent re-request must not double-count.
+            db.v.request_escrow_tree_quiesce(tree);
+        }
+        db.v.request_escrow_tree_quiesce(999_999);
+        assert!(db.v.has_pending_escrow_quiesces());
+
+        let mut drained = db.v.take_pending_escrow_quiesce_trees();
+        drained.sort_unstable();
+        let mut expected = trees.clone();
+        expected.sort_unstable();
+        assert_eq!(
+            drained, expected,
+            "every active escrowed tree up to full capacity must drain with zero drops"
+        );
+        assert!(!db.v.has_pending_escrow_quiesces());
+
+        // Marking pending then quiescing or dropping clears the pending flag automatically.
+        db.v.request_escrow_tree_quiesce(trees[0]);
+        assert!(db.v.has_pending_escrow_quiesces());
+        assert!(db.quiesce_escrow_row(&mut d, trees[0], b"k").unwrap());
+        assert!(!db.v.has_pending_escrow_quiesces());
+
+        db.v.request_escrow_tree_quiesce(trees[1]);
+        assert!(db.v.has_pending_escrow_quiesces());
+        db.drop_tree(&mut d, trees[1]).unwrap();
+        assert!(!db.v.has_pending_escrow_quiesces());
+    }
+
+    /// W3-2-FIX-R4 (`P3`, §16.8): when another connection quiesces an active escrow row between
+    /// `escrow_registered_at` and `apply_escrow_add_on_txn`, `execute_direct_escrow_step` returns
+    /// `DeltaStepResult::Fallback` (never `InvalidArgument`) and leaves the connection clean for
+    /// standard VDBE execution, while genuine `InvalidArgument` errors (wrong-store `Txn`) still
+    /// surface as `DeltaStepResult::Error { err: InvalidArgument(_) }`.
+    #[test]
+    fn execute_direct_escrow_step_maps_vanished_registration_to_fallback_and_preserves_invalid_arg()
+    {
+        let io: Arc<dyn crate::io::IO> = Arc::new(crate::io::MemoryIO::new());
+        let db =
+            crate::Database::open_file(io, ":memory:", Arc::new(crate::SqliteDialect)).unwrap();
+        let conn = db
+            .connect(crate::ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INT NOT NULL)")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100)").unwrap();
+
+        let stmt = conn
+            .prepare("UPDATE acct SET bal = bal + 1 WHERE id = 1")
+            .unwrap();
+        let crate::translate::direct::DirectPlan::CommutativeDeltaUpdate(plan) = stmt
+            .program
+            .direct_plan
+            .as_deref()
+            .expect("expected CommutativeDeltaUpdate DirectPlan")
+        else {
+            panic!("expected CommutativeDeltaUpdate");
+        };
+        let root = conn
+            .schema
+            .read()
+            .get_btree_table("acct")
+            .unwrap()
+            .root_page;
+        let tree = super::tree_of(root).unwrap();
+        let key1 = super::rowid_key(1);
+        let delta = super::super::escrow_bamboo::EscrowDelta {
+            delta: 1,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+        };
+        let sw = conn.main_versioned().unwrap();
+        sw.storage.ensure_escrow_enabled().unwrap();
+
+        // Register row 1, capture `reg_at`, then quiesce row 1 before `execute_direct_escrow_step`
+        // runs (exact TOCTOU window between `escrow_registered_at` and `apply_escrow_add_on_txn`).
+        assert_eq!(
+            sw.try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+                .unwrap(),
+            super::EscrowRegOutcome::Registered
+        );
+        let reg_at = sw
+            .db
+            .v
+            .escrow_registered_at(tree, &key1, 1)
+            .expect("row 1 must be registered");
+        let mut d = super::Descender::new();
+        assert!(sw.db.quiesce_escrow_row(&mut d, tree, &key1).unwrap());
+
+        // Case 1 (autocommit): returns Fallback and rolls back cleanly.
+        let prep = sw
+            .begin_direct_write_txn(plan.schema_cookie, false)
+            .unwrap()
+            .expect("autocommit prep");
+        let step = {
+            let mut guard = prep.shared.lock();
+            let txn = guard.as_mut().expect("open txn");
+            sw.execute_direct_escrow_step(
+                txn,
+                plan,
+                super::DirectEscrowTarget {
+                    table_tree: tree,
+                    rowid: 1,
+                    reg_at,
+                },
+                delta,
+                true,
+            )
+        };
+        assert!(
+            matches!(step, super::DeltaStepResult::Fallback),
+            "vanished escrow registration must map to Fallback"
+        );
+        sw.rollback_direct_write_for_fallback(&prep).unwrap();
+
+        // Standard SQL execution succeeds immediately after fallback with exact balance 101.
+        conn.execute("UPDATE acct SET bal = bal + 1 WHERE id = 1")
+            .unwrap();
+        let rows = conn
+            .prepare("SELECT bal FROM acct WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows, vec![vec![crate::Value::from_i64(101)]]);
+
+        // Case 2 (explicit transaction): vanished registration maps to Fallback and rolls back
+        // statement savepoint without aborting the outer transaction.
+        assert_eq!(
+            sw.try_register_escrow_slot(tree, 1, 1, super::IntDomain::Int8)
+                .unwrap(),
+            super::EscrowRegOutcome::Registered
+        );
+        let reg_at2 = sw
+            .db
+            .v
+            .escrow_registered_at(tree, &key1, 1)
+            .expect("row 1 re-registered");
+        conn.execute("BEGIN").unwrap();
+        let prep2 = sw
+            .begin_direct_write_txn(plan.schema_cookie, true)
+            .unwrap()
+            .expect("explicit txn prep");
+        assert!(sw.db.quiesce_escrow_row(&mut d, tree, &key1).unwrap());
+        let step2 = {
+            let mut guard = prep2.shared.lock();
+            let txn = guard.as_mut().expect("explicit txn");
+            sw.execute_direct_escrow_step(
+                txn,
+                plan,
+                super::DirectEscrowTarget {
+                    table_tree: tree,
+                    rowid: 1,
+                    reg_at: reg_at2,
+                },
+                delta,
+                false,
+            )
+        };
+        assert!(
+            matches!(step2, super::DeltaStepResult::Fallback),
+            "explicit-txn vanished registration must map to Fallback"
+        );
+        sw.rollback_direct_write_for_fallback(&prep2).unwrap();
+        conn.execute("UPDATE acct SET bal = bal + 2 WHERE id = 1")
+            .unwrap();
+        conn.execute("COMMIT").unwrap();
+        let rows2 = conn
+            .prepare("SELECT bal FROM acct WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rows2, vec![vec![crate::Value::from_i64(103)]]);
+
+        // Case 3: a genuine `InvalidArgument` (transaction holding escrow reservations from a
+        // different `Versioned` store) MUST NOT be swallowed as Fallback.
+        let other = super::super::version::Versioned::new(64, 1, |_| {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        other.enable_escrow(4).unwrap();
+        other
+            .register_escrow_column(0, b"other", 1, super::IntDomain::Int8, Some(10))
+            .unwrap()
+            .unwrap();
+        let mut foreign_txn = other.clock.begin().unwrap();
+        other
+            .escrow_add(&mut foreign_txn, 0, b"other", 1, delta)
+            .unwrap();
+        let foreign_step = sw.execute_direct_escrow_step(
+            &mut foreign_txn,
+            plan,
+            super::DirectEscrowTarget {
+                table_tree: tree,
+                rowid: 1,
+                reg_at: 0,
+            },
+            delta,
+            false,
+        );
+        assert!(
+            matches!(
+                foreign_step,
+                super::DeltaStepResult::Error {
+                    err: LimboError::InvalidArgument(_),
+                    ..
+                }
+            ),
+            "genuine InvalidArgument from cross-store txn must never be swallowed as Fallback"
+        );
+        other.abort(foreign_txn, &mut d).unwrap();
+    }
+
+    /// W3-2-FIX-R4 (`P5`, `no-hidden-flow-control`): `drain_pending_escrow_quiesces` re-requests
+    /// deferred quiescing ONLY on `LimboError::WriteWriteConflict`, and surfaces non-WWC errors
+    /// (such as `MemoryBudget`) without silently discarding or re-queuing them.
+    #[test]
+    fn drain_pending_escrow_quiesces_rerequests_only_wwc_and_surfaces_non_wwc() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailWhenArmed {
+            fail: AtomicBool,
+            inner: super::super::memory::Machine,
+        }
+        impl super::super::memory::Source for FailWhenArmed {
+            fn take(&self, what: &'static str, bytes: u64) -> crate::Result<()> {
+                if self.fail.load(Ordering::Acquire) {
+                    return Err(LimboError::MemoryBudget(Box::new(crate::BudgetFull {
+                        what,
+                        asked: bytes,
+                        held: 0,
+                        limit: 0,
+                    })));
+                }
+                self.inner.take(what, bytes)
+            }
+            fn give(&self, bytes: u64) {
+                self.inner.give(bytes);
+            }
+            fn room(&self) -> crate::Result<u64> {
+                if self.fail.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                self.inner.room()
+            }
+        }
+
+        let source = Arc::new(FailWhenArmed {
+            fail: AtomicBool::new(false),
+            inner: super::super::memory::Machine::new(),
+        });
+        let storage = super::open(":memory:", true, Some(Arc::clone(&source) as _)).unwrap();
+        let sw = super::Switch::new(Arc::clone(&storage));
+        let mut d = super::Descender::new();
+        let cmp = || -> super::super::blink::Comparator { Box::new(|a: &[u8], b: &[u8]| a.cmp(b)) };
+        let tree = sw.db.make_tree(&mut d, cmp()).unwrap();
+        let key1 = super::rowid_key(1);
+        let rec = crate::types::ImmutableRecord::from_values(
+            &[crate::Value::from_i64(1), crate::Value::from_i64(100)],
+            2,
+        )
+        .unwrap();
+        let mut init = sw.db.begin().unwrap();
+        sw.db
+            .put(&mut d, &mut init, tree, &key1, rec.get_payload())
+            .unwrap();
+        sw.db.commit(init, &mut d, sw.db.lane(), true).unwrap();
+
+        storage.ensure_escrow_enabled().unwrap();
+        sw.db
+            .register_escrow_column(&mut d, tree, &key1, 1, super::IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+
+        let delta = super::super::escrow_bamboo::EscrowDelta {
+            delta: 5,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+        };
+
+        // Part 1: while an open holder holds a reservation, WWC re-requests pending quiesce and
+        // returns Ok(()).
+        let mut holder = sw.db.begin().unwrap();
+        sw.db
+            .v
+            .escrow_add(&mut holder, tree, &key1, 1, delta)
+            .unwrap();
+        sw.db.v.request_escrow_tree_quiesce(tree);
+        sw.drain_pending_escrow_quiesces().unwrap();
+        assert!(
+            sw.db.v.has_pending_escrow_quiesces(),
+            "WWC must re-request deferred quiesce"
+        );
+        assert!(sw.db.v.tree_has_active_escrow(tree));
+
+        // Once the holder commits, draining quiesces cleanly.
+        sw.db.commit(holder, &mut d, sw.db.lane(), true).unwrap();
+        sw.drain_pending_escrow_quiesces().unwrap();
+        assert!(!sw.db.v.has_pending_escrow_quiesces());
+        assert!(!sw.db.v.tree_has_active_escrow(tree));
+
+        // Part 2: non-WWC (`MemoryBudget`) must propagate and NOT re-request pending quiesce.
+        sw.db
+            .register_escrow_column(&mut d, tree, &key1, 1, super::IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+        let old_snap = sw.db.snapshot().unwrap();
+        let mut t = sw.db.begin().unwrap();
+        sw.db.v.escrow_add(&mut t, tree, &key1, 1, delta).unwrap();
+        sw.db.commit(t, &mut d, sw.db.lane(), true).unwrap();
+
+        source.fail.store(true, Ordering::Release);
+        sw.db.v.request_escrow_tree_quiesce(tree);
+        let err = sw.drain_pending_escrow_quiesces().unwrap_err();
+        assert!(
+            matches!(err, LimboError::MemoryBudget(_)),
+            "non-WWC drain failure must propagate instead of being swallowed: {err:?}"
+        );
+        assert!(
+            !sw.db.v.has_pending_escrow_quiesces(),
+            "non-WWC drain failure must not silently re-request pending quiesce"
+        );
+
+        source.fail.store(false, Ordering::Release);
+        sw.db.close_snapshot(old_snap);
+        assert_eq!(sw.db.quiesce_escrow_tree(&mut d, tree).unwrap(), 1);
     }
 }

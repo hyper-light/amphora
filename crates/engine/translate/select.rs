@@ -44,6 +44,27 @@ pub fn translate_select(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<usize> {
+    translate_select_with_direct(
+        select,
+        outer_query_refs,
+        resolver,
+        program,
+        query_destination,
+        connection,
+        None,
+    )
+}
+
+#[amphora_engine_macros::trace_stack]
+pub(crate) fn translate_select_with_direct(
+    select: ast::Select,
+    outer_query_refs: &[OuterQueryReference],
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    query_destination: QueryDestination,
+    connection: &Arc<crate::Connection>,
+    direct_plan: Option<&mut Option<super::direct::DirectPlan>>,
+) -> Result<usize> {
     let plan = prepare_select_plan(
         select,
         resolver,
@@ -57,18 +78,32 @@ pub fn translate_select(
             crate::bail_parse_error!("unsafe use of virtual table \"{}\"", virtual_table);
         }
     }
-    emit_select_plan(plan, resolver, program, connection)
+    emit_select_plan_with_direct(plan, resolver, program, connection, direct_plan)
 }
 
 /// Optimize and emit bytecode for an already-prepared select plan.
 #[amphora_engine_macros::trace_stack]
 pub fn emit_select_plan(
-    mut plan: Plan,
+    plan: Plan,
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
 ) -> Result<usize> {
+    emit_select_plan_with_direct(plan, resolver, program, connection, None)
+}
+
+#[amphora_engine_macros::trace_stack]
+fn emit_select_plan_with_direct(
+    mut plan: Plan,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+    direct_plan: Option<&mut Option<super::direct::DirectPlan>>,
+) -> Result<usize> {
     optimize_plan(program, &mut plan, resolver)?;
+    if let (Some(slot), Plan::Select(select)) = (direct_plan, &plan) {
+        *slot = super::direct::try_build_point_select_plan(select, resolver, program, connection);
+    }
     let num_result_cols;
     let opts = match &plan {
         Plan::Select(select) => {
