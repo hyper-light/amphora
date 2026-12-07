@@ -401,11 +401,11 @@ fn any_and_all_of_bound_arrays_answer_19s_truth_table_and_seek_the_key() {
     let (conn, mut session) = open(&dir);
     ok(
         &mut session,
-        "CREATE TABLE acct (aid int4 NOT NULL, big int8 NOT NULL, label text NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (aid)",
+        "CREATE TABLE acct (aid int4 NOT NULL, big int8 NOT NULL, tag text NOT NULL); ALTER TABLE acct ADD PRIMARY KEY (aid)",
     );
     insert(
         &mut session,
-        "acct (aid, big, label)",
+        "acct (aid, big, tag)",
         &[
             "(1, 10, 'a')",
             "(2, 20, 'b')",
@@ -450,10 +450,10 @@ fn any_and_all_of_bound_arrays_answer_19s_truth_table_and_seek_the_key() {
     let big = binary_array(INT8, 8, &[Some(50), Some(10), Some(7_000_000_000)]);
     let got = extended(&mut session, by_big, &[], &[Param::Binary(Some(big))], 0);
     assert_eq!(column(&got), ids(&[1, 5]));
-    let by_name = "SELECT aid FROM acct WHERE label = ANY($1) ORDER BY aid";
+    let by_tag = "SELECT aid FROM acct WHERE tag = ANY($1) ORDER BY aid";
     let got = extended(
         &mut session,
-        by_name,
+        by_tag,
         &[],
         &[Param::Text(Some("{c,zz,a}".into()))],
         0,
