@@ -6584,6 +6584,7 @@ impl Switch {
         get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
         opts: DirectWriteOpts,
         pager: &Arc<Pager>,
+        cache: &mut FastRowidCache,
     ) -> Result<DirectWriteOutcome> {
         let Ok(table_tree) = tree_of(plan.table_root) else {
             return Ok(DirectWriteOutcome::Fallback);
@@ -6813,7 +6814,42 @@ impl Switch {
                 step
             } else {
                 let rowid8 = rowid_key(rowid);
+                let mut written = false;
                 if explicit_rowid.is_some() {
+                    match self.insert_row_if_absent(
+                        &mut d,
+                        txn,
+                        table_tree,
+                        rowid,
+                        record.get_payload(),
+                        cache,
+                    ) {
+                        Ok(true) => {
+                            written = true;
+                            if txn.tracks_reads() {
+                                if let Err(err) = self.db.v.keep_point(txn, table_tree, &rowid8) {
+                                    early = Some(SimpleWriteStep::Error {
+                                        err,
+                                        rollback_whole_txn: true,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            early = Some(SimpleWriteStep::Error {
+                                rollback_whole_txn: matches!(
+                                    err,
+                                    LimboError::WriteWriteConflict
+                                        | LimboError::SchemaConflict
+                                        | LimboError::SerializationFailure
+                                ),
+                                err,
+                            });
+                        }
+                    }
+                }
+                if early.is_none() && explicit_rowid.is_some() && !written {
                     match self.direct_insert_probe(&mut d, txn, table_tree, &rowid8) {
                         Ok(true) => {
                             if txn.tracks_reads() {
@@ -6864,10 +6900,13 @@ impl Switch {
                 if let Some(step) = early {
                     step
                 } else {
-                    match self
-                        .db
-                        .put(&mut d, txn, table_tree, &rowid8, record.get_payload())
-                    {
+                    let table_put = if written {
+                        Ok(None)
+                    } else {
+                        self.db
+                            .put(&mut d, txn, table_tree, &rowid8, record.get_payload())
+                    };
+                    match table_put {
                         Ok(_) => {
                             if let Some((idx_tree, pk_val, _)) = unique_pk {
                                 let pk_key8 = rowid_key(pk_val);
@@ -6915,6 +6954,31 @@ impl Switch {
             clock.renew(txn)?;
         }
         Ok(())
+    }
+
+    /// A direct insert's row under its explicit `rowid` put in one descent when no leaf holds the
+    /// key, as [`VersionedCursor`]'s `insert_rowid_if_absent` puts it (`AC-NS.2.1`): through the
+    /// statement's held tree, so no `Arc` of the tree is taken per row. `Ok(false)`, nothing
+    /// changed, when the key may be there (a cell, a head, a delete newer than the snapshot),
+    /// the transaction has buffered writes no leaf shows, or the row overflows its cell; the
+    /// caller then probes and puts.
+    fn insert_row_if_absent(
+        &self,
+        d: &mut Descender,
+        txn: &mut Txn,
+        tree: u64,
+        rowid: i64,
+        payload: &[u8],
+        cache: &mut FastRowidCache,
+    ) -> Result<bool> {
+        if txn.has_buffered_writes() || !self.ensure_table_tree(tree, &txn.snapshot(), cache) {
+            return Ok(false);
+        }
+        let Some(held) = cache.vtree.as_ref() else {
+            return Ok(false);
+        };
+        self.db
+            .put_if_absent_on_vtree(held, d, txn, &rowid_key(rowid), payload, rowid)
     }
 
     /// Whether `key` is in `tree` as `txn` sees it: a direct insert's uniqueness probe. A blind

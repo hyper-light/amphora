@@ -1872,6 +1872,7 @@ impl Statement {
                     |idx| state_ref.get_parameter_ref(idx),
                     opts,
                     &self.pager,
+                    self.fast_rowid_cache.get_or_insert_with(Box::default),
                 ),
             _ => Ok(DirectWriteOutcome::Fallback),
         };

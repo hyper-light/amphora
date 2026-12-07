@@ -1178,6 +1178,22 @@ never assumed: `Statements` has no default for `mark`, `fence`, `durable`, `poll
 flush (its own, or another session's that a read here saw: `ObservedStatements::release_if_settled`
 asks both `durable` and `fence`), so a graceful drain never ends while an answer waits on the flush.
 
+**What an answer waits on.** An answer is fenced on the newest commit its snapshot may show
+(`Switch::read_at`), so the snapshot a statement takes decides whether it waits. At deferred sync,
+each statement of a READ COMMITTED transaction after its first renews to `durable_published`
+(`Switch::renew`) when the connection has no undurable read floor (`Switch::needs_latest_snapshot`:
+its own unflushed commit, a commit one of its answers already depended on, a catalog or header
+change past `durable_published`), so its answer waits on no other session's flush. A
+transaction's first statement opens a write-capable transaction, and a write's snapshot takes
+every commit published (`Switch::txn_locked`), so that statement's answer waits for the newest
+flush; so does an autocommit fast point read (`Switch::read_rowid_point_fast`), which reads every
+commit published. A write that meets a row a commit newer than its snapshot changed follows it
+(`Clock::follow`, section 8), and its answer then depends on that commit. In pgbench's
+`simple_update` (BEGIN, UPDATE, SELECT, INSERT, END) at 32 clients, the UPDATE therefore waits about
+half a flush (5.4–6.2 ms) and the SELECT and INSERT none (0.3–0.6 ms; CP25-FIX-1 live pgbench
+`-c 32 -M prepared -r`, 2026-12-07, macOS arm64 under load). `switch.rs`
+`cp25_3b_deferred_read_committed_statements_read_durable_until_they_depend` checks the renewal.
+
 **Why.** PostgreSQL acknowledges a commit only once its WAL is flushed (`XLogFlush` in
 `RecordTransactionCommit`, REL_19_0 src/backend/access/transam/xact.c) and lets concurrent commits
 share a flush (`CommitDelay`, `XLogFlush`'s group flush). Before this, each autocommit statement and

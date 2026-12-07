@@ -1903,7 +1903,8 @@ fn cp25_1a_blind_direct_inserts_refuse_a_same_key_commit_and_commit_disjoint_wri
 /// BUG-CP25-3b(b) (`AC-NS.2.1`): `pgbench -i` ends with `VACUUM ANALYZE`, after which the cost
 /// model plans `WHERE pk = $1` on the 1-row `pgbench_branches` and the 10-row `pgbench_tellers`
 /// as a full scan. Do: `ANALYZE` both, then run tpcb's delta updates, a point select, a point
-/// update and a point delete on them. Expect each to run its direct plan (0 VDBE instructions:
+/// update and a point delete on them. Expect the VDBE's plan of a point lookup on each to be that
+/// scan (`EXPLAIN QUERY PLAN`), and each to run its direct plan (0 VDBE instructions:
 /// `CommutativeDeltaUpdate`, `PointSelect`, `PointUpdate`, `PointDelete`) and leave the values
 /// the VDBE oracle reads, both dialects.
 #[test]
@@ -1932,6 +1933,19 @@ fn cp25_3b_analyzed_small_tables_keep_their_direct_point_plans() {
             .unwrap();
         }
         conn.execute("ANALYZE").unwrap();
+        {
+            let _vdbe = ForceVdbeGuard::new(&conn);
+            for (table, pk) in [("pgbench_branches", "bid"), ("pgbench_tellers", "tid")] {
+                let plan = query_all_debug(
+                    &conn,
+                    &format!("EXPLAIN QUERY PLAN SELECT {pk} FROM {table} WHERE {pk} = 1"),
+                );
+                assert!(
+                    plan.iter().flatten().any(|step| step.contains("SCAN")),
+                    "{dialect:?} {table}: non-vacuity, the analyzed point lookup is planned as a scan: {plan:?}"
+                );
+            }
+        }
         warm_cookie(&conn, "pgbench_tellers");
         let (p1, p2) = (dialect.param(1), dialect.param(2));
 
