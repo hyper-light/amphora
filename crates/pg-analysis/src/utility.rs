@@ -516,7 +516,7 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
         .ok_or_else(|| Error::unsupported("a database with no public schema"))?;
     let name = match &s.idxname {
         Some(given) => {
-            if given.ends_with("_pkey") {
+            if given.to_ascii_lowercase().ends_with("_pkey") {
                 return Err(Error::new(
                     sqlstate::FEATURE_NOT_SUPPORTED,
                     "an index name ending in \"_pkey\" is reserved for primary keys".to_owned(),
@@ -585,40 +585,69 @@ fn create_index(tree: &Tree, s: &IndexStmt, session: &Session<'_>) -> Result<Uti
     Ok(Utility::of(sql, "CREATE INDEX", effect))
 }
 
-/// `ChooseRelationName` / `makeObjectName` (REL_19_0 `src/backend/commands/indexcmds.c`):
-/// build `<table>_<col1>_..._idx[counter]` truncated cleanly to `NAME_MAX` UTF-8 bytes by
-/// shortening the longest identifier components while preserving the suffix.
+/// Truncate `s` to the longest valid UTF-8 prefix of at most `max_bytes` bytes (`pg_mbcliplen`).
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx.saturating_add(ch.len_utf8());
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s.get(..end).unwrap_or("")
+}
+
+/// `ChooseIndexName` / `ChooseIndexColumnNames` / `makeObjectName` (REL_19_0
+/// `src/backend/commands/indexcmds.c`): disambiguate duplicate index column names (`k`, `k1`, ...),
+/// join them into `name2`, then truncate `(table, name2)` on UTF-8 boundaries to fit `NAME_MAX`
+/// bytes while preserving `_idx[counter]`.
 fn choose_index_name(table: &str, key_names: &[&str], counter: u32) -> String {
+    let mut col_names: Vec<String> = Vec::with_capacity(key_names.len());
+    for &col in key_names {
+        if !col_names.iter().any(|existing| existing == col) {
+            col_names.push(col.to_owned());
+            continue;
+        }
+        for suffix_num in 1u32..u32::MAX {
+            let suffix = suffix_num.to_string();
+            let prefix = truncate_utf8_bytes(col, NAME_MAX.saturating_sub(suffix.len()));
+            let candidate = format!("{prefix}{suffix}");
+            if !col_names.iter().any(|existing| existing == &candidate) {
+                col_names.push(candidate);
+                break;
+            }
+        }
+    }
+    let name2 = col_names.join("_");
     let label = if counter == 0 {
         "idx".to_owned()
     } else {
         format!("idx{counter}")
     };
-    let mut parts: Vec<String> = Vec::with_capacity(key_names.len().saturating_add(1));
-    parts.push(table.to_owned());
-    for col in key_names {
-        parts.push((*col).to_owned());
-    }
-    let overhead = label.len().saturating_add(parts.len());
+    let overhead = label
+        .len()
+        .saturating_add(if name2.is_empty() { 1 } else { 2 });
     let avail = NAME_MAX.saturating_sub(overhead);
-    while parts
-        .iter()
-        .map(String::len)
-        .fold(0usize, usize::saturating_add)
-        > avail
-    {
-        let Some(longest) = parts.iter_mut().max_by_key(|p| p.len()) else {
-            break;
-        };
-        if longest.is_empty() {
-            break;
+    let mut n1 = table.len();
+    let mut n2 = name2.len();
+    while n1.saturating_add(n2) > avail {
+        if n1 > n2 {
+            n1 = n1.saturating_sub(1);
+        } else {
+            n2 = n2.saturating_sub(1);
         }
-        longest.pop();
     }
-    let mut out = parts.join("_");
-    out.push('_');
-    out.push_str(&label);
-    out
+    let part1 = truncate_utf8_bytes(table, n1);
+    if name2.is_empty() {
+        format!("{part1}_{label}")
+    } else {
+        let part2 = truncate_utf8_bytes(&name2, n2);
+        format!("{part1}_{part2}_{label}")
+    }
 }
 
 /// `ATAddForeignKeyConstraint`'s checks (REL_19_0 src/backend/commands/tablecmds.c) that need
@@ -1779,5 +1808,132 @@ mod tests {
                 rels.long_table
             )]
         );
+    }
+
+    /// W4-B4a2-FIX-3 (`T-PG.9.3`): case-insensitive `_pkey` reserved-name guard and PG 19
+    /// `ChooseIndexName` / `makeObjectName` disambiguation for repeated columns and 63-byte
+    /// multi-column / UTF-8 truncation.
+    #[test]
+    fn t_pg_9_3_w4_b4a2_fix3_index_naming_and_pkey_guard() {
+        struct MultiIdxRelations {
+            long_table: String,
+            long_c1: String,
+            long_c2: String,
+            utf8_table: String,
+            utf8_c1: String,
+        }
+        impl Relations for MultiIdxRelations {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                match name {
+                    "pg_catalog" => Some(amphora_pg_catalog::PG_CATALOG_NAMESPACE),
+                    "public" => Some(2200),
+                    _ => None,
+                }
+            }
+            fn relation(&self, namespace: u32, name: &str) -> Option<u32> {
+                if namespace != 2200 {
+                    return None;
+                }
+                if name == "indexlist" {
+                    Some(21001)
+                } else if name == self.long_table {
+                    Some(21002)
+                } else if name == self.utf8_table {
+                    Some(21003)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                match oid {
+                    21001 => Some((2200, "indexlist".to_owned())),
+                    21002 => Some((2200, self.long_table.clone())),
+                    21003 => Some((2200, self.utf8_table.clone())),
+                    _ => None,
+                }
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<Column> {
+                let col = |name: &str| Column {
+                    name: name.to_owned(),
+                    type_oid: type_oid::INT4,
+                    typmod: -1,
+                    not_null: false,
+                };
+                match oid {
+                    21001 => vec![col("k"), col("v")],
+                    21002 => vec![col(&self.long_c1), col(&self.long_c2)],
+                    21003 => vec![col(&self.utf8_c1), col("c")],
+                    _ => Vec::new(),
+                }
+            }
+        }
+        let rels = MultiIdxRelations {
+            long_table: "x".repeat(45),
+            long_c1: "y".repeat(34),
+            long_c2: "z".repeat(35),
+            utf8_table: format!("a{}", "é".repeat(26)),
+            utf8_c1: format!("b{}", "é".repeat(26)),
+        };
+        let run = |sql: &str| -> Result<Option<Utility>, Error> {
+            let zone = crate::tz::time_zone("UTC").unwrap();
+            let path = SearchPath::new(&["public"], "postgres", None, |n| rels.namespace(n));
+            let session = Session {
+                path: &path,
+                relations: &rels,
+                time_zone: &zone,
+                now: None,
+            };
+            let (tree, stmts) = gram::parse(sql.as_bytes()).expect(sql);
+            utility(&tree, stmts[0], &session)
+        };
+
+        // Case-insensitive `_pkey` reserved-name refusal.
+        assert_eq!(
+            run("CREATE UNIQUE INDEX \"indexlist_PKEY\" ON indexlist(k)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::FEATURE_NOT_SUPPORTED
+        );
+        assert_eq!(
+            run("CREATE INDEX \"IndexList_PKey\" ON indexlist(k)")
+                .unwrap_err()
+                .sqlstate,
+            sqlstate::FEATURE_NOT_SUPPORTED
+        );
+
+        // Repeated columns disambiguate `k, k` -> `indexlist_k_k1_idx` and `k, k, k` -> `indexlist_k_k1_k2_idx`.
+        let dup2 = run("CREATE INDEX ON indexlist(k, k)").unwrap().unwrap();
+        assert_eq!(
+            dup2.sql,
+            ["CREATE INDEX \"indexlist_k_k1_idx\" ON \"indexlist\"(\"k\", \"k\")"]
+        );
+        let dup3 = run("CREATE INDEX ON indexlist(k, k, k)").unwrap().unwrap();
+        assert_eq!(
+            dup3.sql,
+            ["CREATE INDEX \"indexlist_k_k1_k2_idx\" ON \"indexlist\"(\"k\", \"k\", \"k\")"]
+        );
+
+        // Long 2-column anonymous index truncates `(table, joined_cols)` to 29 + 1 + 29 + 4 = 63 bytes.
+        let long_sql = format!(
+            "CREATE INDEX ON {}({}, {})",
+            rels.long_table, rels.long_c1, rels.long_c2
+        );
+        let long_out = run(&long_sql).unwrap().unwrap();
+        let expected_long = format!("{}_{}_idx", "x".repeat(29), "y".repeat(29));
+        assert_eq!(expected_long.len(), 63);
+        assert!(long_out.sql[0].contains(&format!("\"{expected_long}\"")));
+
+        // UTF-8 multi-byte truncation stays on valid char boundaries within 63 bytes.
+        let utf8_sql = format!(
+            "CREATE INDEX ON \"{}\"(\"{}\", c)",
+            rels.utf8_table, rels.utf8_c1
+        );
+        let utf8_out = run(&utf8_sql).unwrap().unwrap();
+        let expected_utf8 = format!("a{}_b{}_idx", "é".repeat(14), "é".repeat(14));
+        assert_eq!(expected_utf8.len(), 63);
+        assert!(utf8_out.sql[0].contains(&format!("\"{expected_utf8}\"")));
     }
 }

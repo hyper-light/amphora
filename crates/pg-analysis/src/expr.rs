@@ -855,6 +855,8 @@ pub struct Analysis<'a> {
     pub joins: Vec<crate::stmt::Join>,
     /// What names mean, the innermost query's last.
     pub(crate) scopes: Vec<Scope>,
+    /// Lexical stack of active `WITH` clauses (`(cte_name, cte_idx)`), innermost last.
+    pub(crate) cte_scopes: Vec<Vec<(String, usize)>>,
     pub(crate) place: Place,
     /// Monotonic query-level identifier generator for `Scope.query_id`.
     pub(crate) next_query_id: usize,
@@ -2471,43 +2473,54 @@ impl Analysis<'_> {
     ) -> Result<ExprId, Error> {
         let use_or = op_name.name != "<>";
         let constant = self.exprs.constant();
-        let mut nonvars = Vec::new();
-        let mut vars = Vec::new();
-        for &r in rhs {
+        let mut nonvar_indices = Vec::new();
+        let mut has_vars = false;
+        for (idx, &r) in rhs.iter().enumerate() {
             if constant.get(r.index()) == Some(&true) {
-                nonvars.push(r);
+                nonvar_indices.push(idx);
             } else {
-                vars.push(r);
+                has_vars = true;
             }
         }
-        let mut common_nonvars: Option<(u32, Vec<ExprId>)> = None;
-        if !nonvars.is_empty() {
-            let mut all_types = Vec::with_capacity(nonvars.len().saturating_add(1));
+        let mut common_nonvars: Option<(u32, Vec<Option<ExprId>>)> = None;
+        if !nonvar_indices.is_empty() {
+            let mut all_types = Vec::with_capacity(nonvar_indices.len().saturating_add(1));
             all_types.push(self.type_of(left)?);
-            for &r in &nonvars {
+            for &idx in &nonvar_indices {
+                let Some(&r) = rhs.get(idx) else {
+                    return Err(Error::internal("IN list index out of range"));
+                };
                 all_types.push(self.type_of(r)?);
             }
             if let Some(common) = coerce::common_type(&all_types) {
                 let left_type = self.type_of(left)?;
                 let left_ok = left_type == common
                     || coerce::can_coerce(&[left_type], &[common], Context::Implicit);
-                let rhs_ok = nonvars.iter().all(|&r| {
-                    self.type_of(r).is_ok_and(|t| {
-                        t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
-                    })
+                let rhs_ok = nonvar_indices.iter().all(|&idx| {
+                    rhs.get(idx)
+                        .and_then(|&r| self.type_of(r).ok())
+                        .is_some_and(|t| {
+                            t == common || coerce::can_coerce(&[t], &[common], Context::Implicit)
+                        })
                 });
                 if left_ok && rhs_ok {
-                    let mut elems = Vec::with_capacity(nonvars.len());
-                    for &r in &nonvars {
-                        elems.push(self.coerce_to_common_type(r, common, "IN")?);
+                    let mut elems = Vec::with_capacity(nonvar_indices.len());
+                    let mut coerced_slots: Vec<Option<ExprId>> = vec![None; rhs.len()];
+                    for &idx in &nonvar_indices {
+                        let Some(&r) = rhs.get(idx) else {
+                            return Err(Error::internal("IN list index out of range"));
+                        };
+                        let coerced = self.coerce_to_common_type(r, common, "IN")?;
+                        elems.push(coerced);
+                        if let Some(slot) = coerced_slots.get_mut(idx) {
+                            *slot = Some(coerced);
+                        }
                     }
-                    if vars.is_empty() && self.can_use_scalar_array_in(left, rhs)? {
+                    if !has_vars && self.can_use_scalar_array_in(left, rhs)? {
                         let arr_oid = type_by_oid(common).map_or(0, |t| t.array);
                         if arr_oid != 0 && common != type_oid::BPCHAR {
                             let arr = self.exprs.push(
-                                ExprKind::Array {
-                                    elements: elems.clone(),
-                                },
+                                ExprKind::Array { elements: elems },
                                 arr_oid,
                                 -1,
                                 location,
@@ -2523,19 +2536,19 @@ impl Analysis<'_> {
                             }
                         }
                     }
-                    common_nonvars = Some((common, elems));
+                    common_nonvars = Some((common, coerced_slots));
                 }
             }
         }
         let mut parts = Vec::with_capacity(rhs.len());
-        if let Some((common, coerced_nonvars)) = common_nonvars {
+        if let Some((common, coerced_slots)) = common_nonvars {
             let coerced_left = self.coerce_to_common_type(left, common, "IN")?;
-            for item in coerced_nonvars {
-                let cmp = self.make_op(op_name, Some(coerced_left), item, location)?;
-                parts.push(self.coerce_to_boolean(cmp, "IN")?);
-            }
-            for item in vars {
-                let cmp = self.make_op(op_name, Some(left), item, location)?;
+            for (idx, &item) in rhs.iter().enumerate() {
+                let cmp = if let Some(Some(coerced_item)) = coerced_slots.get(idx) {
+                    self.make_op(op_name, Some(coerced_left), *coerced_item, location)?
+                } else {
+                    self.make_op(op_name, Some(left), item, location)?
+                };
                 parts.push(self.coerce_to_boolean(cmp, "IN")?);
             }
         } else {

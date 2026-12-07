@@ -402,9 +402,10 @@ portals (`portal.rs`), and each message does what REL_19_0's `src/backend/tcop/p
   column (`42703`). `CREATE [UNIQUE] INDEX [IF NOT EXISTS]` lowers btree column indexes (with optional `ASC`/`DESC`),
   checking table (`42P01`), system catalogs (`42501`), columns (`42703`), duplicate relations (`42P07`, or NOTICE /
   `IF NOT EXISTS` no-op when `IF NOT EXISTS`) across both `Relations::index_in_namespace` and table-local lookup,
-  auto-suffixing anonymous index names (`<table>_<cols>_idx1`, ...) on collision and truncating components per PG 19
-  `ChooseRelationName`/`makeObjectName` to 63 bytes while preserving `_idx[N]`, reserving index names ending in `"_pkey"`
-  for primary keys (`0A000`, because `execute.rs` identifies a table's primary key by `<table>_pkey`), and refusing
+  auto-suffixing anonymous index names (`<table>_<cols>_idx1`, ...) on collision, disambiguating repeated columns (`k`,
+  `k1`, ...) and truncating `(table, joined_cols)` per PG 19 `ChooseIndexName`/`makeObjectName` to 63 bytes while
+  preserving `_idx[N]`, reserving index names ending in `"_pkey"` (ASCII case-insensitively) for primary keys (`0A000`,
+  because `execute.rs` identifies a table's primary key by `<table>_pkey`), and refusing
   unsupported options (`CONCURRENTLY`, `INCLUDE`, `WHERE`, non-btree, expressions) with `0A000`. Note: wiring
   `Catalog::index_in_namespace` (and Notice SQLSTATE `42P07`) in `crates/amphora/src/postgres/execute.rs` is tracked as a
   follow-up outside this lane's writable paths.
@@ -461,26 +462,31 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
     aliases and target names; `DISTINCT ON` refuses `0A000`), and `HAVING` (aggregates allowed, `HAVING` without
     `GROUP BY`/aggregates lowered as single-group aggregate, `42803` grouping check over targets, `HAVING`, correlated
     subqueries, and outer-referenced aggregates including nested aggregates and `GROUP BY` sublinks). Outer-owned
-    aggregates inside `SubLink`s are lifted into a derived table (`__pg_lagg`) at their owning query level.
+    aggregates inside `SubLink`s are lifted iteratively into a derived table (`__pg_lagg`) for uncorrelated blocks or
+    per-aggregate correlated scalar subqueries for correlated ungrouped blocks (refusing grouped correlated lifted
+    blocks `0A000`).
   - `CASE WHEN ... THEN ... ELSE ... END` (searched & simple, `42804` type unification with `ELSE`-first precedence
-    matching `parse_expr.c:1740`, PG 19 `FigureColnameInternal` weak/strong output naming, constant-branch pruning and
-    surviving-branch constant folding), `COALESCE(...)` (`42804`, constant-argument pruning and surviving-argument
-    folding), `BETWEEN` / `NOT BETWEEN` / `[NOT] BETWEEN SYMMETRIC`, `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+
-    `ESCAPE`, PG 19 post-`%` wildcard scanning and `22025` trailing-escape checks when text is exhausted after post-`%`
-    wildcards, unconstrained `bpchar` per-branch padding preserved through `CASE`/`COALESCE`/`NULLIF`, CTEs, scalar subqueries, `DISTINCT`, and
-    `ORDER BY` while equality/grouping/ordering remain blank-insensitive via `rtrim1`), `IN (list)` / `NOT IN (list)`
-    (3VL NULL semantics; PG 19 `select_common_type` over LHS + constant RHS entries before lowering `ScalarArrayOp` or
-    coerced comparisons), `NULL`, `IS NULL` / `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`
-    (bare untyped `NULL` lowered as `NullTest` so untyped `$1 IS DISTINCT FROM NULL` raises `42P18`), `rpad` up to
-    PG 19 `MaxAllocSize`, and `NULLIF`.
-  - Non-recursive `WITH` CTEs (`CommonTableExpr`, column aliases, chained CTEs, `42712` duplicate name, `42P10` too
-    many aliases, collision-free internal names `__pg_cte_<i>`/`__pg_series`/`__pg_tgt`/`__pg_snap`/`__pg_lagg`,
-    unreferenced CTE and unreachable `generate_series` omission, CTE column origin propagation; `RECURSIVE` and
-    `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink` subqueries (`EXISTS` with `simplify_EXISTS_query` dropping
-    targets and `GROUP BY`, `x IN (SELECT ...)`, and scalar `(SELECT ...)` preserving `ORDER BY` and row-1/row-2 target
-    evaluation error ordering before `21000` cardinality violation including correlated `SELECT DISTINCT`, `42601` on
-    wrong column count, and `FigureColname` target-name propagation), analyzed and lowered on explicit heap stacks with
-    zero Rust call-stack recursion.
+    matching `parse_expr.c:1740`, PG 19 `FigureColnameInternal` weak/strong output naming including scalar subqueries,
+    constant-branch pruning, and left-to-right surviving-branch constant folding), `COALESCE(...)` (`42804`,
+    constant-argument pruning and left-to-right surviving-argument folding), `BETWEEN` / `NOT BETWEEN` /
+    `[NOT] BETWEEN SYMMETRIC`, `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` (+ `ESCAPE`, PG 19 post-`%` wildcard scanning
+    and `22025` trailing-escape checks when text is exhausted after post-`%` wildcards, unconstrained `bpchar`
+    per-branch padding preserved through `CASE`/`COALESCE`/`NULLIF`, CTEs, scalar subqueries, grouped/ungrouped
+    `DISTINCT`, and `ORDER BY` while equality/grouping/ordering/`COUNT(DISTINCT)` remain blank-insensitive via
+    `rtrim1`), `IN (list)` / `NOT IN (list)` (3VL NULL semantics with PG 19 short-circuiting and `select_common_type`
+    over LHS + constant RHS entries before lowering `ScalarArrayOp` or coerced comparisons), `NULL`, `IS NULL` /
+    `IS NOT NULL`, `IS [NOT] TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM` (bare untyped `NULL` lowered as `NullTest` so
+    untyped `$1 IS DISTINCT FROM NULL` raises `42P18`), `rpad` up to PG 19 `MaxAllocSize`, and `NULLIF`.
+  - Non-recursive `WITH` CTEs (`CommonTableExpr`, column aliases, chained and lexically scoped nested `WITH` inside CTE
+    bodies and `SubLink`s with inner shadowing, `42712` duplicate name within one `WITH` clause, `42P10` too many
+    aliases, collision-free internal names `__pg_cte_<i>`/`__pg_series`/`__pg_tgt`/`__pg_snap`/`__pg_lagg`, pruned
+    reachability omitting dead CTEs and `LIMIT 0` / dead-branch `generate_series` with runtime-deferred zero-step
+    `22023`, CTE column origin propagation; `RECURSIVE` and `[NOT] MATERIALIZED` refuse `0A000`) and `SubLink`
+    subqueries (`EXISTS` with `simplify_EXISTS_query` dropping targets and `GROUP BY` unless the `EXISTS` query or an
+    ancestor owns an unrewritten aggregate, `x IN (SELECT ...)`, and scalar `(SELECT ...)` preserving `ORDER BY` and
+    row-1/row-2 target evaluation error ordering before `21000` cardinality violation including correlated
+    `SELECT DISTINCT`, `42601` on wrong column count, and `FigureColname` target-name propagation), analyzed and lowered
+    on explicit heap stacks with zero Rust call-stack recursion.
   - `BOOL` and `VARCHAR`/`VARCHAR(n)` columns (with `22001` overflow check and trailing-space trimming on assignment,
     plus text and binary wire codecs). `FLOAT4`, `FLOAT8`, `NUMERIC`/`DECIMAL`, and `DATE` parse and resolve through
     `pg_catalog` but refuse `0A000` when stored or returned because `crates/engine/dialect/postgres.rs` (`to_engine`/
@@ -497,18 +503,21 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
     `excluded`; multi-row `INSERT ... ON CONFLICT DO UPDATE` reading the target table inside `DO UPDATE` `SET`/`WHERE`
     fails closed with `0A000` because `crates/engine/translate/insert.rs` materializes `with_for_returning` CTEs lazily
     on the first conflict after earlier non-conflicting rows have written).
-  - `SELECT ... FOR UPDATE` row locking preserves table aliases and `WITH` CTEs, emits `RETURNING` binds before the
-    trailing `?{rowid}` parameter matching `execute.rs`, and fails closed with `0A000` when `WHERE` contains a subquery
+  - `SELECT ... FOR UPDATE` row locking selects the first unshadowed physical rowid alias (`rowid`, `_rowid_`, `oid`,
+    ASCII case-insensitively; refusing `0A000` before locking if all three are shadowed by user columns), preserves
+    table aliases and `WITH` CTEs, emits `RETURNING` binds before the trailing `?{rowid}` parameter matching
+    `execute.rs`, and fails closed with `0A000` when `WHERE` contains a subquery
     (same `RowRecheck` engine boundary as `UPDATE ... WHERE`). Remaining wire-executor boundaries (refused `0A000`): DML
     `RETURNING` (`execute.rs`/`portal.rs` discard non-SELECT rows), `SELECT ... FOR UPDATE` through Extended `Bind`
     (`portal.rs:1627`, though `pg-analysis` analyzes and lowers parameterized `FOR UPDATE`), and subqueries inside
     `UPDATE`/`FOR UPDATE`'s `WHERE` clause (`RowRecheck`). Checked by `t_pg_9_2_olap2_lowering_and_sqlstates`,
     `t_pg_9_2_w4_b4a2_fix1_pg19_differential_regressions`, `t_pg_9_2_w4_b4a2_fix2_pg19_differential_regressions`,
-    `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack` (`crates/pg-analysis/src/lower.rs`),
-    `t_pg_9_3_index_namespace_and_long_generated_names` (`crates/pg-analysis/src/utility.rs`),
-    `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire`,
-    `olap2_fix1_pg19_differential_regressions_over_wire`, and
-    `olap2_fix2_pg19_differential_regressions_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
+    `t_pg_9_2_w4_b4a2_fix3_r3_regressions`, `t_pg_9_2_deep_case_coalesce_and_sublink_take_no_stack`,
+    `t_pg_9_2_deep_lifted_aggs_and_nested_with_take_no_stack` (`crates/pg-analysis/src/lower.rs`),
+    `t_pg_9_3_index_namespace_and_long_generated_names`, `t_pg_9_3_w4_b4a2_fix3_index_naming_and_pkey_guard`
+    (`crates/pg-analysis/src/utility.rs`), `olap2_expressions_ctes_sublinks_ddl_and_dml_match_pg19_over_wire`,
+    `olap2_fix1_pg19_differential_regressions_over_wire`, `olap2_fix2_pg19_differential_regressions_over_wire`, and
+    `olap2_fix3_r3_pg19_differential_regressions_over_wire` (`crates/amphora/tests/pg_olap_joins.rs`).
 - A LATERAL subquery is a SELECT of expressions alone, which the writer puts in its columns' place, as 19's planner does
   (`pull_up_simple_subquery`). One of more, and one under an outer join, refuse `0A000`.
 - The aggregates are those the engine computes into a value of 19's result type that section 5 stores: `count(*)` and
@@ -558,7 +567,8 @@ alone, or by a larger cache level, load faster with no worse tail or peak memory
   `23503`, and `ON UPDATE CASCADE` carries a parent's new key (T-PG.9.3, over a socket). DELETE parses to 19's
   DeleteStmt (T-PG.6.3), and a DELETE of one table, with or without a WHERE and its parameters, ONLY, an alias or a
   qualified name, is analyzed (`transformDeleteStmt`) and lowered to the engine's DELETE: completed `DELETE <n>`, its
-  `$n` typed at Parse, refused `25006` in a READ ONLY transaction (T-PG.9.2). USING, RETURNING and WITH refuse `0A000`.
+  `$n` typed at Parse, refused `25006` in a READ ONLY transaction (T-PG.9.2). Non-recursive `WITH` CTEs on `DELETE` are
+  supported; `WITH RECURSIVE`, `USING`, and `RETURNING` refuse `0A000`.
   A DELETE's `ON DELETE` actions are the engine's. TRUNCATE of a table referenced from outside its list is
   refused `0A000` (`heap_truncate_check_FKs`), and DROP TABLE of one `2BP01`.
 
@@ -1186,7 +1196,7 @@ correctly. A unit that outgrows its hour splits at its check.
 | 3 | The oracle: 19's own `raw_parser` taken out of `REL_19_0` by libpg_query's extraction, without its patches, with tree output, in a test-only crate | It refuses `SELECT $1abc` and `NOTIFY ch, $1` as 19 does, and gives a verdict for every statement of 19's regression SQL |
 | 4 | The scanner: flex tables from 19's `scan.l` (11 exclusive start conditions, `yyless`), the Rust scan loop, its actions, `parser.c`'s filter | Every statement of 19's regression SQL scans to the oracle's tokens; fuzzed input never panics |
 | 5 | The grammar tables from 19's `gram.y`, the Rust LR loop, every rule refusing `0A000` | Every statement of 19's regression SQL accepted or rejected as the oracle does, at the same position |
-| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's; DELETE's does (T-PG.6.3), and analysis takes a DELETE of one table with or without a WHERE (T-PG.9.2), refusing USING, RETURNING and WITH `0A000` |
+| 6 | Actions for the statements pgbench and psql send (SELECT, INSERT, UPDATE, DELETE, BEGIN, END, COPY, CREATE and DROP TABLE, TRUNCATE, VACUUM, ALTER TABLE ADD PRIMARY KEY, SET, SHOW) | Their parse trees equal the oracle's; DELETE's does (T-PG.6.3), and analysis takes a DELETE of one table with or without a WHERE or non-recursive WITH (T-PG.9.2), refusing WITH RECURSIVE, USING, and RETURNING `0A000` |
 | 7 | The catalog core: the vendored `.dat` tables, `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`, OIDs, `search_path` | Built-in `pg_type` rows equal 19's; name resolution tests |
 | 8 | Analysis for int4, int8, text, char(n), `"char"`, timestamp, timestamptz (and the assignment cast between them under the session's `TimeZone`), `regclass`, and their operators and casts, with SQLSTATEs | `SELECT 1` is int4; `2147483647 + 1` is `22003`; `$1::pg_catalog.regclass` resolves a table; results typed as 19 types them |
 | 9 | Lowering into the planner and the keys of section 5 for those types; RowDescription and DataRow in text | TPC-B's statements on a small table give 19's rows |

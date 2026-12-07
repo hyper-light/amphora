@@ -1330,6 +1330,17 @@ pub fn call(
             "more than one row returned by a subquery used as an expression".to_owned(),
         ));
     }
+    // Internal runtime zero-step trigger emitted exclusively by `lower.rs` for
+    // `generate_series(..., 0)` so step-zero raises `22023` only when rows are demanded (never
+    // during lowering of pruned branches, `WHERE false`, or `LIMIT 0`; `retset` functions are
+    // never reachable as user scalar calls).
+    if function.oid == 1068 && function.retset {
+        return Err(Error::new(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "step size cannot equal zero".to_owned(),
+        )
+        .of_its_run());
+    }
     if let (false, Some(body)) = (function.strict, open_body(function.src)) {
         return body(args);
     }

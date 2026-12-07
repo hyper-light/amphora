@@ -95,9 +95,6 @@ pub(crate) struct Cte {
     pub name: String,
     pub columns: Vec<crate::Column>,
     pub query: SelectCore,
-    /// Range of `Query.tables` indices owned by this CTE's body (`tables_start..tables_end`).
-    pub tables_start: usize,
-    pub tables_end: usize,
 }
 
 /// SubLink flavor supported by analysis and lowering.
@@ -178,6 +175,7 @@ pub fn analyze(
             query_id: 1,
             ..Scope::default()
         }],
+        cte_scopes: Vec::new(),
         place: Place::Target,
         next_query_id: 1,
         params: params.to_vec(),
@@ -189,10 +187,7 @@ pub fn analyze(
         return Err(Error::unsupported("an empty statement"));
     };
     let analyzed = match tree.get(*stmt)? {
-        Node::SelectStmt(select) => {
-            a.analyze_with_clause(select.with_clause)?;
-            a.analyze_top_select(*stmt)?
-        }
+        Node::SelectStmt(_) => a.analyze_top_select(*stmt)?,
         Node::InsertStmt {
             relation,
             cols,
@@ -329,11 +324,27 @@ impl JoinWalk {
 /// Result delivered from a popped child `Frame` back to its parent `Frame`.
 enum FrameOutput {
     Expr(ExprId),
+    WithDone,
     Select {
         core: SelectCore,
         locking: Option<Locking>,
         min_outer_table: Option<usize>,
     },
+}
+
+/// Pending CTE awaiting its body `SelectFrame` on the iterative `WithFrame` stack.
+struct PendingCte {
+    name: String,
+    aliases: Vec<String>,
+    location: i32,
+}
+
+/// Non-recursive `WITH` clause frame on the unified iterative stack (top-level or nested).
+struct WithFrame {
+    ctes: Vec<NodeId>,
+    idx: usize,
+    pending: Option<PendingCte>,
+    saved_scopes: Option<Vec<Scope>>,
 }
 
 /// Pending `SubLink` waiting for its child `SelectFrame` to complete.
@@ -353,6 +364,7 @@ struct ExprFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelectPhase {
+    With,
     From,
     Targets,
     Where,
@@ -368,6 +380,7 @@ struct SelectFrame {
     select_node: NodeId,
     phase: SelectPhase,
     allow_locking: bool,
+    has_cte_scope: bool,
     query_id: usize,
     tables_start: usize,
     joins_start: usize,
@@ -389,6 +402,7 @@ struct SelectFrame {
 
 enum Frame {
     Expr(ExprFrame),
+    With(Box<WithFrame>),
     Select(Box<SelectFrame>),
 }
 
@@ -404,7 +418,9 @@ impl Analysis<'_> {
         });
         match self.run_frames(frame)? {
             FrameOutput::Expr(id) => Ok(id),
-            FrameOutput::Select { .. } => Err(Error::internal("expression frame returned SELECT")),
+            FrameOutput::Select { .. } | FrameOutput::WithDone => {
+                Err(Error::internal("expression frame returned non-expression"))
+            }
         }
     }
 
@@ -413,9 +429,9 @@ impl Analysis<'_> {
         self.next_query_id
     }
 
-    /// Analyze a top-level `SelectStmt` (after any `WITH` clause has already been analyzed).
+    /// Analyze a top-level `SelectStmt` (including any attached non-recursive `WITH` clause).
     fn analyze_top_select(&mut self, stmt_id: NodeId) -> Result<Analyzed, Error> {
-        let frame = self.make_select_frame(stmt_id, true, true)?;
+        let frame = self.make_select_frame(stmt_id, true)?;
         let FrameOutput::Select { core, locking, .. } = self.run_frames(Frame::Select(frame))?
         else {
             return Err(Error::internal("SELECT frame returned non-SELECT"));
@@ -436,11 +452,8 @@ impl Analysis<'_> {
         })
     }
 
-    /// Analyze a non-recursive `WITH` clause (`transformWithClause`, REL_19_0 `parse_cte.c`).
-    fn analyze_with_clause(&mut self, with_clause: Option<NodeId>) -> Result<(), Error> {
-        let Some(with_id) = with_clause else {
-            return Ok(());
-        };
+    /// Validate a `WithClause`, push a fresh lexical CTE scope, and build a `WithFrame`.
+    fn begin_with_clause(&mut self, with_id: NodeId) -> Result<Box<WithFrame>, Error> {
         let Node::WithClause {
             ctes,
             recursive,
@@ -452,101 +465,32 @@ impl Analysis<'_> {
         if *recursive {
             return Err(Error::unsupported("WITH RECURSIVE").at(*location));
         }
-        let ctes = ctes.clone();
-        for cte_id in ctes {
-            let Node::CommonTableExpr {
-                ctename,
-                aliascolnames,
-                ctematerialized,
-                ctequery,
-                location,
-            } = self.tree.get(cte_id)?
-            else {
-                return Err(Error::unsupported("this CTE"));
-            };
-            if *ctematerialized != 0 {
-                return Err(
-                    Error::unsupported("WITH ... MATERIALIZED / NOT MATERIALIZED").at(*location),
-                );
-            }
-            if self.exprs.ctes.iter().any(|c| c.name == *ctename) {
-                return Err(Error::new(
-                    sqlstate::DUPLICATE_ALIAS,
-                    format!("WITH query name \"{ctename}\" specified more than once"),
-                )
-                .at(*location));
-            }
-            let Some(query_id) = *ctequery else {
-                return Err(Error::unsupported("an empty CTE").at(*location));
-            };
-            if !matches!(self.tree.get(query_id)?, Node::SelectStmt(_)) {
-                return Err(Error::unsupported("a non-SELECT CTE").at(*location));
-            }
-            let aliases = self.strings(aliascolnames)?;
-            let cte_name = ctename.clone();
-            let cte_loc = *location;
+        self.cte_scopes.push(Vec::new());
+        Ok(Box::new(WithFrame {
+            ctes: ctes.clone(),
+            idx: 0,
+            pending: None,
+            saved_scopes: None,
+        }))
+    }
 
-            // A CTE body has its own empty scope (it sees earlier CTEs via `exprs.ctes`, not the
-            // outer statement's FROM clause).
-            let cte_tables_start = self.tables.len();
-            let cte_qid = self.alloc_query_id();
-            let saved_scopes = std::mem::replace(
-                &mut self.scopes,
-                vec![Scope {
-                    query_id: cte_qid,
-                    ..Scope::default()
-                }],
-            );
-            let frame = self.make_select_frame(query_id, false, false)?;
-            let outcome = self.run_frames(Frame::Select(frame));
-            self.scopes = saved_scopes;
-            let cte_tables_end = self.tables.len();
-            let FrameOutput::Select { core, .. } = outcome? else {
-                return Err(Error::internal("CTE SELECT frame returned non-SELECT"));
-            };
-
-            let non_junk: Vec<&Target> = core.targets.iter().filter(|t| !t.junk).collect();
-            if aliases.len() > non_junk.len() {
-                return Err(Error::new(
-                    sqlstate::INVALID_COLUMN_REFERENCE,
-                    format!(
-                        "WITH query \"{cte_name}\" has {} columns available but {} columns specified",
-                        non_junk.len(),
-                        aliases.len()
-                    ),
-                )
-                .at(cte_loc));
-            }
-            let mut columns = Vec::with_capacity(non_junk.len());
-            for (i, target) in non_junk.iter().enumerate() {
-                let expr = self.exprs.get(target.expr)?;
-                let col_name = aliases
-                    .get(i)
-                    .cloned()
-                    .unwrap_or_else(|| target.name.clone());
-                columns.push(crate::Column {
-                    name: col_name,
-                    type_oid: expr.type_oid,
-                    typmod: expr.typmod,
-                    not_null: false,
-                });
-            }
-            self.exprs.ctes.push(Cte {
-                name: cte_name,
-                columns,
-                query: core,
-                tables_start: cte_tables_start,
-                tables_end: cte_tables_end,
-            });
+    /// Analyze a non-recursive `WITH` clause attached to a DML statement (`transformWithClause`,
+    /// REL_19_0 `parse_cte.c`).
+    fn analyze_with_clause(&mut self, with_clause: Option<NodeId>) -> Result<(), Error> {
+        let Some(with_id) = with_clause else {
+            return Ok(());
+        };
+        let wf = self.begin_with_clause(with_id)?;
+        match self.run_frames(Frame::With(wf))? {
+            FrameOutput::WithDone => Ok(()),
+            _ => Err(Error::internal("WITH frame returned unexpected output")),
         }
-        Ok(())
     }
 
     /// Validate a `SelectStmt` node and construct a `SelectFrame` ready for `run_frames`.
     fn make_select_frame(
         &mut self,
         select_node: NodeId,
-        allow_with: bool,
         allow_locking: bool,
     ) -> Result<Box<SelectFrame>, Error> {
         let Node::SelectStmt(s) = self.tree.get(select_node)? else {
@@ -567,7 +511,7 @@ impl Analysis<'_> {
             } else {
                 Vec::new()
             },
-            with_clause: if allow_with { s.with_clause } else { None },
+            with_clause: s.with_clause,
             ..SelectStmt::default()
         };
         if plain != **s {
@@ -586,12 +530,18 @@ impl Analysis<'_> {
         } else {
             Some(JoinWalk::new(s.from_clause.clone()))
         };
+        let phase = if s.with_clause.is_some() {
+            SelectPhase::With
+        } else {
+            SelectPhase::From
+        };
         let query_id = self.scopes.last().map_or(0, |s| s.query_id);
         let saved_place = std::mem::replace(&mut self.place, Place::Target);
         Ok(Box::new(SelectFrame {
             select_node,
-            phase: SelectPhase::From,
+            phase,
             allow_locking,
+            has_cte_scope: false,
             query_id,
             tables_start: self.tables.len(),
             joins_start: self.joins.len(),
@@ -688,18 +638,135 @@ impl Analysis<'_> {
                                 place_in_parent: Some(parent_place),
                                 has_aggregates: false,
                             });
-                            let child = self.make_select_frame(sub_id, false, false)?;
+                            let child = self.make_select_frame(sub_id, false)?;
                             frames.push(frame);
                             frames.push(Frame::Select(child));
                         }
                     }
                 }
-                Frame::Select(sf) => {
-                    if let Some(child_expr) = delivered.take() {
-                        let FrameOutput::Expr(expr_id) = child_expr else {
-                            return Err(Error::internal("SelectFrame expected Expr output"));
+                Frame::With(wf) => {
+                    if let Some(output) = delivered.take() {
+                        let FrameOutput::Select { core, .. } = output else {
+                            return Err(Error::internal("CTE SELECT frame returned non-SELECT"));
                         };
-                        self.receive_select_expr(sf, expr_id)?;
+                        if let Some(saved) = wf.saved_scopes.take() {
+                            self.scopes = saved;
+                        }
+                        let Some(pending) = wf.pending.take() else {
+                            return Err(Error::internal("CTE completion missing pending metadata"));
+                        };
+                        let non_junk: Vec<&Target> =
+                            core.targets.iter().filter(|t| !t.junk).collect();
+                        if pending.aliases.len() > non_junk.len() {
+                            return Err(Error::new(
+                                sqlstate::INVALID_COLUMN_REFERENCE,
+                                format!(
+                                    "WITH query \"{}\" has {} columns available but {} columns specified",
+                                    pending.name,
+                                    non_junk.len(),
+                                    pending.aliases.len()
+                                ),
+                            )
+                            .at(pending.location));
+                        }
+                        let mut columns = Vec::with_capacity(non_junk.len());
+                        for (i, target) in non_junk.iter().enumerate() {
+                            let expr = self.exprs.get(target.expr)?;
+                            let col_name = pending
+                                .aliases
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| target.name.clone());
+                            columns.push(crate::Column {
+                                name: col_name,
+                                type_oid: expr.type_oid,
+                                typmod: expr.typmod,
+                                not_null: false,
+                            });
+                        }
+                        let cte_idx = self.exprs.ctes.len();
+                        self.exprs.ctes.push(Cte {
+                            name: pending.name.clone(),
+                            columns,
+                            query: core,
+                        });
+                        if let Some(scope) = self.cte_scopes.last_mut() {
+                            scope.push((pending.name, cte_idx));
+                        }
+                    }
+                    if let Some(&cte_id) = wf.ctes.get(wf.idx) {
+                        wf.idx = wf.idx.saturating_add(1);
+                        let Node::CommonTableExpr {
+                            ctename,
+                            aliascolnames,
+                            ctematerialized,
+                            ctequery,
+                            location,
+                        } = self.tree.get(cte_id)?
+                        else {
+                            return Err(Error::unsupported("this CTE"));
+                        };
+                        if *ctematerialized != 0 {
+                            return Err(Error::unsupported(
+                                "WITH ... MATERIALIZED / NOT MATERIALIZED",
+                            )
+                            .at(*location));
+                        }
+                        if self
+                            .cte_scopes
+                            .last()
+                            .is_some_and(|scope| scope.iter().any(|(n, _)| n == ctename))
+                        {
+                            return Err(Error::new(
+                                sqlstate::DUPLICATE_ALIAS,
+                                format!("WITH query name \"{ctename}\" specified more than once"),
+                            )
+                            .at(*location));
+                        }
+                        let Some(query_id) = *ctequery else {
+                            return Err(Error::unsupported("an empty CTE").at(*location));
+                        };
+                        if !matches!(self.tree.get(query_id)?, Node::SelectStmt(_)) {
+                            return Err(Error::unsupported("a non-SELECT CTE").at(*location));
+                        }
+                        let aliases = self.strings(aliascolnames)?;
+                        let cte_name = ctename.clone();
+                        let cte_loc = *location;
+                        let cte_qid = self.alloc_query_id();
+                        wf.saved_scopes = Some(std::mem::replace(
+                            &mut self.scopes,
+                            vec![Scope {
+                                query_id: cte_qid,
+                                ..Scope::default()
+                            }],
+                        ));
+                        wf.pending = Some(PendingCte {
+                            name: cte_name,
+                            aliases,
+                            location: cte_loc,
+                        });
+                        let child = self.make_select_frame(query_id, false)?;
+                        frames.push(frame);
+                        frames.push(Frame::Select(child));
+                    } else {
+                        delivered = Some(FrameOutput::WithDone);
+                    }
+                }
+                Frame::Select(sf) => {
+                    if let Some(child_out) = delivered.take() {
+                        match child_out {
+                            FrameOutput::Expr(expr_id) => self.receive_select_expr(sf, expr_id)?,
+                            FrameOutput::WithDone => {
+                                sf.tables_start = self.tables.len();
+                                sf.joins_start = self.joins.len();
+                                sf.phase = SelectPhase::From;
+                            }
+                            FrameOutput::Select { .. } => {
+                                return Err(Error::internal(
+                                    "SelectFrame expected Expr or WithDone output",
+                                ));
+                            }
+                        }
                     }
                     match self.step_select_frame(sf)? {
                         SelectStep::Continue => {
@@ -714,8 +781,15 @@ impl Analysis<'_> {
                                 pending_sublink: None,
                             }));
                         }
+                        SelectStep::PushWith(wf) => {
+                            frames.push(frame);
+                            frames.push(Frame::With(wf));
+                        }
                         SelectStep::Done(output) => {
                             self.place = sf.saved_place;
+                            if sf.has_cte_scope {
+                                self.cte_scopes.pop();
+                            }
                             delivered = Some(output);
                         }
                     }
@@ -728,6 +802,9 @@ impl Analysis<'_> {
     /// Deliver an evaluated child `ExprId` to the paused phase of `SelectFrame`.
     fn receive_select_expr(&mut self, sf: &mut SelectFrame, expr_id: ExprId) -> Result<(), Error> {
         match sf.phase {
+            SelectPhase::With => {
+                return Err(Error::internal("With phase cannot receive expr"));
+            }
             SelectPhase::From => {
                 let walk = sf
                     .join_walk
@@ -859,6 +936,15 @@ impl Analysis<'_> {
             return Err(Error::internal("SelectFrame node is not a SelectStmt"));
         };
         match sf.phase {
+            SelectPhase::With => {
+                let Some(with_id) = s.with_clause else {
+                    sf.phase = SelectPhase::From;
+                    return Ok(SelectStep::Continue);
+                };
+                let wf = self.begin_with_clause(with_id)?;
+                sf.has_cte_scope = true;
+                Ok(SelectStep::PushWith(wf))
+            }
             SelectPhase::From => self.step_from(sf),
             SelectPhase::Targets => {
                 let Some(&id) = s.target_list.get(sf.item_idx) else {
@@ -2103,13 +2189,38 @@ impl Analysis<'_> {
         }
     }
 
+    /// Strip implicit/explicit coercion wrappers from an analyzed expression iteratively.
+    fn unwrap_cast_expr(&self, mut id: ExprId) -> ExprId {
+        for _ in 0..=self.exprs.iter().count() {
+            let Ok(e) = self.exprs.get(id) else {
+                break;
+            };
+            match &e.kind {
+                ExprKind::Relabel { arg, .. } | ExprKind::ViaIo { arg, .. } => id = *arg,
+                ExprKind::Func {
+                    args,
+                    form: Form::ImplicitCast | Form::ExplicitCast,
+                    ..
+                } if args.len() == 1 => {
+                    let Some(&arg) = args.first() else {
+                        break;
+                    };
+                    id = arg;
+                }
+                _ => break,
+            }
+        }
+        id
+    }
+
     /// `FigureColname` / `FigureColnameInternal` (REL_19_0 `parse_target.c:1705`): derives output
     /// column name with PG's name-strength rules (`0` none, `1` weak cast/`case`, `2` strong
     /// column/function/subquery) iteratively with zero recursion.
-    fn column_name(&self, root: NodeId, analyzed: Option<ExprId>) -> Result<String, Error> {
+    fn column_name(&self, root: NodeId, mut analyzed: Option<ExprId>) -> Result<String, Error> {
         enum NameWrap {
             Cast(Option<String>),
             Case,
+            SubLink,
         }
         let mut id = root;
         let mut wrappers: Vec<NameWrap> = Vec::new();
@@ -2133,6 +2244,18 @@ impl Analysis<'_> {
                 } => {
                     wrappers.push(NameWrap::Case);
                     id = *def;
+                    analyzed = analyzed.and_then(|a| {
+                        let u = self.unwrap_cast_expr(a);
+                        let e = self.exprs.get(u).ok()?;
+                        if let ExprKind::Func { function, args, .. } = &e.kind
+                            && function.oid == 0
+                            && function.src == crate::expr::CASE_SRC
+                        {
+                            args.last().copied()
+                        } else {
+                            None
+                        }
+                    });
                 }
                 Node::CaseExpr {
                     defresult: None, ..
@@ -2165,6 +2288,22 @@ impl Analysis<'_> {
                     subselect: Some(sub_id),
                     ..
                 } => {
+                    if let Some(a) = analyzed {
+                        let u = self.unwrap_cast_expr(a);
+                        if let Ok(e) = self.exprs.get(u)
+                            && let ExprKind::Func { function, args, .. } = &e.kind
+                            && function.oid == 0
+                            && function.src == crate::expr::SUBLINK_SCALAR_SRC
+                            && let Ok(idx) = self.exprs.sublink_index_of(args)
+                            && let Some(target) = self
+                                .exprs
+                                .subqueries
+                                .get(idx)
+                                .and_then(|sq| sq.query.targets.iter().find(|t| !t.junk))
+                        {
+                            break (2u8, Some(target.name.clone()));
+                        }
+                    }
                     if let Node::SelectStmt(sub) = self.tree.get(*sub_id)?
                         && let Some(&first_target) = sub.target_list.first()
                         && let Node::ResTarget { name, val, .. } = self.tree.get(first_target)?
@@ -2173,18 +2312,8 @@ impl Analysis<'_> {
                             break (2u8, Some(explicit.clone()));
                         }
                         if let Some(val_id) = val {
-                            let is_star = matches!(
-                                self.tree.get(*val_id)?,
-                                Node::ColumnRef { fields, .. }
-                                    if fields
-                                        .last()
-                                        .and_then(|f| self.tree.get(*f).ok())
-                                        .is_some_and(|n| matches!(n, Node::AStar))
-                            );
-                            if is_star {
-                                let n = self.sublink_first_target_name(analyzed);
-                                break (if n.is_some() { 2 } else { 0 }, n);
-                            }
+                            wrappers.push(NameWrap::SubLink);
+                            analyzed = None;
                             id = *val_id;
                             continue;
                         }
@@ -2207,38 +2336,16 @@ impl Analysis<'_> {
                     name = Some("case".to_owned());
                     strength = 1;
                 }
+                NameWrap::SubLink => {
+                    if name.is_none() {
+                        name = Some("?column?".to_owned());
+                    }
+                    strength = 2;
+                }
                 _ => {}
             }
         }
         Ok(name.unwrap_or_else(|| "?column?".to_owned()))
-    }
-
-    fn sublink_first_target_name(&self, analyzed: Option<ExprId>) -> Option<String> {
-        let mut cur = analyzed?;
-        for _ in 0..=self.exprs.subqueries.len() {
-            let e = self.exprs.get(cur).ok()?;
-            match &e.kind {
-                ExprKind::Func { function, args, .. }
-                    if function.oid == 0 && function.src == crate::expr::SUBLINK_SCALAR_SRC =>
-                {
-                    let idx = self.exprs.sublink_index_of(args).ok()?;
-                    let target = self
-                        .exprs
-                        .subqueries
-                        .get(idx)?
-                        .query
-                        .targets
-                        .iter()
-                        .find(|t| !t.junk)?;
-                    if target.name != "?column?" {
-                        return Some(target.name.clone());
-                    }
-                    cur = target.expr;
-                }
-                _ => return None,
-            }
-        }
-        None
     }
 
     /// `parserOpenTable` (parse_relation.c) and active `WITH` CTE lookup (`scanNameSpaceForCTE`).
@@ -2266,7 +2373,11 @@ impl Analysis<'_> {
             Some(_) => return Err(Error::unsupported("an alias with column names")),
         };
         if schemaname.is_none()
-            && let Some(cte_idx) = self.exprs.ctes.iter().position(|c| c.name == *relname)
+            && let Some(cte_idx) = self
+                .cte_scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.iter().find(|(n, _)| n == relname).map(|(_, i)| *i))
         {
             let columns = self
                 .exprs
@@ -2882,6 +2993,7 @@ impl Analysis<'_> {
 enum SelectStep {
     Continue,
     PushExpr { node: NodeId, place: Place },
+    PushWith(Box<WithFrame>),
     Done(FrameOutput),
 }
 
