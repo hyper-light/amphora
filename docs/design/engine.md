@@ -1583,12 +1583,20 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
      descent through the statement's held tree (`Database::put_if_absent_on_vtree`, the VDBE's
      check-and-insert); when the leaf may hold the key, the insert falls back to the probe and
      the put, so duplicate refusal, blind-write renewal and SSI tracking are unchanged.
-- **The transaction a direct write opens.** Inside an explicit transaction with none open yet, a
-  direct write opens it as `Opening::InTransactionWrite` (`Switch::begin_direct_write_txn`), as
-  the VDBE's statement savepoint does (`Switch::begin_statement`). At READ COMMITTED that opening
-  reads at `durable_published` when no undurable read floor holds, the snapshot `Switch::renew`
-  gives the transaction's later statements, so its answer waits on no other session's flush
-  (`docs/design/postgres.md` section 12); every other opening is unchanged.
+- **The transaction a direct write opens (and deferred snapshot scope).** Inside an explicit
+  transaction with none open yet, a direct write opens it as `Opening::InTransactionWrite`
+  (`Switch::begin_direct_write_txn`), as the VDBE's statement savepoint does
+  (`Switch::begin_statement`). At `SyncMode::Deferred`, pinning `durable_published` when no
+  undurable read floor holds (`Switch::needs_latest_statement_snapshot`) is scoped strictly to
+  clean explicit `Level::statement_snapshots` (`READ COMMITTED` / `READ UNCOMMITTED`) openings
+  (`Opening::InTransactionWrite`, clean read-only `Opening::InTransaction`) and `Switch::renew`
+  renewals, so their answers wait on no other session's flush (`docs/design/postgres.md` section
+  12). Ordinary deferred cursor reads outside explicit `READ COMMITTED` — including SQLite default
+  (`level: None`) autocommit and explicit `BEGIN` scans, `REPEATABLE READ`, `SERIALIZABLE`, and
+  autocommit scans — take the latest published snapshot (`Switch::needs_latest_snapshot`) and record
+  a durability dependency above `durable_published`, matching `Switch::read_rowid_point_fast` and
+  `Switch::own_snapshot`; only engine-chosen clean point read bursts (`Switch::begin_read_burst`)
+  explicitly pin `durable_published` with zero flushes across modes when no undurable floor holds.
 - **Automatic zero-knob contention-triggered escrow (`Switch::execute_direct_delta_update`).**
   Cold rows execute as 0-VDBE B-link delta patches (`escrow_bamboo::patch_record_int_column` +
   `Database::put`), avoiding `gate.write()` stalls and slot exhaustion on cold account tables.

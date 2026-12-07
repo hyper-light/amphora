@@ -744,7 +744,9 @@ isolation level (`Level::rules` in `crates/engine/storage/versioned/switch.rs`, 
   fails with `40001` if the holder commits, and proceeds if the holder rolls back.
 - **READ COMMITTED** (PostgreSQL's default, and `READ UNCOMMITTED`'s execution level) validates per
   transaction with `Validation::Snapshot` (`waits: true`, `follows: true` in `Level::rules`). Each
-  statement renews its snapshot (`Clock::renew`), and takes its schema again only when a commit changed the catalog
+  statement renews its snapshot (`Switch::renew`, pinning `durable_published` when clean at `FULL`
+  or deferred sync and taking `latest` via `Clock::renew` when a schema change, `SyncMode::Off`, or
+  an undurable read floor applies; section 12), and takes its schema again only when a commit changed the catalog
   after its pager read began (`Switch::catalog_moved`, `catalog_changed_at` against `header_at`, read again after the
   snapshot is taken), whether the transaction is open in the storage or only in a pager read begun by a statement
   that opened no table there (a catalog table such as `pg_namespace`, or a plan from the relation cache;
@@ -761,8 +763,10 @@ transaction_isolation names it (READ UNCOMMITTED by its own name, run as READ CO
 COMMITTED is the default. Each transaction has its validation and whether it waits (`Rules`,
 `crates/engine/storage/versioned/version.rs`): READ COMMITTED and REPEATABLE READ run `Snapshot`,
 and SERIALIZABLE runs per-transaction SSI (`Validation::Ssi` over row/span read sets, with `Txn::siread` keeping
-read sets past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves to every commit published when a
-statement starts (`Clock::renew`), lock-free: `WorkerTable::renew_txn_snapshot` publishes the new
+read sets past commit and read-only `Committed::in_at = txn.start` refinement). READ COMMITTED's snapshot moves when a
+statement starts (`Switch::renew`: `Clock::renew_durable` to `durable_published` when clean at `FULL` or deferred sync,
+and `Clock::renew` to every commit published on a schema change, `SyncMode::Off`, or an undurable read floor; section 12),
+lock-free: `WorkerTable::renew_txn_snapshot` publishes the new
 timestamp into the transaction's own worker slot, so collection sees the old snapshot or the new,
 never neither. A header write keeps the snapshot it was made against (`Txn::header_base`): a commit
 of another's header after that one is a lost update its commit refuses (`WriteWriteConflict`),
@@ -1180,18 +1184,26 @@ asks both `durable` and `fence`), so a graceful drain never ends while an answer
 
 **What an answer waits on.** An answer is fenced on the newest commit its snapshot may show
 (`Switch::read_at`), so the snapshot a statement takes decides whether it waits. At deferred sync,
-each statement of a READ COMMITTED transaction after its first renews to `durable_published`
-(`Switch::renew`) when the connection has no undurable read floor (`Switch::needs_latest_snapshot`:
-its own unflushed commit, a commit one of its answers already depended on, a catalog or header
-change past `durable_published`), so its answer waits on no other session's flush. A READ
-COMMITTED transaction opened by a write statement takes that same snapshot: the write's statement
-savepoint (`Switch::begin_statement`, run before the statement's first cursor) or its direct write
-(`Switch::begin_direct_write_txn`) opens it as `Opening::InTransactionWrite`, which
-`Switch::txn_locked` begins at `durable_published` when no undurable read floor holds. Other
-openings are unchanged: a read-only one (`for_write == false`) already began there when clean,
-while a cursor that opens a write-capable transaction (`CursorIntent::opens_write_txn`, as
-`Opening::InTransaction`) and a REPEATABLE READ or SERIALIZABLE write opening still take every
-commit published, the latter because every later statement reads at that snapshot. A write that
+clean explicit READ COMMITTED / READ UNCOMMITTED (`Level::statement_snapshots`) transaction
+openings and renewals pin `durable_published` (`Switch::needs_latest_statement_snapshot`) when the
+connection has no undurable read floor (`Switch::has_undurable_read_floor`: its own unflushed
+commit, a commit one of its answers already depended on, an external `OFF` commit, a reparse, a
+catalog or header change, or an escrow registration past `durable_published`), so their answers
+wait on no other session's flush:
+- statements after the first renew via `Switch::renew` (`Clock::renew_durable` unless schema
+  renewal, `txn.max_seen_ts() > durable_ts`, `SyncMode::Off`, or an undurable read floor applies);
+- a clean read-only first statement (`Opening::InTransaction`, `for_write == false`) begins at
+  `durable_published` in `Switch::txn_locked`;
+- a clean write first statement — opened by its statement savepoint (`Switch::begin_statement`, run
+  before the statement's first cursor) or its direct write (`Switch::begin_direct_write_txn`) as
+  `Opening::InTransactionWrite` — begins at `durable_published` in `Switch::txn_locked`.
+
+All other deferred openings take every commit published (`Switch::needs_latest_snapshot`) and fence
+on that snapshot until durable: autocommit reads (`Opening::Autocommit`, matching
+`Switch::read_rowid_point_fast` and `Switch::own_snapshot`), SQLite default (`level: None`,
+autocommit and explicit `BEGIN`), `REPEATABLE READ`, `SERIALIZABLE`, and a cursor or named savepoint
+opening a write-capable transaction (`CursorIntent::opens_write_txn` / `Switch::push_named` as
+`Opening::InTransaction`). A write that
 meets a row a commit newer than its snapshot changed follows it
 (`Clock::follow`, section 8), and its answer then depends on that commit; an INSERT that meets a
 key such a commit inserted is undone and run again (`Switch::refused`), at the latest snapshot, and
