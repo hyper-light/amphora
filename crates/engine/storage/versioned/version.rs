@@ -7371,9 +7371,11 @@ impl Clock {
     /// here and `forget` guarantees no end is missed.
     pub fn wait_for(&self, waiter: Option<u64>, holder: u64, wake: &Waker) -> Result<bool> {
         let mut waits = self.waits.lock();
-        // Counted with SeqCst before reading holder's status; holder's end finalizes its status
-        // and executes fence(SeqCst) before loading `waiting`, so no end can slip between.
+        // Counted with SeqCst + SeqCst fence before reading holder's Acquire status; holder's end
+        // finalizes its status and executes fence(SeqCst) before loading `waiting`, making the
+        // Dekker handshake symmetric with `when_unwritten` under the C++20/Loom memory model.
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
         let held = || self.waiting.fetch_sub(1, Ordering::SeqCst);
         if !self.is_txn_open(holder) {
             held();
@@ -7633,7 +7635,8 @@ impl Clock {
             txn.clear_writing();
         }
         // After its commit is published: one who finds it no longer writing finds its commit.
-        if !txn.trees.is_empty() {
+        let had_trees = !txn.trees.is_empty();
+        if had_trees {
             if let Some(shard) = self.writing_shards.get(txn.writing_shard) {
                 let mut writing = shard.lock();
                 for tree in &txn.trees {
@@ -7642,34 +7645,34 @@ impl Clock {
                     }
                 }
             }
-            atomic::fence(Ordering::SeqCst);
-            if self.writing_idle_waiters.load(Ordering::SeqCst) > 0 {
-                let mut woken = Vec::new();
-                {
-                    let mut idle_reg = self.writing_idle.lock();
-                    for tree in &txn.trees {
-                        if idle_reg.idle.contains_key(tree) && self.writers_of(*tree) == 0 {
-                            if let Some(waiters) = idle_reg.idle.remove(tree) {
-                                let n = waiters.len();
-                                let _ = self.writing_idle_waiters.try_update(
-                                    Ordering::SeqCst,
-                                    Ordering::SeqCst,
-                                    |cur| Some(cur.saturating_sub(n)),
-                                );
-                                woken.extend(waiters.into_iter().map(|(_, tell)| tell));
-                            }
+        }
+        // Single Dekker SeqCst fence strictly after both status finalization and `writing_shards`
+        // release, pairing with `when_unwritten`'s `writing_idle_waiters.fetch_add(1, SeqCst)` and
+        // `wait_for`'s `waiting.fetch_add(1, SeqCst)`.
+        atomic::fence(Ordering::SeqCst);
+        if had_trees && self.writing_idle_waiters.load(Ordering::SeqCst) > 0 {
+            let mut woken = Vec::new();
+            {
+                let mut idle_reg = self.writing_idle.lock();
+                for tree in &txn.trees {
+                    if idle_reg.idle.contains_key(tree) && self.writers_of(*tree) == 0 {
+                        if let Some(waiters) = idle_reg.idle.remove(tree) {
+                            let n = waiters.len();
+                            let _ = self.writing_idle_waiters.try_update(
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                                |cur| Some(cur.saturating_sub(n)),
+                            );
+                            woken.extend(waiters.into_iter().map(|(_, tell)| tell));
                         }
                     }
                 }
-                // A waiter that went away dropped its end: nothing to tell it.
-                for waiter in woken {
-                    let _ = waiter.try_send(());
-                }
+            }
+            // A waiter that went away dropped its end: nothing to tell it.
+            for waiter in woken {
+                let _ = waiter.try_send(());
             }
         }
-        // Dekker SeqCst fence pairing with `wait_for`'s `waiting.fetch_add(1, SeqCst)` before
-        // checking `is_txn_open(holder)`.
-        atomic::fence(Ordering::SeqCst);
         if self.waiting.load(Ordering::SeqCst) > 0 {
             let told = {
                 let mut waits = self.waits.lock();
@@ -15382,16 +15385,7 @@ impl Versioned {
         let mut escrow_broken: Option<LimboError> = None;
         let mut remaining_target = Some(target);
         let mut parallel_done: Option<(Result<Ts>, Option<LaneId>)> = None;
-        if parallel_eligible
-            && matches!(
-                remaining_target,
-                Some(CommitLogTarget::RedoFast {
-                    redo,
-                    raft_index,
-                    ..
-                }) if raft_index.is_some() || redo.parallel_commit_sec_ready()
-            )
-        {
+        if parallel_eligible && matches!(remaining_target, Some(CommitLogTarget::RedoFast { .. })) {
             if let Some(CommitLogTarget::RedoFast {
                 redo,
                 fixed_lane,
