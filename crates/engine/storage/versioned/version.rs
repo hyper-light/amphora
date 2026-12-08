@@ -19547,33 +19547,36 @@ pub struct ResolvedCommit {
 /// Active speculative overlay shared between `Switch` and speculative `VersionedCursor`s.
 pub type SharedSpeculative = Arc<Mutex<Option<VersionedOverlay>>>;
 
+fn spilled_spec_indices_bytes(spec_indices: &SmallVec<[usize; 2]>) -> Result<u64> {
+    if !spec_indices.spilled() {
+        return Ok(0);
+    }
+    let bytes = spec_indices
+        .capacity()
+        .checked_mul(size_of::<usize>())
+        .ok_or(LimboError::IntegerOverflow)?;
+    u64::try_from(bytes).map_err(|_| LimboError::IntegerOverflow)
+}
+
 fn overlay_value_heap_bytes(val: &OverlayValue) -> Result<u64> {
-    let bytes = match val {
-        OverlayValue::Put(v) => v.len(),
-        OverlayValue::Remove => 0,
+    match val {
+        OverlayValue::Put(v) => u64::try_from(v.len()).map_err(|_| LimboError::IntegerOverflow),
+        OverlayValue::Remove => Ok(0),
         OverlayValue::Escrow {
             resolved,
             spec_indices,
         } => {
-            let spilled = if spec_indices.spilled() {
-                spec_indices
-                    .capacity()
-                    .checked_mul(size_of::<usize>())
-                    .ok_or(LimboError::IntegerOverflow)?
-            } else {
-                0
-            };
-            resolved
-                .len()
+            let resolved_len =
+                u64::try_from(resolved.len()).map_err(|_| LimboError::IntegerOverflow)?;
+            let spilled = spilled_spec_indices_bytes(spec_indices)?;
+            resolved_len
                 .checked_add(spilled)
-                .ok_or(LimboError::IntegerOverflow)?
+                .ok_or(LimboError::IntegerOverflow)
         }
-    };
-    u64::try_from(bytes).map_err(|_| LimboError::IntegerOverflow)
+    }
 }
 
-fn overlay_entry_bytes(key_len: usize, val: &OverlayValue) -> Result<u64> {
-    let val_bytes = overlay_value_heap_bytes(val)?;
+fn overlay_entry_bytes_for_val(key_len: usize, val_bytes: u64) -> Result<u64> {
     let base = key_len
         .checked_add(size_of::<(Vec<u8>, OverlayValue)>())
         .ok_or(LimboError::IntegerOverflow)?;
@@ -19581,6 +19584,10 @@ fn overlay_entry_bytes(key_len: usize, val: &OverlayValue) -> Result<u64> {
         .map_err(|_| LimboError::IntegerOverflow)?
         .checked_add(val_bytes)
         .ok_or(LimboError::IntegerOverflow)
+}
+
+fn overlay_entry_bytes(key_len: usize, val: &OverlayValue) -> Result<u64> {
+    overlay_entry_bytes_for_val(key_len, overlay_value_heap_bytes(val)?)
 }
 
 fn escrow_spec_bytes(spec: &EscrowSpec) -> Result<u64> {
@@ -19749,7 +19756,13 @@ impl VersionedOverlay {
                         }
                     }
                     let restored_prev = match prev {
-                        Some(OverlayValue::Escrow { resolved, .. }) if key_was_read => {
+                        Some(OverlayValue::Escrow {
+                            resolved,
+                            spec_indices,
+                        }) if key_was_read => {
+                            if let Ok(spilled) = spilled_spec_indices_bytes(&spec_indices) {
+                                dropped_spec_bytes = dropped_spec_bytes.saturating_add(spilled);
+                            }
                             Some(OverlayValue::Put(resolved))
                         }
                         other => other,
@@ -20244,15 +20257,10 @@ impl VersionedOverlay {
             Some(OverlayValue::Escrow { resolved, .. }) => {
                 let resolved_len =
                     u64::try_from(resolved.len()).map_err(|_| LimboError::IntegerOverflow)?;
-                let base = key
-                    .len()
-                    .checked_add(size_of::<(Vec<u8>, OverlayValue)>())
-                    .ok_or(LimboError::IntegerOverflow)?;
-                let cell = u64::try_from(base)
-                    .map_err(|_| LimboError::IntegerOverflow)?
-                    .checked_add(resolved_len)
-                    .ok_or(LimboError::IntegerOverflow)?;
-                (cell, resolved_len)
+                (
+                    overlay_entry_bytes_for_val(key.len(), resolved_len)?,
+                    resolved_len,
+                )
             }
             Some(old) => (
                 overlay_entry_bytes(key.len(), old)?,
@@ -20321,7 +20329,14 @@ impl VersionedOverlay {
         if vetoed {
             if let Some(map) = self.writes.get_mut(&tree) {
                 if let Some(entry) = map.get_mut(key) {
-                    if let OverlayValue::Escrow { resolved, .. } = entry {
+                    if let OverlayValue::Escrow {
+                        resolved,
+                        spec_indices,
+                    } = entry
+                    {
+                        if let Ok(spilled) = spilled_spec_indices_bytes(spec_indices) {
+                            spec_refund = spec_refund.saturating_add(spilled);
+                        }
                         let bytes = std::mem::take(resolved);
                         *entry = OverlayValue::Put(bytes);
                     }

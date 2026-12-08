@@ -6238,7 +6238,9 @@ pub fn op_transaction_inner(
                                 if write {
                                     return Err(LimboError::ReadOnly.into());
                                 }
-                                if switch.effective_schema_cookie() != *schema_cookie {
+                                if switch.schema_gen_stale()
+                                    || switch.effective_schema_cookie() != *schema_cookie
+                                {
                                     return Err(LimboError::SchemaUpdated.into());
                                 }
                                 if conn.get_auto_commit() {

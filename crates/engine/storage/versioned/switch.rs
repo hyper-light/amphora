@@ -760,8 +760,9 @@ impl Storage {
     /// Sets how a copy the memory source refused is bought again, as `AMPHORA_COLUMN_REBUY` does
     /// at open (lane colcopy-5, AC-CB.4.2).
     pub fn set_copy_rebuy(&self, rebuy: super::columns_sql::Rebuy) {
-        *self.copy_rebuy.lock() = rebuy;
-        self.current_gen.load().copies.set_rebuy(rebuy);
+        let mut guard = self.copy_rebuy.lock();
+        *guard = rebuy;
+        self.current_gen.load().copies.set_rebuy(*guard);
     }
 
     /// What the copies asked their memory source for (lane colcopy-5, AC-CB.4.2).
@@ -1257,10 +1258,11 @@ impl Storage {
             Arc::clone(&self.source),
             rebuy,
         ));
-        let old_gen = self.current_gen.swap(new_gen);
-        // Re-apply rebuy in case `set_copy_rebuy` raced between creating and publishing `new_gen`.
-        let latest_rebuy = *self.copy_rebuy.lock();
-        self.current_gen.load().copies.set_rebuy(latest_rebuy);
+        let old_gen = {
+            let guard = self.copy_rebuy.lock();
+            new_gen.copies.set_rebuy(*guard);
+            self.current_gen.swap(new_gen)
+        };
         self.storage_gen.store(next_gen_id, Ordering::Release);
         self.skipping_epoch.on_generation_swap(next_gen_id);
         self.invalidate_schema_cookie();

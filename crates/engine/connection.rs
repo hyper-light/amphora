@@ -3102,12 +3102,13 @@ impl Connection {
     /// Begins a non-publishing speculative capture transaction layered over the current snapshot
     /// (and optional frozen `parent` overlay) on main versioned storage (`§1.2`).
     pub fn begin_speculative(
-        &self,
+        self: &Arc<Connection>,
         parent: Option<Arc<crate::storage::versioned::version::VersionedOverlay>>,
     ) -> Result<crate::storage::versioned::version::SharedSpeculative> {
         let switch = self.versioned.as_ref().ok_or_else(|| {
             LimboError::InternalError("speculative capture requires versioned storage".into())
         })?;
+        self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
         let next_oid = self.db.dialect().current_next_oid();
         let base_schema = self.schema.read().clone();
@@ -3745,30 +3746,47 @@ impl Connection {
             }
             if switch.is_read_only_snap_pinned() {
                 let snap_cookie = switch.effective_schema_cookie();
-                if self.schema.read().schema_version == snap_cookie {
+                let gen_id = switch.db_gen();
+                let gen_stale = switch.schema_gen_stale();
+                if !gen_stale && self.schema.read().schema_version == snap_cookie {
                     return Ok(());
                 }
-                let matching_db_schema = {
-                    let db_schema = self.db.schema.lock();
-                    if db_schema.schema_version == snap_cookie {
-                        Some(db_schema.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(adopted) = matching_db_schema {
+                if let Some(adopted) = self
+                    .db
+                    .schema_for_gen(gen_id)
+                    .filter(|s| s.schema_version == snap_cookie)
+                {
                     self.replace_main_schema(adopted);
                     self.bump_prepare_context_generation();
+                    switch.mark_schema_gen_synced_to(gen_id);
                     return Ok(());
                 }
                 self.set_tx_state(TransactionState::Read);
+                if gen_stale {
+                    switch.mark_schema_gen_synced_to(gen_id);
+                }
                 let reparse_result = self.reparse_schema();
+                if gen_stale && reparse_result.is_err() {
+                    switch.mark_schema_gen_stale();
+                }
                 let previous = self.transaction_state.swap(TransactionState::None);
                 reparse_result?;
                 if !matches!(previous, TransactionState::None | TransactionState::Read) {
                     return Err(LimboError::InternalError(format!(
                         "unexpected end transaction state during pinned snapshot reparse: {previous:?}"
                     )));
+                }
+                self.bump_prepare_context_generation();
+                switch.mark_schema_gen_synced_to(gen_id);
+                if gen_stale
+                    && switch.storage().storage_gen() == gen_id
+                    && snap_cookie == switch.storage().schema_cookie()
+                {
+                    self.db
+                        .replace_schema_for_gen(self.schema.read().clone(), gen_id);
+                    self.db
+                        .dialect()
+                        .load_next_oid(switch.header_metadata().pg_next_oid);
                 }
                 return Ok(());
             }
@@ -4104,12 +4122,48 @@ impl Connection {
             HashMap::default()
         };
         if !attached.is_empty() {
-            let catalog = self.attached_databases.read();
+            let attached_dbs: Vec<(usize, Arc<Database>)> = {
+                let catalog = self.attached_databases.read();
+                attached
+                    .iter()
+                    .filter_map(|(db_id, _)| {
+                        catalog
+                            .index_to_data
+                            .get(db_id)
+                            .map(|entry| (*db_id, Arc::clone(&entry.db)))
+                    })
+                    .collect()
+            };
             for (db_id, attached_switch) in &attached {
                 let _schema_hold = attached_switch.storage().hold_schema();
                 attached_guards.push(attached_switch.enter_read_only_snap(None)?);
-                if let Some(entry) = catalog.index_to_data.get(db_id) {
-                    pinned_schemas.insert(*db_id, entry.db.schema.lock().clone());
+                if let Some((_, attached_db)) = attached_dbs.iter().find(|(id, _)| id == db_id) {
+                    let gen_id = attached_switch.db_gen();
+                    let snap_cookie = attached_switch.effective_schema_cookie();
+                    let schema = if let Some(s) = attached_db
+                        .schema_for_gen(gen_id)
+                        .filter(|s| s.schema_version == snap_cookie)
+                    {
+                        attached_switch.mark_schema_gen_synced_to(gen_id);
+                        s
+                    } else {
+                        let refresh_conn = attached_db.connect(
+                            crate::ConnectOpts::new()
+                                .with_versioned_storage()
+                                .with_memory(attached_switch.storage().memory_source()),
+                        )?;
+                        let _ = refresh_conn;
+                        if let Some(s) = attached_db
+                            .schema_for_gen(gen_id)
+                            .filter(|s| s.schema_version == snap_cookie)
+                        {
+                            attached_switch.mark_schema_gen_synced_to(gen_id);
+                            s
+                        } else {
+                            attached_db.schema.lock().clone()
+                        }
+                    };
+                    pinned_schemas.insert(*db_id, schema);
                 }
             }
         }
@@ -4580,20 +4634,23 @@ impl Connection {
                         .run_with_row_callback_nonblock(|row| constraint_state_row(row, columns)));
                     let columns = std::mem::take(columns);
                     inner.fresh.set_dropped_columns(&columns)?;
-                    inner.phase = ReparsePhase::RefreshStats {
-                        stats: Default::default(),
-                    };
+                    inner.phase = self.refresh_stats_phase(&inner.fresh)?;
                 }
                 ReparsePhase::RefreshStats { stats } => {
                     // Best-effort load stats if sqlite_stat1 is present.
                     crate::return_if_io!(crate::stats::refresh_analyze_stats_nonblock(self, stats));
+                    let loaded_stats = self.schema.read().analyze_stats.clone();
 
-                    // Finalize: install the rebuilt schema. Take ownership so the
-                    // guard drops and `state` is reusable.
+                    // Finalize: install the rebuilt schema with refreshed ANALYZE stats. Take
+                    // ownership so the guard drops and `state` is reusable.
                     let ReparseSchemaState::Building(inner) = std::mem::take(state) else {
-                        unreachable!("state is Building");
+                        return Err(LimboError::InternalError(
+                            "reparse_schema finalized from non-Building state".into(),
+                        )
+                        .into());
                     };
-                    let fresh = inner.fresh;
+                    let mut fresh = inner.fresh;
+                    fresh.analyze_stats = loaded_stats;
                     tracing::debug!(
                         "reparse_schema: schema_version={}, tables={:?}",
                         fresh.schema_version,
@@ -4685,9 +4742,7 @@ impl Connection {
             .tables
             .contains_key(crate::schema::DROPPED_COLUMNS_TABLE)
         {
-            return Ok(ReparsePhase::RefreshStats {
-                stats: Default::default(),
-            });
+            return self.refresh_stats_phase(fresh);
         }
         self.with_schema_mut(|schema| {
             *schema = fresh.try_clone()?;
@@ -4700,6 +4755,18 @@ impl Connection {
         Ok(ReparsePhase::LoadDroppedColumns {
             stmt: Box::new(stmt),
             columns: Vec::new(),
+        })
+    }
+
+    fn refresh_stats_phase(&self, fresh: &Schema) -> Result<ReparsePhase> {
+        if fresh.tables.contains_key(crate::stats::STATS_TABLE) {
+            self.with_schema_mut(|schema| {
+                *schema = fresh.try_clone()?;
+                Ok::<_, crate::alloc::TryReserveError>(())
+            })??;
+        }
+        Ok(ReparsePhase::RefreshStats {
+            stats: Default::default(),
         })
     }
 
@@ -6075,12 +6142,16 @@ impl Connection {
             }
             if switch.is_read_only_snap_pinned() {
                 let snap_cookie = switch.effective_schema_cookie();
-                let schema = self.db.schema.lock().clone();
-                if schema.schema_version == snap_cookie
-                    && self.schema.read().schema_version != snap_cookie
-                {
-                    self.replace_main_schema(schema);
-                    self.bump_prepare_context_generation();
+                let gen_id = switch.db_gen();
+                let gen_stale = switch.schema_gen_stale();
+                if let Some(schema) = self.db.schema_for_gen(gen_id) {
+                    if schema.schema_version == snap_cookie
+                        && (gen_stale || self.schema.read().schema_version != snap_cookie)
+                    {
+                        switch.mark_schema_gen_synced_to(gen_id);
+                        self.replace_main_schema(schema);
+                        self.bump_prepare_context_generation();
+                    }
                 }
                 return;
             }

@@ -72,7 +72,7 @@ fn open_versioned_sqlite(
 ) -> (Arc<Database>, Arc<Connection>) {
     let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
     let mut opts = OpenOptions::new(Arc::new(SqliteDialect))
-        .db_opts(DatabaseOpts::new().with_views(true))
+        .db_opts(DatabaseOpts::new().with_views(true).with_attach(true))
         .with_versioned_storage();
     if let Some(mem) = memory {
         opts = opts.with_memory(mem);
@@ -2099,5 +2099,500 @@ fn wave2_v2_skipping_copies_escrow_schema_gen_and_isolated_hostile_snapshots() {
                 "hostile snapshot variant `{name}` must fail with Corrupt, got {res:?}"
             );
         }
+    }
+}
+
+#[test]
+fn r3_begin_speculative_syncs_schema_after_apply_resolved_and_equal_cookie_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1A: `apply_resolved(CREATE TABLE)` -> immediate `begin_speculative(None)` + chained overlay.
+    {
+        let (_db, spec_conn) = open_versioned_sqlite(&dir.path().join("r3_1a.db"), None, None);
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        spec_conn
+            .execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        let c1 = spec_conn.finish_speculative().unwrap();
+
+        let storage = spec_conn.versioned_storage().unwrap();
+        let out = storage
+            .apply_resolved(&c1.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out.ts).unwrap();
+
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        spec_conn
+            .execute("INSERT INTO t1 VALUES (1, 42)")
+            .expect("INSERT INTO t1 immediately after apply_resolved(CREATE TABLE) must succeed");
+        assert_eq!(query_i64(&spec_conn, "SELECT v FROM t1 WHERE id = 1"), 42);
+        let c2 = spec_conn.finish_speculative().unwrap();
+
+        // Chained speculative overlay over `c2.overlay` also sees `t1` and `c2`'s staged row.
+        let _ = spec_conn
+            .begin_speculative(Some(Arc::clone(&c2.overlay)))
+            .unwrap();
+        spec_conn
+            .execute("INSERT INTO t1 VALUES (2, 84)")
+            .expect("chained speculative INSERT after apply_resolved(DDL) must succeed");
+        assert_eq!(query_i64(&spec_conn, "SELECT SUM(v) FROM t1"), 126);
+        let c3 = spec_conn.finish_speculative().unwrap();
+
+        let out2 = storage
+            .apply_resolved(&c2.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out2.ts).unwrap();
+        let out3 = storage
+            .apply_resolved(&c3.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out3.ts).unwrap();
+        assert_eq!(query_i64(&spec_conn, "SELECT SUM(v) FROM t1"), 126);
+    }
+
+    // 1B: `apply_resolved(CREATE INDEX)` -> immediate `begin_speculative(None)` maintains index.
+    {
+        let (db, spec_conn) = open_versioned_sqlite(&dir.path().join("r3_1b.db"), None, None);
+        spec_conn
+            .execute("CREATE TABLE t0 (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        spec_conn.execute("CREATE INDEX idx_t0_v ON t0(v)").unwrap();
+        let c1 = spec_conn.finish_speculative().unwrap();
+
+        let storage = spec_conn.versioned_storage().unwrap();
+        let out = storage
+            .apply_resolved(&c1.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out.ts).unwrap();
+
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        spec_conn
+            .execute("INSERT INTO t0 VALUES (1, 100)")
+            .expect("INSERT INTO t0 after apply_resolved(CREATE INDEX) must succeed");
+        let c2 = spec_conn.finish_speculative().unwrap();
+        let out2 = storage
+            .apply_resolved(&c2.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out2.ts).unwrap();
+
+        let fresh = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(
+            query_i64(
+                &fresh,
+                "SELECT COUNT(*) FROM t0 INDEXED BY idx_t0_v WHERE v = 100"
+            ),
+            1
+        );
+    }
+
+    // 1C: Equal-cookie `install_snapshot` (`old_t` -> `snap_t`, cookie=1) -> `begin_speculative`.
+    {
+        let snap1 = {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join("r3_1c_snap.db"), None, None);
+            c.execute("CREATE TABLE snap_t (id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            c.execute("INSERT INTO snap_t VALUES (1, 777)").unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join("r3_1c_live.db"), None, None);
+        conn.execute("CREATE TABLE old_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        let _ = conn.begin_speculative(None).unwrap();
+        assert_eq!(query_i64(&conn, "SELECT v FROM snap_t WHERE id = 1"), 777);
+        let old_res = conn.prepare("SELECT v FROM old_t WHERE id = 1");
+        assert!(
+            matches!(old_res, Err(LimboError::ParseError(_))),
+            "deleted old_t must fail ParseError in speculative mode, got {:?}",
+            old_res.err()
+        );
+        let _ = conn.abort_speculative().unwrap();
+    }
+
+    // 1D: Equal-cookie `install_snapshot` (`t`+`dummy` -> `t`+`idx_t_v`, cookie=2) -> `begin_speculative`.
+    {
+        let snap1 = {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join("r3_1d_snap.db"), None, None);
+            c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+                .unwrap();
+            c.execute("CREATE INDEX idx_t_v ON t(v)").unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let (db, conn) = open_versioned_sqlite(&dir.path().join("r3_1d_live.db"), None, None);
+        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 42)")
+            .expect("INSERT INTO t after equal-cookie snapshot swap must succeed");
+        let commit = conn.finish_speculative().unwrap();
+        let out = storage
+            .apply_resolved(&commit.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out.ts).unwrap();
+
+        let fresh = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(query_i64(&fresh, "SELECT COUNT(*) FROM t"), 1);
+        assert_eq!(
+            query_i64(
+                &fresh,
+                "SELECT COUNT(*) FROM t INDEXED BY idx_t_v WHERE v = 42"
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+fn r3_with_read_only_snap_syncs_schema_across_equal_cookie_snapshot_swap() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let snap1 = {
+        let (_db, c) = open_versioned_sqlite(&dir.path().join("r3_2_snap.db"), None, None);
+        c.execute("CREATE TABLE new_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        c.execute("INSERT INTO new_t VALUES (1, 999)").unwrap();
+        let mut out = Vec::new();
+        c.versioned_storage()
+            .unwrap()
+            .write_snapshot(&mut out)
+            .unwrap();
+        out
+    };
+
+    // 2A: Equal-cookie `install_snapshot` (`old_t` -> `new_t`) -> `with_read_only_snap` reads `new_t`.
+    {
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join("r3_2a_live.db"), None, None);
+        conn.execute("CREATE TABLE old_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        conn.execute("INSERT INTO old_t VALUES (1, 111)").unwrap();
+        conn.versioned_storage()
+            .unwrap()
+            .install_snapshot(&snap1[..], None, None)
+            .unwrap();
+
+        let v = conn
+            .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM new_t WHERE id = 1")))
+            .expect("with_read_only_snap must see new_t after equal-cookie swap");
+        assert_eq!(v, 999);
+    }
+
+    // 2B: Deleted `old_t` inside `with_read_only_snap` must fail ParseError and NEVER read `new_t`.
+    {
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join("r3_2b_live.db"), None, None);
+        conn.execute("CREATE TABLE old_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        conn.execute("INSERT INTO old_t VALUES (1, 111)").unwrap();
+        let mut pre_stmt = conn.prepare("SELECT v FROM old_t WHERE id = 1").unwrap();
+        conn.versioned_storage()
+            .unwrap()
+            .install_snapshot(&snap1[..], None, None)
+            .unwrap();
+
+        let res = conn.with_read_only_snap(|c| {
+            let mut stmt = c.prepare("SELECT v FROM old_t WHERE id = 1")?;
+            stmt.run_collect_rows()
+        });
+        assert!(
+            matches!(res, Err(LimboError::ParseError(_))),
+            "deleted old_t must fail ParseError inside with_read_only_snap, got {res:?}"
+        );
+
+        // Pre-prepared statement on `old_t` must also reject instead of reading `new_t`'s rootpage.
+        let pre_res = conn.with_read_only_snap(|_c| pre_stmt.run_collect_rows());
+        assert!(
+            matches!(pre_res, Err(LimboError::ParseError(_))),
+            "pre-prepared old_t statement must reprepare and fail ParseError, got {pre_res:?}"
+        );
+    }
+
+    // 2C: Attached versioned DB with equal-cookie `install_snapshot` swap inside `with_read_only_snap`.
+    {
+        let aux_path = dir.path().join("r3_2c_aux.db");
+        let (_aux_db, aux_conn) = open_versioned_sqlite(&aux_path, None, None);
+        aux_conn
+            .execute("CREATE TABLE old_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        aux_conn
+            .execute("INSERT INTO old_t VALUES (1, 111)")
+            .unwrap();
+
+        let (_main_db, main_conn) =
+            open_versioned_sqlite(&dir.path().join("r3_2c_main.db"), None, None);
+        main_conn
+            .execute("CREATE TABLE main_t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        main_conn
+            .execute(format!("ATTACH DATABASE '{}' AS aux", aux_path.display()))
+            .unwrap();
+        assert_eq!(
+            query_i64(&main_conn, "SELECT v FROM aux.old_t WHERE id = 1"),
+            111
+        );
+
+        aux_conn
+            .versioned_storage()
+            .unwrap()
+            .install_snapshot(&snap1[..], None, None)
+            .unwrap();
+
+        let aux_new = main_conn
+            .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM aux.new_t WHERE id = 1")))
+            .expect("attached DB equal-cookie swap must expose aux.new_t in with_read_only_snap");
+        assert_eq!(aux_new, 999);
+
+        let aux_old = main_conn.with_read_only_snap(|c| {
+            let mut stmt = c.prepare("SELECT v FROM aux.old_t WHERE id = 1")?;
+            stmt.run_collect_rows()
+        });
+        assert!(
+            matches!(aux_old, Err(LimboError::ParseError(_))),
+            "attached DB deleted aux.old_t must fail ParseError, got {aux_old:?}"
+        );
+    }
+}
+
+#[test]
+fn r3_reparse_schema_preserves_analyze_stats_and_small_table_scan_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = open_versioned_sqlite(&dir.path().join("r3_stats.db"), None, None);
+    conn.execute("CREATE TABLE small_tbl (bid INTEGER PRIMARY KEY, bbalance INT NOT NULL)")
+        .unwrap();
+    conn.execute("INSERT INTO small_tbl VALUES (1, 0)").unwrap();
+    conn.execute("ANALYZE").unwrap();
+
+    let explain_has_scan = |c: &Arc<Connection>| -> bool {
+        let rows = query_rows(
+            c,
+            "EXPLAIN QUERY PLAN SELECT bid FROM small_tbl WHERE bid = 1",
+        );
+        rows.iter()
+            .flatten()
+            .any(|v| format!("{v:?}").contains("SCAN"))
+    };
+    assert!(
+        explain_has_scan(&conn),
+        "1-row analyzed table must plan as SCAN before reparse"
+    );
+
+    // 1. `force_reparse_schema_without_publish()` must reload `sqlite_stat1` onto `fresh` instead
+    //    of wiping `analyze_stats`.
+    conn.force_reparse_schema_without_publish().unwrap();
+    assert!(
+        explain_has_scan(&conn),
+        "force_reparse_schema_without_publish() must preserve analyze_stats so 1-row table stays SCAN"
+    );
+
+    // 2. `maybe_reparse_schema()` triggered by external `apply_resolved(DDL)` must preserve stats
+    //    both on this connection and in shared `Database::schema` for fresh connections.
+    let _ = conn.begin_speculative(None).unwrap();
+    conn.execute("CREATE TABLE extra_tbl (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    let c_ddl = conn.finish_speculative().unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    let out = storage
+        .apply_resolved(&c_ddl.ops, CommitDurability::GroupFlusher)
+        .unwrap();
+    storage.wait_durable(out.ts).unwrap();
+
+    conn.maybe_reparse_schema().unwrap();
+    assert!(
+        explain_has_scan(&conn),
+        "maybe_reparse_schema() after apply_resolved(DDL) must preserve analyze_stats"
+    );
+    let fresh = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert!(
+        explain_has_scan(&fresh),
+        "fresh connection adopting reparsed shared schema must keep analyze_stats"
+    );
+}
+
+#[test]
+fn r3_spilled_escrow_demotion_refunds_exact_heap_bytes_mid_tx() {
+    use amphora_engine::storage::versioned::memory::Source;
+    use amphora_engine::storage::versioned::txn_arena::HeaderMetadata;
+    use amphora_engine::storage::versioned::version::VersionedOverlay;
+
+    let key = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let val = vec![0x11; 24];
+    let eligible = EscrowEligibility {
+        has_returning: false,
+        read_col_before: false,
+        read_col_after: false,
+        has_triggers: false,
+        has_secondary_index_on_col: false,
+        has_foreign_key: false,
+        is_generated_col: false,
+        has_multi_col_check: false,
+        is_non_null_int_cell: true,
+        affected_rows: 1,
+    };
+    let make_spec = |col_idx: u16| EscrowSpec {
+        tree: 4,
+        key: key.clone(),
+        col_idx,
+        delta: 1,
+        domain: IntDomain::Int8,
+        min_bound: None,
+        max_bound: None,
+        where_min: None,
+        where_max: None,
+        max_inline_bytes: 1024,
+    };
+
+    // Baseline overlay holding a plain `Put(val)` + `record_read_range` (exact target live bytes).
+    let base_range_bytes = {
+        let b = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        ov.put(4, key.clone(), val.clone()).unwrap();
+        let sp = ov.savepoint();
+        ov.put(4, key.clone(), vec![0x22; 24]).unwrap();
+        ov.record_read_range(4, Some(&[0; 8]), Some(&[0, 0, 0, 0, 0, 0, 0, 5]))
+            .unwrap();
+        ov.rollback_to(sp).unwrap();
+        let charged = ov.charged_bytes();
+        assert_eq!(charged, b.held());
+        charged
+    };
+
+    // Case A: 3 spilled `EscrowSpec`s + `put` + `record_read_range` + `rollback_to(sp)`:
+    // demoting `OverlayValue::Escrow` to `Put` must refund spilled `SmallVec` heap bytes mid-tx!
+    {
+        let b = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        for col in [1u16, 2, 3] {
+            assert!(ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        let before_put = ov.charged_bytes();
+        let sp = ov.savepoint();
+        ov.put(4, key.clone(), vec![0x22; 24]).unwrap();
+        ov.record_read_range(4, Some(&[0; 8]), Some(&[0, 0, 0, 0, 0, 0, 0, 5]))
+            .unwrap();
+        ov.rollback_to(sp).unwrap();
+        assert_eq!(ov.charged_bytes(), b.held());
+        let post_rollback = ov.charged_bytes();
+        let spilled_min = 3u64 * (std::mem::size_of::<usize>() as u64);
+        let three_specs = 3u64 * ((key.len() + std::mem::size_of::<Option<EscrowSpec>>()) as u64);
+        let range_add = (8
+            + 8
+            + std::mem::size_of::<amphora_engine::storage::versioned::version::SpeculativeReadRange>(
+            )) as u64;
+        assert!(
+            post_rollback + three_specs + spilled_min <= before_put + range_add,
+            "rollback_to demotion must refund spilled SmallVec bytes: before={before_put}, after={post_rollback}, specs={three_specs}, spilled_min={spilled_min}, range={range_add}"
+        );
+        assert!(post_rollback >= base_range_bytes);
+        let mut ov2 = VersionedOverlay::new(
+            Arc::new(Capped::new(4 * 1024 * 1024)) as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        for col in [1u16, 2, 3] {
+            assert!(ov2
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        let before_veto = ov2.charged_bytes();
+        ov2.record_read_key(4, &key).unwrap();
+        let after_veto = ov2.charged_bytes();
+        let read_key_add = (key.len() + std::mem::size_of::<(u64, Vec<u8>)>()) as u64;
+        assert!(
+            after_veto + three_specs + spilled_min <= before_veto + read_key_add,
+            "veto_escrow_for_key must refund spilled SmallVec bytes: before={before_veto}, after={after_veto}, specs={three_specs}, spilled_min={spilled_min}, rk={read_key_add}"
+        );
+        let sp_demote = ov2.savepoint();
+        let ineligible = EscrowEligibility {
+            has_returning: true,
+            ..eligible
+        };
+        assert!(!ov2
+            .put_escrow_or_demote(make_spec(4), vec![0x33; 24], ineligible)
+            .unwrap());
+        ov2.rollback_to(sp_demote).unwrap();
+        assert_eq!(ov2.charged_bytes(), after_veto);
+        drop(ov);
+        assert_eq!(b.held(), 0);
+    }
+
+    // Case B: Direct `demote_put_with_read_key` over an existing spilled 3-spec `OverlayValue::Escrow`
+    // must refund spilled bytes exactly once (zero underflow, zero mid-tx overcharge) and unwind cleanly.
+    {
+        let b = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        for col in [1u16, 2, 3] {
+            assert!(ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        let before = ov.charged_bytes();
+        let sp = ov.savepoint();
+        let ineligible = EscrowEligibility {
+            has_returning: true,
+            ..eligible
+        };
+        assert!(!ov
+            .put_escrow_or_demote(make_spec(4), vec![0x33; 24], ineligible)
+            .unwrap());
+        assert_eq!(ov.charged_bytes(), b.held());
+        ov.rollback_to(sp).unwrap();
+        let after = ov.charged_bytes();
+        assert_eq!(after, b.held());
+        let spilled_min = 3u64 * (std::mem::size_of::<usize>() as u64);
+        let three_specs = 3u64 * ((key.len() + std::mem::size_of::<Option<EscrowSpec>>()) as u64);
+        let read_key_add = (key.len() + std::mem::size_of::<(u64, Vec<u8>)>()) as u64;
+        assert!(
+            after + three_specs + spilled_min <= before + read_key_add,
+            "demote_put_with_read_key + rollback_to must refund spilled SmallVec bytes: before={before}, after={after}"
+        );
+        drop(ov);
+        assert_eq!(b.held(), 0);
     }
 }
