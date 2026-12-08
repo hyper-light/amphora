@@ -117,7 +117,7 @@ fn speculative_capture_chained_overlay_budget_overflow_and_apply_resolved() {
     let held_before = budget.held();
     let big_hex = "AB".repeat(12_000); // spills to tree=2 overflow chunks
     let _shared = conn.begin_speculative(None).unwrap();
-    conn.execute(&format!(
+    conn.execute(format!(
         "INSERT INTO items VALUES (2, 'beta', X'{big_hex}')"
     ))
     .unwrap();
@@ -225,7 +225,7 @@ fn speculative_capture_chained_overlay_budget_overflow_and_apply_resolved() {
     let _ = tight_conn.begin_speculative(None).unwrap();
     let huge = "CD".repeat(300_000);
     let err = tight_conn
-        .execute(&format!("INSERT INTO big VALUES (1, X'{huge}')"))
+        .execute(format!("INSERT INTO big VALUES (1, X'{huge}')"))
         .unwrap_err();
     assert!(
         matches!(err, LimboError::MemoryBudget(_)),
@@ -482,7 +482,7 @@ fn escrow_spec_unshifted_bounds_later_read_veto_and_follower_apply_reconcile() {
         )
         .unwrap();
     let staged = conn
-        .record_speculative_escrow(pass_spec.clone(), resolved_after, eligible)
+        .record_speculative_escrow(pass_spec, resolved_after, eligible)
         .unwrap();
     assert!(
         staged,
@@ -542,7 +542,7 @@ fn snapshot_v2_roundtrip_1x_write_amp_v1_refusal_and_reopen() {
         .unwrap();
     let big_hex = "EF".repeat(10_000);
     src_conn
-        .execute(&format!(
+        .execute(format!(
             "INSERT INTO docs VALUES (1, 'first', X'{big_hex}')"
         ))
         .unwrap();
@@ -731,7 +731,7 @@ fn current_publication_power_cut_3_boundaries_deferred_unlink_equal_cookie_and_l
     );
     for i in 2..=45 {
         idle_conn
-            .execute(&format!("INSERT INTO kv VALUES ({i}, 'row-{i}')"))
+            .execute(format!("INSERT INTO kv VALUES ({i}, 'row-{i}')"))
             .unwrap();
     }
     let high_ts = storage.newest();
@@ -836,7 +836,7 @@ fn measure_and_split_empty_single_key_and_multi_key() {
     // 200 keys: balanced weighted split.
     conn.execute("BEGIN").unwrap();
     for i in 2..=200 {
-        conn.execute(&format!(
+        conn.execute(format!(
             "INSERT INTO items VALUES ({i}, 'payload-row-{i:04}-padding')"
         ))
         .unwrap();

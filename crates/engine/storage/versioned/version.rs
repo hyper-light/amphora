@@ -19477,6 +19477,13 @@ impl std::fmt::Debug for VersionedOverlay {
 
 impl Drop for VersionedOverlay {
     fn drop(&mut self) {
+        // Free owned heap buffers strictly BEFORE returning their byte credit to `source`.
+        drop(std::mem::take(&mut self.writes));
+        drop(std::mem::take(&mut self.undo_log));
+        drop(std::mem::take(&mut self.ordered_trees));
+        drop(std::mem::take(&mut self.read_keys));
+        drop(std::mem::take(&mut self.read_ranges));
+        drop(std::mem::take(&mut self.escrow_specs));
         let refund = self.charged;
         self.charged = 0;
         if refund > 0 {
@@ -19925,6 +19932,8 @@ impl VersionedOverlay {
             if let Some(slot) = self.escrow_specs.get_mut(spec_idx) {
                 *slot = None;
             }
+            let _ = self.undo_log.pop();
+            self.refund(spec_bytes);
             return Err(err);
         }
         Ok(true)

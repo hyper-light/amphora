@@ -55,7 +55,7 @@ fn build_sqlite_snapshot(dir: &std::path::Path, name: &str, val: &str) -> (Vec<u
     let conn = db.connect(ConnectOpts::new()).unwrap();
     conn.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
         .unwrap();
-    conn.execute(&format!("INSERT INTO kv VALUES (1, '{val}')"))
+    conn.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
         .unwrap();
     let storage = conn.versioned_storage().unwrap();
     let cookie = storage.schema_cookie();
@@ -73,7 +73,7 @@ fn build_postgres_snapshot(dir: &std::path::Path, name: &str, val: &str) -> (Vec
     let conn = db.connect(ConnectOpts::new()).unwrap();
     conn.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
         .unwrap();
-    conn.execute(&format!("INSERT INTO kv VALUES (1, '{val}')"))
+    conn.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
         .unwrap();
     let storage = conn.versioned_storage().unwrap();
     let cookie = storage.schema_cookie();
@@ -120,7 +120,7 @@ fn sqlite_wire_durable_fence_settles_across_install_snapshot_with_equal_cookie_a
     writer.set_versioned_deferred_sync(true);
     for i in 2..=60 {
         writer
-            .execute(&format!("INSERT INTO kv VALUES ({i}, 'row-{i}')"))
+            .execute(format!("INSERT INTO kv VALUES ({i}, 'row-{i}')"))
             .unwrap();
     }
     let old_fence = writer.last_versioned_commit_fence();
@@ -185,8 +185,7 @@ fn sqlite_wire_durable_fence_settles_across_install_snapshot_with_equal_cookie_a
 }
 
 #[test]
-fn postgres_wire_executor_fence_settles_across_install_snapshot_with_equal_cookie_and_lower_clock()
-{
+fn pg_wire_executor_fence_settles_across_install_with_equal_cookie_and_lower_clock() {
     let dir = tempfile::tempdir().unwrap();
     let (snap1, cookie1) = build_postgres_snapshot(dir.path(), "pg_snap1.db", "gen1-pg");
     let (snap2, cookie2) = build_postgres_snapshot(dir.path(), "pg_snap2.db", "gen2-pg");
@@ -228,7 +227,7 @@ fn postgres_wire_executor_fence_settles_across_install_snapshot_with_equal_cooki
     deferred_conn.set_versioned_deferred_sync(true);
     for i in 2..=60 {
         deferred_conn
-            .execute(&format!("INSERT INTO kv VALUES ({i}, 'pg-{i}')"))
+            .execute(format!("INSERT INTO kv VALUES ({i}, 'pg-{i}')"))
             .unwrap();
     }
     let old_fence: DurableFence = deferred_conn.last_versioned_commit_fence();

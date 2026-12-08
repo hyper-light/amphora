@@ -2038,6 +2038,9 @@ pub struct Database {
     bg_checkpoint: OnceLock<BgCheckpointer>,
     /// Lazily-started built-in event-driven group-commit `F_FULLFSYNC` flusher.
     durable_flusher: OnceLock<Arc<DurableFlusher>>,
+    /// Set `true` when [`super::switch::Storage::install_snapshot`] supersedes this generation,
+    /// closing any race with lazy [`DurableFlusher`] startup.
+    superseded: AtomicBool,
     /// Number of active passive [`DurableAdvanceSubscription`] handles (zero fast-path skip).
     advance_subscribers_count: AtomicUsize,
     /// Passive notification hub for [`DurableAdvanceSubscription`].
@@ -2897,6 +2900,7 @@ impl Database {
             settled_ts: AtomicU64::new(stamp.ts),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(replay.newest)),
             seal_flush_lock: Mutex::new(()),
@@ -3127,6 +3131,7 @@ impl Database {
             settled_ts: AtomicU64::new(0),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(0)),
             seal_flush_lock: Mutex::new(()),
@@ -5209,19 +5214,29 @@ impl Database {
     /// waking the built-in group-commit flusher if idle. Returns `Ok(true)` if `ts` is ALREADY
     /// durable, `Ok(false)` if registered and pending `F_FULLFSYNC`, or `Err` on flush failure.
     pub fn register_durable_waker(self: &Arc<Self>, ts: Ts, waker: &Waker) -> Result<bool> {
-        if self.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || self.v.clock.durable_published() >= ts {
             return Ok(true);
         }
-        self.durable_flusher().register_waker(self, ts, waker)
+        let flusher = self.durable_flusher();
+        if self.superseded.load(Ordering::SeqCst) {
+            flusher.superseded.store(true, Ordering::SeqCst);
+            return Ok(true);
+        }
+        flusher.register_waker(self, ts, waker)
     }
 
     /// Blocks cleanly (zero spin-loop) until the built-in group-commit flusher has made every
     /// commit through `ts` durable via `F_FULLFSYNC`, propagating any flush error.
     pub fn wait_durable(self: &Arc<Self>, ts: Ts) -> Result<()> {
-        if self.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || self.v.clock.durable_published() >= ts {
             return Ok(());
         }
-        self.durable_flusher().wait_blocking(self, ts)
+        let flusher = self.durable_flusher();
+        if self.superseded.load(Ordering::SeqCst) {
+            flusher.superseded.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        flusher.wait_blocking(self, ts)
     }
 
     /// Lazily starts (if not yet started) the built-in event-driven group-commit `F_FULLFSYNC`
@@ -6352,6 +6367,7 @@ impl Database {
     /// Wakes every blocking and async durable waiter registered on this database after a newer
     /// storage generation has durably superseded it (`Storage::install_snapshot`).
     pub(crate) fn wake_waiters_for_superseded_gen(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
         if let Some(flusher) = self.durable_flusher.get() {
             flusher.superseded.store(true, Ordering::SeqCst);
             let _ = flusher.wake_ready(Ts::MAX, true);
@@ -6645,16 +6661,17 @@ impl<W: std::io::Write> SnapshotWriter<W> {
         if let Some(slot) = hdr.get_mut(32..36) {
             slot.copy_from_slice(&hdr_len.to_le_bytes());
         }
-        if let Some(slot) = hdr.get_mut(36..36 + HeaderMetadata::FULL_ENCODED_LEN) {
+        const HDR_END: usize = 36 + HeaderMetadata::FULL_ENCODED_LEN;
+        const SLOTS_END: usize = HDR_END + 8;
+        const CRC_END: usize = SLOTS_END + 4;
+        if let Some(slot) = hdr.get_mut(36..HDR_END) {
             slot.copy_from_slice(&encoded_hdr);
         }
-        let slots_off = 36 + HeaderMetadata::FULL_ENCODED_LEN;
-        if let Some(slot) = hdr.get_mut(slots_off..slots_off + 8) {
+        if let Some(slot) = hdr.get_mut(HDR_END..SLOTS_END) {
             slot.copy_from_slice(&tree_slots.to_le_bytes());
         }
-        let crc_off = slots_off + 8;
-        let crc = hdr.get(..crc_off).map_or(0, crc32c::crc32c);
-        if let Some(slot) = hdr.get_mut(crc_off..crc_off + 4) {
+        let crc = hdr.get(..SLOTS_END).map_or(0, crc32c::crc32c);
+        if let Some(slot) = hdr.get_mut(SLOTS_END..CRC_END) {
             slot.copy_from_slice(&crc.to_le_bytes());
         }
         out.write_all(&hdr)
@@ -7119,7 +7136,7 @@ impl<R: std::io::Read> SnapshotReader<R> {
         pos = header_end;
         let tree_slots = take_u64_le(&hdr, &mut pos)?;
         let slots_usize = usize::try_from(tree_slots).map_err(|_| LimboError::TooBig)?;
-        if slots_usize < 3 || slots_usize > HEADER_ROOT_SLOTS {
+        if !(3..=HEADER_ROOT_SLOTS).contains(&slots_usize) {
             return Err(corrupt("snapshot v2 tree_slots out of valid bounds"));
         }
         let mut stream_hash = twox_hash::XxHash3_64::with_seed(0);
@@ -7162,7 +7179,14 @@ impl<R: std::io::Read> SnapshotReader<R> {
         let mut total_rows: u64 = 0;
         let mut active_tree: Option<(u64, DiskFreshTreeBuilder<'_>)> = None;
 
-        // Reused frame scratch buffers bounded by chunk size.
+        // Reused frame scratch buffers strictly bounded by the writer's derived chunk size plus
+        // one maximal inline cell (`CLAUDE.md §2`: refuse hostile/corrupt oversized frames before
+        // allocating).
+        let max_raw_frame = super::disk::io_chunk_bytes(PAGE_SIZE)
+            .max(PAGE_SIZE)
+            .saturating_add(page::MAX_CELL.saturating_mul(2))
+            .saturating_add(64);
+        let max_body_frame = lz4_flex::block::get_maximum_output_size(max_raw_frame);
         let mut body_buf: Vec<u8> = Vec::new();
         let mut raw_buf: Vec<u8> = Vec::new();
 
@@ -7180,6 +7204,9 @@ impl<R: std::io::Read> SnapshotReader<R> {
             let body_len = usize::try_from(take_u32_le(&fhdr, &mut fpos)?)
                 .map_err(|_| LimboError::IntegerOverflow)?;
             let stored_crc = take_u32_le(&fhdr, &mut fpos)?;
+            if raw_len > max_raw_frame || body_len > max_body_frame {
+                return Err(corrupt("snapshot v2 frame length exceeds chunk bound"));
+            }
             body_buf.clear();
             body_buf
                 .try_reserve(body_len)

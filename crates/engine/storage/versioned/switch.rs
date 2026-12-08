@@ -305,11 +305,14 @@ fn resolve_active_generation_disk(
     Ok((gen_id, active_disk))
 }
 
+/// Opened [`VDatabase`] and its recovered index [`OrderSlot`] map for one storage generation.
+type OpenedGeneration = (Arc<VDatabase>, FxHashMap<u64, Arc<OrderSlot>>);
+
 /// Opens a [`VDatabase`] and its recovered index [`OrderSlot`] map on `active_disk`.
 fn open_generation_db(
     active_disk: Arc<dyn Disk>,
     source: &Arc<dyn Source>,
-) -> Result<(Arc<VDatabase>, FxHashMap<u64, Arc<OrderSlot>>)> {
+) -> Result<OpenedGeneration> {
     let recovered: Mutex<FxHashMap<u64, Arc<OrderSlot>>> = Mutex::new(FxHashMap::default());
     let db = Arc::new(VDatabase::open_in(
         active_disk,
@@ -343,8 +346,9 @@ pub struct Storage {
     lanes: usize,
     /// Monotonic generation ID bumped on every durable [`Storage::install_snapshot`] publication.
     storage_gen: AtomicU64,
-    /// Active published generation; hot [`Switch`] reads/writes never touch this lock in steady state.
-    current_gen: RwLock<Arc<Generation>>,
+    /// Active published generation; wait-free [`arc_swap::ArcSwap`] load eliminates shared-lock
+    /// cache-line contention across concurrent wire/engine readers (`no-shared-writes`).
+    current_gen: arc_swap::ArcSwap<Generation>,
     /// Serializes cold [`Storage::install_snapshot`] publications (never touched on hot paths).
     install_lock: Mutex<()>,
     /// Legacy single-gen handle kept strictly for non-`S1b`-writable callers (`columns_sql`,
@@ -457,7 +461,7 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
     fn drop(&mut self) {
         let mut cur = self.storage.schema_cookie_packed.load(Ordering::SeqCst);
         loop {
-            let latest_cookie = self.storage.current_gen.read().db.schema_cookie();
+            let latest_cookie = self.storage.current_gen.load().db.schema_cookie();
             let next_gen = (cur >> 32).wrapping_add(1) & 0xffff_ffff;
             let packed = (next_gen << 32) | u64::from(latest_cookie);
             match self.storage.schema_cookie_packed.compare_exchange_weak(
@@ -476,7 +480,7 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
 
 impl Drop for Storage {
     fn drop(&mut self) {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         gen.db.stop_durable_flusher();
         gen.db.stop_background_checkpoint();
     }
@@ -538,7 +542,7 @@ pub fn open_with_disk(
         root_disk,
         lanes: effective_lanes,
         storage_gen: AtomicU64::new(gen_id),
-        current_gen: RwLock::new(initial_gen),
+        current_gen: arc_swap::ArcSwap::new(initial_gen),
         install_lock: Mutex::new(()),
         db,
         source: Arc::clone(&source),
@@ -615,7 +619,7 @@ impl Storage {
                 // `SchemaHeaderWriteGuard::drop` publishes the latest cookie atomically on drop.
                 return;
             }
-            let latest = self.current_gen.read().db.schema_cookie();
+            let latest = self.current_gen.load().db.schema_cookie();
             if (cur & 0xffff_ffff) == u64::from(latest) {
                 return;
             }
@@ -638,7 +642,7 @@ impl Storage {
         let _writing = self.header_writes.write();
         let mut cur = self.schema_cookie_packed.load(Ordering::SeqCst);
         loop {
-            let latest = self.current_gen.read().db.schema_cookie();
+            let latest = self.current_gen.load().db.schema_cookie();
             let next_gen = ((cur >> 32).wrapping_add(2) & !1u64) & 0xffff_ffff;
             let next = (next_gen << 32) | u64::from(latest);
             match self.schema_cookie_packed.compare_exchange_weak(
@@ -731,20 +735,20 @@ impl Storage {
     /// check [`Self::storage_gen`] in a single `Acquire` load).
     #[inline]
     pub fn current_generation(&self) -> Arc<Generation> {
-        Arc::clone(&self.current_gen.read())
+        self.current_gen.load_full()
     }
 
     /// Last applied consensus read point recorded on the active generation, if any.
     #[inline]
     #[must_use]
     pub fn applied_read_point(&self) -> Option<AppliedReadPoint> {
-        self.current_gen.read().applied_point()
+        self.current_gen.load().applied_point()
     }
 
     /// Updates the applied consensus read point on the active generation.
     #[inline]
     pub fn set_applied_read_point(&self, point: AppliedReadPoint) {
-        self.current_gen.read().set_applied_point(point);
+        self.current_gen.load().set_applied_point(point);
     }
 
     /// The versioned database under it (legacy single-gen accessor for non-`S1b`-writable callers).
@@ -754,34 +758,34 @@ impl Storage {
 
     /// Current steady-state active redo lane width (`docs/design/engine.md §16.2`).
     pub fn active_lanes(&self) -> usize {
-        self.current_gen.read().db.active_lanes()
+        self.current_gen.load().db.active_lanes()
     }
 
     /// Current active redo routing width (`1..=lane_count()`).
     pub fn routing_lanes(&self) -> usize {
-        self.current_gen.read().db.routing_lanes()
+        self.current_gen.load().db.routing_lanes()
     }
 
     /// Snapshot of online redo lane-adaptation state and counters.
     pub fn adaptation_stats(&self) -> super::redo::AdaptationStats {
-        self.current_gen.read().db.adaptation_stats()
+        self.current_gen.load().db.adaptation_stats()
     }
 
     /// Redo log flushes and flushed record counts so far.
     pub fn log_counters(&self) -> super::redo::Counters {
-        self.current_gen.read().db.log_counters()
+        self.current_gen.load().db.log_counters()
     }
 
     /// Newest published commit timestamp on the active generation.
     pub fn newest(&self) -> Ts {
-        self.current_gen.read().db.newest()
+        self.current_gen.load().db.newest()
     }
 
     /// Newest published commit bound to the active generation ID.
     #[inline]
     #[must_use]
     pub fn newest_fence(&self) -> DurableFence {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         DurableFence::new(gen.gen_id, gen.db.newest())
     }
 
@@ -795,7 +799,7 @@ impl Storage {
     /// Whether `tree` currently has any active or quiesced escrow columns requiring read overlays.
     #[inline]
     pub(crate) fn tree_has_escrow(&self, tree: u64) -> bool {
-        self.current_gen.read().db.v.tree_has_escrow(tree)
+        self.current_gen.load().db.v.tree_has_escrow(tree)
     }
 
     fn note_escrow_registered_at(&self, registered_at: Ts) {
@@ -871,7 +875,7 @@ impl Storage {
             super::page::PAGE_SIZE
         };
         let per_page = page_bytes.checked_div(slot_bytes).unwrap_or(1).max(1);
-        let lane_count = self.current_gen.read().db.lane_count().max(1);
+        let lane_count = self.current_gen.load().db.lane_count().max(1);
         per_page.saturating_mul(lane_count).max(1)
     }
 
@@ -920,42 +924,42 @@ impl Storage {
     /// parallel-epoch commits no seal has folded in yet (`newest` folds them in).
     #[inline]
     pub fn latest_published(&self) -> Ts {
-        self.current_gen.read().db.v.clock.published()
+        self.current_gen.load().db.v.clock.published()
     }
 
     /// Generation-bound [`Self::latest_published`].
     #[inline]
     #[must_use]
     pub fn latest_published_fence(&self) -> DurableFence {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         DurableFence::new(gen.gen_id, gen.db.v.clock.published())
     }
 
     /// Highest commit timestamp guaranteed durable on disk (`F_FULLFSYNC`) on the active generation.
     #[inline]
     pub fn durable_published(&self) -> Ts {
-        self.current_gen.read().db.durable_published()
+        self.current_gen.load().db.durable_published()
     }
 
     /// Generation-bound durable watermark (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.4).
     #[inline]
     #[must_use]
     pub fn durable_fence(&self) -> DurableFence {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         DurableFence::new(gen.gen_id, gen.db.durable_published())
     }
 
     /// Returns `Err` if a prior built-in group-commit `F_FULLFSYNC` failed on the active generation.
     #[inline]
     pub fn durable_wait_error(&self) -> Result<()> {
-        self.current_gen.read().db.durable_wait_error()
+        self.current_gen.load().db.durable_wait_error()
     }
 
     /// Generation-aware durability error check: returns `Ok(())` once `fence.gen_id` has been
     /// superseded by a newer durable [`Self::install_snapshot`].
     #[inline]
     pub fn durable_wait_error_for(&self, fence: DurableFence) -> Result<()> {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         if gen.gen_id > fence.gen_id {
             return Ok(());
         }
@@ -966,14 +970,14 @@ impl Storage {
     /// sleeping, so pipelined deferred commits flush continuously to disk.
     #[inline]
     pub fn kick_durable_flusher(&self) {
-        self.current_gen.read().db.kick_durable_flusher();
+        self.current_gen.load().db.kick_durable_flusher();
     }
 
     /// Compaction-driven flusher kick targeting at least `target_ts` (`§1.3`).
     #[inline]
     pub fn kick_durable_flusher_through(&self, target_ts: Ts) {
         self.current_gen
-            .read()
+            .load()
             .db
             .kick_durable_flusher_through(target_ts);
     }
@@ -981,41 +985,41 @@ impl Storage {
     /// Passive subscription to durable watermark advances (never requests a flush or wakes
     /// [`DurableFlusher`]).
     pub fn subscribe_durable_advance(&self) -> DurableAdvanceSubscription {
-        self.current_gen.read().db.subscribe_durable_advance()
+        self.current_gen.load().db.subscribe_durable_advance()
     }
 
     /// Writer-side sealed watermark readable wait-free without acquiring `publish_gate.write()`.
     #[inline]
     #[must_use]
     pub fn latest_sealed(&self) -> Ts {
-        self.current_gen.read().db.v.clock.latest_sealed()
+        self.current_gen.load().db.v.clock.latest_sealed()
     }
 
     /// Cumulative `publish_gate.write()` acquisitions observed on this storage's clock.
     #[inline]
     #[must_use]
     pub fn publish_gate_write_count(&self) -> u64 {
-        self.current_gen.read().db.v.clock.publish_gate_writes()
+        self.current_gen.load().db.v.clock.publish_gate_writes()
     }
 
     /// Runs `f` while holding `publish_gate.write()` exclusively (used for coordination and
     /// verifying wait-free sealed read independence).
     pub fn at_publish<R>(&self, f: impl FnOnce(Ts) -> R) -> R {
-        self.current_gen.read().db.v.clock.at_publish(f)
+        self.current_gen.load().db.v.clock.at_publish(f)
     }
 
     /// Persisted completeness state of this storage's `Op::Header` metadata.
     #[inline]
     #[must_use]
     pub fn header_authority(&self) -> super::durable::HeaderAuthority {
-        self.current_gen.read().db.header_authority()
+        self.current_gen.load().db.header_authority()
     }
 
     /// Whether this storage already carries a complete v2 `Op::Header` record.
     #[inline]
     #[must_use]
     pub fn has_authoritative_header(&self) -> bool {
-        self.current_gen.read().db.has_authoritative_header()
+        self.current_gen.load().db.has_authoritative_header()
     }
 
     /// Atomically imports a legacy pager header into a pre-migration flat root that lacked
@@ -1042,7 +1046,7 @@ impl Storage {
     /// Blocks cleanly on the built-in group-commit flusher until `durable_published() >= ts`,
     /// propagating any flush failure.
     pub fn wait_durable(&self, ts: Ts) -> Result<()> {
-        let gen = self.current_generation();
+        let gen = self.current_gen.load();
         gen.db.wait_durable(ts)
     }
 
@@ -1052,7 +1056,7 @@ impl Storage {
         if fence.ts == 0 {
             return Ok(());
         }
-        let gen = self.current_generation();
+        let gen = self.current_gen.load();
         if gen.gen_id > fence.gen_id {
             return Ok(());
         }
@@ -1075,7 +1079,7 @@ impl Storage {
     /// again on every wake and re-registers while `Ok(false)`; an `Ok(true)` or `Err` that raced
     /// the flusher may leave the clone it registered until the next flush wakes it.
     pub fn register_durable_waker(&self, target_ts: Ts, waker: &std::task::Waker) -> Result<bool> {
-        let gen = self.current_generation();
+        let gen = self.current_gen.load();
         gen.db.register_durable_waker(target_ts, waker)
     }
 
@@ -1090,7 +1094,7 @@ impl Storage {
         if fence.ts == 0 {
             return Ok(true);
         }
-        let gen = self.current_generation();
+        let gen = self.current_gen.load();
         if gen.gen_id > fence.gen_id {
             return Ok(true);
         }
@@ -1104,31 +1108,31 @@ impl Storage {
     /// The built-in group-commit flusher's monotonic flush-completion epoch (0 before it starts).
     #[must_use]
     pub fn durable_flush_epoch(&self) -> u64 {
-        self.current_gen.read().db.durable_flush_epoch()
+        self.current_gen.load().db.durable_flush_epoch()
     }
 
     /// The built-in group-commit flusher's counters ([`Database::durable_flusher_stats`]).
     pub fn durable_flusher_stats(&self) -> super::durable::DurableFlusherStats {
-        self.current_gen.read().db.durable_flusher_stats()
+        self.current_gen.load().db.durable_flusher_stats()
     }
 
     /// Makes every commit through `ts` durable across all dirty redo lanes and advances the
     /// durable snapshot watermark.
     pub fn sync_through(&self, ts: Ts) -> Result<()> {
-        let gen = self.current_generation();
+        let gen = self.current_gen.load();
         gen.db.sync_through(ts)
     }
 
     /// Number of background checkpoints completed on this storage.
     #[must_use]
     pub fn background_checkpoints(&self) -> u64 {
-        self.current_gen.read().db.background_checkpoints()
+        self.current_gen.load().db.background_checkpoints()
     }
 
     /// Current committed atomic database header metadata (`Op::Header`: `schema_cookie`,
     /// `user_version`, `application_id`, monotonic `pg_next_oid`).
     pub fn header_metadata(&self) -> HeaderMetadata {
-        self.current_gen.read().db.header_metadata()
+        self.current_gen.load().db.header_metadata()
     }
 
     /// Streams a consistent logical v2 snapshot (`amphora.snapshot.v2\0`) of the active generation
@@ -1200,10 +1204,7 @@ impl Storage {
             recovered_orders,
             applied_point,
         ));
-        let old_gen = {
-            let mut cur = self.current_gen.write();
-            std::mem::replace(&mut *cur, new_gen)
-        };
+        let old_gen = self.current_gen.swap(new_gen);
         self.storage_gen.store(next_gen_id, Ordering::Release);
         self.invalidate_schema_cookie();
         self.escrow_registered_at.store(0, Ordering::Release);
@@ -1232,7 +1233,7 @@ impl Storage {
     /// Estimated logical snapshot bytes for the active generation (`§1.3`).
     #[must_use]
     pub fn encoded_snapshot_bytes(&self) -> u64 {
-        self.current_gen.read().db.encoded_snapshot_bytes()
+        self.current_gen.load().db.encoded_snapshot_bytes()
     }
 
     /// Unconditionally measures `tree`'s logical used bytes and computes an optional balanced
@@ -1290,7 +1291,7 @@ impl Storage {
 
     /// What it holds in memory now, by use.
     pub fn meter(&self) -> Meter {
-        let gen = self.current_gen.read();
+        let gen = self.current_gen.load();
         let pool = gen.db.v.pool.held();
         Meter {
             pool_frames: pool.frames,
@@ -1304,7 +1305,7 @@ impl Storage {
     /// True iff any open transaction currently holds uncommitted writes in this versioned storage.
     #[must_use]
     pub fn has_open_writers(&self) -> bool {
-        self.current_gen.read().db.v.clock.has_open_writers()
+        self.current_gen.load().db.v.clock.has_open_writers()
     }
 
     /// The checkpoint `PRAGMA wal_checkpoint` and [`crate::Connection::checkpoint`] ask of the
@@ -1338,7 +1339,7 @@ impl Storage {
     /// The trees the storage holds now, dropped ones not counted.
     pub fn live_trees(&self) -> usize {
         self.current_gen
-            .read()
+            .load()
             .db
             .v
             .roots()
@@ -1350,7 +1351,7 @@ impl Storage {
     /// Total committed tree-ID slots allocated in `TreeTable` (never incremented by rolled-back DDL).
     #[must_use]
     pub fn tree_slot_count(&self) -> usize {
-        self.current_gen.read().db.v.root_slots()
+        self.current_gen.load().db.v.root_slots()
     }
 }
 
@@ -5656,7 +5657,11 @@ impl Switch {
         };
         let durable_dependency = match mode {
             SyncMode::Full | SyncMode::Deferred => {
-                (snap.start > db.durable_published()).then_some(snap.start)
+                if snap.start > db.durable_published() {
+                    Some(snap.start)
+                } else {
+                    None
+                }
             }
             SyncMode::Off => None,
         };
@@ -6374,12 +6379,7 @@ impl Switch {
     /// Rolls the transaction back to the newest savepoint `name` (`ROLLBACK TO name`), which
     /// stays open; those opened after it end.
     pub fn rollback_named(&self, name: &str) -> Result<()> {
-        enum NamedTarget {
-            None,
-            Txn(Savepoint, SharedTxn),
-            Spec(OverlaySavepoint, SharedSpeculative),
-        }
-        let target = {
+        let (txn_target, spec_target) = {
             let mut state = self.state.lock();
             if let Some(spec) = state.speculative_mut() {
                 let Some(i) = spec.named.iter().rposition(|(n, _, _)| n == name) else {
@@ -6392,7 +6392,7 @@ impl Switch {
                 };
                 let overlay = Arc::clone(&spec.overlay);
                 state.undo_to(mark);
-                NamedTarget::Spec(sp, overlay)
+                (None, Some((sp, overlay)))
             } else {
                 let Some(i) = state.named.iter().rposition(|(n, _, _)| n == name) else {
                     return Ok(());
@@ -6404,29 +6404,22 @@ impl Switch {
                     return Ok(());
                 };
                 state.undo_to(mark);
-                match state.shared_txn().cloned() {
-                    Some(shared) => NamedTarget::Txn(sp, shared),
-                    None => NamedTarget::None,
-                }
+                (state.shared_txn().cloned().map(|shared| (sp, shared)), None)
             }
         };
-        match target {
-            NamedTarget::None => Ok(()),
-            NamedTarget::Spec(sp, overlay) => {
-                let mut guard = overlay.lock();
-                if let Some(ov) = guard.as_mut() {
-                    ov.rollback_to(sp)?;
-                }
-                Ok(())
+        if let Some((sp, overlay)) = spec_target {
+            let mut guard = overlay.lock();
+            if let Some(ov) = guard.as_mut() {
+                ov.rollback_to(sp)?;
             }
-            NamedTarget::Txn(sp, shared) => {
-                let mut guard = shared.lock();
-                let Some(txn) = guard.as_mut() else {
-                    return Ok(());
-                };
-                self.db().rollback_to(&mut self.d.lock(), txn, sp)
-            }
+        } else if let Some((sp, shared)) = txn_target {
+            let mut guard = shared.lock();
+            let Some(txn) = guard.as_mut() else {
+                return Ok(());
+            };
+            self.db().rollback_to(&mut self.d.lock(), txn, sp)?;
         }
+        Ok(())
     }
 
     /// Ends the newest statement's savepoint: kept, or rolled back to (its changes undone, the
@@ -6435,12 +6428,7 @@ impl Switch {
         if rollback && !self.is_speculative() {
             self.refused();
         }
-        enum StmtTarget {
-            None,
-            Txn(Savepoint, SharedTxn),
-            Spec(OverlaySavepoint, SharedSpeculative),
-        }
-        let target = {
+        let (txn_target, spec_target) = {
             let mut state = self.state.lock();
             if let Some(spec) = state.speculative_mut() {
                 let Some((sp, mark)) = spec.statements.pop() else {
@@ -6451,7 +6439,7 @@ impl Switch {
                 }
                 let overlay = Arc::clone(&spec.overlay);
                 state.undo_to(mark);
-                StmtTarget::Spec(sp, overlay)
+                (None, Some((sp, overlay)))
             } else {
                 // What the statement answers (its rows, its count, a `FAIL` refusal that keeps the
                 // transaction open) may show any commit its transaction has seen.
@@ -6468,29 +6456,22 @@ impl Switch {
                     return Ok(());
                 }
                 state.undo_to(mark);
-                match state.shared_txn().cloned() {
-                    Some(shared) => StmtTarget::Txn(sp, shared),
-                    None => StmtTarget::None,
-                }
+                (state.shared_txn().cloned().map(|shared| (sp, shared)), None)
             }
         };
-        match target {
-            StmtTarget::None => Ok(()),
-            StmtTarget::Spec(sp, overlay) => {
-                let mut guard = overlay.lock();
-                if let Some(ov) = guard.as_mut() {
-                    ov.rollback_to(sp)?;
-                }
-                Ok(())
+        if let Some((sp, overlay)) = spec_target {
+            let mut guard = overlay.lock();
+            if let Some(ov) = guard.as_mut() {
+                ov.rollback_to(sp)?;
             }
-            StmtTarget::Txn(sp, shared) => {
-                let mut guard = shared.lock();
-                let Some(txn) = guard.as_mut() else {
-                    return Ok(());
-                };
-                self.db().rollback_to(&mut self.d.lock(), txn, sp)
-            }
+        } else if let Some((sp, shared)) = txn_target {
+            let mut guard = shared.lock();
+            let Some(txn) = guard.as_mut() else {
+                return Ok(());
+            };
+            self.db().rollback_to(&mut self.d.lock(), txn, sp)?;
         }
+        Ok(())
     }
 
     /// Ends the connection's transaction, if one is open: commits it (durable before it returns
