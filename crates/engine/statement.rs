@@ -1701,7 +1701,9 @@ impl Statement {
     /// versioned storage with zero VDBE instructions, returning `Ok(None)` to fall back cleanly to
     /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
     fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
-        use crate::storage::versioned::switch::{DirectWriteOpts, DirectWriteOutcome};
+        use crate::storage::versioned::switch::{
+            DirectSkipGuard, DirectWriteOpts, DirectWriteOutcome,
+        };
         use crate::translate::direct::{
             resolve_int_operand, DeltaClassification, DirectPlan, PointLookupRoute,
         };
@@ -1739,8 +1741,8 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        let skip_installs_before = conn.db.skipping.installs();
-        if skip_installs_before != 0
+        let skip_state = conn.db.skipping.state();
+        if (skip_state.has_active() && conn.db.skipping.column_of(table_root).is_some())
             || conn.is_closed()
             || conn.is_interrupted()
             || conn.is_readonly(crate::MAIN_DB_ID)
@@ -1848,23 +1850,19 @@ impl Statement {
 
         let async_durable = waker.is_some();
         let fp_digits = conn.fp_digits();
+        let skip_guard = DirectSkipGuard::new(&conn.db.skipping, skip_state.installs(), table_root);
         let opts = DirectWriteOpts {
             in_txn,
             async_durable,
             fp_digits,
+            skip_guard,
         };
         let state_ref = &self.state;
         let exec_res = match (plan, prepared_op) {
             (
                 DirectPlan::CommutativeDeltaUpdate(delta_plan),
                 PreparedDirectOp::Delta { key, delta },
-            ) => switch.execute_direct_delta_update(
-                delta_plan.as_ref(),
-                key,
-                delta,
-                in_txn,
-                async_durable,
-            ),
+            ) => switch.execute_direct_delta_update(delta_plan.as_ref(), key, delta, opts),
             (DirectPlan::PointUpdate(upd_plan), PreparedDirectOp::Update { key }) => switch
                 .execute_direct_point_update(
                     upd_plan,
@@ -1873,7 +1871,7 @@ impl Statement {
                     opts,
                 ),
             (DirectPlan::PointDelete(del_plan), PreparedDirectOp::Delete { key }) => {
-                switch.execute_direct_point_delete(del_plan, key, in_txn, async_durable)
+                switch.execute_direct_point_delete(del_plan, key, opts)
             }
             (DirectPlan::PointInsert(ins_plan), PreparedDirectOp::Insert) => switch
                 .execute_direct_point_insert(
@@ -1892,9 +1890,6 @@ impl Statement {
                 last_insert_rowid,
                 pending_durable_fence,
             }) => {
-                if conn.db.skipping.installs() != skip_installs_before {
-                    conn.db.skipping.mark_stale(table_root);
-                }
                 if in_txn {
                     conn.set_tx_state(TransactionState::Write {
                         schema_did_change: false,
@@ -1943,9 +1938,7 @@ impl Statement {
                 Ok(None)
             }
             Err(err) => {
-                if conn.db.skipping.installs() != skip_installs_before {
-                    conn.db.skipping.mark_stale(table_root);
-                }
+                skip_guard.mark_stale_if_installed();
                 match err {
                     LimboError::WriteWriteConflict
                     | LimboError::SchemaConflict

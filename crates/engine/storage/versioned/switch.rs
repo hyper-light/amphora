@@ -428,6 +428,15 @@ pub struct Storage {
     /// when it paused, and what lets it go on.
     #[cfg(test)]
     fast_read_pause: Mutex<Option<CommitPause>>,
+    /// A test's pause of the next direct write after entering `execute_direct_*` and before
+    /// mutating storage ([`Switch::pause_next_direct_write_before_mutate`]).
+    #[cfg(test)]
+    direct_write_before_mutate_pause: Mutex<Option<CommitPause>>,
+    /// A test's pause of the next autocommit direct write immediately after `end_with_gen`
+    /// publishes the commit and before returning to `Statement`
+    /// ([`Switch::pause_next_direct_write_after_commit`]).
+    #[cfg(test)]
+    direct_write_after_commit_pause: Mutex<Option<CommitPause>>,
     /// Backing [`Simulated`] disk for deterministic fault-injection tests on in-memory storage.
     #[cfg(test)]
     sim: Option<Arc<Simulated>>,
@@ -607,6 +616,10 @@ pub fn open_with_disk(
         commit_pause: Mutex::new(None),
         #[cfg(test)]
         fast_read_pause: Mutex::new(None),
+        #[cfg(test)]
+        direct_write_before_mutate_pause: Mutex::new(None),
+        #[cfg(test)]
+        direct_write_after_commit_pause: Mutex::new(None),
         #[cfg(test)]
         sim: sim_handle,
         escrow_hits: AtomicU64::new(0),
@@ -3920,6 +3933,48 @@ impl Switch {
     #[cfg(test)]
     fn fast_read_paused(&self) {
         let pause = self.storage.fast_read_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.send(()).ok();
+            release.recv().ok();
+        }
+    }
+
+    /// Pauses the next direct write after `begin_direct_write_txn_on` succeeds and before any row
+    /// mutation registers `writers_of(tree)` (`AC-NS.2.1`).
+    #[cfg(test)]
+    pub(crate) fn pause_next_direct_write_before_mutate(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.storage.direct_write_before_mutate_pause.lock() = Some((entered, release));
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    fn direct_write_before_mutate_paused(&self) {
+        let pause = self.storage.direct_write_before_mutate_pause.lock().take();
+        if let Some((entered, release)) = pause {
+            entered.send(()).ok();
+            release.recv().ok();
+        }
+    }
+
+    /// Pauses the next autocommit direct write immediately after `end_with_gen` publishes its
+    /// commit and before `finish_direct_write_on` returns to `Statement` (`AC-NS.2.1`).
+    #[cfg(test)]
+    pub(crate) fn pause_next_direct_write_after_commit(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.storage.direct_write_after_commit_pause.lock() = Some((entered, release));
+        (entered_rx, release_tx)
+    }
+
+    #[cfg(test)]
+    fn direct_write_after_commit_paused(&self) {
+        let pause = self.storage.direct_write_after_commit_pause.lock().take();
         if let Some((entered, release)) = pause {
             entered.send(()).ok();
             release.recv().ok();
@@ -8054,6 +8109,8 @@ impl Switch {
             self.rollback_opened_for_fallback_on(gen, opened_txn)?;
             return Ok(None);
         }
+        #[cfg(test)]
+        self.direct_write_before_mutate_paused();
         Ok(Some(PreparedDirectWrite {
             shared,
             opened_txn,
@@ -8151,19 +8208,24 @@ impl Switch {
     /// Ends a direct write's statement on `gen`. It takes the statement's [`PreparedDirectWrite`],
     /// so no second handle on the transaction outlives it: an autocommit end commits in place and
     /// keeps the transaction warm for the next statement only while it holds the one handle
-    /// ([`Switch::end_with_gen`]).
+    /// ([`Switch::end_with_gen`]). Any concurrent skipping install is marked stale strictly before
+    /// commit publication (`AC-NS.2.1`).
     fn finish_direct_write_on(
         &self,
         gen: &Generation,
         prep: PreparedDirectWrite,
-        in_txn: bool,
-        async_durable: bool,
+        opts: DirectWriteOpts<'_>,
         changes: i64,
         last_insert_rowid: Option<i64>,
     ) -> Result<DirectWriteOutcome> {
         drop(prep);
-        if !in_txn {
-            let pending_durable_fence = self.end_with_gen(gen, false, async_durable)?;
+        if changes > 0 {
+            opts.skip_guard.mark_stale_if_installed();
+        }
+        if !opts.in_txn {
+            let pending_durable_fence = self.end_with_gen(gen, false, opts.async_durable)?;
+            #[cfg(test)]
+            self.direct_write_after_commit_paused();
             Ok(DirectWriteOutcome::Done {
                 changes,
                 last_insert_rowid,
@@ -8352,9 +8414,9 @@ impl Switch {
         plan: &CommutativeDeltaPlan,
         key: i64,
         delta: EscrowDelta,
-        in_txn: bool,
-        async_durable: bool,
+        opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
+        let in_txn = opts.in_txn;
         self.refresh_if_needed();
         let gen = self.current_gen();
         let db = &gen.db;
@@ -8609,7 +8671,7 @@ impl Switch {
                 Ok(DirectWriteOutcome::Fallback)
             }
             DeltaStepResult::Done(changes) => {
-                self.finish_direct_write_on(&gen, prep, in_txn, async_durable, changes, None)
+                self.finish_direct_write_on(&gen, prep, opts, changes, None)
             }
             DeltaStepResult::Error {
                 err,
@@ -8675,12 +8737,7 @@ impl Switch {
                         match res {
                             Ok(EscrowApplyOutcome::Applied(changes)) => {
                                 return self.finish_direct_write_on(
-                                    &retry_gen,
-                                    fresh,
-                                    false,
-                                    async_durable,
-                                    changes,
-                                    None,
+                                    &retry_gen, fresh, opts, changes, None,
                                 );
                             }
                             Ok(EscrowApplyOutcome::NotRegistered) => {
@@ -8721,14 +8778,7 @@ impl Switch {
                     };
                     match retry_res {
                         Ok(EscrowApplyOutcome::Applied(changes)) => {
-                            return self.finish_direct_write_on(
-                                &gen,
-                                prep,
-                                true,
-                                async_durable,
-                                changes,
-                                None,
-                            );
+                            return self.finish_direct_write_on(&gen, prep, opts, changes, None);
                         }
                         Ok(EscrowApplyOutcome::NotRegistered) => {
                             self.rollback_direct_write_for_fallback_on(&gen, &prep)?;
@@ -8781,7 +8831,7 @@ impl Switch {
         plan: &PointUpdatePlan,
         key: i64,
         get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
-        opts: DirectWriteOpts,
+        opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         self.refresh_if_needed();
         let gen = self.current_gen();
@@ -9062,7 +9112,7 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write_on(&gen, step_result, prep, opts.in_txn, opts.async_durable)
+        self.finalize_simple_write_on(&gen, step_result, prep, opts)
     }
 
     /// Executes [`crate::translate::direct::DirectPlan::PointDelete`] with zero VDBE instructions.
@@ -9070,9 +9120,9 @@ impl Switch {
         &self,
         plan: &PointDeletePlan,
         key: i64,
-        in_txn: bool,
-        async_durable: bool,
+        opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
+        let in_txn = opts.in_txn;
         self.refresh_if_needed();
         let gen = self.current_gen();
         let db = &gen.db;
@@ -9219,7 +9269,7 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write_on(&gen, step_result, prep, in_txn, async_durable)
+        self.finalize_simple_write_on(&gen, step_result, prep, opts)
     }
 
     /// Executes [`crate::translate::direct::DirectPlan::PointInsert`] with zero VDBE instructions.
@@ -9227,7 +9277,7 @@ impl Switch {
         &self,
         plan: &PointInsertPlan,
         get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
-        opts: DirectWriteOpts,
+        opts: DirectWriteOpts<'_>,
         pager: &Arc<Pager>,
         cache: &mut FastRowidCache,
     ) -> Result<DirectWriteOutcome> {
@@ -9563,7 +9613,7 @@ impl Switch {
                 }
             }
         };
-        self.finalize_simple_write_on(&gen, step_result, prep, opts.in_txn, opts.async_durable)
+        self.finalize_simple_write_on(&gen, step_result, prep, opts)
     }
 
     /// [`VersionedCursor`]'s `ensure_unsealed_visible_if_fresh` for a direct write: an autocommit
@@ -9779,22 +9829,16 @@ impl Switch {
         gen: &Generation,
         step: SimpleWriteStep,
         prep: PreparedDirectWrite,
-        in_txn: bool,
-        async_durable: bool,
+        opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         match step {
             SimpleWriteStep::Fallback => {
                 self.rollback_direct_write_for_fallback_on(gen, &prep)?;
                 Ok(DirectWriteOutcome::Fallback)
             }
-            SimpleWriteStep::Done(changes, last_insert_rowid) => self.finish_direct_write_on(
-                gen,
-                prep,
-                in_txn,
-                async_durable,
-                changes,
-                last_insert_rowid,
-            ),
+            SimpleWriteStep::Done(changes, last_insert_rowid) => {
+                self.finish_direct_write_on(gen, prep, opts, changes, last_insert_rowid)
+            }
             SimpleWriteStep::Error {
                 err,
                 rollback_whole_txn,
@@ -9803,7 +9847,7 @@ impl Switch {
                 self.rollback_direct_write_after_error_on(
                     gen,
                     &prep,
-                    in_txn,
+                    opts.in_txn,
                     rollback_whole_txn,
                     "finalize_simple_write",
                 );
@@ -9830,12 +9874,45 @@ pub(crate) enum DirectWriteOutcome {
     Fallback,
 }
 
-/// Execution options shared by direct `PointUpdate` and `PointInsert`.
+/// Borrowed pre-commit guard tying a 0-VDBE direct write to `SkipRegistry::installs`
+/// (`AC-NS.2.1`): checked strictly after row mutation registers `writers_of(tree) > 0`
+/// and strictly before [`Switch::end_with_gen`] publishes an autocommit timestamp.
 #[derive(Clone, Copy)]
-pub(crate) struct DirectWriteOpts {
+pub(crate) struct DirectSkipGuard<'a> {
+    skipping: &'a crate::skipping::SkipRegistry,
+    installs_before: u64,
+    table_root: i64,
+}
+
+impl<'a> DirectSkipGuard<'a> {
+    #[inline]
+    pub(crate) const fn new(
+        skipping: &'a crate::skipping::SkipRegistry,
+        installs_before: u64,
+        table_root: i64,
+    ) -> Self {
+        Self {
+            skipping,
+            installs_before,
+            table_root,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_stale_if_installed(self) {
+        if self.skipping.installs() != self.installs_before {
+            self.skipping.mark_stale(self.table_root);
+        }
+    }
+}
+
+/// Execution options shared by all 0-VDBE direct write paths.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectWriteOpts<'a> {
     pub(crate) in_txn: bool,
     pub(crate) async_durable: bool,
     pub(crate) fp_digits: crate::numeric::fp::FpDigits,
+    pub(crate) skip_guard: DirectSkipGuard<'a>,
 }
 
 struct PreparedDirectWrite {

@@ -57,7 +57,45 @@ use super::{Candidates, CrackerColumn, RowWrite, SkipError, SkipMethod, Skipping
 use crate::storage::versioned::switch::VersionedSkipEpoch;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Arc, Mutex};
+use crossbeam_utils::CachePadded;
 use std::sync::OnceLock;
+
+/// Bit width of the active summary count packed into [`SkipRegistry::state`]; the upper 44 bits
+/// hold the monotonic install counter.
+const ACTIVE_COUNT_BITS: u32 = 20;
+const ACTIVE_COUNT_MASK: u64 = 0x000f_ffff;
+const INSTALLS_MASK: u64 = u64::MAX >> ACTIVE_COUNT_BITS;
+
+#[inline]
+fn pack_state(installs: u64, active_count: usize) -> u64 {
+    let active = u64::try_from(active_count)
+        .unwrap_or(ACTIVE_COUNT_MASK)
+        .min(ACTIVE_COUNT_MASK);
+    ((installs & INSTALLS_MASK) << ACTIVE_COUNT_BITS) | active
+}
+
+/// Single-load snapshot of [`SkipRegistry`]'s cache-line-isolated hot state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SkipState {
+    packed: u64,
+}
+
+impl SkipState {
+    #[inline]
+    pub(crate) const fn installs(self) -> u64 {
+        self.packed >> ACTIVE_COUNT_BITS
+    }
+
+    #[inline]
+    pub(crate) const fn active_count(self) -> u64 {
+        self.packed & ACTIVE_COUNT_MASK
+    }
+
+    #[inline]
+    pub(crate) const fn has_active(self) -> bool {
+        self.active_count() != 0
+    }
+}
 
 /// A WAL position: `(checkpoint_seq, max_frame)`, as the pager reports a connection's snapshot
 /// and the newest commit.
@@ -262,6 +300,10 @@ impl BuildPolicy {
 
 /// The summaries one database keeps, by table root page.
 pub struct SkipRegistry {
+    /// Cache-line-isolated hot-path state packing `(installs << 20) | active_count`, updated
+    /// strictly under `entries` (G7 step 2, `AC-NS.2.1`): keeps hot write probes to one atomic
+    /// load away from cold build/refusal counters.
+    state: CachePadded<AtomicU64>,
     entries: Mutex<Vec<Entry>>,
     /// Lane skip-8: the last build claim's ticket, unique across summaries set again; locked only
     /// under `entries`.
@@ -277,9 +319,6 @@ pub struct SkipRegistry {
     /// deadline passed. Each such build went in as `Stale` builds.
     refused_own: AtomicU64,
     refused_deadline: AtomicU64,
-    /// How many summaries were installed, moved under the entries' lock (G7 step 2,
-    /// `AC-NS.2.1`): a write that found none to feed reads it before and after its row changes.
-    installs: AtomicU64,
     /// Bound once when the database opens versioned storage; tracks generation swaps and
     /// `apply_resolved` batches.
     versioned: OnceLock<Arc<VersionedSkipEpoch>>,
@@ -288,6 +327,7 @@ pub struct SkipRegistry {
 impl Default for SkipRegistry {
     fn default() -> Self {
         Self {
+            state: CachePadded::new(AtomicU64::new(0)),
             entries: Mutex::new(Vec::new()),
             tickets: Mutex::new(0),
             policy: Mutex::new(BuildPolicy::asked()),
@@ -295,7 +335,6 @@ impl Default for SkipRegistry {
             rebuilds: AtomicU64::new(0),
             refused_own: AtomicU64::new(0),
             refused_deadline: AtomicU64::new(0),
-            installs: AtomicU64::new(0),
             versioned: OnceLock::new(),
         }
     }
@@ -303,9 +342,11 @@ impl Default for SkipRegistry {
 
 impl std::fmt::Debug for SkipRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state();
         f.debug_struct("SkipRegistry")
             .field("entries", &self.entries)
-            .field("installs", &self.installs.load(Ordering::SeqCst))
+            .field("installs", &state.installs())
+            .field("active_count", &state.active_count())
             .finish()
     }
 }
@@ -427,10 +468,16 @@ impl SkipRegistry {
     ) -> Option<&'static str> {
         let mut entries = self.entries.lock();
         entries.retain(|entry| entry.root_page != root_page);
+        let prev_installs = self.state.load(Ordering::SeqCst) >> ACTIVE_COUNT_BITS;
         if matches!(skipping, Skipping::Off) {
+            self.state
+                .store(pack_state(prev_installs, entries.len()), Ordering::SeqCst);
             return None;
         }
-        self.installs.fetch_add(1, Ordering::SeqCst);
+        let next_installs = prev_installs.wrapping_add(1) & INSTALLS_MASK;
+        let next_active = entries.len().saturating_add(1);
+        self.state
+            .store(pack_state(next_installs, next_active), Ordering::SeqCst);
         let stamp_before = self.current_versioned_stamp();
         let why = missed();
         let stamp_after = self.current_versioned_stamp();
@@ -454,11 +501,26 @@ impl SkipRegistry {
         why
     }
 
+    /// Loads the packed `(installs, active_count)` hot-path state with a single `SeqCst` read.
+    #[inline]
+    pub(crate) fn state(&self) -> SkipState {
+        SkipState {
+            packed: self.state.load(Ordering::SeqCst),
+        }
+    }
+
     /// How many summaries were installed so far (G7 step 2, `AC-NS.2.1`). A write that found no
     /// summary for its table reads it before its row changes and again after: if it moved, a
     /// build may have missed the row, and the write looks for the table's summary again.
+    #[inline]
     pub fn installs(&self) -> u64 {
-        self.installs.load(Ordering::SeqCst)
+        self.state().installs()
+    }
+
+    /// Number of currently active (non-`Off`) summaries kept in the registry.
+    #[inline]
+    pub fn active_count(&self) -> u64 {
+        self.state().active_count()
     }
 
     /// Lane skip-11 (T-SKU.14): how scans of the table at `root_page` ask its summary for an IN
@@ -1154,6 +1216,47 @@ mod write_tests {
         assert_eq!(
             registry.candidates(5, 1, (0, 3), (0, 3), 7, 7),
             Err(SkipRefusal::Stale)
+        );
+    }
+
+    /// AC-NS.2.1. Packed `SkipRegistry::state` tracks both monotonic `installs` and live
+    /// `active_count` across install, replacement, multi-table summaries, and `Skipping::Off`,
+    /// while isolating the hot atomic on its own cache line.
+    #[test]
+    fn packed_state_tracks_active_count_and_installs_on_isolated_cache_line() {
+        let registry = SkipRegistry::default();
+        assert_eq!(registry.state().installs(), 0);
+        assert_eq!(registry.state().active_count(), 0);
+        assert!(!registry.state().has_active());
+
+        registry.set(2, 1, Skipping::Cracking(CrackerColumn::new([])));
+        assert_eq!((registry.installs(), registry.active_count()), (1, 1));
+        assert!(registry.state().has_active());
+
+        // Replacing an existing summary increments `installs` without inflating `active_count`.
+        registry.set(2, 1, Skipping::Cracking(CrackerColumn::new([])));
+        assert_eq!((registry.installs(), registry.active_count()), (2, 1));
+
+        // Adding a second table increments both.
+        registry.set(5, 0, Skipping::Cracking(CrackerColumn::new([])));
+        assert_eq!((registry.installs(), registry.active_count()), (3, 2));
+
+        // Turning one off decrements `active_count` while keeping `installs` monotonic.
+        registry.set(5, 0, Skipping::Off);
+        assert_eq!((registry.installs(), registry.active_count()), (3, 1));
+
+        // Idempotent Off on an already-absent root leaves both unchanged.
+        registry.set(5, 0, Skipping::Off);
+        assert_eq!((registry.installs(), registry.active_count()), (3, 1));
+
+        // Turning the last one off returns `active_count` to 0 so hot write paths skip `entries`.
+        registry.set(2, 1, Skipping::Off);
+        assert_eq!((registry.installs(), registry.active_count()), (3, 0));
+        assert!(!registry.state().has_active());
+
+        assert!(
+            std::mem::align_of::<CachePadded<AtomicU64>>() >= 64,
+            "hot state must sit on a cache-line-isolated alignment boundary"
         );
     }
 }
