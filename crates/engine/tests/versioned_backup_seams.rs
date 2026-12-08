@@ -9,12 +9,13 @@ use amphora_engine::storage::versioned::disk::{Disk, File, Simulated};
 use amphora_engine::storage::versioned::durable::{
     CommitDurability, Database as VDatabase, RecoveryPaceHook, SnapshotReader, SNAPSHOT_V2_MAGIC,
 };
+use amphora_engine::storage::versioned::memory::Capped;
 use amphora_engine::storage::versioned::pool::Room;
 use amphora_engine::storage::versioned::redo::{
     self, CommitMeta, EpochMembers, Op, RecoveryCut, Tally, FLAG_HAS_COMMIT_SEC,
     FLAG_HAS_RAFT_INDEX, HEAD_V2,
 };
-use amphora_engine::storage::versioned::switch::{self, AppliedReadPoint, Storage};
+use amphora_engine::storage::versioned::switch::{self, AppliedReadPoint, Storage, Switch};
 use amphora_engine::{
     CheckpointMode, ConnectOpts, Database, LimboError, OpenOptions, PlatformIO, SqliteDialect,
     Value, IO,
@@ -513,10 +514,17 @@ fn s1c_replicated_apply_resolved_persists_deterministic_raft_index_across_replic
     ];
 
     let mut ts_by_index = BTreeMap::new();
+    let reader_switch = Switch::new(Arc::clone(&leader));
+    let mut first_snap_pin = None;
     for (idx, ops) in &batches {
         let out_l = leader
             .apply_resolved_with_raft_index(ops, CommitDurability::SyncInline, Some(*idx))
             .unwrap();
+        if first_snap_pin.is_none() {
+            // Pin an MVCC read snapshot right after the first batch so historical `raft_index`
+            // entries at `ts_10..=ts_13` remain live for MVCC readers while pinned.
+            first_snap_pin = Some(reader_switch.enter_read_only_snap(None).unwrap());
+        }
         let out_f = follower
             .apply_resolved_with_raft_index(ops, CommitDurability::SyncInline, Some(*idx))
             .unwrap();
@@ -529,6 +537,7 @@ fn s1c_replicated_apply_resolved_persists_deterministic_raft_index_across_replic
     for (&idx, &ts) in &ts_by_index {
         assert_eq!(leader.raft_index_at(ts), Some(idx));
     }
+    drop(first_snap_pin);
 
     // Inspect committed redo records on both leader & lagging follower: identical raft_index,
     // zero wall-clock divergence (`commit_sec == None`, `FLAG_HAS_RAFT_INDEX` set).
@@ -756,11 +765,12 @@ fn s1c_lock_free_pin_redo_floor_prevents_cut_and_reclaims_on_drop() {
 /// unsealed epochs, authenticates every bit of 49B/57B headers, and drives `pace_hook` step-by-step.
 #[test]
 fn s1c_seal_aware_exact_cut_recovery_9_12_13_seal_14_and_paced_restore() {
-    // 1. Seed a durable checkpoint at ts = 7 with keys k1..=k7.
+    // 1. Seed a durable checkpoint at ts = 7 (commit_sec = 1035) with keys k1..=k7.
     let base_disk = Arc::new(Simulated::new(0, 2).unwrap());
     let mut base_expected = BTreeMap::new();
     {
         let db = VDatabase::open(base_disk.clone(), 128, 1, cmp).unwrap();
+        db.set_commit_sec_clock(Arc::new(|| 1035));
         let mut d = Descender::new();
         let lane = db.lane();
         for i in 1..=7u64 {
@@ -1090,4 +1100,863 @@ fn s1c_sql_unified_group_flusher_stamps_commit_sec_and_supports_pitr_cut() {
     );
     assert_eq!(rows[0][1], Value::from_text("at-1036".to_string()));
     assert_eq!(rows[1][1], Value::from_text("at-1037".to_string()));
+}
+
+/// Regression (`V1 #1`, `V1 #4`, `AC-T1.12.1`):
+/// Hand-over-hand `RedoFloorPin` transfer (`pin_b` acquired before `pin_a` dropped) must remain
+/// strictly linearizable so `min_pinned_redo_floor` NEVER rises above `1` and `Redo::cut` NEVER
+/// truncates the pinned turn; and `Storage::pin_redo_floor` / `pin_redo_floor_on_gen` must keep
+/// `gen-<old>/` alive on disk across `Storage::install_snapshot` until the pin drops.
+#[test]
+fn s1c_fix_linearizable_redo_floor_pin_handover_and_gen_retention() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let db = Arc::new(VDatabase::open(disk.clone(), 128, 1, cmp).unwrap());
+    let mut d = Descender::new();
+    let lane = db.lane();
+    for i in 1..=10u64 {
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, &i.to_be_bytes(), &[b'A'; 64])
+            .unwrap();
+        db.commit(tx, &mut d, lane, true).unwrap();
+    }
+    let pin_a = db.pin_redo_floor(1);
+    assert_eq!(db.checkpoint().unwrap(), 10);
+
+    let turn0_before: u64 = db
+        .inspect_redo_segments()
+        .unwrap()
+        .iter()
+        .filter(|s| s.turn == 0)
+        .map(|s| s.byte_len)
+        .sum();
+    assert!(turn0_before > 0);
+
+    let dummies: Vec<_> = (0..70).map(|_| db.pin_redo_floor(1000)).collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let db_t = Arc::clone(&db);
+    let stop_t = Arc::clone(&stop);
+    let pinner = std::thread::spawn(move || {
+        let mut cur = pin_a;
+        while !stop_t.load(Ordering::Acquire) {
+            let next = db_t.pin_redo_floor(1);
+            drop(cur);
+            cur = next;
+        }
+        drop(cur);
+    });
+
+    for iter in 0..1000u64 {
+        assert_eq!(
+            db.min_pinned_redo_floor(),
+            Some(1),
+            "hand-over-hand pin lost floor=1 at iter {iter}"
+        );
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, &(100 + iter).to_be_bytes(), b"x")
+            .unwrap();
+        db.commit(tx, &mut d, lane, false).unwrap();
+        let _ = db.checkpoint();
+    }
+    stop.store(true, Ordering::Release);
+    pinner.join().unwrap();
+    drop(dummies);
+
+    let turn0_after: u64 = db
+        .inspect_redo_segments()
+        .unwrap()
+        .iter()
+        .filter(|s| s.turn == 0)
+        .map(|s| s.byte_len)
+        .sum();
+    assert_eq!(turn0_after, turn0_before);
+    assert_eq!(db.read_committed_redo_records(0, None).unwrap().len(), 10);
+
+    // Generation retention across `Storage::install_snapshot` swap `gen-1 -> gen-2`.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("gen_pin.db");
+    let db_str = db_path.to_str().unwrap();
+    let storage = switch::open(db_str, false, None).unwrap();
+    storage
+        .apply_resolved(
+            &[Op::Put {
+                tree: 1,
+                key: b"a".to_vec(),
+                value: b"1".to_vec(),
+            }],
+            CommitDurability::SyncInline,
+        )
+        .unwrap();
+    let mut snap1 = Vec::new();
+    let _ = storage.export_consistent_base(&mut snap1).unwrap();
+    let (g1, _) = storage
+        .install_snapshot(std::io::Cursor::new(snap1.as_slice()), None, None)
+        .unwrap();
+    assert_eq!(g1, 1);
+    storage
+        .apply_resolved(
+            &[Op::Put {
+                tree: 1,
+                key: b"b".to_vec(),
+                value: b"2".to_vec(),
+            }],
+            CommitDurability::SyncInline,
+        )
+        .unwrap();
+    assert!(storage.pin_redo_floor_on_gen(0, 1).is_none());
+    let pin = storage.pin_redo_floor_on_gen(1, 1).unwrap();
+    assert_eq!(pin.gen_id(), 1);
+    let gen1_dir = std::path::PathBuf::from(format!("{db_str}-versioned")).join("gen-1");
+    assert!(gen1_dir.exists());
+
+    let mut snap2 = Vec::new();
+    let _ = storage.export_consistent_base(&mut snap2).unwrap();
+    let (g2, _) = storage
+        .install_snapshot(std::io::Cursor::new(snap2.as_slice()), None, None)
+        .unwrap();
+    assert_eq!(g2, 2);
+    assert!(
+        gen1_dir.exists(),
+        "gen-1 must remain on disk while RedoFloorPin(gen_id=1) is held"
+    );
+    assert!(storage.pin_redo_floor_on_gen(1, 1).is_none());
+    drop(pin);
+    assert!(
+        !gen1_dir.exists(),
+        "gen-1 must be unlinked once the final RedoFloorPin on gen-1 drops"
+    );
+}
+
+/// Regression (`V1 #2`, `AC-T1.12.1`):
+/// Holding a `RedoFloorPin` over a turn `>= checkpoint_threshold` must NOT trigger a checkpoint on
+/// every subsequent tiny commit.
+#[test]
+fn s1c_fix_redo_floor_pin_no_checkpoint_storm() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    let mut d = Descender::new();
+    let lane = db.lane();
+
+    let _pin = db.pin_redo_floor(1);
+    for i in 1..=200u64 {
+        let mut tx = db.begin().unwrap();
+        let mut val = [b'X'; 128];
+        val[..8].copy_from_slice(&i.to_le_bytes());
+        db.put(&mut d, &mut tx, 0, b"hot-key", &val).unwrap();
+        db.commit(tx, &mut d, lane, false).unwrap();
+    }
+    db.checkpoint().unwrap();
+
+    let syncs_before = disk.sync_count();
+    for i in 100..120u64 {
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, b"hot-key", &i.to_le_bytes())
+            .unwrap();
+        db.commit(tx, &mut d, lane, false).unwrap();
+    }
+    assert_eq!(
+        disk.sync_count().saturating_sub(syncs_before),
+        0,
+        "20 tiny Unflushed commits under RedoFloorPin must trigger 0 checkpoints"
+    );
+}
+
+/// Regression (`V2 #1`, `AC-T1.12.1`, `AC-T1.12.4`):
+/// `read_committed_records` / `read_committed_redo_records` must validate `Op::EpochSeal` from the
+/// durable checkpoint floor BEFORE filtering `ts > after_ts`, and return a typed gap error when
+/// pre-checkpoint redo turns covering `(after_ts..=checkpoint_ts]` were already truncated.
+#[test]
+fn s1c_fix_read_committed_records_mid_epoch_cursor_and_gap_error() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    {
+        let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+        for i in 1..=7u64 {
+            let mut tx = db.begin().unwrap();
+            db.put(
+                &mut d,
+                &mut tx,
+                0,
+                format!("k{i}").as_bytes(),
+                format!("v{i}").as_bytes(),
+            )
+            .unwrap();
+            db.commit(tx, &mut d, lane, true).unwrap();
+        }
+        assert_eq!(db.checkpoint().unwrap(), 7);
+    }
+    let put_op = |n: u64| {
+        vec![Op::Put {
+            tree: 0,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+    let m9 = redo::encode_epoch_member(9, &put_op(9)).unwrap();
+    let m12 = redo::encode_epoch_member(12, &put_op(12)).unwrap();
+    let m13 = redo::encode_epoch_member(13, &put_op(13)).unwrap();
+    let seal14 = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 7,
+                split_ts: 7,
+                below: Tally::default(),
+                above: redo::tally([m9.as_slice(), m12.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+    let s15 = redo::encode(15, &put_op(15)).unwrap();
+
+    let l0_phase1 = [m9.clone(), m13.clone(), seal14.clone()].concat();
+    disk.write_sync(File::Redo { lane: 0, turn: 1 }, 0, &l0_phase1)
+        .unwrap();
+    disk.write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+
+    let poll1: Vec<u64> = redo::read_committed_records(&*disk, 7, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.ts)
+        .collect();
+    assert_eq!(poll1, vec![9, 12, 13]);
+
+    disk.write_sync(
+        File::Redo { lane: 0, turn: 1 },
+        u64::try_from(l0_phase1.len()).unwrap(),
+        &s15,
+    )
+    .unwrap();
+
+    for (after_ts, want) in [
+        (7u64, vec![9u64, 12, 13, 15]),
+        (9, vec![12, 13, 15]),
+        (12, vec![13, 15]),
+        (13, vec![15]),
+    ] {
+        let raw_got: Vec<u64> = redo::read_committed_records(&*disk, after_ts, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record.ts)
+            .collect();
+        assert_eq!(raw_got, want, "raw read_committed_records({after_ts})");
+    }
+
+    let live_db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    for (after_ts, want) in [
+        (9u64, vec![12u64, 13, 15]),
+        (12, vec![13, 15]),
+        (13, vec![15]),
+    ] {
+        let got: Vec<u64> = live_db
+            .read_committed_redo_records(after_ts, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.record.ts)
+            .collect();
+        assert_eq!(got, want, "live read_committed_redo_records({after_ts})");
+    }
+
+    // Truncated pre-checkpoint history (`checkpoint@5`, turn 0 cut, commits 6..=8 on turn 1):
+    // cursor `after_ts=0` MUST return typed InvalidArgument gap error; `after_ts=5` returns [6,7,8].
+    let disk2 = Arc::new(Simulated::new(0, 2).unwrap());
+    let db2 = VDatabase::open(disk2, 128, 1, cmp).unwrap();
+    let mut d = Descender::new();
+    let l0 = db2.lane();
+    for i in 1..=5u64 {
+        let mut tx = db2.begin().unwrap();
+        db2.put(&mut d, &mut tx, 0, format!("a{i}").as_bytes(), b"v")
+            .unwrap();
+        db2.commit(tx, &mut d, l0, true).unwrap();
+    }
+    assert_eq!(db2.checkpoint().unwrap(), 5);
+    for i in 6..=8u64 {
+        let mut tx = db2.begin().unwrap();
+        db2.put(&mut d, &mut tx, 0, format!("a{i}").as_bytes(), b"v")
+            .unwrap();
+        db2.commit(tx, &mut d, l0, true).unwrap();
+    }
+    assert!(matches!(
+        db2.read_committed_redo_records(0, None),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    let from_ckpt: Vec<u64> = db2
+        .read_committed_redo_records(5, None)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.record.ts)
+        .collect();
+    assert_eq!(from_ckpt, vec![6, 7, 8]);
+}
+
+/// Regression (`V2 #2`, `AC-T1.12.4`, `safe-to-rerun`):
+/// Power cut at ANY sync boundary during `open_recovering_through` (after Step 1a Journal sync,
+/// after Step 1b File::Data sync, after partial redo lane sync, or on an empty-records cut back to
+/// checkpoint `ts`) must NEVER resurrect excluded post-cut transactions on subsequent normal open,
+/// and subsequent new writes after recovery must survive reopen cleanly.
+#[test]
+fn s1c_fix_exact_cut_crash_safe_across_all_sync_boundaries() {
+    struct FailOnNthSync {
+        inner: Arc<Simulated>,
+        fail_on_sync: usize,
+        syncs: AtomicUsize,
+        failed: AtomicBool,
+    }
+    impl Disk for FailOnNthSync {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(
+            &self,
+            file: File,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> amphora_engine::Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+        fn sync(&self, file: File) -> amphora_engine::Result<()> {
+            let n = self.syncs.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == self.fail_on_sync {
+                self.failed.store(true, Ordering::Release);
+                return Err(LimboError::InternalError("injected power cut".into()));
+            }
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> amphora_engine::Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+            self.inner.truncate(file, len)
+        }
+    }
+
+    // Build source with k1@1036, k2@1037, k3@1040.
+    let base_sim = Arc::new(Simulated::new(0, 2).unwrap());
+    {
+        let fake_clock = Arc::new(AtomicU64::new(1036));
+        let db = VDatabase::open(base_sim.clone(), 128, 1, cmp).unwrap();
+        let c = Arc::clone(&fake_clock);
+        db.set_commit_sec_clock(Arc::new(move || c.load(Ordering::Acquire)));
+        let mut d = Descender::new();
+        let l0 = db.lane();
+        for (k, sec) in [(b"k1".as_slice(), 1036u64), (b"k2", 1037), (b"k3", 1040)] {
+            fake_clock.store(sec, Ordering::Release);
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, k, b"v").unwrap();
+            db.commit(tx, &mut d, l0, true).unwrap();
+        }
+    }
+
+    // Fault EVERY sync point 1..=12 during CommitSec(1037).
+    let mut saw_cut_completed = false;
+    for fail_at in 1..=12usize {
+        let sim = clone_sim_disk(&base_sim, 2);
+        let fault = Arc::new(FailOnNthSync {
+            inner: sim.clone(),
+            fail_on_sync: fail_at,
+            syncs: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        });
+        let res = VDatabase::open_recovering_through(
+            fault.clone(),
+            Room::Frames(128),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+            RecoveryCut::CommitSec(1037),
+            None,
+        );
+        if !fault.failed.load(Ordering::Acquire) {
+            assert!(res.is_ok());
+            saw_cut_completed = true;
+            break;
+        }
+        assert!(res.is_err());
+        sim.power_cut().unwrap();
+        let reopened = VDatabase::open(sim.clone(), 128, 1, cmp).unwrap();
+        let rows = read_all_rows(&reopened, 0);
+        // Either cut had not committed yet (pre-cut: all 3 rows, retryable) OR cut committed
+        // durably (`k1, k2` ONLY — `k3` MUST NEVER resurrect on top of a cut checkpoint!).
+        if reopened.newest() == 2 {
+            assert!(!rows.contains_key(b"k3".as_slice()));
+            assert_eq!(rows.len(), 2);
+            // Verify new writes after recovery from `cut_pending` survive power cut + reopen.
+            let mut d = Descender::new();
+            let lane = reopened.lane();
+            let mut tx = reopened.begin().unwrap();
+            reopened
+                .put(&mut d, &mut tx, 0, b"k4", b"after-cut")
+                .unwrap();
+            reopened.commit(tx, &mut d, lane, true).unwrap();
+            drop(reopened);
+            sim.power_cut().unwrap();
+            let final_db = VDatabase::open(sim, 128, 1, cmp).unwrap();
+            let final_rows = read_all_rows(&final_db, 0);
+            assert_eq!(
+                final_rows.get(b"k4".as_slice()),
+                Some(&b"after-cut".to_vec())
+            );
+            assert!(!final_rows.contains_key(b"k3".as_slice()));
+        } else {
+            assert_eq!(reopened.newest(), 3);
+        }
+    }
+    assert!(saw_cut_completed);
+
+    // Also verify empty-records cut back to checkpoint `ts=1` (where `replay.records.is_empty()`).
+    let ckpt_sim = Arc::new(Simulated::new(0, 2).unwrap());
+    {
+        let fake_clock = Arc::new(AtomicU64::new(1036));
+        let db = VDatabase::open(ckpt_sim.clone(), 128, 1, cmp).unwrap();
+        let c = Arc::clone(&fake_clock);
+        db.set_commit_sec_clock(Arc::new(move || c.load(Ordering::Acquire)));
+        let mut d = Descender::new();
+        let l0 = db.lane();
+        let mut tx1 = db.begin().unwrap();
+        db.put(&mut d, &mut tx1, 0, b"k1", b"1036").unwrap();
+        db.commit(tx1, &mut d, l0, true).unwrap();
+        assert_eq!(db.checkpoint().unwrap(), 1);
+        fake_clock.store(1040, Ordering::Release);
+        let mut tx2 = db.begin().unwrap();
+        db.put(&mut d, &mut tx2, 0, b"k2", b"1040-excluded")
+            .unwrap();
+        db.commit(tx2, &mut d, l0, true).unwrap();
+    }
+    for fail_at in 2..=8usize {
+        let sim = clone_sim_disk(&ckpt_sim, 2);
+        let fault = Arc::new(FailOnNthSync {
+            inner: sim.clone(),
+            fail_on_sync: fail_at,
+            syncs: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        });
+        let res = VDatabase::open_recovering_through(
+            fault.clone(),
+            Room::Frames(128),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+            RecoveryCut::CommitSec(1037),
+            None,
+        );
+        if !fault.failed.load(Ordering::Acquire) {
+            assert!(res.is_ok());
+            break;
+        }
+        sim.power_cut().unwrap();
+        let reopened = VDatabase::open(sim, 128, 1, cmp).unwrap();
+        let rows = read_all_rows(&reopened, 0);
+        if reopened.newest() == 1 {
+            assert!(!rows.contains_key(b"k2".as_slice()));
+            assert_eq!(rows.len(), 1);
+        }
+    }
+}
+
+/// Regression (`V1 #3`, `V2 #3`, `AC-T1.12.4`):
+/// `Storage::install_snapshot` must durably persist `commit_sec` and `raft_index` in the new
+/// generation's sealed `Journal` so both survive power cut + reopen and enforce fail-closed cuts.
+#[test]
+fn s1c_fix_install_snapshot_persists_commit_meta_across_reopen() {
+    let leader_disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let leader = switch::open_with_disk("leader", false, None, Some(leader_disk)).unwrap();
+    for idx in 10..=13u64 {
+        leader
+            .apply_resolved_with_raft_index(
+                &[Op::Put {
+                    tree: 1,
+                    key: format!("r{idx}").into_bytes(),
+                    value: format!("v{idx}").into_bytes(),
+                }],
+                CommitDurability::SyncInline,
+                Some(idx),
+            )
+            .unwrap();
+    }
+    let mut base_bytes = Vec::new();
+    let exported = leader.export_consistent_base(&mut base_bytes).unwrap();
+    assert_eq!(exported.snap_raft_index, Some(13));
+
+    let follower_disk = Arc::new(Simulated::new(0, 2).unwrap());
+    {
+        let follower =
+            switch::open_with_disk("follower", false, None, Some(follower_disk.clone())).unwrap();
+        follower.set_commit_sec_clock(Arc::new(|| 1035));
+        assert_eq!(follower.observe_causal_sec(5000), 5000);
+        let (gen_id, _) = follower
+            .install_snapshot(
+                std::io::Cursor::new(base_bytes.as_slice()),
+                Some(AppliedReadPoint {
+                    applied_index: 13,
+                    applied_term: 2,
+                    closed_micros: 0,
+                    mvcc_ts: exported.snap_ts,
+                    gen_id: 1,
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(gen_id, 1);
+        assert_eq!(follower.latest_raft_index(), Some(13));
+        assert_eq!(follower.latest_commit_sec(), 5000);
+        follower
+            .checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+    }
+    follower_disk.power_cut().unwrap();
+    {
+        let reopened =
+            switch::open_with_disk("follower", false, None, Some(follower_disk.clone())).unwrap();
+        assert_eq!(reopened.latest_raft_index(), Some(13));
+        assert_eq!(reopened.latest_commit_sec(), 5000);
+        let mut reexport = Vec::new();
+        let reexported = reopened.export_consistent_base(&mut reexport).unwrap();
+        assert_eq!(reexported.snap_raft_index, Some(13));
+    }
+    let cut_res = Storage::open_recovering_through(
+        "follower-cut",
+        false,
+        None,
+        Some(follower_disk),
+        RecoveryCut::RaftIndex(10),
+        None,
+    );
+    assert!(matches!(cut_res, Err(LimboError::InvalidArgument(_))));
+}
+
+/// Regression (`V2 #4`, `AC-T1.12.4`):
+/// Concurrent flat-combiner and parallel SQL writes straddling clock advances or
+/// `observe_causal_sec` must maintain strict `ts_a < ts_b => commit_sec(ts_a) <= commit_sec(ts_b)`.
+#[test]
+fn s1c_fix_commit_sec_strictly_monotonic_under_concurrent_writers() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let db = Arc::new(VDatabase::open(disk, 128, 1, cmp).unwrap());
+    let clock_val = Arc::new(AtomicU64::new(1036));
+    let c = Arc::clone(&clock_val);
+    db.set_commit_sec_clock(Arc::new(move || c.fetch_add(1, Ordering::AcqRel)));
+    let _pin = db.pin_redo_floor(1);
+
+    let start = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4u64)
+        .map(|tid| {
+            let db_t = Arc::clone(&db);
+            let b = Arc::clone(&start);
+            std::thread::spawn(move || {
+                let mut d = Descender::new();
+                let lane = db_t.lane();
+                b.wait();
+                for i in 0..64u64 {
+                    let mut tx = db_t.begin().unwrap();
+                    let k = (tid * 1000 + i).to_be_bytes();
+                    db_t.put(&mut d, &mut tx, 0, &k, b"v").unwrap();
+                    db_t.commit(tx, &mut d, lane, false).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    db.sync().unwrap();
+
+    let recs = db.read_committed_redo_records(0, None).unwrap();
+    assert_eq!(recs.len(), 256);
+    for w in recs.windows(2) {
+        assert!(w[0].record.ts < w[1].record.ts);
+        assert!(
+            w[0].meta.commit_sec.unwrap() <= w[1].meta.commit_sec.unwrap(),
+            "commit_sec inverted: ts={}@{:?} > ts={}@{:?}",
+            w[0].record.ts,
+            w[0].meta.commit_sec,
+            w[1].record.ts,
+            w[1].meta.commit_sec
+        );
+    }
+}
+
+/// Regression (`V1 #5`, `V2 P3 #2`, `AC-T1.12.4`):
+/// Empty and no-write `apply_resolved_with_raft_index` calls persist a lightweight 0-op `MAGIC_V2`
+/// record carrying `FLAG_HAS_RAFT_INDEX`, preserving `raft_index_at(prev_ts)` and surviving BOTH
+/// crash-before-checkpoint AND checkpoint+reopen.
+#[test]
+fn s1c_fix_empty_and_no_write_apply_resolved_persists_raft_index() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let ts10;
+    {
+        let s = switch::open_with_disk("empty-raft", false, None, Some(disk.clone())).unwrap();
+        let out10 = s
+            .apply_resolved_with_raft_index(
+                &[Op::Put {
+                    tree: 1,
+                    key: b"k10".to_vec(),
+                    value: b"v10".to_vec(),
+                }],
+                CommitDurability::SyncInline,
+                Some(10),
+            )
+            .unwrap();
+        ts10 = out10.ts;
+        let sw = Switch::new(Arc::clone(&s));
+        let _pin = sw.enter_read_only_snap(None).unwrap();
+        s.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+
+        // Empty ops batch (e.g., leader no-op barrier at Raft index 11).
+        let out11 = s
+            .apply_resolved_with_raft_index(&[], CommitDurability::SyncInline, Some(11))
+            .unwrap();
+        assert!(out11.ts > ts10);
+        assert_eq!(out11.raft_index, Some(11));
+        assert_eq!(s.raft_index_at(ts10), Some(10));
+        assert_eq!(s.latest_raft_index(), Some(11));
+
+        // No-write ops batch (removing non-existent key at Raft index 12).
+        let out12 = s
+            .apply_resolved_with_raft_index(
+                &[Op::Remove {
+                    tree: 1,
+                    key: b"missing".to_vec(),
+                }],
+                CommitDurability::SyncInline,
+                Some(12),
+            )
+            .unwrap();
+        assert!(out12.ts > out11.ts);
+        assert_eq!(s.raft_index_at(ts10), Some(10));
+        assert_eq!(s.raft_index_at(out11.ts), Some(11));
+        assert_eq!(s.latest_raft_index(), Some(12));
+    }
+    // Crash before checkpoint: 0-op redo records recover Raft index 12.
+    let pre_ckpt_disk = clone_sim_disk(&disk, 2);
+    pre_ckpt_disk.power_cut().unwrap();
+    {
+        let reopened =
+            switch::open_with_disk("empty-raft", false, None, Some(pre_ckpt_disk)).unwrap();
+        assert_eq!(reopened.latest_raft_index(), Some(12));
+        // Checkpoint + power cut + reopen also preserves Raft index 12 in Journal.
+        reopened
+            .checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+    }
+    disk.power_cut().unwrap();
+    let s2 = switch::open_with_disk("empty-raft", false, None, Some(disk.clone())).unwrap();
+    assert_eq!(s2.latest_raft_index(), Some(12));
+    s2.checkpoint(CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    drop(s2);
+    disk.power_cut().unwrap();
+    let s3 = switch::open_with_disk("empty-raft", false, None, Some(disk)).unwrap();
+    assert_eq!(s3.latest_raft_index(), Some(12));
+}
+
+/// Regression (`V1 #6`, `V2 P3 #3`, `AC-T1.12.4`):
+/// Uncommitted `observe_causal_sec(1040)` raises `latest_commit_sec()` for future commits without
+/// poisoning `Journal.list_meta.commit_sec` on checkpoint, so `RecoveryCut::CommitSec(1037)` still
+/// succeeds when all committed rows have `commit_sec <= 1036`.
+#[test]
+fn s1c_fix_observe_causal_sec_does_not_poison_checkpoint_meta() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    {
+        let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+        db.set_commit_sec_clock(Arc::new(|| 1036));
+        let mut d = Descender::new();
+        let lane = db.lane();
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, b"k1", b"at-1036").unwrap();
+        db.commit(tx, &mut d, lane, true).unwrap();
+        assert_eq!(db.observe_causal_sec(1040), 1040);
+        assert_eq!(db.checkpoint().unwrap(), 1);
+    }
+    disk.power_cut().unwrap();
+    let recovered = VDatabase::open_recovering_through(
+        disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected".into())),
+        RecoveryCut::CommitSec(1037),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_rows(&recovered, 0).get(b"k1".as_slice()),
+        Some(&b"at-1036".to_vec())
+    );
+}
+
+/// Regression (`V1 #7`, `CLAUDE.md §2`):
+/// `RaftIndexHistory` charges capacity growth to `MemoryBudget` before redo logging, refuses with
+/// typed `MemoryBudget` when exhausted, prunes obsolete entries via `low_watermark()`, and refunds
+/// credit when drained.
+#[test]
+fn s1c_fix_raft_index_history_budgeted_pruned_and_refunded() {
+    let budget = Arc::new(Capped::new(8 * 1024 * 1024));
+    let disk = Arc::new(Simulated::new(0, 1).unwrap());
+    let db = VDatabase::open_in(disk, Room::Shared(budget.clone()), 1, cmp, |_, _| {
+        Err(LimboError::Corrupt("unexpected".into()))
+    })
+    .unwrap();
+    let mut d = Descender::new();
+
+    // Pin a snapshot at ts=1 so historical raft_index entries MUST be retained & charged.
+    let first = db
+        .apply_resolved(
+            &mut d,
+            &[Op::Put {
+                tree: 0,
+                key: b"k".to_vec(),
+                value: b"0".to_vec(),
+            }],
+            CommitDurability::SyncInline,
+            Some(1),
+            || (cmp(), true),
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+        )
+        .unwrap();
+    let snap = db.snapshot().unwrap();
+    let held_before = budget.held();
+    for i in 2..=4096u64 {
+        db.apply_resolved(
+            &mut d,
+            &[Op::Put {
+                tree: 0,
+                key: b"k".to_vec(),
+                value: i.to_le_bytes().to_vec(),
+            }],
+            CommitDurability::SyncInline,
+            Some(i),
+            || (cmp(), true),
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+        )
+        .unwrap();
+    }
+    assert_eq!(db.raft_index_at(first.ts), Some(1));
+    assert_eq!(db.latest_raft_index(), Some(4096));
+    let held_while_pinned = budget.held();
+    assert!(
+        held_while_pinned.saturating_sub(held_before) >= 4096 * 16,
+        "retained RaftIndexHistory entries must be charged to MemoryBudget"
+    );
+
+    // Release snapshot, apply one more commit + collect -> credit must shrink and drop.
+    db.close_snapshot(snap);
+    db.apply_resolved(
+        &mut d,
+        &[Op::Put {
+            tree: 0,
+            key: b"k".to_vec(),
+            value: b"done".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(4097),
+        || (cmp(), true),
+        |_, _| Err(LimboError::Corrupt("unexpected".into())),
+    )
+    .unwrap();
+    let _ = db.collect(&mut d);
+    assert!(
+        budget.held() < held_while_pinned,
+        "pruning drained RaftIndexHistory must refund MemoryBudget credit"
+    );
+    assert_eq!(db.latest_raft_index(), Some(4097));
+    drop(db);
+    assert_eq!(budget.held(), 0, "dropping Database must refund all credit");
+}
+
+/// Regression (`V2 #5`, `AC-T1.12.4`):
+/// Unstamped non-empty checkpoints (`stamp.ts > 0`, `list_meta == None`) must fail closed on
+/// `CommitSec` and `RaftIndex` cuts, and `merge_through` must not truncate kept out-of-order
+/// `FLAG_EPOCH_MEMBER` records in `Replay::ends`.
+#[test]
+fn s1c_fix_unstamped_checkpoint_fails_closed_and_ooo_epoch_ends() {
+    let disk = Arc::new(Simulated::new(0, 1).unwrap());
+    {
+        let db = VDatabase::open(disk.clone(), 64, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+        for i in 1..=5u64 {
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, format!("k{i}").as_bytes(), b"u")
+                .unwrap();
+            db.commit(tx, &mut d, lane, true).unwrap();
+        }
+        assert_eq!(db.checkpoint().unwrap(), 5);
+    }
+    assert!(matches!(
+        VDatabase::open_recovering_through(
+            disk.clone(),
+            Room::Frames(64),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+            RecoveryCut::CommitSec(1),
+            None,
+        ),
+        Err(LimboError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        VDatabase::open_recovering_through(
+            disk,
+            Room::Frames(64),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected".into())),
+            RecoveryCut::RaftIndex(1),
+            None,
+        ),
+        Err(LimboError::InvalidArgument(_))
+    ));
+
+    // Out-of-order [m13, m9, seal14] in one lane file: cut at CommitTs(12) keeps m9 and preserves
+    // `ends[0][1] >= m13.len() + m9.len()`.
+    let put_op = |n: u64| {
+        vec![Op::Put {
+            tree: 0,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+    let m9 = redo::encode_epoch_member(9, &put_op(9)).unwrap();
+    let m13 = redo::encode_epoch_member(13, &put_op(13)).unwrap();
+    let seal14 = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 7,
+                split_ts: 7,
+                below: Tally::default(),
+                above: redo::tally([m9.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+    let ooo_disk = Arc::new(Simulated::new(0, 1).unwrap());
+    let stream = [m13.clone(), m9.clone(), seal14].concat();
+    ooo_disk
+        .write_sync(File::Redo { lane: 0, turn: 1 }, 0, &stream)
+        .unwrap();
+    let replay = redo::merge_through(
+        redo::read(&*ooo_disk).unwrap(),
+        1,
+        7,
+        RecoveryCut::CommitTs(12),
+    )
+    .unwrap();
+    assert_eq!(replay.newest, 9);
+    assert_eq!(replay.records.len(), 1);
+    assert!(replay.ends[0][1] >= u64::try_from(m13.len() + m9.len()).unwrap());
 }

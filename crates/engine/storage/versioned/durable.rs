@@ -61,9 +61,15 @@ use std::time::Instant;
 
 const HEADER_MAGIC: u64 = 0x4144_4548_4f52_5041;
 const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4f52_5041;
+/// Sealed journal magic marking an exact-cut recovery checkpoint whose post-cut redo files have
+/// not yet completed durable truncation + sync (`open_recovering_through`, `safe-to-rerun`).
+const JOURNAL_CUT_PENDING_MAGIC: u64 = 0x434e_524a_4f52_5041;
 /// An optional word after the stamp confirms its checkpoint's pages were flushed first
 /// (AUDIT 7.5). Old headers and stamps that fill the page have no such word.
 const PAGES_FLUSHED: u64 = 1;
+/// Header flag bit (paired with `PAGES_FLUSHED`) indicating an exact-cut recovery checkpoint is
+/// still draining/syncing post-cut redo truncations (`safe-to-rerun`).
+const CUT_PENDING_FLAG: u64 = 2;
 /// The seal's magic, body length and hash are each an encoded u64.
 const SEAL_LEN: usize = size_of::<[u64; 3]>();
 /// A header page holds the seal, the four fixed words in `Stamp::encode`, and one word per root.
@@ -79,21 +85,26 @@ struct Stamp {
     roots: Vec<u64>,
 }
 
-/// The data file's header: its checkpoint, and whether that checkpoint's pages were flushed before
-/// the header was written, so a reopen that finds it needn't write them again (AUDIT 7.5).
+/// The data file's header: its checkpoint, whether that checkpoint's pages were flushed before
+/// the header was written (AUDIT 7.5), and whether an exact-cut recovery redo wipe is still
+/// pending (`safe-to-rerun`).
 struct Header {
     stamp: Stamp,
     pages_flushed: bool,
+    cut_pending: bool,
 }
 
 impl Header {
     fn decode(body: &[u8]) -> Option<Self> {
         let mut at = 0;
         let stamp = Stamp::decode(body, &mut at)?;
-        let pages_flushed = take_u64(body, &mut at) == Some(PAGES_FLUSHED);
+        let flags = take_u64(body, &mut at).unwrap_or(0);
+        let pages_flushed = (flags & PAGES_FLUSHED) != 0;
+        let cut_pending = (flags & CUT_PENDING_FLAG) != 0;
         Some(Self {
             stamp,
             pages_flushed,
+            cut_pending,
         })
     }
 }
@@ -250,7 +261,31 @@ struct Journal {
     list: Vec<Op>,
     list_header_format: Option<HeaderFormat>,
     list_meta: CommitMeta,
+    cut_pending: bool,
     pages: JournalPages,
+}
+
+/// Returns the durable checkpoint timestamp recorded in `File::Data` / `File::Journal*` on `disk`
+/// (or `0` when no checkpoint journal exists yet). Used by [`super::redo::read_committed_records`]
+/// so raw-disk seal validation starts from the true durable checkpoint floor rather than `after_ts`.
+pub(super) fn durable_checkpoint_ts(disk: &dyn Disk) -> Result<u64> {
+    let mut first = vec![0u8; PAGE_SIZE];
+    let n = disk.read_at(File::Data, 0, &mut first)?;
+    let header = first
+        .get(..n)
+        .and_then(|h| unseal(HEADER_MAGIC, h))
+        .and_then(Header::decode);
+    let mut newest: Option<Stamp> = None;
+    for file in [File::Journal, File::JournalNext] {
+        let Some(j) = Journal::read(disk, file)? else {
+            continue;
+        };
+        let current = header.as_ref().is_none_or(|h| j.stamp.seq >= h.stamp.seq);
+        if current && newest.as_ref().is_none_or(|o| j.stamp.seq > o.seq) {
+            newest = Some(j.stamp);
+        }
+    }
+    Ok(newest.map_or(0, |s| s.ts))
 }
 
 /// `len` bytes of `file` at `offset`; None if the file ends first.
@@ -280,6 +315,18 @@ impl Journal {
         list: &[Op],
         v2_headers: bool,
         meta: CommitMeta,
+        copy: impl FnOnce(&mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()>,
+    ) -> Result<JournalPages> {
+        Self::write_with_cut_pending(disk, stamp, list, v2_headers, meta, false, copy)
+    }
+
+    fn write_with_cut_pending(
+        disk: &dyn Disk,
+        stamp: &Stamp,
+        list: &[Op],
+        v2_headers: bool,
+        meta: CommitMeta,
+        cut_pending: bool,
         copy: impl FnOnce(&mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<JournalPages> {
         use std::hash::Hasher;
@@ -342,8 +389,13 @@ impl Journal {
         let len = end
             .checked_sub(SEAL_BYTES)
             .ok_or(LimboError::IntegerOverflow)?;
+        let magic = if cut_pending {
+            JOURNAL_CUT_PENDING_MAGIC
+        } else {
+            JOURNAL_MAGIC
+        };
         let mut seal = Vec::with_capacity(24);
-        for word in [JOURNAL_MAGIC, len, hash.finish()] {
+        for word in [magic, len, hash.finish()] {
             seal.extend_from_slice(&word.to_le_bytes());
         }
         disk.write_at(file, 0, &seal)?;
@@ -363,7 +415,12 @@ impl Journal {
         let magic = take_u64(&seal, &mut at);
         let len = take_u64(&seal, &mut at);
         let sum = take_u64(&seal, &mut at);
-        let (Some(JOURNAL_MAGIC), Some(len), Some(sum)) = (magic, len, sum) else {
+        let cut_pending = match magic {
+            Some(JOURNAL_MAGIC) => false,
+            Some(JOURNAL_CUT_PENDING_MAGIC) => true,
+            _ => return Ok(None),
+        };
+        let (Some(len), Some(sum)) = (len, sum) else {
             return Ok(None);
         };
         if SEAL_BYTES.checked_add(len).is_none_or(|end| end > size) {
@@ -446,6 +503,7 @@ impl Journal {
             list,
             list_header_format,
             list_meta,
+            cut_pending,
             pages: JournalPages {
                 file,
                 at: pages_at,
@@ -459,13 +517,14 @@ impl Journal {
     /// The pages are flushed before the header is written, so a header found on reopen says its
     /// pages are in the file (AUDIT 7.5).
     fn apply(disk: &dyn Disk, stamp: &Stamp, pages: &JournalPages) -> Result<()> {
-        Self::apply_paced(disk, stamp, pages, None)
+        Self::apply_paced(disk, stamp, pages, false, None)
     }
 
     fn apply_paced(
         disk: &dyn Disk,
         stamp: &Stamp,
         pages: &JournalPages,
+        cut_pending: bool,
         pace_hook: Option<&RecoveryPaceHook>,
     ) -> Result<()> {
         let entry_len = to_u64(ENTRY_BYTES)?;
@@ -553,7 +612,7 @@ impl Journal {
         if stamp.roots.len() > HEADER_ROOT_SLOTS {
             return Ok(());
         }
-        Database::write_header(disk, stamp)?;
+        Database::write_header_with_flags(disk, stamp, cut_pending)?;
         disk.sync(File::Data)
     }
 }
@@ -2012,38 +2071,181 @@ impl Drop for RetiredGenCleanup {
 /// (`T-T1.12.C8`).
 pub type RecoveryPaceHook = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// Exact MVCC-versioned `(ts -> raft_index)` history so [`Database::export_consistent_base`]
-/// reports the exact `snap_raft_index` matching its pinned `snap_ts` even under concurrent
-/// [`Database::apply_resolved`] commits, while keeping standalone databases lock-free (`has_any`).
-struct RaftIndexHistory {
+struct RaftIndexInner {
+    latest: Option<(Ts, u64)>,
+    older: VecDeque<(Ts, u64)>,
+    charged: u64,
+    pinned_for_commit: usize,
+}
+
+/// RAII reservation keeping pre-charged [`RaftIndexHistory`] capacity live across redo logging
+/// so post-redo publication is infallible and refunds surplus credit on drop (`CLAUDE.md §2`).
+pub(super) struct RaftIndexReserveGuard<'a> {
+    history: &'a RaftIndexHistory,
+    clock: &'a Clock,
+}
+
+impl Drop for RaftIndexReserveGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.history.inner.lock();
+        inner.pinned_for_commit = inner.pinned_for_commit.saturating_sub(1);
+        RaftIndexHistory::shrink_if_empty(&mut inner, self.clock.budget());
+    }
+}
+
+/// Exact budget-charged MVCC-versioned `(ts -> raft_index)` history so
+/// [`Database::export_consistent_base`] reports the exact `snap_raft_index` matching its pinned
+/// `snap_ts` even under concurrent [`Database::apply_resolved`] commits, while keeping standalone
+/// databases lock-free (`has_any`) and pruning obsolete entries via `clock.low_watermark()`
+/// (`CLAUDE.md §2`).
+pub(crate) struct RaftIndexHistory {
     has_any: AtomicBool,
-    versions: Mutex<Vec<(Ts, u64)>>,
+    inner: Mutex<RaftIndexInner>,
 }
 
 impl RaftIndexHistory {
     fn new(initial: Option<(Ts, u64)>) -> Self {
-        match initial {
-            Some(pair) => Self {
-                has_any: AtomicBool::new(true),
-                versions: Mutex::new(vec![pair]),
-            },
-            None => Self {
-                has_any: AtomicBool::new(false),
-                versions: Mutex::new(Vec::new()),
-            },
+        Self {
+            has_any: AtomicBool::new(initial.is_some()),
+            inner: Mutex::new(RaftIndexInner {
+                latest: initial,
+                older: VecDeque::new(),
+                charged: 0,
+                pinned_for_commit: 0,
+            }),
         }
     }
 
-    fn record(&self, ts: Ts, raft_index: u64) {
-        let mut versions = self.versions.lock();
-        if let Some(last) = versions.last_mut() {
-            if last.0 == ts {
-                last.1 = raft_index;
-                self.has_any.store(true, Ordering::Release);
-                return;
+    fn capacity_bytes(cap: usize) -> Result<u64> {
+        let bytes = cap
+            .checked_mul(size_of::<(Ts, u64)>())
+            .ok_or(LimboError::IntegerOverflow)?;
+        u64::try_from(bytes).map_err(|_| LimboError::IntegerOverflow)
+    }
+
+    fn prune_entries(older: &mut VecDeque<(Ts, u64)>, latest_ts: Ts, lwm: Ts) {
+        while older.front().is_some() {
+            let next_ts = older.get(1).map_or(latest_ts, |&(ts, _)| ts);
+            if next_ts <= lwm {
+                let _ = older.pop_front();
+            } else {
+                break;
             }
         }
-        versions.push((ts, raft_index));
+    }
+
+    fn shrink_if_empty(inner: &mut RaftIndexInner, budget: &Budget) {
+        if inner.pinned_for_commit == 0 && inner.older.is_empty() && inner.older.capacity() > 0 {
+            inner.older.shrink_to_fit();
+            let actual = Self::capacity_bytes(inner.older.capacity()).unwrap_or(0);
+            if inner.charged > actual {
+                let surplus = inner.charged.saturating_sub(actual);
+                budget.credit_budget().give(surplus);
+                inner.charged = actual;
+            }
+        }
+    }
+
+    /// Reserves space for one historical `(ts, raft_index)` entry (charging `clock.budget()`)
+    /// BEFORE redo logging so [`Self::record_reserved`] post-redo is infallible.
+    pub(super) fn prepare_push<'a>(
+        &'a self,
+        clock: &'a Clock,
+    ) -> Result<RaftIndexReserveGuard<'a>> {
+        let lwm = clock.low_watermark();
+        clock.advance_gc_floor(lwm);
+        let lwm = clock.low_watermark().min(lwm);
+        let budget = clock.budget();
+        let mut inner = self.inner.lock();
+        if let Some((latest_ts, _)) = inner.latest {
+            Self::prune_entries(&mut inner.older, latest_ts, lwm);
+        }
+        let needed = inner
+            .older
+            .len()
+            .checked_add(inner.pinned_for_commit)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(LimboError::IntegerOverflow)?;
+        if inner.older.capacity() < needed {
+            let target_cap = inner
+                .older
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(needed)
+                .max(needed);
+            let want = Self::capacity_bytes(target_cap)?;
+            let delta = want.saturating_sub(inner.charged);
+            if delta > 0 {
+                budget.credit_budget().take("raft index history", delta)?;
+            }
+            let additional = needed.saturating_sub(inner.older.len());
+            if inner.older.try_reserve(additional).is_err() {
+                if delta > 0 {
+                    budget.credit_budget().give(delta);
+                }
+                return Err(LimboError::OutOfMemory);
+            }
+            let actual = Self::capacity_bytes(inner.older.capacity())?;
+            let now_charged = inner.charged.saturating_add(delta);
+            if actual > now_charged {
+                let extra = actual.saturating_sub(now_charged);
+                if let Err(err) = budget.credit_budget().take("raft index history", extra) {
+                    inner.charged = now_charged;
+                    return Err(err);
+                }
+                inner.charged = actual;
+            } else {
+                let surplus = now_charged.saturating_sub(actual);
+                if surplus > 0 {
+                    budget.credit_budget().give(surplus);
+                }
+                inner.charged = actual;
+            }
+        }
+        inner.pinned_for_commit = inner.pinned_for_commit.saturating_add(1);
+        Ok(RaftIndexReserveGuard {
+            history: self,
+            clock,
+        })
+    }
+
+    /// Infallible post-redo publication of `(ts, raft_index)` using capacity reserved by
+    /// [`Self::prepare_push`], pruning superseded entries no open snapshot can observe.
+    pub(super) fn record_reserved(&self, ts: Ts, raft_index: u64, clock: &Clock) {
+        let lwm = clock.low_watermark();
+        clock.advance_gc_floor(lwm);
+        let lwm = clock.low_watermark().min(lwm);
+        let mut inner = self.inner.lock();
+        match inner.latest {
+            None => {
+                inner.latest = Some((ts, raft_index));
+            }
+            Some((prev_ts, _)) if ts == prev_ts => {
+                inner.latest = Some((ts, raft_index));
+            }
+            Some((prev_ts, prev_idx)) if ts > prev_ts => {
+                if ts > lwm {
+                    inner.older.push_back((prev_ts, prev_idx));
+                }
+                inner.latest = Some((ts, raft_index));
+                Self::prune_entries(&mut inner.older, ts, lwm);
+            }
+            Some((prev_ts, _)) => {
+                if prev_ts > lwm {
+                    let pos = inner.older.partition_point(|&(t, _)| t < ts);
+                    if let Some(slot) = inner.older.get_mut(pos) {
+                        if slot.0 == ts {
+                            slot.1 = raft_index;
+                        } else {
+                            inner.older.insert(pos, (ts, raft_index));
+                        }
+                    } else {
+                        inner.older.push_back((ts, raft_index));
+                    }
+                    Self::prune_entries(&mut inner.older, prev_ts, lwm);
+                }
+            }
+        }
         self.has_any.store(true, Ordering::Release);
     }
 
@@ -2051,29 +2253,43 @@ impl RaftIndexHistory {
         if !self.has_any.load(Ordering::Acquire) {
             return None;
         }
-        let versions = self.versions.lock();
-        let pos = versions.partition_point(|&(ts, _)| ts <= read_ts);
+        let inner = self.inner.lock();
+        if let Some((latest_ts, latest_idx)) = inner.latest {
+            if read_ts >= latest_ts {
+                return Some(latest_idx);
+            }
+        }
+        let pos = inner.older.partition_point(|&(ts, _)| ts <= read_ts);
         if pos == 0 {
             return None;
         }
-        versions.get(pos.saturating_sub(1)).map(|&(_, idx)| idx)
+        inner.older.get(pos.saturating_sub(1)).map(|&(_, idx)| idx)
     }
 
     fn latest(&self) -> Option<u64> {
         if !self.has_any.load(Ordering::Acquire) {
             return None;
         }
-        self.versions.lock().last().map(|&(_, idx)| idx)
+        self.inner.lock().latest.map(|(_, idx)| idx)
     }
 
-    fn prune_with_lwm(&self, lwm: Ts) {
+    fn prune_with_lwm(&self, lwm: Ts, budget: &Budget) {
         if !self.has_any.load(Ordering::Acquire) {
             return;
         }
-        let mut versions = self.versions.lock();
-        let pos = versions.partition_point(|&(ts, _)| ts <= lwm);
-        if pos > 1 {
-            versions.drain(..pos.saturating_sub(1));
+        let mut inner = self.inner.lock();
+        if let Some((latest_ts, _)) = inner.latest {
+            Self::prune_entries(&mut inner.older, latest_ts, lwm);
+        }
+        Self::shrink_if_empty(&mut inner, budget);
+    }
+
+    fn release_budget(&self, budget: &Budget) {
+        let mut inner = self.inner.lock();
+        inner.older = VecDeque::new();
+        let freed = std::mem::take(&mut inner.charged);
+        if freed > 0 {
+            budget.credit_budget().give(freed);
         }
     }
 }
@@ -2152,7 +2368,7 @@ pub struct Database {
     /// lane 0 always receives strictly ascending seal timestamps (`T-T1.3.1`).
     seal_flush_lock: Mutex<()>,
     /// MVCC-versioned `(ts -> raft_index)` history populated by replicated [`Database::apply_resolved`].
-    raft_index: RaftIndexHistory,
+    raft_index: Arc<RaftIndexHistory>,
     /// Deferred generation directory cleanup armed when superseded by `Storage::install_snapshot`.
     /// MUST remain the LAST field of `Database`: Rust drops fields in declaration order, so `disk`,
     /// `v`, `redo`, `bg_checkpoint`, and `durable_flusher` close every OS file handle before
@@ -2176,6 +2392,7 @@ impl Drop for Database {
         self.stop_durable_flusher();
         self.stop_background_checkpoint();
         self.header.release_budget(self.v.clock.budget());
+        self.raft_index.release_budget(self.v.clock.budget());
         self.advance_hub
             .notify(self.v.clock.durable_published(), None, true);
     }
@@ -2910,7 +3127,8 @@ impl Database {
                 "no complete checkpoint journal at or after the data file's header",
             ));
         };
-        // Reject cuts that strictly precede the durable checkpoint already folded into File::Data.
+        // Reject cuts that strictly precede the durable checkpoint already folded into File::Data,
+        // and fail closed when a non-empty checkpoint lacks metadata for CommitSec / RaftIndex.
         match cut {
             RecoveryCut::All => {}
             RecoveryCut::CommitTs(cut_ts) if cut_ts < journal.stamp.ts => {
@@ -2919,31 +3137,55 @@ impl Database {
                     journal.stamp.ts
                 )));
             }
-            RecoveryCut::CommitSec(target_sec)
-                if journal
-                    .list_meta
-                    .commit_sec
-                    .is_some_and(|ckpt_sec| ckpt_sec > target_sec) =>
-            {
-                return Err(LimboError::InvalidArgument(format!(
-                    "versioned storage: recovery cut commit_sec {target_sec} precedes checkpoint \
-                     commit_sec {:?}",
-                    journal.list_meta.commit_sec
-                )));
+            RecoveryCut::CommitSec(target_sec) => {
+                if journal.stamp.ts > 0 {
+                    let Some(ckpt_sec) = journal.list_meta.commit_sec else {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: checkpoint ts {} lacks commit_sec metadata for \
+                             CommitSec({target_sec}) cut",
+                            journal.stamp.ts
+                        )));
+                    };
+                    if ckpt_sec > target_sec {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: recovery cut commit_sec {target_sec} precedes \
+                             checkpoint commit_sec {ckpt_sec}"
+                        )));
+                    }
+                } else if let Some(ckpt_sec) = journal.list_meta.commit_sec {
+                    if ckpt_sec > target_sec {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: recovery cut commit_sec {target_sec} precedes \
+                             checkpoint commit_sec {ckpt_sec}"
+                        )));
+                    }
+                }
             }
-            RecoveryCut::RaftIndex(target_idx)
-                if journal
-                    .list_meta
-                    .raft_index
-                    .is_some_and(|ckpt_idx| ckpt_idx > target_idx) =>
-            {
-                return Err(LimboError::InvalidArgument(format!(
-                    "versioned storage: recovery cut raft_index {target_idx} precedes checkpoint \
-                     raft_index {:?}",
-                    journal.list_meta.raft_index
-                )));
+            RecoveryCut::RaftIndex(target_idx) => {
+                if journal.stamp.ts > 0 {
+                    let Some(ckpt_idx) = journal.list_meta.raft_index else {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: checkpoint ts {} lacks raft_index metadata for \
+                             RaftIndex({target_idx}) cut",
+                            journal.stamp.ts
+                        )));
+                    };
+                    if ckpt_idx > target_idx {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: recovery cut raft_index {target_idx} precedes \
+                             checkpoint raft_index {ckpt_idx}"
+                        )));
+                    }
+                } else if let Some(ckpt_idx) = journal.list_meta.raft_index {
+                    if ckpt_idx > target_idx {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "versioned storage: recovery cut raft_index {target_idx} precedes \
+                             checkpoint raft_index {ckpt_idx}"
+                        )));
+                    }
+                }
             }
-            RecoveryCut::CommitTs(_) | RecoveryCut::CommitSec(_) | RecoveryCut::RaftIndex(_) => {}
+            RecoveryCut::CommitTs(_) => {}
         }
         // A previous process can leave a complete seal in the OS cache before its journal
         // sync. Older recovery could even have written the matching data header in that state.
@@ -2955,21 +3197,79 @@ impl Database {
             .as_ref()
             .is_some_and(|h| h.pages_flushed && h.stamp == journal.stamp);
         if !finished {
-            Journal::apply_paced(&*disk, &journal.stamp, &journal.pages, pace_hook.as_ref())?;
+            Journal::apply_paced(
+                &*disk,
+                &journal.stamp,
+                &journal.pages,
+                journal.cut_pending,
+                pace_hook.as_ref(),
+            )?;
         }
+        let cut_pending = if finished {
+            header.as_ref().is_some_and(|h| h.cut_pending)
+        } else {
+            journal.cut_pending
+        };
         let Journal {
-            stamp,
+            mut stamp,
             list,
             list_header_format,
             list_meta,
             ..
         } = journal;
-        // Validate complete multi-lane epoch seals BEFORE selecting the logical cut.
-        let replay = redo::merge_through(redo::read(&*disk)?, disk.lanes(), stamp.ts, cut)?;
-        let needs_cut_checkpoint = !matches!(cut, RecoveryCut::All) && replay.cut_trimmed;
-        if !needs_cut_checkpoint {
-            redo::trim(&*disk, &replay.ends)?;
-        }
+        let (replay, needs_cut_checkpoint) = if cut_pending {
+            // A prior exact-cut recovery durably persisted `[..=stamp.ts]` with `cut_pending`
+            // before crashing prior to wiping all post-cut redo files. Never replay stale redo
+            // records: finish Step 2 (wipe + sync every redo lane/turn) and Step 3 (persist a
+            // clean `cut_pending = false` journal & header) idempotently (`safe-to-rerun`).
+            Self::wipe_and_sync_all_redo(&*disk)?;
+            let clean_seq = stamp
+                .seq
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            let clean_stamp = Stamp {
+                seq: clean_seq,
+                ts: stamp.ts,
+                allocated: stamp.allocated,
+                roots: stamp.roots.clone(),
+            };
+            let v2_headers = list_header_format == Some(HeaderFormat::V2);
+            let _ = Journal::write_with_cut_pending(
+                &*disk,
+                &clean_stamp,
+                &list,
+                v2_headers,
+                list_meta,
+                false,
+                |_| Ok(()),
+            )?;
+            Self::write_header_with_flags(&*disk, &clean_stamp, false)?;
+            disk.sync(File::Data)?;
+            stamp = clean_stamp;
+            (
+                redo::Replay {
+                    records: Vec::new(),
+                    newest: stamp.ts,
+                    durable_newest: stamp.ts,
+                    ends: vec![[0u64; 2]; disk.lanes()],
+                    header_format: None,
+                    metas: Vec::new(),
+                    record_bytes: Vec::new(),
+                    cut_trimmed: false,
+                    max_commit_sec: 0,
+                    last_raft_index: None,
+                },
+                false,
+            )
+        } else {
+            // Validate complete multi-lane epoch seals BEFORE selecting the logical cut.
+            let replay = redo::merge_through(redo::read(&*disk)?, disk.lanes(), stamp.ts, cut)?;
+            let needs_cut_checkpoint = !matches!(cut, RecoveryCut::All) && replay.cut_trimmed;
+            if !needs_cut_checkpoint {
+                redo::trim(&*disk, &replay.ends)?;
+            }
+            (replay, needs_cut_checkpoint)
+        };
         // Pages are read in as they are asked for, evicted past the frames (G7 step 4).
         let pool = Pool::backed_in(room, disk.clone(), stamp.allocated)?;
         if stamp.roots.len() <= trees {
@@ -3057,14 +3357,7 @@ impl Database {
         // and [`Redo::new`] counts what each holds, for the next checkpoints to cut
         // ([`Redo::switch`]).
         let turn = usize::from(!stamp.seq.is_multiple_of(2));
-        let redo_ends = if needs_cut_checkpoint && replay.records.is_empty() {
-            let zero_ends = vec![[0u64; 2]; disk.lanes()];
-            redo::trim(&*disk, &zero_ends)?;
-            zero_ends
-        } else {
-            replay.ends
-        };
-        let redo = Arc::new(Redo::new(redo_ends, turn, stamp.ts, replay.newest)?);
+        let redo = Arc::new(Redo::new(replay.ends, turn, stamp.ts, replay.newest)?);
         redo.bound_logged_lag(checkpoint_threshold(data_bytes(stamp.allocated)?));
         let recovered_commit_sec = list_meta.commit_sec.unwrap_or(0).max(replay.max_commit_sec);
         redo.seed_commit_sec(recovered_commit_sec);
@@ -3105,27 +3398,133 @@ impl Database {
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(replay.newest)),
             seal_flush_lock: Mutex::new(()),
-            raft_index: RaftIndexHistory::new(initial_raft),
+            raft_index: Arc::new(RaftIndexHistory::new(initial_raft)),
             retired_cleanup: Mutex::new(None),
         };
-        if needs_cut_checkpoint && !replay.records.is_empty() {
-            // Persist the cut prefix durably in File::Data BEFORE wiping post-cut redo segments so
-            // cutting inside a sealed parallel epoch (e.g. 9, 12, 13 / seal 14 at cut 12) never
-            // drops kept epoch members or resurrects trimmed records across crash-reopen.
-            let _ = db.checkpoint()?;
-            db.redo.cut(&*db.disk, 0, replay.newest)?;
-            db.redo.cut(&*db.disk, 1, replay.newest)?;
-            for lane in 0..db.disk.lanes() {
-                for turn in 0..2 {
-                    let file = File::Redo { lane, turn };
-                    if db.disk.len(file)? > 0 {
-                        db.disk.truncate(file, 0)?;
-                    }
-                    db.disk.sync(file)?;
-                }
-            }
+        if needs_cut_checkpoint {
+            // Crash-safe 3-step exact-cut persistence (`safe-to-rerun`):
+            // 1. Durably checkpoint `[..=replay.newest]` with `cut_pending = true` in both
+            //    `Journal` and `File::Data` header (even if `replay.records` is empty).
+            // 2. Truncate AND sync EVERY redo lane/turn to 0 bytes.
+            // 3. Persist a clean `cut_pending = false` journal & header so normal reopens resume.
+            db.finish_recovery_cut_checkpoint(replay.newest)?;
         }
         Ok(db)
+    }
+
+    fn wipe_and_sync_all_redo(disk: &dyn Disk) -> Result<()> {
+        for lane in 0..disk.lanes() {
+            for turn in 0..2 {
+                let file = File::Redo { lane, turn };
+                if disk.len(file)? > 0 {
+                    disk.truncate(file, 0)?;
+                }
+                disk.sync(file)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_recovery_cut_checkpoint(&self, cut_ts: Ts) -> Result<()> {
+        self.redo.usable()?;
+        if self.v.root_slots() > HEADER_ROOT_SLOTS {
+            return Err(LimboError::TooBig);
+        }
+        let mut last = self.last.lock();
+        let cut_seq = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        // Step 1: persist cut checkpoint durably with `cut_pending = true` in both Journal and
+        // File::Data header (never skipped as Clean even when `cut_ts == settled_ts`).
+        let (stamp, list, v2_headers, list_meta, epoch, catalog, header_ep) = {
+            let _alone = self.gate.write();
+            let (roots, catalog) = self.v.roots_with_epoch();
+            let mut list = self.v.corrections(cut_ts)?;
+            {
+                let mut orders = self.orders.lock();
+                orders.retain(|&t, _| !self.v.tree_retired(t));
+                list.extend(orders.iter().filter_map(|(&tree, order)| {
+                    let live = usize::try_from(tree)
+                        .ok()
+                        .and_then(|idx| roots.get(idx))
+                        .is_some_and(|&r| r != 0);
+                    live.then(|| Op::Ordered {
+                        tree,
+                        order: order.clone(),
+                    })
+                }));
+            }
+            let header = self.header.latest();
+            let authority = self.header_authority();
+            let v2_headers = authority == HeaderAuthority::V2Complete;
+            if authority != HeaderAuthority::Absent || header != HeaderMetadata::default() {
+                list.push(Op::Header(header));
+            }
+            let ckpt_sec = self.redo.committed_commit_sec();
+            let list_meta = CommitMeta {
+                commit_sec: if ckpt_sec > 0 { Some(ckpt_sec) } else { None },
+                raft_index: self.raft_index_at(cut_ts),
+            };
+            let stamp = Stamp {
+                seq: cut_seq,
+                ts: cut_ts,
+                allocated: self.v.pool.allocated(),
+                roots,
+            };
+            let epoch = self.v.pool.begin_copy()?;
+            let header_ep = self.header_epoch.load(Ordering::Acquire);
+            (
+                stamp, list, v2_headers, list_meta, epoch, catalog, header_ep,
+            )
+        };
+        let pages = Journal::write_with_cut_pending(
+            &*self.disk,
+            &stamp,
+            &list,
+            v2_headers,
+            list_meta,
+            true,
+            |each| self.v.pool.copy_owed(epoch, stamp.allocated, each),
+        )?;
+        Journal::apply_paced(&*self.disk, &stamp, &pages, true, None)?;
+        self.v
+            .clock
+            .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
+        self.v.pool.settle(epoch, stamp.allocated)?;
+        let checkpointed = data_bytes(stamp.allocated)?;
+        self.checkpointed.store(checkpointed, Ordering::Release);
+        self.redo
+            .bound_logged_lag(checkpoint_threshold(checkpointed));
+        self.settled_catalog.store(catalog, Ordering::Release);
+        self.settled_header_epoch
+            .store(header_ep, Ordering::Release);
+        self.settled_ts.store(stamp.ts, Ordering::Release);
+        *last = cut_seq;
+
+        // Step 2: durably truncate and sync EVERY redo lane/turn to 0 bytes.
+        Self::wipe_and_sync_all_redo(&*self.disk)?;
+
+        // Step 3: clear `cut_pending = false` durably in a fresh alternating 0-page Journal and
+        // `File::Data` header so subsequent commits and reopens proceed normally.
+        let clean_seq = cut_seq.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let clean_stamp = Stamp {
+            seq: clean_seq,
+            ..stamp
+        };
+        let _ = Journal::write_with_cut_pending(
+            &*self.disk,
+            &clean_stamp,
+            &list,
+            v2_headers,
+            list_meta,
+            false,
+            |_| Ok(()),
+        )?;
+        Self::write_header_with_flags(&*self.disk, &clean_stamp, false)?;
+        self.disk.sync(File::Data)?;
+        *last = clean_seq;
+        let next_turn = usize::from(!clean_seq.is_multiple_of(2));
+        self.redo.reset_after_cut_wipe(next_turn, cut_ts);
+        self.advance_durable_and_wake(cut_ts);
+        Ok(())
     }
 
     /// Makes `changes` directly, with no versions (recovery): the row changes between two trees
@@ -3361,7 +3760,7 @@ impl Database {
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(0)),
             seal_flush_lock: Mutex::new(()),
-            raft_index: RaftIndexHistory::new(None),
+            raft_index: Arc::new(RaftIndexHistory::new(None)),
             retired_cleanup: Mutex::new(None),
         })
     }
@@ -3496,9 +3895,18 @@ impl Database {
     }
 
     fn write_header(disk: &dyn Disk, stamp: &Stamp) -> Result<()> {
+        Self::write_header_with_flags(disk, stamp, false)
+    }
+
+    fn write_header_with_flags(disk: &dyn Disk, stamp: &Stamp, cut_pending: bool) -> Result<()> {
         let mut body = Vec::new();
         stamp.encode(&mut body)?;
-        let marker = PAGES_FLUSHED.to_le_bytes();
+        let flags = if cut_pending {
+            PAGES_FLUSHED | CUT_PENDING_FLAG
+        } else {
+            PAGES_FLUSHED
+        };
+        let marker = flags.to_le_bytes();
         // Preserve every root slot in the legacy page. A full page replays its journal on open.
         if body
             .len()
@@ -4868,12 +5276,22 @@ impl Database {
         let mut committed_header: Option<HeaderMetadata> = None;
         let mut dropped_trees_after_commit: SmallVec<[u64; 4]> = SmallVec::new();
 
+        let _raft_reserve = match opts.raft_index {
+            Some(_) => match self.raft_index.prepare_push(&self.v.clock) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    let _ = self.v.abort_in_place(txn, d, ScratchRecycle::Drop);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
         let ts = {
             let _gate_exclusive = txn_has_ddl.then(|| self.gate.write());
             let _gate_shared = (!txn_has_ddl).then(|| self.gate.read());
             // Escrow deltas settle under the publish lock ([`Versioned::escrow_add`]).
             let fast_eligible = with.is_none()
-                && opts.raft_index.is_none()
                 && !txn.holds_escrow()
                 && !txn.has_staged_fresh_trees()
                 && !txn_has_header
@@ -4895,9 +5313,15 @@ impl Database {
                         recycle: opts.recycle,
                         defer_visible,
                         fixed_lane: opts.fixed_lane,
+                        raft_index: opts.raft_index,
                     },
                     scratch_out,
                     &self.redo,
+                    if opts.raft_index.is_some() {
+                        Some(&self.raft_index)
+                    } else {
+                        None
+                    },
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
                         self.lz4_scratch.prepare_frame_fast(
@@ -5269,7 +5693,7 @@ impl Database {
                     }
                     self.redo.push_framed(ready)?;
                     if let Some(raft_idx) = opts.raft_index {
-                        self.raft_index.record(ts, raft_idx);
+                        self.raft_index.record_reserved(ts, raft_idx, &self.v.clock);
                     }
                     if txn_has_ddl {
                         self.v
@@ -5637,7 +6061,7 @@ impl Database {
             self.redo.logged() >= threshold
         } else {
             self.redo.reclaimable_logged() >= threshold
-                || (self.v.pool.has_unsettled() && self.redo.logged() >= threshold)
+                || self.redo.logged_since_settled() >= threshold
         }
     }
 
@@ -5654,13 +6078,13 @@ impl Database {
     /// making nothing more durable until it is reopened, as [`Database::checkpoint`]'s does.
     fn checkpoint_when_due(&self) {
         let threshold = self.checkpoint_threshold();
-        let logged_fast = self.redo.logged_fast();
-        if logged_fast < threshold {
-            return;
-        }
-        if let Some(bg) = self.bg_checkpoint.get() {
-            bg.wake();
-            if self.redo.active_redo_pins() == 0 {
+        if self.redo.active_redo_pins() == 0 {
+            let logged_fast = self.redo.logged_fast();
+            if logged_fast < threshold {
+                return;
+            }
+            if let Some(bg) = self.bg_checkpoint.get() {
+                bg.wake();
                 let live_data = self
                     .v
                     .pool
@@ -5685,12 +6109,24 @@ impl Database {
                             && self.redo.usable().is_ok()
                     });
                 }
+                return;
             }
-            return;
-        }
-        let logged = self.redo.logged();
-        if logged < threshold {
-            return;
+            if self.redo.logged() < threshold {
+                return;
+            }
+        } else {
+            if self.redo.logged_since_settled_fast() < threshold
+                && self.redo.reclaimable_logged() < threshold
+            {
+                return;
+            }
+            if let Some(bg) = self.bg_checkpoint.get() {
+                bg.wake();
+                return;
+            }
+            if !self.is_checkpoint_due() {
+                return;
+            }
         }
         let Some(mut last) = self.last.try_lock() else {
             return;
@@ -6035,7 +6471,7 @@ impl Database {
         self.v.clock.advance_gc_floor(lwm);
         let lwm = self.v.clock.low_watermark().min(lwm);
         self.header.prune_with_lwm(lwm, self.v.clock.budget());
-        self.raft_index.prune_with_lwm(lwm);
+        self.raft_index.prune_with_lwm(lwm, self.v.clock.budget());
         Ok(collected)
     }
 
@@ -6264,6 +6700,7 @@ impl Database {
     fn reserve_seal(&self) -> Result<(Ts, Option<(Ts, Ts)>)> {
         self.v.clock.seal_for_durable_flush(|seal_ts| {
             let _ = self.redo.flip_epoch_parity(seal_ts);
+            self.redo.refresh_parallel_epoch_sec_wall_exclusive();
         })
     }
 
@@ -6341,14 +6778,11 @@ impl Database {
         let mut dropped_trees: SmallVec<[u64; 4]> = SmallVec::new();
         let mut schema_or_header_changed = false;
 
-        if ops.is_empty() {
+        if ops.is_empty() && raft_index.is_none() {
             let ts = self.v.clock.published();
-            if let Some(idx) = raft_index {
-                self.raft_index.record(ts, idx);
-            }
             return Ok(ApplyResolvedOutcome {
                 ts,
-                raft_index,
+                raft_index: None,
                 schema_or_header_changed: false,
                 affected_trees,
                 applied_orders,
@@ -6521,18 +6955,15 @@ impl Database {
             return Err(err);
         }
 
-        if !txn.wrote() {
+        if !txn.wrote() && raft_index.is_none() {
             let _ = self.end_unwritten_durable_if(
                 txn,
                 matches!(durability, CommitDurability::GroupFlusher),
             )?;
             let ts = self.v.clock.published();
-            if let Some(idx) = raft_index {
-                self.raft_index.record(ts, idx);
-            }
             return Ok(ApplyResolvedOutcome {
                 ts,
-                raft_index,
+                raft_index: None,
                 schema_or_header_changed,
                 affected_trees,
                 applied_orders,
@@ -6603,10 +7034,18 @@ impl Database {
         self.redo.set_commit_sec_clock(clock);
     }
 
-    /// Raises the standalone causal `commit_sec` floor lock-free to at least `sec`, enabling
-    /// `commit_sec` stamping in subsequent redo record headers (`S1c`).
+    /// Raises the standalone causal `commit_sec` floor to at least `sec`, enabling `commit_sec`
+    /// stamping in subsequent redo record headers (`S1c`). If `sec` exceeds the active parallel
+    /// epoch second, acquires `publish_gate.write()` to seal any in-flight parallel epoch before
+    /// advancing `parallel_epoch_sec` so subsequent commits satisfy `ts_a < ts_b => sec_a <= sec_b`.
     pub fn observe_causal_sec(&self, sec: u64) -> u64 {
-        self.redo.observe_causal_sec(sec)
+        let res = self.redo.observe_causal_sec_floor(sec);
+        if res > self.redo.parallel_epoch_sec() {
+            self.v.clock.at_publish(|_| {
+                self.redo.advance_parallel_epoch_sec_exclusive(res);
+            });
+        }
+        res
     }
 
     /// Current standalone causal `commit_sec` floor (`0` if none recorded yet).
@@ -6630,13 +7069,8 @@ impl Database {
         self.raft_index.at(ts)
     }
 
-    /// Seeds `(ts, raft_index)` after installing a snapshot carrying an `AppliedReadPoint`.
-    pub(crate) fn seed_raft_index(&self, ts: Ts, raft_index: u64) {
-        self.raft_index.record(ts, raft_index);
-    }
-
-    /// Pins the redo log floor lock-free at `floor_ts` so checkpoints (`Redo::cut`) never delete
-    /// or truncate redo turns holding commits with `ts >= floor_ts` (`S1c`, `no-shared-writes`).
+    /// Pins the redo log floor at `floor_ts` so checkpoints (`Redo::cut`) never delete or truncate
+    /// redo turns holding commits with `ts >= floor_ts` (`S1c`).
     pub fn pin_redo_floor(&self, floor_ts: Ts) -> RedoFloorPin {
         self.redo.pin_redo_floor(floor_ts)
     }
@@ -6668,7 +7102,12 @@ impl Database {
         through_ts: Option<Ts>,
     ) -> Result<Vec<RedoRecordEntry>> {
         let cap = through_ts.or_else(|| Some(self.durable_published()));
-        redo::read_committed_records(&*self.disk, after_ts, cap)
+        redo::read_committed_records_from_floor(
+            &*self.disk,
+            self.settled_ts.load(Ordering::Acquire),
+            after_ts,
+            cap,
+        )
     }
 
     /// Backing [`Disk`] handle of this database generation.
@@ -6877,7 +7316,7 @@ impl Database {
         // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
         // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
         // checkpoint due still and runs it again, cutting the turn this one switched from.
-        let (stamp, list, v2_headers, list_meta, epoch, from, catalog, header_ep) = {
+        let (stamp, list, v2_headers, list_meta, epoch, from, catalog, header_ep, settled_logged) = {
             let _alone = self.gate.write();
             self.v.drain_orphaned_provisional_trees();
             let ts = self.v.clock.at_publish(|ts| ts);
@@ -6921,9 +7360,9 @@ impl Database {
             if authority != HeaderAuthority::Absent || header != HeaderMetadata::default() {
                 list.push(Op::Header(header));
             }
-            let ckpt_sec = self.redo.latest_commit_sec();
+            let ckpt_sec = self.redo.committed_commit_sec();
             let list_meta = CommitMeta {
-                commit_sec: (ckpt_sec > 0).then_some(ckpt_sec),
+                commit_sec: if ckpt_sec > 0 { Some(ckpt_sec) } else { None },
                 raft_index: self.raft_index_at(ts),
             };
             let stamp = Stamp {
@@ -6934,7 +7373,11 @@ impl Database {
             };
             let epoch = self.v.pool.begin_copy().map_err(Unfinished::Refused)?;
             // Every commit publishes under the gate held shared, so none published since `ts`.
-            let (now, from) = self.v.clock.at_publish(|now| (now, self.redo.switch(now)));
+            let (now, from, settled_logged) = self.v.clock.at_publish(|now| {
+                let switched = self.redo.switch(now);
+                let snap = self.redo.logged_since_settled_fast();
+                (now, switched, snap)
+            });
             let from = from.map_err(Unfinished::Failed)?;
             if now != ts {
                 return Err(Unfinished::Failed(LimboError::InternalError(format!(
@@ -6943,7 +7386,15 @@ impl Database {
                 ))));
             }
             (
-                stamp, list, v2_headers, list_meta, epoch, from, catalog, header_ep,
+                stamp,
+                list,
+                v2_headers,
+                list_meta,
+                epoch,
+                from,
+                catalog,
+                header_ep,
+                settled_logged,
             )
         };
         // Off the commit path: writers go on, each keeping a page's bytes at the pause before its
@@ -6964,8 +7415,10 @@ impl Database {
                 .clock
                 .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
             self.v.pool.settle(epoch, stamp.allocated)?;
+            self.settled_ts.store(stamp.ts, Ordering::Release);
             // Commits up to T are in the file now; the redo file switched from holds no others.
             self.redo.cut(&*self.disk, from, stamp.ts)?;
+            self.redo.subtract_logged_since_settled(settled_logged);
             self.advance_durable_and_wake(stamp.ts);
             let checkpointed = data_bytes(stamp.allocated)?;
             self.checkpointed.store(checkpointed, Ordering::Release);
@@ -6974,7 +7427,6 @@ impl Database {
             self.settled_catalog.store(catalog, Ordering::Release);
             self.settled_header_epoch
                 .store(header_ep, Ordering::Release);
-            self.settled_ts.store(stamp.ts, Ordering::Release);
             Ok(Checkpointed::Wrote(stamp.ts))
         };
         finish().map_err(Unfinished::Failed)
@@ -7716,9 +8168,27 @@ impl<R: std::io::Read> SnapshotReader<R> {
     /// validate strict ascending key monotonicity, enforcing required catalog/overflow trees,
     /// exact frame consumption, and strict EOF after `SNAP_FRAME_END`.
     pub fn install_to_disk_with_order(
+        self,
+        target_disk: &dyn Disk,
+        replica_marker: Option<&[u8]>,
+        decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
+    ) -> Result<RestoredSnapshotMeta> {
+        self.install_to_disk_with_order_and_meta(
+            target_disk,
+            replica_marker,
+            CommitMeta::default(),
+            decode_order,
+        )
+    }
+
+    /// [`SnapshotReader::install_to_disk_with_order`], durably recording `commit_meta`
+    /// (`commit_sec` and `raft_index`) inside the installed generation's sealed `Journal` BEFORE
+    /// `CURRENT` is published so restart/reopen preserves both (`S1c`, `safe-to-rerun`).
+    pub fn install_to_disk_with_order_and_meta(
         mut self,
         target_disk: &dyn Disk,
         replica_marker: Option<&[u8]>,
+        commit_meta: CommitMeta,
         decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
     ) -> Result<RestoredSnapshotMeta> {
         let slots_usize = usize::try_from(self.tree_slots).map_err(|_| LimboError::TooBig)?;
@@ -7979,14 +8449,7 @@ impl<R: std::io::Read> SnapshotReader<R> {
         let ends = vec![[0u64, 0u64]; target_disk.lanes()];
         redo::trim(target_disk, &ends)?;
         // Write sealed Journal (0 pages because File::Data pages were already written directly 1x).
-        let _ = Journal::write(
-            target_disk,
-            &stamp,
-            &list,
-            true,
-            CommitMeta::default(),
-            |_| Ok(()),
-        )?;
+        let _ = Journal::write(target_disk, &stamp, &list, true, commit_meta, |_| Ok(()))?;
         target_disk.sync(File::Data)?;
         Database::write_header(target_disk, &stamp)?;
         target_disk.sync(File::Data)?;
@@ -8760,7 +9223,7 @@ mod tests {
     /// transaction still open.
     #[test]
     fn w3c2c_wal_checkpoint_inside_a_transaction_is_refused_and_checkpoints_nothing() {
-        let (_db, conn) = versioned_rows(64, &"x".repeat(PAGE_SIZE / 8));
+        let (_db, conn) = versioned_rows(48, &"x".repeat(PAGE_SIZE / 8));
         let storage = conn.versioned_storage().unwrap();
         conn.execute("BEGIN").unwrap();
         let before = unsettled(&storage);

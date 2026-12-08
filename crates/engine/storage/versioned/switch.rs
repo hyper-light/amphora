@@ -30,7 +30,7 @@ use super::escrow_bamboo::{self, EscrowDelta, EscrowEligibility, EscrowSpec, Int
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
-use super::redo::{Op, RecoveryCut, RedoFloorPin, RedoRecordEntry, RedoSegmentInfo};
+use super::redo::{CommitMeta, Op, RecoveryCut, RedoFloorPin, RedoRecordEntry, RedoSegmentInfo};
 use super::txn_arena::{HeaderDelta, HeaderMetadata};
 use super::version::{
     Clock, GetIntoCtx, GetIntoState, HeldTree, OverlaySavepoint, ResolvedCommit, RowidTryAlloc,
@@ -1259,14 +1259,17 @@ impl Storage {
     }
 
     /// Installs a deterministic standalone `commit_sec` wall clock (`Fn() -> u64`, Unix seconds) on
-    /// this storage and propagates it across future generation swaps (`S1c`).
+    /// this storage and propagates it atomically across generation swaps (`S1c`).
     pub fn set_commit_sec_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
-        *self.commit_sec_clock.lock() = Some(Arc::clone(&clock));
+        let mut guard = self.commit_sec_clock.lock();
+        *guard = Some(Arc::clone(&clock));
         self.current_gen.load().db.set_commit_sec_clock(clock);
     }
 
-    /// Raises the standalone causal `commit_sec` floor lock-free to at least `sec` (`S1c`).
+    /// Raises the standalone causal `commit_sec` floor to at least `sec`, synchronized against
+    /// concurrent generation swaps (`S1c`).
     pub fn observe_causal_sec(&self, sec: u64) -> u64 {
+        let _guard = self.commit_sec_clock.lock();
         self.current_gen.load().db.observe_causal_sec(sec)
     }
 
@@ -1289,10 +1292,29 @@ impl Storage {
         self.current_gen.load().db.raft_index_at(ts)
     }
 
-    /// Pins the active generation's redo floor lock-free at `floor_ts` so `amphora-vckpt`
-    /// `redo.cut` never deletes or truncates redo segments holding commits `>= floor_ts` (`S1c`).
+    /// Pins the active generation's redo floor at `floor_ts` and retains the owning [`Generation`]
+    /// alive so neither `amphora-vckpt` `redo.cut` nor [`Storage::install_snapshot`] can truncate
+    /// or unlink the pinned generation's redo segments while the returned [`RedoFloorPin`] is held
+    /// (`S1c`).
     pub fn pin_redo_floor(&self, floor_ts: Ts) -> RedoFloorPin {
-        self.current_gen.load().db.pin_redo_floor(floor_ts)
+        let gen = self.current_gen.load_full();
+        let gen_id = gen.gen_id;
+        let pin = gen.db.pin_redo_floor(floor_ts);
+        let keepalive: Arc<dyn std::any::Any + Send + Sync> = gen;
+        pin.with_generation(gen_id, keepalive)
+    }
+
+    /// Pins `floor_ts` strictly on generation `gen_id` (matching a prior
+    /// [`Storage::export_consistent_base`] `gen_id`), returning `None` if a snapshot swap has
+    /// already moved the active generation past `gen_id` (`S1c`).
+    pub fn pin_redo_floor_on_gen(&self, gen_id: u64, floor_ts: Ts) -> Option<RedoFloorPin> {
+        let gen = self.current_gen.load_full();
+        if gen.gen_id != gen_id {
+            return None;
+        }
+        let pin = gen.db.pin_redo_floor(floor_ts);
+        let keepalive: Arc<dyn std::any::Any + Send + Sync> = gen;
+        Some(pin.with_generation(gen_id, keepalive))
     }
 
     /// Minimum commit timestamp currently pinned across all active [`RedoFloorPin`] handles on
@@ -1355,9 +1377,17 @@ impl Storage {
         let _ = self.root_disk.remove_dir_all(&next_dir);
         self.root_disk.create_dir(&next_dir)?;
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
-        let meta = match snap_reader.install_to_disk_with_order(
+        let prev_sec = self.current_gen.load().db.latest_commit_sec();
+        let install_meta = CommitMeta {
+            commit_sec: if prev_sec > 0 { Some(prev_sec) } else { None },
+            raft_index: applied_point
+                .map(|ap| ap.applied_index)
+                .filter(|&idx| idx > 0),
+        };
+        let meta = match snap_reader.install_to_disk_with_order_and_meta(
             next_disk.as_ref(),
             replica_marker,
+            install_meta,
             |_tree, bytes| Ok(decode_order(bytes)?.comparator()),
         ) {
             Ok(meta) => meta,
@@ -1385,18 +1415,6 @@ impl Storage {
             drop(new_db);
             return Err(err);
         }
-        if let Some(ap) = applied_point {
-            if ap.applied_index > 0 {
-                new_db.seed_raft_index(meta.snap_ts, ap.applied_index);
-            }
-        }
-        if let Some(clock) = self.commit_sec_clock.lock().clone() {
-            new_db.set_commit_sec_clock(clock);
-        }
-        let prev_sec = self.current_gen.load().db.latest_commit_sec();
-        if prev_sec > 0 {
-            let _ = new_db.observe_causal_sec(prev_sec);
-        }
         let rebuy = *self.copy_rebuy.lock();
         let new_gen = Arc::new(Generation::new(
             next_gen_id,
@@ -1407,9 +1425,18 @@ impl Storage {
             rebuy,
         ));
         let old_gen = {
-            let guard = self.copy_rebuy.lock();
-            new_gen.copies.set_rebuy(*guard);
-            self.current_gen.swap(new_gen)
+            let clock_guard = self.commit_sec_clock.lock();
+            if let Some(clock) = clock_guard.as_ref() {
+                new_gen.db.set_commit_sec_clock(Arc::clone(clock));
+            }
+            let rebuy_guard = self.copy_rebuy.lock();
+            new_gen.copies.set_rebuy(*rebuy_guard);
+            let old_gen = self.current_gen.swap(Arc::clone(&new_gen));
+            let latest_prev_sec = old_gen.db.latest_commit_sec();
+            if latest_prev_sec > new_gen.db.latest_commit_sec() {
+                let _ = new_gen.db.observe_causal_sec(latest_prev_sec);
+            }
+            old_gen
         };
         self.storage_gen.store(next_gen_id, Ordering::Release);
         self.skipping_epoch.on_generation_swap(next_gen_id);

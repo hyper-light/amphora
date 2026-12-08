@@ -20,15 +20,18 @@
 //! refused after its switch cuts nothing; the next one keeps appends where they go and cuts the
 //! turn that one switched from ([`Redo::switch`]).
 //!
-//! A record (`MAGIC_V2`, `HEAD_V2 = 41` bytes LE, `docs/design/engine.md §16.1`):
+//! A record (`MAGIC_V2`, base `HEAD_V2 = 41` bytes LE, up to `MAX_HEAD_V2 = 57` bytes LE,
+//! `docs/design/engine.md §16.1`, `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.5`):
 //! `magic` (`u32` = `0x3244_5241` `b"ARD2"`), `flags` (`u8`: bit `0` = `FLAG_LZ4`, bit `1` =
-//! `FLAG_EPOCH_MEMBER`; bits `2..=7` reserved `0`), `op_count` (`u32`), `raw_len` (`u32`),
-//! `body_len` (`u32`), `ts` (`u64`), `body_hash` (`u64` XXH3 over `payload`), `header_hash`
-//! (`u64` XXH3 over bytes `0..33`), then `payload` (`body_len` bytes). Uncompressed `ops_stream`
-//! (`raw_len` bytes) starts at byte `0` with `op_count` concatenated operations: `tree` (`u64`),
-//! `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5` ordered, `6` header, `7`
-//! epoch_seal, `8` escrow_add), `key_len` (`u32`) + `key`, then for `kind == 1` `val_len` (`u32`)
-//! + `value`, and for `kind == 8` `col_idx` (`u16`) + `delta` (`i64`).
+//! `FLAG_EPOCH_MEMBER`, bit `3` = `FLAG_HAS_COMMIT_SEC` (`0x08`), bit `4` = `FLAG_HAS_RAFT_INDEX`
+//! (`0x10`); bits `0x04, 0x20, 0x40, 0x80` reserved `0`), `op_count` (`u32`), `raw_len` (`u32`),
+//! `body_len` (`u32`), `ts` (`u64`), `body_hash` (`u64` XXH3 over `payload`), optional `commit_sec`
+//! (`u64` when `FLAG_HAS_COMMIT_SEC`), optional `raft_index` (`u64` when `FLAG_HAS_RAFT_INDEX`),
+//! `header_hash` (`u64` XXH3 over bytes `0..(hdr_len - 8)`), then `payload` (`body_len` bytes).
+//! Uncompressed `ops_stream` (`raw_len` bytes) starts at byte `0` with `op_count` concatenated
+//! operations: `tree` (`u64`), `kind` (`u8`: `1` put, `2` remove, `3` made, `4` dropped, `5`
+//! ordered, `6` header, `7` epoch_seal, `8` escrow_add), `key_len` (`u32`) + `key`, then for
+//! `kind == 1` `val_len` (`u32`) + `value`, and for `kind == 8` `col_idx` (`u16`) + `delta` (`i64`).
 
 use super::disk::{Disk, File};
 use super::page::PAGE_SIZE;
@@ -3118,15 +3121,11 @@ pub struct ReadyFrame<'a> {
     header: StampedHeader,
     payload: &'a [u8],
     suffix: &'a [u8],
+    commit_sec: Option<u64>,
 }
 
-/// Sentinel value marking an unoccupied lock-free [`RedoPinSlot`] (`ts` is strictly `< TX`).
+/// Sentinel value marking no active redo floor pins (`ts` is strictly `< TX`).
 const PIN_EMPTY: u64 = u64::MAX;
-/// Number of cache-line-isolated inline redo floor pin slots (`u64::BITS` matching `IN_FLIGHT_SLOTS`).
-const PIN_SLOTS: usize = u64::BITS as usize;
-
-#[repr(align(128))]
-struct RedoPinSlot(AtomicU64);
 
 /// Wrapper enabling wait-free [`arc_swap::ArcSwapOption`] storage of an optional deterministic
 /// standalone `commit_sec` wall clock hook.
@@ -3139,22 +3138,20 @@ fn system_unix_sec() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[derive(Clone, Copy, Debug)]
-enum RedoPinSlotKind {
-    Inline(usize),
-    Overflow(u64),
-}
-
-/// Lock-free RAII handle pinning the minimum redo commit timestamp needed by an online backup
-/// shipper (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5, `no-shared-writes`).
+/// Linearizable, zero-idle-RSS RAII handle pinning the minimum redo commit timestamp (and, when
+/// acquired via [`super::switch::Storage`], retaining the owning generation directory) needed by
+/// an online backup shipper (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
 ///
 /// While held, [`Redo::cut`] never truncates or discards any redo turn that may hold commits with
-/// `ts >= floor_ts`. Dropping this handle immediately releases the pin slot with zero leaks so
-/// subsequent checkpoints reclaim the segment.
+/// `ts >= floor_ts`, and `Storage::install_snapshot` defers unlinking `gen-<old>/` until every
+/// pin on that generation drops. Dropping this handle immediately releases the pin and recomputes
+/// the exact cached minimum floor with zero leaks.
 pub struct RedoFloorPin {
     redo: Arc<Redo>,
-    slot: RedoPinSlotKind,
+    id: u64,
     floor_ts: u64,
+    gen_id: u64,
+    _gen_keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RedoFloorPin {
@@ -3165,57 +3162,59 @@ impl RedoFloorPin {
         self.floor_ts
     }
 
-    /// Monotonically advances this pin's floor to `new_floor_ts` lock-free (no-op if
-    /// `new_floor_ts <= self.floor_ts`).
+    /// Generation ID owning the pinned redo segments (`0` for direct `VDatabase` pins or initial
+    /// pre-swap generation).
+    #[inline]
+    #[must_use]
+    pub const fn gen_id(&self) -> u64 {
+        self.gen_id
+    }
+
+    pub(crate) fn with_generation(
+        mut self,
+        gen_id: u64,
+        keepalive: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self.gen_id = gen_id;
+        self._gen_keepalive = Some(keepalive);
+        self
+    }
+
+    /// Monotonically advances this pin's floor to `new_floor_ts` (no-op if
+    /// `new_floor_ts <= self.floor_ts`), updating the wait-free cached minimum floor atomically.
     pub fn advance(&mut self, new_floor_ts: u64) {
         let clamped = new_floor_ts.min(PIN_EMPTY.saturating_sub(1));
         if clamped <= self.floor_ts {
             return;
         }
         self.floor_ts = clamped;
-        match self.slot {
-            RedoPinSlotKind::Inline(idx) => {
-                if let Some(slot) = self.redo.floor_pins.get(idx) {
-                    slot.0.store(clamped, Ordering::SeqCst);
-                }
-            }
-            RedoPinSlotKind::Overflow(id) => {
-                let mut ov = self.redo.floor_pins_overflow.lock();
-                if let Some(entry) = ov.iter_mut().find(|(eid, _)| *eid == id) {
-                    entry.1 = clamped;
-                }
-            }
+        let mut table = self.redo.pin_table.lock();
+        if let Some(entry) = table.iter_mut().find(|(eid, _)| *eid == self.id) {
+            entry.1 = clamped;
         }
+        let min_floor = table.iter().map(|&(_, f)| f).min().unwrap_or(PIN_EMPTY);
+        self.redo
+            .cached_min_floor
+            .store(min_floor, Ordering::Release);
     }
 }
 
 impl Drop for RedoFloorPin {
     fn drop(&mut self) {
-        match self.slot {
-            RedoPinSlotKind::Inline(idx) => {
-                if let Some(slot) = self.redo.floor_pins.get(idx) {
-                    slot.0.store(PIN_EMPTY, Ordering::SeqCst);
-                }
-            }
-            RedoPinSlotKind::Overflow(id) => {
-                let mut ov = self.redo.floor_pins_overflow.lock();
-                if let Some(pos) = ov.iter().position(|(eid, _)| *eid == id) {
-                    ov.swap_remove(pos);
-                }
-                let _ = self.redo.floor_pins_overflow_count.0.try_update(
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                    |n| Some(n.saturating_sub(1)),
-                );
-            }
+        let mut table = self.redo.pin_table.lock();
+        if let Some(pos) = table.iter().position(|(eid, _)| *eid == self.id) {
+            table.swap_remove(pos);
         }
-        let _ =
-            self.redo
-                .active_floor_pins
-                .0
-                .try_update(Ordering::SeqCst, Ordering::Acquire, |n| {
-                    Some(n.saturating_sub(1))
-                });
+        if table.is_empty() {
+            table.shrink_to_fit();
+        }
+        let min_floor = table.iter().map(|&(_, f)| f).min().unwrap_or(PIN_EMPTY);
+        self.redo
+            .cached_min_floor
+            .store(min_floor, Ordering::Release);
+        self.redo
+            .active_floor_pins
+            .store(table.len(), Ordering::Release);
     }
 }
 
@@ -3459,6 +3458,10 @@ pub struct Redo {
     /// a checkpoint last cut the turn ([`Redo::cut`]), with what they held as the log was
     /// recovered ([`Redo::logged`]).
     logged: [CachePadded<AtomicU64>; 2],
+    /// Redo bytes appended since the last settled checkpoint (`checkpoint_as` subtracts what it
+    /// settled), preventing checkpoint storms while a [`RedoFloorPin`] holds an older turn above
+    /// `checkpoint_threshold`.
+    logged_since_settled: CachePadded<AtomicU64>,
     /// Bucket-local logged bytes each stripe parity bucket holds back before folding them into
     /// `logged`: the checkpoint threshold split across every bucket ([`Redo::bound_logged_lag`]), so
     /// [`Redo::logged_fast`] trails the exact count by at most one threshold.
@@ -3479,17 +3482,26 @@ pub struct Redo {
     in_flight_cv: parking_lot::Condvar,
     /// Whether standalone causal `commit_sec` metadata is stamped into redo record headers.
     commit_sec_enabled: AtomicBool,
-    /// Lock-free causal monotonic second floor: `max(prev_sec, wall_sec, observed_causal_sec)`.
-    commit_sec: CachePadded<AtomicU64>,
+    /// Causal monotonic second floor (`max(prev_sec, wall_sec, observed_causal_sec)`): no future
+    /// commit stamps below this value (`latest_commit_sec()`).
+    causal_floor_sec: CachePadded<AtomicU64>,
+    /// Maximum `commit_sec` actually written to a committed redo record or durable checkpoint
+    /// (never poisoned by an uncommitted `observe_causal_sec`; written into `Journal::list_meta`).
+    committed_commit_sec: CachePadded<AtomicU64>,
+    /// Monotonic epoch second stamped by lock-free `publish_gate.read()` parallel commits (refreshed
+    /// exclusively under `publish_gate.write()`, eliminating per-commit `SystemTime::now()` and
+    /// guaranteeing `ts_a < ts_b => commit_sec(ts_a) <= commit_sec(ts_b)` by construction).
+    parallel_epoch_sec: CachePadded<AtomicU64>,
     /// Fast-path guard avoiding `ArcSwapOption` access when using the system wall clock.
     has_custom_clock: AtomicBool,
     /// Optional deterministic wall clock hook (`Fn() -> u64` Unix seconds) for skew/delayed-flush tests.
     commit_sec_clock: arc_swap::ArcSwapOption<CommitSecClock>,
-    /// Lock-free cache-line-isolated redo floor pin slots (`PIN_EMPTY` = unoccupied).
-    floor_pins: Box<[RedoPinSlot]>,
-    floor_pins_overflow: parking_lot::Mutex<SmallVec<[(u64, u64); 8]>>,
-    floor_pins_overflow_count: CachePadded<AtomicUsize>,
-    next_overflow_pin_id: AtomicU64,
+    /// Linearizable, zero-idle-RSS table of active `(pin_id, floor_ts)` redo floor pins.
+    pin_table: parking_lot::Mutex<Vec<(u64, u64)>>,
+    next_pin_id: AtomicU64,
+    /// Wait-free cached exact minimum pinned floor (`PIN_EMPTY` when no pins are active), updated
+    /// strictly under `pin_table.lock()` for 100% linearizability under hand-over-hand pinning.
+    cached_min_floor: CachePadded<AtomicU64>,
     /// Active count of held [`RedoFloorPin`] handles (0 fast-path skip in [`Redo::cut`]).
     active_floor_pins: CachePadded<AtomicUsize>,
     /// Frozen maximum commit timestamp held by each retired turn (`0` when empty or active).
@@ -3552,9 +3564,15 @@ impl Redo {
         let in_flight: Box<[InFlightSlot]> = (0..IN_FLIGHT_SLOTS)
             .map(|_| InFlightSlot(AtomicU64::new(0)))
             .collect();
-        let floor_pins: Box<[RedoPinSlot]> = (0..PIN_SLOTS)
-            .map(|_| RedoPinSlot(AtomicU64::new(PIN_EMPTY)))
-            .collect();
+        let initial_since_settled = if redo_durable > checkpoint_durable {
+            logged
+                .first()
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(logged.get(1).copied().unwrap_or(0))
+        } else {
+            0
+        };
         let sealed_0 = if logged.first().copied().unwrap_or(0) > 0 && turn != 0 {
             redo_durable
         } else {
@@ -3598,6 +3616,7 @@ impl Redo {
             flushes: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             logged: logged.map(|v| CachePadded(AtomicU64::new(v))),
+            logged_since_settled: CachePadded(AtomicU64::new(initial_since_settled)),
             fold_bytes: CachePadded(AtomicU64::new(1)),
             failed: CachePadded(OnceLock::new()),
             in_flight,
@@ -3608,13 +3627,14 @@ impl Redo {
             in_flight_wait_lock: parking_lot::Mutex::new(()),
             in_flight_cv: parking_lot::Condvar::new(),
             commit_sec_enabled: AtomicBool::new(false),
-            commit_sec: CachePadded(AtomicU64::new(0)),
+            causal_floor_sec: CachePadded(AtomicU64::new(0)),
+            committed_commit_sec: CachePadded(AtomicU64::new(0)),
+            parallel_epoch_sec: CachePadded(AtomicU64::new(0)),
             has_custom_clock: AtomicBool::new(false),
             commit_sec_clock: arc_swap::ArcSwapOption::empty(),
-            floor_pins,
-            floor_pins_overflow: parking_lot::Mutex::new(SmallVec::new()),
-            floor_pins_overflow_count: CachePadded(AtomicUsize::new(0)),
-            next_overflow_pin_id: AtomicU64::new(1),
+            pin_table: parking_lot::Mutex::new(Vec::new()),
+            next_pin_id: AtomicU64::new(1),
+            cached_min_floor: CachePadded(AtomicU64::new(PIN_EMPTY)),
             active_floor_pins: CachePadded(AtomicUsize::new(0)),
             turn_sealed_max_ts: [AtomicU64::new(sealed_0), AtomicU64::new(sealed_1)],
         })
@@ -3761,7 +3781,7 @@ impl Redo {
         self.push_framed(ready)
     }
 
-    /// Enables lock-free causal `commit_sec` stamping in redo record headers (`S1c`).
+    /// Enables causal `commit_sec` stamping in redo record headers (`S1c`).
     pub fn enable_commit_sec_clock(&self) {
         self.commit_sec_enabled.store(true, Ordering::Release);
     }
@@ -3775,42 +3795,106 @@ impl Redo {
         self.commit_sec_enabled.store(true, Ordering::Release);
     }
 
-    /// Seeds the monotonic `commit_sec` floor during recovery without forcing `commit_sec` header
-    /// stamping on databases that did not enable it.
+    #[inline]
+    pub(crate) fn commit_sec_enabled(&self) -> bool {
+        self.commit_sec_enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_custom_clock(&self) -> bool {
+        self.has_custom_clock.load(Ordering::Acquire)
+    }
+
+    /// Seeds the monotonic `commit_sec` floors during recovery or snapshot install without forcing
+    /// `commit_sec` header stamping on databases that did not enable it.
     pub(crate) fn seed_commit_sec(&self, sec: u64) {
         if sec == 0 {
             return;
         }
-        let prev = self.commit_sec.load(Ordering::Acquire);
-        if sec > prev {
-            self.commit_sec.fetch_max(sec, Ordering::AcqRel);
+        if sec > self.causal_floor_sec.load(Ordering::Acquire) {
+            self.causal_floor_sec.fetch_max(sec, Ordering::AcqRel);
+        }
+        if sec > self.committed_commit_sec.load(Ordering::Acquire) {
+            self.committed_commit_sec.fetch_max(sec, Ordering::AcqRel);
+        }
+        if sec > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
         }
     }
 
-    /// Raises the standalone causal `commit_sec` floor lock-free to at least `sec`
-    /// (`max(prev_sec, observed_causal_sec)`), enabling `commit_sec` header stamping.
-    pub fn observe_causal_sec(&self, sec: u64) -> u64 {
+    /// Raises `causal_floor_sec` lock-free to at least `sec` and enables `commit_sec` stamping
+    /// without advancing `committed_commit_sec` or `parallel_epoch_sec` (`Database::observe_causal_sec`
+    /// advances `parallel_epoch_sec` strictly under `publish_gate.write()`).
+    pub(crate) fn observe_causal_sec_floor(&self, sec: u64) -> u64 {
         self.commit_sec_enabled.store(true, Ordering::Release);
-        let prev = self.commit_sec.load(Ordering::Acquire);
+        let prev = self.causal_floor_sec.load(Ordering::Acquire);
         if sec > prev {
-            self.commit_sec.fetch_max(sec, Ordering::AcqRel).max(sec)
+            self.causal_floor_sec
+                .fetch_max(sec, Ordering::AcqRel)
+                .max(sec)
         } else {
             prev
         }
+    }
+
+    /// Raises the standalone causal `commit_sec` floor to at least `sec`
+    /// (`max(prev_sec, observed_causal_sec)`), enabling `commit_sec` header stamping.
+    pub fn observe_causal_sec(&self, sec: u64) -> u64 {
+        let res = self.observe_causal_sec_floor(sec);
+        if res > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(res, Ordering::AcqRel);
+        }
+        res
+    }
+
+    /// Advances `parallel_epoch_sec` monotonically under caller-held `publish_gate.write()`.
+    pub(crate) fn advance_parallel_epoch_sec_exclusive(&self, sec: u64) {
+        if sec > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
+        }
+    }
+
+    /// Current parallel epoch `commit_sec` stamped by lock-free `publish_gate.read()` commits.
+    #[inline]
+    pub(crate) fn parallel_epoch_sec(&self) -> u64 {
+        self.parallel_epoch_sec.load(Ordering::Acquire)
+    }
+
+    /// Whether lock-free `publish_gate.read()` parallel commits can stamp `parallel_epoch_sec()`
+    /// directly with zero syscalls (`false` only on the first commit before `parallel_epoch_sec`
+    /// is initialized, or when a custom deterministic clock hook is installed).
+    #[inline]
+    pub(crate) fn parallel_commit_sec_ready(&self) -> bool {
+        if !self.commit_sec_enabled.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.has_custom_clock.load(Ordering::Acquire) {
+            return false;
+        }
+        self.parallel_epoch_sec.load(Ordering::Acquire) > 0
     }
 
     /// Current causal `commit_sec` floor (`0` if none recorded yet).
     #[inline]
     #[must_use]
     pub fn latest_commit_sec(&self) -> u64 {
-        self.commit_sec.load(Ordering::Acquire)
+        self.causal_floor_sec.load(Ordering::Acquire)
     }
 
-    /// Lock-free causal `commit_sec = max(prev_sec, wall_sec, observed_causal_sec)` capture at
-    /// commit publication. Steady-state commits within the same second perform only a shared
-    /// `Acquire` load (zero cache-line bouncing across cores).
+    /// Maximum `commit_sec` actually committed to a redo record or durable checkpoint (`0` if
+    /// none), excluding uncommitted `observe_causal_sec` raises.
     #[inline]
-    fn capture_commit_sec(&self) -> Option<u64> {
+    #[must_use]
+    pub fn committed_commit_sec(&self) -> u64 {
+        self.committed_commit_sec.load(Ordering::Acquire)
+    }
+
+    /// Exclusive causal `commit_sec = max(prev_sec, wall_sec, causal_floor_sec)` capture under
+    /// caller-held `publish_gate.write()`, updating `causal_floor_sec` and `parallel_epoch_sec`
+    /// monotonically alongside `ts` assignment so `ts_a < ts_b => commit_sec(ts_a) <= commit_sec(ts_b)`
+    /// holds by construction.
+    #[inline]
+    pub(crate) fn capture_commit_sec_exclusive(&self) -> Option<u64> {
         if !self.commit_sec_enabled.load(Ordering::Acquire) {
             return None;
         }
@@ -3820,59 +3904,66 @@ impl Redo {
         } else {
             system_unix_sec()
         };
-        let prev = self.commit_sec.load(Ordering::Acquire);
-        if wall_sec > prev {
-            Some(
-                self.commit_sec
-                    .fetch_max(wall_sec, Ordering::AcqRel)
-                    .max(wall_sec),
-            )
-        } else {
-            Some(prev)
+        let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
+        let prev_epoch = self.parallel_epoch_sec.load(Ordering::Acquire);
+        let mut sec = wall_sec.max(prev_causal).max(prev_epoch);
+        if sec > prev_causal {
+            sec = self
+                .causal_floor_sec
+                .fetch_max(sec, Ordering::AcqRel)
+                .max(sec);
+        }
+        if sec > prev_epoch {
+            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
+        }
+        Some(sec)
+    }
+
+    /// Refreshes `parallel_epoch_sec` from the system wall clock under caller-held
+    /// `publish_gate.write()` (called once per `EpochSeal` flush, never per commit; skips custom
+    /// test clock hooks).
+    pub(crate) fn refresh_parallel_epoch_sec_wall_exclusive(&self) {
+        if !self.commit_sec_enabled.load(Ordering::Acquire)
+            || self.has_custom_clock.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
+        let prev_epoch = self.parallel_epoch_sec.load(Ordering::Acquire);
+        let mut sec = system_unix_sec().max(prev_causal).max(prev_epoch);
+        if sec > prev_causal {
+            sec = self
+                .causal_floor_sec
+                .fetch_max(sec, Ordering::AcqRel)
+                .max(sec);
+        }
+        if sec > prev_epoch {
+            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
         }
     }
 
-    /// Pins the redo log floor lock-free at `floor_ts` so [`Redo::cut`] never truncates or deletes
-    /// any redo turn that may contain commits with `ts >= floor_ts` until the returned
-    /// [`RedoFloorPin`] drops or advances past that turn (`no-shared-writes`, `S1c`).
+    /// Pins the redo log floor at `floor_ts` so [`Redo::cut`] never truncates or deletes any redo
+    /// turn that may contain commits with `ts >= floor_ts` until the returned [`RedoFloorPin`]
+    /// drops or advances past that turn (`S1c`).
+    ///
+    /// Strictly linearizable under arbitrary concurrent hand-over-hand pinning with zero idle heap
+    /// allocation when unused and wait-free O(1) reads via [`Redo::min_pinned_redo_floor`].
     pub fn pin_redo_floor(self: &Arc<Self>, floor_ts: u64) -> RedoFloorPin {
         let clamped = floor_ts.min(PIN_EMPTY.saturating_sub(1));
-        self.active_floor_pins.fetch_add(1, Ordering::SeqCst);
-        let start = self
-            .handed
-            .load(Ordering::Relaxed)
-            .checked_rem(self.floor_pins.len())
-            .unwrap_or(0);
-        for offset in 0..self.floor_pins.len() {
-            let idx = start
-                .wrapping_add(offset)
-                .checked_rem(self.floor_pins.len())
-                .unwrap_or(0);
-            if let Some(slot) = self.floor_pins.get(idx) {
-                if slot
-                    .0
-                    .compare_exchange(PIN_EMPTY, clamped, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return RedoFloorPin {
-                        redo: Arc::clone(self),
-                        slot: RedoPinSlotKind::Inline(idx),
-                        floor_ts: clamped,
-                    };
-                }
-            }
-        }
-        let id = self.next_overflow_pin_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_pin_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut ov = self.floor_pins_overflow.lock();
-            ov.push((id, clamped));
+            let mut table = self.pin_table.lock();
+            table.push((id, clamped));
+            let min_floor = table.iter().map(|&(_, f)| f).min().unwrap_or(PIN_EMPTY);
+            self.cached_min_floor.store(min_floor, Ordering::Release);
+            self.active_floor_pins.store(table.len(), Ordering::Release);
         }
-        self.floor_pins_overflow_count
-            .fetch_add(1, Ordering::SeqCst);
         RedoFloorPin {
             redo: Arc::clone(self),
-            slot: RedoPinSlotKind::Overflow(id),
+            id,
             floor_ts: clamped,
+            gen_id: 0,
+            _gen_keepalive: None,
         }
     }
 
@@ -3884,27 +3975,16 @@ impl Redo {
     }
 
     /// Minimum commit timestamp currently pinned across all held [`RedoFloorPin`] handles, or
-    /// `None` if no pin is active.
+    /// `None` if no pin is active (wait-free single `Acquire` load; strictly linearizable).
+    #[inline]
+    #[must_use]
     pub fn min_pinned_redo_floor(&self) -> Option<u64> {
-        if self.active_floor_pins.load(Ordering::SeqCst) == 0 {
-            return None;
+        let min_floor = self.cached_min_floor.load(Ordering::Acquire);
+        if min_floor == PIN_EMPTY {
+            None
+        } else {
+            Some(min_floor)
         }
-        let mut min_floor = PIN_EMPTY;
-        for slot in &self.floor_pins {
-            let v = slot.0.load(Ordering::SeqCst);
-            if v < min_floor {
-                min_floor = v;
-            }
-        }
-        if self.floor_pins_overflow_count.load(Ordering::SeqCst) > 0 {
-            let ov = self.floor_pins_overflow.lock();
-            for &(_, v) in ov.iter() {
-                if v < min_floor {
-                    min_floor = v;
-                }
-            }
-        }
-        (min_floor != PIN_EMPTY).then_some(min_floor)
     }
 
     #[inline]
@@ -3940,8 +4020,8 @@ impl Redo {
         self.ready_framed_with_suffix_and_meta(lane, ts, frame, payload, suffix, None)
     }
 
-    /// [`Redo::ready_framed`] with explicit [`CommitMeta`] (used by replicated `apply_resolved` to
-    /// persist deterministic `raft_index` inside the redo record header).
+    /// [`Redo::ready_framed`] with explicit [`CommitMeta`] (used by replicated `apply_resolved`,
+    /// flat-combiner pre-captured `commit_sec`, and parallel epoch commits).
     pub(crate) fn ready_framed_with_meta<'a>(
         &self,
         lane: LaneId,
@@ -3979,7 +4059,7 @@ impl Redo {
         let meta = match explicit_meta {
             Some(m) => m,
             None => CommitMeta {
-                commit_sec: self.capture_commit_sec(),
+                commit_sec: self.capture_commit_sec_exclusive(),
                 raft_index: None,
             },
         };
@@ -3997,6 +4077,7 @@ impl Redo {
             header,
             payload,
             suffix,
+            commit_sec: meta.commit_sec,
         })
     }
 
@@ -4221,6 +4302,7 @@ impl Redo {
             header,
             payload,
             suffix,
+            commit_sec,
         } = ready;
         let total = header
             .len()
@@ -4321,11 +4403,49 @@ impl Redo {
         };
         if fold_delta > 0 {
             logged.fetch_add(fold_delta, Ordering::AcqRel);
+            self.logged_since_settled
+                .fetch_add(fold_delta, Ordering::AcqRel);
+        }
+        if let Some(sec) = commit_sec {
+            if sec > self.committed_commit_sec.load(Ordering::Relaxed) {
+                self.committed_commit_sec.fetch_max(sec, Ordering::Release);
+            }
         }
         if update_appended {
             self.appended.fetch_max(ts, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Folds any pending per-bucket `unreported_logged` deltas into `logged` and
+    /// `logged_since_settled` (called under `publish_gate.write()` inside [`Redo::switch`] so the
+    /// settled byte snapshot is exact when a checkpoint begins).
+    fn fold_all_unreported(&self) {
+        let mut turn_deltas = [0u64; 2];
+        for lane in &self.lanes {
+            for stripe in lane.stripes() {
+                for bucket in &stripe.buckets {
+                    for (t, delta) in turn_deltas.iter_mut().enumerate() {
+                        if let Some(unrep) = bucket.unreported_logged.get(t) {
+                            let v = unrep.swap(0, Ordering::AcqRel);
+                            *delta = delta.saturating_add(v);
+                        }
+                    }
+                }
+            }
+        }
+        let mut total = 0u64;
+        for (t, &delta) in turn_deltas.iter().enumerate() {
+            if delta > 0 {
+                if let Some(logged) = self.logged.get(t) {
+                    logged.fetch_add(delta, Ordering::AcqRel);
+                }
+                total = total.saturating_add(delta);
+            }
+        }
+        if total > 0 {
+            self.logged_since_settled.fetch_add(total, Ordering::AcqRel);
+        }
     }
 
     /// The turn a checkpoint cuts once it is durable (call under the clock's publish lock, at the
@@ -4340,6 +4460,7 @@ impl Redo {
     /// commits, so a seal reserved later still vouches for them.
     pub fn switch(&self, checkpoint_ts: u64) -> Result<usize> {
         self.wait_in_flight_through(checkpoint_ts)?;
+        self.fold_all_unreported();
         let open = self.current_parity();
         let halves = self.halves.get(open).ok_or_else(missing)?;
         let mut below = halves.below();
@@ -5060,12 +5181,12 @@ impl Redo {
                         return Err(LimboError::OutOfMemory);
                     }
                     ends.scratch.extend_from_slice(&seal_bytes);
+                    let seal_len = u64::try_from(seal_bytes.len()).unwrap_or(0);
                     if let Some(logged) = self.logged.get(t) {
-                        logged.fetch_add(
-                            u64::try_from(seal_bytes.len()).unwrap_or(0),
-                            Ordering::AcqRel,
-                        );
+                        logged.fetch_add(seal_len, Ordering::AcqRel);
                     }
+                    self.logged_since_settled
+                        .fetch_add(seal_len, Ordering::AcqRel);
                 }
 
                 let write_len = ends.scratch.len();
@@ -5232,6 +5353,83 @@ impl Redo {
             .first()
             .map_or(0, |n| n.load(Ordering::Relaxed))
             .saturating_add(self.logged.get(1).map_or(0, |n| n.load(Ordering::Relaxed)))
+    }
+
+    /// Fast O(1) folded redo bytes appended since the last settled checkpoint.
+    #[inline]
+    pub(crate) fn logged_since_settled_fast(&self) -> u64 {
+        self.logged_since_settled.load(Ordering::Acquire)
+    }
+
+    /// Exact redo bytes appended since the last settled checkpoint (including folded and unfolded
+    /// per-bucket deltas on the active turn).
+    pub(crate) fn logged_since_settled(&self) -> u64 {
+        let mut total = self.logged_since_settled.load(Ordering::Acquire);
+        for lane in &self.lanes {
+            for stripe in lane.stripes() {
+                for bucket in &stripe.buckets {
+                    for t in 0..2 {
+                        if let Some(u) = bucket.unreported_logged.get(t) {
+                            total = total.saturating_add(u.load(Ordering::Acquire));
+                        }
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Subtracts `settled` bytes from `logged_since_settled` once a checkpoint covering those
+    /// bytes finishes durably (`checkpoint_as`), leaving any bytes logged concurrently after the
+    /// checkpoint pause accurately counted.
+    pub(crate) fn subtract_logged_since_settled(&self, settled: u64) {
+        if settled == 0 {
+            return;
+        }
+        let _ =
+            self.logged_since_settled
+                .0
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(settled))
+                });
+    }
+
+    /// Resets in-memory redo bookkeeping after a recovery cut durably checkpoints at `covered_ts`
+    /// and wipes + syncs every `File::Redo { lane, turn }` to 0 bytes (`open_recovering_through`).
+    pub(crate) fn reset_after_cut_wipe(&self, next_turn: usize, covered_ts: u64) {
+        for lane in &self.lanes {
+            let mut ends = lane.ends.lock();
+            ends.offsets = [0, 0];
+            ends.scratch = Vec::new();
+            for stripe in lane.stripes() {
+                for bucket in &stripe.buckets {
+                    for t in 0..2 {
+                        if let Some(u) = bucket.unreported_logged.get(t) {
+                            u.store(0, Ordering::Release);
+                        }
+                        if let Some(f) = bucket.has_pending.get(t) {
+                            f.store(false, Ordering::Release);
+                        }
+                    }
+                    let mut p = bucket.pending.lock();
+                    for tb in &mut p.turns {
+                        tb.clear_reset();
+                    }
+                    bucket.dirty_since_ts.store(u64::MAX, Ordering::Release);
+                }
+            }
+            lane.durable.store(covered_ts, Ordering::Release);
+        }
+        for n in &self.logged {
+            n.store(0, Ordering::Release);
+        }
+        self.logged_since_settled.store(0, Ordering::Release);
+        for slot in &self.turn_sealed_max_ts {
+            slot.store(0, Ordering::Release);
+        }
+        self.turn.store(next_turn & 1, Ordering::Release);
+        self.checkpoint_durable.store(covered_ts, Ordering::Release);
+        self.appended.store(covered_ts, Ordering::Release);
     }
 
     /// Commit timestamp durably covered by `File::Data` checkpoints.
@@ -5612,19 +5810,76 @@ pub fn inspect_segments(disk: &dyn Disk) -> Result<Vec<RedoSegmentInfo>> {
 /// `ts > after_ts` (and `<= through_ts` when specified), sorted in ascending `ts` order with each
 /// record's `ts`, `commit_sec`, and `raft_index` (`S1c` / `S4a`).
 ///
-/// Validates complete multi-lane [`Op::EpochSeal`] fences before selecting records so unsealed or
-/// partially-sealed parallel epochs are never returned.
+/// Validates complete multi-lane [`Op::EpochSeal`] fences starting from the durable checkpoint
+/// floor on `disk` BEFORE filtering `ts > after_ts` so unsealed or partially-sealed parallel
+/// epochs are never returned and mid-epoch / post-seal cursors never stall. Returns a typed
+/// [`LimboError::InvalidArgument`] gap error when `after_ts` precedes the durable checkpoint and
+/// required pre-checkpoint redo turns were already truncated.
 pub fn read_committed_records(
     disk: &dyn Disk,
     after_ts: u64,
     through_ts: Option<u64>,
 ) -> Result<Vec<RedoRecordEntry>> {
+    let checkpoint_ts = super::durable::durable_checkpoint_ts(disk)?;
+    read_committed_records_from_floor(disk, checkpoint_ts, after_ts, through_ts)
+}
+
+/// [`read_committed_records`] using a caller-known durable `checkpoint_ts` floor (O(1) on live
+/// [`super::durable::Database`] without re-reading checkpoint journals).
+pub(crate) fn read_committed_records_from_floor(
+    disk: &dyn Disk,
+    checkpoint_ts: u64,
+    after_ts: u64,
+    through_ts: Option<u64>,
+) -> Result<Vec<RedoRecordEntry>> {
+    if through_ts.is_some_and(|limit| limit <= after_ts) {
+        return Ok(Vec::new());
+    }
     let found = read(disk)?;
     let cut = match through_ts {
         Some(limit) => RecoveryCut::CommitTs(limit),
         None => RecoveryCut::All,
     };
-    let (_, entries) = merge_through_entries(found, disk.lanes(), after_ts, cut, true)?;
+    if after_ts >= checkpoint_ts {
+        let (_, mut entries) =
+            merge_through_entries(found, disk.lanes(), checkpoint_ts, cut, true)?;
+        entries.retain(|e| e.record.ts > after_ts);
+        return Ok(entries);
+    }
+
+    // `after_ts < checkpoint_ts`: validate from the earliest base floor `<= after_ts` needed to
+    // verify any `Op::EpochSeal` spanning `after_ts`, and fail closed if pre-checkpoint history
+    // covering `(after_ts..=checkpoint_ts]` was already truncated.
+    let mut validate_from = after_ts;
+    let mut max_ts_on_disk = 0u64;
+    loop {
+        let mut lowered = validate_from;
+        for f in &found {
+            for (record, _, _) in &f.records {
+                max_ts_on_disk = max_ts_on_disk.max(record.ts);
+                if let Some((from_ts, _)) = extract_epoch_seal(record)? {
+                    if from_ts < lowered && record.ts > lowered {
+                        lowered = from_ts;
+                    }
+                }
+            }
+        }
+        if lowered == validate_from {
+            break;
+        }
+        validate_from = lowered;
+    }
+    let (replay, mut entries) =
+        merge_through_entries(found, disk.lanes(), validate_from, cut, true)?;
+    if replay.durable_newest < checkpoint_ts
+        && (replay.durable_newest <= after_ts || max_ts_on_disk > replay.durable_newest)
+    {
+        return Err(LimboError::InvalidArgument(format!(
+            "versioned storage: redo history before checkpoint ts {checkpoint_ts} already \
+             truncated (requested after_ts={after_ts})"
+        )));
+    }
+    entries.retain(|e| e.record.ts > after_ts);
     Ok(entries)
 }
 
@@ -5634,6 +5889,8 @@ pub struct Replay {
     pub records: Vec<Record>,
     /// The last commit replayed (the checkpoint's, with none after it).
     pub newest: u64,
+    /// Highest seal-validated durable timestamp found before applying `cut`.
+    pub(crate) durable_newest: u64,
     /// `ends[lane][turn]`: where each file's records end once cut after the last it replayed.
     pub ends: Vec<[u64; 2]>,
     /// Richest [`HeaderFormat`] decoded across all kept replayed records.
@@ -5648,6 +5905,15 @@ pub struct Replay {
     pub max_commit_sec: u64,
     /// Last `(ts, raft_index)` observed across all kept replayed records.
     pub last_raft_index: Option<(u64, u64)>,
+}
+
+/// Per-file `(ts, end_offset)` spans captured during Phase 1 of [`merge_through_entries`] so
+/// Phase 2 computes exact post-cut truncation offsets even when `FLAG_EPOCH_MEMBER` records appear
+/// out of `ts` order within a lane file.
+struct FileSpans {
+    lane: usize,
+    turn: usize,
+    spans: Vec<(u64, u64)>,
 }
 
 /// Returns `Ok(Some((from_ts, members)))` if `record` is a valid standalone [`Op::EpochSeal`],
@@ -5909,7 +6175,7 @@ fn merge_through_entries(
     // Collect the complete seal-validated durable prefix (and each file's record order for exact
     // post-cut `ends` computation) BEFORE applying `cut`.
     let mut durable_ends = vec![[0u64; 2]; lanes];
-    let mut file_spans: Vec<(usize, usize, Vec<(u64, u64)>)> = Vec::new();
+    let mut file_spans: Vec<FileSpans> = Vec::new();
     let mut durable_entries: Vec<(RedoRecordEntry, Option<HeaderFormat>)> = Vec::new();
     for f in found {
         let mut keep = 0u64;
@@ -5951,7 +6217,11 @@ fn merge_through_entries(
         if let Some(e) = durable_ends.get_mut(f.lane).and_then(|e| e.get_mut(f.turn)) {
             *e = keep;
         }
-        file_spans.push((f.lane, f.turn, spans_in_file));
+        file_spans.push(FileSpans {
+            lane: f.lane,
+            turn: f.turn,
+            spans: spans_in_file,
+        });
     }
     durable_entries.sort_unstable_by_key(|(entry, _)| entry.record.ts);
 
@@ -6019,16 +6289,14 @@ fn merge_through_entries(
     };
     let ends = if cut_trimmed {
         let mut cut_ends = vec![[0u64; 2]; lanes];
-        for (lane, turn, spans) in file_spans {
+        for fs in file_spans {
             let mut keep = 0u64;
-            for (rec_ts, end) in spans {
+            for (rec_ts, end) in fs.spans {
                 if rec_ts <= newest {
-                    keep = end;
-                } else {
-                    break;
+                    keep = keep.max(end);
                 }
             }
-            if let Some(e) = cut_ends.get_mut(lane).and_then(|e| e.get_mut(turn)) {
+            if let Some(e) = cut_ends.get_mut(fs.lane).and_then(|e| e.get_mut(fs.turn)) {
                 *e = keep;
             }
         }
@@ -6082,6 +6350,7 @@ fn merge_through_entries(
         Replay {
             records,
             newest,
+            durable_newest: newest_durable,
             ends,
             header_format,
             metas,
