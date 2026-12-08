@@ -737,6 +737,24 @@ impl HeaderDelta {
         self.mask & !Self::BIT_PG_NEXT_OID
     }
 
+    /// True iff no header field is selected by this delta.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.mask == 0
+    }
+
+    /// Merges `newer` on top of `self`, preserving monotonic `pg_next_oid`.
+    #[inline]
+    #[must_use]
+    pub const fn merge(self, newer: Self) -> Self {
+        let values = newer.apply_to(self.values);
+        Self {
+            mask: self.mask | newer.mask,
+            values,
+        }
+    }
+
     /// Applies only the fields selected by `self.mask` onto `base`, enforcing monotonic
     /// `pg_next_oid`.
     pub const fn apply_to(self, mut base: HeaderMetadata) -> HeaderMetadata {
@@ -777,15 +795,6 @@ impl HeaderDelta {
             base.page_size = self.values.page_size;
         }
         base
-    }
-
-    /// Merges a later delta `newer` on top of `self`.
-    #[inline]
-    pub const fn merge(self, newer: Self) -> Self {
-        Self {
-            mask: self.mask | newer.mask,
-            values: newer.apply_to(self.values),
-        }
     }
 }
 

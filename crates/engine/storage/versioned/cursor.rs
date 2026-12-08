@@ -39,7 +39,8 @@ use super::durable::Database;
 use super::durable::RowLock;
 use super::overflow;
 use super::version::{
-    GetIntoCtx, GetIntoState, HeldTree, LeafSlice, RowidTryAlloc, Snapshot, Txn, VTree,
+    GetIntoCtx, GetIntoState, HeldTree, LeafSlice, OverlayLookup, RowidTryAlloc, SharedSpeculative,
+    Snapshot, Txn, VTree, VersionedOverlay,
 };
 use crate::error::LimboError;
 #[cfg(any(test, injected_yields))]
@@ -518,6 +519,68 @@ impl Rows {
         Ok((k, &joined.value))
     }
 
+    /// [`Rows::whole`] for speculative cursors: resolves overflow chunks (`tree = 2`) from the
+    /// chained [`VersionedOverlay`] first and falls back to live `db` at `snap`.
+    fn whole_speculative(
+        &mut self,
+        i: usize,
+        db: &Database,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        overlay: &SharedSpeculative,
+    ) -> Result<(&[u8], &[u8])> {
+        let Self {
+            copy,
+            bytes,
+            at,
+            joined,
+            ..
+        } = self;
+        let (k, v) = cell(bytes, at, i)?;
+        if !overflow::continues(k, v) {
+            return Ok((k, v));
+        }
+        let row = Some((*copy, i));
+        if joined.row != row {
+            joined.row = None;
+            joined.value.clear();
+            joined.value.extend_from_slice(v);
+            let max_chunks = overflow::max_chunks(k)?;
+            let ov_guard = overlay.lock();
+            let ov = ov_guard.as_ref().ok_or_else(ended)?;
+            for idx in 0..=max_chunks {
+                let ck = overflow::chunk_key(tree, k, idx);
+                let chunk_opt = match ov.lookup(2, &ck) {
+                    OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                    OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                    OverlayLookup::Fallthrough => db.v.with_tree_at(2, snap, |chunks| {
+                        chunks.get(&db.v.pool, d, &db.v.clock, snap, &ck)
+                    })?,
+                };
+                match chunk_opt {
+                    Some(chunk) => {
+                        joined
+                            .value
+                            .try_reserve(chunk.len())
+                            .map_err(|_| LimboError::OutOfMemory)?;
+                        joined.value.extend_from_slice(&chunk);
+                    }
+                    None => break,
+                }
+            }
+            if joined.value.capacity() > joined.value.len().saturating_mul(4) {
+                joined.value.shrink_to(joined.value.len());
+            }
+            joined.row = row;
+            #[cfg(test)]
+            {
+                joined.joins += 1;
+            }
+        }
+        Ok((k, &joined.value))
+    }
+
     /// How many rows' chunks were put back (tests count the work a read does).
     #[cfg(test)]
     fn joins(&self) -> u64 {
@@ -596,11 +659,23 @@ impl Rows {
 /// rolled back while a cursor still held it), which a cursor's write is refused for.
 pub type SharedTxn = Arc<Mutex<Option<Txn>>>;
 
-/// What a cursor may do: read as a snapshot sees the tree, or also write in a transaction (whose
-/// snapshot it reads as).
+/// What a cursor may do: read as a snapshot sees the tree, write in a live transaction, or execute
+/// speculatively against a budget-charged [`VersionedOverlay`] without mutating live storage.
 pub enum Access {
     Read(Snapshot),
     Write(SharedTxn),
+    Speculative {
+        snap: Snapshot,
+        overlay: SharedSpeculative,
+    },
+}
+
+/// Cold per-cursor cache used solely when [`Access::Speculative`] is active (`None` on all
+/// standalone read/write cursors).
+struct SpeculativeCursor {
+    overlay: SharedSpeculative,
+    cached_seq: u64,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 fn ended() -> LimboError {
@@ -698,6 +773,11 @@ pub struct VersionedCursor {
     /// over many leaves (a count, a clear, a skip past rows the snapshot can't see) asks it at
     /// each leaf whether the statement was interrupted, so it stops there, not at the tree's end.
     conn: Weak<Connection>,
+    /// Generation ID of `self.db` when this cursor was opened, preventing cross-generation cursor
+    /// reuse even if allocator addresses repeat after [`Storage::install_snapshot`].
+    gen_id: u64,
+    /// Cold speculative overlay state (`None` on all non-speculative cursors).
+    speculative: Option<Box<SpeculativeCursor>>,
     /// This cursor among the connection's, for its yield injector's bookkeeping (tests only).
     #[cfg(any(test, injected_yields))]
     yield_instance: u64,
@@ -805,14 +885,30 @@ impl VersionedCursor {
         pager: Arc<Pager>,
     ) -> Result<Self> {
         let root_page = i64::try_from(tree).map_err(|_| LimboError::IntegerOverflow)?;
-        let (snap, txn) = match access {
-            Access::Read(snap) => (snap, None),
+        let (snap, txn, speculative) = match access {
+            Access::Read(snap) => (snap, None, None),
             Access::Write(txn) => {
                 let snap = txn.lock().as_ref().ok_or_else(ended)?.snapshot();
-                (snap, Some(txn))
+                (snap, Some(txn), None)
             }
+            Access::Speculative { snap, overlay } => (
+                snap,
+                None,
+                Some(Box::new(SpeculativeCursor {
+                    overlay,
+                    cached_seq: u64::MAX,
+                    rows: Vec::new(),
+                })),
+            ),
         };
-        let vtree = db.v.tree_arc(tree, &snap)?;
+        let vtree = if speculative.is_some() {
+            match db.v.tree_arc(tree, &snap) {
+                Ok(vt) => vt,
+                Err(_) => db.v.tree_arc(1, &snap)?,
+            }
+        } else {
+            db.v.tree_arc(tree, &snap)?
+        };
         Ok(Self {
             db,
             tree,
@@ -833,17 +929,35 @@ impl VersionedCursor {
             prefix_lo_buf: None,
             prefix_hi_buf: None,
             conn: Weak::new(),
+            gen_id: 0,
+            speculative,
             #[cfg(any(test, injected_yields))]
             yield_instance: 0,
         })
     }
 
-    /// Whether this recycled cursor targets the exact same `(db, tree)` at the same catalog epoch,
-    /// on a tree not dropped when it opened: one dropped is opened again, for the snapshot it
-    /// then serves (`AC-NS.2.5`).
+    /// Stamps this cursor with its owning [`super::switch::Generation::gen_id`].
     #[inline]
-    pub(crate) fn can_reuse_for(&self, db: &Arc<Database>, tree: u64, catalog_epoch: u64) -> bool {
-        Arc::ptr_eq(&self.db, db) && self.tree == tree && self.vtree.reusable_at(catalog_epoch)
+    pub(crate) fn with_gen_id(mut self, gen_id: u64) -> Self {
+        self.gen_id = gen_id;
+        self
+    }
+
+    /// Whether this recycled cursor targets the exact same `(db, gen_id, tree)` at the same catalog
+    /// epoch, on a tree not dropped when it opened (`AC-NS.2.5`, `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+    #[inline]
+    pub(crate) fn can_reuse_for(
+        &self,
+        db: &Arc<Database>,
+        gen_id: u64,
+        tree: u64,
+        catalog_epoch: u64,
+    ) -> bool {
+        self.speculative.is_none()
+            && self.gen_id == gen_id
+            && Arc::ptr_eq(&self.db, db)
+            && self.tree == tree
+            && self.vtree.reusable_at(catalog_epoch)
     }
 
     #[inline]
@@ -856,6 +970,7 @@ impl VersionedCursor {
     /// warm `Descender` inner-page cache, `Rows` buffers, `ImmutableRecord`, and prefix buffers.
     pub(crate) fn rebind_idle(&mut self) {
         self.txn = None;
+        self.speculative = None;
         self.snap = Snapshot::idle();
         self.at = At::Nowhere;
         self.null_flag = false;
@@ -874,18 +989,28 @@ impl VersionedCursor {
 
     /// Rebinds an idle recycled cursor in place to `access` with zero heap allocations.
     pub(crate) fn rebind(&mut self, access: Access) -> Result<()> {
-        let (snap, txn) = match access {
-            Access::Read(snap) => (snap, None),
+        let (snap, txn, speculative) = match access {
+            Access::Read(snap) => (snap, None, None),
             Access::Write(txn) => {
                 let snap = txn.lock().as_ref().ok_or_else(ended)?.snapshot();
-                (snap, Some(txn))
+                (snap, Some(txn), None)
             }
+            Access::Speculative { snap, overlay } => (
+                snap,
+                None,
+                Some(Box::new(SpeculativeCursor {
+                    overlay,
+                    cached_seq: u64::MAX,
+                    rows: Vec::new(),
+                })),
+            ),
         };
-        if self.vtree.current(&self.db.v, Some(snap.start)).is_none() {
+        if speculative.is_none() && self.vtree.current(&self.db.v, Some(snap.start)).is_none() {
             self.vtree = self.db.v.tree_arc(self.tree, &snap)?;
         }
         self.snap = snap;
         self.txn = txn;
+        self.speculative = speculative;
         self.at = At::Nowhere;
         self.null_flag = false;
         self.leave();
@@ -904,6 +1029,7 @@ impl VersionedCursor {
     /// or a copy no longer the leaf's rows (the row is then read again, row-at-a-time).
     pub(crate) fn table_leaf_under_cursor(&self) -> Option<LeafUnderCursor<'_>> {
         if self.null_flag
+            || self.speculative.is_some()
             || self.rows.exact
             || self.order.info().is_some()
             || self.blob.is_some()
@@ -956,6 +1082,13 @@ impl VersionedCursor {
 
     /// Current mutation sequence of this cursor's transaction (`0` for read-only snapshots).
     fn current_mutation_seq(&self) -> Option<u64> {
+        if let Some(ref spec) = self.speculative {
+            return spec
+                .overlay
+                .lock()
+                .as_ref()
+                .map(VersionedOverlay::mutation_seq);
+        }
         match &self.txn {
             None => Some(0),
             Some(shared) => shared.lock().as_ref().map(|txn| txn.mutation_seq()),
@@ -966,6 +1099,9 @@ impl VersionedCursor {
     /// concurrent other transactions cannot alter `self.snap`'s immutable snapshot, so an
     /// unchanged `Txn::mutation_seq` proves freshness without re-copying leaves under write load.
     fn fresh(&self) -> Result<bool> {
+        if self.speculative.is_some() {
+            return Ok(self.current_mutation_seq() == Some(self.rows.mutation_seq));
+        }
         if self.rows.exact {
             return Ok(self.current_mutation_seq() == Some(self.rows.mutation_seq));
         }
@@ -973,6 +1109,126 @@ impl VersionedCursor {
             return Ok(true);
         }
         Ok(self.db.v.pool.version(self.rows.leaf)? == self.rows.version)
+    }
+
+    /// Refreshes the speculative cursor's merged sorted view of `self.tree` against `self.db` +
+    /// overlay chain whenever the overlay's `mutation_seq` advanced.
+    fn refresh_speculative_rows(&mut self) -> Result<u64> {
+        let Some(ref mut spec) = self.speculative else {
+            return Err(ended());
+        };
+        let guard = spec.overlay.lock();
+        let ov = guard.as_ref().ok_or_else(ended)?;
+        let seq = ov.mutation_seq();
+        if spec.cached_seq == seq {
+            return Ok(seq);
+        }
+        let mut live_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        if ov.tree_status(self.tree).is_none() {
+            let db = &self.db;
+            let snap = &self.snap;
+            let tree = self.tree;
+            let mut d = Descender::new();
+            let _ = db.v.for_each_row_at(&mut d, snap, tree, |k, v| {
+                let resolved = db.v.resolve_escrow_record_at(tree, k, snap.start, v)?;
+                live_rows.push((k.to_vec(), resolved));
+                Ok(true)
+            });
+        }
+        let cmp = self.order.comparator();
+        spec.rows = ov.merge_tree_rows(self.tree, live_rows, &*cmp);
+        spec.cached_seq = seq;
+        Ok(seq)
+    }
+
+    fn load_speculative_slice(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        seq: u64,
+        at_idx: usize,
+    ) -> Result<()> {
+        let Some(ref spec) = self.speculative else {
+            return Err(ended());
+        };
+        self.rows.bump_copy();
+        self.rows.exact = false;
+        self.rows.leaf = 0;
+        self.rows.version = 0;
+        self.rows.low = None;
+        self.rows.high = None;
+        self.rows.right = None;
+        self.rows.edge = None;
+        self.rows.end = true;
+        self.rows.mutation_seq = seq;
+        self.rows.bytes.clear();
+        self.rows.at.clear();
+        self.rows.joined.row = None;
+        let slice = spec.rows.get(start_idx..end_idx).unwrap_or(&[]);
+        for (k, v) in slice {
+            self.rows.at.push((self.rows.bytes.len(), k.len(), v.len()));
+            self.rows.bytes.extend_from_slice(k);
+            self.rows.bytes.extend_from_slice(v);
+        }
+        self.at = if self.rows.is_empty() {
+            At::Nowhere
+        } else {
+            At::Row(at_idx)
+        };
+        Ok(())
+    }
+
+    fn speculative_first_after(&mut self, point: &Point<'_>) -> Result<bool> {
+        let seq = self.refresh_speculative_rows()?;
+        let (start_idx, total) = {
+            let Some(ref spec) = self.speculative else {
+                return Err(ended());
+            };
+            let mut idx = 0usize;
+            while let Some((k, _)) = spec.rows.get(idx) {
+                if !self.order.before(point, k)? {
+                    break;
+                }
+                idx = idx.saturating_add(1);
+            }
+            (idx, spec.rows.len())
+        };
+        if start_idx >= total {
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+            self.rows.mutation_seq = seq;
+            self.at = At::Nowhere;
+            return Ok(false);
+        }
+        self.load_speculative_slice(start_idx, total, seq, 0)?;
+        Ok(true)
+    }
+
+    fn speculative_last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+        let seq = self.refresh_speculative_rows()?;
+        let end_idx = {
+            let Some(ref spec) = self.speculative else {
+                return Err(ended());
+            };
+            let mut idx = 0usize;
+            while let Some((k, _)) = spec.rows.get(idx) {
+                if !self.order.before(point, k)? {
+                    break;
+                }
+                idx = idx.saturating_add(1);
+            }
+            idx
+        };
+        if end_idx == 0 {
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+            self.rows.mutation_seq = seq;
+            self.at = At::Nowhere;
+            return Ok(false);
+        }
+        let last = end_idx.saturating_sub(1);
+        self.load_speculative_slice(0, end_idx, seq, last)?;
+        Ok(true)
     }
 
     /// Seals any active unsealed parallel epoch and renews the snapshot of an autocommit write
@@ -1009,6 +1265,9 @@ impl VersionedCursor {
         point: &Point<'_>,
         from: Option<(u64, Option<Vec<u8>>)>,
     ) -> Result<bool> {
+        if self.speculative.is_some() {
+            return self.speculative_first_after(point);
+        }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
@@ -1072,6 +1331,9 @@ impl VersionedCursor {
     /// Places the cursor on the last row before `point`; on no row if there is none. Whether it
     /// found one.
     fn last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+        if self.speculative.is_some() {
+            return self.speculative_last_before(point);
+        }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let mutation_seq = self.current_mutation_seq().unwrap_or(u64::MAX);
         let Self {
@@ -1185,6 +1447,9 @@ impl VersionedCursor {
         &mut self,
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
+        if self.speculative.is_some() {
+            return Ok(None);
+        }
         let shared = self.txn()?;
         {
             let mut guard = shared.lock();
@@ -1210,6 +1475,9 @@ impl VersionedCursor {
     /// seeded once from committed rows without recording an SSI tail-of-table range read,
     /// `AC-NS.2.1`). Returns `Ok(None)` if `count` would overflow `i64::MAX`.
     pub(crate) fn next_rowid_block(&mut self, count: usize) -> Result<Option<i64>> {
+        if self.speculative.is_some() {
+            return Ok(None);
+        }
         let Ok(count_i64) = i64::try_from(count) else {
             return Ok(None);
         };
@@ -1237,6 +1505,11 @@ impl VersionedCursor {
     /// `from` to `to` (none: from the least, to the greatest): `Versioned::keep_read`. A reading
     /// cursor keeps none (a snapshot never validates), nor one whose transaction has ended.
     fn note(&self, from: Option<&[u8]>, to: Option<&[u8]>) -> Result<()> {
+        if let Some(ref spec) = self.speculative {
+            let mut guard = spec.overlay.lock();
+            let ov = guard.as_mut().ok_or_else(ended)?;
+            return ov.record_read_range(self.tree, from, to);
+        }
         let Some(txn) = &self.txn else {
             return Ok(());
         };
@@ -1275,10 +1548,24 @@ impl VersionedCursor {
     fn current(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         self.settle()?;
         match self.at {
-            At::Row(i) => self
-                .rows
-                .whole(i, &self.db, &mut self.d, &self.snap, self.tree)
-                .map(Some),
+            At::Row(i) => {
+                if let Some(ref spec) = self.speculative {
+                    self.rows
+                        .whole_speculative(
+                            i,
+                            &self.db,
+                            &mut self.d,
+                            &self.snap,
+                            self.tree,
+                            &spec.overlay,
+                        )
+                        .map(Some)
+                } else {
+                    self.rows
+                        .whole(i, &self.db, &mut self.d, &self.snap, self.tree)
+                        .map(Some)
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -1386,6 +1673,59 @@ impl VersionedCursor {
     /// latches and whole-leaf copies of unrelated rows while releasing the joined overflow buffer
     /// whenever moving off overflow rows (`AC-NS.2.4`).
     fn seek_rowid_exact(&mut self, key: [u8; 8]) -> Result<SeekResult> {
+        if let Some(overlay_arc) = self.speculative.as_ref().map(|s| Arc::clone(&s.overlay)) {
+            self.null_flag = false;
+            self.leave();
+            let used_last_copy = self.rows.joined.row.take().is_some();
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+            self.rows.exact = false;
+            let (found_val, seq) = {
+                let mut guard = overlay_arc.lock();
+                let ov = guard.as_mut().ok_or_else(ended)?;
+                ov.record_read_key(self.tree, &key)?;
+                let found = match ov.lookup(self.tree, &key) {
+                    OverlayLookup::Put(bytes) => Some(bytes.to_vec()),
+                    OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => None,
+                    OverlayLookup::Fallthrough => {
+                        let raw = self.db.v.with_tree_at(self.tree, &self.snap, |vt| {
+                            vt.get(
+                                &self.db.v.pool,
+                                &mut self.d,
+                                &self.db.v.clock,
+                                &self.snap,
+                                &key,
+                            )
+                        })?;
+                        match raw {
+                            Some(bytes) => Some(self.db.v.resolve_escrow_record_at(
+                                self.tree,
+                                &key,
+                                self.snap.start,
+                                bytes,
+                            )?),
+                            None => None,
+                        }
+                    }
+                };
+                (found, ov.mutation_seq())
+            };
+            if let Some(val) = found_val {
+                let has_overflow = overflow::continues(&key, &val);
+                self.rows.release_joined(used_last_copy, has_overflow);
+                self.rows.bytes.extend_from_slice(&key);
+                self.rows.bytes.extend_from_slice(&val);
+                self.rows.at.push((0, key.len(), val.len()));
+                self.rows.exact = true;
+                self.rows.mutation_seq = seq;
+                self.rows.bump_copy();
+                self.at = At::Row(0);
+                return Ok(SeekResult::Found);
+            }
+            self.rows.release_joined(used_last_copy, false);
+            self.at = At::Nowhere;
+            return Ok(SeekResult::NotFound);
+        }
         self.null_flag = false;
         self.leave();
         let used_last_copy = self.rows.joined.row.take().is_some();
@@ -1496,6 +1836,25 @@ impl VersionedCursor {
         info: &IndexInfo,
         compare: RecordCompare,
     ) -> Result<SeekResult> {
+        if self.speculative.is_some() {
+            let point = Point::Probe {
+                values,
+                compare,
+                tie: get_tie_breaker_from_seek_op(SeekOp::GE { eq_only: false }),
+            };
+            let found = self.place(&point, SeekOp::GE { eq_only: false })?;
+            if found {
+                if let Some(k) = self.current_key()? {
+                    if compare.compare_payload(k, values.iter(), info, Ordering::Equal)?
+                        == Ordering::Equal
+                    {
+                        return Ok(SeekResult::Found);
+                    }
+                }
+            }
+            self.at = At::Nowhere;
+            return Ok(SeekResult::NotFound);
+        }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         self.null_flag = false;
         self.leave();
@@ -2178,6 +2537,65 @@ impl VersionedCursor {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8], table_rowid: Option<i64>) -> Result<()> {
+        if let Some(ref spec) = self.speculative {
+            let (head, chunks) = overflow::split(key, value)?;
+            let mut guard = spec.overlay.lock();
+            let ov = guard.as_mut().ok_or_else(ended)?;
+            // Clean up any excess overflow chunks beyond the new chunk count.
+            let prev_had_overflow = match ov.lookup(self.tree, key) {
+                OverlayLookup::Put(prev) => overflow::continues(key, prev),
+                OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => false,
+                OverlayLookup::Fallthrough => self
+                    .db
+                    .v
+                    .with_tree_at(self.tree, &self.snap, |vt| {
+                        vt.get(
+                            &self.db.v.pool,
+                            &mut self.d,
+                            &self.db.v.clock,
+                            &self.snap,
+                            key,
+                        )
+                    })?
+                    .is_some_and(|prev| overflow::continues(key, &prev)),
+            };
+            let mut new_chunks = 0u32;
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                let idx = u32::try_from(i).map_err(|_| LimboError::IntegerOverflow)?;
+                let ck = overflow::chunk_key(self.tree, key, idx);
+                ov.put(2, ck, chunk.to_vec())?;
+                new_chunks = idx.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            }
+            if prev_had_overflow {
+                let max_chunks = overflow::max_chunks(key)?;
+                for idx in new_chunks..=max_chunks {
+                    let ck = overflow::chunk_key(self.tree, key, idx);
+                    let exists = match ov.lookup(2, &ck) {
+                        OverlayLookup::Put(_) => true,
+                        OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => false,
+                        OverlayLookup::Fallthrough => self
+                            .db
+                            .v
+                            .with_tree_at(2, &self.snap, |vt| {
+                                vt.get(
+                                    &self.db.v.pool,
+                                    &mut self.d,
+                                    &self.db.v.clock,
+                                    &self.snap,
+                                    &ck,
+                                )
+                            })?
+                            .is_some(),
+                    };
+                    if !exists {
+                        break;
+                    }
+                    ov.remove(2, ck)?;
+                }
+            }
+            ov.put(self.tree, key.to_vec(), head.to_vec())?;
+            return self.order.check();
+        }
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
@@ -2187,6 +2605,56 @@ impl VersionedCursor {
     }
 
     fn remove(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(ref spec) = self.speculative {
+            let mut guard = spec.overlay.lock();
+            let ov = guard.as_mut().ok_or_else(ended)?;
+            let prev_had_overflow = match ov.lookup(self.tree, key) {
+                OverlayLookup::Put(prev) => overflow::continues(key, prev),
+                OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => false,
+                OverlayLookup::Fallthrough => self
+                    .db
+                    .v
+                    .with_tree_at(self.tree, &self.snap, |vt| {
+                        vt.get(
+                            &self.db.v.pool,
+                            &mut self.d,
+                            &self.db.v.clock,
+                            &self.snap,
+                            key,
+                        )
+                    })?
+                    .is_some_and(|prev| overflow::continues(key, &prev)),
+            };
+            if prev_had_overflow {
+                let max_chunks = overflow::max_chunks(key)?;
+                for idx in 0..=max_chunks {
+                    let ck = overflow::chunk_key(self.tree, key, idx);
+                    let exists = match ov.lookup(2, &ck) {
+                        OverlayLookup::Put(_) => true,
+                        OverlayLookup::Removed | OverlayLookup::TreeNewEmpty => false,
+                        OverlayLookup::Fallthrough => self
+                            .db
+                            .v
+                            .with_tree_at(2, &self.snap, |vt| {
+                                vt.get(
+                                    &self.db.v.pool,
+                                    &mut self.d,
+                                    &self.db.v.clock,
+                                    &self.snap,
+                                    &ck,
+                                )
+                            })?
+                            .is_some(),
+                    };
+                    if !exists {
+                        break;
+                    }
+                    ov.remove(2, ck)?;
+                }
+            }
+            ov.remove(self.tree, key.to_vec())?;
+            return self.order.check();
+        }
         let txn = self.txn()?;
         let mut txn = txn.lock();
         let txn = txn.as_mut().ok_or_else(ended)?;
@@ -2197,12 +2665,18 @@ impl VersionedCursor {
     /// The transaction takes the row the cursor is on before its statement changes it, and the
     /// cursor's columns are then its newest version's ([`super::version::VTree::lock`]).
     pub(crate) fn lock_row(&mut self) -> Result<RowLocked> {
+        if self.speculative.is_some() {
+            return Ok(RowLocked::Held);
+        }
         let Some(key) = self.current_key()? else {
             return Err(LimboError::InternalError(
                 "a row's lock with the cursor on no row".into(),
             ));
         };
         let key = key.to_vec();
+        if self.speculative.is_some() {
+            return Ok(RowLocked::Held);
+        }
         let shared = self.txn()?;
         let locked = {
             let mut txn = shared.lock();
@@ -2226,6 +2700,9 @@ impl VersionedCursor {
     /// ([`super::version::Txn::newest`]): an index's, whose entry for a row its statement follows
     /// to a later version is that version's.
     pub(crate) fn read_newest(&mut self) -> Result<()> {
+        if self.speculative.is_some() {
+            return Ok(());
+        }
         let shared = self.txn()?;
         let newest = shared.lock().as_ref().ok_or_else(ended)?.newest();
         self.leave();
@@ -2239,7 +2716,7 @@ impl VersionedCursor {
     /// if written (cursor positioned at `At::Put(key)`), or `Ok(false)` with zero mutations so the
     /// caller falls back cleanly to standard `exists()` + conflict handling.
     pub(crate) fn insert_rowid_if_absent(&mut self, rowid: i64, value: &[u8]) -> Result<bool> {
-        if self.order.info().is_some() {
+        if self.speculative.is_some() || self.order.info().is_some() {
             return Ok(false);
         }
         let key = rowid_key(rowid);
@@ -2308,6 +2785,28 @@ impl VersionedCursor {
             return Ok(super::version::BatchInsertOutcome::AllInserted);
         }
         self.leave();
+        if self.speculative.is_some() {
+            let mut last_key: Option<&[u8]> = None;
+            for (idx, &(key, value)) in rows.iter().enumerate() {
+                if key.len() == 8 {
+                    let mut k8 = [0u8; 8];
+                    k8.copy_from_slice(key);
+                    if self.seek_rowid_exact(k8)? == SeekResult::Found {
+                        return Ok(super::version::BatchInsertOutcome::ConflictAt {
+                            pos: idx,
+                            inserted: idx,
+                        });
+                    }
+                }
+                self.put(key, value, None)?;
+                last_key = Some(key);
+            }
+            if let Some(last) = last_key {
+                self.at = At::Put(CursorKey::from_slice(last));
+            }
+            self.null_flag = false;
+            return Ok(super::version::BatchInsertOutcome::AllInserted);
+        }
         let shared = self.txn()?;
         let outcome = {
             let mut guard = shared.lock();

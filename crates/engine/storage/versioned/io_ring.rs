@@ -6758,6 +6758,33 @@ mod windows_ioring {
 #[cfg(target_os = "windows")]
 pub use windows_ioring::WindowsIoRingBackend;
 
+/// Atomically replaces `to` with `from` on Windows using `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` (`CLAUDE.md §12` allowlist;
+/// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+#[cfg(target_os = "windows")]
+pub(super) fn atomic_replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from_wide: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_wide: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `from_wide` and `to_wide` are valid NUL-terminated UTF-16 buffers that outlive
+    // the synchronous `MoveFileExW` call; `MoveFileExW` returns 0 on failure and sets last error.
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Opens a file handle configured for [`IoRingBackend`] usage on the host OS
 /// (read+write, creating when `create == true`; sets `FILE_FLAG_OVERLAPPED` on Windows so
 /// pre-Win11 IOCP fallback can run asynchronously without falling back to synchronous I/O).

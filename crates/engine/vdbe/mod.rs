@@ -1172,7 +1172,10 @@ pub struct ProgramState {
     pub(crate) async_commit_durability: bool,
     /// Committed versioned transaction awaiting built-in group-commit `F_FULLFSYNC` before
     /// `Statement` may acknowledge `StepResult::Done`.
-    pub(crate) pending_durable: Option<(Arc<crate::storage::versioned::switch::Switch>, u64)>,
+    pub(crate) pending_durable: Option<(
+        Arc<crate::storage::versioned::switch::Switch>,
+        crate::storage::versioned::switch::DurableFence,
+    )>,
 }
 
 /// Intra-statement affected-row set for multi-row PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`.
@@ -1758,7 +1761,7 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => (cursor.as_mut() as &mut dyn std::any::Any)
                     .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
                     .is_some_and(|vc| {
-                        if vc.belongs_to(db) {
+                        if vc.belongs_to(&db) {
                             vc.rebind_idle();
                             true
                         } else {
@@ -4467,8 +4470,8 @@ impl Program {
                     {
                         if let Some(main) = self.connection.versioned.as_ref() {
                             match main.finish_with_durability(false, true) {
-                                Ok(Some(ts)) => {
-                                    program_state.pending_durable = Some((Arc::clone(main), ts));
+                                Ok(Some(fence)) => {
+                                    program_state.pending_durable = Some((Arc::clone(main), fence));
                                     Ok(())
                                 }
                                 Ok(None) => Ok(()),
@@ -5177,6 +5180,11 @@ impl Program {
                         | LimboError::Raise(..)
                         | LimboError::Postgres { .. }
                         | LimboError::IntegerOverflow
+                        | LimboError::ParseError(_)
+                        | LimboError::TooBig
+                        | LimboError::SqlError(_)
+                        | LimboError::InvalidArgument(_)
+                        | LimboError::ConversionError(_)
                 )
             ) {
                 if let Err(e) = self.settle_shown_snapshot() {

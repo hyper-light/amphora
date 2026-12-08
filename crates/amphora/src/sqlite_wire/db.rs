@@ -6,7 +6,7 @@ use std::task::{Context, Poll, Waker};
 
 use amphora_api::Refusal;
 use amphora_engine::storage::versioned::memory::Source;
-use amphora_engine::storage::versioned::switch::Storage;
+use amphora_engine::storage::versioned::switch::{DurableFence, Storage};
 use amphora_engine::{
     ConnectOpts, Connection, Database, DatabaseOpts, LimboError, OpenOptions, PlatformIO,
     SqliteDialect,
@@ -69,21 +69,21 @@ impl SqliteVersionedDb {
     }
 }
 
-/// Ready once commit `ts` is durable on disk; returns [`Refusal::UnknownOutcome`] when a flush
-/// fails. Registers directly with the storage's sharded event-driven flusher via
-/// [`Storage::register_durable_waker`] and deduplicates spurious polls using
-/// [`Storage::durable_flush_epoch`].
+/// Ready once generation-bound `fence` is durable on disk (or superseded by a newer durable
+/// storage generation); returns [`Refusal::UnknownOutcome`] when a flush fails. Registers directly
+/// with the storage's sharded event-driven flusher via [`Storage::register_durable_waker_fence`]
+/// and deduplicates spurious polls using [`Storage::durable_flush_epoch`].
 pub(crate) struct Durable<'d> {
     storage: &'d Storage,
-    ts: u64,
+    fence: DurableFence,
     registered: Option<(u64, Waker)>,
 }
 
 impl<'d> Durable<'d> {
-    pub(crate) fn new(storage: &'d Storage, ts: u64) -> Self {
+    pub(crate) fn new(storage: &'d Storage, fence: DurableFence) -> Self {
         Self {
             storage,
-            ts,
+            fence,
             registered: None,
         }
     }
@@ -94,10 +94,10 @@ impl Future for Durable<'_> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        if this.storage.durable_published() >= this.ts {
+        if this.storage.durable_fence() >= this.fence {
             return Poll::Ready(Ok(()));
         }
-        if let Err(error) = this.storage.durable_wait_error() {
+        if let Err(error) = this.storage.durable_wait_error_for(this.fence) {
             tracing::error!(
                 target: "amphora.sqlite_wire",
                 event = "commit_not_durable",
@@ -112,7 +112,10 @@ impl Future for Durable<'_> {
         {
             return Poll::Pending;
         }
-        match this.storage.register_durable_waker(this.ts, cx.waker()) {
+        match this
+            .storage
+            .register_durable_waker_fence(this.fence, cx.waker())
+        {
             Ok(true) => Poll::Ready(Ok(())),
             Ok(false) => {
                 match &mut this.registered {
@@ -181,7 +184,7 @@ mod tests {
             let db = SqliteVersionedDb::open(&dir.path().join("t.db"), budget).unwrap();
             let conn = db.connect().unwrap();
             let storage = conn.versioned_storage().unwrap();
-            let next = storage.latest_published() + 100;
+            let next = DurableFence::new(storage.storage_gen(), storage.latest_published() + 100);
             let mut cx = Context::from_waker(Waker::noop());
             let mut pending = true;
             for _ in 0..100 {
@@ -192,16 +195,16 @@ mod tests {
             conn.set_versioned_deferred_sync(true);
             conn.execute("CREATE TABLE t (x INTEGER PRIMARY KEY)")
                 .unwrap();
-            let commit_ts = conn.last_versioned_commit_ts();
-            let settled = block_on(Durable::new(&storage, commit_ts)).is_ok();
-            let durable = storage.durable_published();
-            let immediate = std::pin::pin!(Durable::new(&storage, commit_ts))
+            let commit_fence = conn.last_versioned_commit_fence();
+            let settled = block_on(Durable::new(&storage, commit_fence)).is_ok();
+            let durable = storage.durable_fence();
+            let immediate = std::pin::pin!(Durable::new(&storage, commit_fence))
                 .poll(&mut cx)
                 .is_ready();
             drop(conn);
             drop(storage);
             drop(db);
-            done.send((pending, settled, durable >= commit_ts, immediate))
+            done.send((pending, settled, durable >= commit_fence, immediate))
                 .unwrap();
         });
         let (pending, settled, covered, immediate) = finished

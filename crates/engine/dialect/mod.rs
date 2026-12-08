@@ -175,6 +175,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// database opens: zero until a CREATE TABLE of a dialect with OIDs has stored one.
     fn load_next_oid(&self, _stored: u32) {}
 
+    /// Current monotonic OID ceiling in memory (`0` for dialects that do not allocate OIDs).
+    fn current_next_oid(&self) -> u32 {
+        0
+    }
+
     /// The next OID to store in the header, in the same transaction, with a table whose stored
     /// definition [`Dialect::format_created_table_sql`] made: `None` for a dialect without OIDs.
     fn next_oid_after(&self, _stored_sql: &str) -> crate::Result<Option<u32>> {

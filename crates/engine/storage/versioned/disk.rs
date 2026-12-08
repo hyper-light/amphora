@@ -1508,7 +1508,14 @@ impl DirAnchor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io("a rename", e)),
         }
-        std::fs::rename(&from_path, &to_path).map_err(|e| io("a rename", e))
+        #[cfg(windows)]
+        {
+            super::io_ring::atomic_replace_file(&from_path, &to_path).map_err(|e| io("a rename", e))
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&from_path, &to_path).map_err(|e| io("a rename", e))
+        }
     }
 
     #[cfg(unix)]
@@ -2753,6 +2760,21 @@ struct SimNamespaceDir {
     disk: Option<Arc<Simulated>>,
 }
 
+/// Deterministic fault-injection boundary for `CURRENT` generation publication tests
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NamespaceFault {
+    #[default]
+    None,
+    /// Fail immediately BEFORE `rename_file` executes (leaves old durable `CURRENT` + synced
+    /// `CURRENT.tmp` and new `gen-<N+1>/`).
+    FailBeforeRename,
+    /// Execute `rename_file` in volatile state, then fail BEFORE `sync_dir` persists the rename.
+    FailBeforeDirSync,
+    /// Execute `sync_dir` durably, then return a simulated crash right after publication completes.
+    FailAfterDirSync,
+}
+
 struct SimState {
     ring: SimulatedIoRing,
     slot: RingSlot,
@@ -2771,6 +2793,8 @@ struct SimState {
     durable_dirs: BTreeMap<String, SimNamespaceDir>,
     /// Deterministic seed sequence for child simulated directories.
     next_subdir_seed: u64,
+    /// One-shot deterministic namespace publication fault hook.
+    namespace_fault: NamespaceFault,
     /// Operations left before the simulated crash (None: never).
     budget: Option<u64>,
     crashed: bool,
@@ -2841,6 +2865,7 @@ impl Simulated {
                 pending_dirs: BTreeMap::new(),
                 durable_dirs: BTreeMap::new(),
                 next_subdir_seed: seed.wrapping_add(1),
+                namespace_fault: NamespaceFault::None,
                 budget: None,
                 crashed: false,
                 done: 0,
@@ -2848,6 +2873,12 @@ impl Simulated {
             caps,
             lanes,
         })
+    }
+
+    /// Arms a one-shot deterministic namespace fault for testing every `CURRENT` publication
+    /// crash boundary (`FailBeforeRename`, `FailBeforeDirSync`, `FailAfterDirSync`).
+    pub fn inject_namespace_fault(&self, fault: NamespaceFault) {
+        self.state.lock().namespace_fault = fault;
     }
 
     /// Capabilities and typed fallback status reported by the backing [`SimulatedIoRing`].
@@ -2924,6 +2955,7 @@ impl Simulated {
             s.ring.power_cut()?;
             s.budget = None;
             s.crashed = false;
+            s.namespace_fault = NamespaceFault::None;
             // Re-opening after a power cut starts every file with `metadata_dirty = true` until a
             // fresh full metadata barrier succeeds.
             let state = &mut *s;
@@ -3481,6 +3513,13 @@ impl Disk for Simulated {
         validate_namespace_name(to)?;
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
+        if s.namespace_fault == NamespaceFault::FailBeforeRename {
+            s.namespace_fault = NamespaceFault::None;
+            s.crashed = true;
+            return Err(LimboError::InternalError(
+                "versioned storage: simulated crash before rename".into(),
+            ));
+        }
         if s.pending_dirs.contains_key(to) {
             return Err(io(
                 "a rename",
@@ -3570,9 +3609,23 @@ impl Disk for Simulated {
     fn sync_dir(&self) -> Result<()> {
         let mut s = self.state.lock();
         Self::spend(&mut s)?;
+        if s.namespace_fault == NamespaceFault::FailBeforeDirSync {
+            s.namespace_fault = NamespaceFault::None;
+            s.crashed = true;
+            return Err(LimboError::InternalError(
+                "versioned storage: simulated crash before sync_dir".into(),
+            ));
+        }
         s.durable_entries = s.pending_entries.clone();
         s.durable_dirs = s.pending_dirs.clone();
         s.gc_unreferenced_inodes();
+        if s.namespace_fault == NamespaceFault::FailAfterDirSync {
+            s.namespace_fault = NamespaceFault::None;
+            s.crashed = true;
+            return Err(LimboError::InternalError(
+                "versioned storage: simulated crash after sync_dir".into(),
+            ));
+        }
         Ok(())
     }
 }

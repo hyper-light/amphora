@@ -14,7 +14,7 @@ use std::thread;
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
 use amphora_engine::storage::versioned::memory::Source;
-use amphora_engine::storage::versioned::switch::{Level, Storage};
+use amphora_engine::storage::versioned::switch::{DurableFence, Level, Storage};
 use amphora_engine::storage::versioned::txn_policy::TxnPolicy;
 use amphora_engine::{
     BulkInsertOpts, CompletionError, ConnectOpts, Connection, FkCheckMode, LimboError, PlatformIO,
@@ -4302,47 +4302,52 @@ impl Statements for Executor {
         }
     }
 
-    fn mark(&self) -> u64 {
-        self.conn
-            .as_ref()
-            .map_or(0, |conn| conn.last_versioned_commit_ts())
+    fn mark(&self) -> DurableFence {
+        self.conn.as_ref().map_or(DurableFence::ZERO, |conn| {
+            conn.last_versioned_commit_fence()
+        })
     }
 
     /// The engine's own record of what this connection's answers depend on: the commit it made
-    /// (`last_versioned_commit_ts`), and the commits it read or was refused by
-    /// (`last_dependency_ts`, `last_read_snapshot_ts`), as the SQLite wire fences its answers.
-    fn fence(&self, mark: u64) -> Option<u64> {
+    /// (`last_versioned_commit_fence`), and the commits it read or was refused by
+    /// (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its answers.
+    fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         let (conn, storage) = (self.conn.as_ref()?, self.storage.as_ref()?);
-        let committed = conn.last_versioned_commit_ts();
+        let committed = conn.last_versioned_commit_fence();
         let needed = committed
-            .max(conn.last_dependency_ts())
-            .max(conn.last_read_snapshot_ts());
-        if committed > mark || needed > storage.durable_published() {
+            .max(conn.last_dependency_fence())
+            .max(conn.last_read_snapshot_fence());
+        let committed_in_req = committed.ts > 0 && committed > mark;
+        if committed_in_req || (needed.ts > 0 && needed > storage.durable_fence()) {
             Some(needed)
         } else {
             None
         }
     }
 
-    fn durable(&self) -> u64 {
+    fn durable(&self) -> DurableFence {
         self.storage
             .as_ref()
-            .map_or(u64::MAX, |storage| storage.durable_published())
+            .map_or(DurableFence::MAX, |storage| storage.durable_fence())
     }
 
     /// Registers with the storage's group-commit flusher, which wakes it if it sleeps
-    /// (`Storage::register_durable_waker`); a flush that failed refuses `58030` (`io_error`), as a
-    /// commit whose redo write the device refuses is ([`device_failed`]).
-    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+    /// (`Storage::register_durable_waker_fence`); a flush that failed refuses `58030` (`io_error`),
+    /// as a commit whose redo write the device refuses is ([`device_failed`]).
+    fn poll_durable(
+        &mut self,
+        fence: DurableFence,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), PgError>> {
         let Some(storage) = &self.storage else {
             return Poll::Ready(Ok(()));
         };
-        if storage.durable_published() >= ts {
+        if storage.durable_fence() >= fence {
             return Poll::Ready(Ok(()));
         }
         let flushed = storage
-            .durable_wait_error()
-            .and_then(|()| storage.register_durable_waker(ts, cx.waker()));
+            .durable_wait_error_for(fence)
+            .and_then(|()| storage.register_durable_waker_fence(fence, cx.waker()));
         match flushed {
             Ok(true) => Poll::Ready(Ok(())),
             Ok(false) => Poll::Pending,

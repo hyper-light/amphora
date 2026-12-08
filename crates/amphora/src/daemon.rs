@@ -1128,7 +1128,7 @@ impl ObservedStatements {
         let mark = self.inner.mark();
         if self.started.is_none()
             && self.inner.status() == TxStatus::Idle
-            && mark <= self.inner.durable()
+            && (mark.ts == 0 || mark <= self.inner.durable())
             && self.inner.fence(mark).is_none()
         {
             self.active_guard = None;
@@ -1236,20 +1236,27 @@ impl Statements for ObservedStatements {
         ))
     }
 
-    fn mark(&self) -> u64 {
+    fn mark(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
         self.inner.mark()
     }
 
-    fn fence(&self, mark: u64) -> Option<u64> {
+    fn fence(
+        &self,
+        mark: amphora_engine::storage::versioned::switch::DurableFence,
+    ) -> Option<amphora_engine::storage::versioned::switch::DurableFence> {
         self.inner.fence(mark)
     }
 
-    fn durable(&self) -> u64 {
+    fn durable(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
         self.inner.durable()
     }
 
-    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
-        let polled = self.inner.poll_durable(ts, cx);
+    fn poll_durable(
+        &mut self,
+        fence: amphora_engine::storage::versioned::switch::DurableFence,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), PgError>> {
+        let polled = self.inner.poll_durable(fence, cx);
         match &polled {
             Poll::Ready(Ok(())) => self.release_if_settled(),
             Poll::Ready(Err(_)) if self.started.is_none() => self.active_guard = None,
@@ -1647,16 +1654,21 @@ impl SqlEngine {
     }
 
     /// Taken before a request: what [`Self::fence`] compares against.
-    pub(crate) fn mark(&self) -> u64 {
+    pub(crate) fn mark(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
         match self {
             Self::Sqlite(Ok(session)) => session.mark(),
-            Self::Records(_) | Self::Sqlite(Err(_)) => 0,
+            Self::Records(_) | Self::Sqlite(Err(_)) => {
+                amphora_engine::storage::versioned::switch::DurableFence::ZERO
+            }
         }
     }
 
-    /// The commit a request's answer waits on before it may be sent. The store answers a write
-    /// once it is durable, so none of its answers waits.
-    pub(crate) fn fence(&self, mark: u64) -> Option<u64> {
+    /// The commit fence a request's answer waits on before it may be sent. The store answers a
+    /// write once it is durable, so none of its answers waits.
+    pub(crate) fn fence(
+        &self,
+        mark: amphora_engine::storage::versioned::switch::DurableFence,
+    ) -> Option<amphora_engine::storage::versioned::switch::DurableFence> {
         match self {
             Self::Sqlite(Ok(session)) => session.fence(mark),
             Self::Records(_) | Self::Sqlite(Err(_)) => None,
@@ -1671,18 +1683,23 @@ impl SqlEngine {
         }
     }
 
-    /// The newest commit durable: every answer fenced on one at or below it may be sent.
-    pub(crate) fn durable(&self) -> u64 {
+    /// The newest commit fence durable: every answer fenced on one at or below it may be sent.
+    pub(crate) fn durable(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
         match self {
             Self::Sqlite(Ok(session)) => session.durable(),
-            Self::Records(_) | Self::Sqlite(Err(_)) => u64::MAX,
+            Self::Records(_) | Self::Sqlite(Err(_)) => {
+                amphora_engine::storage::versioned::switch::DurableFence::MAX
+            }
         }
     }
 
-    /// Ready once commit `ts` is durable, or with the refusal its answers get instead.
-    pub(crate) async fn durable_through(&self, ts: u64) -> Result<(), Refusal> {
+    /// Ready once `fence` is durable, or with the refusal its answers get instead.
+    pub(crate) async fn durable_through(
+        &self,
+        fence: amphora_engine::storage::versioned::switch::DurableFence,
+    ) -> Result<(), Refusal> {
         match self {
-            Self::Sqlite(Ok(session)) => session.durable_through(ts).await,
+            Self::Sqlite(Ok(session)) => session.durable_through(fence).await,
             Self::Records(_) | Self::Sqlite(Err(_)) => Ok(()),
         }
     }

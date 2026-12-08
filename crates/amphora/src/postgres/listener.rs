@@ -12,6 +12,7 @@
 //! and PostgreSQL 19 direct TLS (`Next::StartDirectTls` with ALPN `postgresql`), plus zero-downtime
 //! live certificate reload via [`PgTls::reload`].
 
+use amphora_engine::storage::versioned::switch::DurableFence;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -1325,22 +1326,22 @@ struct Fences {
 
 struct Fence {
     at: usize,
-    ts: u64,
+    fence: DurableFence,
 }
 
 impl Fences {
-    /// The answers of the cycle written up to byte `at` wait on commit `ts`; any fence from the
-    /// cycle's start on is merged into it, waiting on the later of their commits.
-    fn wait(&mut self, at: usize, ts: u64) {
+    /// The answers of the cycle written up to byte `at` wait on `fence`; any fence from the
+    /// cycle's start on is merged into it, waiting on the later of their fences.
+    fn wait(&mut self, at: usize, fence: DurableFence) {
         let at = self.cycle.min(at);
-        let mut ts = ts;
+        let mut fence = fence;
         while let Some(last) = self.waits.back().filter(|last| last.at >= at) {
-            ts = ts.max(last.ts);
+            fence = fence.max(last.fence);
             let _ = self.waits.pop_back();
         }
         match self.waits.back() {
-            Some(last) if last.ts >= ts => {}
-            _ => self.waits.push_back(Fence { at, ts }),
+            Some(last) if last.fence >= fence => {}
+            _ => self.waits.push_back(Fence { at, fence }),
         }
     }
 
@@ -1362,27 +1363,27 @@ impl Fences {
 
     /// The bytes of an output `len` long that may leave before the first fence.
     fn ready(&self, len: usize) -> usize {
-        self.waits.front().map_or(len, |fence| fence.at.min(len))
+        self.waits.front().map_or(len, |entry| entry.at.min(len))
     }
 
-    /// Commit `ts` is durable: the fences waiting on it or on one before it are lifted.
-    fn durable(&mut self, ts: u64) {
-        while self.waits.front().is_some_and(|fence| fence.ts <= ts) {
+    /// `fence` is durable: the fences waiting on it or on one before it are lifted.
+    fn durable(&mut self, fence: DurableFence) {
+        while self.waits.front().is_some_and(|entry| entry.fence <= fence) {
             let _ = self.waits.pop_front();
         }
     }
 
-    /// The commit the first answer held back waits on.
-    fn waiting_on(&self) -> Option<u64> {
-        self.waits.front().map(|fence| fence.ts)
+    /// The commit fence the first answer held back waits on.
+    fn waiting_on(&self) -> Option<DurableFence> {
+        self.waits.front().map(|entry| entry.fence)
     }
 
-    /// The commit the first fence waits on, when it holds back any of an output `len` long.
-    fn holding(&self, len: usize) -> Option<u64> {
+    /// The commit fence the first fence waits on, when it holds back any of an output `len` long.
+    fn holding(&self, len: usize) -> Option<DurableFence> {
         self.waits
             .front()
-            .filter(|fence| fence.at < len)
-            .map(|fence| fence.ts)
+            .filter(|entry| entry.at < len)
+            .map(|entry| entry.fence)
     }
 
     /// The output's first `sent` bytes have left.
@@ -1638,26 +1639,26 @@ mod tests {
         for ts in [7, 9] {
             let at = out.len();
             out.extend(ready.iter().copied());
-            fences.wait(at, ts);
+            fences.wait(at, DurableFence::new(0, ts));
             fences.answered(&out, at);
         }
-        fences.wait(out.len(), 8);
+        fences.wait(out.len(), DurableFence::new(0, 8));
         let cycle = ready.len();
         assert_eq!(fences.ready(out.len()), cycle);
-        assert_eq!(fences.waiting_on(), Some(7));
-        fences.durable(7);
+        assert_eq!(fences.waiting_on(), Some(DurableFence::new(0, 7)));
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(out.len()), 2 * cycle);
-        fences.durable(9);
+        fences.durable(DurableFence::new(0, 9));
         assert_eq!(fences.ready(out.len()), out.len());
         assert_eq!(fences.waiting_on(), None);
 
         let mut fences = Fences::default();
         fences.answered(&ready, 0);
-        fences.wait(cycle, 7);
+        fences.wait(cycle, DurableFence::new(0, 7));
         assert_eq!(fences.ready(cycle), cycle, "nothing after the fence yet");
         fences.sent(cycle);
         assert_eq!(fences.ready(4), 0, "what came after it waits");
-        fences.durable(7);
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(4), 4);
     }
 
@@ -1721,10 +1722,13 @@ mod tests {
         let ready = message(b'Z', b"I");
         let mut fences = Fences::default();
         fences.answered(&ready, 0);
-        fences.wait(ready.len(), 7);
+        fences.wait(ready.len(), DurableFence::new(0, 7));
         assert_eq!(fences.holding(ready.len()), None);
         assert_eq!(fences.ready(ready.len()), ready.len());
-        assert_eq!(fences.holding(2 * ready.len()), Some(7));
+        assert_eq!(
+            fences.holding(2 * ready.len()),
+            Some(DurableFence::new(0, 7))
+        );
     }
 
     /// AC-T1.1.1 (an Execute's answers are not acknowledged before the Sync that commits them is
@@ -1744,13 +1748,13 @@ mod tests {
         fences.answered(&out, at);
         let sync = out.len();
         out.extend(message(b'Z', b"I"));
-        fences.wait(sync, 7);
+        fences.wait(sync, DurableFence::new(0, 7));
         fences.answered(&out, sync);
         assert_eq!(fences.ready(out.len()), first);
-        fences.durable(7);
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(out.len()), out.len());
         fences.sent(out.len());
-        fences.wait(0, 9);
+        fences.wait(0, DurableFence::new(0, 9));
         assert_eq!(
             fences.ready(4),
             0,

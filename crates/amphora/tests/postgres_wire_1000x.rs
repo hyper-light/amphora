@@ -1103,7 +1103,7 @@ fn pipelined_autocommit_updates_answer_at_once_fenced_on_one_flush() {
         assert_eq!(execute_all(&mut session, "", &mut out), None);
         assert_eq!(session.sync(&mut out).unwrap(), Flow::Done, "Sync {aid}");
     }
-    let newest = conn.last_versioned_commit_ts();
+    let newest = conn.last_versioned_commit_fence();
     assert!(newest > mark, "64 commits made");
     assert_eq!(
         session.fence(mark),
@@ -1617,7 +1617,7 @@ fn a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema() {
         Vec::<String>::new()
     );
     let written = writer.mark();
-    assert!(written > 0, "the writer committed");
+    assert!(written.ts > 0, "the writer committed");
     for (key, want) in [("4", Some(b"7".to_vec())), ("999", None)] {
         let unit = [
             bind_message("", "q", &[key], 0),
@@ -1637,8 +1637,8 @@ fn a_paired_read_is_fenced_as_a_read_alone_and_follows_the_schema() {
             ("alone", alone.fence(mark_alone)),
         ] {
             assert!(
-                fence.is_some_and(|ts| ts >= written),
-                "key {key}: the {session} answer waits on the writer's commit {written}: {fence:?}"
+                fence.is_some_and(|f| f >= written),
+                "key {key}: the {session} answer waits on the writer's commit {written:?}: {fence:?}"
             );
         }
     }

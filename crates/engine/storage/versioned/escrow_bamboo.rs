@@ -1005,6 +1005,431 @@ pub fn patch_record_int_column(
     Ok(out)
 }
 
+/// Reads an integer column `col_idx` from a SQLite record: `Ok(Some(v))` for integer serial types
+/// (`1..=6`, `8`, `9`), `Ok(None)` for SQL `NULL` (serial type `0`), or `Err(Corrupt)` for
+/// non-integer types or malformed records.
+pub fn read_record_int_column(record: &[u8], col_idx: u16) -> Result<Option<i64>, LimboError> {
+    let LocatedColumn { target, .. } = locate_record_column(record, col_idx)?;
+    let ColumnSpan {
+        serial,
+        body_at,
+        width,
+        ..
+    } = target.ok_or_else(|| record_corrupt("column past its last"))?;
+    if serial == 0 {
+        return Ok(None);
+    }
+    let body_end = body_at
+        .checked_add(width)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let held = record
+        .get(body_at..body_end)
+        .ok_or_else(|| record_corrupt("body cut short"))?;
+    int_of(serial, held)
+        .map(Some)
+        .ok_or_else(|| record_corrupt("column not an integer"))
+}
+
+/// Computes the exact SQLite record byte length if integer column `col_idx` in `record` were
+/// replaced with `new_value`, returning `(current_value, new_record_len)` without allocating.
+pub fn record_len_after_int_patch(
+    record: &[u8],
+    col_idx: u16,
+    new_value: i64,
+) -> Result<(i64, usize), LimboError> {
+    let LocatedColumn {
+        size_len,
+        header_end,
+        target,
+        ..
+    } = locate_record_column(record, col_idx)?;
+    let ColumnSpan {
+        type_at,
+        type_len,
+        serial,
+        body_at,
+        width,
+    } = target.ok_or_else(|| record_corrupt("column past its last"))?;
+    let type_end = type_at
+        .checked_add(type_len)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let body_end = body_at
+        .checked_add(width)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let held = record
+        .get(body_at..body_end)
+        .ok_or_else(|| record_corrupt("body cut short"))?;
+    let now = int_of(serial, held).ok_or_else(|| record_corrupt("column not an integer"))?;
+    let (_, new_width) = int_serial(new_value);
+    let types_before = type_at.saturating_sub(size_len);
+    let types_after = header_end.saturating_sub(type_end);
+    let types_len = types_before
+        .checked_add(1)
+        .and_then(|n| n.checked_add(types_after))
+        .ok_or(LimboError::IntegerOverflow)?;
+    let header_new = (1..=9usize)
+        .filter_map(|len| Some((len, types_len.checked_add(len)?)))
+        .find(|&(len, size)| u64::try_from(size).is_ok_and(|s| varint_len(s) == len))
+        .map(|(_, size)| size)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let body_before = body_at.saturating_sub(header_end);
+    let body_after = record.len().saturating_sub(body_end);
+    let total = [body_before, new_width, body_after]
+        .into_iter()
+        .try_fold(header_new, usize::checked_add)
+        .ok_or(LimboError::IntegerOverflow)?;
+    Ok((now, total))
+}
+
+/// Explicit blind-update eligibility facts required before emitting an [`EscrowSpec`]
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2, `no-implicit-states`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EscrowEligibility {
+    pub has_returning: bool,
+    pub read_col_before: bool,
+    pub read_col_after: bool,
+    pub has_triggers: bool,
+    pub has_secondary_index_on_col: bool,
+    pub has_foreign_key: bool,
+    pub is_generated_col: bool,
+    pub has_multi_col_check: bool,
+    pub is_non_null_int_cell: bool,
+    pub affected_rows: u64,
+}
+
+impl EscrowEligibility {
+    /// True iff every blind-update precondition holds.
+    #[inline]
+    #[must_use]
+    pub const fn is_eligible(self) -> bool {
+        !self.has_returning
+            && !self.read_col_before
+            && !self.read_col_after
+            && !self.has_triggers
+            && !self.has_secondary_index_on_col
+            && !self.has_foreign_key
+            && !self.is_generated_col
+            && !self.has_multi_col_check
+            && self.is_non_null_int_cell
+            && self.affected_rows == 1
+    }
+}
+
+/// Deterministic pre-proposal conflict returned by [`EscrowSpec::validate_against_record`] and
+/// [`EscrowSpec::validate_log_rebase`] (never `Fatal` on apply).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EscrowRebaseConflict {
+    NotEligible,
+    SchemaChanged { expected: u32, actual: u32 },
+    NonEscrowRowMutation,
+    OtherColumnEscrowMutation { col_idx: u16 },
+    RowMissing,
+    OverflowRow,
+    NonIntegerOrNull,
+    DeltaOverflow,
+    WhereBoundViolated { pre: i128 },
+    DomainOverflow { post: i128, domain: IntDomain },
+    CheckBoundViolated { post: i128 },
+    InlineWidthExceeded { needed: usize, limit: usize },
+    CorruptRecord(String),
+}
+
+impl From<EscrowRebaseConflict> for LimboError {
+    fn from(_conflict: EscrowRebaseConflict) -> Self {
+        LimboError::WriteWriteConflict
+    }
+}
+
+/// Unshifted commutative update specification for speculative capture and pure log-order rebase
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
+///
+/// Unlike [`EscrowDelta`] (which pre-shifts `WHERE` bounds to `k + delta` for [`EscrowSlot`]),
+/// `where_min` and `where_max` store **unshifted pre-image bounds** (`k`), evaluated strictly
+/// against `pre = base_val + sum(intervening_deltas)` before `IntDomain`, `[min_bound, max_bound]`,
+/// and inline record width are evaluated against `post = pre + delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscrowSpec {
+    pub tree: u64,
+    pub key: Vec<u8>,
+    pub col_idx: u16,
+    pub delta: i64,
+    pub domain: IntDomain,
+    pub min_bound: Option<i64>,
+    pub max_bound: Option<i64>,
+    pub where_min: Option<i64>,
+    pub where_max: Option<i64>,
+    pub max_inline_bytes: usize,
+}
+
+impl EscrowSpec {
+    /// Converts this spec into its wire/redo [`super::redo::Op::EscrowAdd`] record.
+    #[must_use]
+    pub fn into_redo_op(&self) -> super::redo::Op {
+        super::redo::Op::EscrowAdd {
+            tree: self.tree,
+            key: self.key.clone(),
+            col_idx: self.col_idx,
+            delta: self.delta,
+        }
+    }
+
+    /// Pure checked `i128` validation of this spec against `base_record` (as of `orig_base`) and
+    /// `intervening_deltas` committed on `(tree, key, col_idx)` since `orig_base`.
+    ///
+    /// Evaluates `[where_min, where_max]` strictly against pre-image `pre`, and evaluates
+    /// `domain`, `[min_bound, max_bound]`, and inline record width strictly against post-image
+    /// `post = pre + delta`. Returns `Ok(post_i64)` if safe to propose, or a deterministic
+    /// [`EscrowRebaseConflict`] before proposal.
+    pub fn validate_against_record(
+        &self,
+        base_record: &[u8],
+        intervening_deltas: &[i64],
+    ) -> Result<i64, EscrowRebaseConflict> {
+        if super::overflow::continues(&self.key, base_record) {
+            return Err(EscrowRebaseConflict::OverflowRow);
+        }
+        let base_val = match read_record_int_column(base_record, self.col_idx) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Err(EscrowRebaseConflict::NonIntegerOrNull),
+            Err(LimboError::Corrupt(msg)) => {
+                if msg.contains("not an integer") {
+                    return Err(EscrowRebaseConflict::NonIntegerOrNull);
+                }
+                return Err(EscrowRebaseConflict::CorruptRecord(msg));
+            }
+            Err(err) => return Err(EscrowRebaseConflict::CorruptRecord(err.to_string())),
+        };
+        let mut pre = i128::from(base_val);
+        for &d in intervening_deltas {
+            pre = pre
+                .checked_add(i128::from(d))
+                .ok_or(EscrowRebaseConflict::DeltaOverflow)?;
+        }
+        if let Some(wmin) = self.where_min {
+            if pre < i128::from(wmin) {
+                return Err(EscrowRebaseConflict::WhereBoundViolated { pre });
+            }
+        }
+        if let Some(wmax) = self.where_max {
+            if pre > i128::from(wmax) {
+                return Err(EscrowRebaseConflict::WhereBoundViolated { pre });
+            }
+        }
+        let post = pre
+            .checked_add(i128::from(self.delta))
+            .ok_or(EscrowRebaseConflict::DeltaOverflow)?;
+        let (least, greatest) = self.domain.range();
+        if post < i128::from(least) || post > i128::from(greatest) {
+            return Err(EscrowRebaseConflict::DomainOverflow {
+                post,
+                domain: self.domain,
+            });
+        }
+        if let Some(min_b) = self.min_bound {
+            if post < i128::from(min_b) {
+                return Err(EscrowRebaseConflict::CheckBoundViolated { post });
+            }
+        }
+        if let Some(max_b) = self.max_bound {
+            if post > i128::from(max_b) {
+                return Err(EscrowRebaseConflict::CheckBoundViolated { post });
+            }
+        }
+        let post_i64 = i64::try_from(post).map_err(|_| EscrowRebaseConflict::DomainOverflow {
+            post,
+            domain: self.domain,
+        })?;
+        let (_, new_record_len) =
+            record_len_after_int_patch(base_record, self.col_idx, post_i64)
+                .map_err(|e| EscrowRebaseConflict::CorruptRecord(e.to_string()))?;
+        let cell_limit = super::overflow::inline_len(&self.key)
+            .map(|limit| limit.saturating_sub(1))
+            .unwrap_or(0);
+        let effective_limit = self.max_inline_bytes.min(cell_limit);
+        if new_record_len > effective_limit {
+            return Err(EscrowRebaseConflict::InlineWidthExceeded {
+                needed: new_record_len,
+                limit: effective_limit,
+            });
+        }
+        Ok(post_i64)
+    }
+
+    /// Full pure log-order rebase check over every intervening [`super::redo::Op`] in
+    /// `(orig_base + 1 ..= current_head)` (applied or unapplied): rejects any non-escrow
+    /// mutation/DDL on `(tree, key)`, any `schema_cookie` change, or any `EscrowAdd` on another
+    /// column of the same row (which could alter record width), then validates checked `i128`
+    /// pre-image and post-image bounds via [`Self::validate_against_record`].
+    pub fn validate_log_rebase(
+        &self,
+        base_record: &[u8],
+        orig_schema_cookie: u32,
+        intervening_ops: &[&super::redo::Op],
+    ) -> Result<i64, EscrowRebaseConflict> {
+        let mut deltas: Vec<i64> = Vec::new();
+        for op in intervening_ops {
+            match op {
+                super::redo::Op::Header(meta) if meta.schema_cookie != orig_schema_cookie => {
+                    return Err(EscrowRebaseConflict::SchemaChanged {
+                        expected: orig_schema_cookie,
+                        actual: meta.schema_cookie,
+                    });
+                }
+                super::redo::Op::Made { tree }
+                | super::redo::Op::Dropped { tree }
+                | super::redo::Op::Ordered { tree, .. }
+                    if *tree == self.tree =>
+                {
+                    return Err(EscrowRebaseConflict::NonEscrowRowMutation);
+                }
+                super::redo::Op::Put { tree, key, .. } | super::redo::Op::Remove { tree, key }
+                    if *tree == self.tree && key.as_slice() == self.key.as_slice() =>
+                {
+                    return Err(EscrowRebaseConflict::NonEscrowRowMutation);
+                }
+                super::redo::Op::EscrowAdd {
+                    tree,
+                    key,
+                    col_idx,
+                    delta,
+                } if *tree == self.tree && key.as_slice() == self.key.as_slice() => {
+                    if *col_idx == self.col_idx {
+                        deltas.push(*delta);
+                    } else {
+                        return Err(EscrowRebaseConflict::OtherColumnEscrowMutation {
+                            col_idx: *col_idx,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.validate_against_record(base_record, &deltas)
+    }
+}
+
+/// Unshifted `WHERE` pre-image bounds and `CHECK` post-image bounds classified from SQL guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnshiftedEscrowBounds {
+    pub delta: i64,
+    pub min_bound: Option<i64>,
+    pub max_bound: Option<i64>,
+    pub where_min: Option<i64>,
+    pub where_max: Option<i64>,
+}
+
+/// Classifies a commutative `SET column = column + d` update into exact unshifted pre-image
+/// `where_min`/`where_max` bounds (`k`, never `k + d`) and post-image `min_bound`/`max_bound`
+/// bounds (`CHECK` or `WHERE column + d OP k`) for [`EscrowSpec`].
+pub fn classify_escrow_spec_bounds(
+    column: &str,
+    key_column: &str,
+    value: &Expr,
+    guards: &[Guard<'_>],
+    param: &dyn Fn(NonZeroU32) -> Option<i64>,
+) -> Option<UnshiftedEscrowBounds> {
+    if column.eq_ignore_ascii_case(key_column) {
+        return None;
+    }
+    let delta = match linear_in(column, value, param)? {
+        Linear::Shifted(delta) => delta,
+        Linear::Constant(_) => return None,
+    };
+    let mut out = UnshiftedEscrowBounds {
+        delta,
+        min_bound: None,
+        max_bound: None,
+        where_min: None,
+        where_max: None,
+    };
+    let mut terms: Vec<&Expr> = Vec::new();
+    let mut key_seen = false;
+    for guard in guards {
+        let (expr, looks_up) = match guard {
+            Guard::Where(expr) => (*expr, true),
+            Guard::Check(expr) => (*expr, false),
+        };
+        terms.clear();
+        terms.push(expr);
+        while let Some(term) = terms.pop() {
+            match unparenthesized(term) {
+                Expr::Binary(lhs, Operator::And, rhs) => {
+                    terms.push(lhs);
+                    terms.push(rhs);
+                }
+                term => {
+                    // For `Guard::Where`, keep bare `column OP k` strictly unshifted (`shift = 0`)
+                    // while still recognizing post-image `column + delta OP k` (`offset == delta`).
+                    let Expr::Binary(lhs, op, rhs) = term else {
+                        return None;
+                    };
+                    let (lhs, rhs) = (unparenthesized(lhs), unparenthesized(rhs));
+                    if *op == Operator::Equals {
+                        let keyed = (names_column(key_column, lhs)
+                            && constant(rhs, param).is_some())
+                            || (names_column(key_column, rhs) && constant(lhs, param).is_some());
+                        if keyed && looks_up && !key_seen {
+                            key_seen = true;
+                            continue;
+                        }
+                        return None;
+                    }
+                    let (offset, limit, op) = match (
+                        linear_in(column, lhs, param)?,
+                        linear_in(column, rhs, param)?,
+                    ) {
+                        (Linear::Shifted(offset), Linear::Constant(limit)) => (offset, limit, *op),
+                        (Linear::Constant(limit), Linear::Shifted(offset)) => {
+                            (offset, limit, mirrored(*op)?)
+                        }
+                        _ => return None,
+                    };
+                    if looks_up {
+                        if offset != 0 && offset != delta {
+                            return None;
+                        }
+                    } else if offset != 0 {
+                        return None;
+                    }
+                    let edge = match op {
+                        Operator::GreaterEquals => (true, limit),
+                        Operator::Greater => (true, limit.checked_add(1)?),
+                        Operator::LessEquals => (false, limit),
+                        Operator::Less => (false, limit.checked_sub(1)?),
+                        _ => return None,
+                    };
+                    let is_pre_where = looks_up && offset == 0;
+                    match (edge.0, is_pre_where) {
+                        (true, true) => {
+                            out.where_min = Some(out.where_min.map_or(edge.1, |h| h.max(edge.1)));
+                        }
+                        (false, true) => {
+                            out.where_max = Some(out.where_max.map_or(edge.1, |h| h.min(edge.1)));
+                        }
+                        (true, false) => {
+                            out.min_bound = Some(out.min_bound.map_or(edge.1, |h| h.max(edge.1)));
+                        }
+                        (false, false) => {
+                            out.max_bound = Some(out.max_bound.map_or(edge.1, |h| h.min(edge.1)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let (Some(wmin), Some(wmax)) = (out.where_min, out.where_max) {
+        if wmin > wmax {
+            return None;
+        }
+    }
+    if let (Some(cmin), Some(cmax)) = (out.min_bound, out.max_bound) {
+        if cmin > cmax {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 fn record_corrupt(what: &str) -> LimboError {
     LimboError::Corrupt(format!("escrow: SQLite record {what}"))
 }

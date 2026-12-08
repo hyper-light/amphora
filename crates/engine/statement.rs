@@ -423,7 +423,7 @@ enum DurableWaitState {
     None,
     Pending {
         switch: Arc<crate::storage::versioned::switch::Switch>,
-        commit_ts: u64,
+        commit_fence: crate::storage::versioned::switch::DurableFence,
         /// The flusher's flush epoch and the waker registered in it: a poll from another waker,
         /// or after a flush woke the last one, registers again so the newest poller is woken.
         registered: Option<(u64, Waker)>,
@@ -1882,7 +1882,7 @@ impl Statement {
             Ok(DirectWriteOutcome::Done {
                 changes,
                 last_insert_rowid,
-                pending_durable_ts,
+                pending_durable_fence,
             }) => {
                 if in_txn {
                     conn.set_tx_state(TransactionState::Write {
@@ -1900,17 +1900,17 @@ impl Statement {
                     conn.add_total_changes(changes);
                 }
                 self.query_timeout_override = None;
-                if let Some(commit_ts) = pending_durable_ts {
+                if let Some(commit_fence) = pending_durable_fence {
                     if let Some(switch_arc) = conn.versioned.as_ref().cloned() {
                         self.state.execution_state = ProgramExecutionState::Done;
                         self.durable_wait = DurableWaitState::Pending {
                             switch: switch_arc,
-                            commit_ts,
+                            commit_fence,
                             registered: None,
                         };
                         return self.poll_durable_wait(waker).map(Some);
                     }
-                    switch.settle_durable(commit_ts)?;
+                    switch.settle_durable_fence(commit_fence)?;
                 }
                 if let Some(target) = self.program.write_target.as_ref() {
                     target.fold(changes);
@@ -2269,19 +2269,19 @@ impl Statement {
     fn poll_durable_wait(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
         let DurableWaitState::Pending {
             switch,
-            commit_ts,
+            commit_fence,
             registered,
         } = &mut self.durable_wait
         else {
             return Ok(StepResult::Done);
         };
-        let target_ts = *commit_ts;
+        let target_fence = *commit_fence;
         if let Some(waker) = waker {
-            if switch.db().durable_published() < target_ts {
-                if let Err(err) = switch.db().durable_wait_error() {
+            if switch.storage().durable_fence() < target_fence {
+                if let Err(err) = switch.storage().durable_wait_error_for(target_fence) {
                     return self.fail_durable_wait(err);
                 }
-                let cur_epoch = switch.db().durable_flush_epoch();
+                let cur_epoch = switch.storage().durable_flush_epoch();
                 let current = registered
                     .as_ref()
                     .is_some_and(|(epoch, w)| *epoch == cur_epoch && w.will_wake(waker));
@@ -2289,7 +2289,10 @@ impl Statement {
                     self.busy = true;
                     return Ok(StepResult::IO);
                 }
-                match switch.db().register_durable_waker(target_ts, waker) {
+                match switch
+                    .storage()
+                    .register_durable_waker_fence(target_fence, waker)
+                {
                     Ok(true) => {}
                     Ok(false) => {
                         *registered = Some((cur_epoch, waker.clone()));
@@ -2301,7 +2304,7 @@ impl Statement {
             }
         }
         // Durable now, or a synchronous caller parks until it is.
-        let settled = switch.settle_durable(target_ts);
+        let settled = switch.settle_durable_fence(target_fence);
         self.durable_wait = DurableWaitState::None;
         match settled {
             Ok(()) => self.complete_statement_done(waker),
@@ -2364,8 +2367,8 @@ impl Statement {
         // Amphora (T-T1.3.1): a step that committed and then failed has no `Done` to wait behind,
         // so its commit is made durable before the error returns.
         if res.is_err() {
-            if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
-                if let Err(durable_err) = switch.settle_durable(commit_ts) {
+            if let Some((switch, commit_fence)) = self.state.pending_durable.take() {
+                if let Err(durable_err) = switch.settle_durable_fence(commit_fence) {
                     if let Err(step_err) = &res {
                         tracing::error!(
                             target: "amphora.versioned",
@@ -2381,11 +2384,11 @@ impl Statement {
 
         // Aggregate metrics when statement completes
         if matches!(res, Ok(StepResult::Done)) {
-            if let Some((switch, commit_ts)) = self.state.pending_durable.take() {
+            if let Some((switch, commit_fence)) = self.state.pending_durable.take() {
                 self.state.auto_txn_cleanup = vdbe::TxnCleanup::None;
                 self.durable_wait = DurableWaitState::Pending {
                     switch,
-                    commit_ts,
+                    commit_fence,
                     registered: None,
                 };
                 return self.poll_durable_wait(waker);
@@ -3445,13 +3448,15 @@ impl Statement {
         self.release_wait = None;
         let mut reset_error: Option<LimboError> = None;
         if let DurableWaitState::Pending {
-            switch, commit_ts, ..
+            switch,
+            commit_fence,
+            ..
         } = durable_wait
         {
             // Amphora (T-T1.3.1): a returned row reported the commit, so it is durable before the
             // reset returns, as it is when the statement is reset at that row.
             if self.has_returned_row {
-                if let Err(err) = switch.settle_durable(commit_ts) {
+                if let Err(err) = switch.settle_durable_fence(commit_fence) {
                     capture_reset_error(
                         &mut reset_error,
                         err,

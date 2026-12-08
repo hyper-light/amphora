@@ -6260,7 +6260,7 @@ pub fn op_transaction_inner(
                                     // commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
                                     switch.pager_read_begins();
                                 }
-                                if switch.storage().schema_cookie_matches(*schema_cookie) {
+                                if switch.schema_cookie_matches(*schema_cookie) {
                                     if conn.get_auto_commit() {
                                         state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                                     }
@@ -6410,7 +6410,12 @@ pub fn op_transaction_inner(
                 let res = get_schema_cookie(&pager, mv_store.as_ref(), program, *db);
                 match res {
                     Ok(IOResult::Done(header_schema_cookie)) => {
-                        if header_schema_cookie != *schema_cookie {
+                        let gen_stale = is_main_db
+                            && program
+                                .connection
+                                .main_versioned()
+                                .is_some_and(|switch| switch.schema_gen_stale());
+                        if gen_stale || header_schema_cookie != *schema_cookie {
                             if is_main_db {
                                 if let Some(switch) = program.connection.main_versioned() {
                                     let _ = switch.take_pager_cookie_gen();
@@ -7092,6 +7097,24 @@ fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
             "FOREIGN KEY constraint failed".into(),
         ));
     }
+    Ok(())
+}
+
+/// Runs all SQL commit-verdict checks (abandoned unfinished write statements, active in-progress
+/// write statements, and deferred foreign-key violations) BEFORE a speculative transaction returns
+/// its resolved `Op` batch (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
+pub(crate) fn validate_commit_verdict_on_conn(conn: &Connection) -> Result<()> {
+    if conn.tx_is_poisoned() {
+        return Err(LimboError::TxError(
+            "cannot commit - an unfinished write statement was abandoned".to_string(),
+        ));
+    }
+    if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+        return Err(LimboError::StatementsInProgress(
+            "cannot commit transaction",
+        ));
+    }
+    check_deferred_fk_on_commit(conn)?;
     Ok(())
 }
 

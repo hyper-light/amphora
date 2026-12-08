@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use amphora_api::{Refusal, Statement as WireStatement, Value};
 use amphora_engine::LimboError;
+use amphora_engine::storage::versioned::switch::DurableFence;
 use anyhow::{anyhow, bail, ensure};
 use hyper_rt::local::LocalStream;
 use hyper_rt::runtime::Runtime;
@@ -506,9 +507,9 @@ fn admit_request(ctx: &DaemonContext, batch: &mut Option<InFlightGuard>) -> Resu
     }
 }
 
-fn record_fence(session: &Session, writer: &mut FrameWriter, at: usize, mark: u64) {
+fn record_fence(session: &Session, writer: &mut FrameWriter, at: usize, mark: DurableFence) {
     let fence = session.fence(mark);
-    if fence.is_some_and(|ts| ts > session.durable()) && writer.waiting_on().is_none() {
+    if fence.is_some_and(|target| target > session.durable()) && writer.waiting_on().is_none() {
         session.kick_flusher();
     }
     writer.answered(at, fence);
@@ -561,7 +562,7 @@ async fn run_read_burst(
     enum BurstPhase {
         BeginErr(Refusal),
         NoBurst(ReadReq),
-        Finished(Result<Option<u64>, LimboError>),
+        Finished(Result<Option<DurableFence>, LimboError>),
     }
     let burst_writer_pos = writer.len();
     let mut burst_count = 0usize;

@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use amphora_api::{Refusal, Statement as WireStatement, Value};
-use amphora_engine::storage::versioned::switch::{ReadBurstGuard, Storage};
+use amphora_engine::storage::versioned::switch::{DurableFence, ReadBurstGuard, Storage};
 use amphora_engine::{
     Connection, LimboError, Statement, StatementStatusCounter, StepResult, ValueRef,
 };
@@ -543,8 +543,8 @@ impl ReadBurst<'_> {
 
     /// Validates SSI and returns the exact commit timestamp the burst's answers depend on, or
     /// `None` when the engine selected an already-durable snapshot.
-    pub(crate) fn finish(self) -> Result<Option<u64>, LimboError> {
-        self.guard.finish()
+    pub(crate) fn finish(self) -> Result<Option<DurableFence>, LimboError> {
+        self.guard.finish_fence()
     }
 }
 
@@ -624,42 +624,40 @@ impl Session {
         }))
     }
 
-    /// The newest commit this session has made: taken before a request so [`Self::fence`] detects
-    /// commits made by that request.
+    /// The newest commit fence this session has made: taken before a request so [`Self::fence`]
+    /// detects commits made by that request.
     #[inline]
-    pub(crate) fn mark(&self) -> u64 {
-        self.conn.last_versioned_commit_ts()
+    pub(crate) fn mark(&self) -> DurableFence {
+        self.conn.last_versioned_commit_fence()
     }
 
-    /// Exact lock-free durability fence for a request whose `mark` was captured before it ran:
-    /// delegates snapshot selection and dependency tracking to the engine (`last_dependency_ts`,
-    /// `last_read_snapshot_ts`, `last_versioned_commit_ts`), never touching `storage.newest()`.
+    /// Exact lock-free generation-bound durability fence for a request whose `mark` was captured
+    /// before it ran: delegates snapshot selection and dependency tracking to the engine, never
+    /// touching `storage.newest()`.
     #[inline]
-    pub(crate) fn fence(&self, mark: u64) -> Option<u64> {
-        let committed = self.conn.last_versioned_commit_ts();
-        let dep = self.conn.last_dependency_ts();
-        let snap = self.conn.last_read_snapshot_ts();
+    pub(crate) fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
+        let committed = self.conn.last_versioned_commit_fence();
+        let dep = self.conn.last_dependency_fence();
+        let snap = self.conn.last_read_snapshot_fence();
         let needed = committed.max(dep).max(snap);
-        if committed > mark {
-            return Some(needed);
-        }
-        if needed > self.storage.durable_published() {
+        let committed_in_req = committed.ts > 0 && committed > mark;
+        if committed_in_req || (needed.ts > 0 && needed > self.storage.durable_fence()) {
             Some(needed)
         } else {
             None
         }
     }
 
-    /// The newest commit durable on disk.
+    /// The newest generation-bound commit durable on disk.
     #[inline]
-    pub(crate) fn durable(&self) -> u64 {
-        self.storage.durable_published()
+    pub(crate) fn durable(&self) -> DurableFence {
+        self.storage.durable_fence()
     }
 
-    /// Event-driven future resolving once commit `ts` is durable via
-    /// [`Storage::register_durable_waker`], or [`Refusal::UnknownOutcome`] on flush failure.
-    pub(crate) fn durable_through(&self, ts: u64) -> Durable<'_> {
-        Durable::new(&self.storage, ts)
+    /// Event-driven future resolving once `fence` is durable via
+    /// [`Storage::register_durable_waker_fence`], or [`Refusal::UnknownOutcome`] on flush failure.
+    pub(crate) fn durable_through(&self, fence: DurableFence) -> Durable<'_> {
+        Durable::new(&self.storage, fence)
     }
 
     /// Wakes the storage's built-in group-commit flusher immediately when an answer is fenced.
@@ -2360,8 +2358,8 @@ mod tests {
         writer_conn
             .execute("UPDATE t SET v = 200 WHERE id = 1")
             .unwrap();
-        let deferred_ts = writer_conn.last_versioned_commit_ts();
-        assert!(deferred_ts > reader.durable());
+        let deferred_fence = writer_conn.last_versioned_commit_fence();
+        assert!(deferred_fence > reader.durable());
 
         let mut point_writer = FrameWriter::new(Arc::clone(&budget));
         let at = point_writer.len();
@@ -2405,7 +2403,7 @@ mod tests {
         let vdbe_fence = vdbe_reader
             .fence(mark)
             .expect("observing undurable commit must fence");
-        assert!(vdbe_fence >= deferred_ts);
+        assert!(vdbe_fence >= deferred_fence);
         vdbe_writer.answered(at, Some(vdbe_fence));
         assert_eq!(
             vdbe_writer.ready(vdbe_reader.durable()),
@@ -2430,8 +2428,8 @@ mod tests {
         off_conn
             .execute("UPDATE t SET v = 300 WHERE id = 1")
             .unwrap();
-        let off_ts = off_conn.last_versioned_commit_ts();
-        assert!(off_ts > reader.durable());
+        let off_fence_committed = off_conn.last_versioned_commit_fence();
+        assert!(off_fence_committed > reader.durable());
         let mut off_writer = FrameWriter::new(Arc::clone(&budget));
         let at = off_writer.len();
         let mut burst = reader
@@ -2446,7 +2444,7 @@ mod tests {
             .finish()
             .unwrap()
             .expect("OFF floor must produce durability fence");
-        assert!(off_fence >= off_ts);
+        assert!(off_fence >= off_fence_committed);
         off_writer.answered(at, Some(off_fence));
         assert_eq!(
             off_writer.ready(reader.durable()),
@@ -2610,7 +2608,7 @@ mod tests {
             }
             assert_eq!(burst.finish().unwrap(), None);
             writer.answered_batch(at, None, 64);
-            let ready = writer.ready(u64::MAX);
+            let ready = writer.ready(DurableFence::MAX);
             writer.sent(ready);
         }
 
@@ -2656,7 +2654,7 @@ mod tests {
             rest = &rest[4 + len..];
         }
         assert!(rest.is_empty());
-        let ready = writer.ready(u64::MAX);
+        let ready = writer.ready(DurableFence::MAX);
         writer.sent(ready);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
