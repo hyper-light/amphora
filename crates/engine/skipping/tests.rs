@@ -4023,4 +4023,770 @@ mod versioned {
             );
         }
     }
+
+    /// Do (`AC-NS.2.1`, `T-NS.2.6`): install each skipping summary kind on a versioned table and
+    /// execute all four `DirectPlan` write variants (`PointInsert`, `PointUpdate`,
+    /// `CommutativeDeltaUpdate`, `PointDelete`) both in autocommit and inside explicit
+    /// transactions (commit and rollback), using statements prepared before skipping was enabled.
+    /// Expect: every write reaches `SkipRegistry` (no dropped rows, exact write counts, live
+    /// consulted summary, and stale on rollback).
+    #[test]
+    fn t_ns_2_1_direct_plan_writes_keep_skipping_summaries_consistent() {
+        use crate::translate::direct::DirectPlan;
+        use std::num::NonZeroUsize;
+
+        let p = |idx: usize| NonZeroUsize::new(idx).unwrap();
+        let sql = "SELECT id FROM t WHERE a BETWEEN 100 AND 120 ORDER BY id";
+
+        for kind in [SkipKind::ZoneMaps, SkipKind::Cracking, SkipKind::Measured] {
+            let io = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, pad TEXT)")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            for id in 1..=3000i64 {
+                conn.execute(format!(
+                    "INSERT INTO t VALUES ({id}, {}, '{}')",
+                    id - 1,
+                    "x".repeat(40)
+                ))
+                .unwrap();
+            }
+            conn.execute("COMMIT").unwrap();
+
+            // Prepare all 4 DirectPlan write statements BEFORE installing skipping so we prove
+            // execution-time fallback on pre-prepared statements as well.
+            let mut ins_stmt = conn
+                .prepare("INSERT INTO t (id, a, pad) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            assert!(
+                matches!(
+                    ins_stmt.get_program().direct_plan(),
+                    Some(DirectPlan::PointInsert(_))
+                ),
+                "{kind:?}: expected PointInsert DirectPlan"
+            );
+            let mut upd_stmt = conn.prepare("UPDATE t SET a = ?1 WHERE id = ?2").unwrap();
+            assert!(
+                matches!(
+                    upd_stmt.get_program().direct_plan(),
+                    Some(DirectPlan::PointUpdate(_))
+                ),
+                "{kind:?}: expected PointUpdate DirectPlan"
+            );
+            let mut delta_stmt = conn
+                .prepare("UPDATE t SET a = a + ?1 WHERE id = ?2")
+                .unwrap();
+            assert!(
+                matches!(
+                    delta_stmt.get_program().direct_plan(),
+                    Some(DirectPlan::CommutativeDeltaUpdate(_))
+                ),
+                "{kind:?}: expected CommutativeDeltaUpdate DirectPlan"
+            );
+            let mut del_stmt = conn.prepare("DELETE FROM t WHERE id = ?1").unwrap();
+            assert!(
+                matches!(
+                    del_stmt.get_program().direct_plan(),
+                    Some(DirectPlan::PointDelete(_))
+                ),
+                "{kind:?}: expected PointDelete DirectPlan"
+            );
+
+            set_skipping(&conn, "t", "a", Some(kind)).unwrap();
+            let (initial_rows, initial_read) = rowids(&conn, sql);
+            assert_eq!(initial_rows, (101..=121).collect::<Vec<_>>(), "{kind:?}");
+            assert!(initial_read < 3000, "{kind:?}: read {initial_read}");
+
+            // 1. PointInsert: new rowid 3001 with a = 105 enters filter range.
+            ins_stmt.reset().unwrap();
+            ins_stmt.bind_at(p(1), Value::from_i64(3001)).unwrap();
+            ins_stmt.bind_at(p(2), Value::from_i64(105)).unwrap();
+            ins_stmt
+                .bind_at(p(3), Value::from_text("ins".to_string()))
+                .unwrap();
+            ins_stmt.run_collect_rows().unwrap();
+            let mut expected: Vec<i64> = (101..=121).collect();
+            expected.push(3001);
+            assert_eq!(rowids(&conn, sql).0, expected, "{kind:?} after PointInsert");
+
+            // 2. PointUpdate: row 2500 moves from a = 2499 into 100..=120 (a = 108).
+            upd_stmt.reset().unwrap();
+            upd_stmt.bind_at(p(1), Value::from_i64(108)).unwrap();
+            upd_stmt.bind_at(p(2), Value::from_i64(2500)).unwrap();
+            upd_stmt.run_collect_rows().unwrap();
+            expected.push(2500);
+            expected.sort_unstable();
+            assert_eq!(rowids(&conn, sql).0, expected, "{kind:?} after PointUpdate");
+
+            // 3. CommutativeDeltaUpdate: row 2115 moves from a = 2114 to a = 114.
+            delta_stmt.reset().unwrap();
+            delta_stmt.bind_at(p(1), Value::from_i64(-2000)).unwrap();
+            delta_stmt.bind_at(p(2), Value::from_i64(2115)).unwrap();
+            delta_stmt.run_collect_rows().unwrap();
+            expected.push(2115);
+            expected.sort_unstable();
+            assert_eq!(
+                rowids(&conn, sql).0,
+                expected,
+                "{kind:?} after CommutativeDeltaUpdate"
+            );
+
+            // 4. PointDelete: remove row 111 (a = 110).
+            del_stmt.reset().unwrap();
+            del_stmt.bind_at(p(1), Value::from_i64(111)).unwrap();
+            del_stmt.run_collect_rows().unwrap();
+            expected.retain(|&id| id != 111);
+            let (after_all, read_after_all) = rowids(&conn, sql);
+            assert_eq!(after_all, expected, "{kind:?} after PointDelete");
+            assert!(
+                read_after_all < 3000,
+                "{kind:?}: summary should remain live and skip rows, read {read_after_all}"
+            );
+            assert!(
+                rowids(&conn, "SELECT id FROM t WHERE a = 110").0.is_empty(),
+                "{kind:?}: deleted row 111 must not appear"
+            );
+            let counts = skipping_counts(&conn, "t").unwrap();
+            assert_eq!(
+                (counts.writes, counts.consulted),
+                (4, 6),
+                "{kind:?}: all 4 DirectPlan writes must hit SkipRegistry hooks"
+            );
+
+            // Explicit transaction ROLLBACK must mark summary stale and keep exact pre-tx rows.
+            conn.execute("BEGIN").unwrap();
+            ins_stmt.reset().unwrap();
+            ins_stmt.bind_at(p(1), Value::from_i64(3002)).unwrap();
+            ins_stmt.bind_at(p(2), Value::from_i64(106)).unwrap();
+            ins_stmt
+                .bind_at(p(3), Value::from_text("rb".to_string()))
+                .unwrap();
+            ins_stmt.run_collect_rows().unwrap();
+            upd_stmt.reset().unwrap();
+            upd_stmt.bind_at(p(1), Value::from_i64(107)).unwrap();
+            upd_stmt.bind_at(p(2), Value::from_i64(2600)).unwrap();
+            upd_stmt.run_collect_rows().unwrap();
+            delta_stmt.reset().unwrap();
+            delta_stmt.bind_at(p(1), Value::from_i64(-2100)).unwrap();
+            delta_stmt.bind_at(p(2), Value::from_i64(2215)).unwrap();
+            delta_stmt.run_collect_rows().unwrap();
+            del_stmt.reset().unwrap();
+            del_stmt.bind_at(p(1), Value::from_i64(112)).unwrap();
+            del_stmt.run_collect_rows().unwrap();
+            conn.execute("ROLLBACK").unwrap();
+            assert_eq!(
+                skipping_candidates(&conn, "t", 100, 120),
+                Err(SkipRefusal::Stale),
+                "{kind:?}: rolled-back DirectPlan writes must mark summary stale"
+            );
+            assert_eq!(rowids(&conn, sql).0, expected, "{kind:?} after ROLLBACK");
+
+            // Rebuild, then commit explicit transaction with DirectPlan writes: stays live.
+            set_skipping(&conn, "t", "a", Some(kind)).unwrap();
+            conn.execute("BEGIN").unwrap();
+            ins_stmt.reset().unwrap();
+            ins_stmt.bind_at(p(1), Value::from_i64(3003)).unwrap();
+            ins_stmt.bind_at(p(2), Value::from_i64(106)).unwrap();
+            ins_stmt
+                .bind_at(p(3), Value::from_text("tx".to_string()))
+                .unwrap();
+            ins_stmt.run_collect_rows().unwrap();
+            delta_stmt.reset().unwrap();
+            delta_stmt.bind_at(p(1), Value::from_i64(-2100)).unwrap();
+            delta_stmt.bind_at(p(2), Value::from_i64(2215)).unwrap();
+            delta_stmt.run_collect_rows().unwrap();
+            conn.execute("COMMIT").unwrap();
+            expected.push(2215);
+            expected.push(3003);
+            expected.sort_unstable();
+            let (after_commit, read_after_commit) = rowids(&conn, sql);
+            assert_eq!(after_commit, expected, "{kind:?} after explicit COMMIT");
+            assert!(
+                read_after_commit < 3000,
+                "{kind:?}: summary must stay live after explicit COMMIT, read {read_after_commit}"
+            );
+            let counts = skipping_counts(&conn, "t").unwrap();
+            assert_eq!((counts.writes, counts.consulted), (2, 1), "{kind:?}");
+        }
+    }
+
+    /// Do (`AC-NS.2.1`, `T-NS.2.6`): with zero skipping summaries installed (`installs == 0`), run
+    /// all four `DirectPlan` write variants on the 0-VDBE fast path while a concurrent skipping
+    /// build is paused after reading leaves (`Switch::pause_next_build`), then let the build
+    /// finish. Expect: all four writes execute with 0 VDBE instructions (zero regression when
+    /// skipping is unused), the concurrent build installs stale, and no written row is dropped.
+    #[test]
+    fn t_ns_2_1_direct_plan_zero_vdbe_when_unused_and_safe_under_concurrent_install() {
+        use std::num::NonZeroUsize;
+
+        let p = |idx: usize| NonZeroUsize::new(idx).unwrap();
+        let sql = "SELECT id FROM t WHERE a BETWEEN 100 AND 120 ORDER BY id";
+
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        db.skipping.set_policy(BuildPolicy::Stale);
+        let writer = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        writer
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, pad TEXT)")
+            .unwrap();
+        writer.execute("BEGIN").unwrap();
+        for id in 1..=3000i64 {
+            writer
+                .execute(format!(
+                    "INSERT INTO t VALUES ({id}, {}, '{}')",
+                    id - 1,
+                    "x".repeat(40)
+                ))
+                .unwrap();
+        }
+        writer.execute("COMMIT").unwrap();
+
+        let root = {
+            let mut stmt = writer
+                .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 't'")
+                .unwrap();
+            match stmt
+                .run_collect_rows()
+                .unwrap()
+                .first()
+                .and_then(|r| r.first())
+            {
+                Some(Value::Numeric(crate::Numeric::Integer(root))) => *root,
+                other => panic!("no root page for t: {other:?}"),
+            }
+        };
+
+        // Warm schema cookie on `writer` so DirectPlan executes with 0 VDBE instructions.
+        let _ = writer
+            .prepare("SELECT COUNT(*) FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let mut ins_stmt = writer
+            .prepare("INSERT INTO t (id, a, pad) VALUES (?1, ?2, ?3)")
+            .unwrap();
+        let mut upd_stmt = writer.prepare("UPDATE t SET a = ?1 WHERE id = ?2").unwrap();
+        let mut delta_stmt = writer
+            .prepare("UPDATE t SET a = a + ?1 WHERE id = ?2")
+            .unwrap();
+        let mut del_stmt = writer.prepare("DELETE FROM t WHERE id = ?1").unwrap();
+
+        assert_eq!(db.skipping.installs(), 0);
+        let switch = writer.versioned_for(crate::MAIN_DB_ID).unwrap();
+        let (paused, go_on) = switch.pause_next_build(root);
+        let build = std::thread::spawn(move || {
+            let builder = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let res = set_skipping(&builder, "t", "a", Some(SkipKind::ZoneMaps));
+            if let Some(sw) = builder.versioned_for(crate::MAIN_DB_ID) {
+                sw.clear_build_pause();
+            }
+            res
+        });
+        paused.recv().unwrap();
+
+        // Execute all 4 DirectPlan variants on the 0-VDBE fast path while installs == 0.
+        ins_stmt.bind_at(p(1), Value::from_i64(3001)).unwrap();
+        ins_stmt.bind_at(p(2), Value::from_i64(105)).unwrap();
+        ins_stmt
+            .bind_at(p(3), Value::from_text("race".to_string()))
+            .unwrap();
+        ins_stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            ins_stmt.metrics().insn_executed,
+            0,
+            "PointInsert must stay 0-VDBE when skipping is unused"
+        );
+
+        upd_stmt.bind_at(p(1), Value::from_i64(108)).unwrap();
+        upd_stmt.bind_at(p(2), Value::from_i64(2500)).unwrap();
+        upd_stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            upd_stmt.metrics().insn_executed,
+            0,
+            "PointUpdate must stay 0-VDBE when skipping is unused"
+        );
+
+        delta_stmt.bind_at(p(1), Value::from_i64(-2000)).unwrap();
+        delta_stmt.bind_at(p(2), Value::from_i64(2115)).unwrap();
+        delta_stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            delta_stmt.metrics().insn_executed,
+            0,
+            "CommutativeDeltaUpdate must stay 0-VDBE when skipping is unused"
+        );
+
+        del_stmt.bind_at(p(1), Value::from_i64(111)).unwrap();
+        del_stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            del_stmt.metrics().insn_executed,
+            0,
+            "PointDelete must stay 0-VDBE when skipping is unused"
+        );
+
+        go_on.send(()).unwrap();
+        build.join().unwrap().unwrap();
+
+        let counts = skipping_counts(&writer, "t").unwrap();
+        assert_eq!(counts.built_stale, 1);
+        assert_eq!(
+            skipping_candidates(&writer, "t", 100, 120),
+            Err(SkipRefusal::Stale)
+        );
+        let mut expected: Vec<i64> = (101..=121).filter(|&id| id != 111).collect();
+        expected.extend([2115, 2500, 3001]);
+        assert_eq!(rowids(&writer, sql).0, expected);
+    }
+
+    /// Do (`AC-NS.2.1`, `T-NS.2.6`): for every `DirectPlan` write variant (`PointInsert`,
+    /// `PointUpdate`, `CommutativeDeltaUpdate`, `PointDelete`), pause the autocommit writer after
+    /// `Statement::try_step_direct_write_fast` reads `installs == 0` and before storage mutation
+    /// (`pause_next_direct_write_before_mutate`), complete `set_skipping` to install a live
+    /// summary, let the writer mutate and publish `T1` (`pause_next_direct_write_after_commit`
+    /// before returning to `Statement`), and query from a concurrent reader at `T1`.
+    /// Expect: the summary is marked `SkipRefusal::Stale` strictly BEFORE commit `T1` is
+    /// published, so the concurrent reader at `T1` never consults the pre-write summary or drops
+    /// committed rows, and the writer still finishes with 0 VDBE instructions.
+    #[test]
+    fn t_ns_2_1_direct_plan_mid_write_concurrent_install_marks_stale_before_commit_publish() {
+        use crate::translate::direct::DirectPlan;
+        use std::num::NonZeroUsize;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Variant {
+            PointInsert,
+            PointUpdate,
+            CommutativeDeltaUpdate,
+            PointDelete,
+        }
+
+        let sql = "SELECT id FROM t WHERE a BETWEEN 100 AND 120 ORDER BY id";
+        let p = |idx: usize| NonZeroUsize::new(idx).unwrap();
+
+        for variant in [
+            Variant::PointInsert,
+            Variant::PointUpdate,
+            Variant::CommutativeDeltaUpdate,
+            Variant::PointDelete,
+        ] {
+            let io = Arc::new(MemoryIO::new());
+            let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+            db.skipping.set_policy(BuildPolicy::Stale);
+            let builder = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let reader = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            reader.execute("PRAGMA synchronous = OFF").unwrap();
+            builder
+                .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, pad TEXT)")
+                .unwrap();
+            builder.execute("BEGIN").unwrap();
+            for id in 1..=3000i64 {
+                builder
+                    .execute(format!(
+                        "INSERT INTO t VALUES ({id}, {}, '{}')",
+                        id - 1,
+                        "x".repeat(40)
+                    ))
+                    .unwrap();
+            }
+            builder.execute("COMMIT").unwrap();
+            let _ = reader
+                .prepare("SELECT COUNT(*) FROM sqlite_schema")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+
+            let switch = builder.versioned_for(crate::MAIN_DB_ID).unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (go_write_tx, go_write_rx) = std::sync::mpsc::channel();
+            let db_writer = Arc::clone(&db);
+            let writer_handle = std::thread::spawn(move || {
+                let writer = db_writer
+                    .connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                let _ = writer
+                    .prepare("SELECT COUNT(*) FROM sqlite_schema")
+                    .unwrap()
+                    .run_collect_rows()
+                    .unwrap();
+                let mut stmt = match variant {
+                    Variant::PointInsert => {
+                        let mut s = writer
+                            .prepare("INSERT INTO t (id, a, pad) VALUES (?1, ?2, ?3)")
+                            .unwrap();
+                        assert!(matches!(
+                            s.get_program().direct_plan(),
+                            Some(DirectPlan::PointInsert(_))
+                        ));
+                        s.bind_at(p(1), Value::from_i64(3001)).unwrap();
+                        s.bind_at(p(2), Value::from_i64(105)).unwrap();
+                        s.bind_at(p(3), Value::from_text("mid".to_string()))
+                            .unwrap();
+                        s
+                    }
+                    Variant::PointUpdate => {
+                        let mut s = writer.prepare("UPDATE t SET a = ?1 WHERE id = ?2").unwrap();
+                        assert!(matches!(
+                            s.get_program().direct_plan(),
+                            Some(DirectPlan::PointUpdate(_))
+                        ));
+                        s.bind_at(p(1), Value::from_i64(108)).unwrap();
+                        s.bind_at(p(2), Value::from_i64(2500)).unwrap();
+                        s
+                    }
+                    Variant::CommutativeDeltaUpdate => {
+                        let mut s = writer
+                            .prepare("UPDATE t SET a = a + ?1 WHERE id = ?2")
+                            .unwrap();
+                        assert!(matches!(
+                            s.get_program().direct_plan(),
+                            Some(DirectPlan::CommutativeDeltaUpdate(_))
+                        ));
+                        s.bind_at(p(1), Value::from_i64(-2000)).unwrap();
+                        s.bind_at(p(2), Value::from_i64(2115)).unwrap();
+                        s
+                    }
+                    Variant::PointDelete => {
+                        let mut s = writer.prepare("DELETE FROM t WHERE id = ?1").unwrap();
+                        assert!(matches!(
+                            s.get_program().direct_plan(),
+                            Some(DirectPlan::PointDelete(_))
+                        ));
+                        s.bind_at(p(1), Value::from_i64(111)).unwrap();
+                        s
+                    }
+                };
+                ready_tx.send(()).unwrap();
+                go_write_rx.recv().unwrap();
+                stmt.run_collect_rows().unwrap();
+                stmt.metrics().insn_executed
+            });
+
+            ready_rx.recv().unwrap();
+            let (before_paused, before_go) = switch.pause_next_direct_write_before_mutate();
+            let (after_paused, after_go) = switch.pause_next_direct_write_after_commit();
+            go_write_tx.send(()).unwrap();
+            before_paused.recv().unwrap();
+
+            // Install a LIVE summary while the autocommit DirectPlan writer is paused after
+            // reading `installs == 0` and before calling `writes_to`.
+            set_skipping(&builder, "t", "a", Some(SkipKind::ZoneMaps)).unwrap();
+            assert_eq!(skipping_counts(&builder, "t").unwrap().built_stale, 0);
+            assert!(
+                skipping_candidates(&builder, "t", 100, 120).is_ok(),
+                "{variant:?}: expected LIVE summary installed mid-DirectPlan"
+            );
+
+            before_go.send(()).unwrap();
+            after_paused.recv().unwrap();
+
+            // Writer has published commit `T1` via `end_with_gen`, but has NOT returned to
+            // `Statement`. A concurrent reader at `T1` MUST observe `SkipRefusal::Stale` and exact
+            // rows immediately.
+            let (check_sql, expected_point, expected_range): (&str, Vec<i64>, Vec<i64>) =
+                match variant {
+                    Variant::PointInsert => {
+                        let mut exp: Vec<i64> = (101..=121).collect();
+                        exp.push(3001);
+                        ("SELECT a FROM t WHERE id = 3001", vec![105], exp)
+                    }
+                    Variant::PointUpdate => {
+                        let mut exp: Vec<i64> = (101..=121).collect();
+                        exp.push(2500);
+                        ("SELECT a FROM t WHERE id = 2500", vec![108], exp)
+                    }
+                    Variant::CommutativeDeltaUpdate => {
+                        let mut exp: Vec<i64> = (101..=121).collect();
+                        exp.push(2115);
+                        ("SELECT a FROM t WHERE id = 2115", vec![114], exp)
+                    }
+                    Variant::PointDelete => {
+                        let exp: Vec<i64> = (101..=121).filter(|&id| id != 111).collect();
+                        ("SELECT a FROM t WHERE id = 111", vec![], exp)
+                    }
+                };
+            assert_eq!(
+                rowids(&reader, check_sql).0,
+                expected_point,
+                "{variant:?}: commit T1 must already be visible to concurrent reader"
+            );
+            let cand_at_t1 = skipping_candidates(&reader, "t", 100, 120);
+            let range_at_t1 = rowids(&reader, sql).0;
+            after_go.send(()).unwrap();
+            let insns = writer_handle.join().unwrap();
+
+            assert_eq!(
+                cand_at_t1,
+                Err(SkipRefusal::Stale),
+                "{variant:?}: summary must be marked stale BEFORE commit T1 is published"
+            );
+            assert_eq!(
+                range_at_t1, expected_range,
+                "{variant:?}: concurrent reader at T1 must never drop committed rows"
+            );
+            assert_eq!(
+                insns, 0,
+                "{variant:?}: writer must stay on 0-VDBE DirectPlan"
+            );
+        }
+    }
+
+    /// Do (`AC-NS.2.1`, `T-NS.2.6`): enable skipping on unrelated table `t2`, run all 4
+    /// `DirectPlan` write variants + active escrow on `t1`, then disable skipping on `t2`
+    /// (`Skipping::Off`) and run all 4 `DirectPlan` write variants on both `t1` and `t2`.
+    /// Expect: `t1` keeps 0-VDBE `DirectPlan` and lock-free escrow both while `t2` has active
+    /// skipping AND after `t2`'s skipping is disabled, while `t2` uses VDBE hooks only while
+    /// active and regains 0-VDBE `DirectPlan` once disabled.
+    #[test]
+    fn t_ns_2_1_direct_plan_keeps_zero_vdbe_and_escrow_for_unrelated_and_disabled_skipping() {
+        use std::num::NonZeroUsize;
+
+        let p = |idx: usize| NonZeroUsize::new(idx).unwrap();
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let c1 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let c2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c1.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, a INTEGER)")
+            .unwrap();
+        c1.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY, a INTEGER)")
+            .unwrap();
+        c1.execute("INSERT INTO t1 VALUES (1, 10)").unwrap();
+        c1.execute("INSERT INTO t2 VALUES (1, 10)").unwrap();
+        let _ = c1
+            .prepare("SELECT COUNT(*) FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let _ = c2
+            .prepare("SELECT COUNT(*) FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+
+        // Promote t1 row 1 col `a` to active escrow via WWC contention.
+        c1.execute("BEGIN").unwrap();
+        c1.execute("UPDATE t1 SET a = a + 1 WHERE id = 1").unwrap();
+        let _ = c2.execute("UPDATE t1 SET a = a + 1 WHERE id = 1");
+        c1.execute("COMMIT").unwrap();
+
+        let mut t1_ins = c1
+            .prepare("INSERT INTO t1 (id, a) VALUES (?1, ?2)")
+            .unwrap();
+        let mut t1_upd = c1.prepare("UPDATE t1 SET a = ?1 WHERE id = ?2").unwrap();
+        let mut t1_delta = c1
+            .prepare("UPDATE t1 SET a = a + ?1 WHERE id = ?2")
+            .unwrap();
+        let mut t1_del = c1.prepare("DELETE FROM t1 WHERE id = ?1").unwrap();
+        let mut t2_delta = c1
+            .prepare("UPDATE t2 SET a = a + ?1 WHERE id = ?2")
+            .unwrap();
+
+        let storage = c1.versioned_storage().unwrap();
+        let escrow_before = storage.escrow_direct_hits();
+
+        // Enable skipping on UNRELATED table `t2` ONLY.
+        set_skipping(&c1, "t2", "a", Some(SkipKind::ZoneMaps)).unwrap();
+        assert_eq!(db.skipping.active_count(), 1);
+        assert!(db.skipping.installs() >= 1);
+
+        // `t1` keeps 0-VDBE DirectPlan + lock-free escrow while `t2` has active skipping.
+        let b = t1_delta.metrics().insn_executed;
+        t1_delta.bind_at(p(1), Value::from_i64(5)).unwrap();
+        t1_delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+        t1_delta.run_collect_rows().unwrap();
+        assert_eq!(
+            t1_delta.metrics().insn_executed - b,
+            0,
+            "unrelated t1 CommutativeDeltaUpdate must stay 0-VDBE while t2 has skipping"
+        );
+        assert!(
+            storage.escrow_direct_hits() > escrow_before,
+            "unrelated t1 must keep lock-free auto-escrow while t2 has skipping"
+        );
+
+        let b = t1_ins.metrics().insn_executed;
+        t1_ins.bind_at(p(1), Value::from_i64(2)).unwrap();
+        t1_ins.bind_at(p(2), Value::from_i64(20)).unwrap();
+        t1_ins.run_collect_rows().unwrap();
+        assert_eq!(t1_ins.metrics().insn_executed - b, 0);
+
+        let b = t1_upd.metrics().insn_executed;
+        t1_upd.bind_at(p(1), Value::from_i64(25)).unwrap();
+        t1_upd.bind_at(p(2), Value::from_i64(2)).unwrap();
+        t1_upd.run_collect_rows().unwrap();
+        assert_eq!(t1_upd.metrics().insn_executed - b, 0);
+
+        let b = t1_del.metrics().insn_executed;
+        t1_del.bind_at(p(1), Value::from_i64(2)).unwrap();
+        t1_del.run_collect_rows().unwrap();
+        assert_eq!(t1_del.metrics().insn_executed - b, 0);
+
+        // Meanwhile `t2` (which DOES have active skipping) falls back to VDBE and stays consistent.
+        let b = t2_delta.metrics().insn_executed;
+        t2_delta.bind_at(p(1), Value::from_i64(3)).unwrap();
+        t2_delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+        t2_delta.run_collect_rows().unwrap();
+        assert!(
+            t2_delta.metrics().insn_executed - b > 0,
+            "summarized t2 must fall back to VDBE while active"
+        );
+        assert_eq!(skipping_counts(&c1, "t2").unwrap().writes, 1);
+
+        // Disable skipping on `t2` (0 active summaries in DB): BOTH `t1` and `t2` run 0-VDBE!
+        set_skipping(&c1, "t2", "a", None).unwrap();
+        assert_eq!(db.skipping.active_count(), 0);
+        assert!(db.skipping.installs() >= 1);
+        let escrow_after_off = storage.escrow_direct_hits();
+
+        t1_delta.reset().unwrap();
+        let b = t1_delta.metrics().insn_executed;
+        t1_delta.bind_at(p(1), Value::from_i64(7)).unwrap();
+        t1_delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+        t1_delta.run_collect_rows().unwrap();
+        assert_eq!(
+            t1_delta.metrics().insn_executed - b,
+            0,
+            "t1 must stay 0-VDBE after all skipping is disabled"
+        );
+        assert!(
+            storage.escrow_direct_hits() > escrow_after_off,
+            "t1 must keep lock-free escrow after all skipping is disabled"
+        );
+
+        t2_delta.reset().unwrap();
+        let b = t2_delta.metrics().insn_executed;
+        t2_delta.bind_at(p(1), Value::from_i64(4)).unwrap();
+        t2_delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+        t2_delta.run_collect_rows().unwrap();
+        assert_eq!(
+            t2_delta.metrics().insn_executed - b,
+            0,
+            "t2 must regain 0-VDBE DirectPlan once Skipping::Off removes its summary"
+        );
+        assert_eq!(rowids(&c1, "SELECT a FROM t1 WHERE id = 1").0, vec![23]);
+        assert_eq!(rowids(&c1, "SELECT a FROM t2 WHERE id = 1").0, vec![17]);
+    }
+
+    /// Do (`AC-NS.2.1`, `T-NS.2.6`): under `BuildPolicy::Wait`, hold an open explicit transaction
+    /// with an uncommitted `DirectPlan::CommutativeDeltaUpdate` escrow reservation on table `t`,
+    /// start `set_skipping` on another connection, wait until it blocks on `waiting_on(root)`,
+    /// then commit the escrow transaction.
+    /// Expect: `try_escrow_add` registers `writers_of(tree)`, so `BuildPolicy::Wait` waits cleanly
+    /// instead of failing with `WriteWriteConflict`, installs a live summary after commit, and
+    /// reflects the committed escrow delta.
+    #[test]
+    fn t_ns_2_1_direct_plan_escrow_writer_counted_by_wait_unwritten() {
+        use std::num::NonZeroUsize;
+
+        let p = |idx: usize| NonZeroUsize::new(idx).unwrap();
+        let io = Arc::new(MemoryIO::new());
+        let db = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        db.skipping.set_policy(BuildPolicy::Wait);
+        let c1 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let c2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        c1.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)")
+            .unwrap();
+        c1.execute("INSERT INTO t VALUES (1, 100)").unwrap();
+        let root = {
+            let mut stmt = c1
+                .prepare("SELECT rootpage FROM sqlite_schema WHERE name = 't'")
+                .unwrap();
+            match stmt
+                .run_collect_rows()
+                .unwrap()
+                .first()
+                .and_then(|r| r.first())
+            {
+                Some(Value::Numeric(crate::Numeric::Integer(root))) => *root,
+                other => panic!("no root page for t: {other:?}"),
+            }
+        };
+        let _ = c2
+            .prepare("SELECT COUNT(*) FROM sqlite_schema")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+
+        // Promote row 1 col `a` to active escrow via WWC contention.
+        c1.execute("BEGIN").unwrap();
+        c1.execute("UPDATE t SET a = a + 1 WHERE id = 1").unwrap();
+        let _ = c2.execute("UPDATE t SET a = a + 1 WHERE id = 1");
+        c1.execute("COMMIT").unwrap();
+
+        let switch = c1.versioned_for(crate::MAIN_DB_ID).unwrap();
+        let storage = c1.versioned_storage().unwrap();
+        let escrow_before = storage.escrow_direct_hits();
+
+        // Open explicit BEGIN on c1 with an uncommitted DirectPlan escrow reservation.
+        c1.execute("BEGIN").unwrap();
+        let mut delta = c1.prepare("UPDATE t SET a = a + ?1 WHERE id = ?2").unwrap();
+        delta.bind_at(p(1), Value::from_i64(5)).unwrap();
+        delta.bind_at(p(2), Value::from_i64(1)).unwrap();
+        delta.run_collect_rows().unwrap();
+        assert_eq!(
+            delta.metrics().insn_executed,
+            0,
+            "open explicit escrow delta must run on 0-VDBE DirectPlan"
+        );
+        // Same-thread wait refuses cleanly with `OwnThread` rather than seeing 0 writers.
+        assert_eq!(
+            c2.versioned_for(crate::MAIN_DB_ID)
+                .unwrap()
+                .wait_unwritten(root, None)
+                .unwrap(),
+            Err(crate::storage::versioned::version::UnwrittenRefusal::OwnThread),
+            "try_escrow_add must register this thread as a writer of the table"
+        );
+
+        let db_builder = Arc::clone(&db);
+        let build = std::thread::spawn(move || {
+            let builder = db_builder
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            set_skipping(&builder, "t", "a", Some(SkipKind::ZoneMaps))
+        });
+
+        while switch.waiting_on(root).unwrap() == 0 && !build.is_finished() {
+            std::thread::yield_now();
+        }
+        assert!(
+            !build.is_finished(),
+            "BuildPolicy::Wait must wait for open explicit escrow writer instead of failing early"
+        );
+
+        c1.execute("COMMIT").unwrap();
+        build
+            .join()
+            .unwrap()
+            .expect("set_skipping under BuildPolicy::Wait must succeed after escrow txn commits");
+        assert!(
+            storage.escrow_direct_hits() > escrow_before,
+            "explicit delta must have committed via active escrow"
+        );
+        assert_eq!(db.skipping.wait_counts(), (1, 0));
+        assert!(skipping_candidates(&c1, "t", 100, 120).is_ok());
+        assert_eq!(rowids(&c1, "SELECT a FROM t WHERE id = 1").0, vec![106]);
+        assert_eq!(
+            rowids(&c1, "SELECT id FROM t WHERE a BETWEEN 100 AND 120").0,
+            vec![1]
+        );
+    }
 }

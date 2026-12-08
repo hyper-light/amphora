@@ -19038,12 +19038,19 @@ impl Versioned {
             };
             let slot = state.table.slot(slot_id)?;
             let (held, prev_cap) = slot.reserve_held(delta, budget, &state.history_bytes)?;
+            if let Err(e) = self.clock.writes_to(txn, tree) {
+                slot.rollback_reserve_held(held, prev_cap, budget, &state.history_bytes)?;
+                return Err(e);
+            }
             (slot_id, slot, held, prev_cap)
         };
         let escrow_cap = match txn.reserve_escrow_entry() {
             Ok(cap) => cap,
             Err(e) => {
                 slot.rollback_reserve_held(held, prev_cap, budget, &state.history_bytes)?;
+                if !txn.has_uncommitted_mutations() {
+                    txn.clear_writing();
+                }
                 return Err(e);
             }
         };
@@ -19065,6 +19072,9 @@ impl Versioned {
                 txn.escrow.shrink_to_fit();
                 txn.settle_escrow_capacity()?;
             }
+            if !txn.has_uncommitted_mutations() {
+                txn.clear_writing();
+            }
             return Err(e);
         }
         if needs_state {
@@ -19075,7 +19085,6 @@ impl Versioned {
             delta: held,
         });
         txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
-        txn.mark_writing();
         Ok(EscrowAddOutcome::Applied)
     }
 

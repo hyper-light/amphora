@@ -1701,18 +1701,26 @@ impl Statement {
     /// versioned storage with zero VDBE instructions, returning `Ok(None)` to fall back cleanly to
     /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
     fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
-        use crate::storage::versioned::switch::{DirectWriteOpts, DirectWriteOutcome};
-        use crate::translate::direct::{resolve_int_operand, DeltaClassification, DirectPlan};
+        use crate::storage::versioned::switch::{
+            DirectSkipGuard, DirectWriteOpts, DirectWriteOutcome,
+        };
+        use crate::translate::direct::{
+            resolve_int_operand, DeltaClassification, DirectPlan, PointLookupRoute,
+        };
 
         let Some(plan) = self.program.direct_plan() else {
             return Ok(None);
         };
-        let schema_cookie = match plan {
+        let route_table_root = |route| match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => table_root,
+        };
+        let (schema_cookie, table_root) = match plan {
             DirectPlan::PointSelect(_) => return Ok(None),
-            DirectPlan::CommutativeDeltaUpdate(p) => p.schema_cookie,
-            DirectPlan::PointUpdate(p) => p.schema_cookie,
-            DirectPlan::PointDelete(p) => p.schema_cookie,
-            DirectPlan::PointInsert(p) => p.schema_cookie,
+            DirectPlan::CommutativeDeltaUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointDelete(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointInsert(p) => (p.schema_cookie, p.table_root),
         };
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
@@ -1733,7 +1741,9 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        if conn.is_closed()
+        let skip_state = conn.db.skipping.state();
+        if (skip_state.has_active() && conn.db.skipping.column_of(table_root).is_some())
+            || conn.is_closed()
             || conn.is_interrupted()
             || conn.is_readonly(crate::MAIN_DB_ID)
             || conn.has_progress_handler()
@@ -1840,23 +1850,19 @@ impl Statement {
 
         let async_durable = waker.is_some();
         let fp_digits = conn.fp_digits();
+        let skip_guard = DirectSkipGuard::new(&conn.db.skipping, skip_state.installs(), table_root);
         let opts = DirectWriteOpts {
             in_txn,
             async_durable,
             fp_digits,
+            skip_guard,
         };
         let state_ref = &self.state;
         let exec_res = match (plan, prepared_op) {
             (
                 DirectPlan::CommutativeDeltaUpdate(delta_plan),
                 PreparedDirectOp::Delta { key, delta },
-            ) => switch.execute_direct_delta_update(
-                delta_plan.as_ref(),
-                key,
-                delta,
-                in_txn,
-                async_durable,
-            ),
+            ) => switch.execute_direct_delta_update(delta_plan.as_ref(), key, delta, opts),
             (DirectPlan::PointUpdate(upd_plan), PreparedDirectOp::Update { key }) => switch
                 .execute_direct_point_update(
                     upd_plan,
@@ -1865,7 +1871,7 @@ impl Statement {
                     opts,
                 ),
             (DirectPlan::PointDelete(del_plan), PreparedDirectOp::Delete { key }) => {
-                switch.execute_direct_point_delete(del_plan, key, in_txn, async_durable)
+                switch.execute_direct_point_delete(del_plan, key, opts)
             }
             (DirectPlan::PointInsert(ins_plan), PreparedDirectOp::Insert) => switch
                 .execute_direct_point_insert(
@@ -1932,6 +1938,7 @@ impl Statement {
                 Ok(None)
             }
             Err(err) => {
+                skip_guard.mark_stale_if_installed();
                 match err {
                     LimboError::WriteWriteConflict
                     | LimboError::SchemaConflict
