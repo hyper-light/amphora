@@ -3282,6 +3282,7 @@ impl Database {
             encryption_key,
             default_cache_size,
             context,
+            None,
         )?;
         if stats == StatsRefresh::Blocking {
             refresh_analyze_stats(&conn);
@@ -3305,9 +3306,46 @@ impl Database {
             encryption_key,
             default_cache_size,
             None,
+            None,
         )?;
         refresh_analyze_stats(&conn);
         Ok(conn)
+    }
+
+    /// Reparses `sqlite_schema` directly against `switch`'s already-pinned wait-free read-only
+    /// `(Generation, Snapshot)` with zero `publish_gate.write()` locks, zero
+    /// `StatsRefresh::Blocking`, and without re-initializing the pager (preserving any
+    /// encryption/page_codec already configured on `pager`).
+    pub(crate) fn reparse_pinned_versioned_schema(
+        self: &Arc<Database>,
+        switch: &crate::storage::versioned::switch::Switch,
+        pager: Arc<Pager>,
+    ) -> Result<Arc<Schema>> {
+        let Some((gen, snap)) = switch.pinned_read_only_gen_snap() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: reparse_pinned_versioned_schema requires a pinned read-only snapshot"
+                    .into(),
+            ));
+        };
+        let borrowed_switch = Arc::new(
+            crate::storage::versioned::switch::Switch::new_borrowed_read_only_snap(
+                Arc::clone(switch.storage()),
+                gen,
+                snap,
+            ),
+        );
+        let default_cache_size = borrowed_switch.header_metadata().default_page_cache_size;
+        let refresh_conn = self.new_connection(
+            false,
+            pager,
+            None,
+            default_cache_size,
+            None,
+            Some(borrowed_switch),
+        )?;
+        refresh_conn.maybe_reparse_schema()?;
+        let schema = refresh_conn.schema.read().clone();
+        Ok(schema)
     }
 
     /// Build the `Connection` object. Does not touch the database: the
@@ -3319,30 +3357,34 @@ impl Database {
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
         context: Option<Arc<dyn Any + Send + Sync>>,
+        versioned_override: Option<Arc<crate::storage::versioned::switch::Switch>>,
     ) -> Result<Arc<Connection>> {
         let encryption_cipher = self.encryption_cipher_mode.get();
         let (initial_schema, db_schema_gen) = {
             let guard = self.schema.lock();
             (guard.clone(), self.schema_gen.load(Ordering::Acquire))
         };
-        let versioned = self
-            // The switch in the environment opens a storage the database already has (one to
-            // recover) as soon as the database opens; a fresh one is made by the first
-            // connection asked for through `connect`, which carries its memory source
-            // (`ConnectOpts::with_memory`; G7 step 2, `AC-NS.2.1`). Once made, every
-            // connection is on it.
-            .versioned_storage(
-                crate::storage::versioned::switch::asked() && self.versioned_found(),
-                None,
-            )?
-            .map(|s| {
-                Arc::new(
-                    crate::storage::versioned::switch::Switch::new_with_schema_gen(
-                        s,
-                        db_schema_gen,
-                    ),
-                )
-            });
+        let versioned = match versioned_override {
+            Some(switch) => Some(switch),
+            None => self
+                // The switch in the environment opens a storage the database already has (one to
+                // recover) as soon as the database opens; a fresh one is made by the first
+                // connection asked for through `connect`, which carries its memory source
+                // (`ConnectOpts::with_memory`; G7 step 2, `AC-NS.2.1`). Once made, every
+                // connection is on it.
+                .versioned_storage(
+                    crate::storage::versioned::switch::asked() && self.versioned_found(),
+                    None,
+                )?
+                .map(|s| {
+                    Arc::new(
+                        crate::storage::versioned::switch::Switch::new_with_schema_gen(
+                            s,
+                            db_schema_gen,
+                        ),
+                    )
+                }),
+        };
         let conn = Arc::new(Connection {
             cost_runs: Default::default(),
             versioned,
@@ -4936,6 +4978,13 @@ impl Database {
         } else {
             None
         }
+    }
+
+    /// Whether the shared schema currently published on this database matches storage generation
+    /// `gen_id`.
+    #[inline]
+    pub(crate) fn schema_gen_matches(&self, gen_id: u64) -> bool {
+        self.schema_gen.load(Ordering::Acquire) == gen_id
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The

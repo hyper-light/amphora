@@ -19414,7 +19414,6 @@ enum OverlayUndoEntry {
         key: Vec<u8>,
         prev: Option<OverlayValue>,
         vetoed_specs: Vec<(usize, EscrowSpec)>,
-        charged_delta: u64,
         undo_bytes: u64,
     },
     MadeTree {
@@ -19740,7 +19739,6 @@ impl VersionedOverlay {
                     key,
                     prev,
                     vetoed_specs,
-                    charged_delta,
                     undo_bytes,
                 } => {
                     let key_was_read = self.has_prior_read(tree, &key);
@@ -19756,17 +19754,16 @@ impl VersionedOverlay {
                         }
                     }
                     let restored_prev = match prev {
-                        Some(OverlayValue::Escrow {
-                            resolved,
-                            spec_indices,
-                        }) if key_was_read => {
-                            if let Ok(spilled) = spilled_spec_indices_bytes(&spec_indices) {
-                                dropped_spec_bytes = dropped_spec_bytes.saturating_add(spilled);
-                            }
+                        Some(OverlayValue::Escrow { resolved, .. }) if key_was_read => {
                             Some(OverlayValue::Put(resolved))
                         }
                         other => other,
                     };
+                    let key_len = key.len();
+                    let new_live_bytes = restored_prev
+                        .as_ref()
+                        .and_then(|v| overlay_entry_bytes(key_len, v).ok())
+                        .unwrap_or(0);
                     let removed_new = if let Some(map) = self.writes.get_mut(&tree) {
                         match restored_prev {
                             Some(old) => map.insert(key, old),
@@ -19775,9 +19772,16 @@ impl VersionedOverlay {
                     } else {
                         None
                     };
+                    let old_live_bytes = removed_new
+                        .as_ref()
+                        .and_then(|v| overlay_entry_bytes(key_len, v).ok())
+                        .unwrap_or(0);
                     drop(removed_new);
+                    let cell_refund = old_live_bytes
+                        .saturating_add(undo_bytes)
+                        .saturating_sub(new_live_bytes);
                     self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
-                    self.refund(charged_delta.saturating_add(dropped_spec_bytes));
+                    self.refund(cell_refund.saturating_add(dropped_spec_bytes));
                 }
                 OverlayUndoEntry::MadeTree {
                     tree,
@@ -20085,7 +20089,6 @@ impl VersionedOverlay {
             key,
             prev,
             vetoed_specs,
-            charged_delta,
             undo_bytes,
         });
         self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
@@ -20222,7 +20225,6 @@ impl VersionedOverlay {
             key,
             prev,
             vetoed_specs: Vec::new(),
-            charged_delta: cell_charged_delta,
             undo_bytes: cell_undo_bytes,
         });
         self.undo_bytes = self.undo_bytes.saturating_add(cell_undo_bytes);
@@ -20298,7 +20300,6 @@ impl VersionedOverlay {
             key,
             prev,
             vetoed_specs: Vec::new(),
-            charged_delta: cell_charged_delta,
             undo_bytes,
         });
         self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);

@@ -311,7 +311,18 @@ fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<
         schema.analyze_stats = stats.clone();
         schema.schema_version
     })?;
+    if conn.schema_reparse_in_progress() {
+        return Ok(());
+    }
+    let versioned_gen = match conn.main_versioned() {
+        Some(switch) if switch.is_speculative() => return Ok(()),
+        Some(switch) => Some(switch.db_gen()),
+        None => None,
+    };
     let mut shared = conn.db.schema.lock();
+    if versioned_gen.is_some_and(|gen_id| !conn.db.schema_gen_matches(gen_id)) {
+        return Ok(());
+    }
     if shared.schema_version == schema_version {
         Schema::try_make_mut(&mut shared)?.analyze_stats = stats;
     }

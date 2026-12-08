@@ -1976,6 +1976,29 @@ struct SpeculativeActive {
     verdict_validated: bool,
 }
 
+/// Ownership of an active [`ActiveTx::ReadOnlySnap`] snapshot slot (`no-implicit-states`).
+#[derive(Clone, Copy)]
+enum ReadOnlySnapPin {
+    /// Per-statement autocommit read snapshot closed on [`Switch::finish`] or [`Switch::drop`].
+    Autocommit {
+        slot: usize,
+        ssi_seq_before: Option<u64>,
+    },
+    /// Closure-pinned snapshot owned by a [`ReadOnlySnapGuard`]; stays open across statements and
+    /// is closed by [`ReadOnlySnapGuard::drop`] (or [`Switch::drop`] if leaked).
+    PinnedClosure { slot: usize },
+    /// Closure-pinned snapshot borrowed from another [`Switch`]'s live [`ReadOnlySnapGuard`];
+    /// stays open across statements and is never closed by this [`Switch`].
+    BorrowedClosure,
+}
+
+impl ReadOnlySnapPin {
+    #[inline]
+    const fn is_pinned_closure(self) -> bool {
+        matches!(self, Self::PinnedClosure { .. } | Self::BorrowedClosure)
+    }
+}
+
 /// Explicit active transaction/snapshot state on a connection's [`Switch`] (`no-implicit-states`):
 /// distinguishes no active transaction, a zero-`Txn` read-only autocommit durable snapshot
 /// (`Access::Read(Snapshot)`), a full read/write or SSI-tracked transaction
@@ -1986,10 +2009,8 @@ enum ActiveTx {
     #[default]
     None,
     ReadOnlySnap {
-        slot: usize,
         snap: Snapshot,
-        ssi_seq_before: Option<u64>,
-        pinned_closure: bool,
+        pin: ReadOnlySnapPin,
     },
     Txn(SharedTxn),
     Speculative(Box<SpeculativeActive>),
@@ -2022,8 +2043,7 @@ impl Drop for ReadOnlySnapGuard<'_> {
             if matches!(
                 state.tx,
                 ActiveTx::ReadOnlySnap {
-                    slot,
-                    pinned_closure: true,
+                    pin: ReadOnlySnapPin::PinnedClosure { slot },
                     ..
                 } if slot == self.slot
             ) {
@@ -2241,10 +2261,7 @@ impl SwitchStateGuard<'_> {
         let state = &*self.guard;
         let pinned_ro = matches!(
             state.tx,
-            ActiveTx::ReadOnlySnap {
-                pinned_closure: true,
-                ..
-            }
+            ActiveTx::ReadOnlySnap { pin, .. } if pin.is_pinned_closure()
         );
         let speculative = matches!(state.tx, ActiveTx::Speculative(_));
         let idle_clean = matches!(state.tx, ActiveTx::None)
@@ -2354,9 +2371,13 @@ impl Drop for Switch {
         };
         self.storage.unpin_general_write_trees(&pinned);
         match tx {
-            ActiveTx::ReadOnlySnap { slot, .. } => {
-                db.v.clock.close_snapshot_slot(slot);
-            }
+            ActiveTx::ReadOnlySnap { pin, .. } => match pin {
+                ReadOnlySnapPin::Autocommit { slot, .. }
+                | ReadOnlySnapPin::PinnedClosure { slot } => {
+                    db.v.clock.close_snapshot_slot(slot);
+                }
+                ReadOnlySnapPin::BorrowedClosure => {}
+            },
             ActiveTx::Speculative(spec) => {
                 let _ = spec.overlay.lock().take();
                 db.close_snapshot(spec.snap);
@@ -2415,6 +2436,59 @@ impl Switch {
             last_read_snapshot_ts: AtomicU64::new(0),
             last_dependency_ts: AtomicU64::new(0),
         }
+    }
+
+    /// Creates a [`Switch`] pinned directly to an already-pinned wait-free read-only
+    /// `(Generation, Snapshot)` borrowed from another [`Switch`]'s live [`ReadOnlySnapGuard`].
+    ///
+    /// Starts with `is_read_only_snap_pinned() == true` and `schema_gen_stale() == true`, and
+    /// never closes the borrowed snapshot slot on drop.
+    pub(crate) fn new_borrowed_read_only_snap(
+        storage: Arc<Storage>,
+        gen: Arc<Generation>,
+        snap: Snapshot,
+    ) -> Self {
+        let gen_id = gen.gen_id;
+        let default_ssi = gen.db.v.validation() == Validation::Ssi;
+        let switch = Self {
+            db_gen: AtomicU64::new(gen_id),
+            schema_gen_synced: AtomicU64::new(u64::MAX),
+            active_bursts: AtomicUsize::new(0),
+            gen: arc_swap::ArcSwap::new(gen),
+            storage,
+            state: SwitchStateCell::new(default_ssi),
+            d: Mutex::new(Descender::new()),
+            scratch: Mutex::new(None),
+            sync_mode: AtomicU8::new(SyncMode::Full as u8),
+            owes: AtomicU64::new(0),
+            reparse_at: AtomicU64::new(0),
+            last_snap_slot: AtomicUsize::new(usize::MAX),
+            last_pager_cookie_gen: AtomicU64::new(u64::MAX),
+            header_at: AtomicU64::new(u64::MAX),
+            last_commit_ts: AtomicU64::new(0),
+            last_read_snapshot_ts: AtomicU64::new(0),
+            last_dependency_ts: AtomicU64::new(0),
+        };
+        {
+            let mut state = switch.state.lock();
+            state.tx = ActiveTx::ReadOnlySnap {
+                snap,
+                pin: ReadOnlySnapPin::BorrowedClosure,
+            };
+        }
+        switch.read_at(snap.start);
+        switch
+    }
+
+    /// Returns the exact `(Generation, Snapshot)` pinned by an active closure-pinned read-only
+    /// snapshot, or `None` if no closure-pinned snapshot is active.
+    pub(crate) fn pinned_read_only_gen_snap(&self) -> Option<(Arc<Generation>, Snapshot)> {
+        let state = self.state.lock();
+        let snap = match state.tx {
+            ActiveTx::ReadOnlySnap { snap, pin } if pin.is_pinned_closure() => snap,
+            _ => return None,
+        };
+        Some((self.gen.load_full(), snap))
     }
 
     /// Generation ID currently cached by this connection.
@@ -3282,10 +3356,8 @@ impl Switch {
             .pin_sealed_read_snapshot_at(min_ts.unwrap_or(0), hint)?;
         self.last_snap_slot.store(slot, Ordering::Relaxed);
         state.tx = ActiveTx::ReadOnlySnap {
-            slot,
             snap,
-            ssi_seq_before: None,
-            pinned_closure: true,
+            pin: ReadOnlySnapPin::PinnedClosure { slot },
         };
         self.read_at(snap.start);
         Ok(ReadOnlySnapGuard {
@@ -3575,11 +3647,7 @@ impl Switch {
         let (open, pinned_snap, is_ssi) = {
             let state = self.state.lock();
             let pinned_snap = match state.tx {
-                ActiveTx::ReadOnlySnap {
-                    snap,
-                    pinned_closure: true,
-                    ..
-                } => Some(snap),
+                ActiveTx::ReadOnlySnap { snap, pin } if pin.is_pinned_closure() => Some(snap),
                 _ => None,
             };
             (
@@ -3890,14 +3958,13 @@ impl Switch {
                 return Ok(txn);
             }
             ActiveTx::ReadOnlySnap {
-                pinned_closure: true,
+                pin: ReadOnlySnapPin::PinnedClosure { .. } | ReadOnlySnapPin::BorrowedClosure,
                 ..
             } => {
                 return Err(LimboError::ReadOnly);
             }
             ActiveTx::ReadOnlySnap {
-                slot,
-                pinned_closure: false,
+                pin: ReadOnlySnapPin::Autocommit { slot, .. },
                 ..
             } => {
                 let slot = *slot;
@@ -4200,12 +4267,13 @@ impl Switch {
             }
             ActiveTx::ReadOnlySnap { snap, .. } if !for_write => return Ok(Access::Read(*snap)),
             ActiveTx::ReadOnlySnap {
-                pinned_closure: true,
+                pin: ReadOnlySnapPin::PinnedClosure { .. } | ReadOnlySnapPin::BorrowedClosure,
                 ..
-            } => return Err(LimboError::ReadOnly),
+            } => {
+                return Err(LimboError::ReadOnly);
+            }
             ActiveTx::ReadOnlySnap {
-                slot,
-                pinned_closure: false,
+                pin: ReadOnlySnapPin::Autocommit { slot, .. },
                 ..
             } => {
                 let slot = *slot;
@@ -4224,10 +4292,11 @@ impl Switch {
             let is_ssi = self.is_ssi(state);
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
                 state.tx = ActiveTx::ReadOnlySnap {
-                    slot,
                     snap,
-                    ssi_seq_before,
-                    pinned_closure: false,
+                    pin: ReadOnlySnapPin::Autocommit {
+                        slot,
+                        ssi_seq_before,
+                    },
                 };
                 self.read_at(snap.start);
                 return Ok(Access::Read(snap));
@@ -6773,10 +6842,7 @@ impl Switch {
             }
             if matches!(
                 state.tx,
-                ActiveTx::ReadOnlySnap {
-                    pinned_closure: true,
-                    ..
-                }
+                ActiveTx::ReadOnlySnap { pin, .. } if pin.is_pinned_closure()
             ) {
                 // Keep closure-pinned wait-free snapshot open across statements inside the
                 // closure; only `ReadOnlySnapGuard::drop` unpins it.
@@ -6795,9 +6861,11 @@ impl Switch {
                 && state.named.is_empty();
             if clean_meta {
                 if let ActiveTx::ReadOnlySnap {
-                    slot,
-                    ssi_seq_before,
-                    pinned_closure: false,
+                    pin:
+                        ReadOnlySnapPin::Autocommit {
+                            slot,
+                            ssi_seq_before,
+                        },
                     ..
                 } = state.tx
                 {
@@ -6949,14 +7017,20 @@ impl Switch {
         };
         let (shared, read_snap_ended) = match active_tx {
             ActiveTx::None => (None, None),
-            ActiveTx::ReadOnlySnap {
-                slot,
-                ssi_seq_before,
-                ..
-            } => {
-                self.db().v.clock.close_snapshot_slot(slot);
-                (None, Some(ssi_seq_before))
-            }
+            ActiveTx::ReadOnlySnap { pin, .. } => match pin {
+                ReadOnlySnapPin::Autocommit {
+                    slot,
+                    ssi_seq_before,
+                } => {
+                    self.db().v.clock.close_snapshot_slot(slot);
+                    (None, Some(ssi_seq_before))
+                }
+                ReadOnlySnapPin::PinnedClosure { slot } => {
+                    self.db().v.clock.close_snapshot_slot(slot);
+                    (None, Some(None))
+                }
+                ReadOnlySnapPin::BorrowedClosure => (None, None),
+            },
             ActiveTx::Txn(s) => (Some(s), None),
             ActiveTx::Speculative(_) => (None, None),
         };

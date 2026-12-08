@@ -2350,16 +2350,21 @@ fn r3_with_read_only_snap_syncs_schema_across_equal_cookie_snapshot_swap() {
             111
         );
 
-        aux_conn
-            .versioned_storage()
-            .unwrap()
+        let aux_storage = aux_conn.versioned_storage().unwrap();
+        aux_storage
             .install_snapshot(&snap1[..], None, None)
             .unwrap();
 
+        let writes_before_swap_ro = aux_storage.publish_gate_write_count();
         let aux_new = main_conn
             .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM aux.new_t WHERE id = 1")))
             .expect("attached DB equal-cookie swap must expose aux.new_t in with_read_only_snap");
         assert_eq!(aux_new, 999);
+        assert_eq!(
+            aux_storage.publish_gate_write_count(),
+            writes_before_swap_ro,
+            "attached DB with_read_only_snap after equal-cookie install_snapshot must acquire ZERO publish_gate.write() locks"
+        );
 
         let aux_old = main_conn.with_read_only_snap(|c| {
             let mut stmt = c.prepare("SELECT v FROM aux.old_t WHERE id = 1")?;
@@ -2368,6 +2373,74 @@ fn r3_with_read_only_snap_syncs_schema_across_equal_cookie_snapshot_swap() {
         assert!(
             matches!(aux_old, Err(LimboError::ParseError(_))),
             "attached DB deleted aux.old_t must fail ParseError, got {aux_old:?}"
+        );
+
+        // Also prove zero `publish_gate.write()` after `apply_resolved(DDL)` on attached DB.
+        let _ = aux_conn.begin_speculative(None).unwrap();
+        aux_conn
+            .execute("CREATE TABLE ddl_t (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        aux_conn
+            .execute("INSERT INTO ddl_t VALUES (1, 555)")
+            .unwrap();
+        let ddl_commit = aux_conn.finish_speculative().unwrap();
+        let ddl_out = aux_storage
+            .apply_resolved(&ddl_commit.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        aux_storage.wait_durable(ddl_out.ts).unwrap();
+
+        let writes_before_ddl_ro = aux_storage.publish_gate_write_count();
+        let aux_ddl = main_conn
+            .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM aux.ddl_t WHERE id = 1")))
+            .expect("attached DB apply_resolved(DDL) must expose aux.ddl_t in with_read_only_snap");
+        assert_eq!(aux_ddl, 555);
+        assert_eq!(
+            aux_storage.publish_gate_write_count(),
+            writes_before_ddl_ro,
+            "attached DB with_read_only_snap after apply_resolved(DDL) must acquire ZERO publish_gate.write() locks"
+        );
+
+        // Concurrent wait-free proof: while a writer holds `aux_storage.at_publish(...)`
+        // (`publish_gate.write()`), `main_conn.with_read_only_snap(...)` after a fresh
+        // equal-cookie `install_snapshot` must complete immediately without blocking.
+        aux_storage
+            .install_snapshot(&snap1[..], None, None)
+            .unwrap();
+        let writes_before_hold = aux_storage.publish_gate_write_count();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let aux_for_writer = Arc::clone(&aux_storage);
+        let writer = std::thread::spawn(move || {
+            aux_for_writer.at_publish(|_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("writer must enter aux_storage.at_publish");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let main_for_reader = Arc::clone(&main_conn);
+        let reader = std::thread::spawn(move || {
+            let res = main_for_reader
+                .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM aux.new_t WHERE id = 1")));
+            let _ = done_tx.send(res);
+        });
+        let reader_res = done_rx.recv_timeout(std::time::Duration::from_secs(3));
+        let writes_while_held = aux_storage.publish_gate_write_count();
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        reader.join().unwrap();
+
+        let val = reader_res
+            .expect("with_read_only_snap on attached DB must NOT deadlock while publish_gate.write() is held")
+            .expect("with_read_only_snap query on aux.new_t must succeed");
+        assert_eq!(val, 999);
+        assert_eq!(
+            writes_while_held,
+            writes_before_hold + 1,
+            "only the background at_publish writer may increment publish_gate_write_count"
         );
     }
 }
@@ -2595,4 +2668,265 @@ fn r3_spilled_escrow_demotion_refunds_exact_heap_bytes_mid_tx() {
         drop(ov);
         assert_eq!(b.held(), 0);
     }
+}
+
+#[test]
+fn r4_overlay_rollback_to_conserves_exact_bytes_for_spilled_escrow_and_shrinking_puts() {
+    use amphora_engine::storage::versioned::memory::Source;
+    use amphora_engine::storage::versioned::txn_arena::HeaderMetadata;
+    use amphora_engine::storage::versioned::version::VersionedOverlay;
+
+    let key = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let val = vec![0x11; 24];
+    let eligible = EscrowEligibility {
+        has_returning: false,
+        read_col_before: false,
+        read_col_after: false,
+        has_triggers: false,
+        has_secondary_index_on_col: false,
+        has_foreign_key: false,
+        is_generated_col: false,
+        has_multi_col_check: false,
+        is_non_null_int_cell: true,
+        affected_rows: 1,
+    };
+    let make_spec = |col_idx: u16| EscrowSpec {
+        tree: 4,
+        key: key.clone(),
+        col_idx,
+        delta: 1,
+        domain: IntDomain::Int8,
+        min_bound: None,
+        max_bound: None,
+        where_min: None,
+        where_max: None,
+        max_inline_bytes: 1024,
+    };
+
+    // Case 1A: Single spilled escrow update after savepoint + `record_read_key` + `rollback_to(sp)`
+    // must match an independent oracle overlay with identical post-rollback live state to the byte.
+    {
+        let expected_budget = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut expected_ov = VersionedOverlay::new(
+            expected_budget.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        for col in [1u16, 2, 3] {
+            assert!(expected_ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        expected_ov.record_read_key(4, &key).unwrap();
+        let expected_charged = expected_ov.charged_bytes();
+        assert_eq!(expected_charged, expected_budget.held());
+
+        let b = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        for col in [1u16, 2, 3] {
+            assert!(ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        let sp = ov.savepoint();
+        assert!(ov
+            .put_escrow_or_demote(make_spec(4), val.clone(), eligible)
+            .unwrap());
+        ov.record_read_key(4, &key).unwrap();
+        ov.rollback_to(sp).unwrap();
+
+        assert_eq!(ov.charged_bytes(), b.held());
+        assert_eq!(
+            ov.charged_bytes(),
+            expected_charged,
+            "1A: rollback_to after spilled escrow + record_read_key must conserve exact bytes (delta == 0)"
+        );
+        drop(ov);
+        drop(expected_ov);
+        assert_eq!(b.held(), 0);
+        assert_eq!(expected_budget.held(), 0);
+    }
+
+    // Case 1B: 64 KiB Put + savepoint + 130 spilled escrow updates + `record_read_key` +
+    // `rollback_to(sp)` under a 512 KiB `Capped` budget must keep live bytes charged and refuse a
+    // subsequent 480 KiB Put (`544 KiB > 512 KiB`).
+    {
+        let expected_budget = Arc::new(Capped::new(512 * 1024));
+        let mut expected_ov = VersionedOverlay::new(
+            expected_budget as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        expected_ov.put(5, key.clone(), vec![0xAA; 65_536]).unwrap();
+        for col in [1u16, 2, 3] {
+            assert!(expected_ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        expected_ov.record_read_key(4, &key).unwrap();
+        let expected_charged = expected_ov.charged_bytes();
+        drop(expected_ov);
+
+        let b = Arc::new(Capped::new(512 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        ov.put(5, key.clone(), vec![0xAA; 65_536]).unwrap();
+        for col in [1u16, 2, 3] {
+            assert!(ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        let sp = ov.savepoint();
+        for col in 4u16..134u16 {
+            assert!(ov
+                .put_escrow_or_demote(make_spec(col), val.clone(), eligible)
+                .unwrap());
+        }
+        ov.record_read_key(4, &key).unwrap();
+        ov.rollback_to(sp).unwrap();
+
+        assert_eq!(ov.charged_bytes(), b.held());
+        assert_eq!(
+            ov.charged_bytes(),
+            expected_charged,
+            "1B: 130 spilled escrow rollbacks must conserve exact live bytes"
+        );
+        assert!(ov.charged_bytes() >= 65_536);
+        assert!(b.held() >= 65_536);
+
+        let overflow = ov.put(6, key.clone(), vec![0x77; 480 * 1024]);
+        assert!(
+            matches!(overflow, Err(LimboError::MemoryBudget(_))),
+            "1B: 480 KiB Put over 64 KiB live data under 512 KiB cap must fail MemoryBudget, got {overflow:?}"
+        );
+        drop(ov);
+        assert_eq!(b.held(), 0);
+    }
+
+    // Case 1C: Shrinking `Put(1000) -> Put(10) -> rollback_to(sp)` and
+    // `Put(1000) -> Remove -> rollback_to(sp)` conserve exact bytes with 0 held on Drop.
+    {
+        let b = Arc::new(Capped::new(4 * 1024 * 1024));
+        let mut ov = VersionedOverlay::new(
+            b.clone() as Arc<dyn Source>,
+            None,
+            1,
+            0,
+            HeaderMetadata::default(),
+            4,
+        );
+        ov.put(4, key.clone(), vec![0x42; 1000]).unwrap();
+        let before = ov.charged_bytes();
+        assert_eq!(before, b.held());
+
+        let sp1 = ov.savepoint();
+        ov.put(4, key.clone(), vec![0x99; 10]).unwrap();
+        assert_eq!(ov.charged_bytes(), b.held());
+        ov.rollback_to(sp1).unwrap();
+        assert_eq!(ov.charged_bytes(), before);
+        assert_eq!(b.held(), before);
+
+        let sp2 = ov.savepoint();
+        ov.remove(4, key.clone()).unwrap();
+        assert_eq!(ov.charged_bytes(), b.held());
+        ov.rollback_to(sp2).unwrap();
+        assert_eq!(ov.charged_bytes(), before);
+        assert_eq!(b.held(), before);
+
+        drop(ov);
+        assert_eq!(b.held(), 0);
+    }
+}
+
+#[test]
+fn r4_install_analyze_stats_guards_shared_schema_across_generations() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Build `gen-1` snapshot with equal schema cookie (2) and NO `sqlite_stat1` so
+    // `SELECT id FROM t1 WHERE id = 1` plans as `SEARCH` (not `SCAN`).
+    let snap1 = {
+        let (_db, c) = open_versioned_sqlite(&dir.path().join("r4_stats_snap.db"), None, None);
+        c.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        c.execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        c.execute("INSERT INTO t1 VALUES (1, 10)").unwrap();
+        let mut out = Vec::new();
+        c.versioned_storage()
+            .unwrap()
+            .write_snapshot(&mut out)
+            .unwrap();
+        out
+    };
+
+    // Live DB `gen-0` has `t1` + `ANALYZE` (also schema cookie 2, WITH `sqlite_stat1` -> `SCAN`).
+    let (db, old_conn) = open_versioned_sqlite(&dir.path().join("r4_stats_live.db"), None, None);
+    old_conn
+        .execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    old_conn.execute("INSERT INTO t1 VALUES (1, 10)").unwrap();
+    old_conn.execute("ANALYZE").unwrap();
+
+    let explain_has_scan = |c: &Arc<Connection>| -> bool {
+        let rows = query_rows(c, "EXPLAIN QUERY PLAN SELECT id FROM t1 WHERE id = 1");
+        rows.iter()
+            .flatten()
+            .any(|v| format!("{v:?}").contains("SCAN"))
+    };
+    assert!(
+        explain_has_scan(&old_conn),
+        "gen-0 1-row analyzed table must plan as SCAN"
+    );
+
+    // Pin `old_conn` on `gen-0`, install `snap1` (`gen-1`, same cookie, unanalyzed -> SEARCH),
+    // advance shared `db.schema` to `gen-1`, then force-reparse `old_conn` without publishing.
+    let storage = old_conn.versioned_storage().unwrap();
+    old_conn
+        .with_read_only_snap(|c| {
+            storage.install_snapshot(&snap1[..], None, None).unwrap();
+            let gen1_conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            assert!(
+                !explain_has_scan(&gen1_conn),
+                "gen-1 unanalyzed snapshot must plan as SEARCH"
+            );
+
+            // Reparsing `old_conn` on superseded `gen-0` must NOT clobber `db.schema.analyze_stats`
+            // for `gen-1` even though both generations share schema_version == 2.
+            c.force_reparse_schema_without_publish().unwrap();
+            assert!(
+                explain_has_scan(c),
+                "old_conn pinned on gen-0 must retain its own gen-0 SCAN stats"
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let fresh_gen1 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert!(
+        !explain_has_scan(&fresh_gen1),
+        "fresh gen-1 connection must still plan as SEARCH (gen-0 reparse must not leak analyze_stats into gen-1 shared schema)"
+    );
 }

@@ -4122,7 +4122,7 @@ impl Connection {
             HashMap::default()
         };
         if !attached.is_empty() {
-            let attached_dbs: Vec<(usize, Arc<Database>)> = {
+            let attached_dbs: Vec<(usize, Arc<Database>, Arc<Pager>)> = {
                 let catalog = self.attached_databases.read();
                 attached
                     .iter()
@@ -4130,38 +4130,32 @@ impl Connection {
                         catalog
                             .index_to_data
                             .get(db_id)
-                            .map(|entry| (*db_id, Arc::clone(&entry.db)))
+                            .map(|entry| (*db_id, Arc::clone(&entry.db), Arc::clone(&entry.pager)))
                     })
                     .collect()
             };
             for (db_id, attached_switch) in &attached {
-                let _schema_hold = attached_switch.storage().hold_schema();
+                let schema_hold = attached_switch.storage().hold_schema();
                 attached_guards.push(attached_switch.enter_read_only_snap(None)?);
-                if let Some((_, attached_db)) = attached_dbs.iter().find(|(id, _)| id == db_id) {
+                if let Some((_, attached_db, attached_pager)) =
+                    attached_dbs.iter().find(|(id, _, _)| id == db_id)
+                {
                     let gen_id = attached_switch.db_gen();
                     let snap_cookie = attached_switch.effective_schema_cookie();
-                    let schema = if let Some(s) = attached_db
+                    let cached = attached_db
                         .schema_for_gen(gen_id)
-                        .filter(|s| s.schema_version == snap_cookie)
-                    {
+                        .filter(|s| s.schema_version == snap_cookie);
+                    drop(schema_hold);
+                    let schema = if let Some(s) = cached {
                         attached_switch.mark_schema_gen_synced_to(gen_id);
                         s
                     } else {
-                        let refresh_conn = attached_db.connect(
-                            crate::ConnectOpts::new()
-                                .with_versioned_storage()
-                                .with_memory(attached_switch.storage().memory_source()),
+                        let s = attached_db.reparse_pinned_versioned_schema(
+                            attached_switch,
+                            Arc::clone(attached_pager),
                         )?;
-                        let _ = refresh_conn;
-                        if let Some(s) = attached_db
-                            .schema_for_gen(gen_id)
-                            .filter(|s| s.schema_version == snap_cookie)
-                        {
-                            attached_switch.mark_schema_gen_synced_to(gen_id);
-                            s
-                        } else {
-                            attached_db.schema.lock().clone()
-                        }
+                        attached_switch.mark_schema_gen_synced_to(gen_id);
+                        s
                     };
                     pinned_schemas.insert(*db_id, schema);
                 }
