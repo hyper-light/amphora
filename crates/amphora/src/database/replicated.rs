@@ -857,6 +857,8 @@ impl Local {
             .map_err(|error| {
                 if reader.read_ended() && crate::db::interrupted(&error) {
                     super::snapshot_too_old()
+                } else if crate::db::interrupted(&error) {
+                    Refusal::Timeout
                 } else {
                     refused(&error)
                 }
@@ -1688,10 +1690,13 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
 enum Flushing {
     /// The owner's flushing thread; whether a flush is out; what the last checkpoint pass said.
     Thread {
-        ask: mpsc::SyncSender<Ask>,
+        ask: Option<mpsc::SyncSender<Ask>>,
         done: mpsc::Receiver<Result<Flushed, String>>,
         out: bool,
         pass: Pass,
+        handle: Option<std::thread::JoinHandle<()>>,
+        #[cfg(test)]
+        gate: Arc<crate::replication::FlushGate>,
     },
     /// A test's: the log is flushed when the test says so (`Driven::flush`).
     #[cfg(test)]
@@ -1704,10 +1709,11 @@ enum Flushing {
 /// session never stops the owner's ticks, heartbeats and votes. Its result comes back on `done`,
 /// and the owner's bell rings: the owner takes it on the step the ring wakes, never by polling.
 struct Sessions {
-    ask: mpsc::SyncSender<Session>,
+    ask: Option<mpsc::SyncSender<Session>>,
     done: mpsc::Receiver<Back>,
     /// Whether a session is out: the write lock is lent and applies are held until it comes back.
     out: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 /// A caller's session as the worker runs it: prepared at the base the owner handed over.
 type Session = Box<dyn FnOnce(&mut Db) -> Back + Send>;
@@ -1869,7 +1875,7 @@ impl Sessions {
             .map_err(|error| refused(&error))?;
         let (ask, asked) = mpsc::sync_channel::<Session>(1);
         let (finished, done) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("amphora.replica.session".into())
             .spawn(move || {
                 // The owner's bell rings as the worker ends, however it ends: a session that
@@ -1890,10 +1896,19 @@ impl Sessions {
             })
             .map_err(unavailable)?;
         Ok(Self {
-            ask,
+            ask: Some(ask),
             done,
             out: false,
+            handle: Some(handle),
         })
+    }
+    fn stop(&mut self) {
+        let _ = self.ask.take();
+        if !self.out
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
     }
     /// Hands `session` to the worker. One is out at a time: the owner prepares one write at once.
     fn hand(&mut self, session: Session) -> Result<(), Refusal> {
@@ -1901,6 +1916,8 @@ impl Sessions {
             return Err(fenced("a second session handed to the session worker"));
         }
         self.ask
+            .as_ref()
+            .ok_or_else(|| fenced("the replica's session worker ended"))?
             .try_send(session)
             .map_err(|_| fenced("the replica's session worker ended"))?;
         self.out = true;
@@ -2015,7 +2032,9 @@ impl Flushing {
         let first = room(&storage, &mut free, &share, &members).map_err(fenced)?;
         let (ask, asked) = mpsc::sync_channel::<Ask>(1);
         let (finished, done) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        #[cfg(test)]
+        let gate_for_owner = Arc::clone(&gate);
+        let handle = std::thread::Builder::new()
             .name("amphora.replica.flush".into())
             .spawn(move || {
                 let mut copied_at: Option<Instant> = None;
@@ -2052,7 +2071,7 @@ impl Flushing {
                         let _ = held;
                         let began = Instant::now();
                         copied_at = Some(began);
-                        let said =
+                        let said = if copy {
                             match storage.checkpoint(amphora_engine::CheckpointMode::Passive {
                                 upper_bound_inclusive: None,
                             }) {
@@ -2061,7 +2080,10 @@ impl Flushing {
                                     Ok(())
                                 }
                                 Err(e) => Err(format!("a checkpoint failed: {e:#}")),
-                            };
+                            }
+                        } else {
+                            Ok(())
+                        };
                         match said.and_then(|()| {
                             let (room, image, unread) =
                                 room(&storage, &mut free, &share, &members)?;
@@ -2084,7 +2106,7 @@ impl Flushing {
             .map_err(unavailable)?;
         let (room, image, unread) = first;
         Ok(Self::Thread {
-            ask,
+            ask: Some(ask),
             done,
             out: false,
             pass: Pass {
@@ -2092,11 +2114,32 @@ impl Flushing {
                 image,
                 unread,
             },
+            handle: Some(handle),
+            #[cfg(test)]
+            gate: gate_for_owner,
         })
     }
 }
 
 impl Flushing {
+    fn stop(&mut self) {
+        if let Self::Thread {
+            ask,
+            handle,
+            #[cfg(test)]
+            gate,
+            ..
+        } = self
+        {
+            #[cfg(test)]
+            gate.close();
+            let _ = ask.take();
+            if let Some(handle) = handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     /// The bytes one image may take on the log's filesystem, as the last checkpoint pass read
     /// them (QB.1); a test's held flushing reads none.
     fn image_disk(&self) -> u64 {
@@ -3874,6 +3917,8 @@ impl<F: BlockFile + 'static> Drop for Actor<F> {
     fn drop(&mut self) {
         self.control.fenced.store(true, Ordering::Release);
         self.control.local.release();
+        self.flushing.stop();
+        self.sessions.stop();
         if let Ok(closed) = self.control.closed.lock() {
             self.control.moved.notify_all();
             drop(closed);
@@ -4539,6 +4584,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 done,
                 out,
                 pass,
+                ..
             } => {
                 if self.durable_sub.try_advance().ok().flatten().is_some() {
                     self.replica.machine_mut().sync_durable_from_storage();
@@ -4564,8 +4610,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                         return Err(fenced("the replica's flushing thread ended"));
                     }
                 }
-                let redo_bytes =
-                    storage_redo_bytes(self.replica.machine().storage()).map_err(unavailable)?;
+                let redo_bytes = storage_redo_bytes(self.replica.machine().storage())
+                    .map_err(unavailable)?
+                    .saturating_add(self.replica.machine().unflushed_bytes());
                 let frames = redo_bytes.div_ceil(log_bound::FRAME_BYTES);
                 self.control.meter.log_bytes(redo_bytes);
                 self.control
@@ -4608,7 +4655,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                             self.spacing.restarted(self.step_queued)?;
                             self.control.meter.restarted();
                         }
-                        ask.try_send(item)
+                        ask.as_ref()
+                            .ok_or_else(|| fenced("the replica's flushing thread ended"))?
+                            .try_send(item)
                             .map_err(|_| fenced("the replica's flushing thread took no flush"))?;
                         *out = true;
                     }
@@ -6656,10 +6705,15 @@ impl<F: BlockFile + 'static> Actor<F> {
             .max(sec_floor)
             .max(prev_closed.saturating_add(1));
         let stamped = crate::replication::closed::stamp(stamp_micros, &payload);
-        self.propose_entries(vec![(context.clone(), stamped)])?;
-        self.pitr_proposed_sec = Some(closed_sec);
-        self.pitr_proposed_term = self.replica.term();
-        Ok(Some((context, close)))
+        match self.propose_entries(vec![(context.clone(), stamped)]) {
+            Ok(()) => {
+                self.pitr_proposed_sec = Some(closed_sec);
+                self.pitr_proposed_term = self.replica.term();
+                Ok(Some((context, close)))
+            }
+            Err(refusal @ Refusal::Fenced(_)) => Err(refusal),
+            Err(_) => Ok(None),
+        }
     }
     /// Emits a pre-jump `PitrClose { up_to_index: commit_index, closed_sec: target_sec - 1,
     /// unknown_from: None }` BEFORE advancing causal/wall floor past `prev_closed_sec + 1` or
@@ -6703,7 +6757,6 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
         let term = self.replica.term();
         if self.pitr_term_checked != term && self.replica.applied().term == term {
-            self.pitr_term_checked = term;
             let persisted_causal = self
                 .replica
                 .machine()
@@ -6722,12 +6775,21 @@ impl<F: BlockFile + 'static> Actor<F> {
                 let wall_sec = self.wall_now()? / 1_000_000;
                 let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
                 let closed_sec = wall_sec.max(obs_sec).max(unknown_from);
-                let _ = self.propose_pitr_close(closed_sec, Some(unknown_from))?;
+                if self
+                    .propose_pitr_close(closed_sec, Some(unknown_from))?
+                    .is_some()
+                {
+                    self.pitr_term_checked = term;
+                }
+            } else {
+                self.pitr_term_checked = term;
             }
         }
-        let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
-        if obs_sec > 0 {
-            let _ = self.ensure_pitr_pre_jump(obs_sec)?;
+        if !self.sessions.out {
+            let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
+            if obs_sec > 0 {
+                let _ = self.ensure_pitr_pre_jump(obs_sec)?;
+            }
         }
         Ok(())
     }
@@ -22475,6 +22537,12 @@ mod tests {
         drop((learner, inputs));
 
         driven.restart(dir.path(), 1, vec![1], vec![2]);
+        for _ in 0..ROUNDS {
+            if held(&mut driven, 1).len() == usize::from(last) {
+                break;
+            }
+            driven.step();
+        }
         assert_eq!(held(&mut driven, 1), (1..=last).collect::<Vec<u8>>());
     }
 
@@ -24483,7 +24551,7 @@ mod tests {
                 pump.begin_captures(leader, 1);
                 let follower = submit(&clients[1], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO t VALUES ({}, 'follower')",
+                        "INSERT INTO t VALUES ({}, 'follower') ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                         10 + attempt
                     ))?;
                     Ok(Vec::new())
@@ -24501,8 +24569,8 @@ mod tests {
                 let before = last(&driven);
                 let own = submit(&clients[0], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO t VALUES ({}, 'leader')",
-                        20 + attempt
+                        "INSERT INTO t VALUES ({}, 'leader') ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        10 + attempt
                     ))?;
                     Ok(Vec::new())
                 });
@@ -24577,10 +24645,10 @@ mod tests {
             let mut outcomes = Vec::new();
             for (attempt, table) in [(0u64, "u"), (1, "t")] {
                 pump.begin_captures(leader, 1);
+                let follower_key = if attempt == 0 { 10 } else { 21 };
                 let follower = submit(&clients[1], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO {table} VALUES ({}, 'follower')",
-                        10 + attempt
+                        "INSERT INTO {table} VALUES ({follower_key}, 'follower')"
                     ))?;
                     Ok(Vec::new())
                 });

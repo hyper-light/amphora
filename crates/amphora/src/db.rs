@@ -15,7 +15,7 @@ use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::storage::sqlite3_ondisk::CacheSize;
 use amphora_engine::storage::versioned::blink::Descender;
-use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
+use amphora_engine::storage::versioned::disk::{Disk as VersionedDisk, File as VersionedFile};
 use amphora_engine::storage::versioned::durable::GroupMeasure;
 use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
 use amphora_engine::storage::versioned::version::{ResolvedCommit, VersionedOverlay};
@@ -374,6 +374,427 @@ fn log_room(frames: u64, page_bytes: u64) -> Option<u64> {
         .and_then(|bytes| bytes.checked_add(LOG_HEADER_BYTES))
 }
 
+/// Copy-on-write read-only [`VersionedDisk`] backed by a real source directory.
+///
+/// Opens source files strictly read-only (`std::fs::File::open`) and absorbs any open-time
+/// recovery/trim writes into a bounded in-memory overlay so pre-import inspection leaves zero
+/// filesystem modifications on the source path.
+struct ReadOnlyOverlayDisk {
+    dir: PathBuf,
+    lanes: usize,
+    budget: usize,
+    overlay: std::sync::Mutex<ReadOnlyOverlayState>,
+}
+
+#[derive(Default)]
+struct ReadOnlyOverlayState {
+    files: std::collections::HashMap<String, Option<Vec<u8>>>,
+    subdirs: std::collections::HashMap<String, Option<Arc<ReadOnlyOverlayDisk>>>,
+    created_dirs: std::collections::HashSet<String>,
+    held_bytes: usize,
+}
+
+impl ReadOnlyOverlayDisk {
+    fn open_dir(dir: PathBuf, min_lanes: usize, budget: usize) -> amphora_engine::Result<Self> {
+        let mut lanes = min_lanes.max(1);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("read_dir", e))?;
+                    if let Some(lane) = entry.file_name().to_str().and_then(Self::parse_redo_lane) {
+                        let next = lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        lanes = lanes.max(next);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("read_dir", err)),
+        }
+        Ok(Self {
+            dir,
+            lanes,
+            budget,
+            overlay: std::sync::Mutex::new(ReadOnlyOverlayState::default()),
+        })
+    }
+
+    fn parse_redo_lane(name: &str) -> Option<usize> {
+        let rest = name.strip_prefix("redo-")?;
+        let (lane, turn) = rest.split_once('-')?;
+        if turn == "0" || turn == "1" {
+            lane.parse().ok()
+        } else {
+            None
+        }
+    }
+
+    fn validate_name(name: &str) -> amphora_engine::Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "readonly overlay disk: invalid entry name {name:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn file_name(file: VersionedFile) -> String {
+        match file {
+            VersionedFile::Data => "data".to_owned(),
+            VersionedFile::Journal => "journal".to_owned(),
+            VersionedFile::JournalNext => "journal-next".to_owned(),
+            VersionedFile::Spill => "spill".to_owned(),
+            VersionedFile::Redo { lane, turn } => format!("redo-{lane}-{turn}"),
+        }
+    }
+
+    fn io_err(op: &'static str, err: std::io::Error) -> LimboError {
+        LimboError::CompletionError(CompletionError::IOError(err.kind(), op))
+    }
+
+    fn lock_overlay(
+        &self,
+    ) -> amphora_engine::Result<std::sync::MutexGuard<'_, ReadOnlyOverlayState>> {
+        self.overlay
+            .lock()
+            .map_err(|_| LimboError::InternalError("readonly overlay lock poisoned".into()))
+    }
+
+    fn account_growth(
+        &self,
+        state: &mut ReadOnlyOverlayState,
+        add: usize,
+    ) -> amphora_engine::Result<()> {
+        let next = state
+            .held_bytes
+            .checked_add(add)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if next > self.budget {
+            return Err(LimboError::OutOfMemory);
+        }
+        state.held_bytes = next;
+        Ok(())
+    }
+
+    fn ensure_cow<'a>(
+        &self,
+        state: &'a mut ReadOnlyOverlayState,
+        name: &str,
+    ) -> amphora_engine::Result<&'a mut Vec<u8>> {
+        if !state.files.contains_key(name) {
+            let initial = match std::fs::read(self.dir.join(name)) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(Self::io_err("read", err)),
+            };
+            self.account_growth(state, initial.len())?;
+            state.files.insert(name.to_owned(), Some(initial));
+        }
+        let slot = state
+            .files
+            .entry(name.to_owned())
+            .or_insert_with(|| Some(Vec::new()));
+        Ok(slot.get_or_insert_with(Vec::new))
+    }
+}
+
+impl VersionedDisk for ReadOnlyOverlayDisk {
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    fn read_at(
+        &self,
+        file: VersionedFile,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> amphora_engine::Result<usize> {
+        use std::io::{Read, Seek, SeekFrom};
+        let name = Self::file_name(file);
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(&name) {
+                let Some(bytes) = entry.as_ref() else {
+                    return Ok(0);
+                };
+                let start = match usize::try_from(offset) {
+                    Ok(pos) if pos < bytes.len() => pos,
+                    _ => return Ok(0),
+                };
+                let avail = bytes.len().saturating_sub(start);
+                let n = buf.len().min(avail);
+                let end = start.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                let src = bytes.get(start..end).ok_or(LimboError::IntegerOverflow)?;
+                let dst = buf.get_mut(..n).ok_or(LimboError::IntegerOverflow)?;
+                dst.copy_from_slice(src);
+                return Ok(n);
+            }
+        }
+        let mut handle = match std::fs::File::open(self.dir.join(&name)) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(Self::io_err("open", err)),
+        };
+        handle
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| Self::io_err("seek", e))?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let rem = buf.get_mut(done..).ok_or(LimboError::IntegerOverflow)?;
+            match handle.read(rem) {
+                Ok(0) => break,
+                Ok(n) => {
+                    done = done.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(Self::io_err("read", err)),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(
+        &self,
+        file: VersionedFile,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        let name = Self::file_name(file);
+        let start = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let mut state = self.lock_overlay()?;
+        let prev_len = self.ensure_cow(&mut state, &name)?.len();
+        if end > prev_len {
+            let grow = end.saturating_sub(prev_len);
+            self.account_growth(&mut state, grow)?;
+        }
+        let buf = self.ensure_cow(&mut state, &name)?;
+        if end > buf.len() {
+            buf.try_reserve(end.saturating_sub(buf.len()))
+                .map_err(|_| LimboError::OutOfMemory)?;
+            buf.resize(end, 0);
+        }
+        let dst = buf.get_mut(start..end).ok_or(LimboError::IntegerOverflow)?;
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn sync(&self, _file: VersionedFile) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn len(&self, file: VersionedFile) -> amphora_engine::Result<u64> {
+        let name = Self::file_name(file);
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(&name) {
+                return match entry.as_ref() {
+                    Some(bytes) => {
+                        u64::try_from(bytes.len()).map_err(|_| LimboError::IntegerOverflow)
+                    }
+                    None => Ok(0),
+                };
+            }
+        }
+        match std::fs::metadata(self.dir.join(&name)) {
+            Ok(meta) => Ok(meta.len()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(Self::io_err("metadata", err)),
+        }
+    }
+
+    fn truncate(&self, file: VersionedFile, len: u64) -> amphora_engine::Result<()> {
+        let name = Self::file_name(file);
+        let target = usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+        let mut state = self.lock_overlay()?;
+        let prev_len = self.ensure_cow(&mut state, &name)?.len();
+        if target > prev_len {
+            self.account_growth(&mut state, target.saturating_sub(prev_len))?;
+        } else {
+            state.held_bytes = state
+                .held_bytes
+                .saturating_sub(prev_len.saturating_sub(target));
+        }
+        let buf = self.ensure_cow(&mut state, &name)?;
+        if target > buf.len() {
+            buf.try_reserve(target.saturating_sub(buf.len()))
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        buf.resize(target, 0);
+        Ok(())
+    }
+
+    fn preallocate(&self, _file: VersionedFile, _min_end: u64) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn preallocate_materialized(
+        &self,
+        _file: VersionedFile,
+        _target_len: u64,
+    ) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if matches!(state.subdirs.get(name), Some(None)) {
+            state.subdirs.remove(name);
+        }
+        state.created_dirs.insert(name.to_owned());
+        Ok(())
+    }
+
+    fn open_subdir(
+        &self,
+        name: &str,
+        lanes: usize,
+    ) -> amphora_engine::Result<Arc<dyn VersionedDisk>> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if let Some(slot) = state.subdirs.get(name) {
+            return match slot {
+                Some(sub) => Ok(Arc::clone(sub) as Arc<dyn VersionedDisk>),
+                None => Err(Self::io_err(
+                    "open_subdir",
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                )),
+            };
+        }
+        let sub_path = self.dir.join(name);
+        if !sub_path.is_dir() && !state.created_dirs.contains(name) {
+            return Err(Self::io_err(
+                "open_subdir",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
+        }
+        let sub = Arc::new(Self::open_dir(sub_path, lanes, self.budget)?);
+        state
+            .subdirs
+            .insert(name.to_owned(), Some(Arc::clone(&sub)));
+        Ok(sub as Arc<dyn VersionedDisk>)
+    }
+
+    fn write_file(&self, name: &str, data: &[u8]) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        let prev = state
+            .files
+            .get(name)
+            .and_then(|v| v.as_ref())
+            .map_or(0, Vec::len);
+        if data.len() > prev {
+            self.account_growth(&mut state, data.len().saturating_sub(prev))?;
+        } else {
+            state.held_bytes = state
+                .held_bytes
+                .saturating_sub(prev.saturating_sub(data.len()));
+        }
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(data.len())
+            .map_err(|_| LimboError::OutOfMemory)?;
+        copy.extend_from_slice(data);
+        state.files.insert(name.to_owned(), Some(copy));
+        Ok(())
+    }
+
+    fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+        Self::validate_name(name)?;
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(name) {
+                return Ok(entry.clone());
+            }
+        }
+        match std::fs::read(self.dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Self::io_err("read_file", err)),
+        }
+    }
+
+    fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(from)?;
+        Self::validate_name(to)?;
+        let bytes = self.read_file(from)?.ok_or_else(|| {
+            Self::io_err(
+                "rename_file",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            )
+        })?;
+        self.write_file(to, &bytes)?;
+        self.remove_file(from)
+    }
+
+    fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if let Some(Some(prev)) = state.files.insert(name.to_owned(), None) {
+            state.held_bytes = state.held_bytes.saturating_sub(prev.len());
+        }
+        Ok(())
+    }
+
+    fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        state.created_dirs.remove(name);
+        state.subdirs.insert(name.to_owned(), None);
+        Ok(())
+    }
+
+    fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        match std::fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("list_entries", e))?;
+                    if let Some(s) = entry.file_name().to_str() {
+                        names.insert(s.to_owned());
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("list_entries", err)),
+        }
+        let state = self.lock_overlay()?;
+        for k in &state.created_dirs {
+            names.insert(k.clone());
+        }
+        for (k, v) in &state.files {
+            if v.is_some() {
+                names.insert(k.clone());
+            } else {
+                names.remove(k);
+            }
+        }
+        for (k, v) in &state.subdirs {
+            if v.is_some() {
+                names.insert(k.clone());
+            } else {
+                names.remove(k);
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn sync_dir(&self) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+}
+
 impl Db {
     /// Read-only source inspection. This opens no directories, creates no database, and executes
     /// no writable connection PRAGMAs. The caller owns the product's external lease.
@@ -409,13 +830,22 @@ impl Db {
         })
     }
 
-    /// Read-only source inspection on `Versioned` storage without creating or modifying files.
+    /// Read-only source inspection on `Versioned` storage without creating or modifying any files
+    /// in the source directory (all open-time recovery/trim writes stay in a bounded in-memory
+    /// copy-on-write overlay).
     pub(crate) fn open_versioned_readonly(path: &Path) -> anyhow::Result<Self> {
         ensure_restored(path)?;
         let name = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("the database path is not UTF-8"))?;
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
+        let mut vdir_os = path.as_os_str().to_os_string();
+        vdir_os.push("-versioned");
+        let vdir = PathBuf::from(vdir_os);
+        let budget = crate::memory::process()
+            .image_room()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let overlay = Arc::new(ReadOnlyOverlayDisk::open_dir(vdir, 1, budget).map_err(fail)?);
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let opts = OpenOptions::new(Arc::new(SqliteDialect))
             .flags(OpenFlags::ReadOnly)
             .db_opts(
@@ -423,13 +853,14 @@ impl Db {
                     .with_without_rowid(true)
                     .with_views(true),
             )
-            .with_versioned_storage()
+            .with_versioned_disk(overlay)
             .with_memory(Arc::new(crate::memory::StorageMemory(
                 crate::memory::process(),
             )));
         let db = Database::do_open(Arc::clone(&io), name, opts).map_err(fail)?;
         let conn = connect_versioned(&db).map_err(fail)?;
         conn.set_statement_journals(false);
+        conn.set_query_only(true);
         Ok(Self {
             io,
             db,
@@ -516,7 +947,6 @@ impl Db {
         let conn =
             connect_versioned(&db).map_err(|e| anyhow::anyhow!("connecting to {name}: {e}"))?;
         conn.set_statement_journals(false);
-        conn.set_versioned_deferred_sync(true);
         let d = Self {
             io,
             db,
@@ -2050,21 +2480,32 @@ impl Db {
             |ov| ov.effective_header().schema_cookie,
         );
         let _shared = self.conn.begin_speculative(parent).map_err(fail)?;
+        if let Err(err) = self.exec("BEGIN IMMEDIATE") {
+            let _ = self.conn.abort_speculative();
+            let _ = self.statements.schema(&self.conn.current_schema());
+            return Err(err);
+        }
         self.lock = None;
         let answer = f(self);
         let lock = self.lock.take();
         match answer {
             Ok(value) => match self.conn.finish_speculative() {
                 Ok(resolved) => {
-                    if !self.conn.get_auto_commit() {
-                        let _ = self.exec("ROLLBACK");
-                    }
-                    if resolved
-                        .header_delta
-                        .is_some_and(|d| (d.mask & amphora_engine::storage::versioned::txn_arena::HeaderDelta::BIT_SCHEMA_COOKIE) != 0)
-                    {
+                    let rolled_back = if self.conn.get_auto_commit() {
+                        Ok(())
+                    } else {
+                        self.exec("ROLLBACK")
+                    };
+                    if resolved.header_delta.is_some_and(|d| {
+                        (d.mask
+                            & amphora_engine::storage::versioned::txn_arena::HeaderDelta::BIT_SCHEMA_COOKIE)
+                            != 0
+                    }) {
                         let _ = self.statements.clear();
+                    } else {
+                        let _ = self.statements.schema(&self.conn.current_schema());
                     }
+                    rolled_back?;
                     Ok((value, resolved, lock, orig_schema_cookie))
                 }
                 Err(err) => {

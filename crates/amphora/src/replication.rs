@@ -763,6 +763,8 @@ pub struct Machine {
     /// Bounded coalesced `(ts, Point)` watermark ring tracking deferred applies on `watermark_gen`.
     watermarks: Watermarks,
     watermark_gen: u64,
+    /// Approximate byte volume of deferred applied entries awaiting redo flush (`log_bound`).
+    unflushed_bytes: u64,
     /// Lock-free published [`AppliedReadPoint`] shared with caller-thread wait-free readers.
     published: Arc<PublishedReadPoint>,
     /// The replicated class (`Durability::Replicated`).
@@ -816,6 +818,7 @@ struct GateState {
     from: Option<std::thread::ThreadId>,
     reached_from: u64,
     full: bool,
+    closed: bool,
 }
 
 #[cfg(test)]
@@ -831,8 +834,20 @@ impl FlushGate {
         self.opened.notify_all();
     }
 
+    pub(crate) fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.held = false;
+        self.opened.notify_all();
+    }
+
     pub(crate) fn is_held(&self) -> bool {
         self.state.lock().unwrap().held
+    }
+
+    pub(crate) fn is_blocked(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.held || state.full || state.closed
     }
 
     pub(crate) fn fill(&self) {
@@ -849,8 +864,11 @@ impl FlushGate {
             state.reached_from += 1;
             return Ok(());
         }
-        while state.held {
+        while state.held && !state.closed {
             state = self.opened.wait(state).unwrap();
+        }
+        if state.closed {
+            return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         }
         if state.full {
             return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
@@ -1061,6 +1079,8 @@ impl Machine {
         }
         db.exec(META).map_err(unavailable)?;
         closed::init_tables(&db).map_err(unavailable)?;
+        class::init_table(&db).map_err(unavailable)?;
+        members::init_table(&db).map_err(unavailable)?;
         let mut state = None;
         db.query(
             "SELECT applied, term, configuration FROM __amphora_replica WHERE id = 1",
@@ -1137,6 +1157,7 @@ impl Machine {
             flushed: point,
             watermarks: Watermarks::new(),
             watermark_gen: gen_id,
+            unflushed_bytes: 0,
             published,
             replicated,
             configuration,
@@ -1205,6 +1226,19 @@ impl Machine {
             && point.index <= self.point.index
         {
             self.flushed = point;
+            if self.flushed.index >= self.point.index {
+                self.unflushed_bytes = 0;
+            }
+        }
+    }
+
+    /// Byte volume of deferred applied commits still buffered in memory awaiting redo flush.
+    #[must_use]
+    pub(crate) fn unflushed_bytes(&self) -> u64 {
+        if self.point.index <= self.flushed.index {
+            0
+        } else {
+            self.unflushed_bytes
         }
     }
 
@@ -1441,17 +1475,40 @@ impl Machine {
         if self.digests.is_none() {
             return Ok(());
         }
-        // Hash logical user/replica state deterministically via snapshot summary + rows.
+        // Hash logical user/replica state deterministically via tree-metadata + row frames
+        // (`SNAP_FRAME_TREE_META = 1`, `SNAP_FRAME_TREE_ROWS = 2`), excluding storage-local
+        // `snap_ts`, `HeaderMetadata` (`change_counter` incremented by `install`'s metadata
+        // commit), the stream header CRC, and `SNAP_FRAME_END` (kind = 3).
         let mut snap = Vec::new();
         self.storage.write_snapshot(&mut snap).map_err(failed)?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // Skip the 8-byte snap_ts inside SNAP_STREAM_HEADER_LEN (bytes 24..32) so identical
-        // logical content across replicas with different local MVCC clocks yields equal digests.
-        let header_ts_start = SNAPSHOT_V2_MAGIC.len() + 4;
-        let header_ts_end = header_ts_start + 8;
-        if snap.len() >= header_ts_end {
-            snap[..header_ts_start].hash(&mut hasher);
-            snap[header_ts_end..].hash(&mut hasher);
+        let hdr_len_off = SNAPSHOT_V2_MAGIC.len() + 12;
+        if snap.len() >= hdr_len_off + 4 {
+            let hdr_len = usize::try_from(u32::from_le_bytes(
+                snap[hdr_len_off..hdr_len_off + 4].try_into().unwrap(),
+            ))
+            .unwrap();
+            let frames_start = hdr_len_off + 4 + hdr_len + 8 + 4;
+            if frames_start <= snap.len() {
+                let mut pos = frames_start;
+                while pos + 16 <= snap.len() {
+                    let kind = snap[pos];
+                    let body_len = usize::try_from(u32::from_le_bytes(
+                        snap[pos + 8..pos + 12].try_into().unwrap(),
+                    ))
+                    .unwrap();
+                    let next = pos + 16 + body_len;
+                    if next > snap.len() {
+                        break;
+                    }
+                    if kind == 2 {
+                        snap[pos..next].hash(&mut hasher);
+                    }
+                    pos = next;
+                }
+            } else {
+                snap.hash(&mut hasher);
+            }
         } else {
             snap.hash(&mut hasher);
         }
@@ -1615,6 +1672,8 @@ impl Machine {
             "__amphora_closed",
             "__amphora_pitr",
             "__amphora_pitr_state",
+            "__amphora_class",
+            "__amphora_member_bound",
         ] {
             if let Ok(root) = self.db.root_page(name) {
                 trees.push(u64::from(root));
@@ -1715,12 +1774,36 @@ impl Machine {
             self.flushed = at;
             self.watermarks.clear();
             self.watermark_gen = self.storage.storage_gen();
+            self.unflushed_bytes = 0;
         } else {
             let cur_gen = self.storage.storage_gen();
             if cur_gen != self.watermark_gen {
                 self.watermarks.clear();
                 self.watermark_gen = cur_gen;
+                self.unflushed_bytes = 0;
             }
+            let op_bytes = combined.iter().fold(0u64, |acc, op| {
+                let add = match op {
+                    Op::Put { key, value, .. } => key
+                        .len()
+                        .saturating_add(value.len())
+                        .saturating_add(std::mem::size_of::<u64>().saturating_mul(2)),
+                    Op::Remove { key, .. } => key
+                        .len()
+                        .saturating_add(std::mem::size_of::<u64>().saturating_mul(2)),
+                    Op::Ordered { order, .. } => {
+                        order.len().saturating_add(std::mem::size_of::<u64>())
+                    }
+                    Op::EscrowAdd { key, .. } => key
+                        .len()
+                        .saturating_add(std::mem::size_of::<u64>().saturating_mul(2)),
+                    Op::Made { .. } | Op::Dropped { .. } | Op::Header(_) | Op::EpochSeal { .. } => {
+                        std::mem::size_of::<u64>().saturating_mul(2)
+                    }
+                };
+                acc.saturating_add(u64::try_from(add).unwrap_or(u64::MAX))
+            });
+            self.unflushed_bytes = self.unflushed_bytes.saturating_add(op_bytes.max(1));
             self.watermarks.push(outcome.ts, at);
         }
         self.point = at;
@@ -1867,7 +1950,23 @@ impl Machine {
         self.sync_durable_from_storage();
         if at.index > self.flushed.index && at.index <= self.point.index {
             self.flushed = at;
+            if self.flushed.index >= self.point.index {
+                self.unflushed_bytes = 0;
+            }
         }
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        if self.point.index <= self.flushed.index {
+            return;
+        }
+        #[cfg(test)]
+        if self.flush_gate.is_blocked() {
+            return;
+        }
+        let _ = self.storage.sync_through(self.storage.latest_published());
     }
 }
 
@@ -1905,6 +2004,8 @@ impl StateMachine for Machine {
                     crate::database::bootstrap_db(db)?;
                     db.exec(META)?;
                     closed::init_tables(db)?;
+                    class::init_table(db)?;
+                    members::init_table(db)?;
                     marker(db, at, &self.configuration)?;
                     closed::record(db, None, next.time)
                 })
@@ -1914,6 +2015,7 @@ impl StateMachine for Machine {
                 self.flushed = at;
                 self.watermarks.clear();
                 self.watermark_gen = self.storage.storage_gen();
+                self.unflushed_bytes = 0;
                 self.time = next.time;
                 self.record_lifted(next);
                 self.pitr_state = closed::pitr_load_state(&self.db).map_err(failed)?;
@@ -2219,6 +2321,8 @@ impl StateMachine for Machine {
             .transaction(|db| {
                 db.exec(META)?;
                 closed::init_tables(db)?;
+                class::init_table(db)?;
+                members::init_table(db)?;
                 marker(db, at, configuration)?;
                 self.baseline.completed_marker(db)
             })
@@ -2231,6 +2335,7 @@ impl StateMachine for Machine {
         self.flushed = at;
         self.watermarks.clear();
         self.watermark_gen = new_gen_id;
+        self.unflushed_bytes = 0;
         self.configuration = configuration.clone();
         self.configuration_at = at.index;
         self.baseline.completed();

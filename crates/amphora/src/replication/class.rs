@@ -164,9 +164,26 @@ pub(super) fn recorded(db: &Db) -> anyhow::Result<Option<Durability>> {
     Ok(class)
 }
 
+/// Creates `__amphora_class` outside speculative apply so all replicas get deterministic
+/// `sqlite_schema` rowids.
+pub(super) fn init_table(db: &Db) -> anyhow::Result<()> {
+    db.exec(TABLE)
+}
+
 /// Records `durability` as the group's class, in the transaction under way.
 pub(super) fn record(db: &mut Db, durability: &Durability) -> anyhow::Result<()> {
-    db.exec(TABLE)?;
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name = '__amphora_class'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        db.exec(TABLE)?;
+    }
     let bytes = postcard::to_allocvec(&canonical(durability))?;
     db.query(
         "INSERT INTO __amphora_class(id, class) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET class = excluded.class",
