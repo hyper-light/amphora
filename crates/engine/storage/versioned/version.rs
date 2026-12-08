@@ -47,6 +47,7 @@ use super::blink::{
     FreshTreeBuilt, InlineStampHint, LeafBatchOutcome, Tree, TreeStructureStats,
 };
 use super::credit_lease::{CreditLease, HierarchicalBudget};
+use super::durable::RaftIndexHistory;
 use super::epoch_slots::{
     EpochGuard, TreeSlotState, TreeTable, TxnStatus, TxnStatusTable, WorkerTable, STATUS_ABORTED,
     STATUS_OPEN, STATUS_PENDING_BIT,
@@ -60,7 +61,7 @@ use super::memory::{self, ReclaimGuard, Source};
 use super::overflow;
 use super::page::{self, Flags};
 use super::pool::Pool;
-use super::redo::{self, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
+use super::redo::{self, CommitMeta, LaneId, Op, OpIter, OpRef, PreparedFrame, Redo};
 use super::txn_arena::{
     BufferedLookup, HeaderDelta, HeaderMetadata, SavepointMark, TxnArena, WriteKind,
 };
@@ -3709,10 +3710,12 @@ pub(crate) enum FastRedoPayload<'a> {
 
 /// Per-commit options for [`Versioned::commit_logged_fast_in_place`].
 #[derive(Clone, Copy)]
-pub(crate) struct FastCommitOpts {
+pub(crate) struct FastCommitOpts<'a> {
     pub(crate) recycle: ScratchRecycle,
     pub(crate) defer_visible: bool,
     pub(crate) fixed_lane: Option<LaneId>,
+    pub(crate) raft_index: Option<u64>,
+    pub(crate) raft_history: Option<&'a Arc<RaftIndexHistory>>,
 }
 
 /// Validation commit history guarded by `Versioned::recent`, tracking the exact count of kept
@@ -3811,6 +3814,8 @@ enum CommitLogTarget<'a, P, F> {
     RedoFast {
         redo: &'a Arc<Redo>,
         fixed_lane: Option<LaneId>,
+        raft_index: Option<u64>,
+        raft_history: Option<&'a Arc<RaftIndexHistory>>,
         frame: PreparedFrame,
         payload: FastRedoPayload<'a>,
     },
@@ -3820,9 +3825,30 @@ enum CommitLogTarget<'a, P, F> {
     },
 }
 
+/// Sentinel encoding `commit_sec == None` in [`CommitSlot::result_commit_sec`].
+const COMMIT_SEC_NONE: u64 = u64::MAX;
+
+#[inline]
+const fn encode_commit_sec(sec: Option<u64>) -> u64 {
+    match sec {
+        Some(v) if v < COMMIT_SEC_NONE => v,
+        Some(_) => COMMIT_SEC_NONE - 1,
+        None => COMMIT_SEC_NONE,
+    }
+}
+
+#[inline]
+const fn decode_commit_sec(raw: u64) -> Option<u64> {
+    if raw == COMMIT_SEC_NONE {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
 /// Compact zero-`Txn`-copy request submitted into a cache-line-padded [`CommitSlot`].
 /// Caller keeps `Txn`, `PreparedFrame`, and `FastRedoPayload` on its own stack and appends redo
-/// bytes in parallel off `Clock::publish` once `(ts, lane, turn)` is assigned.
+/// bytes in parallel off `Clock::publish` once `(ts, lane, turn, commit_sec)` is assigned.
 struct FastPublishReq {
     txn_id: u64,
     start: Ts,
@@ -3837,13 +3863,17 @@ struct FastPublishReq {
     rowid_trees: SmallVec<[(u64, Option<i64>); 2]>,
     redo: Arc<Redo>,
     fixed_lane: Option<LaneId>,
+    raft_index: Option<u64>,
+    raft_history: Option<Arc<RaftIndexHistory>>,
     /// Present only for >64-thread overflow submissions; 64-slot fast path delivers directly into
     /// the caller's dedicated `CommitSlot` via atomic stores with zero mutex locks.
     waiter: Option<Arc<CommitWaiter>>,
 }
 
+type PublishOutcome = (Ts, LaneId, usize, Option<u64>);
+
 struct WaiterOutcome {
-    result: Result<(Ts, LaneId, usize)>,
+    result: Result<PublishOutcome>,
 }
 
 const SLOT_IDLE: u8 = 0;
@@ -4056,6 +4086,7 @@ struct CommitSlot {
     is_inline: AtomicBool,
     result_ts: AtomicU64,
     lane_turn: AtomicU64,
+    result_commit_sec: AtomicU64,
     inline_txn_id: AtomicU64,
     inline_start: AtomicU64,
     inline_schema_seen: AtomicU64,
@@ -4077,6 +4108,7 @@ impl CommitSlot {
             is_inline: AtomicBool::new(false),
             result_ts: AtomicU64::new(0),
             lane_turn: AtomicU64::new(0),
+            result_commit_sec: AtomicU64::new(COMMIT_SEC_NONE),
             inline_txn_id: AtomicU64::new(0),
             inline_start: AtomicU64::new(0),
             inline_schema_seen: AtomicU64::new(0),
@@ -4092,8 +4124,15 @@ impl CommitSlot {
     }
 
     #[inline]
-    fn deliver_ok_packed_deferred_wake(&self, ts: Ts, packed_lane_turn: u64) -> bool {
+    fn deliver_ok_packed_deferred_wake(
+        &self,
+        ts: Ts,
+        packed_lane_turn: u64,
+        commit_sec_raw: u64,
+    ) -> bool {
         self.lane_turn.store(packed_lane_turn, Ordering::Relaxed);
+        self.result_commit_sec
+            .store(commit_sec_raw, Ordering::Relaxed);
         self.result_ts.store(ts, Ordering::Relaxed);
         self.state.swap(SLOT_DONE, Ordering::AcqRel) == SLOT_PARKED
     }
@@ -14521,7 +14560,7 @@ impl Versioned {
         &self,
         txn: &mut Txn,
         d: &mut Descender,
-        opts: FastCommitOpts,
+        opts: FastCommitOpts<'a>,
         scratch_out: Option<&mut Option<TxnScratch>>,
         redo: &'a Arc<Redo>,
         prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload<'a>)>,
@@ -14530,6 +14569,8 @@ impl Versioned {
             recycle,
             defer_visible,
             fixed_lane,
+            raft_index,
+            raft_history,
         } = opts;
         let (ts, lane) = self.commit_logged_inner(
             txn,
@@ -14544,6 +14585,8 @@ impl Versioned {
                 CommitLogTarget::<(), fn(Ts, &RedoBuf, ()) -> Result<()>>::RedoFast {
                     redo,
                     fixed_lane,
+                    raft_index,
+                    raft_history,
                     frame,
                     payload,
                 }
@@ -14722,18 +14765,38 @@ impl Versioned {
         }
     }
 
+    #[inline]
+    fn capture_batch_commit_sec(
+        redo: &Redo,
+        batch_wall_sec: &mut Option<Option<u64>>,
+    ) -> Option<u64> {
+        if redo.has_custom_clock() {
+            redo.capture_commit_sec_exclusive()
+        } else if let Some(cached) = *batch_wall_sec {
+            cached
+        } else {
+            let sec = redo.capture_commit_sec_exclusive();
+            *batch_wall_sec = Some(sec);
+            sec
+        }
+    }
+
     fn publish_one_fast_req_locked(
         &self,
         req: &mut FastPublishReq,
         slot_idx: Option<usize>,
         ctx: &mut PublishBatchCtx<'_>,
-    ) -> Result<(Ts, LaneId, usize)> {
+        batch_wall_sec: &mut Option<Option<u64>>,
+    ) -> Result<PublishOutcome> {
         let mut chosen_lane = req
             .fixed_lane
             .unwrap_or_else(|| req.redo.route_lane(*ctx.batch_ts));
         let mut chosen_turn = 0usize;
+        let mut chosen_commit_sec: Option<u64> = None;
         let redo = &req.redo;
         let fixed_lane = req.fixed_lane;
+        let raft_index = req.raft_index;
+        let raft_history = req.raft_history.as_ref();
         let ts = self.publish_one_commit_locked(
             PublishCommitInput {
                 txn_id: req.txn_id,
@@ -14758,11 +14821,18 @@ impl Versioned {
                 let turn = redo.current_turn();
                 chosen_lane = lane;
                 chosen_turn = turn;
+                if let Some(idx) = raft_index {
+                    if let Some(hist) = raft_history {
+                        hist.record_reserved(ts, idx, &self.clock);
+                    }
+                } else {
+                    chosen_commit_sec = Self::capture_batch_commit_sec(redo, batch_wall_sec);
+                }
                 let _ = redo.begin_in_flight(slot_idx, ts);
                 Ok(())
             },
         )?;
-        Ok((ts, chosen_lane, chosen_turn))
+        Ok((ts, chosen_lane, chosen_turn, chosen_commit_sec))
     }
 
     fn publish_inline_slot_locked(
@@ -14771,7 +14841,8 @@ impl Versioned {
         slot_idx: usize,
         redo: &Redo,
         ctx: &mut PublishBatchCtx<'_>,
-    ) -> Result<(Ts, LaneId, usize)> {
+        batch_wall_sec: &mut Option<Option<u64>>,
+    ) -> Result<PublishOutcome> {
         let txn_id = slot.inline_txn_id.load(Ordering::Relaxed);
         let start = slot.inline_start.load(Ordering::Relaxed);
         let schema_seen = slot.inline_schema_seen.load(Ordering::Relaxed);
@@ -14789,6 +14860,7 @@ impl Versioned {
         let rowid_slice: &[(u64, Option<i64>)] = if has_rowid_tree { &rowid_buf } else { &[] };
         let mut chosen_lane = fixed_lane.unwrap_or_else(|| redo.route_lane(*ctx.batch_ts));
         let mut chosen_turn = 0usize;
+        let mut chosen_commit_sec: Option<u64> = None;
         let ts = self.publish_one_commit_locked(
             PublishCommitInput {
                 txn_id,
@@ -14813,11 +14885,12 @@ impl Versioned {
                 let turn = redo.current_turn();
                 chosen_lane = lane;
                 chosen_turn = turn;
+                chosen_commit_sec = Self::capture_batch_commit_sec(redo, batch_wall_sec);
                 let _ = redo.begin_in_flight(Some(slot_idx), ts);
                 Ok(())
             },
         )?;
-        Ok((ts, chosen_lane, chosen_turn))
+        Ok((ts, chosen_lane, chosen_turn, chosen_commit_sec))
     }
 
     fn drain_combiner_slots(&self) {
@@ -14882,11 +14955,10 @@ impl Versioned {
                 continue;
             }
 
-            let mut ok_results = [(0u8, 0u64, 0u64); COMBINER_SLOTS];
+            let mut ok_results = [(0u8, 0u64, 0u64, COMMIT_SEC_NONE); COMBINER_SLOTS];
             let mut ok_count = 0usize;
             let mut err_results: SmallVec<[(usize, LimboError); 4]> = SmallVec::new();
-            let mut overflow_results: Vec<Result<(Ts, LaneId, usize)>> = if overflow_jobs.is_empty()
-            {
+            let mut overflow_results: Vec<Result<PublishOutcome>> = if overflow_jobs.is_empty() {
                 Vec::new()
             } else {
                 Vec::with_capacity(overflow_jobs.len())
@@ -14927,6 +14999,7 @@ impl Versioned {
                 let mut fallback_redo: Option<Arc<Redo>> = None;
                 let batch_cat_epoch = self.catalog_epoch.load(Ordering::Acquire);
                 let mut batch_descender = Descender::new();
+                let mut batch_wall_sec: Option<Option<u64>> = None;
                 {
                     let mut ctx = PublishBatchCtx {
                         batch_ts: &mut batch_ts,
@@ -14945,15 +15018,25 @@ impl Versioned {
                         };
                         let res = if slot.is_inline.load(Ordering::Acquire) {
                             if let Some(redo) = cached_redo {
-                                self.publish_inline_slot_locked(slot, idx, redo, &mut ctx)
+                                self.publish_inline_slot_locked(
+                                    slot,
+                                    idx,
+                                    redo,
+                                    &mut ctx,
+                                    &mut batch_wall_sec,
+                                )
                             } else {
                                 Err(LimboError::InternalError(
                                     "versioned storage: missing cached redo for inline slot".into(),
                                 ))
                             }
                         } else if let Some(mut req) = slot.req.lock().take() {
-                            let res =
-                                self.publish_one_fast_req_locked(&mut req, Some(idx), &mut ctx);
+                            let res = self.publish_one_fast_req_locked(
+                                &mut req,
+                                Some(idx),
+                                &mut ctx,
+                                &mut batch_wall_sec,
+                            );
                             if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
                                 fallback_redo = Some(Arc::clone(&req.redo));
                             }
@@ -14962,9 +15045,14 @@ impl Versioned {
                             continue;
                         };
                         match res {
-                            Ok((ts, lane, turn)) => {
+                            Ok((ts, lane, turn, commit_sec)) => {
                                 if let Some(out) = ok_results.get_mut(ok_count) {
-                                    *out = (idx_u8, ts, pack_lane_turn(lane, turn));
+                                    *out = (
+                                        idx_u8,
+                                        ts,
+                                        pack_lane_turn(lane, turn),
+                                        encode_commit_sec(commit_sec),
+                                    );
                                     ok_count = ok_count.saturating_add(1);
                                 }
                             }
@@ -14972,7 +15060,12 @@ impl Versioned {
                         }
                     }
                     for req in &mut overflow_jobs {
-                        let res = self.publish_one_fast_req_locked(req, None, &mut ctx);
+                        let res = self.publish_one_fast_req_locked(
+                            req,
+                            None,
+                            &mut ctx,
+                            &mut batch_wall_sec,
+                        );
                         if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
                             fallback_redo = Some(Arc::clone(&req.redo));
                         }
@@ -14996,10 +15089,10 @@ impl Versioned {
             }
 
             let mut parked_slots: SmallVec<[usize; 32]> = SmallVec::new();
-            for &(idx_u8, ts, packed) in ok_results.get(..ok_count).unwrap_or(&[]) {
+            for &(idx_u8, ts, packed, commit_sec_raw) in ok_results.get(..ok_count).unwrap_or(&[]) {
                 let idx = usize::from(idx_u8);
                 if let Some(slot) = self.combiner.slots.get(idx) {
-                    if slot.deliver_ok_packed_deferred_wake(ts, packed) {
+                    if slot.deliver_ok_packed_deferred_wake(ts, packed, commit_sec_raw) {
                         parked_slots.push(idx);
                     }
                 }
@@ -15045,16 +15138,17 @@ impl Versioned {
         }
     }
 
-    fn wait_combiner_slot(&self, idx: usize) -> Result<(Ts, LaneId, usize)> {
+    fn wait_combiner_slot(&self, idx: usize) -> Result<PublishOutcome> {
         let slot = self.combiner.slots.get(idx).ok_or_else(|| {
             LimboError::InternalError("versioned storage: invalid combiner slot".into())
         })?;
-        let read_done = |slot: &CommitSlot| -> Result<(Ts, LaneId, usize)> {
+        let read_done = |slot: &CommitSlot| -> Result<PublishOutcome> {
             let ts = slot.result_ts.load(Ordering::Relaxed);
             if ts != 0 {
                 let (lane, turn) = unpack_lane_turn(slot.lane_turn.load(Ordering::Relaxed));
+                let commit_sec = decode_commit_sec(slot.result_commit_sec.load(Ordering::Relaxed));
                 slot.state.store(SLOT_IDLE, Ordering::Release);
-                Ok((ts, lane, turn))
+                Ok((ts, lane, turn, commit_sec))
             } else {
                 let err = slot.err.lock().take().unwrap_or_else(|| {
                     LimboError::InternalError("versioned storage: missing combiner error".into())
@@ -15288,15 +15382,27 @@ impl Versioned {
         let mut escrow_broken: Option<LimboError> = None;
         let mut remaining_target = Some(target);
         let mut parallel_done: Option<(Result<Ts>, Option<LaneId>)> = None;
-        if parallel_eligible && matches!(remaining_target, Some(CommitLogTarget::RedoFast { .. })) {
+        if parallel_eligible
+            && matches!(
+                remaining_target,
+                Some(CommitLogTarget::RedoFast {
+                    redo,
+                    raft_index,
+                    ..
+                }) if raft_index.is_some() || redo.parallel_commit_sec_ready()
+            )
+        {
             if let Some(CommitLogTarget::RedoFast {
                 redo,
                 fixed_lane,
+                raft_index,
+                raft_history,
                 frame,
                 payload,
             }) = remaining_target.take()
             {
                 let epoch_frame = frame.with_epoch_member();
+                let mut need_exclusive = false;
                 // Single-tree point-write fused path: resolve `VTree` ONCE via `TreeTable`
                 // (`ArcSwap::load`) across existence check, committed-rowid recording,
                 // `rowid_leave_user`, and `Head.writer` stamping (`3 -> 1` lookups).
@@ -15325,6 +15431,25 @@ impl Versioned {
                             fused_outcome = Some(Err(e));
                             return Ok(());
                         }
+                        let meta = if let Some(idx) = raft_index {
+                            CommitMeta {
+                                commit_sec: None,
+                                raft_index: Some(idx),
+                            }
+                        } else {
+                            match redo.parallel_commit_sec_locked() {
+                                redo::ParallelCommitSec::Disabled => CommitMeta::default(),
+                                redo::ParallelCommitSec::Stamp(sec) => CommitMeta {
+                                    commit_sec: Some(sec),
+                                    raft_index: None,
+                                },
+                                redo::ParallelCommitSec::NeedExclusive => {
+                                    drop(pub_shared);
+                                    need_exclusive = true;
+                                    return Ok(());
+                                }
+                            }
+                        };
                         let ts = match self.clock.allocate_parallel_ts() {
                             Ok(ts) => ts,
                             Err(e) => {
@@ -15347,12 +15472,15 @@ impl Versioned {
                             self.clock.any_parallel.store(true, Ordering::Release);
                         }
                         let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                        let append_res =
-                            redo.ready_framed(lane, ts, &epoch_frame, slice)
-                                .and_then(|ready| {
-                                    redo.push_framed_parallel_parity(ready, turn, parity)
-                                });
+                        let append_res = redo
+                            .ready_framed_with_meta(lane, ts, &epoch_frame, slice, Some(meta))
+                            .and_then(|ready| {
+                                redo.push_framed_parallel_parity(ready, turn, parity)
+                            });
                         if append_res.is_ok() {
+                            if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
+                                hist.record_reserved(ts, idx, &self.clock);
+                            }
                             if let Some(max_touched) = track.max_touched {
                                 vtree.note_committed_rowid_on_shard(track.shard, max_touched);
                             }
@@ -15459,73 +15587,134 @@ impl Versioned {
                         }
                     }
                 }
-                let pub_shared = self.clock.publish_gate.read();
-                // Everything that can fail runs before the redo append, which can't be taken back:
-                // a rowid noted here for a commit then refused leaves only a gap in the rowids
-                // allocated next, never a rowid allocated twice.
-                let pre_check: Result<()> = (|| {
-                    if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
-                        return Err(LimboError::SchemaConflict);
-                    }
-                    redo.usable()?;
-                    for tr in &txn.rowid_trees {
-                        self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
-                            if let Some(max_touched) = tr.max_touched {
-                                t.note_committed_rowid_on_shard(tr.shard, max_touched);
-                            }
-                        })?;
-                    }
-                    Ok(())
-                })();
-                match pre_check {
-                    Err(e) => {
-                        drop(pub_shared);
-                        parallel_done = Some((Err(e), None));
-                    }
-                    Ok(()) => match self.clock.allocate_parallel_ts() {
-                        Err(e) => {
-                            drop(pub_shared);
-                            parallel_done = Some((Err(e), None));
+                if need_exclusive {
+                    remaining_target = Some(CommitLogTarget::RedoFast {
+                        redo,
+                        fixed_lane,
+                        raft_index,
+                        raft_history,
+                        frame,
+                        payload,
+                    });
+                } else {
+                    let pub_shared = self.clock.publish_gate.read();
+                    let meta_opt = if let Some(idx) = raft_index {
+                        Some(CommitMeta {
+                            commit_sec: None,
+                            raft_index: Some(idx),
+                        })
+                    } else {
+                        match redo.parallel_commit_sec_locked() {
+                            redo::ParallelCommitSec::Disabled => Some(CommitMeta::default()),
+                            redo::ParallelCommitSec::Stamp(sec) => Some(CommitMeta {
+                                commit_sec: Some(sec),
+                                raft_index: None,
+                            }),
+                            redo::ParallelCommitSec::NeedExclusive => None,
                         }
-                        Ok(ts) => match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
+                    };
+                    if let Some(meta) = meta_opt {
+                        // Everything that can fail runs before the redo append, which can't be taken
+                        // back: a rowid noted here for a commit then refused leaves only a gap in
+                        // the rowids allocated next, never a rowid allocated twice.
+                        let pre_check: Result<()> = (|| {
+                            if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
+                                return Err(LimboError::SchemaConflict);
+                            }
+                            redo.usable()?;
+                            for tr in &txn.rowid_trees {
+                                self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
+                                    if let Some(max_touched) = tr.max_touched {
+                                        t.note_committed_rowid_on_shard(tr.shard, max_touched);
+                                    }
+                                })?;
+                            }
+                            Ok(())
+                        })();
+                        match pre_check {
                             Err(e) => {
                                 drop(pub_shared);
                                 parallel_done = Some((Err(e), None));
                             }
-                            Ok(()) => {
-                                let turn = redo.current_turn();
-                                let parity = redo.current_parity();
-                                if !self.clock.epoch_dirty.load(Ordering::Acquire) {
-                                    self.clock.epoch_dirty.store(true, Ordering::Release);
+                            Ok(()) => match self.clock.allocate_parallel_ts() {
+                                Err(e) => {
+                                    drop(pub_shared);
+                                    parallel_done = Some((Err(e), None));
                                 }
-                                if !self.clock.any_parallel.load(Ordering::Acquire) {
-                                    self.clock.any_parallel.store(true, Ordering::Release);
-                                }
-                                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                let slice: &[u8] = match payload {
-                                    FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                    FastRedoPayload::Slice(buf) => buf,
-                                };
-                                let append_res = redo
-                                    .ready_framed(lane, ts, &epoch_frame, slice)
-                                    .and_then(|ready| {
-                                        redo.push_framed_parallel_parity(ready, turn, parity)
-                                    });
-                                drop(pub_shared);
-                                match append_res {
-                                    Ok(()) => {
-                                        parallel_done = Some((Ok(ts), Some(lane)));
+                                Ok(ts) => {
+                                    match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
+                                        Err(e) => {
+                                            drop(pub_shared);
+                                            parallel_done = Some((Err(e), None));
+                                        }
+                                        Ok(()) => {
+                                            let turn = redo.current_turn();
+                                            let parity = redo.current_parity();
+                                            if !self.clock.epoch_dirty.load(Ordering::Acquire) {
+                                                self.clock
+                                                    .epoch_dirty
+                                                    .store(true, Ordering::Release);
+                                            }
+                                            if !self.clock.any_parallel.load(Ordering::Acquire) {
+                                                self.clock
+                                                    .any_parallel
+                                                    .store(true, Ordering::Release);
+                                            }
+                                            let lane =
+                                                fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                            let slice: &[u8] = match payload {
+                                                FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                                FastRedoPayload::Slice(buf) => buf,
+                                            };
+                                            let append_res = redo
+                                                .ready_framed_with_meta(
+                                                    lane,
+                                                    ts,
+                                                    &epoch_frame,
+                                                    slice,
+                                                    Some(meta),
+                                                )
+                                                .and_then(|ready| {
+                                                    redo.push_framed_parallel_parity(
+                                                        ready, turn, parity,
+                                                    )
+                                                });
+                                            if append_res.is_ok() {
+                                                if let (Some(idx), Some(hist)) =
+                                                    (raft_index, raft_history)
+                                                {
+                                                    hist.record_reserved(ts, idx, &self.clock);
+                                                }
+                                            }
+                                            drop(pub_shared);
+                                            match append_res {
+                                                Ok(()) => {
+                                                    parallel_done = Some((Ok(ts), Some(lane)));
+                                                }
+                                                Err(e) => {
+                                                    redo.poison(&e);
+                                                    txn.finalized = true;
+                                                    let _ = self
+                                                        .leave_rowid_trees(&mut txn.rowid_trees);
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
                                     }
-                                    Err(e) => {
-                                        redo.poison(&e);
-                                        txn.finalized = true;
-                                        let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
-                                        return Err(e);
-                                    }
                                 }
-                            }
-                        },
-                    },
+                            },
+                        }
+                    } else {
+                        drop(pub_shared);
+                        remaining_target = Some(CommitLogTarget::RedoFast {
+                            redo,
+                            fixed_lane,
+                            raft_index,
+                            raft_history,
+                            frame,
+                            payload,
+                        });
+                    }
                 }
             }
         }
@@ -15587,6 +15776,8 @@ impl Versioned {
                 CommitLogTarget::RedoFast {
                     redo,
                     fixed_lane,
+                    raft_index,
+                    raft_history,
                     frame,
                     payload,
                 } if use_fast_combiner => {
@@ -15595,6 +15786,7 @@ impl Versioned {
                     let publish_res = if let Some(slot_idx) = claimed_slot {
                         let inline_key: Option<(u64, [u8; 8], usize)> =
                             if Arc::ptr_eq(cached_redo, redo)
+                                && raft_index.is_none()
                                 && !changes_catalog
                                 && reads.is_empty()
                                 && !reads.lost
@@ -15670,6 +15862,8 @@ impl Versioned {
                                     rowid_trees,
                                     redo: Arc::clone(redo),
                                     fixed_lane,
+                                    raft_index,
+                                    raft_history: raft_history.map(Arc::clone),
                                     waiter: None,
                                 };
                                 *slot.req.lock() = Some(req);
@@ -15714,6 +15908,8 @@ impl Versioned {
                             rowid_trees,
                             redo: Arc::clone(redo),
                             fixed_lane,
+                            raft_index,
+                            raft_history: raft_history.map(Arc::clone),
                             waiter: Some(Arc::clone(&waiter)),
                         };
                         {
@@ -15735,7 +15931,7 @@ impl Versioned {
                         waiter.wait(self).result
                     };
                     match publish_res {
-                        Ok((ts, lane, turn)) => {
+                        Ok((ts, lane, turn, commit_sec)) => {
                             struct InFlightGuard<'r> {
                                 redo: &'r Redo,
                                 slot_idx: Option<usize>,
@@ -15750,13 +15946,23 @@ impl Versioned {
                                 FastRedoPayload::Raw => txn.redo.as_bytes(),
                                 FastRedoPayload::Slice(buf) => buf,
                             };
+                            let meta = match raft_index {
+                                Some(idx) => CommitMeta {
+                                    commit_sec: None,
+                                    raft_index: Some(idx),
+                                },
+                                None => CommitMeta {
+                                    commit_sec,
+                                    raft_index: None,
+                                },
+                            };
                             let append_res = {
                                 let _inflight = InFlightGuard {
                                     redo,
                                     slot_idx: claimed_slot,
                                     ts,
                                 };
-                                redo.ready_framed(lane, ts, &frame, slice)
+                                redo.ready_framed_with_meta(lane, ts, &frame, slice, Some(meta))
                                     .and_then(|ready| redo.push_framed_parallel(ready, turn))
                             };
                             if let Some(slot_idx) = claimed_slot {
@@ -15796,6 +16002,8 @@ impl Versioned {
                 CommitLogTarget::RedoFast {
                     redo,
                     fixed_lane,
+                    raft_index,
+                    raft_history,
                     frame,
                     payload,
                 } => {
@@ -15852,8 +16060,28 @@ impl Versioned {
                                         FastRedoPayload::Raw => txn.redo.as_bytes(),
                                         FastRedoPayload::Slice(buf) => buf,
                                     };
-                                    let ready = redo.ready_framed(lane, ts, &frame, slice)?;
-                                    redo.push_framed(ready)
+                                    let meta = match raft_index {
+                                        Some(idx) => CommitMeta {
+                                            commit_sec: None,
+                                            raft_index: Some(idx),
+                                        },
+                                        None => CommitMeta {
+                                            commit_sec: redo.capture_commit_sec_exclusive(),
+                                            raft_index: None,
+                                        },
+                                    };
+                                    let ready = redo.ready_framed_with_meta(
+                                        lane,
+                                        ts,
+                                        &frame,
+                                        slice,
+                                        Some(meta),
+                                    )?;
+                                    redo.push_framed(ready)?;
+                                    if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
+                                        hist.record_reserved(ts, idx, &self.clock);
+                                    }
+                                    Ok(())
                                 },
                             )
                         };
