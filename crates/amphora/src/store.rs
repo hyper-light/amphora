@@ -284,35 +284,7 @@ fn no_copy_path() -> anyhow::Error {
     anyhow::anyhow!("this engine keeps no log of its commits, so a span can't be copied with it")
 }
 
-/// A key's rows moving from one group to another (CP-T1.9): its rows encoded by its engine (none:
-/// it has none now), the entry of the old group's log that changed it (for a copy, the log's head)
-/// and the head it was read at, the stamp it is written with.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Moved {
-    pub pos: Pos,
-    pub key: String,
-    pub rows: Option<Vec<u8>>,
-    pub entry: Seq,
-    pub at: Seq,
-}
-
-/// A batch of a span's keys, read at entry `at` of the log: through `last` (the last position
-/// whose keys are all in it, none: the span has no key), and `done` when none is past it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Exported {
-    pub keys: Vec<Moved>,
-    pub at: Seq,
-    pub last: Option<Pos>,
-    pub done: bool,
-}
-
-/// The keys changed by a run of the log's entries, through entry `through`; `head` the log's head.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Changed {
-    pub keys: Vec<Moved>,
-    pub through: Seq,
-    pub head: Seq,
-}
+pub use crate::events::{Changed, Exported, Moved, Watcher};
 
 /// What a checkpoint left, in frames of the log: how many it holds, and how many of those aren't in
 /// the file yet.
@@ -579,9 +551,6 @@ enum Msg<E: Engine> {
     /// Run on the engine, between commits (what was sent before it is committed first).
     Run(Job<E>),
 }
-
-/// Told after every commit; false: it doesn't want to be told again.
-pub type Watcher = Box<dyn Fn() -> bool + Send + Sync>;
 
 /// A batch handed to a store's writer: [`Store::durable`] says what became of it.
 #[derive(Debug, Clone)]

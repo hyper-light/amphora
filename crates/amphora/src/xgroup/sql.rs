@@ -981,6 +981,19 @@ fn step_on(
     match member {
         Member::Local(group) => local_step(group, here, carried, envelope, until),
         Member::Node { nodes, node } => {
+            if let super::Step::DecideAt {
+                at,
+                outcome: Outcome::Committed,
+                ..
+            }
+            | super::Step::ResolveAt {
+                at,
+                outcome: Outcome::Committed,
+                ..
+            } = &envelope.step
+            {
+                carried.fetch_max(*at, Ordering::AcqRel);
+            }
             let (reply, latest, micros) = nodes
                 .step(
                     *node,

@@ -44,6 +44,7 @@ pub mod daemon;
 pub mod database;
 pub mod db;
 mod descriptors;
+pub mod events;
 pub mod groups;
 pub mod identity;
 #[cfg(feature = "server")]

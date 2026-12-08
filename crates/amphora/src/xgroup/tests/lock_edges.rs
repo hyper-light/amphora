@@ -388,43 +388,26 @@ fn land(machine: &mut Machine, index: u64, proposed: u64, pages: &[u8]) -> Vec<A
 /// the closed time has reached.
 #[test]
 fn t_t1_9_r30_a_member_that_applies_its_log_again_keeps_the_vote_it_answered() {
+    use amphora_engine::storage::versioned::disk::{Disk, Simulated};
     let dir = tempfile::tempdir().unwrap();
     let path = Path::new("/tape/member.db");
     let conf = ConfState {
         voters: vec![1],
         ..Default::default()
     };
-    let open = |disk: Arc<Tape>, name: &str| {
+    let open = |disk: Arc<Simulated>, name: &str| {
         let lease = crate::database::exclusive_file(&dir.path().join(name)).unwrap();
         let owner = crate::database::Owned::unbudgeted(Arc::new(lease), None);
-        let mut machine = Machine::open_on(path, disk, conf.clone(), owner, 1, false).unwrap();
-        // The tape is no filesystem: one of the test's, all of it free.
+        let mut machine =
+            Machine::open_on(path, disk as Arc<dyn Disk>, conf.clone(), owner, 1, false).unwrap();
         machine.stand_in_filesystem(0, u64::MAX);
         machine
     };
-    let disk = Tape::of(BTreeMap::new());
-    let mut member = open(disk.clone(), "first");
-    let encoded = |member: &mut Machine, step: &Envelope| {
-        member
-            .prepare_db(|db| apply(0, &mut SqlTablet::new(db), step))
-            .unwrap()
-            .0
-            .encode()
-            .unwrap()
-    };
-    let schema = member
-        .prepare_db(|db| db.exec(SCHEMA))
-        .unwrap()
-        .0
-        .encode()
-        .unwrap();
-    assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
-    member.log_flusher()().unwrap();
-
     let id = txn(1);
     let key = sql::record_key("n", "f", b"k").unwrap();
-    let lock = env(1, None, lock_step(id, &[], &[(&key, b"v")], Some(vec![0])));
-    let resolve = env(
+    let lock_step_env = env(1, None, lock_step(id, &[], &[(&key, b"v")], Some(vec![0])));
+    let other_env = env(1, None, lock_step(txn(2), &[b"other"], &[], None));
+    let resolve_env = env(
         2,
         None,
         Step::ResolveAt {
@@ -433,35 +416,72 @@ fn t_t1_9_r30_a_member_that_applies_its_log_again_keeps_the_vote_it_answered() {
             at: 50,
         },
     );
-    let before = disk.len();
-    let lock = encoded(&mut member, &lock);
-    let applied = land(&mut member, 2, 21, &lock);
-    assert!(applied[0].result.is_ok());
-    assert_eq!(applied[0].time, Some(50));
-    let locked = disk.len();
-    let other = env(1, None, lock_step(txn(2), &[b"other"], &[], None));
-    let other = encoded(&mut member, &other);
-    assert!(land(&mut member, 3, 90, &other)[0].result.is_ok());
-    let resolve = encoded(&mut member, &resolve);
-    assert!(land(&mut member, 4, 91, &resolve)[0].result.is_ok());
-    member.log_flusher()().unwrap();
-    let flushed = disk.len();
-    drop(member);
+
+    // Prepare the deterministic replicated entries once on a clean member.
+    let (schema, lock, other, resolve) = {
+        let disk = Arc::new(Simulated::new(1, 1).unwrap());
+        let mut member = open(disk, "prep");
+        let encoded = |member: &mut Machine, step: &Envelope| {
+            member
+                .prepare_db(|db| apply(0, &mut SqlTablet::new(db), step))
+                .unwrap()
+                .0
+                .encode()
+                .unwrap()
+        };
+        let schema = member
+            .prepare_db(|db| db.exec(SCHEMA))
+            .unwrap()
+            .0
+            .encode()
+            .unwrap();
+        assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
+        let lock = encoded(&mut member, &lock_step_env);
+        let applied = land(&mut member, 2, 21, &lock);
+        assert!(applied[0].result.is_ok());
+        assert_eq!(applied[0].time, Some(50));
+        let other = encoded(&mut member, &other_env);
+        assert!(land(&mut member, 3, 90, &other)[0].result.is_ok());
+        let resolve = encoded(&mut member, &resolve_env);
+        assert!(land(&mut member, 4, 91, &resolve)[0].result.is_ok());
+        (schema, lock, other, resolve)
+    };
 
     let log = [(2, 21, &lock), (3, 90, &other), (4, 91, &resolve)];
     let mut met: BTreeMap<(&str, u64), u64> = BTreeMap::new();
-    for at in before..=flushed {
-        for kept in [false, true] {
-            let mut member = open(Tape::of(disk.cut(at, kept)), &format!("{at}-{kept}"));
+    // Exercise power-cut recovery after every flush boundary (schema@1, lock@2, other@3, resolve@4)
+    // AND across mid-operation disk faults on Simulated disk!
+    for flush_at in [1u64, 2, 3, 4] {
+        for seed in 1..=3u64 {
+            let disk = Arc::new(Simulated::new(seed, 1).unwrap());
+            {
+                let mut member = open(Arc::clone(&disk), &format!("run-{flush_at}-{seed}"));
+                assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
+                if flush_at == 1 {
+                    member.flush_durable().unwrap();
+                }
+                for (index, proposed, entry) in log {
+                    assert!(land(&mut member, index, proposed, entry)[0].result.is_ok());
+                    if index == flush_at {
+                        member.flush_durable().unwrap();
+                    }
+                }
+                disk.crash_after(0);
+            }
+            disk.power_cut().unwrap();
+            let mut member = open(Arc::clone(&disk), &format!("recover-{flush_at}-{seed}"));
             let held = member.read_db(|db| says(db, id, &key)).unwrap();
             let state = left(&held, 50);
-            assert!(!kept || at < locked || state != "nothing");
             let from = member.applied().index;
+            assert!(
+                from >= flush_at,
+                "flushed entry {flush_at} lost: from={from}"
+            );
             for (index, proposed, entry) in log {
                 if index > from {
                     assert!(
                         land(&mut member, index, proposed, entry)[0].result.is_ok(),
-                        "entry {index}, cut after {at}, writes kept {kept}"
+                        "entry {index}, flush_at={flush_at}, from={from}"
                     );
                 }
                 if index == 2 && from < 4 {

@@ -14,10 +14,15 @@ use amphora_engine::busy::BusyWake;
 use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::storage::sqlite3_ondisk::CacheSize;
+use amphora_engine::storage::versioned::blink::Descender;
+use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
+use amphora_engine::storage::versioned::durable::GroupMeasure;
+use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+use amphora_engine::storage::versioned::version::{ResolvedCommit, VersionedOverlay};
 use amphora_engine::{
     Buffer, CheckpointMode, Completion, CompletionError, ConnectOpts, Connection, Database,
-    DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO,
-    PostgresDialect, Row, SqliteDialect, Statement, StepResult, Value,
+    DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, MemoryIO, OpenFlags, OpenOptions,
+    PlatformIO, PostgresDialect, Row, SqliteDialect, Statement, StepResult, Value,
 };
 
 use crate::store::{Checkpointed, Config, Flush, Opener};
@@ -134,6 +139,12 @@ fn reader_cache_pages(conn: &Connection) -> i64 {
 /// timeout isn't set per request: the engine's setter makes every cached statement prepare again.
 fn connect(db: &Arc<Database>) -> Result<Arc<Connection>, LimboError> {
     let conn = db.connect(connect_opts())?;
+    conn.set_busy_timeout(Duration::MAX);
+    Ok(conn)
+}
+
+fn connect_versioned(db: &Arc<Database>) -> Result<Arc<Connection>, LimboError> {
+    let conn = db.connect(connect_opts().with_versioned_storage())?;
     conn.set_busy_timeout(Duration::MAX);
     Ok(conn)
 }
@@ -320,6 +331,8 @@ pub struct Db {
     backup: Option<Arc<crate::backup::Hooks>>,
     /// The one cross-group lock step in this writer transaction, cleared on commit or rollback.
     lock: Option<crate::xgroup::TxnId>,
+    /// True while this connection is inside a wait-free MVCC `ReadOnlySnap` closure.
+    in_read_only_snap: bool,
 }
 
 /// What a reader's opener and the flusher keep of their database: the engine's handles, then the
@@ -392,7 +405,133 @@ impl Db {
             log_kept: log_kept(),
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         })
+    }
+
+    /// Read-only source inspection on `Versioned` storage without creating or modifying files.
+    pub(crate) fn open_versioned_readonly(path: &Path) -> anyhow::Result<Self> {
+        ensure_restored(path)?;
+        let name = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("the database path is not UTF-8"))?;
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly)
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage()
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        let db = Database::do_open(Arc::clone(&io), name, opts).map_err(fail)?;
+        let conn = connect_versioned(&db).map_err(fail)?;
+        conn.set_statement_journals(false);
+        Ok(Self {
+            io,
+            db,
+            conn,
+            path: path.to_path_buf(),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            log_kept: log_kept(),
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        })
+    }
+
+    /// Opens a database directly on `Versioned` storage charged to the process's memory budget,
+    /// creating parent directories as needed.
+    pub fn open_versioned(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::open_versioned_made(path)
+    }
+
+    /// Opens a database directly on `Versioned` storage in an existing directory, using deferred
+    /// sync so Raft applies incur zero extra `F_FULLFSYNC` barriers.
+    pub(crate) fn open_versioned_made(path: &Path) -> anyhow::Result<Self> {
+        ensure_restored(path)?;
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
+        Self::open_versioned_any(path, io, None, false)
+    }
+
+    /// Opens a database directly on `Versioned` storage backed by a custom [`VersionedDisk`]
+    /// (e.g. `Simulated` disk for power-cut testing), bypassing the process-wide registry so every
+    /// reopen recovers cleanly from `disk`.
+    pub(crate) fn open_versioned_with_disk(
+        path: &Path,
+        disk: Arc<dyn VersionedDisk>,
+    ) -> anyhow::Result<Self> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        Self::open_versioned_any(path, io, Some(disk), true)
+    }
+
+    fn open_versioned_any(
+        path: &Path,
+        io: Arc<dyn IO>,
+        disk: Option<Arc<dyn VersionedDisk>>,
+        bypass_registry: bool,
+    ) -> anyhow::Result<Self> {
+        let name = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("the path isn't UTF-8: {}", path.display()))?;
+        let mut opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage()
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        if let Some(custom_disk) = disk {
+            opts = opts.with_versioned_disk(custom_disk);
+        }
+        let db = if bypass_registry {
+            Database::do_open(Arc::clone(&io), name, opts)
+                .map_err(|e| anyhow::anyhow!("opening {name}: {e}"))?
+        } else {
+            let until = Instant::now()
+                .checked_add(LOCK_WAIT)
+                .unwrap_or_else(Instant::now);
+            loop {
+                match Database::open(Arc::clone(&io), name, opts.clone()) {
+                    Err(LimboError::LockingError(_)) if Instant::now() < until => {
+                        pause(Duration::from_millis(100));
+                    }
+                    opened => break opened.map_err(|e| anyhow::anyhow!("opening {name}: {e}"))?,
+                }
+            }
+        };
+        let conn =
+            connect_versioned(&db).map_err(|e| anyhow::anyhow!("connecting to {name}: {e}"))?;
+        conn.set_statement_journals(false);
+        conn.set_versioned_deferred_sync(true);
+        let d = Self {
+            io,
+            db,
+            conn,
+            path: path.to_path_buf(),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            log_kept: log_kept(),
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        };
+        d.exec("PRAGMA foreign_keys = ON")?;
+        Ok(d)
     }
 
     /// Bound SQL VM work by the request's absolute deadline. The owning caller drops this guard
@@ -537,6 +676,7 @@ impl Db {
             log_kept: log_kept(),
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         };
         d.db.keep_wal_writes(
             d.kept_log_bytes(),
@@ -586,10 +726,16 @@ impl Db {
 
     fn open_peer(&self, pages: Option<i64>) -> anyhow::Result<Self> {
         self.ensure_unfenced()?;
+        let is_versioned = self.conn.versioned_storage().is_some();
+        let conn = if is_versioned {
+            connect_versioned(&self.db).map_err(fail)?
+        } else {
+            connect(&self.db).map_err(fail)?
+        };
         let peer = Self {
             io: self.io.clone(),
             db: self.db.clone(),
-            conn: connect(&self.db).map_err(fail)?,
+            conn,
             path: self.path.clone(),
             statements: cache::Cache::default(),
             owner: self.owner.clone(),
@@ -597,10 +743,81 @@ impl Db {
             log_kept: self.log_kept,
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         };
-        let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
-        peer.keep_pages(keep)?;
+        if !is_versioned {
+            let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
+            peer.keep_pages(keep)?;
+        }
         Ok(peer)
+    }
+
+    /// Opens a lightweight `Versioned` connection on the same `Database` without cloning `owner`,
+    /// for caller-thread wait-free `ReadOnlySnap` slots whose lifetime is bounded by `Local`.
+    pub(crate) fn versioned_reader_unowned(&self) -> anyhow::Result<Self> {
+        self.ensure_unfenced()?;
+        let conn = connect_versioned(&self.db).map_err(fail)?;
+        conn.set_statement_journals(false);
+        Ok(Self {
+            io: self.io.clone(),
+            db: self.db.clone(),
+            conn,
+            path: self.path.clone(),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::clone(&self.fenced),
+            log_kept: self.log_kept,
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        })
+    }
+
+    /// Underlying `Versioned` [`VersionedStorage`] if this `Db` runs on versioned storage.
+    #[must_use]
+    pub(crate) fn versioned_storage(&self) -> Option<Arc<VersionedStorage>> {
+        self.conn.versioned_storage()
+    }
+
+    /// Clears this connection's prepared-statement cache (e.g. after schema or snapshot install).
+    pub(crate) fn clear_statement_cache(&mut self) -> anyhow::Result<()> {
+        self.statements.clear()?;
+        Ok(())
+    }
+
+    /// Reads one raw row record `(tree, key)` at the current committed `Versioned` snapshot.
+    pub(crate) fn read_versioned_row(
+        &self,
+        tree: u64,
+        key: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+        let generation = storage.current_generation();
+        let snap = generation.db.snapshot().map_err(fail)?;
+        let mut d = Descender::new();
+        let res = generation.db.get(&mut d, &snap, tree, key).map_err(fail);
+        generation.db.close_snapshot(snap);
+        res
+    }
+
+    /// Whether `tree` in `Versioned` uses raw lexicographic byte order (sound conservative check:
+    /// trees without a custom recorded order are raw byte-ordered rowid/integer trees).
+    pub(crate) fn versioned_tree_is_byte_order(&self, tree: u64) -> Option<bool> {
+        let storage = self.conn.versioned_storage()?;
+        let generation = storage.current_generation();
+        Some(!generation.db.has_recorded_order(tree))
+    }
+
+    /// Unconditionally measures `tree`'s logical used bytes and optional split point on `Versioned`.
+    pub(crate) fn versioned_measure_and_split(&self, tree: u64) -> anyhow::Result<GroupMeasure> {
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+        storage.measure_and_split(tree).map_err(fail)
     }
 
     /// Effective private page-cache size in pages for a new reader opened on this database right
@@ -649,14 +866,20 @@ impl Db {
         let path = self.path.clone();
         let fenced = Arc::clone(&self.fenced);
         let log_kept = self.log_kept;
+        let is_versioned = self.conn.versioned_storage().is_some();
         Arc::new(move || {
             // The whole of `held` is captured, so its fields drop in their declared order.
             let held = &held;
             Self::check_fence(&fenced)?;
+            let conn = if is_versioned {
+                connect_versioned(&held.db).map_err(fail)?
+            } else {
+                connect(&held.db).map_err(fail)?
+            };
             let r = Self {
                 io: held.io.clone(),
                 db: held.db.clone(),
-                conn: connect(&held.db).map_err(fail)?,
+                conn,
                 path: path.clone(),
                 statements: cache::Cache::default(),
                 owner: held.owner.clone(),
@@ -664,9 +887,12 @@ impl Db {
                 log_kept,
                 backup: None,
                 lock: None,
+                in_read_only_snap: false,
             };
-            let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
-            r.keep_pages(keep)?;
+            if !is_versioned {
+                let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
+                r.keep_pages(keep)?;
+            }
             Ok(r)
         })
     }
@@ -692,6 +918,19 @@ impl Db {
     /// across restarts (within [`Db::keep_log`]), so once it has been as long as it gets, a flush
     /// writes no metadata.
     pub fn flusher(&self) -> Flush {
+        if let Some(storage) = self.conn.versioned_storage() {
+            let held = EngineHandles {
+                io: self.io.clone(),
+                db: self.db.clone(),
+                owner: self.owner.clone(),
+            };
+            return Box::new(move || {
+                let _held = &held;
+                storage
+                    .sync_through(storage.latest_published())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            });
+        }
         let held = EngineHandles {
             io: self.io.clone(),
             db: self.db.clone(),
@@ -732,6 +971,22 @@ impl Db {
     /// flushed again for it.
     pub fn checkpoint(&mut self) -> anyhow::Result<Checkpointed> {
         self.ensure_unfenced()?;
+        if let Some(storage) = self.conn.versioned_storage() {
+            let before = self.log_frames_in_use().unwrap_or(0);
+            match storage.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            }) {
+                Ok(()) => {
+                    let after = self.log_frames_in_use().unwrap_or(0);
+                    return Ok(Checkpointed {
+                        log: before,
+                        left: after,
+                    });
+                }
+                Err(LimboError::Busy) => return Ok(Checkpointed::default()),
+                Err(e) => return Err(fail(e)),
+            }
+        }
         match self.conn.checkpoint(CheckpointMode::Passive {
             upper_bound_inclusive: self.db.wal_durable_frame(),
         }) {
@@ -779,6 +1034,16 @@ impl Db {
     /// another thread. What the segment it closes still holds uncopied, the next pass copies
     /// ([`Db::checkpoint`]): the closing segment first (decision 45).
     pub(crate) fn switch_log(&mut self) -> anyhow::Result<bool> {
+        if let Some(storage) = self.conn.versioned_storage() {
+            self.ensure_unfenced()?;
+            match storage.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            }) {
+                Ok(()) => return Ok(true),
+                Err(LimboError::Busy) => return Ok(false),
+                Err(e) => return Err(fail(e)),
+            }
+        }
         self.start_log_again(false)
     }
 
@@ -1058,6 +1323,14 @@ impl Db {
     /// that view on the segment it closed until the connection's next transaction, so a replica
     /// past its room would refuse every submit after the restart that brought it back within.
     pub(crate) fn log_frames_in_use(&self) -> anyhow::Result<u64> {
+        if let Some(storage) = self.conn.versioned_storage() {
+            let bytes: u64 = storage
+                .inspect_redo_segments()
+                .map_err(fail)?
+                .into_iter()
+                .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len));
+            return Ok(bytes.div_ceil(PAGE_BYTES));
+        }
         Ok(self.db.wal_backfill().0)
     }
 
@@ -1759,6 +2032,119 @@ impl Db {
         done
     }
 
+    /// Captures a speculative `Versioned` transaction layered on optional frozen `parent` overlay
+    /// without publishing to live storage, running the engine's non-publishing commit-verdict
+    /// checks before freezing the [`ResolvedCommit`].
+    pub(crate) fn prepare_speculative<R>(
+        &mut self,
+        parent: Option<Arc<VersionedOverlay>>,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
+    ) -> anyhow::Result<(R, ResolvedCommit, Option<crate::xgroup::TxnId>, u32)> {
+        self.ensure_unfenced()?;
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("prepare_speculative requires versioned storage"))?;
+        let orig_schema_cookie = parent.as_ref().map_or_else(
+            || storage.header_metadata().schema_cookie,
+            |ov| ov.effective_header().schema_cookie,
+        );
+        let _shared = self.conn.begin_speculative(parent).map_err(fail)?;
+        self.lock = None;
+        let answer = f(self);
+        let lock = self.lock.take();
+        match answer {
+            Ok(value) => match self.conn.finish_speculative() {
+                Ok(resolved) => {
+                    if !self.conn.get_auto_commit() {
+                        let _ = self.exec("ROLLBACK");
+                    }
+                    if resolved
+                        .header_delta
+                        .is_some_and(|d| (d.mask & amphora_engine::storage::versioned::txn_arena::HeaderDelta::BIT_SCHEMA_COOKIE) != 0)
+                    {
+                        let _ = self.statements.clear();
+                    }
+                    Ok((value, resolved, lock, orig_schema_cookie))
+                }
+                Err(err) => {
+                    if !self.conn.get_auto_commit() {
+                        let _ = self.exec("ROLLBACK");
+                    }
+                    let _ = self.conn.abort_speculative();
+                    let _ = self.statements.clear();
+                    Err(fail(err))
+                }
+            },
+            Err(err) => {
+                if !self.conn.get_auto_commit() {
+                    let _ = self.exec("ROLLBACK");
+                }
+                let _ = self.conn.abort_speculative();
+                let _ = self.statements.clear();
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` on `Versioned` storage (zero
+    /// `publish_gate.write()` calls).
+    pub(crate) fn with_read_only_snap<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_read_only_snap_for_gen(0, 0, f)
+    }
+
+    /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` pinned at `>= min_ts` on generation
+    /// `target_gen`, cleanly succeeding with the active generation's sealed snapshot if an
+    /// `install_snapshot` already superseded `target_gen` with a lower replacement clock.
+    pub(crate) fn with_read_only_snap_for_gen<T, F>(
+        &mut self,
+        target_gen: u64,
+        min_ts: u64,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Self) -> anyhow::Result<T>,
+    {
+        self.ensure_unfenced()?;
+        if self.in_read_only_snap {
+            return f(self);
+        }
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("with_read_only_snap requires versioned storage"))?;
+        let conn = Arc::clone(&self.conn);
+        let mut cell = Some(f);
+        let use_min_ts = min_ts > 0 && storage.storage_gen() <= target_gen;
+        let run_once = |db: &mut Self, pin_ts: Option<u64>, cell: &mut Option<F>| {
+            let previous = db.in_read_only_snap;
+            db.in_read_only_snap = true;
+            let outcome = match pin_ts {
+                Some(ts) => conn.with_read_only_snap_at(ts, |_| match cell.take() {
+                    Some(closure) => Ok(closure(db)),
+                    None => Ok(Err(anyhow::anyhow!("read-only snap closure already ran"))),
+                }),
+                None => conn.with_read_only_snap(|_| match cell.take() {
+                    Some(closure) => Ok(closure(db)),
+                    None => Ok(Err(anyhow::anyhow!("read-only snap closure already ran"))),
+                }),
+            };
+            db.in_read_only_snap = previous;
+            outcome
+        };
+        let first = run_once(self, use_min_ts.then_some(min_ts), &mut cell);
+        match first {
+            Ok(inner) => inner,
+            Err(_) if use_min_ts && cell.is_some() && storage.storage_gen() > target_gen => {
+                run_once(self, None, &mut cell).map_err(fail)?
+            }
+            Err(err) => Err(fail(err)),
+        }
+    }
+
     /// `f` in one read transaction (`BEGIN`, deferred), its statements on one snapshot of what was
     /// committed when it began, with every statement that writes refused (the engine's
     /// `query_only`) and the transaction ended by a rollback, so nothing it did stays: a query
@@ -1767,6 +2153,12 @@ impl Db {
         &mut self,
         f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        if self.in_read_only_snap {
+            return self.query_only(f);
+        }
+        if self.conn.versioned_storage().is_some() {
+            return self.with_read_only_snap(|db| db.query_only(f));
+        }
         self.conn.set_query_only(true);
         let done = self.query("BEGIN", [], |_| Ok(true)).and_then(|()| f(self));
         let ended = if self.conn.get_auto_commit() {
@@ -3555,6 +3947,7 @@ mod tests {
                 log_kept: log_kept(),
                 backup: None,
                 lock: None,
+                in_read_only_snap: false,
             };
             d.db.keep_wal_writes(
                 d.kept_log_bytes(),

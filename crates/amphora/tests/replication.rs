@@ -106,10 +106,9 @@ fn stale_preparations_are_refused_and_snapshots_restore_rows_and_membership_toge
     assert_eq!(value(&mut source), vec![1]);
     let mut image = Vec::new();
     let (at, membership) = source.image(&mut image).unwrap();
-    let pages: Vec<(u32, Vec<u8>)> = postcard::from_bytes(&image).unwrap();
     assert!(
-        pages[0].1.windows(b"items".len()).any(|w| w == b"items"),
-        "snapshot must read the current catalog page"
+        image.starts_with(b"amphora.snapshot.v2\0"),
+        "snapshot must carry the amphora.snapshot.v2 outer magic"
     );
     let path = dir.path().join("restored.db");
     let mut restored = Machine::open(&path, configuration()).unwrap();

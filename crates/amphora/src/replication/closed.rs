@@ -8,15 +8,243 @@
 
 use crate::db::Db;
 use amphora_api::{self as api, Refusal};
+use amphora_engine::Value;
+use serde::{Deserialize, Serialize};
 
-/// A stamped entry's prefix: a log entry kind of its own, as the class entry's and the seed's. No
-/// valid unprefixed resolved transaction starts with it: read as postcard it would hold 112 pages
-/// whose first is 111 bytes long, and every page is 4096 (`replication::validate_pages`).
+/// A stamped entry's prefix: a log entry kind of its own, as the class entry's and the seed's.
 const PREFIX: &[u8] = b"amphora.time.v1\0";
 /// What a stamp adds to an entry: its prefix and the proposer's time, a `u64` of microseconds
 /// since the Unix epoch in eight little-endian bytes (a format width).
 pub(crate) const STAMP_BYTES: usize = PREFIX.len().saturating_add(8);
-const TABLE: &str = "CREATE TABLE IF NOT EXISTS __amphora_closed (id INTEGER PRIMARY KEY CHECK(id = 1), micros INTEGER NOT NULL)";
+pub(crate) const TABLE: &str = "CREATE TABLE IF NOT EXISTS __amphora_closed (id INTEGER PRIMARY KEY CHECK(id = 1), micros INTEGER NOT NULL)";
+
+/// Outer magic tag for strictly-monotonic quorum-committed PITR second closures
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+pub const PITR_V2_MAGIC: &[u8] = b"amphora.pitr.v2\0";
+/// Maximum encoded size of a `PitrClose` entry: magic + 2 `u64` varints + `Option<u64>` tag & varint.
+const PITR_ENTRY_MAX: usize = PITR_V2_MAGIC
+    .len()
+    .saturating_add(10)
+    .saturating_add(10)
+    .saturating_add(1)
+    .saturating_add(10);
+
+const PITR_HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS __amphora_pitr (closed_sec INTEGER PRIMARY KEY, up_to_index INTEGER NOT NULL, unknown_from INTEGER)";
+const PITR_STATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS __amphora_pitr_state (id INTEGER PRIMARY KEY CHECK(id = 1), closed_index INTEGER NOT NULL, closed_sec INTEGER, observed_causal_sec INTEGER NOT NULL, last_data_index INTEGER NOT NULL)";
+
+/// Strictly-monotonic quorum-committed Raft entry closing PITR second `closed_sec` at exact
+/// already-committed Raft prefix `up_to_index` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PitrClose {
+    pub up_to_index: u64,
+    pub closed_sec: u64,
+    pub unknown_from: Option<u64>,
+}
+
+/// Result of resolving a target PITR cut second `T` against committed [`PitrClose`] history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PitrCut {
+    /// Target second is cleanly closed: replay strictly through `raft_index <= up_to_index`.
+    Exact { up_to_index: u64, closed_sec: u64 },
+    /// Target second falls inside a crash-gap ambiguity range (`unknown_from <= T`).
+    Inexact { unknown_from: u64, closed_sec: u64 },
+    /// Target second is not yet finalized by any quorum-committed [`PitrClose`].
+    Unclosed,
+}
+
+/// Durable replicated PITR progress state persisted in `__amphora_pitr_state` across restarts,
+/// failovers, and snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PitrState {
+    pub(crate) closed_index: u64,
+    pub(crate) closed_sec: Option<u64>,
+    pub(crate) observed_causal_sec: u64,
+    pub(crate) last_data_index: u64,
+}
+
+/// Exact PITR restore rule (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5):
+/// 1. Find the earliest committed [`PitrClose`] `M` with `M.closed_sec >= target_sec`.
+/// 2. If none exists, `target_sec` is not yet final (`PitrCut::Unclosed`).
+/// 3. If `M.unknown_from.is_some_and(|u| u <= target_sec)`, refuse as `PitrCut::Inexact`.
+/// 4. Otherwise replay strictly through `M.up_to_index`.
+#[must_use]
+pub fn resolve_pitr_cut(history: &[PitrClose], target_sec: u64) -> PitrCut {
+    let Some(mark) = history
+        .iter()
+        .filter(|m| m.closed_sec >= target_sec)
+        .min_by_key(|m| m.closed_sec)
+    else {
+        return PitrCut::Unclosed;
+    };
+    if let Some(unknown_from) = mark.unknown_from
+        && unknown_from <= target_sec
+    {
+        return PitrCut::Inexact {
+            unknown_from,
+            closed_sec: mark.closed_sec,
+        };
+    }
+    PitrCut::Exact {
+        up_to_index: mark.up_to_index,
+        closed_sec: mark.closed_sec,
+    }
+}
+
+/// Encodes a [`PitrClose`] entry prefixed with [`PITR_V2_MAGIC`].
+pub(crate) fn pitr_entry(close: PitrClose) -> Result<Vec<u8>, Refusal> {
+    let mut bytes = PITR_V2_MAGIC.to_vec();
+    let payload = postcard::to_allocvec(&close).map_err(|e| Refusal::Unavailable(e.to_string()))?;
+    bytes.extend_from_slice(&payload);
+    api::bound("pitr close entry", bytes.len(), PITR_ENTRY_MAX)?;
+    Ok(bytes)
+}
+
+/// Whether a log entry body (past its closed-time stamp) is a `.v2` PITR close entry.
+#[must_use]
+pub(crate) fn is_pitr(data: &[u8]) -> bool {
+    data.starts_with(PITR_V2_MAGIC)
+}
+
+/// Decodes and validates a [`PitrClose`] entry body, rejecting trailing garbage or oversized bytes.
+pub(crate) fn pitr_decode(data: &[u8]) -> Result<PitrClose, Refusal> {
+    api::bound("pitr close entry", data.len(), PITR_ENTRY_MAX)?;
+    let payload = data
+        .strip_prefix(PITR_V2_MAGIC)
+        .ok_or_else(|| api::invalid("pitr close entry", "missing amphora.pitr.v2 magic"))?;
+    let (close, rest) = postcard::take_from_bytes::<PitrClose>(payload)
+        .map_err(|e| api::invalid("pitr close entry", &e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(api::invalid(
+            "pitr close entry",
+            "trailing bytes after PitrClose payload",
+        ));
+    }
+    if let Some(u) = close.unknown_from
+        && u > close.closed_sec
+    {
+        return Err(api::invalid(
+            "pitr close entry",
+            "unknown_from exceeds closed_sec",
+        ));
+    }
+    Ok(close)
+}
+
+/// Creates `__amphora_closed`, `__amphora_pitr`, and `__amphora_pitr_state` with zero rows so
+/// subsequent ordinary applies mutate only pre-existing bookkeeping trees without DDL.
+pub(crate) fn init_tables(db: &Db) -> anyhow::Result<()> {
+    db.exec(TABLE)?;
+    db.exec(PITR_HISTORY_TABLE)?;
+    db.exec(PITR_STATE_TABLE)?;
+    Ok(())
+}
+
+fn table_exists(db: &Db, name: &'static str) -> anyhow::Result<bool> {
+    let mut present = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        [Value::from_text(name.to_string())],
+        |_| {
+            present = true;
+            Ok(false)
+        },
+    )?;
+    Ok(present)
+}
+
+pub(crate) fn pitr_load_state(db: &Db) -> anyhow::Result<PitrState> {
+    if !table_exists(db, "__amphora_pitr_state")? {
+        return Ok(PitrState::default());
+    }
+    let mut state = PitrState::default();
+    db.query(
+        "SELECT closed_index, closed_sec, observed_causal_sec, last_data_index FROM __amphora_pitr_state WHERE id = 1",
+        [],
+        |row| {
+            let closed_index = u64::try_from(row.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+            let closed_sec = match row.get_value(1) {
+                Value::Null => None,
+                _ => Some(u64::try_from(
+                    row.get::<i64>(1).map_err(|e| anyhow::anyhow!("{e}"))?,
+                )?),
+            };
+            let observed_causal_sec =
+                u64::try_from(row.get::<i64>(2).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+            let last_data_index =
+                u64::try_from(row.get::<i64>(3).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+            state = PitrState {
+                closed_index,
+                closed_sec,
+                observed_causal_sec,
+                last_data_index,
+            };
+            Ok(false)
+        },
+    )?;
+    Ok(state)
+}
+
+pub(crate) fn pitr_load_history(db: &Db) -> anyhow::Result<Vec<PitrClose>> {
+    if !table_exists(db, "__amphora_pitr")? {
+        return Ok(Vec::new());
+    }
+    let mut history = Vec::new();
+    db.query(
+        "SELECT closed_sec, up_to_index, unknown_from FROM __amphora_pitr ORDER BY closed_sec ASC",
+        [],
+        |row| {
+            let closed_sec = u64::try_from(row.get::<i64>(0).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+            let up_to_index =
+                u64::try_from(row.get::<i64>(1).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+            let unknown_from = match row.get_value(2) {
+                Value::Null => None,
+                _ => Some(u64::try_from(
+                    row.get::<i64>(2).map_err(|e| anyhow::anyhow!("{e}"))?,
+                )?),
+            };
+            history.push(PitrClose {
+                up_to_index,
+                closed_sec,
+                unknown_from,
+            });
+            Ok(true)
+        },
+    )?;
+    Ok(history)
+}
+
+pub(crate) fn pitr_save_state(db: &Db, state: PitrState) -> anyhow::Result<()> {
+    let closed_sec = match state.closed_sec {
+        Some(sec) => Value::from_i64(i64::try_from(sec)?),
+        None => Value::Null,
+    };
+    db.query(
+        "INSERT INTO __amphora_pitr_state(id, closed_index, closed_sec, observed_causal_sec, last_data_index) VALUES (1, ?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET closed_index = excluded.closed_index, closed_sec = excluded.closed_sec, observed_causal_sec = excluded.observed_causal_sec, last_data_index = excluded.last_data_index",
+        [
+            Value::from_i64(i64::try_from(state.closed_index)?),
+            closed_sec,
+            Value::from_i64(i64::try_from(state.observed_causal_sec)?),
+            Value::from_i64(i64::try_from(state.last_data_index)?),
+        ],
+        |_| Ok(true),
+    )
+}
+
+pub(crate) fn pitr_insert_close(db: &Db, close: PitrClose) -> anyhow::Result<()> {
+    let unknown_from = match close.unknown_from {
+        Some(u) => Value::from_i64(i64::try_from(u)?),
+        None => Value::Null,
+    };
+    db.query(
+        "INSERT OR IGNORE INTO __amphora_pitr(closed_sec, up_to_index, unknown_from) VALUES (?1, ?2, ?3)",
+        [
+            Value::from_i64(i64::try_from(close.closed_sec)?),
+            Value::from_i64(i64::try_from(close.up_to_index)?),
+            unknown_from,
+        ],
+        |_| Ok(true),
+    )
+}
 
 /// `data` stamped with `micros`, its proposer's clock.
 pub(crate) fn stamp(micros: u64, data: &[u8]) -> Vec<u8> {
@@ -110,7 +338,7 @@ pub(crate) fn record(db: &mut Db, before: Option<u64>, time: Option<u64>) -> any
     if before == Some(time) {
         return Ok(());
     }
-    if before.is_none() {
+    if before.is_none() && !table_exists(db, "__amphora_closed")? {
         db.exec(TABLE)?;
     }
     db.query(
