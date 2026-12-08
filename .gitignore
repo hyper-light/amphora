@@ -22,3 +22,5 @@ target
 
 # Python bytecode (scripts/)
 __pycache__/
+:memory:*
+62*
