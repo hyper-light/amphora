@@ -7371,9 +7371,11 @@ impl Clock {
     /// here and `forget` guarantees no end is missed.
     pub fn wait_for(&self, waiter: Option<u64>, holder: u64, wake: &Waker) -> Result<bool> {
         let mut waits = self.waits.lock();
-        // Counted with SeqCst before reading holder's status; holder's end finalizes its status
-        // and executes fence(SeqCst) before loading `waiting`, so no end can slip between.
+        // Counted with SeqCst + SeqCst fence before reading holder's Acquire status; holder's end
+        // finalizes its status and executes fence(SeqCst) before loading `waiting`, making the
+        // Dekker handshake symmetric with `when_unwritten` under the C++20/Loom memory model.
         self.waiting.fetch_add(1, Ordering::SeqCst);
+        atomic::fence(Ordering::SeqCst);
         let held = || self.waiting.fetch_sub(1, Ordering::SeqCst);
         if !self.is_txn_open(holder) {
             held();

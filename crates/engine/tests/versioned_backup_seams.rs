@@ -2927,7 +2927,9 @@ fn s1c_perf_fix_reopen_causal_parallel_commit_sec_and_dekker_wakeups() {
     }
 
     // Phase 3: stress Clock::forget_with single-SeqCst-fence Dekker wakeups for BOTH
-    // `when_unwritten` (`writing_idle_waiters`) and `wait_for` (`waiting`) simultaneously.
+    // `when_unwritten` (`writing_idle_waiters`) and `wait_for` (`waiting`) across commit
+    // (`had_trees == true`), abort (`had_trees == true`), and empty commit (`had_trees == false`),
+    // with non-vacuity counters proving real waits & wakeups occurred on every path.
     struct NotifyWaker(Arc<(Mutex<bool>, Condvar)>);
     impl std::task::Wake for NotifyWaker {
         fn wake(self: Arc<Self>) {
@@ -2941,7 +2943,17 @@ fn s1c_perf_fix_reopen_causal_parallel_commit_sec_and_dekker_wakeups() {
         amphora_engine::storage::versioned::version::Versioned::new(128, 1, |_| cmp()).unwrap(),
     );
     let tree = v.tree(0).unwrap();
+    let woken_unwritten = Arc::new(AtomicUsize::new(0));
+    let woken_waitfor_commit = Arc::new(AtomicUsize::new(0));
+    let woken_waitfor_abort = Arc::new(AtomicUsize::new(0));
+    let woken_waitfor_notrees = Arc::new(AtomicUsize::new(0));
+
+    // Sub-case A & B: `had_trees == true` with alternating commit / abort; even iterations sync
+    // waiters before ending the writer (deterministic non-vacuity) and odd iterations race via
+    // Barrier (Dekker race window).
     for iter in 0..64u64 {
+        let do_abort = iter % 3 == 1;
+        let sync_first = iter % 2 == 0;
         let mut d = Descender::new();
         let mut tx = v.clock.begin().unwrap();
         let tx_id = tx.id;
@@ -2951,41 +2963,267 @@ fn s1c_perf_fix_reopen_causal_parallel_commit_sec_and_dekker_wakeups() {
 
         let v_unwritten = Arc::clone(&v);
         let v_waitfor = Arc::clone(&v);
-        let start = Arc::new(Barrier::new(3));
-        let s1 = Arc::clone(&start);
-        let s2 = Arc::clone(&start);
+        let wu_cnt = Arc::clone(&woken_unwritten);
+        let wf_cnt = if do_abort {
+            Arc::clone(&woken_waitfor_abort)
+        } else {
+            Arc::clone(&woken_waitfor_commit)
+        };
+        let gate = Arc::new(Barrier::new(3));
+        let g1 = Arc::clone(&gate);
+        let g2 = Arc::clone(&gate);
 
         let h_unwritten = std::thread::spawn(move || {
-            s1.wait();
-            if let Some(unwritten) = v_unwritten
+            if !sync_first {
+                g1.wait();
+            }
+            let maybe = v_unwritten
                 .clock
                 .when_unwritten(0, std::thread::current().id())
-                .unwrap()
-            {
+                .unwrap();
+            if sync_first {
+                g1.wait();
+            }
+            if let Some(unwritten) = maybe {
                 unwritten
                     .told
                     .recv_timeout(std::time::Duration::from_secs(5))
-                    .expect("when_unwritten must wake on writer commit");
+                    .expect("when_unwritten must wake on writer commit/abort");
+                wu_cnt.fetch_add(1, Ordering::Relaxed);
             }
         });
         let h_waitfor = std::thread::spawn(move || {
             let state = Arc::new((Mutex::new(false), Condvar::new()));
             let waker = std::task::Waker::from(Arc::new(NotifyWaker(Arc::clone(&state))));
-            s2.wait();
-            if v_waitfor.clock.wait_for(None, tx_id, &waker).unwrap() {
+            if !sync_first {
+                g2.wait();
+            }
+            let registered = v_waitfor.clock.wait_for(None, tx_id, &waker).unwrap();
+            if sync_first {
+                g2.wait();
+            }
+            if registered {
                 let mut guard = state.0.lock().unwrap();
                 let res = state
                     .1
                     .wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done)
                     .unwrap();
                 guard = res.0;
-                assert!(*guard, "wait_for waker must fire on writer commit");
+                assert!(*guard, "wait_for waker must fire on writer commit/abort");
+                wf_cnt.fetch_add(1, Ordering::Relaxed);
             }
         });
 
-        start.wait();
-        v.commit(tx, &mut d).unwrap();
+        gate.wait();
+        if do_abort {
+            v.abort(tx, &mut d).unwrap();
+        } else {
+            v.commit(tx, &mut d).unwrap();
+        }
         h_unwritten.join().unwrap();
         h_waitfor.join().unwrap();
     }
+
+    // Sub-case C: `had_trees == false` commit must still execute the Dekker fence and wake `wait_for`.
+    for iter in 0..32u64 {
+        let sync_first = iter % 2 == 0;
+        let mut d = Descender::new();
+        let tx = v.clock.begin().unwrap();
+        let tx_id = tx.id;
+        let v_waitfor = Arc::clone(&v);
+        let wf_cnt = Arc::clone(&woken_waitfor_notrees);
+        let gate = Arc::new(Barrier::new(2));
+        let g1 = Arc::clone(&gate);
+
+        let h_waitfor = std::thread::spawn(move || {
+            let state = Arc::new((Mutex::new(false), Condvar::new()));
+            let waker = std::task::Waker::from(Arc::new(NotifyWaker(Arc::clone(&state))));
+            if !sync_first {
+                g1.wait();
+            }
+            let registered = v_waitfor.clock.wait_for(None, tx_id, &waker).unwrap();
+            if sync_first {
+                g1.wait();
+            }
+            if registered {
+                let mut guard = state.0.lock().unwrap();
+                let res = state
+                    .1
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done)
+                    .unwrap();
+                guard = res.0;
+                assert!(
+                    *guard,
+                    "wait_for waker must fire when had_trees == false transaction commits"
+                );
+                wf_cnt.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        gate.wait();
+        v.commit(tx, &mut d).unwrap();
+        h_waitfor.join().unwrap();
+    }
+
+    assert!(
+        woken_unwritten.load(Ordering::Relaxed) >= 32,
+        "expected >= 32 real when_unwritten wakeups, got {}",
+        woken_unwritten.load(Ordering::Relaxed)
+    );
+    assert!(
+        woken_waitfor_commit.load(Ordering::Relaxed) >= 20,
+        "expected >= 20 real wait_for commit wakeups, got {}",
+        woken_waitfor_commit.load(Ordering::Relaxed)
+    );
+    assert!(
+        woken_waitfor_abort.load(Ordering::Relaxed) >= 10,
+        "expected >= 10 real wait_for abort wakeups, got {}",
+        woken_waitfor_abort.load(Ordering::Relaxed)
+    );
+    assert!(
+        woken_waitfor_notrees.load(Ordering::Relaxed) >= 16,
+        "expected >= 16 real had_trees==false wait_for wakeups, got {}",
+        woken_waitfor_notrees.load(Ordering::Relaxed)
+    );
+}
+
+/// Regression test for `REV-S1C-PERF-FIX` P1 (`AC-T1.12.4`):
+/// Do: arm `parallel_epoch_sec` with a deferred parallel commit inside the final sub-millisecond
+/// guardband before a real wall-clock second boundary `T -> T + 1`, execute 32 deferred parallel
+/// commits strictly after `SystemTime::now() >= T + 1`, then run real PITR recovery to
+/// `RecoveryCut::CommitSec(T)`.
+/// Expect: 0 post-rollover commits receive a stale `commit_sec < wall_sec_before`, and PITR
+/// recovery through `T` contains only the pre-cut row (0 leaked post-cut rows) across 3 rounds.
+#[test]
+fn s1c_perf_fix_wall_rollover_never_stamps_stale_commit_sec_or_leaks_pitr() {
+    fn unix_now_sec_subsec() -> (u64, u64) {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or((0, 0), |d| (d.as_secs(), u64::from(d.subsec_nanos())))
+    }
+
+    let mut completed_rounds = 0usize;
+    for round in 0..12usize {
+        if completed_rounds == 3 {
+            break;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(format!("pitr_rollover_{round}.db"));
+        let db_str = db_path.to_str().unwrap();
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+
+        let cut_sec: u64;
+        let mut post_records: Vec<(i64, u64)> = Vec::new();
+
+        {
+            let db = Database::open(
+                Arc::clone(&io),
+                db_str,
+                OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+            )
+            .unwrap();
+            let setup = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            exec_sql(&setup, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+            let storage = setup.versioned_storage().unwrap();
+            let _pin = storage.pin_redo_floor(1);
+
+            let def = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            def.set_versioned_deferred_sync(true);
+            let mut ins = def.prepare("INSERT INTO kv VALUES (?1, 'p')").unwrap();
+
+            let ddl_sec = storage.latest_commit_sec();
+            let target_sec = loop {
+                let (s, ns) = unix_now_sec_subsec();
+                if s > ddl_sec && (999_500_000..999_900_000).contains(&ns) {
+                    break s;
+                }
+                if ns < 985_000_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+
+            ins.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(1))
+                .unwrap();
+            ins.run_ignore_rows().unwrap();
+            ins.reset().unwrap();
+            if storage.latest_commit_sec() != target_sec {
+                // Warm insert itself crossed the wall-second boundary; retry cleanly in next round.
+                continue;
+            }
+            cut_sec = target_sec;
+
+            loop {
+                let (s, ns) = unix_now_sec_subsec();
+                if s > cut_sec {
+                    for id in 2i64..=33 {
+                        let (ws, _) = unix_now_sec_subsec();
+                        ins.bind_at(std::num::NonZero::new(1).unwrap(), Value::from_i64(id))
+                            .unwrap();
+                        ins.run_ignore_rows().unwrap();
+                        ins.reset().unwrap();
+                        post_records.push((id, ws));
+                    }
+                    break;
+                }
+                if ns < 985_000_000 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+
+            storage.sync_through(storage.newest()).unwrap();
+            let recs = storage.read_committed_redo_records(0, None).unwrap();
+            let tail_start = recs.len().saturating_sub(post_records.len());
+            for (rec, &(id, ws)) in recs[tail_start..].iter().zip(post_records.iter()) {
+                let stamped = rec.meta.commit_sec.expect("commit_sec must be stamped");
+                assert!(
+                    stamped >= ws,
+                    "round {round} id={id} ts={} stamped stale commit_sec={stamped} < wall_before={ws}",
+                    rec.record.ts
+                );
+            }
+        }
+
+        let cut_storage = Storage::open_recovering_through(
+            db_str,
+            false,
+            None,
+            None,
+            RecoveryCut::CommitSec(cut_sec),
+            None,
+        )
+        .unwrap();
+        drop(cut_storage);
+
+        let rdb = Database::open(
+            io,
+            db_str,
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap();
+        let rconn = rdb
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let rows = exec_sql(&rconn, "SELECT id FROM kv ORDER BY id").unwrap();
+        let ids: Vec<i64> = rows
+            .into_iter()
+            .filter_map(|r| match r.first() {
+                Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![1],
+            "round {round}: PITR RecoveryCut::CommitSec({cut_sec}) leaked post-cut rows: {ids:?}"
+        );
+        completed_rounds += 1;
+    }
+    assert_eq!(
+        completed_rounds, 3,
+        "must complete 3 real wall-second rollover PITR verification rounds"
+    );
 }

@@ -3146,9 +3146,13 @@ pub(crate) enum ParallelCommitSec {
 /// standalone `commit_sec` wall clock hook.
 struct CommitSecClock(Arc<dyn Fn() -> u64 + Send + Sync>);
 
-/// SI nanoseconds per second (`10^9 ns/s`), used to derive the coarse monotonic deadline
-/// for the end of the current Unix second with zero arbitrary constants.
+/// SI nanoseconds per second (`10^9 ns/s`).
 const NS_PER_SEC: u64 = 1_000_000_000;
+
+/// RFC 5905 §7.2 / POSIX `adjtimex` maximum kernel NTP frequency slew (`500 ppm = 1 / 2000`),
+/// added to the guardband when projecting a wall-second boundary from a raw unadjusted monotonic
+/// clock (`tracks_wall_clock == false`).
+const NTP_MAX_SLEW_DENOM: u64 = 2_000;
 
 /// Hot read-mostly parallel `commit_sec` state packed into a single 128-byte cache line
 /// (`CachePadded`) so concurrent `publish_gate.read()` committers touch one Shared L1 line
@@ -3160,9 +3164,9 @@ struct ParallelCommitSecState {
     has_custom_clock: AtomicBool,
     /// Monotonic epoch second stamped by lock-free `publish_gate.read()` parallel commits.
     epoch_sec: AtomicU64,
-    /// Coarse monotonic nanosecond deadline (`io_ring::approx_monotonic_ns`) at which
-    /// `epoch_sec` must be refreshed under `publish_gate.write()` (`0` when disarmed or
-    /// when no coarse monotonic clock is available).
+    /// Guardbanded coarse-clock deadline (`io_ring::coarse_clock::now_ns`) strictly before the
+    /// next wall-second boundary (`0` when inside the end-of-second guardband, disarmed, or when
+    /// no coarse clock with a verified OS tick resolution is available).
     deadline_approx_ns: AtomicU64,
 }
 
@@ -3190,26 +3194,54 @@ fn system_unix_sec() -> u64 {
 }
 
 #[inline]
-fn compute_epoch_deadline_approx_ns(approx_now: u64, subsec_ns: u64) -> u64 {
-    if approx_now == 0 {
+fn compute_epoch_deadline_ns(
+    basis: super::io_ring::coarse_clock::CoarseDeadlineBasis,
+    wall_sec: u64,
+    subsec_ns: u64,
+) -> u64 {
+    if basis.coarse_now_ns == 0 || basis.lag_bound_ns == 0 {
         return 0;
     }
-    let remaining_ns = NS_PER_SEC.saturating_sub(subsec_ns).max(1);
-    approx_now.checked_add(remaining_ns).unwrap_or(0)
+    let remaining_ns = NS_PER_SEC.saturating_sub(subsec_ns);
+    let guardband_ns = if basis.tracks_wall_clock {
+        basis.lag_bound_ns
+    } else {
+        basis
+            .lag_bound_ns
+            .saturating_add(remaining_ns.div_ceil(NTP_MAX_SLEW_DENOM))
+    };
+    if remaining_ns <= guardband_ns {
+        return 0;
+    }
+    if basis.tracks_wall_clock {
+        let Some(next_sec_ns) = wall_sec
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(NS_PER_SEC))
+        else {
+            return 0;
+        };
+        let deadline = next_sec_ns.saturating_sub(guardband_ns);
+        if basis.coarse_now_ns >= deadline {
+            0
+        } else {
+            deadline
+        }
+    } else {
+        let safe_remaining = remaining_ns.saturating_sub(guardband_ns);
+        basis.coarse_now_ns.checked_add(safe_remaining).unwrap_or(0)
+    }
 }
 
-/// Samples the system wall clock together with a conservative coarse monotonic deadline
-/// for the end of the observed Unix second. Reading `approx_monotonic_ns()` strictly
-/// before `SystemTime::now()` ensures any OS preemption between the two calls can only
-/// pull the deadline earlier, never past the wall-second boundary.
+/// Samples the system wall clock together with a guardbanded coarse-clock deadline strictly
+/// before the next wall-second boundary. Reading the coarse clock before `SystemTime::now()`
+/// ensures any OS preemption between the two calls can only shrink `remaining_ns` and pull a
+/// monotonic deadline earlier, never past the wall-second rollover.
 #[inline]
 fn sample_wall_sec_and_deadline() -> (u64, u64) {
-    let approx_before = super::io_ring::approx_monotonic_ns();
+    let basis = super::io_ring::coarse_clock::sample_deadline_basis();
     let (sec, subsec_ns) = system_unix_sec_and_subsec_ns();
-    (
-        sec,
-        compute_epoch_deadline_approx_ns(approx_before, subsec_ns),
-    )
+    let deadline = basis.map_or(0, |b| compute_epoch_deadline_ns(b, sec, subsec_ns));
+    (sec, deadline)
 }
 
 /// Linearizable, zero-idle-RSS RAII handle pinning the minimum redo commit timestamp (and, when
@@ -3977,7 +4009,9 @@ impl Redo {
     /// Evaluates the exact parallel `commit_sec` action under caller-held `publish_gate.read()`,
     /// guaranteeing `FusedParallelCommit` never stamps `Some(0)` or a stale `epoch_sec` across a
     /// wall-clock second boundary without invoking `SystemTime::now()` / `mach_absolute_time` on
-    /// the steady-state parallel hot path.
+    /// the steady-state parallel hot path. Inside the end-of-second guardband (or when disarmed),
+    /// falls back to exact `system_unix_sec()` under `publish_gate.read()` so parallel throughput
+    /// continues without premature exclusive contention until the exact rollover instant.
     #[inline]
     pub(crate) fn parallel_commit_sec_locked(&self) -> ParallelCommitSec {
         if !self.commit_sec.enabled.load(Ordering::Acquire) {
@@ -3991,16 +4025,13 @@ impl Redo {
             return ParallelCommitSec::NeedExclusive;
         }
         let deadline = self.commit_sec.deadline_approx_ns.load(Ordering::Acquire);
-        let now = super::io_ring::approx_monotonic_ns();
-        if deadline != 0 && now != 0 {
-            if now >= deadline {
-                ParallelCommitSec::NeedExclusive
-            } else {
-                ParallelCommitSec::Stamp(epoch_sec)
+        if deadline != 0 {
+            let now = super::io_ring::coarse_clock::now_ns();
+            if now != 0 && now < deadline {
+                return ParallelCommitSec::Stamp(epoch_sec);
             }
-        } else if now != 0 {
-            ParallelCommitSec::NeedExclusive
-        } else if system_unix_sec() > epoch_sec {
+        }
+        if system_unix_sec() > epoch_sec {
             ParallelCommitSec::NeedExclusive
         } else {
             ParallelCommitSec::Stamp(epoch_sec)
@@ -4064,21 +4095,18 @@ impl Redo {
     /// Refreshes `parallel_epoch_sec` from the system wall clock under caller-held
     /// `publish_gate.write()` (called once per `EpochSeal` flush, never per commit; skips custom
     /// test clock hooks and leaves `causal_floor_sec` / `committed_commit_sec` untouched).
+    /// Always samples exact wall time so NTP forward steps and suspend/resume are observed
+    /// immediately on flush.
     pub(crate) fn refresh_parallel_epoch_sec_wall_exclusive(&self) {
         if !self.commit_sec.enabled.load(Ordering::Acquire)
             || self.commit_sec.has_custom_clock.load(Ordering::Acquire)
         {
             return;
         }
-        let prev_epoch = self.commit_sec.epoch_sec.load(Ordering::Acquire);
-        let prev_deadline = self.commit_sec.deadline_approx_ns.load(Ordering::Acquire);
-        let approx_now = super::io_ring::approx_monotonic_ns();
-        if prev_epoch > 0 && prev_deadline != 0 && approx_now != 0 && approx_now < prev_deadline {
-            return;
-        }
         let (wall_sec, next_deadline) = sample_wall_sec_and_deadline();
         let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
         let prev_committed = self.committed_commit_sec.load(Ordering::Acquire);
+        let prev_epoch = self.commit_sec.epoch_sec.load(Ordering::Acquire);
         let sec = wall_sec
             .max(prev_causal)
             .max(prev_committed)
@@ -4088,9 +4116,11 @@ impl Redo {
             self.commit_sec.epoch_sec.fetch_max(sec, Ordering::AcqRel);
         }
         let deadline = if sec > 0 { next_deadline } else { 0 };
-        self.commit_sec
-            .deadline_approx_ns
-            .store(deadline, Ordering::Release);
+        if self.commit_sec.deadline_approx_ns.load(Ordering::Acquire) != deadline {
+            self.commit_sec
+                .deadline_approx_ns
+                .store(deadline, Ordering::Release);
+        }
     }
 
     /// Pins the redo log floor at `floor_ts` so [`Redo::cut`] never truncates or deletes any redo
@@ -7599,28 +7629,107 @@ mod tests {
         }
     }
 
-    /// Do: exercise `compute_epoch_deadline_approx_ns`, `parallel_commit_sec_locked`,
+    /// Do: exercise `compute_epoch_deadline_ns`, `parallel_commit_sec_locked`,
     /// `seed_committed_commit_sec`, `observe_causal_sec_exclusive`,
     /// `set_commit_sec_clock_exclusive`, `capture_commit_sec_exclusive`, and
     /// `refresh_parallel_epoch_sec_wall_exclusive` across all transitions (`AC-T1.12.4`).
-    /// Expect: coarse deadline arms on wall capture and future causal raise, forces `NeedExclusive`
-    /// when expired/disarmed/custom-clock, and never pollutes custom clocks with real wall time.
+    /// Expect: guardband prevents arming past rollover (`deadline == 0` inside guardband or when
+    /// OS tick resolution is unknown), expired/disarmed deadlines fall back to exact
+    /// `system_unix_sec()` under `publish_gate.read()` without premature `NeedExclusive` storms,
+    /// stale epochs force `NeedExclusive`, flushes always re-sample wall time without skipping,
+    /// and custom clocks are never polluted with real wall time.
     #[test]
     fn parallel_commit_sec_coarse_deadline_transitions() {
-        // Pure arithmetic + overflow fallback checks.
-        assert_eq!(compute_epoch_deadline_approx_ns(0, 123), 0);
-        assert_eq!(
-            compute_epoch_deadline_approx_ns(10_000, 0),
-            10_000 + NS_PER_SEC
-        );
-        assert_eq!(
-            compute_epoch_deadline_approx_ns(10_000, NS_PER_SEC - 1),
-            10_001
-        );
-        assert_eq!(compute_epoch_deadline_approx_ns(10_000, NS_PER_SEC), 10_001);
-        assert_eq!(compute_epoch_deadline_approx_ns(u64::MAX, 0), 0);
+        use super::super::io_ring::coarse_clock::{self, CoarseDeadlineBasis};
 
-        // Disabled -> enable (epoch == 0) -> capture arms deadline.
+        // Pure guardband arithmetic + fail-closed checks for raw monotonic clocks (macOS).
+        let mono = |coarse_now_ns, lag_bound_ns| CoarseDeadlineBasis {
+            coarse_now_ns,
+            lag_bound_ns,
+            tracks_wall_clock: false,
+        };
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(0, 10_000_000), 1_700_000_000, 123),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(10_000, 0), 1_700_000_000, 0),
+            0
+        );
+        // At subsec=0 with 10ms lag bound: RFC 5905 500 ppm slew adds 500_000 ns -> 10.5ms guard.
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(10_000, 10_000_000), 1_700_000_000, 0),
+            10_000 + NS_PER_SEC - 10_500_000
+        );
+        // Arming inside or at the end-of-second guardband must return 0 (exact check).
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(10_000, 10_000_000), 1_700_000_000, NS_PER_SEC - 1),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(
+                mono(10_000, 10_000_000),
+                1_700_000_000,
+                NS_PER_SEC - 10_000_000
+            ),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(10_000, 10_000_000), 1_700_000_000, NS_PER_SEC),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(mono(u64::MAX, 10_000_000), 1_700_000_000, 0),
+            0
+        );
+
+        // Pure guardband arithmetic + fail-closed checks for coarse wall clocks (Linux/Windows).
+        let wall_sec = 1_700_000_000u64;
+        let wall_ns = wall_sec * NS_PER_SEC;
+        let wall = |coarse_now_ns, lag_bound_ns| CoarseDeadlineBasis {
+            coarse_now_ns,
+            lag_bound_ns,
+            tracks_wall_clock: true,
+        };
+        assert_eq!(
+            compute_epoch_deadline_ns(wall(wall_ns, 4_000_000), wall_sec, 0),
+            (wall_sec + 1) * NS_PER_SEC - 4_000_000
+        );
+        // Inside wall guardband -> 0.
+        assert_eq!(
+            compute_epoch_deadline_ns(wall(wall_ns, 4_000_000), wall_sec, NS_PER_SEC - 4_000_000),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(wall(wall_ns, 4_000_000), wall_sec, NS_PER_SEC - 1),
+            0
+        );
+        // Coarse wall clock already at/past guardbanded deadline -> 0.
+        assert_eq!(
+            compute_epoch_deadline_ns(
+                wall((wall_sec + 1) * NS_PER_SEC - 4_000_000, 4_000_000),
+                wall_sec,
+                0
+            ),
+            0
+        );
+        assert_eq!(
+            compute_epoch_deadline_ns(wall(wall_ns, 4_000_000), u64::MAX, 0),
+            0
+        );
+
+        // Ensure we are well outside the end-of-second guardband before asserting non-zero
+        // armed deadlines on the live system clock (eliminates boundary-timing flakes).
+        let wait_outside_guardband = || loop {
+            let (_, subsec_ns) = system_unix_sec_and_subsec_ns();
+            if subsec_ns < 800_000_000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+        // Disabled -> enable (epoch == 0) -> past epoch forces NeedExclusive -> future epoch
+        // stays parallel via exact fallback when disarmed, and arms deadline on capture/refresh.
         let r1 = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
         assert_eq!(r1.parallel_commit_sec_locked(), ParallelCommitSec::Disabled);
         r1.enable_commit_sec_clock_exclusive();
@@ -7629,30 +7738,56 @@ mod tests {
             ParallelCommitSec::NeedExclusive
         );
         let wall_now = system_unix_sec();
+        let past_sec = wall_now.saturating_sub(5).max(1);
+        r1.seed_committed_commit_sec(past_sec);
+        assert_eq!(
+            r1.parallel_commit_sec_locked(),
+            ParallelCommitSec::NeedExclusive,
+            "stale seeded epoch (< wall_now) must force NeedExclusive"
+        );
+
         let future_sec = wall_now.saturating_add(3_600);
         r1.seed_committed_commit_sec(future_sec);
-        if super::super::io_ring::approx_monotonic_ns() != 0 {
-            assert_eq!(
-                r1.parallel_commit_sec_locked(),
-                ParallelCommitSec::NeedExclusive,
-                "seeded epoch with disarmed deadline must arm once via NeedExclusive"
-            );
-        }
+        assert_eq!(
+            r1.parallel_commit_sec_locked(),
+            ParallelCommitSec::Stamp(future_sec),
+            "fresh epoch (>= wall_now) with disarmed deadline must stay parallel via exact check"
+        );
+
+        wait_outside_guardband();
         assert_eq!(r1.capture_commit_sec_exclusive(), Some(future_sec));
         assert_eq!(r1.parallel_epoch_sec(), future_sec);
         let armed = r1.commit_sec.deadline_approx_ns.load(Ordering::Acquire);
-        if super::super::io_ring::approx_monotonic_ns() != 0 {
+        if coarse_clock::sample_deadline_basis().is_some() {
             assert!(armed > 0, "capture_commit_sec_exclusive must arm deadline");
-            // Expiring the coarse deadline forces NeedExclusive until refresh re-arms it.
+            assert_eq!(
+                r1.parallel_commit_sec_locked(),
+                ParallelCommitSec::Stamp(future_sec)
+            );
+            // Expiring the coarse deadline falls back to exact check without NeedExclusive storm
+            // while epoch_sec >= wall_now.
             r1.commit_sec.deadline_approx_ns.store(1, Ordering::Release);
             assert_eq!(
                 r1.parallel_commit_sec_locked(),
-                ParallelCommitSec::NeedExclusive
+                ParallelCommitSec::Stamp(future_sec)
             );
+            wait_outside_guardband();
             r1.refresh_parallel_epoch_sec_wall_exclusive();
+            let rearmed = r1.commit_sec.deadline_approx_ns.load(Ordering::Acquire);
             assert!(
-                r1.commit_sec.deadline_approx_ns.load(Ordering::Acquire) > 1,
+                rearmed > 1,
                 "refresh must re-arm expired deadline even when wall_sec < future_sec"
+            );
+            // Setting a far-future synthetic deadline proves refresh never fast-skips wall sampling.
+            r1.commit_sec
+                .deadline_approx_ns
+                .store(u64::MAX, Ordering::Release);
+            wait_outside_guardband();
+            r1.refresh_parallel_epoch_sec_wall_exclusive();
+            let refreshed = r1.commit_sec.deadline_approx_ns.load(Ordering::Acquire);
+            assert!(
+                refreshed > 0 && refreshed < u64::MAX,
+                "refresh must always resample wall clock instead of skipping when now < prev_deadline"
             );
         }
 
@@ -7674,11 +7809,12 @@ mod tests {
         assert_eq!(r2.commit_sec.deadline_approx_ns.load(Ordering::Acquire), 0);
 
         let r3 = Redo::new(vec![[0, 0]], 0, 0, 0).unwrap();
+        wait_outside_guardband();
         assert_eq!(r3.observe_causal_sec_exclusive(future_sec), future_sec);
-        if super::super::io_ring::approx_monotonic_ns() != 0 {
+        if coarse_clock::sample_deadline_basis().is_some() {
             assert!(
                 r3.commit_sec.deadline_approx_ns.load(Ordering::Acquire) > 0,
-                "causal raise >= wall_sec must arm coarse deadline immediately"
+                "causal raise >= wall_sec outside guardband must arm coarse deadline immediately"
             );
         }
     }
