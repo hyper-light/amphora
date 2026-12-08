@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use amphora_api::blobs::{BlobRefusal, Blobs};
 use amphora_engine::storage::versioned::redo::RedoFloorPin;
-use amphora_engine::storage::versioned::switch::Storage;
+use amphora_engine::storage::versioned::switch::{DurableFence, Storage};
 use sha2::{Digest as _, Sha256};
 
 use super::super::plan::Unrestorable;
@@ -24,14 +24,24 @@ use super::plan::{BaseKey, chunk_key};
 use super::{ArchiveMode, dialect_from_header};
 use crate::memory::{Budget as Memory, Use};
 
+/// Typed retryable error returned when `Storage::install_snapshot` moves `storage_gen()` while an
+/// online base export is in progress, ensuring an unsynced or unpinned stale base manifest is never
+/// published (`safe-to-rerun`, `fail-safely`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "storage generation changed during base export (exported gen {exported_gen}, active gen {active_gen})"
+)]
+pub(super) struct GenerationSwapped {
+    pub exported_gen: u64,
+    pub active_gen: u64,
+}
+
 /// Parameters for one chunked online base export.
 pub(super) struct BaseExportArgs<'a> {
     pub prefix: &'a str,
     pub base_id: u64,
     pub mode: ArchiveMode,
     pub dialect_override: Option<DialectKind>,
-    pub prev_shipped_ts: u64,
-    pub known_commit_sec: u64,
     pub memory_cap: usize,
     pub memory: &'a Arc<Memory>,
     pub blobs: &'a dyn Blobs,
@@ -41,9 +51,8 @@ pub(super) struct BaseExportArgs<'a> {
 /// Completed online base export with its durable manifest and generation-bound redo pin.
 pub(super) struct ExportedBase {
     pub manifest: Manifest,
-    /// Pin protecting redo records with `ts > manifest.snap_ts` on `manifest.gen_id` (`None` only
-    /// if a concurrent `install_snapshot` already swapped `storage` past `manifest.gen_id`).
-    pub redo_pin: Option<RedoFloorPin>,
+    /// Pin protecting redo records with `ts > manifest.snap_ts` on `manifest.gen_id`.
+    pub redo_pin: RedoFloorPin,
 }
 
 /// Writes `key` with `bytes`; if the object already exists (retried create after lost reply),
@@ -243,10 +252,27 @@ pub(super) fn export_base_to_blobs(
         .take(Use::Chunks, copy_charge(chunk_bytes_u64))
         .map_err(|_| anyhow::Error::from(Unrestorable::PastRoom { base: args.base_id }))?;
 
-    // Pin redo floor BEFORE exporting so concurrent checkpoints never truncate commits needed to
-    // determine `snap_commit_sec` or follow `snap_ts`, and sample `sec_before` after the pin.
-    let pre_pin = storage.pin_redo_floor(args.prev_shipped_ts.max(1));
-    let sec_before = storage.latest_commit_sec();
+    // Pin redo floor BEFORE inspecting the durable checkpoint so no concurrent `amphora-vckpt`
+    // checkpoint can truncate commits `> ckpt_ts` needed to resolve exact committed
+    // `snap_commit_sec` or follow `snap_ts` on `gen_id`.
+    let gen_id = storage.storage_gen();
+    let Some(pre_pin) = storage.pin_redo_floor_on_gen(gen_id, 1) else {
+        return Err(GenerationSwapped {
+            exported_gen: gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    };
+    let Some((ckpt_ts, ckpt_commit_sec, _ckpt_raft_index)) = storage
+        .durable_checkpoint_info_on_gen(gen_id)
+        .map_err(|e| anyhow::anyhow!("reading durable checkpoint metadata for base export: {e}"))?
+    else {
+        return Err(GenerationSwapped {
+            exported_gen: gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    };
 
     let mut writer = ChunkedBlobWriter::new(
         args.prefix,
@@ -267,6 +293,13 @@ pub(super) fn export_base_to_blobs(
             ));
         }
     };
+    if pre_pin.gen_id() != export.gen_id {
+        return Err(GenerationSwapped {
+            exported_gen: export.gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    }
     let WrittenChunks {
         chunks,
         total_bytes,
@@ -278,26 +311,47 @@ pub(super) fn export_base_to_blobs(
     drop(held);
     drop(stream);
 
-    // Never publish a base holding uncommitted/unflushed writes that a crash could lose from the
-    // source (`docs/design/backup.md`: "Only durable frames are shipped").
-    if storage.storage_gen() == export.gen_id && storage.durable_published() < export.snap_ts {
+    // Never publish a base holding unflushed writes or from a superseded generation
+    // (`docs/design/backup.md`: "Only durable frames are shipped").
+    if storage.storage_gen() != export.gen_id {
+        return Err(GenerationSwapped {
+            exported_gen: export.gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    }
+    if storage.durable_published() < export.snap_ts {
         storage
-            .sync_through(export.snap_ts)
+            .wait_durable_fence(DurableFence::new(export.gen_id, export.snap_ts))
             .map_err(|e| anyhow::anyhow!("syncing source storage for base export: {e}"))?;
+    }
+    if storage.storage_gen() != export.gen_id {
+        return Err(GenerationSwapped {
+            exported_gen: export.gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
     }
 
     // Acquire generation-bound redo floor pin BEFORE releasing `pre_pin` (hand-over-hand transfer).
-    let redo_pin = storage.pin_redo_floor_on_gen(export.gen_id, export.snap_ts.saturating_add(1));
+    let Some(redo_pin) =
+        storage.pin_redo_floor_on_gen(export.gen_id, export.snap_ts.saturating_add(1))
+    else {
+        return Err(GenerationSwapped {
+            exported_gen: export.gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    };
 
     let snap_commit_sec = resolve_snap_commit_sec(
         storage,
         args.mode,
         export.gen_id,
         export.snap_ts,
-        args.prev_shipped_ts,
-        args.known_commit_sec,
-        sec_before,
-    );
+        ckpt_ts,
+        ckpt_commit_sec,
+    )?;
     drop(pre_pin);
 
     let dialect = args
@@ -330,6 +384,11 @@ pub(super) fn export_base_to_blobs(
     }
     .key(args.prefix);
     let encoded_manifest = encode(&manifest)?;
+    let manifest_len_u64 = u64::try_from(encoded_manifest.len())?;
+    let _manifest_held = args
+        .memory
+        .take(Use::Chunks, manifest_len_u64)
+        .map_err(|_| anyhow::Error::from(Unrestorable::PastRoom { base: args.base_id }))?;
     create_idempotent(
         args.blobs,
         &manifest_key,
@@ -341,37 +400,47 @@ pub(super) fn export_base_to_blobs(
     Ok(ExportedBase { manifest, redo_pin })
 }
 
-/// Resolves the highest standalone causal `commit_sec` folded into `snap_ts`.
+/// Resolves the exact highest committed standalone causal `commit_sec` folded into `snap_ts`,
+/// strictly excluding uncommitted `observe_causal_sec` raises.
 fn resolve_snap_commit_sec(
     storage: &Storage,
     mode: ArchiveMode,
     gen_id: u64,
     snap_ts: u64,
-    prev_shipped_ts: u64,
-    known_commit_sec: u64,
-    sec_before: u64,
-) -> Option<u64> {
+    ckpt_ts: u64,
+    ckpt_commit_sec: Option<u64>,
+) -> anyhow::Result<Option<u64>> {
     if mode != ArchiveMode::Standalone || snap_ts == 0 {
-        return None;
+        return Ok(None);
     }
-    let mut best = known_commit_sec;
-    if storage.storage_gen() == gen_id {
-        let floor = prev_shipped_ts.min(snap_ts);
-        if let Ok(records) = storage.read_committed_redo_records(floor, Some(snap_ts)) {
-            for entry in records {
-                if let Some(sec) = entry.meta.commit_sec {
-                    best = best.max(sec);
-                }
+    if storage.storage_gen() != gen_id {
+        return Err(GenerationSwapped {
+            exported_gen: gen_id,
+            active_gen: storage.storage_gen(),
+        }
+        .into());
+    }
+    let mut best = ckpt_commit_sec;
+    if snap_ts > ckpt_ts {
+        let records = storage
+            .read_committed_redo_records(ckpt_ts, Some(snap_ts))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "reading committed redo records ({ckpt_ts}..={snap_ts}) for base snap_commit_sec: {e}"
+                )
+            })?;
+        if storage.storage_gen() != gen_id {
+            return Err(GenerationSwapped {
+                exported_gen: gen_id,
+                active_gen: storage.storage_gen(),
             }
-        } else if let Ok(segments) = storage.inspect_redo_segments() {
-            for seg in segments {
-                if seg.max_ts.is_some_and(|t| t <= snap_ts)
-                    && let Some(sec) = seg.max_commit_sec
-                {
-                    best = best.max(sec);
-                }
+            .into());
+        }
+        for entry in records {
+            if let Some(sec) = entry.meta.commit_sec {
+                best = Some(best.map_or(sec, |b| b.max(sec)));
             }
         }
     }
-    Some(best.max(sec_before))
+    Ok(best)
 }

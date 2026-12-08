@@ -312,15 +312,39 @@ fn run_check_second(
     };
 
     let (_db, conn) =
-        open_versioned_database(req.scratch, restored.dialect, crate::memory::process())?;
-    if let Err(details) = integrity_check_versioned(&conn, pace)? {
-        return Ok(VersionedCheckOutcome {
-            check: Check::Failed {
-                second: req.second,
-                why: CheckFailure::Integrity(details),
-            },
-            restored: Some(restored),
-        });
+        match open_versioned_database(req.scratch, restored.dialect, Arc::clone(req.memory)) {
+            Ok(opened) => opened,
+            Err(e) => {
+                return Ok(VersionedCheckOutcome {
+                    check: Check::Failed {
+                        second: req.second,
+                        why: CheckFailure::Integrity(format!("{e:#}")),
+                    },
+                    restored: Some(restored),
+                });
+            }
+        };
+    match integrity_check_versioned(&conn, pace) {
+        Ok(Ok(())) => {}
+        Ok(Err(details)) => {
+            return Ok(VersionedCheckOutcome {
+                check: Check::Failed {
+                    second: req.second,
+                    why: CheckFailure::Integrity(details),
+                },
+                restored: Some(restored),
+            });
+        }
+        Err(e) if e.downcast_ref::<Stopped>().is_some() => return Err(e),
+        Err(e) => {
+            return Ok(VersionedCheckOutcome {
+                check: Check::Failed {
+                    second: req.second,
+                    why: CheckFailure::Integrity(format!("{e:#}")),
+                },
+                restored: Some(restored),
+            });
+        }
     }
 
     let got = digest_versioned_paced(&conn, restored.dialect, pace, digest_step_bytes(req.blobs))?;

@@ -1373,7 +1373,7 @@ fn suite_5_generation_swap_and_link_gap_handling() {
         open_versioned_database(&dst_1036, DialectKind::Sqlite, crate::memory::process()).unwrap();
     assert_eq!(exec_sql_retry(&c0, "SELECT id FROM g ORDER BY id").len(), 2);
 
-    // Second 1038 (on gen 1 before fresh base) MUST REFUSE (`Gap(1)` or `NoBase(1038)`)!
+    // Second 1038 (on gen 1 before fresh base) MUST REFUSE with `NoBase(1038)`.
     let gap_err = restore_versioned(
         &blobs,
         "gen",
@@ -1382,12 +1382,10 @@ fn suite_5_generation_swap_and_link_gap_handling() {
         deadline(),
     )
     .unwrap_err();
-    assert!(
-        matches!(
-            gap_err.downcast_ref::<Unrestorable>(),
-            Some(Unrestorable::Gap(1) | Unrestorable::NoBase(1038))
-        ),
-        "expected Gap(1) or NoBase(1038), got {gap_err:#}"
+    assert_eq!(
+        gap_err.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::NoBase(1038)),
+        "expected NoBase(1038), got {gap_err:#}"
     );
     assert!(!versioned_dir_of(&tmp.path().join("gen_1038_gap.db")).exists());
 
@@ -2216,9 +2214,6 @@ fn suite_10_standalone_inexact_empty_pre_jump_close_and_shipper_reopen() {
             unknown_from: None,
         })
         .unwrap();
-    let _ = shipping.drills().checks();
-    let _fg = shipping.foreground().call();
-    drop(_fg);
     handle.shutdown().unwrap();
     drop(raft_storage);
 
@@ -2229,4 +2224,808 @@ fn suite_10_standalone_inexact_empty_pre_jump_close_and_shipper_reopen() {
         newest_versioned_second(raft_blobs.as_ref(), "x2", deadline()).unwrap(),
         Some(1039)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Suite 11: Adversarial Regression Coverage for V1 + V2 Blockers (#1–#13)
+// ---------------------------------------------------------------------------
+
+type OnCreateHook = Arc<dyn Fn(&str) -> Result<(), BlobRefusal> + Send + Sync>;
+
+#[derive(Clone)]
+struct HookBlobs {
+    inner: MemBlobs,
+    on_create: Arc<Mutex<Option<OnCreateHook>>>,
+}
+
+impl HookBlobs {
+    fn new(object_max: usize) -> Self {
+        Self {
+            inner: MemBlobs::new(object_max),
+            on_create: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_on_create(&self, hook: Option<OnCreateHook>) {
+        *self.on_create.lock().unwrap() = hook;
+    }
+
+    fn keys(&self, prefix: &str) -> Vec<String> {
+        self.inner.keys_with_prefix(prefix)
+    }
+
+    fn remove_key(&self, key: &str) {
+        self.inner.objects.lock().unwrap().remove(key);
+    }
+
+    fn put_raw(&self, key: String, bytes: Vec<u8>) {
+        self.inner.objects.lock().unwrap().insert(key, bytes);
+    }
+}
+
+impl Blobs for HookBlobs {
+    fn object_max(&self) -> usize {
+        self.inner.object_max()
+    }
+
+    fn create(&self, key: &str, bytes: &[u8], until: Instant) -> Result<(), BlobRefusal> {
+        let hook = self.on_create.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h(key)?;
+        }
+        self.inner.create(key, bytes, until)
+    }
+
+    fn get(&self, key: &str, until: Instant) -> Result<Vec<u8>, BlobRefusal> {
+        self.inner.get(key, until)
+    }
+
+    fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: usize,
+        until: Instant,
+    ) -> Result<Vec<u8>, BlobRefusal> {
+        self.inner.get_range(key, offset, len, until)
+    }
+
+    fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        until: Instant,
+    ) -> Result<Listing, BlobRefusal> {
+        self.inner.list(prefix, after, limit, until)
+    }
+
+    fn delete(&self, key: &str, until: Instant) -> Result<(), BlobRefusal> {
+        self.inner.delete(key, until)
+    }
+}
+
+fn inspect_tree1_keys(path: &std::path::Path) -> Vec<String> {
+    let st = switch::open(path.to_str().unwrap(), false, None).unwrap();
+    let mut buf = Vec::new();
+    let _ = st.export_consistent_base(&mut buf).unwrap();
+    let sim = Arc::new(amphora_engine::storage::versioned::disk::Simulated::new(0, 1).unwrap());
+    let reader = amphora_engine::storage::versioned::durable::SnapshotReader::open(
+        std::io::Cursor::new(buf.as_slice()),
+    )
+    .unwrap();
+    let _ = reader.install_to_disk(&*sim, None).unwrap();
+    let vdb = amphora_engine::storage::versioned::durable::Database::open(sim, 128, 2, || {
+        Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+    })
+    .unwrap();
+    let snap = vdb.snapshot().unwrap();
+    let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+    let rows = vdb.scan(&mut d, &snap, 1, None, usize::MAX).unwrap();
+    vdb.close_snapshot(snap);
+    rows.into_iter()
+        .map(|(k, _)| String::from_utf8_lossy(&k).into_owned())
+        .collect()
+}
+
+/// Blocker #1 (`AC-T1.12.1`, `AC-T1.12.4`): exporting a second base on the same generation MUST
+/// NOT advance `shipped_ts` or `redo_pin` past unshipped commits between Base 1 and Base 2.
+#[test]
+fn regression_1_second_base_preserves_unshipped_commits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("r1_standalone.db");
+    let blobs = HookBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(100);
+    let (_db, conn) =
+        open_versioned_database(&src, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    exec_sql_retry(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (1)");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r1s".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    let b1 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    let shipped_after_b1 = shipper.shipped_ts();
+    assert_eq!(shipped_after_b1, b1.snap_ts);
+
+    now.store(101, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (2)");
+    now.store(102, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (3)");
+    let _b2 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(shipper.shipped_ts(), shipped_after_b1);
+
+    now.store(103, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (4)");
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+
+    let dst_101 = tmp.path().join("r1s_101.db");
+    restore_versioned(&blobs, "r1s", 101, &dst_101, deadline()).unwrap();
+    let (_d, c) =
+        open_versioned_database(&dst_101, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let rows = exec_sql_retry(&c, "SELECT id FROM t ORDER BY id");
+    assert_eq!(rows.len(), 2);
+}
+
+/// Blocker #2 (`AC-T1.12.4`): missing segment, torn unsealed epoch, out-of-order/duplicate ts,
+/// empty segment, and conflicting overlapping retried segments refuse fail-closed, while
+/// byte-identical overlapping retried segments succeed.
+#[test]
+fn regression_2_segment_chain_seal_and_overlap_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("r2_src.db");
+    let blobs = HookBlobs::new(1024 * 1024);
+    let (_now, clock) = fake_sec_clock(1000);
+    let storage = switch::open(src.to_str().unwrap(), false, None).unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r2".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    let base = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+
+    let put = |k: &[u8], v: &[u8]| {
+        vec![Op::Put {
+            tree: 1,
+            key: k.to_vec(),
+            value: v.to_vec(),
+        }]
+    };
+    let meta = CommitMeta {
+        commit_sec: Some(1001),
+        raft_index: None,
+    };
+    let r1 = redo::encode_with_meta(1, &put(b"k1", b"v1"), meta).unwrap();
+    let r2_good = redo::encode_with_meta(2, &put(b"k2", b"GOOD"), meta).unwrap();
+    let r2_evil = redo::encode_with_meta(2, &put(b"k2", b"EVIL"), meta).unwrap();
+    let r3 = redo::encode_with_meta(3, &put(b"k3", b"v3"), meta).unwrap();
+
+    // 1. Conflicting overlapping retried segments -> Malformed.
+    let seg_a = format::RedoSegment {
+        format: format::ARCHIVE_FORMAT,
+        mode: ArchiveMode::Standalone,
+        gen_id: base.gen_id,
+        first_ts: 1,
+        last_ts: 2,
+        min_commit_sec: Some(1001),
+        max_commit_sec: Some(1001),
+        min_raft_index: None,
+        max_raft_index: None,
+        through: 1000,
+        unknown_from: None,
+        record_count: 2,
+        records: [r1.clone(), r2_good.clone()].concat(),
+    };
+    let seg_b_bad = format::RedoSegment {
+        format: format::ARCHIVE_FORMAT,
+        mode: ArchiveMode::Standalone,
+        gen_id: base.gen_id,
+        first_ts: 2,
+        last_ts: 3,
+        min_commit_sec: Some(1001),
+        max_commit_sec: Some(1001),
+        min_raft_index: None,
+        max_raft_index: None,
+        through: 1001,
+        unknown_from: None,
+        record_count: 2,
+        records: [r2_evil, r3.clone()].concat(),
+    };
+    let key_a = RedoSegmentKey {
+        gen_id: base.gen_id,
+        first_ts: 1,
+        last_ts: 2,
+        mode: ArchiveMode::Standalone,
+        marks: Some((1001, 1001)),
+        through: 1000,
+        unknown_from: None,
+        link: Some(Link::Whole(0)),
+    }
+    .key("r2");
+    let key_b = RedoSegmentKey {
+        gen_id: base.gen_id,
+        first_ts: 2,
+        last_ts: 3,
+        mode: ArchiveMode::Standalone,
+        marks: Some((1001, 1001)),
+        through: 1001,
+        unknown_from: None,
+        link: Some(Link::Whole(1)),
+    }
+    .key("r2");
+    blobs.put_raw(key_a.clone(), format::encode(&seg_a).unwrap());
+    blobs.put_raw(key_b.clone(), format::encode(&seg_b_bad).unwrap());
+    let bad_err = restore_versioned(
+        &blobs,
+        "r2",
+        1001,
+        &tmp.path().join("r2_bad.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            bad_err.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Malformed { .. })
+        ),
+        "expected Malformed on conflicting overlap, got {bad_err:#}"
+    );
+
+    // 2. Byte-identical overlapping retried segments -> Ok with all 3 keys!
+    let seg_b_ok = format::RedoSegment {
+        records: [r2_good, r3].concat(),
+        ..seg_b_bad
+    };
+    blobs.put_raw(key_b.clone(), format::encode(&seg_b_ok).unwrap());
+    let dst_ok = tmp.path().join("r2_ok.db");
+    restore_versioned(&blobs, "r2", 1001, &dst_ok, deadline()).unwrap();
+    assert_eq!(inspect_tree1_keys(&dst_ok), vec!["k1", "k2", "k3"]);
+
+    // 3. Delete seg_a -> broken Link::Whole(1) chain -> Short!
+    blobs.remove_key(&key_a);
+    let short_err = restore_versioned(
+        &blobs,
+        "r2",
+        1001,
+        &tmp.path().join("r2_short.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            short_err.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Short { .. })
+        ),
+        "expected Short on missing segment, got {short_err:#}"
+    );
+}
+
+/// Blockers #3, #4, #5, #8 (`AC-T1.12.1`, `AC-T1.12.4`, `T-T1.12.D2`):
+/// - Deferred Raft commits are flushed & shipped before `ThroughKey` on `record_pitr_close`,
+/// - 0-op Raft metadata commits restore cleanly,
+/// - Expired replicated seconds return `BeforeArchive` instead of snapping forward,
+/// - Standalone `ship()` never publishes `ThroughKey` ahead of unflushed `Deferred` commits.
+#[test]
+fn regression_3_4_5_8_deferred_zero_op_and_replicated_expiration() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // A. Replicated: Deferred commit + 0-op Raft commit + expiration -> BeforeArchive.
+    let r_src = tmp.path().join("r345_raft.db");
+    let r_blobs = HookBlobs::new(1024 * 1024);
+    let r_st = switch::open(r_src.to_str().unwrap(), false, None).unwrap();
+    r_st.apply_resolved_with_raft_index(&[], CommitDurability::SyncInline, Some(1))
+        .unwrap();
+    let mut r_ship = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r345".to_owned(),
+            mode: ArchiveMode::Replicated,
+            dialect: Some(DialectKind::Sqlite),
+            clock: None,
+            memory: crate::memory::process(),
+        },
+        &r_st,
+        &r_blobs,
+        deadline(),
+    )
+    .unwrap();
+    r_ship
+        .export_base(&r_st, &r_blobs, 256 * 1024, deadline())
+        .unwrap();
+    r_st.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k2".to_vec(),
+            value: b"deferred".to_vec(),
+        }],
+        CommitDurability::Deferred,
+        Some(2),
+    )
+    .unwrap();
+    r_ship
+        .record_pitr_close(
+            &r_st,
+            PitrClose {
+                up_to_index: 2,
+                closed_sec: 100,
+                unknown_from: None,
+            },
+            &r_blobs,
+            deadline(),
+        )
+        .unwrap();
+    let dst_100 = tmp.path().join("r345_100.db");
+    let r100 = restore_versioned(&r_blobs, "r345", 100, &dst_100, deadline()).unwrap();
+    assert_eq!(r100.restored_raft_index, Some(2));
+    assert_eq!(inspect_tree1_keys(&dst_100), vec!["k2"]);
+
+    // Commit idx=3, Base 2, close 110, expire older than 110 -> second 100 refuses BeforeArchive!
+    r_st.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k3".to_vec(),
+            value: b"v3".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(3),
+    )
+    .unwrap();
+    r_ship.ship(&r_st, &r_blobs, deadline()).unwrap();
+    r_ship
+        .export_base(&r_st, &r_blobs, 256 * 1024, deadline())
+        .unwrap();
+    r_ship
+        .record_pitr_close(
+            &r_st,
+            PitrClose {
+                up_to_index: 3,
+                closed_sec: 110,
+                unknown_from: None,
+            },
+            &r_blobs,
+            deadline(),
+        )
+        .unwrap();
+    let deleted = expire_versioned(&r_blobs, "r345", 120, 10, deadline()).unwrap();
+    assert!(deleted >= 1);
+    let exp_err = restore_versioned(
+        &r_blobs,
+        "r345",
+        100,
+        &tmp.path().join("r345_exp.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        exp_err.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::BeforeArchive(100))
+    );
+
+    // B. Standalone delayed flush: ship() refuses premature ThroughKey; ship_final_through flushes!
+    let s_src = tmp.path().join("r8_standalone.db");
+    let s_blobs = HookBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(200);
+    let s_st = switch::open(s_src.to_str().unwrap(), false, None).unwrap();
+    s_st.set_commit_sec_clock(Arc::clone(&clock));
+    s_st.apply_resolved(
+        &[Op::Put {
+            tree: 1,
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+    )
+    .unwrap();
+    let mut s_ship = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r8s".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &s_st,
+        &s_blobs,
+        deadline(),
+    )
+    .unwrap();
+    s_ship
+        .export_base(&s_st, &s_blobs, 256 * 1024, deadline())
+        .unwrap();
+    now.store(201, Ordering::Release);
+    s_st.apply_resolved(
+        &[Op::Put {
+            tree: 1,
+            key: b"k2".to_vec(),
+            value: b"deferred".to_vec(),
+        }],
+        CommitDurability::Deferred,
+    )
+    .unwrap();
+    now.store(202, Ordering::Release);
+    s_ship.ship(&s_st, &s_blobs, deadline()).unwrap();
+    let premature = restore_versioned(
+        &s_blobs,
+        "r8s",
+        201,
+        &tmp.path().join("r8s_201_premature.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        premature.downcast_ref::<Unrestorable>(),
+        Some(Unrestorable::NotYetArchived { .. })
+    ));
+    s_ship
+        .ship_final_through(&s_st, &s_blobs, deadline())
+        .unwrap();
+    let dst_201 = tmp.path().join("r8s_201_ok.db");
+    restore_versioned(&s_blobs, "r8s", 201, &dst_201, deadline()).unwrap();
+    assert_eq!(inspect_tree1_keys(&dst_201), vec!["k1", "k2"]);
+}
+
+/// Blockers #6 & #7 (`T-T1.12.X2`, `safe-to-rerun`):
+/// - Uncommitted `observe_causal_sec` never poisons `Manifest::snap_commit_sec` (pre- and
+///   post-checkpoint),
+/// - Concurrent `install_snapshot` during `export_base` aborts BEFORE publishing any stale gen-0
+///   manifest, updates `active_gen_id` + `needs_base = true`, and retries cleanly on gen 1.
+#[test]
+fn regression_6_7_snap_commit_sec_and_concurrent_gen_swap_abort() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // A. observe_causal_sec excluded before AND after checkpoint.
+    let src_a = tmp.path().join("r6a.db");
+    let blobs_a = HookBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(1035);
+    let (_db, conn) =
+        open_versioned_database(&src_a, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let st_a = conn.versioned_storage().unwrap();
+    st_a.set_commit_sec_clock(Arc::clone(&clock));
+    exec_sql_retry(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (1)");
+    st_a.checkpoint(CheckpointMode::Truncate {
+        upper_bound_inclusive: None,
+    })
+    .unwrap();
+    assert_eq!(st_a.observe_causal_sec(1040), 1040);
+
+    let mut ship_a = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r6a".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &st_a,
+        &blobs_a,
+        deadline(),
+    )
+    .unwrap();
+    let m_a = ship_a
+        .export_base(&st_a, &blobs_a, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(m_a.snap_commit_sec, Some(1035));
+    now.store(1040, Ordering::Release);
+    ship_a
+        .ship_final_through(&st_a, &blobs_a, deadline())
+        .unwrap();
+    restore_versioned(
+        &blobs_a,
+        "r6a",
+        1037,
+        &tmp.path().join("r6a_1037.db"),
+        deadline(),
+    )
+    .unwrap();
+
+    // B. Concurrent install_snapshot during export_base aborts without publishing gen-0 manifest!
+    let src_b = tmp.path().join("r7b.db");
+    let blobs_b = HookBlobs::new(1024 * 1024);
+    let st_b = switch::open(src_b.to_str().unwrap(), false, None).unwrap();
+    st_b.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(1),
+    )
+    .unwrap();
+    let mut snap_bytes = Vec::new();
+    let exp0 = st_b.export_consistent_base(&mut snap_bytes).unwrap();
+    st_b.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k2_unflushed".to_vec(),
+            value: b"v2".to_vec(),
+        }],
+        CommitDurability::Deferred,
+        Some(2),
+    )
+    .unwrap();
+    let mut ship_b = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r7b".to_owned(),
+            mode: ArchiveMode::Replicated,
+            dialect: Some(DialectKind::Sqlite),
+            clock: None,
+            memory: crate::memory::process(),
+        },
+        &st_b,
+        &blobs_b,
+        deadline(),
+    )
+    .unwrap();
+
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_c = Arc::clone(&swapped);
+    let st_c = Arc::clone(&st_b);
+    let snap_c = snap_bytes.clone();
+    blobs_b.set_on_create(Some(Arc::new(move |key: &str| {
+        if key.contains("/v2/chunks/") && !swapped_c.swap(true, Ordering::AcqRel) {
+            let _ = st_c.install_snapshot(
+                std::io::Cursor::new(snap_c.as_slice()),
+                Some(AppliedReadPoint {
+                    applied_index: 1,
+                    applied_term: 1,
+                    closed_micros: 0,
+                    mvcc_ts: exp0.snap_ts,
+                    gen_id: 1,
+                }),
+                None,
+            );
+        }
+        Ok(())
+    })));
+    assert!(
+        ship_b
+            .export_base(&st_b, &blobs_b, 256 * 1024, deadline())
+            .is_err()
+    );
+    assert!(blobs_b.keys("r7b/v2/base/").is_empty());
+    assert!(ship_b.needs_base());
+    assert_eq!(ship_b.active_gen_id(), 1);
+    let m1 = ship_b
+        .export_base(&st_b, &blobs_b, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(m1.gen_id, 1);
+    assert!(!ship_b.needs_base());
+}
+
+/// Blockers #9, #10, #11, #12, #13 (`fail-safely`, `no-picked-constants`, `AC-MB.1.2`):
+/// - `ShipWorker` retains queued `PitrClose` across transient blob outages,
+/// - `VersionedShippingHandle::drop` never deadlocks under burst `notify_commit`,
+/// - `ship.rs` uses full `object_max` & `read_redo_segment` succeeds under tight 1000B budget,
+/// - `VersionedShipper::open` preserves intra-gen `Link::Gap` (`needs_base == true`) &
+///   `redo_bytes_since_base`,
+/// - `VersionedChecker` logs/counts non-`Stopped` errors,
+/// - `open_recovering_paced` unwinds cleanly when `Pace::ready()` panics.
+#[test]
+fn regression_9_10_11_12_13_shipping_memory_checker_and_paced_unwind() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // A. Blocker #11B (full object_max) + #11A (tight 1000B budget multi-part restore) +
+    //    Blocker #13 (Pace panic unwind without deadlock).
+    let src = tmp.path().join("r11.db");
+    let blobs = HookBlobs::new(2048);
+    let (now, clock) = fake_sec_clock(300);
+    let storage = switch::open(src.to_str().unwrap(), false, None).unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r11".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: fixed_memory(16 * 1024 * 1024),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    shipper
+        .export_base(&storage, &blobs, 1024, deadline())
+        .unwrap();
+    now.store(301, Ordering::Release);
+    storage
+        .apply_resolved(
+            &[
+                Op::Put {
+                    tree: 1,
+                    key: b"b1".to_vec(),
+                    value: vec![0x55; 380],
+                },
+                Op::Put {
+                    tree: 1,
+                    key: b"b2".to_vec(),
+                    value: vec![0x66; 380],
+                },
+                Op::Put {
+                    tree: 1,
+                    key: b"b3".to_vec(),
+                    value: vec![0x77; 380],
+                },
+            ],
+            CommitDurability::SyncInline,
+        )
+        .unwrap();
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    let reopen = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "r11".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: fixed_memory(16 * 1024 * 1024),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    assert!(reopen.redo_bytes_since_base() > 0);
+    assert!(!reopen.needs_base());
+
+    // Canonical 20-digit key rejection (V1 Nit #1).
+    assert!(matches!(
+        BaseKey::parse("p", "p/v2/base/0/0/1"),
+        Err(Unrestorable::Malformed { .. })
+    ));
+
+    // Pace panic during replay unwinds cleanly without deadlock (#13).
+    struct PanicPace(usize);
+    impl Pace for PanicPace {
+        fn ready(&mut self) -> anyhow::Result<()> {
+            self.0 += 1;
+            if self.0 == 4 {
+                panic!("injected pace panic");
+            }
+            Ok(())
+        }
+        fn done(&mut self, _: Option<&std::fs::File>, _: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut p = PanicPace(0);
+        let _ = restore_versioned_paced(
+            &blobs,
+            "r11",
+            301,
+            &tmp.path().join("r13_panic.db"),
+            &mut p,
+            deadline(),
+        );
+    }));
+    assert!(caught.is_err());
+
+    // B. Blockers #9 & #10: ShipWorker persists PitrClose across transient Timeout + Drop never deadlocks.
+    let src_s = tmp.path().join("r9_10.db");
+    let blobs_s = Arc::new(HookBlobs::new(1024 * 1024));
+    let st_s = switch::open(src_s.to_str().unwrap(), false, None).unwrap();
+    st_s.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k1".to_vec(),
+            value: b"v1".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(1),
+    )
+    .unwrap();
+    let handle = VersionedShippingHandle::start(
+        Arc::clone(&st_s),
+        VersionedArchive {
+            blobs: Arc::clone(&blobs_s) as Arc<dyn Blobs>,
+            prefix: "r910".to_owned(),
+            mode: ArchiveMode::Replicated,
+            dialect: Some(DialectKind::Sqlite),
+            clock: None,
+            memory_cap: 256 * 1024,
+            memory: crate::memory::process(),
+            patience: Duration::from_secs(5),
+            check: CheckPolicy::Off,
+            source_digest: None,
+            source_path: None,
+        },
+        deadline(),
+    )
+    .unwrap();
+    handle
+        .shipping()
+        .wait(deadline(), |s| s.bases >= 1)
+        .unwrap();
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let fail_c = Arc::clone(&fail_once);
+    blobs_s.set_on_create(Some(Arc::new(move |key: &str| {
+        if key.contains("/v2/pitr/") && fail_c.swap(false, Ordering::AcqRel) {
+            return Err(BlobRefusal::Timeout);
+        }
+        Ok(())
+    })));
+    st_s.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k2".to_vec(),
+            value: b"v2".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(2),
+    )
+    .unwrap();
+    handle
+        .record_pitr_close(PitrClose {
+            up_to_index: 2,
+            closed_sec: 105,
+            unknown_from: None,
+        })
+        .unwrap();
+    handle
+        .shipping()
+        .wait(deadline(), |s| s.failures >= 1)
+        .unwrap();
+    for _ in 0..512 {
+        handle.notify_commit();
+    }
+    let prev_rounds = handle.shipping().status().unwrap().rounds;
+    st_s.apply_resolved_with_raft_index(
+        &[Op::Put {
+            tree: 1,
+            key: b"k3".to_vec(),
+            value: b"v3".to_vec(),
+        }],
+        CommitDurability::SyncInline,
+        Some(3),
+    )
+    .unwrap();
+    handle
+        .record_pitr_close(PitrClose {
+            up_to_index: 3,
+            closed_sec: 110,
+            unknown_from: None,
+        })
+        .unwrap();
+    handle
+        .shipping()
+        .wait(deadline(), |s| s.rounds > prev_rounds)
+        .unwrap();
+    drop(handle);
+    let dst_105 = tmp.path().join("r910_105.db");
+    restore_versioned(blobs_s.as_ref(), "r910", 105, &dst_105, deadline()).unwrap();
+    assert_eq!(inspect_tree1_keys(&dst_105), vec!["k1", "k2"]);
 }

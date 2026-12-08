@@ -10,19 +10,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use amphora_api::blobs::{BlobRefusal, Blobs};
-use amphora_engine::storage::versioned::redo::{self, RedoFloorPin, RedoRecordEntry};
-use amphora_engine::storage::versioned::switch::Storage;
+use amphora_engine::storage::versioned::redo::{
+    self, CommitMeta, EpochMembers, Op, RedoFloorPin, RedoRecordEntry, Tally,
+};
+use amphora_engine::storage::versioned::switch::{DurableFence, Storage};
 
 use super::super::plan::{Link, Unrestorable};
 use super::super::ship::Shipped;
-use super::base::{BaseExportArgs, create_idempotent, export_base_to_blobs};
+use super::base::{BaseExportArgs, GenerationSwapped, create_idempotent, export_base_to_blobs};
 use super::format::{
     ARCHIVE_FORMAT, DialectKind, LIST_PAGE, Manifest, PitrCloseRecord, RedoSegment, ThroughRecord,
-    decode_manifest, decode_pitr_close, encode, segment_overhead, ship_charge,
+    decode_manifest, decode_pitr_close, encode, segment_overhead,
 };
 use super::plan::{BaseKey, PitrCloseKey, RedoSegmentKey, ThroughKey, cover};
 use super::{ArchiveMode, PitrClose, SecClock};
-use crate::memory::{Budget as Memory, Use};
+use crate::memory::{Budget as Memory, Charge, Use};
 
 /// Configuration for opening a [`VersionedShipper`].
 pub struct VersionedShipperConfig {
@@ -109,13 +111,15 @@ impl VersionedShipper {
             None
         };
 
-        let mut parsed_segs = Vec::new();
-        for (key, _) in list_all(blobs, &format!("{}/v2/redo/", config.prefix), until)? {
-            parsed_segs.push(RedoSegmentKey::parse(&config.prefix, &key)?);
+        let mut listed_segs: Vec<(RedoSegmentKey, u64)> = Vec::new();
+        for (key, size) in list_all(blobs, &format!("{}/v2/redo/", config.prefix), until)? {
+            listed_segs.push((RedoSegmentKey::parse(&config.prefix, &key)?, size));
         }
-        let covered: Vec<RedoSegmentKey> = cover(&parsed_segs)
+        let seg_keys_only: Vec<RedoSegmentKey> =
+            listed_segs.iter().map(|(s, _)| s.clone()).collect();
+        let covered: Vec<(RedoSegmentKey, u64)> = cover(&seg_keys_only)
             .into_iter()
-            .filter_map(|i| parsed_segs.get(i).cloned())
+            .filter_map(|i| listed_segs.get(i).cloned())
             .collect();
 
         let mut through_marks = Vec::new();
@@ -141,7 +145,7 @@ impl VersionedShipper {
 
         let archive_latest_gen = covered
             .iter()
-            .map(|s| s.gen_id)
+            .map(|(s, _)| s.gen_id)
             .chain(latest_base.iter().map(|b| b.gen_id))
             .max();
 
@@ -153,13 +157,14 @@ impl VersionedShipper {
             through_key,
             pending_link,
             needs_base,
+            redo_bytes_since_base,
         ) = match archive_latest_gen {
-            None => (0, 0, 0, 0, None, None, true),
+            None => (0, 0, 0, 0, None, None, true, 0),
             Some(arch_gen) if arch_gen == cur_gen => {
                 let seg_last_ts = covered
                     .iter()
-                    .filter(|s| s.gen_id == cur_gen)
-                    .map(|s| s.last_ts)
+                    .filter(|(s, _)| s.gen_id == cur_gen)
+                    .map(|(s, _)| s.last_ts)
                     .max()
                     .unwrap_or(0);
                 let base_snap_ts = latest_base
@@ -169,8 +174,8 @@ impl VersionedShipper {
                 let shipped = seg_last_ts.max(base_snap_ts);
                 let last_sec = covered
                     .iter()
-                    .filter(|s| s.gen_id == cur_gen && s.mode == ArchiveMode::Standalone)
-                    .filter_map(|s| s.marks.map(|(_, hi)| hi))
+                    .filter(|(s, _)| s.gen_id == cur_gen && s.mode == ArchiveMode::Standalone)
+                    .filter_map(|(s, _)| s.marks.map(|(_, hi)| hi))
                     .max()
                     .unwrap_or(0)
                     .max(
@@ -182,8 +187,8 @@ impl VersionedShipper {
                     );
                 let last_idx = covered
                     .iter()
-                    .filter(|s| s.gen_id == cur_gen && s.mode == ArchiveMode::Replicated)
-                    .filter_map(|s| s.marks.map(|(_, hi)| hi))
+                    .filter(|(s, _)| s.gen_id == cur_gen && s.mode == ArchiveMode::Replicated)
+                    .filter_map(|(s, _)| s.marks.map(|(_, hi)| hi))
                     .max()
                     .unwrap_or(0)
                     .max(
@@ -199,13 +204,24 @@ impl VersionedShipper {
                     .max_by_key(|(m, _)| (m.last_ts, m.through));
                 let archived_through = covered
                     .iter()
-                    .filter(|s| s.gen_id == cur_gen)
-                    .map(|s| s.through)
+                    .filter(|(s, _)| s.gen_id == cur_gen)
+                    .map(|(s, _)| s.through)
                     .max()
                     .unwrap_or(0)
                     .max(best_through_mark.map_or(0, |(m, _)| m.through));
                 let through_key = best_through_mark.map(|(_, k)| k.clone());
                 let has_base_on_gen = latest_base.as_ref().is_some_and(|b| b.gen_id == cur_gen);
+                let has_post_base_gap = covered.iter().any(|(s, _)| {
+                    s.gen_id == cur_gen && s.link == Some(Link::Gap) && s.first_ts > base_snap_ts
+                });
+                let redo_bytes_since_base = if has_base_on_gen {
+                    covered
+                        .iter()
+                        .filter(|(s, _)| s.gen_id == cur_gen && s.last_ts > base_snap_ts)
+                        .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz))
+                } else {
+                    0
+                };
                 (
                     shipped,
                     last_sec,
@@ -213,12 +229,13 @@ impl VersionedShipper {
                     archived_through,
                     through_key,
                     None,
-                    !has_base_on_gen,
+                    !has_base_on_gen || has_post_base_gap,
+                    redo_bytes_since_base,
                 )
             }
             Some(_) => {
                 // Storage moved to a newer generation while shipper was closed (`install_snapshot`).
-                (0, 0, 0, 0, None, Some(Link::Gap), true)
+                (0, 0, 0, 0, None, Some(Link::Gap), true, 0)
             }
         };
 
@@ -240,7 +257,7 @@ impl VersionedShipper {
             last_pitr_close,
             next_base_id,
             latest_base,
-            redo_bytes_since_base: 0,
+            redo_bytes_since_base,
             pending_link,
             pending_unknown_from: None,
             needs_base,
@@ -303,7 +320,7 @@ impl VersionedShipper {
         self.active_gen_id = cur_gen;
         self.shipped_ts = 0;
         self.last_commit_sec = 0;
-        self.last_raft_index = storage.latest_raft_index().unwrap_or(0);
+        self.last_raft_index = 0;
         self.archived_through = 0;
         self.through_key = None;
         self.pending_link = Some(Link::Gap);
@@ -314,6 +331,12 @@ impl VersionedShipper {
 
     /// Exports a tear-free online base snapshot of `storage` into `blobs`, pinning the redo floor
     /// on the exported generation before releasing the previous pin.
+    ///
+    /// When an unbroken prior base and cursor already exist on `active_gen_id`, this NEVER
+    /// advances `shipped_ts` or `redo_pin` past unshipped commits so every second between Base 1
+    /// and Base 2 remains restorable (`AC-T1.12.1`, `AC-T1.12.4`). On a concurrent generation swap
+    /// (`install_snapshot`), aborts before publishing any manifest, advances `next_base_id`, syncs
+    /// to the new generation with `needs_base = true`, and returns a retryable error.
     pub fn export_base(
         &mut self,
         storage: &Storage,
@@ -323,40 +346,54 @@ impl VersionedShipper {
     ) -> anyhow::Result<Manifest> {
         let _ = self.sync_generation(storage);
         let base_id = self.next_base_id;
-        let exported = export_base_to_blobs(
+        let exported = match export_base_to_blobs(
             storage,
             BaseExportArgs {
                 prefix: &self.prefix,
                 base_id,
                 mode: self.mode,
                 dialect_override: self.dialect,
-                prev_shipped_ts: self.shipped_ts,
-                known_commit_sec: self.last_commit_sec,
                 memory_cap,
                 memory: &self.memory,
                 blobs,
                 until,
             },
-        )?;
+        ) {
+            Ok(exported) => exported,
+            Err(err) => {
+                // Consume `base_id` so any partially uploaded chunks cannot collide with the next
+                // base export on retry (`safe-to-rerun`).
+                self.next_base_id = self.next_base_id.saturating_add(1);
+                if err.downcast_ref::<GenerationSwapped>().is_some() {
+                    let _ = self.sync_generation(storage);
+                }
+                return Err(err);
+            }
+        };
         self.next_base_id = self.next_base_id.saturating_add(1);
         let gen_id = exported.manifest.gen_id;
         let snap_ts = exported.manifest.snap_ts;
         if gen_id == self.active_gen_id {
-            if snap_ts > self.shipped_ts {
-                self.shipped_ts = snap_ts;
+            let bridges_start_or_gap = self.needs_base
+                || self.latest_base.as_ref().is_none_or(|b| b.gen_id != gen_id)
+                || self.pending_link == Some(Link::Gap);
+            if bridges_start_or_gap {
+                if snap_ts > self.shipped_ts {
+                    self.shipped_ts = snap_ts;
+                }
+                if let Some(sec) = exported.manifest.snap_commit_sec {
+                    self.last_commit_sec = self.last_commit_sec.max(sec);
+                }
+                if let Some(idx) = exported.manifest.snap_raft_index {
+                    self.last_raft_index = self.last_raft_index.max(idx);
+                }
+                self.redo_pin = Some(exported.redo_pin);
+                self.pending_link = None;
+                self.needs_base = false;
+            } else if self.redo_pin.is_none() {
+                self.redo_pin =
+                    storage.pin_redo_floor_on_gen(gen_id, self.shipped_ts.saturating_add(1));
             }
-            if let Some(sec) = exported.manifest.snap_commit_sec {
-                self.last_commit_sec = self.last_commit_sec.max(sec);
-            }
-            if let Some(idx) = exported.manifest.snap_raft_index {
-                self.last_raft_index = self.last_raft_index.max(idx);
-            }
-            if let Some(pin) = exported.redo_pin {
-                self.redo_pin = Some(pin);
-            }
-            // Fresh base bridges any preceding gap on this generation.
-            self.pending_link = None;
-            self.needs_base = false;
             self.redo_bytes_since_base = 0;
         }
         let manifest = exported.manifest;
@@ -375,20 +412,29 @@ impl VersionedShipper {
     ) -> anyhow::Result<Shipped> {
         let _ = self.sync_generation(storage);
         let gen_id = self.active_gen_id;
-        let records = match storage.read_committed_redo_records(self.shipped_ts, None) {
-            Ok(recs) => recs,
-            Err(amphora_engine::LimboError::InvalidArgument(_)) => {
-                // Pre-checkpoint redo history was truncated before a pin covered `self.shipped_ts`.
-                // Refuse silently splicing; record a gap and force a fresh base export.
-                self.pending_link = Some(Link::Gap);
-                self.needs_base = true;
-                let floor = storage.durable_published();
-                self.shipped_ts = floor;
-                self.redo_pin = storage.pin_redo_floor_on_gen(gen_id, floor.saturating_add(1));
-                return Ok(Shipped::default());
-            }
-            Err(e) => return Err(anyhow::anyhow!("reading committed redo records: {e}")),
-        };
+
+        // Sample wall clock BEFORE reading `latest_published` and committed redo records so
+        // standalone `ThroughKey` can never seal past an unflushed (`Deferred`) or concurrent
+        // commit (`T-T1.12.D2`).
+        let now_before_sec = self.current_sec(storage);
+        let latest_published_before = storage.latest_published();
+        let durable_before = storage.durable_published();
+
+        let records =
+            match storage.read_committed_redo_records(self.shipped_ts, Some(durable_before)) {
+                Ok(recs) => recs,
+                Err(amphora_engine::LimboError::InvalidArgument(_)) => {
+                    // Pre-checkpoint redo history was truncated before a pin covered `self.shipped_ts`.
+                    // Refuse silently splicing; record a gap and force a fresh base export.
+                    self.pending_link = Some(Link::Gap);
+                    self.needs_base = true;
+                    self.shipped_ts = durable_before;
+                    self.redo_pin =
+                        storage.pin_redo_floor_on_gen(gen_id, durable_before.saturating_add(1));
+                    return Ok(Shipped::default());
+                }
+                Err(e) => return Err(anyhow::anyhow!("reading committed redo records: {e}")),
+            };
 
         // Re-verify generation didn't swap concurrently while reading redo segments.
         if storage.storage_gen() != gen_id {
@@ -396,17 +442,23 @@ impl VersionedShipper {
             return Ok(Shipped::default());
         }
 
-        if records.is_empty() {
-            if self.mode == ArchiveMode::Standalone {
-                let whole_through = self.current_sec(storage).saturating_sub(1);
-                if whole_through > self.archived_through {
-                    self.write_through_mark(blobs, whole_through, until)?;
-                }
+        let shipped = if records.is_empty() {
+            Shipped::default()
+        } else {
+            self.ship_records(storage, blobs, gen_id, durable_before, &records, until)?
+        };
+
+        if self.mode == ArchiveMode::Standalone
+            && storage.storage_gen() == gen_id
+            && durable_before >= latest_published_before
+            && self.shipped_ts >= latest_published_before
+        {
+            let whole_through = now_before_sec.saturating_sub(1);
+            if whole_through > self.archived_through {
+                self.write_through_mark(blobs, whole_through, until)?;
             }
-            return Ok(Shipped::default());
         }
 
-        let shipped = self.ship_records(storage, blobs, gen_id, &records, until)?;
         Ok(shipped)
     }
 
@@ -418,11 +470,40 @@ impl VersionedShipper {
         blobs: &dyn Blobs,
         until: Instant,
     ) -> anyhow::Result<Shipped> {
-        let shipped = self.ship(storage, blobs, until)?;
-        if self.mode == ArchiveMode::Standalone {
-            let now_sec = self.current_sec(storage);
-            if now_sec > self.archived_through {
-                self.write_through_mark(blobs, now_sec, until)?;
+        let _ = self.sync_generation(storage);
+        let gen_id = self.active_gen_id;
+        let latest_ts = storage.latest_published();
+        if storage.durable_published() < latest_ts {
+            storage
+                .wait_durable_fence(DurableFence::new(gen_id, latest_ts))
+                .map_err(|e| {
+                    anyhow::anyhow!("waiting for durable flush before final through mark: {e}")
+                })?;
+        }
+        let mut shipped = self.ship(storage, blobs, until)?;
+        if self.mode == ArchiveMode::Standalone && storage.storage_gen() == self.active_gen_id {
+            let final_sec = self.current_sec(storage);
+            let cur_latest = storage.latest_published();
+            if storage.durable_published() < cur_latest {
+                storage
+                    .wait_durable_fence(DurableFence::new(self.active_gen_id, cur_latest))
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "waiting for trailing durable flush before final through mark: {e}"
+                        )
+                    })?;
+            }
+            if self.shipped_ts < cur_latest {
+                let extra = self.ship(storage, blobs, until)?;
+                shipped.segments = shipped.segments.saturating_add(extra.segments);
+                shipped.bytes = shipped.bytes.saturating_add(extra.bytes);
+            }
+            if storage.storage_gen() == self.active_gen_id
+                && storage.durable_published() >= cur_latest
+                && self.shipped_ts >= cur_latest
+                && final_sec > self.archived_through
+            {
+                self.write_through_mark(blobs, final_sec, until)?;
             }
         }
         Ok(shipped)
@@ -431,10 +512,9 @@ impl VersionedShipper {
     /// Records a quorum-committed replicated [`PitrClose`] marker in the archive (`§1.5`):
     /// 1. Enforces strict monotonic immutability (`closed_sec` strictly increases, `up_to_index`
     ///    never regresses; identical retries are idempotent).
-    /// 2. Ships all committed durable redo records on the active generation first.
-    /// 3. Persists the sealed [`PitrCloseRecord`] and advances the replicated shipped-through
-    ///    Raft-index watermark so no-op Raft indices (`up_to_index > last_data_raft_index`) restore
-    ///    cleanly.
+    /// 2. Ensures all applied commits up through `close.up_to_index` are durable and shipped
+    ///    before advancing the replicated `ThroughKey` watermark.
+    /// 3. Never folds unshipped `storage.latest_raft_index()` into `ThroughKey`.
     pub fn record_pitr_close(
         &mut self,
         storage: &Storage,
@@ -465,6 +545,19 @@ impl VersionedShipper {
             }
         }
 
+        let _ = self.sync_generation(storage);
+        let gen_id = self.active_gen_id;
+        if self.last_raft_index < close.up_to_index {
+            let latest_ts = storage.latest_published();
+            if storage.durable_published() < latest_ts {
+                storage
+                    .wait_durable_fence(DurableFence::new(gen_id, latest_ts))
+                    .map_err(|e| {
+                        anyhow::anyhow!("flushing durable commits before PitrClose: {e}")
+                    })?;
+            }
+        }
+
         let _ = self.ship(storage, blobs, until)?;
 
         let record = PitrCloseRecord {
@@ -476,12 +569,20 @@ impl VersionedShipper {
         let bytes = encode(&record)?;
         create_idempotent(blobs, &key, &bytes, bytes.len(), until)?;
 
-        let covered_index = self
-            .last_raft_index
-            .max(close.up_to_index)
-            .max(storage.latest_raft_index().unwrap_or(0));
-        if covered_index > self.archived_through && !self.needs_base {
-            self.write_through_mark(blobs, covered_index, until)?;
+        let same_gen = storage.storage_gen() == self.active_gen_id;
+        let cur_latest_ts = storage.latest_published();
+        let cur_durable_ts = storage.durable_published();
+        let cur_latest_idx = storage.latest_raft_index().unwrap_or(0);
+        let all_up_to_shipped = self.last_raft_index >= close.up_to_index
+            || (same_gen
+                && cur_durable_ts >= cur_latest_ts
+                && self.shipped_ts >= cur_latest_ts
+                && cur_latest_idx <= close.up_to_index);
+        if !self.needs_base && same_gen && all_up_to_shipped {
+            let covered_index = self.last_raft_index.max(close.up_to_index);
+            if covered_index > self.archived_through {
+                self.write_through_mark(blobs, covered_index, until)?;
+            }
         }
         self.last_pitr_close = Some(close);
         Ok(())
@@ -492,15 +593,19 @@ impl VersionedShipper {
         storage: &Storage,
         blobs: &dyn Blobs,
         gen_id: u64,
+        durable_cap: u64,
         records: &[RedoRecordEntry],
         until: Instant,
     ) -> anyhow::Result<Shipped> {
         let _stream = self.memory.stream(Use::Chunks);
-        let room = self
-            .memory
-            .stream_room(Use::Chunks)?
+        let stream_room = self.memory.stream_room(Use::Chunks)?;
+        // `encode` holds raw payload + sealed output simultaneously (`<= 2 * max_sealed`), while
+        // `blobs.object_max()` caps the sealed object itself (never halved when RAM exceeds it).
+        let max_sealed_u64 = stream_room
+            .checked_div(2)
+            .unwrap_or(0)
             .min(u64::try_from(blobs.object_max())?);
-        let half = usize::try_from(room.checked_div(2).unwrap_or(0))?;
+        let max_sealed = usize::try_from(max_sealed_u64)?;
         let sample = RedoSegment {
             format: ARCHIVE_FORMAT,
             mode: self.mode,
@@ -517,7 +622,7 @@ impl VersionedShipper {
             records: Vec::new(),
         };
         let overhead = segment_overhead(&sample)?;
-        let payload_cap = half.saturating_sub(overhead);
+        let payload_cap = max_sealed.saturating_sub(overhead);
         if payload_cap == 0 {
             return Err(Unrestorable::SegmentPastRoom {
                 key: format!("{}/v2/redo/{gen_id}", self.prefix),
@@ -525,12 +630,67 @@ impl VersionedShipper {
             .into());
         }
 
-        // Encode each committed record in native `MAGIC_V2` wire format with `FLAG_EPOCH_MEMBER`
-        // so restore replays both contiguous and multi-lane-gapped (`9, 12, 13`) records directly
-        // onto `File::Redo` through `Storage::open_recovering_through`.
-        let mut encoded_records: Vec<(&RedoRecordEntry, Vec<u8>)> =
-            Vec::with_capacity(records.len());
+        // Only inspect source disk for authentic `Op::EpochSeal` records when shipping multi-lane
+        // epoch members or timestamp gaps (zero extra disk reads on serial/replicated paths).
+        let has_epoch_or_gap = records
+            .iter()
+            .any(|e| (e.flags & redo::FLAG_EPOCH_MEMBER) != 0)
+            || has_ts_gap(self.shipped_ts, records);
+        let seal_timestamps = if has_epoch_or_gap {
+            collect_authentic_seal_timestamps(storage, self.shipped_ts, durable_cap)?
+        } else {
+            Vec::new()
+        };
+        let seal_wire_len = if has_epoch_or_gap {
+            encode_epoch_seal_wire(u64::MAX, 0, Tally::default())?.len()
+        } else {
+            0
+        };
+
+        let target = ShipTarget {
+            gen_id,
+            overhead,
+            max_sealed,
+            storage,
+            blobs,
+            until,
+        };
+
+        let mut total_shipped = Shipped::default();
+        let mut batch = SegmentBatch::default();
+        let mut epoch_floor = self.shipped_ts;
+        let mut epoch_tally = Tally::default();
+        let mut in_epoch = false;
+        let mut seal_cursor = 0usize;
+
         for entry in records {
+            // Emit any authentic `Op::EpochSeal` closing a preceding parallel epoch strictly before
+            // `entry.record.ts`.
+            while let Some(&seal_ts) = seal_timestamps.get(seal_cursor) {
+                if seal_ts >= entry.record.ts {
+                    break;
+                }
+                seal_cursor = seal_cursor.saturating_add(1);
+                if in_epoch {
+                    let seal_wire = encode_epoch_seal_wire(seal_ts, epoch_floor, epoch_tally)?;
+                    self.push_record_to_batch(
+                        &mut batch,
+                        &target,
+                        &seal_wire,
+                        BatchRecordMeta {
+                            ts: seal_ts,
+                            meta: None,
+                            open_epoch_after: false,
+                            cap: payload_cap,
+                        },
+                        &mut total_shipped,
+                    )?;
+                    epoch_floor = seal_ts;
+                    epoch_tally = Tally::default();
+                    in_epoch = false;
+                }
+            }
+
             match self.mode {
                 ArchiveMode::Standalone => {
                     if entry.meta.commit_sec.is_none() {
@@ -549,151 +709,242 @@ impl VersionedShipper {
                     }
                 }
             }
-            let wire =
+
+            // Preserve authentic record kind: 0-op Raft metadata commits and serial commits never
+            // carry `FLAG_EPOCH_MEMBER`; parallel epoch members preserve `FLAG_EPOCH_MEMBER`.
+            let is_member =
+                !entry.record.ops.is_empty() && (entry.flags & redo::FLAG_EPOCH_MEMBER) != 0;
+            let wire = if is_member {
                 redo::encode_epoch_member_with_meta(entry.record.ts, &entry.record.ops, entry.meta)
-                    .map_err(|e| {
-                        anyhow::anyhow!("encoding redo record ts={}: {e}", entry.record.ts)
-                    })?;
-            if wire.len() > payload_cap {
-                return Err(Unrestorable::SegmentPastRoom {
-                    key: format!("{}/v2/redo/{gen_id}/{}", self.prefix, entry.record.ts),
-                }
-                .into());
+            } else {
+                redo::encode_with_meta(entry.record.ts, &entry.record.ops, entry.meta)
             }
-            encoded_records.push((entry, wire));
+            .map_err(|e| anyhow::anyhow!("encoding redo record ts={}: {e}", entry.record.ts))?;
+
+            let wire_flags = wire.get(4).copied().unwrap_or(0);
+            let hdr_len = redo::header_total_len(wire_flags);
+            let hdr = wire
+                .get(..hdr_len)
+                .ok_or_else(|| anyhow::anyhow!("encoded redo header truncated"))?;
+            let digest = redo::record_digest_bytes(hdr);
+
+            let starts_or_continues_epoch =
+                in_epoch || is_member || entry.record.ts > epoch_floor.saturating_add(1);
+            if starts_or_continues_epoch {
+                in_epoch = true;
+                epoch_tally.count = epoch_tally
+                    .count
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("epoch tally count overflows"))?;
+                epoch_tally.digest ^= digest;
+            } else {
+                epoch_floor = entry.record.ts;
+            }
+
+            // Reserve `seal_wire_len` while inside an epoch so the closing `Op::EpochSeal` always
+            // rides with its final member in the same segment.
+            let data_cap = if in_epoch {
+                payload_cap.saturating_sub(seal_wire_len)
+            } else {
+                payload_cap
+            };
+            self.push_record_to_batch(
+                &mut batch,
+                &target,
+                &wire,
+                BatchRecordMeta {
+                    ts: entry.record.ts,
+                    meta: Some(entry.meta),
+                    open_epoch_after: in_epoch,
+                    cap: data_cap,
+                },
+                &mut total_shipped,
+            )?;
         }
 
-        let mut total_shipped = Shipped::default();
-        let mut cursor = 0usize;
-        let round_now_sec = self.current_sec(storage);
-
-        while cursor < encoded_records.len() {
-            let mut chunk_bytes = 0usize;
-            let mut end = cursor;
-            while let Some((_, wire)) = encoded_records.get(end) {
-                let next_bytes = chunk_bytes.saturating_add(wire.len());
-                if end > cursor && next_bytes > payload_cap {
-                    break;
-                }
-                chunk_bytes = next_bytes;
-                end = end.saturating_add(1);
-            }
-            let slice = encoded_records.get(cursor..end).unwrap_or_default();
-            let (Some((first_entry, _)), Some((last_entry, _))) = (slice.first(), slice.last())
+        if in_epoch {
+            let last_member_ts = batch.last_ts;
+            let Some(&seal_ts) = seal_timestamps
+                .get(seal_cursor..)
+                .unwrap_or_default()
+                .iter()
+                .find(|&&ts| ts > last_member_ts)
             else {
-                break;
+                anyhow::bail!(
+                    "missing authentic Op::EpochSeal covering multi-lane epoch through ts={last_member_ts}"
+                );
             };
-            let first_ts = first_entry.record.ts;
-            let last_ts = last_entry.record.ts;
+            let seal_wire = encode_epoch_seal_wire(seal_ts, epoch_floor, epoch_tally)?;
+            self.push_record_to_batch(
+                &mut batch,
+                &target,
+                &seal_wire,
+                BatchRecordMeta {
+                    ts: seal_ts,
+                    meta: None,
+                    open_epoch_after: false,
+                    cap: payload_cap,
+                },
+                &mut total_shipped,
+            )?;
+        }
 
-            let mut min_sec: Option<u64> = None;
-            let mut max_sec: Option<u64> = None;
-            let mut min_idx: Option<u64> = None;
-            let mut max_idx: Option<u64> = None;
-            let mut payload = Vec::with_capacity(chunk_bytes);
-            for (entry, wire) in slice {
-                if let Some(sec) = entry.meta.commit_sec {
-                    min_sec = Some(min_sec.map_or(sec, |m| m.min(sec)));
-                    max_sec = Some(max_sec.map_or(sec, |m| m.max(sec)));
-                }
-                if let Some(idx) = entry.meta.raft_index {
-                    min_idx = Some(min_idx.map_or(idx, |m| m.min(idx)));
-                    max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
-                }
-                payload.extend_from_slice(wire);
-            }
-
-            let is_last_part = end == encoded_records.len();
-            let (marks, through) = match self.mode {
-                ArchiveMode::Standalone => {
-                    let marks = min_sec.zip(max_sec);
-                    let t = if is_last_part {
-                        round_now_sec
-                            .saturating_sub(1)
-                            .max(self.archived_through)
-                            .max(max_sec.map_or(0, |hi| hi.saturating_sub(1)))
-                    } else {
-                        max_sec
-                            .map_or(self.archived_through, |hi| hi.saturating_sub(1))
-                            .max(self.archived_through)
-                    };
-                    (marks, t)
-                }
-                ArchiveMode::Replicated => {
-                    let marks = min_idx.zip(max_idx);
-                    let t = max_idx.unwrap_or(0).max(self.last_raft_index);
-                    (marks, t)
-                }
-            };
-
-            let unknown_from = self.pending_unknown_from;
-            let link = self.pending_link;
-            let segment = RedoSegment {
-                format: ARCHIVE_FORMAT,
-                mode: self.mode,
-                gen_id,
-                first_ts,
-                last_ts,
-                min_commit_sec: min_sec,
-                max_commit_sec: max_sec,
-                min_raft_index: min_idx,
-                max_raft_index: max_idx,
-                through,
-                unknown_from,
-                record_count: u64::try_from(slice.len())?,
-                records: payload,
-            };
-            let seg_key = RedoSegmentKey {
-                gen_id,
-                first_ts,
-                last_ts,
-                mode: self.mode,
-                marks,
-                through,
-                unknown_from,
-                link,
-            }
-            .key(&self.prefix);
-            let sealed_bytes = encode(&segment)?;
-            let sealed_len = u64::try_from(sealed_bytes.len())?;
-            let _held = self
-                .memory
-                .take(Use::Chunks, ship_charge(sealed_len))
-                .map_err(|_| {
-                    anyhow::Error::from(Unrestorable::SegmentPastRoom {
-                        key: seg_key.clone(),
-                    })
-                })?;
-            create_idempotent(blobs, &seg_key, &sealed_bytes, half.max(1), until)?;
-            drop(_held);
-
-            // Advance durable cursor and redo floor pin ONLY AFTER durable `Blobs::create`.
-            self.shipped_ts = last_ts;
-            if let Some(hi) = max_sec {
-                self.last_commit_sec = self.last_commit_sec.max(hi);
-            }
-            if let Some(hi) = max_idx {
-                self.last_raft_index = self.last_raft_index.max(hi);
-            }
-            self.archived_through = self.archived_through.max(through);
-            self.pending_link = None;
-            self.pending_unknown_from = None;
-            self.redo_bytes_since_base = self.redo_bytes_since_base.saturating_add(sealed_len);
-            if let Some(old_through) = self.through_key.take() {
-                let _ = blobs.delete(&old_through, until);
-            }
-            if let Some(pin) = self.redo_pin.as_mut() {
-                pin.advance(last_ts.saturating_add(1));
-            } else {
-                self.redo_pin = storage.pin_redo_floor_on_gen(gen_id, last_ts.saturating_add(1));
-            }
-
-            total_shipped.segments = total_shipped.segments.saturating_add(1);
-            total_shipped.bytes = total_shipped.bytes.saturating_add(sealed_len);
-            cursor = end;
+        if !batch.is_empty() {
+            self.flush_segment_batch(&mut batch, &target, &mut total_shipped)?;
         }
 
         Ok(total_shipped)
+    }
+
+    fn push_record_to_batch(
+        &mut self,
+        batch: &mut SegmentBatch,
+        target: &ShipTarget<'_>,
+        wire: &[u8],
+        rec: BatchRecordMeta,
+        total_shipped: &mut Shipped,
+    ) -> anyhow::Result<()> {
+        if wire.len() > rec.cap {
+            return Err(Unrestorable::SegmentPastRoom {
+                key: format!("{}/v2/redo/{}/{}", self.prefix, target.gen_id, rec.ts),
+            }
+            .into());
+        }
+        if !batch.is_empty() && batch.payload.len().saturating_add(wire.len()) > rec.cap {
+            self.flush_segment_batch(batch, target, total_shipped)?;
+        }
+        let charge = self
+            .memory
+            .take(Use::Chunks, u64::try_from(wire.len())?)
+            .map_err(|_| {
+                anyhow::Error::from(Unrestorable::SegmentPastRoom {
+                    key: format!("{}/v2/redo/{}/{}", self.prefix, target.gen_id, rec.ts),
+                })
+            })?;
+        batch.push(wire, charge, rec.ts, rec.meta, rec.open_epoch_after);
+        Ok(())
+    }
+
+    fn flush_segment_batch(
+        &mut self,
+        batch: &mut SegmentBatch,
+        target: &ShipTarget<'_>,
+        total_shipped: &mut Shipped,
+    ) -> anyhow::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let gen_id = target.gen_id;
+        let first_ts = batch.first_ts;
+        let last_ts = batch.last_ts;
+        let record_count = batch.record_count;
+        let open_epoch = batch.open_epoch;
+
+        // Deterministic segment `through` derived strictly from batched records (never volatile
+        // wall clock) so lost-reply retries hit `BlobRefusal::Exists` idempotently (`safe-to-rerun`).
+        let (min_sec, max_sec, min_idx, max_idx, marks, through) = if open_epoch {
+            (None, None, None, None, None, self.archived_through)
+        } else {
+            match self.mode {
+                ArchiveMode::Standalone => {
+                    let marks = batch.min_sec.zip(batch.max_sec);
+                    let t = batch
+                        .max_sec
+                        .map_or(self.archived_through, |hi| hi.saturating_sub(1))
+                        .max(self.archived_through);
+                    (batch.min_sec, batch.max_sec, None, None, marks, t)
+                }
+                ArchiveMode::Replicated => {
+                    let marks = batch.min_idx.zip(batch.max_idx);
+                    let t = batch.max_idx.unwrap_or(0).max(self.last_raft_index);
+                    (None, None, batch.min_idx, batch.max_idx, marks, t)
+                }
+            }
+        };
+
+        let unknown_from = self.pending_unknown_from;
+        // Chain every normal continuation explicitly to `self.shipped_ts` (`Link::Whole`) so
+        // restore planners detect any missing intermediate segment fail-closed (`AC-T1.12.4`).
+        let link = self.pending_link.or(Some(Link::Whole(self.shipped_ts)));
+        let seg_key = RedoSegmentKey {
+            gen_id,
+            first_ts,
+            last_ts,
+            mode: self.mode,
+            marks,
+            through,
+            unknown_from,
+            link,
+        }
+        .key(&self.prefix);
+
+        // Charge the sealed output BEFORE encoding so `payload + sealed` stays strictly inside
+        // `Use::Chunks` (`AC-MB.1.2`).
+        let sealed_reserve = u64::try_from(batch.payload.len().saturating_add(target.overhead))?;
+        let sealed_charge = self.memory.take(Use::Chunks, sealed_reserve).map_err(|_| {
+            anyhow::Error::from(Unrestorable::SegmentPastRoom {
+                key: seg_key.clone(),
+            })
+        })?;
+
+        let payload = std::mem::take(&mut batch.payload);
+        let segment = RedoSegment {
+            format: ARCHIVE_FORMAT,
+            mode: self.mode,
+            gen_id,
+            first_ts,
+            last_ts,
+            min_commit_sec: min_sec,
+            max_commit_sec: max_sec,
+            min_raft_index: min_idx,
+            max_raft_index: max_idx,
+            through,
+            unknown_from,
+            record_count,
+            records: payload,
+        };
+        let sealed_bytes = encode(&segment)?;
+        // Drop raw `segment.records` and its payload charges before network upload completes.
+        drop(segment);
+        batch.clear_charges();
+
+        let sealed_len = u64::try_from(sealed_bytes.len())?;
+        create_idempotent(
+            target.blobs,
+            &seg_key,
+            &sealed_bytes,
+            target.max_sealed.max(1),
+            target.until,
+        )?;
+        drop(sealed_charge);
+
+        // Advance durable cursor and redo floor pin ONLY AFTER durable `Blobs::create`.
+        self.shipped_ts = last_ts;
+        if let Some(hi) = max_sec {
+            self.last_commit_sec = self.last_commit_sec.max(hi);
+        }
+        if let Some(hi) = max_idx {
+            self.last_raft_index = self.last_raft_index.max(hi);
+        }
+        self.archived_through = self.archived_through.max(through);
+        self.pending_link = None;
+        self.pending_unknown_from = None;
+        self.redo_bytes_since_base = self.redo_bytes_since_base.saturating_add(sealed_len);
+        if let Some(old_through) = self.through_key.take() {
+            let _ = target.blobs.delete(&old_through, target.until);
+        }
+        if let Some(pin) = self.redo_pin.as_mut() {
+            pin.advance(last_ts.saturating_add(1));
+        } else {
+            self.redo_pin = target
+                .storage
+                .pin_redo_floor_on_gen(gen_id, last_ts.saturating_add(1));
+        }
+
+        total_shipped.segments = total_shipped.segments.saturating_add(1);
+        total_shipped.bytes = total_shipped.bytes.saturating_add(sealed_len);
+        batch.reset_meta();
+        Ok(())
     }
 
     fn write_through_mark(
@@ -725,4 +976,150 @@ impl VersionedShipper {
         self.archived_through = self.archived_through.max(through);
         Ok(())
     }
+}
+
+struct ShipTarget<'a> {
+    gen_id: u64,
+    overhead: usize,
+    max_sealed: usize,
+    storage: &'a Storage,
+    blobs: &'a dyn Blobs,
+    until: Instant,
+}
+
+struct BatchRecordMeta {
+    ts: u64,
+    meta: Option<CommitMeta>,
+    open_epoch_after: bool,
+    cap: usize,
+}
+
+#[derive(Default)]
+struct SegmentBatch {
+    payload: Vec<u8>,
+    charges: Vec<Charge>,
+    first_ts: u64,
+    last_ts: u64,
+    record_count: u64,
+    min_sec: Option<u64>,
+    max_sec: Option<u64>,
+    min_idx: Option<u64>,
+    max_idx: Option<u64>,
+    open_epoch: bool,
+}
+
+impl SegmentBatch {
+    fn is_empty(&self) -> bool {
+        self.record_count == 0
+    }
+
+    fn push(
+        &mut self,
+        wire: &[u8],
+        charge: Charge,
+        ts: u64,
+        meta: Option<CommitMeta>,
+        open_epoch_after: bool,
+    ) {
+        if self.record_count == 0 {
+            self.first_ts = ts;
+        }
+        self.last_ts = ts;
+        self.record_count = self.record_count.saturating_add(1);
+        if let Some(m) = meta {
+            if let Some(sec) = m.commit_sec {
+                self.min_sec = Some(self.min_sec.map_or(sec, |cur| cur.min(sec)));
+                self.max_sec = Some(self.max_sec.map_or(sec, |cur| cur.max(sec)));
+            }
+            if let Some(idx) = m.raft_index {
+                self.min_idx = Some(self.min_idx.map_or(idx, |cur| cur.min(idx)));
+                self.max_idx = Some(self.max_idx.map_or(idx, |cur| cur.max(idx)));
+            }
+        }
+        self.open_epoch = open_epoch_after;
+        self.charges.push(charge);
+        self.payload.extend_from_slice(wire);
+    }
+
+    fn clear_charges(&mut self) {
+        self.charges.clear();
+    }
+
+    fn reset_meta(&mut self) {
+        self.first_ts = 0;
+        self.last_ts = 0;
+        self.record_count = 0;
+        self.min_sec = None;
+        self.max_sec = None;
+        self.min_idx = None;
+        self.max_idx = None;
+        self.open_epoch = false;
+    }
+}
+
+fn has_ts_gap(prev_shipped_ts: u64, records: &[RedoRecordEntry]) -> bool {
+    let mut expected_prev = prev_shipped_ts;
+    for entry in records {
+        if entry.record.ts > expected_prev.saturating_add(1) {
+            return true;
+        }
+        expected_prev = entry.record.ts;
+    }
+    false
+}
+
+fn collect_authentic_seal_timestamps(
+    storage: &Storage,
+    after_ts: u64,
+    through_ts: u64,
+) -> anyhow::Result<Vec<u64>> {
+    let disk = storage.active_disk();
+    let mut seals: Vec<u64> = Vec::new();
+    for lane in 0..disk.lanes() {
+        for turn in 0..2 {
+            let raw = redo::read_raw_segment(&*disk, lane, turn).map_err(|e| {
+                anyhow::anyhow!("reading redo segment ({lane},{turn}) for epoch seals: {e}")
+            })?;
+            if raw.is_empty() {
+                continue;
+            }
+            let spans = redo::decode_spans_with_meta(&raw).map_err(|e| {
+                anyhow::anyhow!("decoding redo segment ({lane},{turn}) for epoch seals: {e}")
+            })?;
+            let fresh = spans
+                .iter()
+                .skip_while(|(r, _, _, _)| r.ts <= after_ts)
+                .take_while(|(r, _, _, _)| r.ts > after_ts);
+            for (record, _, _, _) in fresh {
+                if record.ts <= through_ts
+                    && record.ops.len() == 1
+                    && matches!(
+                        record.ops.first(),
+                        Some(Op::EpochSeal { from_ts, .. }) if *from_ts < record.ts
+                    )
+                {
+                    seals.push(record.ts);
+                }
+            }
+        }
+    }
+    seals.sort_unstable();
+    seals.dedup();
+    Ok(seals)
+}
+
+fn encode_epoch_seal_wire(seal_ts: u64, from_ts: u64, above: Tally) -> anyhow::Result<Vec<u8>> {
+    redo::encode(
+        seal_ts,
+        &[Op::EpochSeal {
+            from_ts,
+            members: EpochMembers {
+                floor: from_ts,
+                split_ts: from_ts,
+                below: Tally::default(),
+                above,
+            },
+        }],
+    )
+    .map_err(|e| anyhow::anyhow!("encoding authentic Op::EpochSeal ts={seal_ts}: {e}"))
 }

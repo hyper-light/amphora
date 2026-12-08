@@ -7,8 +7,8 @@
 //! [`Drills`], checks disk headroom via [`admit`], paces every step via [`Pacer`] / [`Foreground`],
 //! and exits cleanly with [`Stopped`] on shutdown.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use amphora_api::blobs::Blobs;
 use amphora_engine::storage::versioned::switch::Storage;
 
-use super::super::check::{Check, CheckCounters, check_due};
+use super::super::check::{Check, CheckCounters, CheckFailure, check_due};
 use super::super::drill::{
     Budget as DiskBudget, CheckPolicy, DrillMeter, Drills, Foreground, Pacer, Stopped, Unpaced,
     admit, next_random,
 };
 use super::super::ship::{RESTORE_OBJECTIVE_S, Shipped};
+use super::base::GenerationSwapped;
 use super::check::{CheckRequest, restore_and_check_versioned_within};
 use super::format::DialectKind;
 use super::plan;
@@ -66,12 +67,134 @@ pub struct VersionedStatus {
     pub last_check: Option<Check>,
 }
 
-/// Event sent to the event-driven background shipping thread (`event-driven`).
-enum ShipEvent {
-    Wake,
-    PitrClose(PitrClose),
-    ExportBase,
-    Shutdown,
+/// Event-driven wakeup and bounded command inbox shared between callers and [`ShipWorker`].
+///
+/// Coalesces `wake`, `force_base`, and `shutdown` in `O(1)` memory without picked channel sizes,
+/// bounds queued `PitrClose` entries strictly by `memory_cap / size_of::<PitrClose>()`, and
+/// guarantees `shutdown` can NEVER block or be dropped on [`Drop`].
+struct ShipSignal {
+    wake: bool,
+    force_base: bool,
+    shutdown: bool,
+    stopped: bool,
+    closes: VecDeque<PitrClose>,
+}
+
+#[derive(Clone)]
+struct ShipInbox {
+    state: Arc<(Mutex<ShipSignal>, Condvar)>,
+    closes_cap: usize,
+}
+
+impl ShipInbox {
+    fn new(memory_cap: usize) -> Self {
+        let entry_bytes = std::mem::size_of::<PitrClose>().max(1);
+        let closes_cap = memory_cap.checked_div(entry_bytes).unwrap_or(0).max(1);
+        Self {
+            state: Arc::new((
+                Mutex::new(ShipSignal {
+                    wake: true,
+                    force_base: false,
+                    shutdown: false,
+                    stopped: false,
+                    closes: VecDeque::new(),
+                }),
+                Condvar::new(),
+            )),
+            closes_cap,
+        }
+    }
+
+    fn wake(&self) {
+        if let Ok(mut sig) = self.state.0.lock() {
+            if !sig.stopped {
+                sig.wake = true;
+                self.state.1.notify_one();
+            }
+        }
+    }
+
+    fn request_base(&self) -> anyhow::Result<()> {
+        let mut sig = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("versioned shipping inbox lock was poisoned"))?;
+        if sig.stopped || sig.shutdown {
+            anyhow::bail!("versioned shipping thread has stopped");
+        }
+        sig.force_base = true;
+        sig.wake = true;
+        self.state.1.notify_one();
+        Ok(())
+    }
+
+    fn request_mending_base(&self) {
+        if let Ok(mut sig) = self.state.0.lock()
+            && !sig.stopped
+            && !sig.shutdown
+        {
+            sig.force_base = true;
+            sig.wake = true;
+            self.state.1.notify_one();
+        }
+    }
+
+    fn enqueue_pitr_close(&self, close: PitrClose) -> anyhow::Result<()> {
+        let mut sig = self
+            .state
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("versioned shipping inbox lock was poisoned"))?;
+        if sig.stopped || sig.shutdown {
+            anyhow::bail!("versioned shipping thread has stopped");
+        }
+        if sig.closes.len() >= self.closes_cap {
+            anyhow::bail!(
+                "pending PitrClose queue reached memory_cap bound ({} entries)",
+                self.closes_cap
+            );
+        }
+        sig.closes.push_back(close);
+        sig.wake = true;
+        self.state.1.notify_one();
+        Ok(())
+    }
+
+    fn signal_shutdown(&self) {
+        if let Ok(mut sig) = self.state.0.lock() {
+            sig.shutdown = true;
+            sig.wake = true;
+            self.state.1.notify_all();
+        }
+    }
+
+    fn mark_stopped(&self) {
+        if let Ok(mut sig) = self.state.0.lock() {
+            sig.stopped = true;
+            self.state.1.notify_all();
+        }
+    }
+
+    /// Sleeps until woken, then drains all coalesced flags and queued [`PitrClose`] items into the
+    /// worker's persistent state. Returns `Some(shutdown)` or `None` if the lock was poisoned.
+    fn wait_and_drain(
+        &self,
+        pending_force_base: &mut bool,
+        pending_closes: &mut VecDeque<PitrClose>,
+    ) -> Option<bool> {
+        let mut sig = self.state.0.lock().ok()?;
+        while !sig.wake && !sig.shutdown && !sig.force_base && sig.closes.is_empty() {
+            sig = self.state.1.wait(sig).ok()?;
+        }
+        sig.wake = false;
+        if sig.force_base {
+            *pending_force_base = true;
+            sig.force_base = false;
+        }
+        pending_closes.extend(sig.closes.drain(..));
+        Some(sig.shutdown)
+    }
 }
 
 /// Cloneable status/metrics handle for a running [`VersionedShipping`] background worker.
@@ -144,7 +267,7 @@ impl VersionedShipping {
 
 /// Owning handle controlling the event-driven background [`VersionedShipping`] and check threads.
 pub struct VersionedShippingHandle {
-    events: SyncSender<ShipEvent>,
+    inbox: ShipInbox,
     shipping: VersionedShipping,
     ship_thread: Option<JoinHandle<()>>,
 }
@@ -180,22 +303,14 @@ impl VersionedShippingHandle {
             foreground: Arc::clone(&foreground),
         };
 
-        // Bounded queue: commits coalesce onto `Wake`, while ordered `PitrClose` / `Shutdown`
-        // signals are delivered synchronously without polling.
-        let (tx, rx) = mpsc::sync_channel::<ShipEvent>(
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .saturating_mul(2)
-                .max(4),
-        );
-        let _ = tx.try_send(ShipEvent::Wake);
-
+        let inbox = ShipInbox::new(archive.memory_cap);
         let feed = Arc::new(CheckFeed::default());
         let check_thread = build_checker(
             &archive,
             Arc::clone(&foreground),
             Arc::clone(&counters),
             Arc::clone(&meter),
+            inbox.clone(),
         )?
         .map(|checker| {
             let feed_ref = Arc::clone(&feed);
@@ -212,13 +327,16 @@ impl VersionedShippingHandle {
             shipper,
             shipping: shipping.clone(),
             feed,
+            pending_force_base: false,
+            pending_closes: VecDeque::new(),
         };
+        let worker_inbox = inbox.clone();
         let ship_thread = std::thread::Builder::new()
             .name("amphora-vbackup".to_owned())
-            .spawn(move || worker.run(&rx, check_thread))?;
+            .spawn(move || worker.run(&worker_inbox, check_thread))?;
 
         Ok(Self {
-            events: tx,
+            inbox,
             shipping,
             ship_thread: Some(ship_thread),
         })
@@ -232,30 +350,24 @@ impl VersionedShippingHandle {
     /// Wakes the shipping thread after a commit and notifies the check pacer (`T-T1.12.C8`).
     pub fn notify_commit(&self) {
         self.shipping.foreground.committed();
-        match self.events.try_send(ShipEvent::Wake) {
-            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
-        }
+        self.inbox.wake();
     }
 
     /// Requests an immediate online base export on the next shipping round.
     pub fn request_base(&self) -> anyhow::Result<()> {
-        self.events
-            .send(ShipEvent::ExportBase)
-            .map_err(|_| anyhow::anyhow!("versioned shipping thread has stopped"))
+        self.inbox.request_base()
     }
 
     /// Enqueues a quorum-committed replicated [`PitrClose`] to be archived in order.
     pub fn record_pitr_close(&self, close: PitrClose) -> anyhow::Result<()> {
-        self.events
-            .send(ShipEvent::PitrClose(close))
-            .map_err(|_| anyhow::anyhow!("versioned shipping thread has stopped"))
+        self.inbox.enqueue_pitr_close(close)
     }
 
     /// Signals graceful shutdown: ships final durable redo + quiet standalone `through` marker,
     /// stops any check under way cleanly with [`Stopped`], and joins both background threads.
     pub fn shutdown(mut self) -> anyhow::Result<()> {
         self.shipping.foreground.end();
-        let _ = self.events.send(ShipEvent::Shutdown);
+        self.inbox.signal_shutdown();
         if let Some(handle) = self.ship_thread.take() {
             handle
                 .join()
@@ -268,7 +380,7 @@ impl VersionedShippingHandle {
 impl Drop for VersionedShippingHandle {
     fn drop(&mut self) {
         self.shipping.foreground.end();
-        let _ = self.events.try_send(ShipEvent::Shutdown);
+        self.inbox.signal_shutdown();
         if let Some(handle) = self.ship_thread.take() {
             let _ = handle.join();
         }
@@ -281,46 +393,41 @@ struct ShipWorker {
     shipper: VersionedShipper,
     shipping: VersionedShipping,
     feed: Arc<CheckFeed>,
+    pending_force_base: bool,
+    pending_closes: VecDeque<PitrClose>,
+}
+
+#[derive(Default)]
+struct RoundProgress {
+    shipped: Shipped,
+    bases: u64,
 }
 
 impl ShipWorker {
-    fn run(mut self, rx: &Receiver<ShipEvent>, check_thread: Option<JoinHandle<()>>) {
+    fn run(mut self, inbox: &ShipInbox, check_thread: Option<JoinHandle<()>>) {
         let mut shutdown = false;
         while !shutdown {
-            let Ok(event) = rx.recv() else {
+            let Some(should_shutdown) =
+                inbox.wait_and_drain(&mut self.pending_force_base, &mut self.pending_closes)
+            else {
                 break;
             };
-            let mut force_base = false;
-            let mut closes = Vec::new();
-            match event {
-                ShipEvent::Wake => {}
-                ShipEvent::ExportBase => force_base = true,
-                ShipEvent::PitrClose(c) => closes.push(c),
-                ShipEvent::Shutdown => shutdown = true,
-            }
-            // Coalesce immediately queued wakes without losing ordered closes or shutdown.
-            while let Ok(next) = rx.try_recv() {
-                match next {
-                    ShipEvent::Wake => {}
-                    ShipEvent::ExportBase => force_base = true,
-                    ShipEvent::PitrClose(c) => closes.push(c),
-                    ShipEvent::Shutdown => shutdown = true,
-                }
-            }
+            shutdown = should_shutdown;
 
-            let res = self.run_round(force_base, &closes, shutdown);
+            let mut progress = RoundProgress::default();
+            let res = self.run_round(shutdown, &mut progress);
             match res {
-                Ok((shipped, base_exported)) => {
+                Ok(()) => {
                     self.shipping.record(|s| {
                         s.rounds = s.rounds.saturating_add(1);
-                        s.shipped.segments = s.shipped.segments.saturating_add(shipped.segments);
-                        s.shipped.bytes = s.shipped.bytes.saturating_add(shipped.bytes);
-                        if base_exported {
-                            s.bases = s.bases.saturating_add(1);
-                        }
+                        s.shipped.segments =
+                            s.shipped.segments.saturating_add(progress.shipped.segments);
+                        s.shipped.bytes = s.shipped.bytes.saturating_add(progress.shipped.bytes);
+                        s.bases = s.bases.saturating_add(progress.bases);
                     });
                     let latest_base = self.shipper.latest_base().map(|b| b.id);
-                    self.feed.round(latest_base, shipped.bytes, shutdown);
+                    self.feed
+                        .round(latest_base, progress.shipped.bytes, shutdown);
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -330,6 +437,10 @@ impl ShipWorker {
                         error = %msg,
                     );
                     self.shipping.record(|s| {
+                        s.shipped.segments =
+                            s.shipped.segments.saturating_add(progress.shipped.segments);
+                        s.shipped.bytes = s.shipped.bytes.saturating_add(progress.shipped.bytes);
+                        s.bases = s.bases.saturating_add(progress.bases);
                         s.failures = s.failures.saturating_add(1);
                         s.last_failure = Some(msg);
                     });
@@ -341,6 +452,7 @@ impl ShipWorker {
             }
         }
 
+        inbox.mark_stopped();
         self.shipping.foreground.end();
         self.feed
             .round(self.shipper.latest_base().map(|b| b.id), 0, true);
@@ -350,25 +462,24 @@ impl ShipWorker {
         self.shipping.record(|s| s.ended = true);
     }
 
-    fn run_round(
-        &mut self,
-        force_base: bool,
-        closes: &[PitrClose],
-        final_round: bool,
-    ) -> anyhow::Result<(Shipped, bool)> {
+    fn run_round(&mut self, final_round: bool, progress: &mut RoundProgress) -> anyhow::Result<()> {
         let until = Instant::now()
             .checked_add(self.archive.patience)
             .unwrap_or_else(Instant::now);
-        let mut shipped = if final_round {
+        let first_ship = if final_round {
             self.shipper
                 .ship_final_through(&self.storage, self.archive.blobs.as_ref(), until)?
         } else {
             self.shipper
                 .ship(&self.storage, self.archive.blobs.as_ref(), until)?
         };
+        progress.shipped.segments = progress
+            .shipped
+            .segments
+            .saturating_add(first_ship.segments);
+        progress.shipped.bytes = progress.shipped.bytes.saturating_add(first_ship.bytes);
 
-        let mut base_exported = false;
-        let due = force_base
+        let due = self.pending_force_base
             || plan::base_due(
                 self.shipper.latest_base().map(|b| b.total_bytes),
                 self.shipper.redo_bytes_since_base(),
@@ -377,34 +488,52 @@ impl ShipWorker {
                 RESTORE_OBJECTIVE_S,
             );
         if due {
-            let _ = self.shipper.export_base(
-                &self.storage,
-                self.archive.blobs.as_ref(),
-                self.archive.memory_cap,
-                until,
-            )?;
-            base_exported = true;
+            loop {
+                match self.shipper.export_base(
+                    &self.storage,
+                    self.archive.blobs.as_ref(),
+                    self.archive.memory_cap,
+                    until,
+                ) {
+                    Ok(_) => {
+                        self.pending_force_base = false;
+                        progress.bases = progress.bases.saturating_add(1);
+                        break;
+                    }
+                    Err(e)
+                        if e.downcast_ref::<GenerationSwapped>().is_some()
+                            && Instant::now() < until =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             if final_round {
                 let extra = self.shipper.ship_final_through(
                     &self.storage,
                     self.archive.blobs.as_ref(),
                     until,
                 )?;
-                shipped.segments = shipped.segments.saturating_add(extra.segments);
-                shipped.bytes = shipped.bytes.saturating_add(extra.bytes);
+                progress.shipped.segments =
+                    progress.shipped.segments.saturating_add(extra.segments);
+                progress.shipped.bytes = progress.shipped.bytes.saturating_add(extra.bytes);
             }
         }
 
-        for &close in closes {
+        // Pop each quorum-committed `PitrClose` ONLY AFTER durable archive persistence so
+        // transient blob failures never drop a close or allow later closes to leapfrog it.
+        while let Some(&close) = self.pending_closes.front() {
             self.shipper.record_pitr_close(
                 &self.storage,
                 close,
                 self.archive.blobs.as_ref(),
                 until,
             )?;
+            let _ = self.pending_closes.pop_front();
         }
 
-        Ok((shipped, base_exported))
+        Ok(())
     }
 }
 
@@ -460,6 +589,8 @@ struct VersionedChecker {
     counters: Arc<CheckCounters>,
     meter: Arc<DrillMeter>,
     pacer: Option<Pacer>,
+    use_disk_budget: bool,
+    inbox: ShipInbox,
     drills: Drills,
     random: u64,
     last_check: Option<(u64, u64)>,
@@ -477,15 +608,22 @@ fn build_checker(
     foreground: Arc<Foreground>,
     counters: Arc<CheckCounters>,
     meter: Arc<DrillMeter>,
+    inbox: ShipInbox,
 ) -> anyhow::Result<Option<VersionedChecker>> {
-    let scratch = match &archive.check {
+    let (scratch, use_disk_budget) = match &archive.check {
         CheckPolicy::Off => return Ok(None),
-        CheckPolicy::Scratch(Some(path)) => path.clone(),
-        CheckPolicy::Scratch(None) | CheckPolicy::Continuous | CheckPolicy::Shared(_) => {
+        CheckPolicy::Scratch(Some(path)) => (path.clone(), false),
+        CheckPolicy::Scratch(None) => {
             let Some(ref src) = archive.source_path else {
                 return Ok(None);
             };
-            suffixed(src, ".check")
+            (suffixed(src, ".check"), false)
+        }
+        CheckPolicy::Continuous | CheckPolicy::Shared(_) => {
+            let Some(ref src) = archive.source_path else {
+                return Ok(None);
+            };
+            (suffixed(src, ".check"), true)
         }
     };
     let Some(ref source_digest) = archive.source_digest else {
@@ -509,6 +647,8 @@ fn build_checker(
         counters,
         meter,
         pacer,
+        use_disk_budget,
+        inbox,
         drills: Drills::default(),
         random: u64::from_le_bytes(seed),
         last_check: None,
@@ -528,7 +668,8 @@ impl VersionedChecker {
             if !check_due(self.last_check, newest_base, self.log_since_check) {
                 continue;
             }
-            if let Some(budget) = self.disk_budget()
+            if self.use_disk_budget
+                && let Some(budget) = self.disk_budget()
                 && let Err(why) = admit(&budget)
             {
                 self.meter.defer(why);
@@ -548,7 +689,21 @@ impl VersionedChecker {
                 until,
             ) {
                 Ok(Some(s)) => s,
-                Ok(None) | Err(_) => continue,
+                Ok(None) => continue,
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    tracing::warn!(
+                        target: "amphora.backup.versioned",
+                        event = "check_failed_to_run",
+                        prefix = %self.prefix,
+                        error = %why,
+                    );
+                    shipping.record(|s| {
+                        s.failures = s.failures.saturating_add(1);
+                        s.last_failure = Some(why);
+                    });
+                    continue;
+                }
             };
             if let Ok(Some(rows)) = (self.source_digest)(newest_sec) {
                 let draw = next_random(&mut self.random);
@@ -618,8 +773,12 @@ impl VersionedChecker {
                         Check::SourceMoved { .. } | Check::Empty => {
                             let _ = remove_versioned(&self.scratch);
                         }
-                        Check::Failed { .. } => {
-                            // Keep failed scratch directory for inspection until next check.
+                        Check::Failed { why, .. } => {
+                            // Keep failed scratch directory for inspection until next check, and
+                            // request a mending base whenever the archive lacks frames/base.
+                            if matches!(why, CheckFailure::Lacking { .. }) {
+                                self.inbox.request_mending_base();
+                            }
                         }
                     }
                     shipping.record(|s| s.last_check = Some(out.check));
@@ -629,9 +788,20 @@ impl VersionedChecker {
                     let _ = remove_versioned(&self.scratch);
                     break;
                 }
-                Err(_) => {
+                Err(e) => {
                     let _ = cleanup_restoring_versioned(&self.scratch);
                     let _ = remove_versioned(&self.scratch);
+                    let why = format!("{e:#}");
+                    tracing::warn!(
+                        target: "amphora.backup.versioned",
+                        event = "check_failed_to_run",
+                        prefix = %self.prefix,
+                        error = %why,
+                    );
+                    shipping.record(|s| {
+                        s.failures = s.failures.saturating_add(1);
+                        s.last_failure = Some(why);
+                    });
                 }
             }
         }
@@ -674,9 +844,20 @@ fn dir_size_bytes(dir: &Path) -> std::io::Result<u64> {
 }
 
 fn free_disk_bytes(path: &Path) -> Option<u64> {
-    let dir = path
+    let mut dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs4::available_space(dir).ok()
+    loop {
+        if let Ok(avail) = fs4::available_space(dir) {
+            return Some(avail);
+        }
+        let Some(parent) = dir.parent() else {
+            return fs4::available_space(Path::new(".")).ok();
+        };
+        if parent.as_os_str().is_empty() {
+            return fs4::available_space(Path::new(".")).ok();
+        }
+        dir = parent;
+    }
 }

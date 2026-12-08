@@ -1368,6 +1368,25 @@ impl Storage {
         self.current_gen.load().db.disk()
     }
 
+    /// Cold read-only lookup of the durable checkpoint `(ts, commit_sec, raft_index)` strictly on
+    /// generation `gen_id`, returning `Ok(None)` if a snapshot swap has already moved past
+    /// `gen_id` (`S4a`).
+    pub fn durable_checkpoint_info_on_gen(
+        &self,
+        gen_id: u64,
+    ) -> Result<Option<(Ts, Option<u64>, Option<u64>)>> {
+        let gen = self.current_gen.load();
+        if gen.gen_id != gen_id {
+            return Ok(None);
+        }
+        let state = super::durable::durable_checkpoint_state(&*gen.db.disk())?;
+        Ok(Some((
+            state.checkpoint_ts,
+            state.commit_sec,
+            state.raft_index,
+        )))
+    }
+
     /// Validates and streams a logical v2 snapshot directly into a fresh `gen-<N+1>/` directory,
     /// durably publishes `CURRENT` via write + fsync + atomic rename + parent `sync_dir()`, swaps
     /// the active [`Generation`] lock-free, invalidates cached schemas/copies, arms deferred unlink

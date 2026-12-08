@@ -276,12 +276,14 @@ struct Journal {
 pub(super) struct DurableCheckpointState {
     pub(super) checkpoint_ts: u64,
     pub(super) cut_pending: bool,
+    pub(super) commit_sec: Option<u64>,
+    pub(super) raft_index: Option<u64>,
 }
 
-/// Returns the durable checkpoint timestamp and `cut_pending` status recorded in `File::Data` /
-/// `File::Journal*` on `disk`. Used by [`super::redo::read_committed_records`] so raw-disk seal
-/// validation starts from the true durable checkpoint floor and never leaks stale post-cut redo
-/// records after an interrupted exact-cut recovery (`safe-to-rerun`).
+/// Returns the durable checkpoint timestamp, `cut_pending` status, and committed `commit_sec` /
+/// `raft_index` metadata recorded in `File::Data` / `File::Journal*` on `disk`. Used by
+/// [`super::redo::read_committed_records`] and cold base export (`S4a`) so raw-disk seal
+/// validation and checkpoint metadata lookups stay strictly off read/write hot paths.
 pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpointState> {
     let mut first = vec![0u8; PAGE_SIZE];
     let n = disk.read_at(File::Data, 0, &mut first)?;
@@ -308,6 +310,8 @@ pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpo
         return Ok(DurableCheckpointState {
             checkpoint_ts: 0,
             cut_pending: false,
+            commit_sec: None,
+            raft_index: None,
         });
     };
     let finished = header
@@ -321,6 +325,8 @@ pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpo
     Ok(DurableCheckpointState {
         checkpoint_ts: journal.stamp.ts,
         cut_pending,
+        commit_sec: journal.list_meta.commit_sec,
+        raft_index: journal.list_meta.raft_index,
     })
 }
 
