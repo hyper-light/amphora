@@ -21,16 +21,16 @@ use super::blink::{
 use super::cursor::{rowid_key, Access, KeyOrder, SharedTxn, VersionedCursor};
 use super::disk::{Disk, Files, Simulated};
 use super::durable::{
-    ApplyResolvedOutcome, CommitDurability, Database as VDatabase, DurableAdvanceSubscription,
-    GroupMeasure, RestoredSnapshotMeta, SnapshotReader, SnapshotSummary, SnapshotWriter,
-    HEADER_ROOT_SLOTS,
+    ApplyResolvedOutcome, CommitDurability, ConsistentBaseExport, Database as VDatabase,
+    DurableAdvanceSubscription, GroupMeasure, RecoveryPaceHook, RestoredSnapshotMeta,
+    SnapshotReader, SnapshotSummary, SnapshotWriter, HEADER_ROOT_SLOTS,
 };
 use super::epoch_slots::WorkerTable;
 use super::escrow_bamboo::{self, EscrowDelta, EscrowEligibility, EscrowSpec, IntDomain};
 use super::memory::Source;
 use super::overflow;
 use super::pool::Room;
-use super::redo::Op;
+use super::redo::{Op, RecoveryCut, RedoFloorPin, RedoRecordEntry, RedoSegmentInfo};
 use super::txn_arena::{HeaderDelta, HeaderMetadata};
 use super::version::{
     Clock, GetIntoCtx, GetIntoState, HeldTree, OverlaySavepoint, ResolvedCommit, RowidTryAlloc,
@@ -364,8 +364,18 @@ fn open_generation_db(
     active_disk: Arc<dyn Disk>,
     source: &Arc<dyn Source>,
 ) -> Result<OpenedGeneration> {
+    open_generation_db_recovering_through(active_disk, source, RecoveryCut::All, None)
+}
+
+/// Seal-aware exact-cut variant of [`open_generation_db`] (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+fn open_generation_db_recovering_through(
+    active_disk: Arc<dyn Disk>,
+    source: &Arc<dyn Source>,
+    cut: RecoveryCut,
+    pace_hook: Option<RecoveryPaceHook>,
+) -> Result<OpenedGeneration> {
     let recovered: Mutex<FxHashMap<u64, Arc<OrderSlot>>> = Mutex::new(FxHashMap::default());
-    let db = Arc::new(VDatabase::open_in(
+    let db = Arc::new(VDatabase::open_recovering_through(
         active_disk,
         Room::Shared(source.clone()),
         TREES,
@@ -376,6 +386,8 @@ fn open_generation_db(
             recovered.lock().insert(tree, slot);
             Ok(order.comparator())
         },
+        cut,
+        pace_hook,
     )?);
     let recovered = recovered.into_inner();
     for (tree, slot) in &recovered {
@@ -384,6 +396,7 @@ fn open_generation_db(
         }
     }
     db.v.keep_catalog(1);
+    db.enable_commit_sec_clock();
     db.enable_adaptive_lanes();
     db.enable_background_checkpoint();
     Ok((db, recovered))
@@ -405,6 +418,8 @@ pub struct Storage {
     source: Arc<dyn Source>,
     /// Column-copy rebuy policy propagated onto every newly installed [`Generation`].
     copy_rebuy: Mutex<super::columns_sql::Rebuy>,
+    /// Optional deterministic wall-clock hook propagated onto newly installed [`Generation`]s.
+    commit_sec_clock: Mutex<Option<Arc<dyn Fn() -> u64 + Send + Sync>>>,
     /// Shared lock-free skipping invalidation epoch linked into `Database::skipping`.
     skipping_epoch: Arc<VersionedSkipEpoch>,
     /// Packed `(gen << 32) | schema_cookie` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`):
@@ -557,6 +572,21 @@ pub fn open_with_disk(
     source: Option<Arc<dyn Source>>,
     custom_disk: Option<Arc<dyn Disk>>,
 ) -> Result<Arc<Storage>> {
+    open_recovering_through(path, memory, source, custom_disk, RecoveryCut::All, None)
+}
+
+/// Seal-aware exact-cut recovery open for [`Storage`] (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5):
+/// validates multi-lane [`super::redo::Op::EpochSeal`] completeness before selecting `cut`
+/// (`All`, `CommitTs`, `CommitSec`, or `RaftIndex`) and invokes optional `pace_hook` per replay
+/// step (`T-T1.12.C8`).
+pub fn open_recovering_through(
+    path: &str,
+    memory: bool,
+    source: Option<Arc<dyn Source>>,
+    custom_disk: Option<Arc<dyn Disk>>,
+    cut: RecoveryCut,
+    pace_hook: Option<RecoveryPaceHook>,
+) -> Result<Arc<Storage>> {
     let source = source.unwrap_or_else(super::memory::machine);
     let lanes = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     #[cfg(test)]
@@ -579,7 +609,8 @@ pub fn open_with_disk(
     };
     let effective_lanes = root_disk.lanes().max(1);
     let (gen_id, active_disk) = resolve_active_generation_disk(&root_disk, effective_lanes)?;
-    let (db, recovered) = open_generation_db(active_disk, &source)?;
+    let (db, recovered) =
+        open_generation_db_recovering_through(active_disk, &source, cut, pace_hook)?;
     let initial_cookie = db.schema_cookie();
     let initial_rebuy = super::columns_sql::Rebuy::asked();
     let initial_gen = Arc::new(Generation::new(
@@ -598,6 +629,7 @@ pub fn open_with_disk(
         install_lock: Mutex::new(()),
         source,
         copy_rebuy: Mutex::new(initial_rebuy),
+        commit_sec_clock: Mutex::new(None),
         skipping_epoch: Arc::new(VersionedSkipEpoch::new(gen_id)),
         schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
         header_writes: RwLock::new(()),
@@ -1199,6 +1231,108 @@ impl Storage {
         res
     }
 
+    /// Exports a 100% tear-free online backup base (`amphora.snapshot.v2\0`) of the active
+    /// generation at a wait-free pinned `snap_ts` with ZERO `publish_gate.write()` acquisitions,
+    /// returning exact redo boundary metadata (`snap_ts`, `snap_raft_index`, `gen_id`, `header`,
+    /// `summary`; `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+    pub fn export_consistent_base<W: std::io::Write>(
+        &self,
+        out: W,
+    ) -> Result<ConsistentBaseExport> {
+        let gen = self.current_gen.load();
+        let mut exported = gen.db.export_consistent_base(out)?;
+        exported.gen_id = gen.gen_id;
+        Ok(exported)
+    }
+
+    /// Opens a [`Storage`] recovering strictly through `cut` (`All`, `CommitTs`, `CommitSec`, or
+    /// `RaftIndex`) after validating complete multi-lane epoch seals (`S1c`).
+    pub fn open_recovering_through(
+        path: &str,
+        memory: bool,
+        source: Option<Arc<dyn Source>>,
+        custom_disk: Option<Arc<dyn Disk>>,
+        cut: RecoveryCut,
+        pace_hook: Option<RecoveryPaceHook>,
+    ) -> Result<Arc<Storage>> {
+        open_recovering_through(path, memory, source, custom_disk, cut, pace_hook)
+    }
+
+    /// Installs a deterministic standalone `commit_sec` wall clock (`Fn() -> u64`, Unix seconds) on
+    /// this storage and propagates it across future generation swaps (`S1c`).
+    pub fn set_commit_sec_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        *self.commit_sec_clock.lock() = Some(Arc::clone(&clock));
+        self.current_gen.load().db.set_commit_sec_clock(clock);
+    }
+
+    /// Raises the standalone causal `commit_sec` floor lock-free to at least `sec` (`S1c`).
+    pub fn observe_causal_sec(&self, sec: u64) -> u64 {
+        self.current_gen.load().db.observe_causal_sec(sec)
+    }
+
+    /// Current standalone causal `commit_sec` floor of the active generation.
+    #[must_use]
+    pub fn latest_commit_sec(&self) -> u64 {
+        self.current_gen.load().db.latest_commit_sec()
+    }
+
+    /// Latest deterministic `raft_index` applied on the active generation, if any.
+    #[must_use]
+    pub fn latest_raft_index(&self) -> Option<u64> {
+        self.current_gen.load().db.latest_raft_index()
+    }
+
+    /// Exact `raft_index` committed at or before MVCC snapshot timestamp `ts` on the active
+    /// generation, if any.
+    #[must_use]
+    pub fn raft_index_at(&self, ts: Ts) -> Option<u64> {
+        self.current_gen.load().db.raft_index_at(ts)
+    }
+
+    /// Pins the active generation's redo floor lock-free at `floor_ts` so `amphora-vckpt`
+    /// `redo.cut` never deletes or truncates redo segments holding commits `>= floor_ts` (`S1c`).
+    pub fn pin_redo_floor(&self, floor_ts: Ts) -> RedoFloorPin {
+        self.current_gen.load().db.pin_redo_floor(floor_ts)
+    }
+
+    /// Minimum commit timestamp currently pinned across all active [`RedoFloorPin`] handles on
+    /// the active generation.
+    #[must_use]
+    pub fn min_pinned_redo_floor(&self) -> Option<Ts> {
+        self.current_gen.load().db.min_pinned_redo_floor()
+    }
+
+    /// Number of active [`RedoFloorPin`] handles on the active generation.
+    #[must_use]
+    pub fn active_redo_pins(&self) -> usize {
+        self.current_gen.load().db.active_redo_pins()
+    }
+
+    /// Read-only inspection of every `(lane, turn)` redo segment on the active generation (`S4a`).
+    pub fn inspect_redo_segments(&self) -> Result<Vec<RedoSegmentInfo>> {
+        self.current_gen.load().db.inspect_redo_segments()
+    }
+
+    /// Read-only seal-validated iteration of committed durable redo records on the active
+    /// generation with `ts > after_ts` (and `<= through_ts`, clamped to `durable_published` when
+    /// `None`) including `ts`, `commit_sec`, and `raft_index` (`S4a`).
+    pub fn read_committed_redo_records(
+        &self,
+        after_ts: Ts,
+        through_ts: Option<Ts>,
+    ) -> Result<Vec<RedoRecordEntry>> {
+        self.current_gen
+            .load()
+            .db
+            .read_committed_redo_records(after_ts, through_ts)
+    }
+
+    /// Active generation's backing [`Disk`] handle.
+    #[must_use]
+    pub fn active_disk(&self) -> Arc<dyn Disk> {
+        self.current_gen.load().db.disk()
+    }
+
     /// Validates and streams a logical v2 snapshot directly into a fresh `gen-<N+1>/` directory,
     /// durably publishes `CURRENT` via write + fsync + atomic rename + parent `sync_dir()`, swaps
     /// the active [`Generation`] lock-free, invalidates cached schemas/copies, arms deferred unlink
@@ -1250,6 +1384,18 @@ impl Storage {
         {
             drop(new_db);
             return Err(err);
+        }
+        if let Some(ap) = applied_point {
+            if ap.applied_index > 0 {
+                new_db.seed_raft_index(meta.snap_ts, ap.applied_index);
+            }
+        }
+        if let Some(clock) = self.commit_sec_clock.lock().clone() {
+            new_db.set_commit_sec_clock(clock);
+        }
+        let prev_sec = self.current_gen.load().db.latest_commit_sec();
+        if prev_sec > 0 {
+            let _ = new_db.observe_causal_sec(prev_sec);
         }
         let rebuy = *self.copy_rebuy.lock();
         let new_gen = Arc::new(Generation::new(
@@ -1306,12 +1452,24 @@ impl Storage {
         ops: &[Op],
         durability: CommitDurability,
     ) -> Result<ApplyResolvedOutcome> {
+        self.apply_resolved_with_raft_index(ops, durability, None)
+    }
+
+    /// [`Storage::apply_resolved`], persisting an optional deterministic `raft_index` inside the
+    /// redo record header and MVCC `raft_index` history (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+    pub fn apply_resolved_with_raft_index(
+        &self,
+        ops: &[Op],
+        durability: CommitDurability,
+        raft_index: Option<u64>,
+    ) -> Result<ApplyResolvedOutcome> {
         let gen = self.current_gen.load();
         let mut d = Descender::new();
         let outcome = gen.db.apply_resolved(
             &mut d,
             ops,
             durability,
+            raft_index,
             || (KeyOrder::rowid().comparator(), true),
             |_tree, bytes| {
                 let order = decode_order(bytes)?;

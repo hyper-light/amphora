@@ -1,0 +1,1093 @@
+//! Integration tests for `RAFT-V7-S1C` engine online backup & PITR seams
+//! (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5; `AC-T1.12.1`, `AC-T1.12.4`, `T-T1.12.C8`,
+//! `T-T1.12.X2`, `T-T1.3.1`, `AC-NS.2.1`).
+
+#![cfg(not(shuttle))]
+
+use amphora_engine::storage::versioned::blink::{Comparator, Descender};
+use amphora_engine::storage::versioned::disk::{Disk, File, Simulated};
+use amphora_engine::storage::versioned::durable::{
+    CommitDurability, Database as VDatabase, RecoveryPaceHook, SnapshotReader, SNAPSHOT_V2_MAGIC,
+};
+use amphora_engine::storage::versioned::pool::Room;
+use amphora_engine::storage::versioned::redo::{
+    self, CommitMeta, EpochMembers, Op, RecoveryCut, Tally, FLAG_HAS_COMMIT_SEC,
+    FLAG_HAS_RAFT_INDEX, HEAD_V2,
+};
+use amphora_engine::storage::versioned::switch::{self, AppliedReadPoint, Storage};
+use amphora_engine::{
+    CheckpointMode, ConnectOpts, Database, LimboError, OpenOptions, PlatformIO, SqliteDialect,
+    Value, IO,
+};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+
+fn cmp() -> Comparator {
+    Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+}
+
+fn read_all_rows(db: &VDatabase, tree: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let snap = db.snapshot().unwrap();
+    let mut d = Descender::new();
+    let rows = db.scan(&mut d, &snap, tree, None, usize::MAX).unwrap();
+    db.close_snapshot(snap);
+    rows.into_iter().collect()
+}
+
+fn read_all_rows_via_export(storage: &Storage, tree: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut bytes = Vec::new();
+    let _ = storage.export_consistent_base(&mut bytes).unwrap();
+    let tmp_disk = Arc::new(Simulated::new(0, 1).unwrap());
+    let reader = SnapshotReader::open(std::io::Cursor::new(bytes.as_slice())).unwrap();
+    let _ = reader.install_to_disk(&*tmp_disk, None).unwrap();
+    let vdb = VDatabase::open(tmp_disk, 128, 2, cmp).unwrap();
+    read_all_rows(&vdb, tree)
+}
+
+fn exec_sql(
+    conn: &Arc<amphora_engine::Connection>,
+    sql: &str,
+) -> Result<Vec<Vec<Value>>, LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn exec_sql_retry(conn: &Arc<amphora_engine::Connection>, sql: &str) -> Vec<Vec<Value>> {
+    for _ in 0..256 {
+        match exec_sql(conn, sql) {
+            Ok(rows) => return rows,
+            Err(
+                LimboError::Busy
+                | LimboError::BusySnapshot
+                | LimboError::WriteWriteConflict
+                | LimboError::SchemaUpdated
+                | LimboError::SchemaConflict,
+            ) => {
+                let _ = exec_sql(conn, "ROLLBACK");
+                std::thread::yield_now();
+            }
+            Err(other) => panic!("unexpected SQL error for `{sql}`: {other:?}"),
+        }
+    }
+    panic!("exceeded retries for `{sql}`");
+}
+
+fn clone_sim_disk(src: &Simulated, lanes: usize) -> Arc<Simulated> {
+    let dst = Arc::new(Simulated::new(0, lanes).unwrap());
+    let mut files = vec![File::Data, File::Journal, File::JournalNext, File::Spill];
+    for lane in 0..lanes {
+        files.push(File::Redo { lane, turn: 0 });
+        files.push(File::Redo { lane, turn: 1 });
+    }
+    for file in files {
+        let len = src.len(file).unwrap();
+        if len > 0 {
+            let mut buf = vec![0u8; usize::try_from(len).unwrap()];
+            let n = src.read_at(file, 0, &mut buf).unwrap();
+            buf.truncate(n);
+            dst.write_sync(file, 0, &buf).unwrap();
+        }
+    }
+    dst
+}
+
+/// Piece 1 (`AC-T1.12.4`, `T-T1.3.1`):
+/// Logical MVCC `export_consistent_base` is 100% tear-free under concurrent multi-row transactions
+/// AND concurrent checkpoints, and acquires ZERO `publish_gate.write()` locks.
+#[test]
+fn s1c_tear_free_logical_mvcc_base_export_under_concurrent_txns_and_checkpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("bank.db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        io.clone(),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(
+        &setup,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)",
+    );
+    exec_sql_retry(&setup, "INSERT INTO accounts VALUES (1, 1000), (2, 1000)");
+    let storage = setup.versioned_storage().expect("versioned storage active");
+
+    // 1. Verify zero `publish_gate.write()` locks on `export_consistent_base`.
+    let gate_writes_before = storage.publish_gate_write_count();
+    let mut probe_buf = Vec::new();
+    let probe_export = storage.export_consistent_base(&mut probe_buf).unwrap();
+    let gate_writes_after = storage.publish_gate_write_count();
+    assert_eq!(
+        gate_writes_after, gate_writes_before,
+        "export_consistent_base must pin snap_ts wait-free with ZERO publish_gate.write() locks"
+    );
+    assert!(probe_buf.starts_with(SNAPSHOT_V2_MAGIC));
+    assert_eq!(probe_export.gen_id, 0);
+    assert!(probe_export.snap_ts > 0);
+    assert_eq!(probe_export.snap_raft_index, None);
+    assert!(probe_export.header.schema_cookie > 0);
+    assert!(probe_export.summary.total_rows >= 2);
+
+    // 2. Concurrent multi-row atomic transfers + concurrent checkpoints while exporting bases.
+    let stop = Arc::new(AtomicBool::new(false));
+    let transfers_committed = Arc::new(AtomicUsize::new(0));
+    let checkpoints_completed = Arc::new(AtomicUsize::new(0));
+    let start_barrier = Arc::new(Barrier::new(6));
+
+    let mut handles = Vec::new();
+    for worker_id in 0..4usize {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let committed = Arc::clone(&transfers_committed);
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            let conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            barrier.wait();
+            let delta: i64 = if worker_id % 2 == 0 { 1 } else { -1 };
+            while !stop.load(Ordering::Acquire) {
+                let res = (|| -> Result<(), LimboError> {
+                    exec_sql(&conn, "BEGIN")?;
+                    exec_sql(
+                        &conn,
+                        &format!("UPDATE accounts SET bal = bal - ({delta}) WHERE id = 1"),
+                    )?;
+                    exec_sql(
+                        &conn,
+                        &format!("UPDATE accounts SET bal = bal + ({delta}) WHERE id = 2"),
+                    )?;
+                    exec_sql(&conn, "COMMIT")?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        committed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(
+                        LimboError::Busy
+                        | LimboError::BusySnapshot
+                        | LimboError::WriteWriteConflict,
+                    ) => {
+                        let _ = exec_sql(&conn, "ROLLBACK");
+                    }
+                    Err(e) => panic!("unexpected concurrent transfer error: {e:?}"),
+                }
+            }
+        }));
+    }
+
+    // Concurrent checkpointer hammering `checkpoint(Passive)` while bases export.
+    {
+        let storage = Arc::clone(&storage);
+        let stop = Arc::clone(&stop);
+        let ckpts = Arc::clone(&checkpoints_completed);
+        let barrier = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            while !stop.load(Ordering::Acquire) {
+                if storage
+                    .checkpoint(CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    })
+                    .is_ok()
+                {
+                    ckpts.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    start_barrier.wait();
+
+    let mut exported_bases: Vec<(Vec<u8>, u64)> = Vec::new();
+    while exported_bases.len() < 12 {
+        // Wait until writers have made progress before capturing the next base.
+        if transfers_committed.load(Ordering::Relaxed) < exported_bases.len().saturating_mul(2) {
+            std::thread::yield_now();
+            continue;
+        }
+        let mut buf = Vec::new();
+        let meta = storage.export_consistent_base(&mut buf).unwrap();
+        assert!(buf.starts_with(SNAPSHOT_V2_MAGIC));
+        assert_eq!(meta.gen_id, 0);
+        exported_bases.push((buf, meta.snap_ts));
+    }
+
+    stop.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(
+        transfers_committed.load(Ordering::Relaxed) >= 20,
+        "non-vacuity: concurrent 2-row writers must commit transactions during base exports"
+    );
+    assert!(
+        checkpoints_completed.load(Ordering::Relaxed) > 0,
+        "non-vacuity: concurrent checkpoints must execute during base exports"
+    );
+
+    // Restore EVERY exported base into a fresh DB and verify the atomic 2-row sum == 2000.
+    let mut observed_bal1 = Vec::new();
+    for (idx, (bytes, snap_ts)) in exported_bases.iter().enumerate() {
+        let restore_dir = tempfile::tempdir().unwrap();
+        let restore_path = restore_dir.path().join(format!("restored-{idx}.db"));
+        let restore_db = Database::open(
+            io.clone(),
+            restore_path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap();
+        let conn = restore_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let restore_storage = conn.versioned_storage().unwrap();
+        let (_, restored_meta) = restore_storage
+            .install_snapshot(std::io::Cursor::new(bytes.as_slice()), None, None)
+            .unwrap();
+        assert_eq!(restored_meta.snap_ts, *snap_ts);
+        let rows = exec_sql_retry(&conn, "SELECT id, bal FROM accounts ORDER BY id");
+        assert_eq!(rows.len(), 2, "restored base {idx} must have both rows");
+        let bal1 = match rows[0][1] {
+            Value::Numeric(amphora_engine::Numeric::Integer(v)) => v,
+            ref other => panic!("expected integer bal1, got {other:?}"),
+        };
+        let bal2 = match rows[1][1] {
+            Value::Numeric(amphora_engine::Numeric::Integer(v)) => v,
+            ref other => panic!("expected integer bal2, got {other:?}"),
+        };
+        assert_eq!(
+            bal1 + bal2,
+            2000,
+            "base {idx} (snap_ts={snap_ts}) tore an atomic 2-row transfer: bal1={bal1}, bal2={bal2}"
+        );
+        observed_bal1.push(bal1);
+    }
+    assert!(
+        observed_bal1.len() == 12,
+        "all 12 concurrent bases restored and verified tear-free"
+    );
+}
+
+/// Piece 2A (`AC-T1.12.1`, `AC-T1.12.4`, `T-T1.12.X2`):
+/// Standalone causal `commit_sec` captured lock-free at commit publication survives delayed
+/// `F_FULLFSYNC` and backward wall-clock skew (`second 1037` control), and legacy 41-byte v2
+/// records remain readable.
+#[test]
+fn s1c_standalone_causal_commit_sec_survives_delayed_flush_and_clock_skew() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let fake_clock = Arc::new(AtomicU64::new(1036));
+
+    let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    let clock_ref = Arc::clone(&fake_clock);
+    db.set_commit_sec_clock(Arc::new(move || clock_ref.load(Ordering::Acquire)));
+
+    let mut d = Descender::new();
+    let l0 = db.lane();
+    let l1 = db.lane();
+
+    // Commit W1 at causal second 1036 WITHOUT flushing yet (simulates delayed F_FULLFSYNC).
+    let mut tx1 = db.begin().unwrap();
+    db.put(&mut d, &mut tx1, 0, b"k1", b"at-1036").unwrap();
+    let ts1 = db.commit(tx1, &mut d, l0, false).unwrap();
+
+    // Advance wall clock to 1037 and commit W2 WITHOUT flushing yet.
+    fake_clock.store(1037, Ordering::Release);
+    let mut tx2 = db.begin().unwrap();
+    db.put(&mut d, &mut tx2, 0, b"k2", b"at-1037").unwrap();
+    let ts2 = db.commit(tx2, &mut d, l1, false).unwrap();
+
+    // Wall clock jumps to 1040 BEFORE delayed flush lands on disk.
+    fake_clock.store(1040, Ordering::Release);
+    db.sync().unwrap();
+
+    // Now observe causal jump to 1040, then skew the local wall clock BACKWARD to 1035!
+    assert_eq!(db.observe_causal_sec(1040), 1040);
+    fake_clock.store(1035, Ordering::Release);
+
+    // Commit W3 under backward-skewed clock 1035 -> MUST stamp causal commit_sec = 1040.
+    let mut tx3 = db.begin().unwrap();
+    db.put(&mut d, &mut tx3, 0, b"k3", b"after-jump-1040")
+        .unwrap();
+    let ts3 = db.commit(tx3, &mut d, l0, true).unwrap();
+
+    // Inspect committed redo records read-only and verify exact header metadata.
+    let shipped = db.read_committed_redo_records(0, None).unwrap();
+    assert_eq!(shipped.len(), 3);
+    assert_eq!(shipped[0].record.ts, ts1);
+    assert_eq!(shipped[0].meta.commit_sec, Some(1036));
+    assert_eq!(shipped[0].meta.raft_index, None);
+    assert_ne!(shipped[0].flags & FLAG_HAS_COMMIT_SEC, 0);
+
+    assert_eq!(shipped[1].record.ts, ts2);
+    assert_eq!(shipped[1].meta.commit_sec, Some(1037));
+
+    assert_eq!(shipped[2].record.ts, ts3);
+    assert_eq!(shipped[2].meta.commit_sec, Some(1040));
+
+    let segs = db.inspect_redo_segments().unwrap();
+    let total_records: usize = segs.iter().map(|s| s.record_count).sum();
+    assert_eq!(total_records, 3);
+    let min_sec = segs.iter().filter_map(|s| s.min_commit_sec).min();
+    let max_sec = segs.iter().filter_map(|s| s.max_commit_sec).max();
+    assert_eq!(min_sec, Some(1036));
+    assert_eq!(max_sec, Some(1040));
+
+    drop(db);
+
+    // Second 1037 control: W1 (1036) & W2 (1037) included even though flushed at 1040;
+    // W3 (1040, committed under skewed wall clock 1035) MUST be excluded!
+    let cut_1037_disk = clone_sim_disk(&disk, 2);
+    {
+        let recovered = VDatabase::open_recovering_through(
+            cut_1037_disk.clone(),
+            Room::Frames(128),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+            RecoveryCut::CommitSec(1037),
+            None,
+        )
+        .unwrap();
+        let rows = read_all_rows(&recovered, 0);
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (b"k1".to_vec(), b"at-1036".to_vec()),
+                (b"k2".to_vec(), b"at-1037".to_vec()),
+            ])
+        );
+        assert_eq!(recovered.latest_commit_sec(), 1037);
+    }
+    // Reopen the cut-recovered disk normally: excluded W3 MUST NOT resurrect!
+    cut_1037_disk.power_cut().unwrap();
+    let reopened_1037 = VDatabase::open(cut_1037_disk, 128, 1, cmp).unwrap();
+    assert_eq!(
+        read_all_rows(&reopened_1037, 0),
+        BTreeMap::from([
+            (b"k1".to_vec(), b"at-1036".to_vec()),
+            (b"k2".to_vec(), b"at-1037".to_vec()),
+        ])
+    );
+
+    // Cut at 1036 -> only W1.
+    let cut_1036_disk = clone_sim_disk(&disk, 2);
+    let recovered_1036 = VDatabase::open_recovering_through(
+        cut_1036_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitSec(1036),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_rows(&recovered_1036, 0),
+        BTreeMap::from([(b"k1".to_vec(), b"at-1036".to_vec())])
+    );
+
+    // Cut at 1040 -> all three writes present.
+    let cut_1040_disk = clone_sim_disk(&disk, 2);
+    let recovered_1040 = VDatabase::open_recovering_through(
+        cut_1040_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitSec(1040),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_all_rows(&recovered_1040, 0).len(), 3);
+
+    // Backward compatibility: legacy 41-byte v2 redo records (no CommitMeta) open & cut by
+    // CommitTs cleanly, while CommitSec fails closed with InvalidArgument instead of guessing.
+    let legacy_disk = Arc::new(Simulated::new(0, 1).unwrap());
+    {
+        let ldb = VDatabase::open(legacy_disk.clone(), 64, 1, cmp).unwrap();
+        let mut ld = Descender::new();
+        let mut ltx = ldb.begin().unwrap();
+        ldb.put(&mut ld, &mut ltx, 0, b"old", b"v2-41b").unwrap();
+        ldb.commit(ltx, &mut ld, ldb.lane(), true).unwrap();
+    }
+    let raw_legacy = redo::read_raw_segment(&*legacy_disk, 0, 0).unwrap();
+    assert!(raw_legacy.len() >= HEAD_V2);
+    assert_eq!(
+        raw_legacy[4] & (FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX),
+        0
+    );
+    let legacy_entries = redo::read_committed_records(&*legacy_disk, 0, None).unwrap();
+    assert_eq!(legacy_entries.len(), 1);
+    assert_eq!(legacy_entries[0].meta, CommitMeta::default());
+    let legacy_open = VDatabase::open_recovering_through(
+        clone_sim_disk(&legacy_disk, 1),
+        Room::Frames(64),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitTs(1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_rows(&legacy_open, 0),
+        BTreeMap::from([(b"old".to_vec(), b"v2-41b".to_vec())])
+    );
+    let legacy_sec_err = VDatabase::open_recovering_through(
+        legacy_disk,
+        Room::Frames(64),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitSec(1037),
+        None,
+    );
+    assert!(
+        matches!(legacy_sec_err, Err(LimboError::InvalidArgument(_))),
+        "CommitSec cut over unstamped legacy v2 redo must fail closed InvalidArgument"
+    );
+}
+
+/// Piece 2B (`AC-T1.12.4`, `T-T1.3.1`):
+/// Replicated `apply_resolved_with_raft_index` persists deterministic `raft_index` identically
+/// across leader and lagging follower regardless of local clocks, aligns `snap_raft_index` on
+/// `export_consistent_base` & `install_snapshot`, and cuts deterministically by `RaftIndex`.
+#[test]
+fn s1c_replicated_apply_resolved_persists_deterministic_raft_index_across_replicas() {
+    let leader_disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let follower_disk = Arc::new(Simulated::new(0, 2).unwrap());
+
+    let leader = switch::open_with_disk("leader", false, None, Some(leader_disk.clone())).unwrap();
+    let follower =
+        switch::open_with_disk("follower", false, None, Some(follower_disk.clone())).unwrap();
+
+    // Divergent local clocks (2000 vs 9000): replicated redo headers must remain identical.
+    leader.set_commit_sec_clock(Arc::new(|| 2000));
+    follower.set_commit_sec_clock(Arc::new(|| 9000));
+
+    let batches: Vec<(u64, Vec<Op>)> = vec![
+        (
+            10,
+            vec![Op::Put {
+                tree: 1,
+                key: b"r10".to_vec(),
+                value: b"val10".to_vec(),
+            }],
+        ),
+        (
+            11,
+            vec![Op::Put {
+                tree: 1,
+                key: b"r11".to_vec(),
+                value: b"val11".to_vec(),
+            }],
+        ),
+        (
+            12,
+            vec![Op::Put {
+                tree: 1,
+                key: b"r12".to_vec(),
+                value: b"val12".to_vec(),
+            }],
+        ),
+        (
+            13,
+            vec![Op::Put {
+                tree: 1,
+                key: b"r13".to_vec(),
+                value: b"val13".to_vec(),
+            }],
+        ),
+    ];
+
+    let mut ts_by_index = BTreeMap::new();
+    for (idx, ops) in &batches {
+        let out_l = leader
+            .apply_resolved_with_raft_index(ops, CommitDurability::SyncInline, Some(*idx))
+            .unwrap();
+        let out_f = follower
+            .apply_resolved_with_raft_index(ops, CommitDurability::SyncInline, Some(*idx))
+            .unwrap();
+        assert_eq!(out_l.raft_index, Some(*idx));
+        assert_eq!(out_f.raft_index, Some(*idx));
+        ts_by_index.insert(*idx, out_l.ts);
+    }
+
+    // Verify MVCC raft_index alignment at historical timestamps!
+    for (&idx, &ts) in &ts_by_index {
+        assert_eq!(leader.raft_index_at(ts), Some(idx));
+    }
+
+    // Inspect committed redo records on both leader & lagging follower: identical raft_index,
+    // zero wall-clock divergence (`commit_sec == None`, `FLAG_HAS_RAFT_INDEX` set).
+    let leader_recs = leader.read_committed_redo_records(0, None).unwrap();
+    let follower_recs = follower.read_committed_redo_records(0, None).unwrap();
+    assert_eq!(leader_recs.len(), 4);
+    assert_eq!(follower_recs.len(), 4);
+    for (l, f) in leader_recs.iter().zip(follower_recs.iter()) {
+        assert_eq!(l.meta.raft_index, f.meta.raft_index);
+        assert_eq!(l.meta.commit_sec, None);
+        assert_eq!(f.meta.commit_sec, None);
+        assert_ne!(l.flags & FLAG_HAS_RAFT_INDEX, 0);
+        assert_eq!(l.record.ops, f.record.ops);
+    }
+    let idxs: Vec<Option<u64>> = leader_recs.iter().map(|r| r.meta.raft_index).collect();
+    assert_eq!(idxs, vec![Some(10), Some(11), Some(12), Some(13)]);
+
+    // Export consistent base from leader -> snap_raft_index == Some(13), install onto fresh node.
+    let mut base_bytes = Vec::new();
+    let exported = leader.export_consistent_base(&mut base_bytes).unwrap();
+    assert_eq!(exported.snap_raft_index, Some(13));
+    assert_eq!(exported.gen_id, 0);
+
+    let fresh_disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let fresh = switch::open_with_disk("fresh", false, None, Some(fresh_disk)).unwrap();
+    let (new_gen, _) = fresh
+        .install_snapshot(
+            std::io::Cursor::new(base_bytes.as_slice()),
+            Some(AppliedReadPoint {
+                applied_index: 13,
+                applied_term: 2,
+                closed_micros: 0,
+                mvcc_ts: exported.snap_ts,
+                gen_id: 1,
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(new_gen, 1);
+    let mut reexport = Vec::new();
+    let reexported = fresh.export_consistent_base(&mut reexport).unwrap();
+    assert_eq!(reexported.gen_id, 1);
+    assert_eq!(reexported.snap_raft_index, Some(13));
+
+    // Cut-recover a clone of follower's disk at RaftIndex(11) -> keeps {r10, r11}, drops {r12, r13}.
+    drop(follower);
+    let cut_disk = clone_sim_disk(&follower_disk, 2);
+    {
+        let recovered = Storage::open_recovering_through(
+            "follower-cut",
+            false,
+            None,
+            Some(cut_disk.clone()),
+            RecoveryCut::RaftIndex(11),
+            None,
+        )
+        .unwrap();
+        assert_eq!(recovered.latest_raft_index(), Some(11));
+        let rows = read_all_rows_via_export(&recovered, 1);
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (b"r10".to_vec(), b"val10".to_vec()),
+                (b"r11".to_vec(), b"val11".to_vec()),
+            ])
+        );
+    }
+    // Reopen normally: r12 and r13 must never resurrect, and raft_index 11 persists via Journal.
+    cut_disk.power_cut().unwrap();
+    let reopened =
+        switch::open_with_disk("follower-cut", false, None, Some(cut_disk.clone())).unwrap();
+    assert_eq!(reopened.latest_raft_index(), Some(11));
+    assert_eq!(read_all_rows_via_export(&reopened, 1).len(), 2);
+    drop(reopened);
+
+    // Asking for RaftIndex(10) when checkpoint already folded RaftIndex(11) fails closed!
+    let past_ckpt = Storage::open_recovering_through(
+        "follower-cut-past",
+        false,
+        None,
+        Some(cut_disk),
+        RecoveryCut::RaftIndex(10),
+        None,
+    );
+    assert!(
+        matches!(past_ckpt, Err(LimboError::InvalidArgument(_))),
+        "RaftIndex cut preceding checkpoint raft_index must fail closed"
+    );
+}
+
+/// Piece 3 (`AC-T1.12.1`, `T-T1.3.1`):
+/// Lock-free `pin_redo_floor` prevents `redo.cut` from truncating pinned redo turns across
+/// multiple checkpoints, supports `advance()`, handles >64 concurrent pins (inline + overflow),
+/// and releasing all pins immediately allows the next checkpoint to reclaim redo segments to 0B.
+#[test]
+fn s1c_lock_free_pin_redo_floor_prevents_cut_and_reclaims_on_drop() {
+    let disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    db.enable_commit_sec_clock();
+    let mut d = Descender::new();
+    let lane = db.lane();
+
+    // Commit batch 1 (ts 1..=10) onto turn 0.
+    let mut first_ts = 0u64;
+    let mut ts10 = 0u64;
+    for i in 1..=10u64 {
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, &i.to_be_bytes(), &[b'A'; 64])
+            .unwrap();
+        let ts = db.commit(tx, &mut d, lane, true).unwrap();
+        if i == 1 {
+            first_ts = ts;
+        }
+        ts10 = ts;
+    }
+
+    let bytes_before_pin: u64 = db
+        .inspect_redo_segments()
+        .unwrap()
+        .iter()
+        .map(|s| s.byte_len)
+        .sum();
+    assert!(bytes_before_pin > 0);
+
+    // Pin redo floor at first_ts -> checkpoint MUST NOT truncate turn 0.
+    let mut pin = db.pin_redo_floor(first_ts);
+    assert_eq!(db.active_redo_pins(), 1);
+    assert_eq!(db.min_pinned_redo_floor(), Some(first_ts));
+
+    db.checkpoint().unwrap();
+    let segs_after_ckpt1 = db.inspect_redo_segments().unwrap();
+    let turn0_bytes: u64 = segs_after_ckpt1
+        .iter()
+        .filter(|s| s.turn == 0)
+        .map(|s| s.byte_len)
+        .sum();
+    assert_eq!(
+        turn0_bytes, bytes_before_pin,
+        "pinned turn 0 MUST NOT be truncated by checkpoint"
+    );
+    assert_eq!(db.read_committed_redo_records(0, None).unwrap().len(), 10);
+
+    // Commit batch 2 (11..=20) onto turn 1 and run another checkpoint while pin still holds turn 0.
+    let mut ts11 = 0u64;
+    for i in 11..=20u64 {
+        let mut tx = db.begin().unwrap();
+        db.put(&mut d, &mut tx, 0, &i.to_be_bytes(), &[b'B'; 64])
+            .unwrap();
+        let ts = db.commit(tx, &mut d, lane, true).unwrap();
+        if i == 11 {
+            ts11 = ts;
+        }
+    }
+    db.checkpoint().unwrap();
+
+    // Both turns preserved and all 20 records readable!
+    assert_eq!(db.read_committed_redo_records(0, None).unwrap().len(), 20);
+
+    // Advance pin past turn 0 (`ts11 > ts10`): next checkpoint MUST immediately reclaim turn 0
+    // while keeping turn 1 (`11..=20`) intact!
+    pin.advance(ts11);
+    assert_eq!(pin.floor_ts(), ts11);
+    assert_eq!(db.min_pinned_redo_floor(), Some(ts11));
+    db.checkpoint().unwrap();
+
+    let segs_after_advance = db.inspect_redo_segments().unwrap();
+    let turn0_after_advance: u64 = segs_after_advance
+        .iter()
+        .filter(|s| s.turn == 0)
+        .map(|s| s.byte_len)
+        .sum();
+    let turn1_after_advance: u64 = segs_after_advance
+        .iter()
+        .filter(|s| s.turn == 1)
+        .map(|s| s.byte_len)
+        .sum();
+    assert_eq!(
+        turn0_after_advance, 0,
+        "advancing pin past turn 0 must allow checkpoint to reclaim turn 0 immediately"
+    );
+    assert!(
+        turn1_after_advance > 0,
+        "turn 1 still holds commits >= ts11 and must remain pinned"
+    );
+    assert_eq!(
+        db.read_committed_redo_records(ts10, None).unwrap().len(),
+        10
+    );
+
+    // Stress >64 simultaneous pins (exercising inline slots AND overflow list) with zero leaks.
+    {
+        let mut extra_pins = Vec::new();
+        for k in 0..80u64 {
+            extra_pins.push(db.pin_redo_floor(ts11 + k));
+        }
+        assert_eq!(db.active_redo_pins(), 81);
+        assert_eq!(db.min_pinned_redo_floor(), Some(ts11));
+        drop(extra_pins);
+    }
+    assert_eq!(db.active_redo_pins(), 1);
+    assert_eq!(db.min_pinned_redo_floor(), Some(ts11));
+
+    // Drop the last pin -> active_redo_pins == 0, next checkpoint (with zero new writes!) reclaims
+    // turn 1 completely to 0 bytes.
+    drop(pin);
+    assert_eq!(db.active_redo_pins(), 0);
+    assert_eq!(db.min_pinned_redo_floor(), None);
+
+    db.checkpoint().unwrap();
+    let final_redo_bytes: u64 = db
+        .inspect_redo_segments()
+        .unwrap()
+        .iter()
+        .map(|s| s.byte_len)
+        .sum();
+    assert_eq!(
+        final_redo_bytes, 0,
+        "dropping last redo floor pin must allow immediate full reclamation on next checkpoint"
+    );
+}
+
+/// Piece 4 (`AC-T1.12.4`, `T-T1.12.C8`, `T-T1.3.1`):
+/// Seal-aware exact-cut recovery validates complete multi-lane epoch seals (`9, 12, 13` / seal `14`)
+/// BEFORE selecting the logical cut (`CommitTs` / `CommitSec`), rejects partially-sealed and
+/// unsealed epochs, authenticates every bit of 49B/57B headers, and drives `pace_hook` step-by-step.
+#[test]
+fn s1c_seal_aware_exact_cut_recovery_9_12_13_seal_14_and_paced_restore() {
+    // 1. Seed a durable checkpoint at ts = 7 with keys k1..=k7.
+    let base_disk = Arc::new(Simulated::new(0, 2).unwrap());
+    let mut base_expected = BTreeMap::new();
+    {
+        let db = VDatabase::open(base_disk.clone(), 128, 1, cmp).unwrap();
+        let mut d = Descender::new();
+        let lane = db.lane();
+        for i in 1..=7u64 {
+            let k = format!("k{i}").into_bytes();
+            let v = format!("v{i}").into_bytes();
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, &k, &v).unwrap();
+            let ts = db.commit(tx, &mut d, lane, true).unwrap();
+            assert_eq!(ts, i);
+            base_expected.insert(k, v);
+        }
+        assert_eq!(db.checkpoint().unwrap(), 7);
+    }
+
+    let put_op = |n: u64| {
+        vec![Op::Put {
+            tree: 0,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+    let m9 = redo::encode_epoch_member_with_meta(
+        9,
+        &put_op(9),
+        CommitMeta {
+            commit_sec: Some(1036),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m12 = redo::encode_epoch_member_with_meta(
+        12,
+        &put_op(12),
+        CommitMeta {
+            commit_sec: Some(1037),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m13 = redo::encode_epoch_member_with_meta(
+        13,
+        &put_op(13),
+        CommitMeta {
+            commit_sec: Some(1040),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let seal14 = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 7,
+                split_ts: 7,
+                below: Tally::default(),
+                above: redo::tally([m9.as_slice(), m12.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+    let s15 = redo::encode_with_meta(
+        15,
+        &put_op(15),
+        CommitMeta {
+            commit_sec: Some(1041),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+
+    // Exhaustive single-bit flip check across extended 57-byte header (`commit_sec` + `raft_index`).
+    let rec57 = redo::encode_with_meta(
+        21,
+        &put_op(21),
+        CommitMeta {
+            commit_sec: Some(1037),
+            raft_index: Some(99),
+        },
+    )
+    .unwrap();
+    assert_eq!(rec57[4], FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX);
+    for byte_idx in 0..57usize {
+        for bit in 0..8u8 {
+            let mut flipped = rec57.clone();
+            flipped[byte_idx] ^= 1u8 << bit;
+            assert!(
+                matches!(redo::decode_sealed(&flipped), Err(LimboError::Corrupt(_))),
+                "decode_sealed must reject bit flip at byte {byte_idx} bit {bit} of 57B header"
+            );
+        }
+    }
+
+    // Subtest A: Intact 9, 12, 13 / seal 14 + serial 15 -> cut at CommitTs(12) with paced hook!
+    let intact_disk = clone_sim_disk(&base_disk, 2);
+    let lane0_bytes = [m9.clone(), m13.clone(), seal14.clone(), s15.clone()].concat();
+    intact_disk
+        .write_sync(File::Redo { lane: 0, turn: 1 }, 0, &lane0_bytes)
+        .unwrap();
+    intact_disk
+        .write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+
+    // Deterministic mid-replay pacing check (T-T1.12.C8): pause on step 1, verify step 2 waits,
+    // then release with zero timers.
+    let pace_state = Arc::new((Mutex::new((0usize, 0u64, false, false)), Condvar::new()));
+    let hook_state = Arc::clone(&pace_state);
+    let pace_hook: RecoveryPaceHook = Arc::new(move |bytes| {
+        let (lock, cv) = &*hook_state;
+        let mut st = lock.lock().unwrap();
+        st.0 += 1;
+        st.1 += bytes;
+        if st.0 == 1 {
+            st.2 = true; // paused at step 1
+            cv.notify_all();
+            while !st.3 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+    });
+
+    let cut12_disk = clone_sim_disk(&intact_disk, 2);
+    let cut12_for_thread = cut12_disk.clone();
+    let restore_thread = std::thread::spawn(move || {
+        VDatabase::open_recovering_through(
+            cut12_for_thread,
+            Room::Frames(128),
+            1,
+            cmp,
+            |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+            RecoveryCut::CommitTs(12),
+            Some(pace_hook),
+        )
+    });
+
+    // Wait on fact: step 1 entered and paused before step 2.
+    {
+        let (lock, cv) = &*pace_state;
+        let mut st = lock.lock().unwrap();
+        while !st.2 {
+            st = cv.wait(st).unwrap();
+        }
+        assert_eq!(st.0, 1, "pace hook must pause cleanly after step 1");
+        assert_eq!(st.1, u64::try_from(m9.len()).unwrap());
+        st.3 = true;
+        cv.notify_all();
+    }
+
+    let db12 = restore_thread.join().unwrap().unwrap();
+    {
+        let (lock, _) = &*pace_state;
+        let st = lock.lock().unwrap();
+        assert_eq!(st.0, 2, "must pace exactly 2 kept records (m9 and m12)");
+        assert_eq!(
+            st.1,
+            u64::try_from(m9.len() + m12.len()).unwrap(),
+            "paced bytes must equal exact on-disk byte width of m9 + m12"
+        );
+    }
+    let mut want_12 = base_expected.clone();
+    want_12.insert(b"k9".to_vec(), b"v9".to_vec());
+    want_12.insert(b"k12".to_vec(), b"v12".to_vec());
+    assert_eq!(read_all_rows(&db12, 0), want_12);
+    assert_eq!(db12.newest(), 12);
+    drop(db12);
+
+    // Power-cut + normal reopen MUST keep {k1..k7, k9, k12} and NEVER lose m9/m12 or resurrect 13/15!
+    cut12_disk.power_cut().unwrap();
+    let reopened12 = VDatabase::open(cut12_disk, 128, 1, cmp).unwrap();
+    assert_eq!(read_all_rows(&reopened12, 0), want_12);
+    assert_eq!(reopened12.newest(), 12);
+
+    // Subtest B: Intact 9, 12, 13 / seal 14 -> cut at CommitSec(1037) keeps {9, 12}, excludes {13, 15}.
+    let sec_disk = clone_sim_disk(&intact_disk, 2);
+    let db_sec = VDatabase::open_recovering_through(
+        sec_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitSec(1037),
+        None,
+    )
+    .unwrap();
+    assert_eq!(read_all_rows(&db_sec, 0), want_12);
+
+    // Subtest C: Partially-sealed epoch (member 13 dropped by power cut, leaving m9 + seal14 on
+    // lane 0 and m12 on lane 1) -> cut at CommitTs(12) MUST NOT admit m9 or m12!
+    let partial_disk = clone_sim_disk(&base_disk, 2);
+    let partial_lane0 = [m9.clone(), seal14].concat();
+    partial_disk
+        .write_sync(File::Redo { lane: 0, turn: 1 }, 0, &partial_lane0)
+        .unwrap();
+    partial_disk
+        .write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+    let db_partial = VDatabase::open_recovering_through(
+        partial_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitTs(12),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_rows(&db_partial, 0),
+        base_expected,
+        "partially-sealed epoch missing m13 must NEVER admit m9 or m12 at cut 12"
+    );
+    assert_eq!(db_partial.newest(), 7);
+
+    // Subtest D: Unsealed epoch (m9, m12, m13 present with NO seal 14) -> cut at CommitTs(13)
+    // MUST NOT admit any unsealed member!
+    let unsealed_disk = clone_sim_disk(&base_disk, 2);
+    let unsealed_lane0 = [m9, m13].concat();
+    unsealed_disk
+        .write_sync(File::Redo { lane: 0, turn: 1 }, 0, &unsealed_lane0)
+        .unwrap();
+    unsealed_disk
+        .write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+    let db_unsealed = VDatabase::open_recovering_through(
+        unsealed_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitTs(13),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_rows(&db_unsealed, 0),
+        base_expected,
+        "unsealed multi-lane epoch must NEVER admit any member even when ts <= cut"
+    );
+    assert_eq!(db_unsealed.newest(), 7);
+
+    // Subtest E: Cut below checkpoint ts (6 < 7) fails closed with InvalidArgument.
+    let err_below = VDatabase::open_recovering_through(
+        intact_disk,
+        Room::Frames(128),
+        1,
+        cmp,
+        |_, _| Err(LimboError::Corrupt("unexpected order".into())),
+        RecoveryCut::CommitTs(6),
+        None,
+    );
+    assert!(matches!(err_below, Err(LimboError::InvalidArgument(_))));
+}
+
+/// Piece 5 (`AC-NS.2.1`, `AC-T1.12.1`):
+/// Verifies SQL commits on unified `GroupFlusher` stamp `commit_sec` into redo record headers
+/// through `Storage` out of the box and support full SQL PITR recovery via `open_recovering_through`.
+#[test]
+fn s1c_sql_unified_group_flusher_stamps_commit_sec_and_supports_pitr_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("sql_pitr.db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let fake_clock = Arc::new(AtomicU64::new(1036));
+
+    {
+        let db = Database::open(
+            io.clone(),
+            db_path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        let c = Arc::clone(&fake_clock);
+        storage.set_commit_sec_clock(Arc::new(move || c.load(Ordering::Acquire)));
+
+        exec_sql_retry(&conn, "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)");
+        exec_sql_retry(&conn, "INSERT INTO kv VALUES (1, 'at-1036')");
+
+        fake_clock.store(1037, Ordering::Release);
+        exec_sql_retry(&conn, "INSERT INTO kv VALUES (2, 'at-1037')");
+
+        fake_clock.store(1040, Ordering::Release);
+        exec_sql_retry(&conn, "INSERT INTO kv VALUES (3, 'at-1040')");
+
+        let stats = storage.durable_flusher_stats();
+        assert!(
+            stats.flushes > 0,
+            "SQL Full commits must flow through unified GroupFlusher"
+        );
+        let recs = storage.read_committed_redo_records(0, None).unwrap();
+        assert!(
+            recs.iter().all(|r| r.meta.commit_sec.is_some()),
+            "every standalone SQL commit must carry causal commit_sec in its redo header"
+        );
+    }
+
+    // Cut-recover through second 1037 via Storage::open_recovering_through, then open via SQL.
+    {
+        let cut_storage = Storage::open_recovering_through(
+            db_path.to_str().unwrap(),
+            false,
+            None,
+            None,
+            RecoveryCut::CommitSec(1037),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cut_storage.latest_commit_sec(), 1037);
+    }
+
+    let reopened = Database::open(
+        io,
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let conn = reopened
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let rows = exec_sql_retry(&conn, "SELECT k, v FROM kv ORDER BY k");
+    assert_eq!(
+        rows.len(),
+        2,
+        "cut at 1037 must keep keys 1 and 2 and drop key 3"
+    );
+    assert_eq!(rows[0][1], Value::from_text("at-1036".to_string()));
+    assert_eq!(rows[1][1], Value::from_text("at-1037".to_string()));
+}

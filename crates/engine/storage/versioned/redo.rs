@@ -60,8 +60,19 @@ pub const FLAG_LZ4: u8 = 0x01;
 /// via zero-copy `pwritev` and committed atomically on recovery iff covered by a valid durable
 /// [`Op::EpochSeal`] fence.
 pub const FLAG_EPOCH_MEMBER: u8 = 0x02;
-/// Bitmask of all defined `MAGIC_V2` header flag bits.
-const VALID_FLAGS_MASK: u8 = FLAG_LZ4 | FLAG_EPOCH_MEMBER;
+/// Extended header carries an 8-byte LE causal `commit_sec` (`u64`) field before `header_hash`
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+pub const FLAG_HAS_COMMIT_SEC: u8 = 0x08;
+/// Extended header carries an 8-byte LE deterministic replicated `raft_index` (`u64`) field before
+/// `header_hash` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+pub const FLAG_HAS_RAFT_INDEX: u8 = 0x10;
+/// Maximum byte width of a `MAGIC_V2` header including both optional 8-byte metadata fields
+/// (`41 + 16 = 57` bytes).
+pub const MAX_HEAD_V2: usize = HEAD_V2 + 2 * size_of::<u64>();
+/// Bitmask of all defined `MAGIC_V2` header flag bits (bits `0x04`, `0x20`, `0x40`, `0x80` remain
+/// strictly reserved `0`).
+const VALID_FLAGS_MASK: u8 =
+    FLAG_LZ4 | FLAG_EPOCH_MEMBER | FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX;
 /// Minimum encoded `Op` width (`tree: u64` + `kind: u8` + `key_len: u32` = 13 bytes).
 const MIN_OP_BYTES: usize = 13;
 
@@ -209,6 +220,74 @@ impl Tally {
     }
 }
 
+/// Optional PITR and replication metadata carried in a `MAGIC_V2` redo record header
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CommitMeta {
+    /// Standalone causal publication second `max(prev_sec, wall_sec, observed_causal_sec)`.
+    pub commit_sec: Option<u64>,
+    /// Deterministic Raft log index persisted by replicated `apply_resolved`.
+    pub raft_index: Option<u64>,
+}
+
+/// Stack-allocated encoded `MAGIC_V2` header (`41`, `49`, or `57` bytes; zero heap allocations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StampedHeader {
+    bytes: [u8; MAX_HEAD_V2],
+    len: u8,
+}
+
+impl StampedHeader {
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn flags(&self) -> u8 {
+        self.bytes.get(4).copied().unwrap_or(0)
+    }
+}
+
+/// Extra byte width added to `HEAD_V2` by optional header metadata flags (`0`, `8`, or `16`).
+/// Returns `0` when any reserved flag bit is set so `parse_authenticated_header` fails closed on
+/// authenticated 41-byte malformed headers.
+#[inline]
+const fn header_ext_len(flags: u8) -> usize {
+    if (flags & !VALID_FLAGS_MASK) != 0 {
+        return 0;
+    }
+    let mut ext = 0usize;
+    if (flags & FLAG_HAS_COMMIT_SEC) != 0 {
+        ext = ext.saturating_add(size_of::<u64>());
+    }
+    if (flags & FLAG_HAS_RAFT_INDEX) != 0 {
+        ext = ext.saturating_add(size_of::<u64>());
+    }
+    ext
+}
+
+/// Total byte width of a `MAGIC_V2` header for `flags` (`41`, `49`, or `57`).
+#[inline]
+#[must_use]
+pub const fn header_total_len(flags: u8) -> usize {
+    HEAD_V2.saturating_add(header_ext_len(flags))
+}
+
 /// One record's share of a [`Tally`]: XXH3 over its whole 41-byte header, which holds its `ts`,
 /// lengths, `body_hash` and `header_hash`.
 #[must_use]
@@ -216,15 +295,24 @@ pub fn record_digest(header: &[u8; HEAD_V2]) -> u64 {
     twox_hash::XxHash3_64::oneshot(header)
 }
 
-/// The [`Tally`] of encoded records `records`, each starting with its header.
+/// [`record_digest`] over a variable-width `MAGIC_V2` header slice (`41`, `49`, or `57` bytes).
+#[must_use]
+pub fn record_digest_bytes(header: &[u8]) -> u64 {
+    twox_hash::XxHash3_64::oneshot(header)
+}
+
+/// The [`Tally`] of encoded records `records`, each starting with its `MAGIC_V2` header.
 pub fn tally<'a>(records: impl IntoIterator<Item = &'a [u8]>) -> Result<Tally> {
     let mut tally = Tally::default();
     for bytes in records {
-        let header: &[u8; HEAD_V2] = bytes
-            .get(..HEAD_V2)
-            .and_then(|h| h.try_into().ok())
+        let flags = *bytes
+            .get(4)
             .ok_or_else(|| corrupt("redo record shorter than its header"))?;
-        tally.add(record_digest(header))?;
+        let hdr_len = header_total_len(flags);
+        let header = bytes
+            .get(..hdr_len)
+            .ok_or_else(|| corrupt("redo record shorter than its header"))?;
+        tally.add(record_digest_bytes(header))?;
     }
     Ok(tally)
 }
@@ -776,23 +864,86 @@ pub fn build_header(
     header
 }
 
+/// Builds a `MAGIC_V2` header (`41`, `49`, or `57` bytes) carrying optional `commit_sec` and/or
+/// `raft_index` authenticated by `header_hash` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+pub fn build_header_with_meta(
+    flags: u8,
+    op_count: u32,
+    raw_len: u32,
+    body_len: u32,
+    ts: u64,
+    body_hash: u64,
+    meta: CommitMeta,
+) -> StampedHeader {
+    let mut effective_flags = flags & !(FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX);
+    if meta.commit_sec.is_some() {
+        effective_flags |= FLAG_HAS_COMMIT_SEC;
+    }
+    if meta.raft_index.is_some() {
+        effective_flags |= FLAG_HAS_RAFT_INDEX;
+    }
+    let mut bytes = [0u8; MAX_HEAD_V2];
+    let mut at = 0usize;
+    write_fixed(&mut bytes, &mut at, &MAGIC_V2_BYTES);
+    write_fixed(&mut bytes, &mut at, &[effective_flags]);
+    write_fixed(&mut bytes, &mut at, &op_count.to_le_bytes());
+    write_fixed(&mut bytes, &mut at, &raw_len.to_le_bytes());
+    write_fixed(&mut bytes, &mut at, &body_len.to_le_bytes());
+    write_fixed(&mut bytes, &mut at, &ts.to_le_bytes());
+    write_fixed(&mut bytes, &mut at, &body_hash.to_le_bytes());
+    if let Some(sec) = meta.commit_sec {
+        write_fixed(&mut bytes, &mut at, &sec.to_le_bytes());
+    }
+    if let Some(raft_index) = meta.raft_index {
+        write_fixed(&mut bytes, &mut at, &raft_index.to_le_bytes());
+    }
+    let hashed_len = at;
+    let header_hash = bytes
+        .get(..hashed_len)
+        .map_or(0, twox_hash::XxHash3_64::oneshot);
+    write_fixed(&mut bytes, &mut at, &header_hash.to_le_bytes());
+    let len = u8::try_from(at).unwrap_or(0);
+    StampedHeader { bytes, len }
+}
+
 /// Encodes one `MAGIC_V2` record with `FLAG_RAW` (`0x00`) payload.
 pub fn encode(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    encode_with_flags(ts, ops, FLAG_RAW, false)
+    encode_with_flags_and_meta(ts, ops, FLAG_RAW, false, CommitMeta::default())
+}
+
+/// Encodes one `MAGIC_V2` record with `FLAG_RAW` payload and optional [`CommitMeta`] header fields.
+pub fn encode_with_meta(ts: u64, ops: &[Op], meta: CommitMeta) -> Result<Vec<u8>> {
+    encode_with_flags_and_meta(ts, ops, FLAG_RAW, false, meta)
 }
 
 /// Encodes one `MAGIC_V2` record with `FLAG_RAW`, encoding every [`Op::Header`] in full 60-byte
-/// v2 format regardless of default extended cookies.
-pub(super) fn encode_with_v2_headers(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    encode_with_flags(ts, ops, FLAG_RAW, true)
+/// v2 format regardless of default extended cookies, with optional [`CommitMeta`] persisted in
+/// the sealed journal header.
+pub(super) fn encode_with_v2_headers_and_meta(
+    ts: u64,
+    ops: &[Op],
+    meta: CommitMeta,
+) -> Result<Vec<u8>> {
+    encode_with_flags_and_meta(ts, ops, FLAG_RAW, true, meta)
 }
 
 /// Encodes one `MAGIC_V2` parallel epoch-member record (`FLAG_EPOCH_MEMBER`, `T-T1.3.1`).
 pub fn encode_epoch_member(ts: u64, ops: &[Op]) -> Result<Vec<u8>> {
-    encode_with_flags(ts, ops, FLAG_EPOCH_MEMBER, false)
+    encode_with_flags_and_meta(ts, ops, FLAG_EPOCH_MEMBER, false, CommitMeta::default())
 }
 
-fn encode_with_flags(ts: u64, ops: &[Op], flags: u8, force_v2_headers: bool) -> Result<Vec<u8>> {
+/// Encodes one `MAGIC_V2` parallel epoch-member record carrying optional [`CommitMeta`] fields.
+pub fn encode_epoch_member_with_meta(ts: u64, ops: &[Op], meta: CommitMeta) -> Result<Vec<u8>> {
+    encode_with_flags_and_meta(ts, ops, FLAG_EPOCH_MEMBER, false, meta)
+}
+
+fn encode_with_flags_and_meta(
+    ts: u64,
+    ops: &[Op],
+    flags: u8,
+    force_v2_headers: bool,
+    meta: CommitMeta,
+) -> Result<Vec<u8>> {
     let op_count = u32::try_from(ops.len()).map_err(|_| LimboError::TooBig)?;
     let mut raw_len = 0usize;
     for op in ops {
@@ -803,11 +954,19 @@ fn encode_with_flags(ts: u64, ops: &[Op], flags: u8, force_v2_headers: bool) -> 
         raw_len = raw_len.checked_add(add).ok_or(LimboError::TooBig)?;
     }
     let raw_len_u32 = u32::try_from(raw_len).map_err(|_| LimboError::TooBig)?;
-    let total = HEAD_V2.checked_add(raw_len).ok_or(LimboError::TooBig)?;
+    let mut effective_flags = flags & !(FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX);
+    if meta.commit_sec.is_some() {
+        effective_flags |= FLAG_HAS_COMMIT_SEC;
+    }
+    if meta.raft_index.is_some() {
+        effective_flags |= FLAG_HAS_RAFT_INDEX;
+    }
+    let hdr_len = header_total_len(effective_flags);
+    let total = hdr_len.checked_add(raw_len).ok_or(LimboError::TooBig)?;
     let mut out = Vec::new();
     out.try_reserve_exact(total)
         .map_err(|_| LimboError::OutOfMemory)?;
-    out.resize(HEAD_V2, 0);
+    out.resize(hdr_len, 0);
     for op in ops {
         match op {
             Op::Header(meta) if force_v2_headers => {
@@ -817,12 +976,20 @@ fn encode_with_flags(ts: u64, ops: &[Op], flags: u8, force_v2_headers: bool) -> 
         }
     }
     let payload = out
-        .get(HEAD_V2..)
+        .get(hdr_len..)
         .ok_or_else(|| corrupt("encoded redo payload slice out of range"))?;
     let body_hash = twox_hash::XxHash3_64::oneshot(payload);
-    let header = build_header(flags, op_count, raw_len_u32, raw_len_u32, ts, body_hash);
-    if let Some(slot) = out.get_mut(..HEAD_V2) {
-        slot.copy_from_slice(&header);
+    let header = build_header_with_meta(
+        effective_flags,
+        op_count,
+        raw_len_u32,
+        raw_len_u32,
+        ts,
+        body_hash,
+        meta,
+    );
+    if let Some(slot) = out.get_mut(..hdr_len) {
+        slot.copy_from_slice(header.as_slice());
     }
     Ok(out)
 }
@@ -976,6 +1143,8 @@ struct HeaderV2 {
     body_len: usize,
     ts: u64,
     body_hash: u64,
+    meta: CommitMeta,
+    header_len: usize,
 }
 
 /// Parses and structurally validates a `MAGIC_V2` header whose `header_hash` has ALREADY passed.
@@ -1007,12 +1176,32 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
     if flags & !VALID_FLAGS_MASK != 0 {
         return Err(corrupt("redo header has nonzero reserved flags"));
     }
+    let commit_sec = if (flags & FLAG_HAS_COMMIT_SEC) != 0 {
+        Some(
+            r.u64()
+                .ok_or_else(|| corrupt("truncated redo header commit_sec"))?,
+        )
+    } else {
+        None
+    };
+    let raft_index = if (flags & FLAG_HAS_RAFT_INDEX) != 0 {
+        Some(
+            r.u64()
+                .ok_or_else(|| corrupt("truncated redo header raft_index"))?,
+        )
+    } else {
+        None
+    };
+    if !r.rest.is_empty() {
+        return Err(corrupt("redo header has unexpected trailing bytes"));
+    }
     let is_lz4 = (flags & FLAG_LZ4) != 0;
+    let payload_flags = flags & !(FLAG_HAS_COMMIT_SEC | FLAG_HAS_RAFT_INDEX);
     let max_ops = raw_len.checked_div(MIN_OP_BYTES).unwrap_or(0);
     if op_count > max_ops {
         return Err(corrupt("redo header op_count exceeds payload capacity"));
     }
-    if op_count == 0 && (raw_len != 0 || body_len != 0 || flags != FLAG_RAW) {
+    if op_count == 0 && (raw_len != 0 || body_len != 0 || payload_flags != FLAG_RAW) {
         return Err(corrupt("empty redo record has nonzero payload or flags"));
     }
     if !is_lz4 && raw_len != body_len {
@@ -1023,7 +1212,8 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
             "compressed redo record body_len is not smaller than raw_len",
         ));
     }
-    let _ = HEAD_V2
+    let header_len = header_total_len(flags);
+    let _ = header_len
         .checked_add(body_len)
         .ok_or_else(|| corrupt("redo record length overflow"))?;
 
@@ -1034,6 +1224,11 @@ fn parse_authenticated_header(hashed: &[u8]) -> Result<HeaderV2> {
         body_len,
         ts,
         body_hash,
+        meta: CommitMeta {
+            commit_sec,
+            raft_index,
+        },
+        header_len,
     })
 }
 
@@ -1192,8 +1387,8 @@ fn decode_verified_payload(
     Ok((Record { ts: hdr.ts, ops }, header_format))
 }
 
-fn read_header_hash(slice: &[u8]) -> Option<u64> {
-    let bytes: [u8; 8] = slice.get(HEADER_HASHED_LEN..HEAD_V2)?.try_into().ok()?;
+fn read_header_hash_at(slice: &[u8], hashed_len: usize, hdr_len: usize) -> Option<u64> {
+    let bytes: [u8; 8] = slice.get(hashed_len..hdr_len)?.try_into().ok()?;
     Some(u64::from_le_bytes(bytes))
 }
 
@@ -1206,22 +1401,17 @@ fn is_zero_padded_magic_v2_prefix(prefix: [u8; 4], rest_after_4: &[u8]) -> bool 
 /// `block_hash`-verified ring payloads): zero torn-tail tolerance; any corruption or trailing byte
 /// fails closed with `Err(LimboError::Corrupt)`.
 pub fn decode_sealed(bytes: &[u8]) -> Result<Record> {
-    decode_sealed_with_header_format(bytes).map(|(record, _)| record)
+    decode_sealed_with_header_format_and_meta(bytes).map(|(record, _, _)| record)
 }
 
-/// [`decode_sealed`], also returning the richest [`HeaderFormat`] decoded inside the record.
-pub(super) fn decode_sealed_with_header_format(
+/// [`decode_sealed`], also returning the richest [`HeaderFormat`] and optional [`CommitMeta`].
+pub(super) fn decode_sealed_with_header_format_and_meta(
     bytes: &[u8],
-) -> Result<(Record, Option<HeaderFormat>)> {
+) -> Result<(Record, Option<HeaderFormat>, CommitMeta)> {
     if bytes.len() < HEAD_V2 {
         return Err(corrupt("sealed redo record truncated"));
     }
-    let hashed = bytes
-        .get(..HEADER_HASHED_LEN)
-        .ok_or_else(|| corrupt("sealed redo header truncated"))?;
-    let stored_hdr_hash =
-        read_header_hash(bytes).ok_or_else(|| corrupt("sealed redo header checksum truncated"))?;
-    let magic_bytes: [u8; 4] = hashed
+    let magic_bytes: [u8; 4] = bytes
         .get(..4)
         .and_then(|s| s.try_into().ok())
         .ok_or_else(|| corrupt("sealed redo magic truncated"))?;
@@ -1232,6 +1422,20 @@ pub(super) fn decode_sealed_with_header_format(
     if magic != MAGIC_V2 {
         return Err(corrupt("sealed redo record has invalid magic"));
     }
+    let flags = *bytes
+        .get(4)
+        .ok_or_else(|| corrupt("sealed redo flags truncated"))?;
+    let ext = header_ext_len(flags);
+    let hashed_len = HEADER_HASHED_LEN.saturating_add(ext);
+    let hdr_len = HEAD_V2.saturating_add(ext);
+    if bytes.len() < hdr_len {
+        return Err(corrupt("sealed redo extended header truncated"));
+    }
+    let hashed = bytes
+        .get(..hashed_len)
+        .ok_or_else(|| corrupt("sealed redo header truncated"))?;
+    let stored_hdr_hash = read_header_hash_at(bytes, hashed_len, hdr_len)
+        .ok_or_else(|| corrupt("sealed redo header checksum truncated"))?;
     if twox_hash::XxHash3_64::oneshot(hashed) != stored_hdr_hash {
         return Err(corrupt("sealed redo record header checksum mismatch"));
     }
@@ -1241,7 +1445,8 @@ pub(super) fn decode_sealed_with_header_format(
             "sealed redo record must not carry FLAG_EPOCH_MEMBER",
         ));
     }
-    let end = HEAD_V2
+    let end = hdr
+        .header_len
         .checked_add(hdr.body_len)
         .ok_or_else(|| corrupt("sealed redo record length overflow"))?;
     if bytes.len() != end {
@@ -1250,13 +1455,14 @@ pub(super) fn decode_sealed_with_header_format(
         ));
     }
     let payload = bytes
-        .get(HEAD_V2..end)
+        .get(hdr.header_len..end)
         .ok_or_else(|| corrupt("sealed redo record payload truncated"))?;
     if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
         return Err(corrupt("sealed redo record body checksum mismatch"));
     }
     let mut lz4_scratch = Vec::new();
-    decode_verified_payload(&hdr, payload, &mut lz4_scratch)
+    let (record, fmt) = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
+    Ok((record, fmt, hdr.meta))
 }
 
 /// The `MAGIC_V2` records of an unframed redo turn file, in order, up to the first torn tail,
@@ -1270,6 +1476,14 @@ pub fn decode_spans(bytes: &[u8]) -> Result<Vec<(Record, usize)>> {
     Ok(decode_spans_flagged(bytes)?
         .into_iter()
         .map(|(record, end, _)| (record, end))
+        .collect())
+}
+
+/// [`decode_spans`], also returning each record's header `flags` and optional [`CommitMeta`].
+pub fn decode_spans_with_meta(bytes: &[u8]) -> Result<Vec<(Record, usize, u8, CommitMeta)>> {
+    Ok(decode_spans_flagged(bytes)?
+        .into_iter()
+        .map(|(record, end, tallied)| (record, end, tallied.flags, tallied.meta))
         .collect())
 }
 
@@ -1287,13 +1501,20 @@ fn is_authenticated_retired_v1(rest: &[u8]) -> bool {
         .is_some_and(|body| twox_hash::XxHash3_64::oneshot(body) == body_hash)
 }
 
-/// How a record recovery read counts toward a seal's [`EpochMembers`].
+/// How a record recovery read counts toward a seal's [`EpochMembers`], plus its optional header
+/// metadata and byte location.
 #[derive(Clone, Copy)]
 struct Tallied {
     /// It carries [`FLAG_EPOCH_MEMBER`].
     member: bool,
-    /// Its [`record_digest`].
+    /// Header `flags` byte.
+    flags: u8,
+    /// Byte offset where this record started in its redo file.
+    start_offset: u64,
+    /// Its [`record_digest_bytes`].
     digest: u64,
+    /// Optional `commit_sec` and `raft_index` header fields.
+    meta: CommitMeta,
     /// Richest [`HeaderFormat`] decoded from any `Op::Header` inside this record.
     header_format: Option<HeaderFormat>,
 }
@@ -1348,36 +1569,49 @@ fn decode_spans_flagged(bytes: &[u8]) -> Result<Vec<(Record, usize, Tallied)>> {
         if rest.len() < HEAD_V2 {
             break;
         }
+        let Some(&flags) = rest.get(4) else {
+            break;
+        };
+        let ext = header_ext_len(flags);
+        let hashed_len = HEADER_HASHED_LEN.saturating_add(ext);
+        let hdr_len = HEAD_V2.saturating_add(ext);
+        if rest.len() < hdr_len {
+            break;
+        }
         let hashed = rest
-            .get(..HEADER_HASHED_LEN)
+            .get(..hashed_len)
             .ok_or_else(|| corrupt("redo header prefix out of range"))?;
-        let Some(stored_hdr_hash) = read_header_hash(rest) else {
+        let Some(stored_hdr_hash) = read_header_hash_at(rest, hashed_len, hdr_len) else {
             break;
         };
         if twox_hash::XxHash3_64::oneshot(hashed) != stored_hdr_hash {
             break;
         }
         let hdr = parse_authenticated_header(hashed)?;
-        let rec_len = HEAD_V2
+        let rec_len = hdr
+            .header_len
             .checked_add(hdr.body_len)
             .ok_or_else(|| corrupt("redo record length overflow"))?;
         let end = offset
             .checked_add(rec_len)
             .ok_or_else(|| corrupt("redo record offset overflow"))?;
-        let Some(payload) = rest.get(HEAD_V2..rec_len) else {
+        let Some(payload) = rest.get(hdr.header_len..rec_len) else {
             break;
         };
         if twox_hash::XxHash3_64::oneshot(payload) != hdr.body_hash {
             break;
         }
         let (record, header_format) = decode_verified_payload(&hdr, payload, &mut lz4_scratch)?;
-        let header: &[u8; HEAD_V2] = rest
-            .get(..HEAD_V2)
-            .and_then(|h| h.try_into().ok())
+        let header = rest
+            .get(..hdr.header_len)
             .ok_or_else(|| corrupt("redo header out of range"))?;
+        let start_offset = u64::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
         let tallied = Tallied {
             member: (hdr.flags & FLAG_EPOCH_MEMBER) != 0,
-            digest: record_digest(header),
+            flags: hdr.flags,
+            start_offset,
+            digest: record_digest_bytes(header),
+            meta: hdr.meta,
             header_format,
         };
         out.push((record, end, tallied));
@@ -1502,6 +1736,19 @@ impl PreparedFrame {
             self.body_len,
             ts,
             self.body_hash,
+        )
+    }
+
+    /// Stamps `ts` and optional [`CommitMeta`] into a stack-allocated header (`41`, `49`, or `57` bytes).
+    pub fn stamp_with_meta(&self, ts: u64, meta: CommitMeta) -> StampedHeader {
+        build_header_with_meta(
+            self.flags,
+            self.op_count,
+            self.raw_len,
+            self.body_len,
+            ts,
+            self.body_hash,
+            meta,
         )
     }
 
@@ -2868,9 +3115,108 @@ impl Lane {
 pub struct ReadyFrame<'a> {
     lane: LaneId,
     ts: u64,
-    header: [u8; HEAD_V2],
+    header: StampedHeader,
     payload: &'a [u8],
     suffix: &'a [u8],
+}
+
+/// Sentinel value marking an unoccupied lock-free [`RedoPinSlot`] (`ts` is strictly `< TX`).
+const PIN_EMPTY: u64 = u64::MAX;
+/// Number of cache-line-isolated inline redo floor pin slots (`u64::BITS` matching `IN_FLIGHT_SLOTS`).
+const PIN_SLOTS: usize = u64::BITS as usize;
+
+#[repr(align(128))]
+struct RedoPinSlot(AtomicU64);
+
+/// Wrapper enabling wait-free [`arc_swap::ArcSwapOption`] storage of an optional deterministic
+/// standalone `commit_sec` wall clock hook.
+struct CommitSecClock(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+#[inline]
+fn system_unix_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RedoPinSlotKind {
+    Inline(usize),
+    Overflow(u64),
+}
+
+/// Lock-free RAII handle pinning the minimum redo commit timestamp needed by an online backup
+/// shipper (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5, `no-shared-writes`).
+///
+/// While held, [`Redo::cut`] never truncates or discards any redo turn that may hold commits with
+/// `ts >= floor_ts`. Dropping this handle immediately releases the pin slot with zero leaks so
+/// subsequent checkpoints reclaim the segment.
+pub struct RedoFloorPin {
+    redo: Arc<Redo>,
+    slot: RedoPinSlotKind,
+    floor_ts: u64,
+}
+
+impl RedoFloorPin {
+    /// Minimum commit timestamp currently pinned by this handle.
+    #[inline]
+    #[must_use]
+    pub const fn floor_ts(&self) -> u64 {
+        self.floor_ts
+    }
+
+    /// Monotonically advances this pin's floor to `new_floor_ts` lock-free (no-op if
+    /// `new_floor_ts <= self.floor_ts`).
+    pub fn advance(&mut self, new_floor_ts: u64) {
+        let clamped = new_floor_ts.min(PIN_EMPTY.saturating_sub(1));
+        if clamped <= self.floor_ts {
+            return;
+        }
+        self.floor_ts = clamped;
+        match self.slot {
+            RedoPinSlotKind::Inline(idx) => {
+                if let Some(slot) = self.redo.floor_pins.get(idx) {
+                    slot.0.store(clamped, Ordering::SeqCst);
+                }
+            }
+            RedoPinSlotKind::Overflow(id) => {
+                let mut ov = self.redo.floor_pins_overflow.lock();
+                if let Some(entry) = ov.iter_mut().find(|(eid, _)| *eid == id) {
+                    entry.1 = clamped;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RedoFloorPin {
+    fn drop(&mut self) {
+        match self.slot {
+            RedoPinSlotKind::Inline(idx) => {
+                if let Some(slot) = self.redo.floor_pins.get(idx) {
+                    slot.0.store(PIN_EMPTY, Ordering::SeqCst);
+                }
+            }
+            RedoPinSlotKind::Overflow(id) => {
+                let mut ov = self.redo.floor_pins_overflow.lock();
+                if let Some(pos) = ov.iter().position(|(eid, _)| *eid == id) {
+                    ov.swap_remove(pos);
+                }
+                let _ = self.redo.floor_pins_overflow_count.0.try_update(
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                    |n| Some(n.saturating_sub(1)),
+                );
+            }
+        }
+        let _ =
+            self.redo
+                .active_floor_pins
+                .0
+                .try_update(Ordering::SeqCst, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                });
+    }
 }
 
 /// A writer's lane, as [`Redo::lane`] or [`Redo::route_lane`] assigns it.
@@ -3131,6 +3477,23 @@ pub struct Redo {
     in_flight_waiters: AtomicUsize,
     in_flight_wait_lock: parking_lot::Mutex<()>,
     in_flight_cv: parking_lot::Condvar,
+    /// Whether standalone causal `commit_sec` metadata is stamped into redo record headers.
+    commit_sec_enabled: AtomicBool,
+    /// Lock-free causal monotonic second floor: `max(prev_sec, wall_sec, observed_causal_sec)`.
+    commit_sec: CachePadded<AtomicU64>,
+    /// Fast-path guard avoiding `ArcSwapOption` access when using the system wall clock.
+    has_custom_clock: AtomicBool,
+    /// Optional deterministic wall clock hook (`Fn() -> u64` Unix seconds) for skew/delayed-flush tests.
+    commit_sec_clock: arc_swap::ArcSwapOption<CommitSecClock>,
+    /// Lock-free cache-line-isolated redo floor pin slots (`PIN_EMPTY` = unoccupied).
+    floor_pins: Box<[RedoPinSlot]>,
+    floor_pins_overflow: parking_lot::Mutex<SmallVec<[(u64, u64); 8]>>,
+    floor_pins_overflow_count: CachePadded<AtomicUsize>,
+    next_overflow_pin_id: AtomicU64,
+    /// Active count of held [`RedoFloorPin`] handles (0 fast-path skip in [`Redo::cut`]).
+    active_floor_pins: CachePadded<AtomicUsize>,
+    /// Frozen maximum commit timestamp held by each retired turn (`0` when empty or active).
+    turn_sealed_max_ts: [AtomicU64; 2],
 }
 
 /// Why the log stopped ([`Redo::poison`]).
@@ -3189,6 +3552,19 @@ impl Redo {
         let in_flight: Box<[InFlightSlot]> = (0..IN_FLIGHT_SLOTS)
             .map(|_| InFlightSlot(AtomicU64::new(0)))
             .collect();
+        let floor_pins: Box<[RedoPinSlot]> = (0..PIN_SLOTS)
+            .map(|_| RedoPinSlot(AtomicU64::new(PIN_EMPTY)))
+            .collect();
+        let sealed_0 = if logged.first().copied().unwrap_or(0) > 0 && turn != 0 {
+            redo_durable
+        } else {
+            0
+        };
+        let sealed_1 = if logged.get(1).copied().unwrap_or(0) > 0 && turn != 1 {
+            redo_durable
+        } else {
+            0
+        };
         Ok(Self {
             lanes: ends
                 .into_iter()
@@ -3231,6 +3607,16 @@ impl Redo {
             in_flight_waiters: AtomicUsize::new(0),
             in_flight_wait_lock: parking_lot::Mutex::new(()),
             in_flight_cv: parking_lot::Condvar::new(),
+            commit_sec_enabled: AtomicBool::new(false),
+            commit_sec: CachePadded(AtomicU64::new(0)),
+            has_custom_clock: AtomicBool::new(false),
+            commit_sec_clock: arc_swap::ArcSwapOption::empty(),
+            floor_pins,
+            floor_pins_overflow: parking_lot::Mutex::new(SmallVec::new()),
+            floor_pins_overflow_count: CachePadded(AtomicUsize::new(0)),
+            next_overflow_pin_id: AtomicU64::new(1),
+            active_floor_pins: CachePadded(AtomicUsize::new(0)),
+            turn_sealed_max_ts: [AtomicU64::new(sealed_0), AtomicU64::new(sealed_1)],
         })
     }
 
@@ -3375,9 +3761,162 @@ impl Redo {
         self.push_framed(ready)
     }
 
-    /// Validates `lane` and log health, stamps `ts` into a 41-byte stack header, and computes the
-    /// O(1) 33-byte `header_hash` under `Clock::publish` without copying `payload`. Everything
-    /// that can refuse an append fails here BEFORE pager header commit (`with()?`).
+    /// Enables lock-free causal `commit_sec` stamping in redo record headers (`S1c`).
+    pub fn enable_commit_sec_clock(&self) {
+        self.commit_sec_enabled.store(true, Ordering::Release);
+    }
+
+    /// Installs a deterministic wall clock (`Fn() -> u64`, Unix seconds) and enables causal
+    /// `commit_sec` stamping in redo record headers (`S1c`).
+    pub fn set_commit_sec_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.commit_sec_clock
+            .store(Some(Arc::new(CommitSecClock(clock))));
+        self.has_custom_clock.store(true, Ordering::Release);
+        self.commit_sec_enabled.store(true, Ordering::Release);
+    }
+
+    /// Seeds the monotonic `commit_sec` floor during recovery without forcing `commit_sec` header
+    /// stamping on databases that did not enable it.
+    pub(crate) fn seed_commit_sec(&self, sec: u64) {
+        if sec == 0 {
+            return;
+        }
+        let prev = self.commit_sec.load(Ordering::Acquire);
+        if sec > prev {
+            self.commit_sec.fetch_max(sec, Ordering::AcqRel);
+        }
+    }
+
+    /// Raises the standalone causal `commit_sec` floor lock-free to at least `sec`
+    /// (`max(prev_sec, observed_causal_sec)`), enabling `commit_sec` header stamping.
+    pub fn observe_causal_sec(&self, sec: u64) -> u64 {
+        self.commit_sec_enabled.store(true, Ordering::Release);
+        let prev = self.commit_sec.load(Ordering::Acquire);
+        if sec > prev {
+            self.commit_sec.fetch_max(sec, Ordering::AcqRel).max(sec)
+        } else {
+            prev
+        }
+    }
+
+    /// Current causal `commit_sec` floor (`0` if none recorded yet).
+    #[inline]
+    #[must_use]
+    pub fn latest_commit_sec(&self) -> u64 {
+        self.commit_sec.load(Ordering::Acquire)
+    }
+
+    /// Lock-free causal `commit_sec = max(prev_sec, wall_sec, observed_causal_sec)` capture at
+    /// commit publication. Steady-state commits within the same second perform only a shared
+    /// `Acquire` load (zero cache-line bouncing across cores).
+    #[inline]
+    fn capture_commit_sec(&self) -> Option<u64> {
+        if !self.commit_sec_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let wall_sec = if self.has_custom_clock.load(Ordering::Acquire) {
+            let guard = self.commit_sec_clock.load();
+            guard.as_ref().map_or_else(system_unix_sec, |c| (c.0)())
+        } else {
+            system_unix_sec()
+        };
+        let prev = self.commit_sec.load(Ordering::Acquire);
+        if wall_sec > prev {
+            Some(
+                self.commit_sec
+                    .fetch_max(wall_sec, Ordering::AcqRel)
+                    .max(wall_sec),
+            )
+        } else {
+            Some(prev)
+        }
+    }
+
+    /// Pins the redo log floor lock-free at `floor_ts` so [`Redo::cut`] never truncates or deletes
+    /// any redo turn that may contain commits with `ts >= floor_ts` until the returned
+    /// [`RedoFloorPin`] drops or advances past that turn (`no-shared-writes`, `S1c`).
+    pub fn pin_redo_floor(self: &Arc<Self>, floor_ts: u64) -> RedoFloorPin {
+        let clamped = floor_ts.min(PIN_EMPTY.saturating_sub(1));
+        self.active_floor_pins.fetch_add(1, Ordering::SeqCst);
+        let start = self
+            .handed
+            .load(Ordering::Relaxed)
+            .checked_rem(self.floor_pins.len())
+            .unwrap_or(0);
+        for offset in 0..self.floor_pins.len() {
+            let idx = start
+                .wrapping_add(offset)
+                .checked_rem(self.floor_pins.len())
+                .unwrap_or(0);
+            if let Some(slot) = self.floor_pins.get(idx) {
+                if slot
+                    .0
+                    .compare_exchange(PIN_EMPTY, clamped, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return RedoFloorPin {
+                        redo: Arc::clone(self),
+                        slot: RedoPinSlotKind::Inline(idx),
+                        floor_ts: clamped,
+                    };
+                }
+            }
+        }
+        let id = self.next_overflow_pin_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut ov = self.floor_pins_overflow.lock();
+            ov.push((id, clamped));
+        }
+        self.floor_pins_overflow_count
+            .fetch_add(1, Ordering::SeqCst);
+        RedoFloorPin {
+            redo: Arc::clone(self),
+            slot: RedoPinSlotKind::Overflow(id),
+            floor_ts: clamped,
+        }
+    }
+
+    /// Number of currently held [`RedoFloorPin`] handles.
+    #[inline]
+    #[must_use]
+    pub fn active_redo_pins(&self) -> usize {
+        self.active_floor_pins.load(Ordering::Acquire)
+    }
+
+    /// Minimum commit timestamp currently pinned across all held [`RedoFloorPin`] handles, or
+    /// `None` if no pin is active.
+    pub fn min_pinned_redo_floor(&self) -> Option<u64> {
+        if self.active_floor_pins.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut min_floor = PIN_EMPTY;
+        for slot in &self.floor_pins {
+            let v = slot.0.load(Ordering::SeqCst);
+            if v < min_floor {
+                min_floor = v;
+            }
+        }
+        if self.floor_pins_overflow_count.load(Ordering::SeqCst) > 0 {
+            let ov = self.floor_pins_overflow.lock();
+            for &(_, v) in ov.iter() {
+                if v < min_floor {
+                    min_floor = v;
+                }
+            }
+        }
+        (min_floor != PIN_EMPTY).then_some(min_floor)
+    }
+
+    #[inline]
+    fn is_turn_pinned(&self, frozen_max_ts: u64) -> bool {
+        self.min_pinned_redo_floor()
+            .is_some_and(|floor| floor <= frozen_max_ts)
+    }
+
+    /// Validates `lane` and log health, stamps `ts` (and standalone causal `commit_sec` when
+    /// enabled) into a stack header, and computes the O(1) `header_hash` under `Clock::publish`
+    /// without copying `payload`. Everything that can refuse an append fails here BEFORE pager
+    /// header commit (`with()?`).
     pub fn ready_framed<'a>(
         &self,
         lane: LaneId,
@@ -3385,7 +3924,7 @@ impl Redo {
         frame: &PreparedFrame,
         payload: &'a [u8],
     ) -> Result<ReadyFrame<'a>> {
-        self.ready_framed_with_suffix(lane, ts, frame, payload, &[])
+        self.ready_framed_with_suffix_and_meta(lane, ts, frame, payload, &[], None)
     }
 
     /// [`Redo::ready_framed`] appending a second stack-backed slice (`suffix`, e.g. a synthesized
@@ -3397,6 +3936,32 @@ impl Redo {
         frame: &PreparedFrame,
         payload: &'a [u8],
         suffix: &'a [u8],
+    ) -> Result<ReadyFrame<'a>> {
+        self.ready_framed_with_suffix_and_meta(lane, ts, frame, payload, suffix, None)
+    }
+
+    /// [`Redo::ready_framed`] with explicit [`CommitMeta`] (used by replicated `apply_resolved` to
+    /// persist deterministic `raft_index` inside the redo record header).
+    pub(crate) fn ready_framed_with_meta<'a>(
+        &self,
+        lane: LaneId,
+        ts: u64,
+        frame: &PreparedFrame,
+        payload: &'a [u8],
+        explicit_meta: Option<CommitMeta>,
+    ) -> Result<ReadyFrame<'a>> {
+        self.ready_framed_with_suffix_and_meta(lane, ts, frame, payload, &[], explicit_meta)
+    }
+
+    /// [`Redo::ready_framed_with_suffix`] with explicit [`CommitMeta`].
+    pub(crate) fn ready_framed_with_suffix_and_meta<'a>(
+        &self,
+        lane: LaneId,
+        ts: u64,
+        frame: &PreparedFrame,
+        payload: &'a [u8],
+        suffix: &'a [u8],
+        explicit_meta: Option<CommitMeta>,
     ) -> Result<ReadyFrame<'a>> {
         self.usable()?;
         self.get(lane.0)?;
@@ -3411,14 +3976,25 @@ impl Redo {
                 "versioned storage: redo payload length mismatch".into(),
             ));
         }
-        let total = HEAD_V2.checked_add(actual_body).ok_or(LimboError::TooBig)?;
+        let meta = match explicit_meta {
+            Some(m) => m,
+            None => CommitMeta {
+                commit_sec: self.capture_commit_sec(),
+                raft_index: None,
+            },
+        };
+        let header = frame.stamp_with_meta(ts, meta);
+        let total = header
+            .len()
+            .checked_add(actual_body)
+            .ok_or(LimboError::TooBig)?;
         let _ = u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)?;
         let turn = self.turn.load(Ordering::Acquire);
         let _ = self.logged.get(turn).ok_or_else(missing)?;
         Ok(ReadyFrame {
             lane,
             ts,
-            header: frame.stamp(ts),
+            header,
             payload,
             suffix,
         })
@@ -3646,7 +4222,8 @@ impl Redo {
             payload,
             suffix,
         } = ready;
-        let total = HEAD_V2
+        let total = header
+            .len()
             .checked_add(payload.len())
             .and_then(|n| n.checked_add(suffix.len()))
             .ok_or(LimboError::IntegerOverflow)?;
@@ -3691,12 +4268,12 @@ impl Redo {
                 .index
                 .try_reserve(1)
                 .map_err(|_| LimboError::OutOfMemory)?;
-            turn_buf.bytes.extend_from_slice(&header);
+            turn_buf.bytes.extend_from_slice(header.as_slice());
             turn_buf.bytes.extend_from_slice(payload);
             if !suffix.is_empty() {
                 turn_buf.bytes.extend_from_slice(suffix);
             }
-            let rec_epoch_member = header.get(4).is_some_and(|&f| (f & FLAG_EPOCH_MEMBER) != 0);
+            let rec_epoch_member = (header.flags() & FLAG_EPOCH_MEMBER) != 0;
             if turn_buf.index.is_empty() {
                 turn_buf.first_ts = ts;
                 turn_buf.last_ts = ts;
@@ -3720,7 +4297,7 @@ impl Redo {
             bucket.member_count.fetch_add(1, Ordering::Relaxed);
             bucket
                 .member_digest
-                .fetch_xor(record_digest(&header), Ordering::Relaxed);
+                .fetch_xor(record_digest_bytes(header.as_slice()), Ordering::Relaxed);
             if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
                     flag.store(true, Ordering::Release);
@@ -3776,7 +4353,15 @@ impl Redo {
         let from = self.turn.load(Ordering::Acquire);
         let other = 1usize.saturating_sub(from);
         if self.held(other) > 0 {
+            if let Some(slot) = self.turn_sealed_max_ts.get(other) {
+                if slot.load(Ordering::Acquire) == 0 {
+                    slot.store(checkpoint_ts, Ordering::Release);
+                }
+            }
             return Ok(other);
+        }
+        if let Some(slot) = self.turn_sealed_max_ts.get(from) {
+            slot.store(checkpoint_ts, Ordering::Release);
         }
         self.turn.store(other, Ordering::Release);
         Ok(from)
@@ -4563,6 +5148,65 @@ impl Redo {
         self.held(0).saturating_add(self.held(1))
     }
 
+    /// Bytes currently held in redo turns that are NOT protected from [`Redo::cut`] by an active
+    /// [`RedoFloorPin`]. Equals [`Redo::logged`] whenever no redo floor pin is active.
+    pub(crate) fn reclaimable_logged(&self) -> u64 {
+        let Some(min_pin) = self.min_pinned_redo_floor() else {
+            return self.logged();
+        };
+        let active = self.turn.load(Ordering::Acquire);
+        let other = 1usize.saturating_sub(active);
+        let mut total = 0u64;
+        let other_held = self.held(other);
+        if other_held > 0 {
+            let frozen = self
+                .turn_sealed_max_ts
+                .get(other)
+                .map_or(0, |a| a.load(Ordering::Acquire));
+            if frozen > 0 && min_pin > frozen {
+                total = total.saturating_add(other_held);
+            }
+        }
+        let active_held = self.held(active);
+        if active_held > 0 {
+            let newest = self.appended.load(Ordering::Acquire);
+            if min_pin > newest {
+                total = total.saturating_add(active_held);
+            }
+        }
+        total
+    }
+
+    /// Cuts any already-checkpointed redo turn whose bytes are no longer protected by a
+    /// [`RedoFloorPin`] (called by [`super::durable::Database::checkpoint`] under `gate.write()`
+    /// when no new commits arrived since `settled_ts` so dropping a pin immediately reclaims disk).
+    pub(crate) fn cut_reclaimable(&self, disk: &dyn Disk, settled_ts: u64) -> Result<()> {
+        let active = self.turn.load(Ordering::Acquire);
+        let other = 1usize.saturating_sub(active);
+        if self.held(other) > 0 {
+            let frozen = self.turn_sealed_max_ts.get(other).map_or(settled_ts, |a| {
+                let v = a.load(Ordering::Acquire);
+                if v == 0 {
+                    settled_ts
+                } else {
+                    v
+                }
+            });
+            if frozen <= settled_ts && !self.is_turn_pinned(frozen) {
+                self.cut(disk, other, settled_ts)?;
+            }
+        }
+        if self.held(other) == 0
+            && self.held(active) > 0
+            && settled_ts >= self.appended.load(Ordering::Acquire)
+            && !self.is_turn_pinned(settled_ts)
+        {
+            let from = self.switch(settled_ts)?;
+            self.cut(disk, from, settled_ts)?;
+        }
+        Ok(())
+    }
+
     /// Splits `checkpoint_threshold` redo bytes across every append stripe's parity buckets as the
     /// bytes each holds back before folding them into [`Redo::logged_fast`], which then trails the exact
     /// [`Redo::logged`] by less than one threshold: a due checkpoint is seen by twice it at most.
@@ -4669,6 +5313,18 @@ impl Redo {
                 "versioned storage: invalid redo turn {turn}"
             )));
         }
+        let frozen_max = self.turn_sealed_max_ts.get(turn).map_or(covered, |a| {
+            let v = a.load(Ordering::Acquire);
+            if v == 0 {
+                covered
+            } else {
+                v
+            }
+        });
+        if self.is_turn_pinned(frozen_max) {
+            self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel);
+            return Ok(());
+        }
         let other = 1usize.saturating_sub(turn);
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
@@ -4742,6 +5398,9 @@ impl Redo {
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
+        }
+        if let Some(slot) = self.turn_sealed_max_ts.get(turn) {
+            slot.store(0, Ordering::Release);
         }
         self.checkpoint_durable.fetch_max(covered, Ordering::AcqRel);
         Ok(())
@@ -4817,6 +5476,158 @@ pub fn read(disk: &dyn Disk) -> Result<Vec<Found>> {
     Ok(found)
 }
 
+/// Explicit recovery stopping point for seal-aware PITR and replica restoration
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCut {
+    /// Recover the full durable sealed prefix (default reopen behavior).
+    All,
+    /// Recover the durable sealed prefix through commit timestamp `ts <= target`.
+    CommitTs(u64),
+    /// Recover the durable sealed prefix through standalone causal second `commit_sec <= target`.
+    CommitSec(u64),
+    /// Recover the durable sealed prefix through replicated Raft index `raft_index <= target`.
+    RaftIndex(u64),
+}
+
+/// Read-only view of one committed redo record with its wire location, flags, and optional header
+/// metadata (`S1c` / `S4a` backup shipper inspection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedoRecordEntry {
+    pub lane: usize,
+    pub turn: usize,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub flags: u8,
+    pub meta: CommitMeta,
+    pub record: Record,
+}
+
+/// Read-only metadata summary of one redo turn file (`File::Redo { lane, turn }`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedoSegmentInfo {
+    pub lane: usize,
+    pub turn: usize,
+    pub byte_len: u64,
+    pub valid_bytes: u64,
+    pub record_count: usize,
+    pub min_ts: Option<u64>,
+    pub max_ts: Option<u64>,
+    pub min_commit_sec: Option<u64>,
+    pub max_commit_sec: Option<u64>,
+    pub min_raft_index: Option<u64>,
+    pub max_raft_index: Option<u64>,
+}
+
+/// Reads the raw bytes of one redo turn file (`File::Redo { lane, turn }`) read-only (`S4a`).
+pub fn read_raw_segment(disk: &dyn Disk, lane: usize, turn: usize) -> Result<Vec<u8>> {
+    if lane >= disk.lanes() || turn >= 2 {
+        return Err(LimboError::InvalidArgument(format!(
+            "versioned storage: invalid redo segment lane={lane} turn={turn}"
+        )));
+    }
+    let file = File::Redo { lane, turn };
+    let len = usize::try_from(disk.len(file)?).map_err(|_| LimboError::IntegerOverflow)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    bytes.resize(len, 0);
+    let n = disk.read_at(file, 0, &mut bytes)?;
+    bytes.truncate(n);
+    Ok(bytes)
+}
+
+/// Read-only metadata inspection of every `(lane, turn)` redo segment currently on `disk` (`S4a`).
+pub fn inspect_segments(disk: &dyn Disk) -> Result<Vec<RedoSegmentInfo>> {
+    let mut out = Vec::new();
+    let lanes = disk.lanes();
+    for lane in 0..lanes {
+        for turn in 0..2 {
+            let file = File::Redo { lane, turn };
+            let byte_len = disk.len(file)?;
+            if byte_len == 0 {
+                out.push(RedoSegmentInfo {
+                    lane,
+                    turn,
+                    byte_len: 0,
+                    valid_bytes: 0,
+                    record_count: 0,
+                    min_ts: None,
+                    max_ts: None,
+                    min_commit_sec: None,
+                    max_commit_sec: None,
+                    min_raft_index: None,
+                    max_raft_index: None,
+                });
+                continue;
+            }
+            let bytes = read_raw_segment(disk, lane, turn)?;
+            let spans = decode_spans_flagged(&bytes)?;
+            let valid_bytes = spans.last().map_or(Ok(0u64), |(_, end, _)| {
+                u64::try_from(*end).map_err(|_| LimboError::IntegerOverflow)
+            })?;
+            let mut min_ts: Option<u64> = None;
+            let mut max_ts: Option<u64> = None;
+            let mut min_commit_sec: Option<u64> = None;
+            let mut max_commit_sec: Option<u64> = None;
+            let mut min_raft_index: Option<u64> = None;
+            let mut max_raft_index: Option<u64> = None;
+            let mut record_count = 0usize;
+            for (record, _, tallied) in &spans {
+                if extract_epoch_seal(record)?.is_some() {
+                    continue;
+                }
+                record_count = record_count.saturating_add(1);
+                min_ts = Some(min_ts.map_or(record.ts, |m| m.min(record.ts)));
+                max_ts = Some(max_ts.map_or(record.ts, |m| m.max(record.ts)));
+                if let Some(sec) = tallied.meta.commit_sec {
+                    min_commit_sec = Some(min_commit_sec.map_or(sec, |m| m.min(sec)));
+                    max_commit_sec = Some(max_commit_sec.map_or(sec, |m| m.max(sec)));
+                }
+                if let Some(idx) = tallied.meta.raft_index {
+                    min_raft_index = Some(min_raft_index.map_or(idx, |m| m.min(idx)));
+                    max_raft_index = Some(max_raft_index.map_or(idx, |m| m.max(idx)));
+                }
+            }
+            out.push(RedoSegmentInfo {
+                lane,
+                turn,
+                byte_len,
+                valid_bytes,
+                record_count,
+                min_ts,
+                max_ts,
+                min_commit_sec,
+                max_commit_sec,
+                min_raft_index,
+                max_raft_index,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Read-only seal-validated iteration of committed non-seal redo records on `disk` with
+/// `ts > after_ts` (and `<= through_ts` when specified), sorted in ascending `ts` order with each
+/// record's `ts`, `commit_sec`, and `raft_index` (`S1c` / `S4a`).
+///
+/// Validates complete multi-lane [`Op::EpochSeal`] fences before selecting records so unsealed or
+/// partially-sealed parallel epochs are never returned.
+pub fn read_committed_records(
+    disk: &dyn Disk,
+    after_ts: u64,
+    through_ts: Option<u64>,
+) -> Result<Vec<RedoRecordEntry>> {
+    let found = read(disk)?;
+    let cut = match through_ts {
+        Some(limit) => RecoveryCut::CommitTs(limit),
+        None => RecoveryCut::All,
+    };
+    let (_, entries) = merge_through_entries(found, disk.lanes(), after_ts, cut, true)?;
+    Ok(entries)
+}
+
 /// What recovery replays after a checkpoint, and where each redo file is cut.
 pub struct Replay {
     /// The commits after the checkpoint, in timestamp order, with no gap.
@@ -4827,6 +5638,16 @@ pub struct Replay {
     pub ends: Vec<[u64; 2]>,
     /// Richest [`HeaderFormat`] decoded across all kept replayed records.
     pub(super) header_format: Option<HeaderFormat>,
+    /// Per-record optional [`CommitMeta`] aligned 1:1 with `records`.
+    pub metas: Vec<CommitMeta>,
+    /// Per-record on-disk encoded byte lengths aligned 1:1 with `records` (for recovery pacing).
+    pub(super) record_bytes: Vec<u64>,
+    /// True iff `cut` trimmed at least one validated durable commit or seal past the selected cut.
+    pub cut_trimmed: bool,
+    /// Highest `commit_sec` observed across all kept replayed records (`0` if none).
+    pub max_commit_sec: u64,
+    /// Last `(ts, raft_index)` observed across all kept replayed records.
+    pub last_raft_index: Option<(u64, u64)>,
 }
 
 /// Returns `Ok(Some((from_ts, members)))` if `record` is a valid standalone [`Op::EpochSeal`],
@@ -4905,6 +5726,32 @@ enum MergeRecordKind {
 /// an [`Op::EpochSeal`] in the same file—lies strictly inside `(from_ts, seal_ts)`. Unsealed
 /// `FLAG_EPOCH_MEMBER` tails are discarded atomically and truncated at `ends`.
 pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
+    merge_through(found, lanes, t, RecoveryCut::All)
+}
+
+/// Seal-aware exact-cut recovery merge (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5):
+/// validates complete multi-lane [`Op::EpochSeal`] fences across ALL lanes/turns BEFORE applying
+/// `cut` (`CommitTs`, `CommitSec`, or `RaftIndex`), so an unsealed or partially-sealed cross-lane
+/// epoch is NEVER admitted while an intact sealed epoch cuts cleanly at any prefix `<= cut`.
+pub fn merge_through(found: Vec<Found>, lanes: usize, t: u64, cut: RecoveryCut) -> Result<Replay> {
+    let (replay, _) = merge_through_entries(found, lanes, t, cut, false)?;
+    Ok(replay)
+}
+
+fn merge_through_entries(
+    found: Vec<Found>,
+    lanes: usize,
+    t: u64,
+    cut: RecoveryCut,
+    collect_entries: bool,
+) -> Result<(Replay, Vec<RedoRecordEntry>)> {
+    if let RecoveryCut::CommitTs(cut_ts) = cut {
+        if cut_ts < t {
+            return Err(LimboError::InvalidArgument(format!(
+                "versioned storage: recovery cut ts {cut_ts} precedes checkpoint ts {t}"
+            )));
+        }
+    }
     let mut after: Vec<(u64, MergeRecordKind)> = Vec::new();
     let mut seals: Vec<(u64, u64, EpochMembers)> = Vec::new();
     let mut read: Vec<(u64, u64)> = Vec::new();
@@ -5009,34 +5856,30 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
     }
     after.sort_unstable_by_key(|&(ts, _)| ts);
     // A seal whose members recovery did not read in full (a power cut dropped the sector one
-    // went to) bridges nothing: `newest` stops before the members it lost.
+    // went to) bridges nothing: `newest_durable` stops before the members it lost.
     read.sort_unstable_by_key(|&(ts, _)| ts);
     seals.retain(|&seal| seal_holds(&read, seal, t));
     seals.sort_unstable_by_key(|&(from_ts, seal_ts, _)| (from_ts, seal_ts));
 
-    let mut newest = t;
+    let mut newest_durable = t;
     let mut idx = 0usize;
-    // `newest` only grows, so a seal whose `from_ts` it has reached stays reachable: one cursor
-    // over seals by `from_ts` admits each seal once, and the furthest admitted seal is the bridge.
     let mut admitted = 0usize;
     let mut furthest_seal = t;
     loop {
         let mut progressed = false;
-        // 1. Advance across every complete EpochSeal bridging `newest`.
         while let Some(&(from_ts, seal_ts, _)) = seals.get(admitted) {
-            if from_ts > newest {
+            if from_ts > newest_durable {
                 break;
             }
             furthest_seal = furthest_seal.max(seal_ts);
             admitted = admitted.saturating_add(1);
         }
-        if furthest_seal > newest {
-            newest = furthest_seal;
+        if furthest_seal > newest_durable {
+            newest_durable = furthest_seal;
             progressed = true;
         }
-        // Check duplicate timestamps within the newly bridged prefix `(prev..=newest]`.
         while let Some(&(ts, _)) = after.get(idx) {
-            if ts > newest {
+            if ts > newest_durable {
                 break;
             }
             if idx > 0 && after.get(idx.saturating_sub(1)).is_some_and(|p| p.0 == ts) {
@@ -5046,15 +5889,14 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
             }
             idx = idx.saturating_add(1);
         }
-        // 2. Legacy gap-free contiguous step (`ts == newest + 1`): strictly Serial only.
         if let Some(&(ts, kind)) = after.get(idx) {
-            if ts == newest {
+            if ts == newest_durable {
                 return Err(LimboError::Corrupt(format!(
                     "versioned storage: two redo records of commit {ts}"
                 )));
             }
-            if kind == MergeRecordKind::Serial && Some(ts) == newest.checked_add(1) {
-                newest = ts;
+            if kind == MergeRecordKind::Serial && Some(ts) == newest_durable.checked_add(1) {
+                newest_durable = ts;
                 idx = idx.saturating_add(1);
                 progressed = true;
             }
@@ -5064,19 +5906,22 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
         }
     }
 
-    let mut ends = vec![[0u64; 2]; lanes];
-    let mut records = Vec::new();
-    let mut header_format = None;
+    // Collect the complete seal-validated durable prefix (and each file's record order for exact
+    // post-cut `ends` computation) BEFORE applying `cut`.
+    let mut durable_ends = vec![[0u64; 2]; lanes];
+    let mut file_spans: Vec<(usize, usize, Vec<(u64, u64)>)> = Vec::new();
+    let mut durable_entries: Vec<(RedoRecordEntry, Option<HeaderFormat>)> = Vec::new();
     for f in found {
         let mut keep = 0u64;
         let mut saw_unsealed_tail = false;
+        let mut spans_in_file: Vec<(u64, u64)> = Vec::new();
         let fresh = f
             .records
             .into_iter()
             .skip_while(|(r, _, _)| r.ts <= t)
             .take_while(|(r, _, _)| r.ts > t);
         for (record, end, tallied) in fresh {
-            if record.ts > newest {
+            if record.ts > newest_durable {
                 saw_unsealed_tail = true;
                 continue;
             }
@@ -5087,22 +5932,166 @@ pub fn merge(found: Vec<Found>, lanes: usize, t: u64) -> Result<Replay> {
                 )));
             }
             keep = end;
+            spans_in_file.push((record.ts, end));
             if extract_epoch_seal(&record)?.is_none() {
-                header_format = merge_header_format(header_format, tallied.header_format);
-                records.push(record);
+                durable_entries.push((
+                    RedoRecordEntry {
+                        lane: f.lane,
+                        turn: f.turn,
+                        start_offset: tallied.start_offset,
+                        end_offset: end,
+                        flags: tallied.flags,
+                        meta: tallied.meta,
+                        record,
+                    },
+                    tallied.header_format,
+                ));
             }
         }
-        if let Some(e) = ends.get_mut(f.lane).and_then(|e| e.get_mut(f.turn)) {
+        if let Some(e) = durable_ends.get_mut(f.lane).and_then(|e| e.get_mut(f.turn)) {
             *e = keep;
         }
+        file_spans.push((f.lane, f.turn, spans_in_file));
     }
-    records.sort_unstable_by_key(|r| r.ts);
-    Ok(Replay {
-        records,
-        newest,
-        ends,
-        header_format,
-    })
+    durable_entries.sort_unstable_by_key(|(entry, _)| entry.record.ts);
+
+    // Phase 2: apply the logical cut strictly over the validated durable prefix.
+    let mut keep_count = 0usize;
+    let mut cut_trimmed = false;
+    match cut {
+        RecoveryCut::All => {
+            keep_count = durable_entries.len();
+        }
+        RecoveryCut::CommitTs(cut_ts) => {
+            for (entry, _) in &durable_entries {
+                if entry.record.ts <= cut_ts {
+                    keep_count = keep_count.saturating_add(1);
+                } else {
+                    cut_trimmed = true;
+                    break;
+                }
+            }
+            if newest_durable > cut_ts {
+                cut_trimmed = true;
+            }
+        }
+        RecoveryCut::CommitSec(target_sec) => {
+            for (entry, _) in &durable_entries {
+                let Some(sec) = entry.meta.commit_sec else {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "versioned storage: redo commit {} lacks commit_sec metadata for CommitSec cut",
+                        entry.record.ts
+                    )));
+                };
+                if sec <= target_sec {
+                    keep_count = keep_count.saturating_add(1);
+                } else {
+                    cut_trimmed = true;
+                    break;
+                }
+            }
+        }
+        RecoveryCut::RaftIndex(target_idx) => {
+            for (entry, _) in &durable_entries {
+                let Some(raft_idx) = entry.meta.raft_index else {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "versioned storage: redo commit {} lacks raft_index metadata for RaftIndex cut",
+                        entry.record.ts
+                    )));
+                };
+                if raft_idx <= target_idx {
+                    keep_count = keep_count.saturating_add(1);
+                } else {
+                    cut_trimmed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    durable_entries.truncate(keep_count);
+    let newest = if cut_trimmed {
+        durable_entries
+            .last()
+            .map_or(t, |(entry, _)| entry.record.ts)
+    } else {
+        newest_durable
+    };
+    let ends = if cut_trimmed {
+        let mut cut_ends = vec![[0u64; 2]; lanes];
+        for (lane, turn, spans) in file_spans {
+            let mut keep = 0u64;
+            for (rec_ts, end) in spans {
+                if rec_ts <= newest {
+                    keep = end;
+                } else {
+                    break;
+                }
+            }
+            if let Some(e) = cut_ends.get_mut(lane).and_then(|e| e.get_mut(turn)) {
+                *e = keep;
+            }
+        }
+        cut_ends
+    } else {
+        durable_ends
+    };
+
+    let mut records = if collect_entries {
+        Vec::new()
+    } else {
+        Vec::with_capacity(durable_entries.len())
+    };
+    let mut metas = if collect_entries {
+        Vec::new()
+    } else {
+        Vec::with_capacity(durable_entries.len())
+    };
+    let mut record_bytes = if collect_entries {
+        Vec::new()
+    } else {
+        Vec::with_capacity(durable_entries.len())
+    };
+    let mut entries = if collect_entries {
+        Vec::with_capacity(durable_entries.len())
+    } else {
+        Vec::new()
+    };
+    let mut header_format = None;
+    let mut max_commit_sec = 0u64;
+    let mut last_raft_index: Option<(u64, u64)> = None;
+    for (entry, fmt) in durable_entries {
+        header_format = merge_header_format(header_format, fmt);
+        if let Some(sec) = entry.meta.commit_sec {
+            max_commit_sec = max_commit_sec.max(sec);
+        }
+        if let Some(raft_idx) = entry.meta.raft_index {
+            last_raft_index = Some((entry.record.ts, raft_idx));
+        }
+        if collect_entries {
+            entries.push(entry);
+        } else {
+            let rec_len = entry.end_offset.saturating_sub(entry.start_offset).max(1);
+            metas.push(entry.meta);
+            record_bytes.push(rec_len);
+            records.push(entry.record);
+        }
+    }
+
+    Ok((
+        Replay {
+            records,
+            newest,
+            ends,
+            header_format,
+            metas,
+            record_bytes,
+            cut_trimmed,
+            max_commit_sec,
+            last_raft_index,
+        },
+        entries,
+    ))
 }
 
 /// Makes each recovered prefix durable and cuts off records past it. After a process restart
