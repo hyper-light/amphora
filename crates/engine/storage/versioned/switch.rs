@@ -9334,7 +9334,7 @@ mod tests {
         let path = path.to_str().unwrap();
         let tree = {
             let storage = super::open(path, false, None).unwrap();
-            let db = storage.db.clone();
+            let db = Arc::clone(&*storage.db());
             let mut d = crate::storage::versioned::blink::Descender::new();
             let tree = db.make_tree(&mut d, order.comparator()).unwrap();
             db.order_tree(&mut d, tree, encode_order(&order).unwrap())
@@ -9377,10 +9377,10 @@ mod tests {
             .expect("the tree's order recovered");
         assert!(matches!(recovered, KeyOrder::UniqueIntBe8(_)));
         let mut r = VersionedCursor::new(
-            storage.db.clone(),
+            Arc::clone(&*storage.db()),
             tree,
             recovered,
-            Access::Read(storage.db.snapshot().unwrap()),
+            Access::Read(storage.db().snapshot().unwrap()),
             pager,
         )
         .unwrap();
@@ -13515,13 +13515,14 @@ mod tests {
                     let c = next.fetch_add(1, Ordering::AcqRel);
                     let mut d = super::Descender::new();
                     loop {
-                        let mut txn = st.db.begin().unwrap();
-                        let cur = st.db.header_metadata().schema_cookie;
+                        let st_db = st.db();
+                        let mut txn = st_db.begin().unwrap();
+                        let cur = st_db.header_metadata().schema_cookie;
                         let target = cur.max(c);
-                        st.db
+                        st_db
                             .set_header_delta(&mut txn, super::HeaderDelta::schema_cookie(target))
                             .unwrap();
-                        match st.db.commit(txn, &mut d, st.db.lane(), false) {
+                        match st_db.commit(txn, &mut d, st_db.lane(), false) {
                             Ok(_) => {
                                 st.sync_schema_cookie_from_db();
                                 break;
@@ -13597,7 +13598,7 @@ mod tests {
             h.join().unwrap();
         }
         storage.sync_schema_cookie_from_db();
-        let final_db = storage.db.schema_cookie();
+        let final_db = storage.db().schema_cookie();
         assert_eq!(storage.schema_cookie(), final_db);
         assert!(final_db > 0);
     }
@@ -13622,7 +13623,7 @@ mod tests {
                 storage
                     .commit_header_delta(super::HeaderDelta::user_version(33))
                     .unwrap();
-                let _ = storage.db.collect(&mut d).unwrap();
+                let _ = storage.db().collect(&mut d).unwrap();
                 Ok(reader.effective_header().user_version)
             })
             .unwrap();
