@@ -5314,14 +5314,14 @@ impl Database {
                         defer_visible,
                         fixed_lane: opts.fixed_lane,
                         raft_index: opts.raft_index,
+                        raft_history: if opts.raft_index.is_some() {
+                            Some(&self.raft_index)
+                        } else {
+                            None
+                        },
                     },
                     scratch_out,
                     &self.redo,
-                    if opts.raft_index.is_some() {
-                        Some(&self.raft_index)
-                    } else {
-                        None
-                    },
                     |redo| {
                         changes = usize::try_from(redo.op_count()).unwrap_or(usize::MAX);
                         self.lz4_scratch.prepare_frame_fast(

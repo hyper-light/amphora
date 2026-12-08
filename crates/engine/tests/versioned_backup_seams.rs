@@ -470,7 +470,7 @@ fn s1c_replicated_apply_resolved_persists_deterministic_raft_index_across_replic
     let leader_disk = Arc::new(Simulated::new(0, 2).unwrap());
     let follower_disk = Arc::new(Simulated::new(0, 2).unwrap());
 
-    let leader = switch::open_with_disk("leader", false, None, Some(leader_disk.clone())).unwrap();
+    let leader = switch::open_with_disk("leader", false, None, Some(leader_disk)).unwrap();
     let follower =
         switch::open_with_disk("follower", false, None, Some(follower_disk.clone())).unwrap();
 
@@ -635,7 +635,7 @@ fn s1c_replicated_apply_resolved_persists_deterministic_raft_index_across_replic
 #[test]
 fn s1c_lock_free_pin_redo_floor_prevents_cut_and_reclaims_on_drop() {
     let disk = Arc::new(Simulated::new(0, 2).unwrap());
-    let db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    let db = VDatabase::open(disk, 128, 1, cmp).unwrap();
     db.enable_commit_sec_clock();
     let mut d = Descender::new();
     let lane = db.lane();
@@ -866,7 +866,7 @@ fn s1c_seal_aware_exact_cut_recovery_9_12_13_seal_14_and_paced_restore() {
 
     // Subtest A: Intact 9, 12, 13 / seal 14 + serial 15 -> cut at CommitTs(12) with paced hook!
     let intact_disk = clone_sim_disk(&base_disk, 2);
-    let lane0_bytes = [m9.clone(), m13.clone(), seal14.clone(), s15.clone()].concat();
+    let lane0_bytes = [m9.clone(), m13.clone(), seal14.clone(), s15].concat();
     intact_disk
         .write_sync(File::Redo { lane: 0, turn: 1 }, 0, &lane0_bytes)
         .unwrap();
@@ -1110,7 +1110,7 @@ fn s1c_sql_unified_group_flusher_stamps_commit_sec_and_supports_pitr_cut() {
 #[test]
 fn s1c_fix_linearizable_redo_floor_pin_handover_and_gen_retention() {
     let disk = Arc::new(Simulated::new(0, 2).unwrap());
-    let db = Arc::new(VDatabase::open(disk.clone(), 128, 1, cmp).unwrap());
+    let db = Arc::new(VDatabase::open(disk, 128, 1, cmp).unwrap());
     let mut d = Descender::new();
     let lane = db.lane();
     for i in 1..=10u64 {
@@ -1310,7 +1310,7 @@ fn s1c_fix_read_committed_records_mid_epoch_cursor_and_gap_error() {
     .unwrap();
     let s15 = redo::encode(15, &put_op(15)).unwrap();
 
-    let l0_phase1 = [m9.clone(), m13.clone(), seal14.clone()].concat();
+    let l0_phase1 = [m9, m13, seal14].concat();
     disk.write_sync(File::Redo { lane: 0, turn: 1 }, 0, &l0_phase1)
         .unwrap();
     disk.write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
@@ -1344,7 +1344,7 @@ fn s1c_fix_read_committed_records_mid_epoch_cursor_and_gap_error() {
         assert_eq!(raw_got, want, "raw read_committed_records({after_ts})");
     }
 
-    let live_db = VDatabase::open(disk.clone(), 128, 1, cmp).unwrap();
+    let live_db = VDatabase::open(disk, 128, 1, cmp).unwrap();
     for (after_ts, want) in [
         (9u64, vec![12u64, 13, 15]),
         (12, vec![13, 15]),

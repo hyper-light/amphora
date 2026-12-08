@@ -3710,11 +3710,12 @@ pub(crate) enum FastRedoPayload<'a> {
 
 /// Per-commit options for [`Versioned::commit_logged_fast_in_place`].
 #[derive(Clone, Copy)]
-pub(crate) struct FastCommitOpts {
+pub(crate) struct FastCommitOpts<'a> {
     pub(crate) recycle: ScratchRecycle,
     pub(crate) defer_visible: bool,
     pub(crate) fixed_lane: Option<LaneId>,
     pub(crate) raft_index: Option<u64>,
+    pub(crate) raft_history: Option<&'a Arc<RaftIndexHistory>>,
 }
 
 /// Validation commit history guarded by `Versioned::recent`, tracking the exact count of kept
@@ -3869,8 +3870,10 @@ struct FastPublishReq {
     waiter: Option<Arc<CommitWaiter>>,
 }
 
+type PublishOutcome = (Ts, LaneId, usize, Option<u64>);
+
 struct WaiterOutcome {
-    result: Result<(Ts, LaneId, usize, Option<u64>)>,
+    result: Result<PublishOutcome>,
 }
 
 const SLOT_IDLE: u8 = 0;
@@ -14557,10 +14560,9 @@ impl Versioned {
         &self,
         txn: &mut Txn,
         d: &mut Descender,
-        opts: FastCommitOpts,
+        opts: FastCommitOpts<'a>,
         scratch_out: Option<&mut Option<TxnScratch>>,
         redo: &'a Arc<Redo>,
-        raft_history: Option<&'a Arc<RaftIndexHistory>>,
         prepare: impl FnOnce(&RedoBuf) -> Result<(PreparedFrame, FastRedoPayload<'a>)>,
     ) -> Result<(Ts, LaneId)> {
         let FastCommitOpts {
@@ -14568,6 +14570,7 @@ impl Versioned {
             defer_visible,
             fixed_lane,
             raft_index,
+            raft_history,
         } = opts;
         let (ts, lane) = self.commit_logged_inner(
             txn,
@@ -14784,7 +14787,7 @@ impl Versioned {
         slot_idx: Option<usize>,
         ctx: &mut PublishBatchCtx<'_>,
         batch_wall_sec: &mut Option<Option<u64>>,
-    ) -> Result<(Ts, LaneId, usize, Option<u64>)> {
+    ) -> Result<PublishOutcome> {
         let mut chosen_lane = req
             .fixed_lane
             .unwrap_or_else(|| req.redo.route_lane(*ctx.batch_ts));
@@ -14839,7 +14842,7 @@ impl Versioned {
         redo: &Redo,
         ctx: &mut PublishBatchCtx<'_>,
         batch_wall_sec: &mut Option<Option<u64>>,
-    ) -> Result<(Ts, LaneId, usize, Option<u64>)> {
+    ) -> Result<PublishOutcome> {
         let txn_id = slot.inline_txn_id.load(Ordering::Relaxed);
         let start = slot.inline_start.load(Ordering::Relaxed);
         let schema_seen = slot.inline_schema_seen.load(Ordering::Relaxed);
@@ -14955,12 +14958,11 @@ impl Versioned {
             let mut ok_results = [(0u8, 0u64, 0u64, COMMIT_SEC_NONE); COMBINER_SLOTS];
             let mut ok_count = 0usize;
             let mut err_results: SmallVec<[(usize, LimboError); 4]> = SmallVec::new();
-            let mut overflow_results: Vec<Result<(Ts, LaneId, usize, Option<u64>)>> =
-                if overflow_jobs.is_empty() {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(overflow_jobs.len())
-                };
+            let mut overflow_results: Vec<Result<PublishOutcome>> = if overflow_jobs.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(overflow_jobs.len())
+            };
             let cached_redo = self.combiner.cached_redo.get();
 
             // Timed from when the pass holds the publish locks, so a wait for them (a checkpoint's)
@@ -15136,11 +15138,11 @@ impl Versioned {
         }
     }
 
-    fn wait_combiner_slot(&self, idx: usize) -> Result<(Ts, LaneId, usize, Option<u64>)> {
+    fn wait_combiner_slot(&self, idx: usize) -> Result<PublishOutcome> {
         let slot = self.combiner.slots.get(idx).ok_or_else(|| {
             LimboError::InternalError("versioned storage: invalid combiner slot".into())
         })?;
-        let read_done = |slot: &CommitSlot| -> Result<(Ts, LaneId, usize, Option<u64>)> {
+        let read_done = |slot: &CommitSlot| -> Result<PublishOutcome> {
             let ts = slot.result_ts.load(Ordering::Relaxed);
             if ts != 0 {
                 let (lane, turn) = unpack_lane_turn(slot.lane_turn.load(Ordering::Relaxed));
