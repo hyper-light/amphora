@@ -15402,6 +15402,7 @@ impl Versioned {
             }) = remaining_target.take()
             {
                 let epoch_frame = frame.with_epoch_member();
+                let mut need_exclusive = false;
                 // Single-tree point-write fused path: resolve `VTree` ONCE via `TreeTable`
                 // (`ArcSwap::load`) across existence check, committed-rowid recording,
                 // `rowid_leave_user`, and `Head.writer` stamping (`3 -> 1` lookups).
@@ -15430,6 +15431,25 @@ impl Versioned {
                             fused_outcome = Some(Err(e));
                             return Ok(());
                         }
+                        let meta = if let Some(idx) = raft_index {
+                            CommitMeta {
+                                commit_sec: None,
+                                raft_index: Some(idx),
+                            }
+                        } else {
+                            match redo.parallel_commit_sec_locked() {
+                                redo::ParallelCommitSec::Disabled => CommitMeta::default(),
+                                redo::ParallelCommitSec::Stamp(sec) => CommitMeta {
+                                    commit_sec: Some(sec),
+                                    raft_index: None,
+                                },
+                                redo::ParallelCommitSec::NeedExclusive => {
+                                    drop(pub_shared);
+                                    need_exclusive = true;
+                                    return Ok(());
+                                }
+                            }
+                        };
                         let ts = match self.clock.allocate_parallel_ts() {
                             Ok(ts) => ts,
                             Err(e) => {
@@ -15452,19 +15472,6 @@ impl Versioned {
                             self.clock.any_parallel.store(true, Ordering::Release);
                         }
                         let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                        let meta = if let Some(idx) = raft_index {
-                            CommitMeta {
-                                commit_sec: None,
-                                raft_index: Some(idx),
-                            }
-                        } else if redo.commit_sec_enabled() {
-                            CommitMeta {
-                                commit_sec: Some(redo.parallel_epoch_sec()),
-                                raft_index: None,
-                            }
-                        } else {
-                            CommitMeta::default()
-                        };
                         let append_res = redo
                             .ready_framed_with_meta(lane, ts, &epoch_frame, slice, Some(meta))
                             .and_then(|ready| {
@@ -15580,97 +15587,134 @@ impl Versioned {
                         }
                     }
                 }
-                let pub_shared = self.clock.publish_gate.read();
-                // Everything that can fail runs before the redo append, which can't be taken back:
-                // a rowid noted here for a commit then refused leaves only a gap in the rowids
-                // allocated next, never a rowid allocated twice.
-                let pre_check: Result<()> = (|| {
-                    if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
-                        return Err(LimboError::SchemaConflict);
-                    }
-                    redo.usable()?;
-                    for tr in &txn.rowid_trees {
-                        self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
-                            if let Some(max_touched) = tr.max_touched {
-                                t.note_committed_rowid_on_shard(tr.shard, max_touched);
-                            }
-                        })?;
-                    }
-                    Ok(())
-                })();
-                match pre_check {
-                    Err(e) => {
-                        drop(pub_shared);
-                        parallel_done = Some((Err(e), None));
-                    }
-                    Ok(()) => match self.clock.allocate_parallel_ts() {
-                        Err(e) => {
-                            drop(pub_shared);
-                            parallel_done = Some((Err(e), None));
+                if need_exclusive {
+                    remaining_target = Some(CommitLogTarget::RedoFast {
+                        redo,
+                        fixed_lane,
+                        raft_index,
+                        raft_history,
+                        frame,
+                        payload,
+                    });
+                } else {
+                    let pub_shared = self.clock.publish_gate.read();
+                    let meta_opt = if let Some(idx) = raft_index {
+                        Some(CommitMeta {
+                            commit_sec: None,
+                            raft_index: Some(idx),
+                        })
+                    } else {
+                        match redo.parallel_commit_sec_locked() {
+                            redo::ParallelCommitSec::Disabled => Some(CommitMeta::default()),
+                            redo::ParallelCommitSec::Stamp(sec) => Some(CommitMeta {
+                                commit_sec: Some(sec),
+                                raft_index: None,
+                            }),
+                            redo::ParallelCommitSec::NeedExclusive => None,
                         }
-                        Ok(ts) => match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
+                    };
+                    if let Some(meta) = meta_opt {
+                        // Everything that can fail runs before the redo append, which can't be taken
+                        // back: a rowid noted here for a commit then refused leaves only a gap in
+                        // the rowids allocated next, never a rowid allocated twice.
+                        let pre_check: Result<()> = (|| {
+                            if self.catalog.changed_at.load(Ordering::Acquire) > txn.schema_seen {
+                                return Err(LimboError::SchemaConflict);
+                            }
+                            redo.usable()?;
+                            for tr in &txn.rowid_trees {
+                                self.with_tree_or_dropped_unpinned(tr.tree_id, |t| {
+                                    if let Some(max_touched) = tr.max_touched {
+                                        t.note_committed_rowid_on_shard(tr.shard, max_touched);
+                                    }
+                                })?;
+                            }
+                            Ok(())
+                        })();
+                        match pre_check {
                             Err(e) => {
                                 drop(pub_shared);
                                 parallel_done = Some((Err(e), None));
                             }
-                            Ok(()) => {
-                                let turn = redo.current_turn();
-                                let parity = redo.current_parity();
-                                if !self.clock.epoch_dirty.load(Ordering::Acquire) {
-                                    self.clock.epoch_dirty.store(true, Ordering::Release);
+                            Ok(()) => match self.clock.allocate_parallel_ts() {
+                                Err(e) => {
+                                    drop(pub_shared);
+                                    parallel_done = Some((Err(e), None));
                                 }
-                                if !self.clock.any_parallel.load(Ordering::Acquire) {
-                                    self.clock.any_parallel.store(true, Ordering::Release);
+                                Ok(ts) => {
+                                    match self.clock.statuses.commit_pending_open(txn.id ^ TX, ts) {
+                                        Err(e) => {
+                                            drop(pub_shared);
+                                            parallel_done = Some((Err(e), None));
+                                        }
+                                        Ok(()) => {
+                                            let turn = redo.current_turn();
+                                            let parity = redo.current_parity();
+                                            if !self.clock.epoch_dirty.load(Ordering::Acquire) {
+                                                self.clock
+                                                    .epoch_dirty
+                                                    .store(true, Ordering::Release);
+                                            }
+                                            if !self.clock.any_parallel.load(Ordering::Acquire) {
+                                                self.clock
+                                                    .any_parallel
+                                                    .store(true, Ordering::Release);
+                                            }
+                                            let lane =
+                                                fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
+                                            let slice: &[u8] = match payload {
+                                                FastRedoPayload::Raw => txn.redo.as_bytes(),
+                                                FastRedoPayload::Slice(buf) => buf,
+                                            };
+                                            let append_res = redo
+                                                .ready_framed_with_meta(
+                                                    lane,
+                                                    ts,
+                                                    &epoch_frame,
+                                                    slice,
+                                                    Some(meta),
+                                                )
+                                                .and_then(|ready| {
+                                                    redo.push_framed_parallel_parity(
+                                                        ready, turn, parity,
+                                                    )
+                                                });
+                                            if append_res.is_ok() {
+                                                if let (Some(idx), Some(hist)) =
+                                                    (raft_index, raft_history)
+                                                {
+                                                    hist.record_reserved(ts, idx, &self.clock);
+                                                }
+                                            }
+                                            drop(pub_shared);
+                                            match append_res {
+                                                Ok(()) => {
+                                                    parallel_done = Some((Ok(ts), Some(lane)));
+                                                }
+                                                Err(e) => {
+                                                    redo.poison(&e);
+                                                    txn.finalized = true;
+                                                    let _ = self
+                                                        .leave_rowid_trees(&mut txn.rowid_trees);
+                                                    return Err(e);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                let lane = fixed_lane.unwrap_or_else(|| redo.route_lane(ts));
-                                let slice: &[u8] = match payload {
-                                    FastRedoPayload::Raw => txn.redo.as_bytes(),
-                                    FastRedoPayload::Slice(buf) => buf,
-                                };
-                                let meta = if let Some(idx) = raft_index {
-                                    CommitMeta {
-                                        commit_sec: None,
-                                        raft_index: Some(idx),
-                                    }
-                                } else if redo.commit_sec_enabled() {
-                                    CommitMeta {
-                                        commit_sec: Some(redo.parallel_epoch_sec()),
-                                        raft_index: None,
-                                    }
-                                } else {
-                                    CommitMeta::default()
-                                };
-                                let append_res = redo
-                                    .ready_framed_with_meta(
-                                        lane,
-                                        ts,
-                                        &epoch_frame,
-                                        slice,
-                                        Some(meta),
-                                    )
-                                    .and_then(|ready| {
-                                        redo.push_framed_parallel_parity(ready, turn, parity)
-                                    });
-                                if append_res.is_ok() {
-                                    if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
-                                        hist.record_reserved(ts, idx, &self.clock);
-                                    }
-                                }
-                                drop(pub_shared);
-                                match append_res {
-                                    Ok(()) => {
-                                        parallel_done = Some((Ok(ts), Some(lane)));
-                                    }
-                                    Err(e) => {
-                                        redo.poison(&e);
-                                        txn.finalized = true;
-                                        let _ = self.leave_rowid_trees(&mut txn.rowid_trees);
-                                        return Err(e);
-                                    }
-                                }
-                            }
-                        },
-                    },
+                            },
+                        }
+                    } else {
+                        drop(pub_shared);
+                        remaining_target = Some(CommitLogTarget::RedoFast {
+                            redo,
+                            fixed_lane,
+                            raft_index,
+                            raft_history,
+                            frame,
+                            payload,
+                        });
+                    }
                 }
             }
         }

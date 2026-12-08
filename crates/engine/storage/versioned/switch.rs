@@ -1377,17 +1377,25 @@ impl Storage {
         let _ = self.root_disk.remove_dir_all(&next_dir);
         self.root_disk.create_dir(&next_dir)?;
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
-        let prev_sec = self.current_gen.load().db.latest_commit_sec();
+        let (prev_committed_sec, prev_causal_sec) = {
+            let cur = self.current_gen.load();
+            (cur.db.committed_commit_sec(), cur.db.latest_commit_sec())
+        };
         let install_meta = CommitMeta {
-            commit_sec: if prev_sec > 0 { Some(prev_sec) } else { None },
+            commit_sec: if prev_committed_sec > 0 {
+                Some(prev_committed_sec)
+            } else {
+                None
+            },
             raft_index: applied_point
                 .map(|ap| ap.applied_index)
                 .filter(|&idx| idx > 0),
         };
-        let meta = match snap_reader.install_to_disk_with_order_and_meta(
+        let meta = match snap_reader.install_to_disk_with_order_and_journal_meta(
             next_disk.as_ref(),
             replica_marker,
             install_meta,
+            prev_causal_sec,
             |_tree, bytes| Ok(decode_order(bytes)?.comparator()),
         ) {
             Ok(meta) => meta,
@@ -1427,16 +1435,15 @@ impl Storage {
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
             if let Some(clock) = clock_guard.as_ref() {
-                new_gen.db.set_commit_sec_clock(Arc::clone(clock));
+                new_gen.db.seed_commit_sec_clock_private(Arc::clone(clock));
+            }
+            let latest_prev_sec = self.current_gen.load().db.latest_commit_sec();
+            if latest_prev_sec > new_gen.db.latest_commit_sec() {
+                new_gen.db.seed_causal_floor_private(latest_prev_sec);
             }
             let rebuy_guard = self.copy_rebuy.lock();
             new_gen.copies.set_rebuy(*rebuy_guard);
-            let old_gen = self.current_gen.swap(Arc::clone(&new_gen));
-            let latest_prev_sec = old_gen.db.latest_commit_sec();
-            if latest_prev_sec > new_gen.db.latest_commit_sec() {
-                let _ = new_gen.db.observe_causal_sec(latest_prev_sec);
-            }
-            old_gen
+            self.current_gen.swap(Arc::clone(&new_gen))
         };
         self.storage_gen.store(next_gen_id, Ordering::Release);
         self.skipping_epoch.on_generation_swap(next_gen_id);

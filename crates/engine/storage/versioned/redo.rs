@@ -3127,6 +3127,21 @@ pub struct ReadyFrame<'a> {
 /// Sentinel value marking no active redo floor pins (`ts` is strictly `< TX`).
 const PIN_EMPTY: u64 = u64::MAX;
 
+/// Maximum representable `commit_sec` value (`u64::MAX` is reserved as the `None` sentinel in
+/// [`super::version`] flat-combiner slots).
+const COMMIT_SEC_MAX: u64 = u64::MAX - 1;
+
+/// Parallel commit-second stamping state evaluated under `publish_gate.read()` (`no-implicit-states`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParallelCommitSec {
+    /// `commit_sec` header stamping is disabled; emit `CommitMeta::default()`.
+    Disabled,
+    /// Stamp `Some(sec)` (strictly `> 0`) lock-free under `publish_gate.read()`.
+    Stamp(u64),
+    /// A concurrent clock or enable transition requires exclusive `publish_gate.write()` capture.
+    NeedExclusive,
+}
+
 /// Wrapper enabling wait-free [`arc_swap::ArcSwapOption`] storage of an optional deterministic
 /// standalone `commit_sec` wall clock hook.
 struct CommitSecClock(Arc<dyn Fn() -> u64 + Send + Sync>);
@@ -3781,14 +3796,16 @@ impl Redo {
         self.push_framed(ready)
     }
 
-    /// Enables causal `commit_sec` stamping in redo record headers (`S1c`).
-    pub fn enable_commit_sec_clock(&self) {
+    /// Enables causal `commit_sec` stamping in redo record headers under caller-held
+    /// `publish_gate.write()` (or private pre-publication init) (`S1c`).
+    pub(crate) fn enable_commit_sec_clock_exclusive(&self) {
         self.commit_sec_enabled.store(true, Ordering::Release);
     }
 
     /// Installs a deterministic wall clock (`Fn() -> u64`, Unix seconds) and enables causal
-    /// `commit_sec` stamping in redo record headers (`S1c`).
-    pub fn set_commit_sec_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+    /// `commit_sec` stamping under caller-held `publish_gate.write()` (or private pre-publication
+    /// init) (`S1c`).
+    pub(crate) fn set_commit_sec_clock_exclusive(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
         self.commit_sec_clock
             .store(Some(Arc::new(CommitSecClock(clock))));
         self.has_custom_clock.store(true, Ordering::Release);
@@ -3796,62 +3813,73 @@ impl Redo {
     }
 
     #[inline]
-    pub(crate) fn commit_sec_enabled(&self) -> bool {
-        self.commit_sec_enabled.load(Ordering::Acquire)
-    }
-
-    #[inline]
     pub(crate) fn has_custom_clock(&self) -> bool {
         self.has_custom_clock.load(Ordering::Acquire)
     }
 
-    /// Seeds the monotonic `commit_sec` floors during recovery or snapshot install without forcing
-    /// `commit_sec` header stamping on databases that did not enable it.
-    pub(crate) fn seed_commit_sec(&self, sec: u64) {
-        if sec == 0 {
+    #[inline]
+    pub(crate) fn commit_sec_enabled(&self) -> bool {
+        self.commit_sec_enabled.load(Ordering::Acquire)
+    }
+
+    /// Seeds the committed `commit_sec` high-water mark during recovery or snapshot install without
+    /// altering `causal_floor_sec` or forcing `commit_sec` header stamping on databases that did
+    /// not enable it.
+    pub(crate) fn seed_committed_commit_sec(&self, sec: u64) {
+        let clamped = sec.min(COMMIT_SEC_MAX);
+        if clamped == 0 {
             return;
         }
-        if sec > self.causal_floor_sec.load(Ordering::Acquire) {
-            self.causal_floor_sec.fetch_max(sec, Ordering::AcqRel);
+        if clamped > self.committed_commit_sec.load(Ordering::Acquire) {
+            self.committed_commit_sec
+                .fetch_max(clamped, Ordering::AcqRel);
         }
-        if sec > self.committed_commit_sec.load(Ordering::Acquire) {
-            self.committed_commit_sec.fetch_max(sec, Ordering::AcqRel);
-        }
-        if sec > self.parallel_epoch_sec.load(Ordering::Acquire) {
-            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
+        if clamped > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(clamped, Ordering::AcqRel);
         }
     }
 
-    /// Raises `causal_floor_sec` lock-free to at least `sec` and enables `commit_sec` stamping
-    /// without advancing `committed_commit_sec` or `parallel_epoch_sec` (`Database::observe_causal_sec`
-    /// advances `parallel_epoch_sec` strictly under `publish_gate.write()`).
-    pub(crate) fn observe_causal_sec_floor(&self, sec: u64) -> u64 {
-        self.commit_sec_enabled.store(true, Ordering::Release);
-        let prev = self.causal_floor_sec.load(Ordering::Acquire);
-        if sec > prev {
+    /// Seeds the uncommitted causal floor (`observe_causal_sec`) during recovery or private
+    /// pre-swap generation initialization without poisoning `committed_commit_sec` or forcing
+    /// `commit_sec` header stamping.
+    pub(crate) fn seed_causal_floor_sec(&self, sec: u64) {
+        let clamped = sec.min(COMMIT_SEC_MAX);
+        if clamped == 0 {
+            return;
+        }
+        if clamped > self.causal_floor_sec.load(Ordering::Acquire) {
+            self.causal_floor_sec.fetch_max(clamped, Ordering::AcqRel);
+        }
+        if clamped > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(clamped, Ordering::AcqRel);
+        }
+    }
+
+    /// Raises `causal_floor_sec` and `parallel_epoch_sec` monotonically to at least `sec` and
+    /// enables `commit_sec` stamping atomically under caller-held `publish_gate.write()`
+    /// (without poisoning `committed_commit_sec`).
+    pub(crate) fn observe_causal_sec_exclusive(&self, sec: u64) -> u64 {
+        let clamped = sec.min(COMMIT_SEC_MAX);
+        let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
+        let next_causal = if clamped > prev_causal {
             self.causal_floor_sec
-                .fetch_max(sec, Ordering::AcqRel)
-                .max(sec)
+                .fetch_max(clamped, Ordering::AcqRel)
+                .max(clamped)
         } else {
-            prev
+            prev_causal
+        };
+        let floor = next_causal.max(self.committed_commit_sec.load(Ordering::Acquire));
+        if floor > self.parallel_epoch_sec.load(Ordering::Acquire) {
+            self.parallel_epoch_sec.fetch_max(floor, Ordering::AcqRel);
         }
+        self.commit_sec_enabled.store(true, Ordering::Release);
+        floor
     }
 
-    /// Raises the standalone causal `commit_sec` floor to at least `sec`
-    /// (`max(prev_sec, observed_causal_sec)`), enabling `commit_sec` header stamping.
-    pub fn observe_causal_sec(&self, sec: u64) -> u64 {
-        let res = self.observe_causal_sec_floor(sec);
-        if res > self.parallel_epoch_sec.load(Ordering::Acquire) {
-            self.parallel_epoch_sec.fetch_max(res, Ordering::AcqRel);
-        }
-        res
-    }
-
-    /// Advances `parallel_epoch_sec` monotonically under caller-held `publish_gate.write()`.
-    pub(crate) fn advance_parallel_epoch_sec_exclusive(&self, sec: u64) {
-        if sec > self.parallel_epoch_sec.load(Ordering::Acquire) {
-            self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
-        }
+    /// Current uncommitted causal floor raised via `observe_causal_sec` (`0` if none).
+    #[inline]
+    pub(crate) fn causal_floor_sec(&self) -> u64 {
+        self.causal_floor_sec.load(Ordering::Acquire)
     }
 
     /// Current parallel epoch `commit_sec` stamped by lock-free `publish_gate.read()` commits.
@@ -3860,9 +3888,29 @@ impl Redo {
         self.parallel_epoch_sec.load(Ordering::Acquire)
     }
 
+    /// Evaluates the exact parallel `commit_sec` action under caller-held `publish_gate.read()`,
+    /// guaranteeing `FusedParallelCommit` never stamps `Some(0)` even under concurrent
+    /// `enable_commit_sec_clock` / `set_commit_sec_clock` / `observe_causal_sec` transitions.
+    #[inline]
+    pub(crate) fn parallel_commit_sec_locked(&self) -> ParallelCommitSec {
+        if !self.commit_sec_enabled.load(Ordering::Acquire) {
+            return ParallelCommitSec::Disabled;
+        }
+        if self.has_custom_clock.load(Ordering::Acquire) {
+            return ParallelCommitSec::NeedExclusive;
+        }
+        let epoch_sec = self.parallel_epoch_sec.load(Ordering::Acquire);
+        if epoch_sec == 0 {
+            ParallelCommitSec::NeedExclusive
+        } else {
+            ParallelCommitSec::Stamp(epoch_sec)
+        }
+    }
+
     /// Whether lock-free `publish_gate.read()` parallel commits can stamp `parallel_epoch_sec()`
-    /// directly with zero syscalls (`false` only on the first commit before `parallel_epoch_sec`
-    /// is initialized, or when a custom deterministic clock hook is installed).
+    /// directly (`false` before initialization, on a custom test clock, after a causal raise, or
+    /// across a wall-clock second tick so ONE boundary commit refreshes `parallel_epoch_sec`
+    /// under `publish_gate.write()` BEFORE stamping redo).
     #[inline]
     pub(crate) fn parallel_commit_sec_ready(&self) -> bool {
         if !self.commit_sec_enabled.load(Ordering::Acquire) {
@@ -3871,14 +3919,24 @@ impl Redo {
         if self.has_custom_clock.load(Ordering::Acquire) {
             return false;
         }
-        self.parallel_epoch_sec.load(Ordering::Acquire) > 0
+        let epoch_sec = self.parallel_epoch_sec.load(Ordering::Acquire);
+        if epoch_sec == 0 {
+            return false;
+        }
+        if self.causal_floor_sec.load(Ordering::Acquire) > epoch_sec {
+            return false;
+        }
+        system_unix_sec() <= epoch_sec
     }
 
-    /// Current causal `commit_sec` floor (`0` if none recorded yet).
+    /// Current causal `commit_sec` high-water mark `max(committed_commit_sec, causal_floor_sec)`
+    /// (`0` if none recorded yet).
     #[inline]
     #[must_use]
     pub fn latest_commit_sec(&self) -> u64 {
-        self.causal_floor_sec.load(Ordering::Acquire)
+        self.causal_floor_sec
+            .load(Ordering::Acquire)
+            .max(self.committed_commit_sec.load(Ordering::Acquire))
     }
 
     /// Maximum `commit_sec` actually committed to a redo record or durable checkpoint (`0` if
@@ -3889,10 +3947,10 @@ impl Redo {
         self.committed_commit_sec.load(Ordering::Acquire)
     }
 
-    /// Exclusive causal `commit_sec = max(prev_sec, wall_sec, causal_floor_sec)` capture under
-    /// caller-held `publish_gate.write()`, updating `causal_floor_sec` and `parallel_epoch_sec`
-    /// monotonically alongside `ts` assignment so `ts_a < ts_b => commit_sec(ts_a) <= commit_sec(ts_b)`
-    /// holds by construction.
+    /// Exclusive causal `commit_sec = max(prev_committed, wall_sec, causal_floor_sec)` capture
+    /// under caller-held `publish_gate.write()`, updating `parallel_epoch_sec` monotonically
+    /// alongside `ts` assignment so `ts_a < ts_b => commit_sec(ts_a) <= commit_sec(ts_b)` holds by
+    /// construction without polluting `causal_floor_sec`.
     #[inline]
     pub(crate) fn capture_commit_sec_exclusive(&self) -> Option<u64> {
         if !self.commit_sec_enabled.load(Ordering::Acquire) {
@@ -3905,14 +3963,13 @@ impl Redo {
             system_unix_sec()
         };
         let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
+        let prev_committed = self.committed_commit_sec.load(Ordering::Acquire);
         let prev_epoch = self.parallel_epoch_sec.load(Ordering::Acquire);
-        let mut sec = wall_sec.max(prev_causal).max(prev_epoch);
-        if sec > prev_causal {
-            sec = self
-                .causal_floor_sec
-                .fetch_max(sec, Ordering::AcqRel)
-                .max(sec);
-        }
+        let sec = wall_sec
+            .max(prev_causal)
+            .max(prev_committed)
+            .max(prev_epoch)
+            .min(COMMIT_SEC_MAX);
         if sec > prev_epoch {
             self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
         }
@@ -3921,7 +3978,7 @@ impl Redo {
 
     /// Refreshes `parallel_epoch_sec` from the system wall clock under caller-held
     /// `publish_gate.write()` (called once per `EpochSeal` flush, never per commit; skips custom
-    /// test clock hooks).
+    /// test clock hooks and leaves `causal_floor_sec` / `committed_commit_sec` untouched).
     pub(crate) fn refresh_parallel_epoch_sec_wall_exclusive(&self) {
         if !self.commit_sec_enabled.load(Ordering::Acquire)
             || self.has_custom_clock.load(Ordering::Acquire)
@@ -3929,14 +3986,13 @@ impl Redo {
             return;
         }
         let prev_causal = self.causal_floor_sec.load(Ordering::Acquire);
+        let prev_committed = self.committed_commit_sec.load(Ordering::Acquire);
         let prev_epoch = self.parallel_epoch_sec.load(Ordering::Acquire);
-        let mut sec = system_unix_sec().max(prev_causal).max(prev_epoch);
-        if sec > prev_causal {
-            sec = self
-                .causal_floor_sec
-                .fetch_max(sec, Ordering::AcqRel)
-                .max(sec);
-        }
+        let sec = system_unix_sec()
+            .max(prev_causal)
+            .max(prev_committed)
+            .max(prev_epoch)
+            .min(COMMIT_SEC_MAX);
         if sec > prev_epoch {
             self.parallel_epoch_sec.fetch_max(sec, Ordering::AcqRel);
         }
@@ -5820,8 +5876,18 @@ pub fn read_committed_records(
     after_ts: u64,
     through_ts: Option<u64>,
 ) -> Result<Vec<RedoRecordEntry>> {
-    let checkpoint_ts = super::durable::durable_checkpoint_ts(disk)?;
-    read_committed_records_from_floor(disk, checkpoint_ts, after_ts, through_ts)
+    let state = super::durable::durable_checkpoint_state(disk)?;
+    if state.cut_pending {
+        if through_ts.is_some_and(|limit| limit <= after_ts) || after_ts >= state.checkpoint_ts {
+            return Ok(Vec::new());
+        }
+        return Err(LimboError::InvalidArgument(format!(
+            "versioned storage: redo history before checkpoint ts {} already truncated \
+             (requested after_ts={after_ts})",
+            state.checkpoint_ts
+        )));
+    }
+    read_committed_records_from_floor(disk, state.checkpoint_ts, after_ts, through_ts)
 }
 
 /// [`read_committed_records`] using a caller-known durable `checkpoint_ts` floor (O(1) on live

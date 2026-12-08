@@ -64,6 +64,11 @@ const JOURNAL_MAGIC: u64 = 0x4c4e_524a_4f52_5041;
 /// Sealed journal magic marking an exact-cut recovery checkpoint whose post-cut redo files have
 /// not yet completed durable truncation + sync (`open_recovering_through`, `safe-to-rerun`).
 const JOURNAL_CUT_PENDING_MAGIC: u64 = 0x434e_524a_4f52_5041;
+/// Optional 16-byte checksummed trailer at the end of a sealed `Journal` body (`magic` +
+/// `causal_floor_sec`), written strictly when uncommitted `observe_causal_sec` exceeds
+/// `committed_commit_sec` so `Journal::list_meta.commit_sec` stays unpoisoned (`S1c`).
+const JOURNAL_CAUSAL_TRAILER_MAGIC: u64 = 0x5343_524a_4f52_5041;
+const JOURNAL_CAUSAL_TRAILER_LEN: u64 = 2 * size_of::<u64>() as u64;
 /// An optional word after the stamp confirms its checkpoint's pages were flushed first
 /// (AUDIT 7.5). Old headers and stamps that fill the page have no such word.
 const PAGES_FLUSHED: u64 = 1;
@@ -261,31 +266,57 @@ struct Journal {
     list: Vec<Op>,
     list_header_format: Option<HeaderFormat>,
     list_meta: CommitMeta,
+    causal_floor_sec: u64,
     cut_pending: bool,
     pages: JournalPages,
 }
 
-/// Returns the durable checkpoint timestamp recorded in `File::Data` / `File::Journal*` on `disk`
-/// (or `0` when no checkpoint journal exists yet). Used by [`super::redo::read_committed_records`]
-/// so raw-disk seal validation starts from the true durable checkpoint floor rather than `after_ts`.
-pub(super) fn durable_checkpoint_ts(disk: &dyn Disk) -> Result<u64> {
+/// Durable checkpoint state read from `File::Data` and `File::Journal*` on disk using the exact
+/// precedence of [`Database::open_recovering_through`].
+pub(super) struct DurableCheckpointState {
+    pub(super) checkpoint_ts: u64,
+    pub(super) cut_pending: bool,
+}
+
+/// Returns the durable checkpoint timestamp and `cut_pending` status recorded in `File::Data` /
+/// `File::Journal*` on `disk`. Used by [`super::redo::read_committed_records`] so raw-disk seal
+/// validation starts from the true durable checkpoint floor and never leaks stale post-cut redo
+/// records after an interrupted exact-cut recovery (`safe-to-rerun`).
+pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpointState> {
     let mut first = vec![0u8; PAGE_SIZE];
     let n = disk.read_at(File::Data, 0, &mut first)?;
     let header = first
         .get(..n)
         .and_then(|h| unseal(HEADER_MAGIC, h))
         .and_then(Header::decode);
-    let mut newest: Option<Stamp> = None;
+    let mut newest: Option<Journal> = None;
     for file in [File::Journal, File::JournalNext] {
         let Some(j) = Journal::read(disk, file)? else {
             continue;
         };
         let current = header.as_ref().is_none_or(|h| j.stamp.seq >= h.stamp.seq);
-        if current && newest.as_ref().is_none_or(|o| j.stamp.seq > o.seq) {
-            newest = Some(j.stamp);
+        if current && newest.as_ref().is_none_or(|o| j.stamp.seq > o.stamp.seq) {
+            newest = Some(j);
         }
     }
-    Ok(newest.map_or(0, |s| s.ts))
+    let Some(journal) = newest else {
+        return Ok(DurableCheckpointState {
+            checkpoint_ts: 0,
+            cut_pending: false,
+        });
+    };
+    let finished = header
+        .as_ref()
+        .is_some_and(|h| h.pages_flushed && h.stamp == journal.stamp);
+    let cut_pending = if finished {
+        header.as_ref().is_some_and(|h| h.cut_pending)
+    } else {
+        journal.cut_pending
+    };
+    Ok(DurableCheckpointState {
+        checkpoint_ts: journal.stamp.ts,
+        cut_pending,
+    })
 }
 
 /// `len` bytes of `file` at `offset`; None if the file ends first.
@@ -305,6 +336,14 @@ fn journal_chunk_bytes() -> usize {
     super::disk::io_chunk_bytes(PAGE_SIZE).max(ENTRY_BYTES)
 }
 
+#[derive(Clone, Copy)]
+struct JournalWriteOpts {
+    v2_headers: bool,
+    meta: CommitMeta,
+    causal_floor_sec: u64,
+    cut_pending: bool,
+}
+
 impl Journal {
     /// Writes a journal over `stamp`'s file, flushed: the stamp, `list`, and each page `copy`
     /// hands its callback, buffered in host-derived [`journal_chunk_bytes`] runs; the seal last,
@@ -317,19 +356,34 @@ impl Journal {
         meta: CommitMeta,
         copy: impl FnOnce(&mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<JournalPages> {
-        Self::write_with_cut_pending(disk, stamp, list, v2_headers, meta, false, copy)
+        Self::write_with_options(
+            disk,
+            stamp,
+            list,
+            JournalWriteOpts {
+                v2_headers,
+                meta,
+                causal_floor_sec: 0,
+                cut_pending: false,
+            },
+            copy,
+        )
     }
 
-    fn write_with_cut_pending(
+    fn write_with_options(
         disk: &dyn Disk,
         stamp: &Stamp,
         list: &[Op],
-        v2_headers: bool,
-        meta: CommitMeta,
-        cut_pending: bool,
+        opts: JournalWriteOpts,
         copy: impl FnOnce(&mut dyn FnMut(u64, &[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<JournalPages> {
         use std::hash::Hasher;
+        let JournalWriteOpts {
+            v2_headers,
+            meta,
+            causal_floor_sec,
+            cut_pending,
+        } = opts;
         let file = journal_file(stamp.seq);
         disk.truncate(file, 0)?;
         let mut head = Vec::new();
@@ -385,6 +439,20 @@ impl Journal {
                 .checked_add(to_u64(stage.len())?)
                 .ok_or(LimboError::IntegerOverflow)?;
             stage.clear();
+        }
+        if causal_floor_sec > meta.commit_sec.unwrap_or(0) {
+            let mut trailer = [0u8; 16];
+            if let Some(dst) = trailer.get_mut(..8) {
+                dst.copy_from_slice(&JOURNAL_CAUSAL_TRAILER_MAGIC.to_le_bytes());
+            }
+            if let Some(dst) = trailer.get_mut(8..16) {
+                dst.copy_from_slice(&causal_floor_sec.to_le_bytes());
+            }
+            hash.write(&trailer);
+            disk.write_at(file, end, &trailer)?;
+            end = end
+                .checked_add(JOURNAL_CAUSAL_TRAILER_LEN)
+                .ok_or(LimboError::IntegerOverflow)?;
         }
         let len = end
             .checked_sub(SEAL_BYTES)
@@ -494,15 +562,36 @@ impl Journal {
         let list = record.ops;
         let rest = SEAL_BYTES.saturating_add(len).saturating_sub(pages_at);
         let entry_len = to_u64(ENTRY_BYTES)?;
-        if !rest.is_multiple_of(entry_len) {
+        let rem = rest.checked_rem(entry_len).unwrap_or(entry_len);
+        let (pages_bytes, causal_floor_sec) = if rem == 0 {
+            (rest, 0u64)
+        } else if rem == JOURNAL_CAUSAL_TRAILER_LEN {
+            let trailer_len = usize::try_from(JOURNAL_CAUSAL_TRAILER_LEN)
+                .map_err(|_| LimboError::IntegerOverflow)?;
+            let trailer_at = SEAL_BYTES
+                .saturating_add(len)
+                .saturating_sub(JOURNAL_CAUSAL_TRAILER_LEN);
+            let Some(trailer) = read_exact(disk, file, trailer_at, trailer_len)? else {
+                return Ok(None);
+            };
+            let mut t_at = 0;
+            if take_u64(&trailer, &mut t_at) != Some(JOURNAL_CAUSAL_TRAILER_MAGIC) {
+                return Ok(None);
+            }
+            let Some(floor_sec) = take_u64(&trailer, &mut t_at) else {
+                return Ok(None);
+            };
+            (rest.saturating_sub(JOURNAL_CAUSAL_TRAILER_LEN), floor_sec)
+        } else {
             return Ok(None);
-        }
-        let count = rest.checked_div(entry_len).unwrap_or(0);
+        };
+        let count = pages_bytes.checked_div(entry_len).unwrap_or(0);
         Ok(Some(Self {
             stamp,
             list,
             list_header_format,
             list_meta,
+            causal_floor_sec,
             cut_pending,
             pages: JournalPages {
                 file,
@@ -1920,12 +2009,10 @@ impl HeaderHistory {
 
     fn shrink_if_empty(older: &mut HeaderOlder, budget: &Budget) {
         if !older.pinned_for_commit && older.entries.is_empty() && older.entries.capacity() > 0 {
-            older.entries.shrink_to_fit();
-            let actual = Self::capacity_bytes(older.entries.capacity()).unwrap_or(0);
-            if older.charged > actual {
-                let surplus = older.charged.saturating_sub(actual);
-                budget.credit_budget().give(surplus);
-                older.charged = actual;
+            older.entries = VecDeque::new();
+            let freed = std::mem::take(&mut older.charged);
+            if freed > 0 {
+                budget.credit_budget().give(freed);
             }
         }
     }
@@ -1940,13 +2027,32 @@ impl HeaderHistory {
         let mut older = self.older.write();
         let latest_ts = self.latest_ts.load(Ordering::Acquire);
         Self::prune_entries(&mut older.entries, latest_ts, lwm);
+        // Enforce `older.charged == capacity_bytes(older.entries.capacity())` before reusing capacity.
+        let current_actual = Self::capacity_bytes(older.entries.capacity())?;
+        if current_actual > older.charged {
+            let gap = current_actual.saturating_sub(older.charged);
+            budget.credit_budget().take("header history", gap)?;
+            older.charged = current_actual;
+        } else if older.charged > current_actual {
+            let surplus = older.charged.saturating_sub(current_actual);
+            budget.credit_budget().give(surplus);
+            older.charged = current_actual;
+        }
         if older.entries.len() == older.entries.capacity() {
+            let needed = older
+                .entries
+                .len()
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
             let target_cap = older
                 .entries
                 .capacity()
                 .checked_mul(2)
-                .unwrap_or_else(|| older.entries.len().saturating_add(1))
-                .max(1);
+                .unwrap_or(needed)
+                .max(needed)
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .max(4);
             let want = Self::capacity_bytes(target_cap)?;
             let delta = want.saturating_sub(older.charged);
             if delta > 0 {
@@ -1963,7 +2069,20 @@ impl HeaderHistory {
             if actual > now_charged {
                 let extra = actual.saturating_sub(now_charged);
                 if let Err(err) = budget.credit_budget().take("header history", extra) {
-                    older.charged = now_charged;
+                    if !older.pinned_for_commit && older.entries.is_empty() {
+                        older.entries = VecDeque::new();
+                    } else {
+                        older.entries.shrink_to_fit();
+                    }
+                    let shrunk = Self::capacity_bytes(older.entries.capacity()).unwrap_or(0);
+                    if now_charged > shrunk {
+                        budget
+                            .credit_budget()
+                            .give(now_charged.saturating_sub(shrunk));
+                        older.charged = shrunk;
+                    } else {
+                        older.charged = now_charged;
+                    }
                     return Err(err);
                 }
                 older.charged = actual;
@@ -2136,12 +2255,10 @@ impl RaftIndexHistory {
 
     fn shrink_if_empty(inner: &mut RaftIndexInner, budget: &Budget) {
         if inner.pinned_for_commit == 0 && inner.older.is_empty() && inner.older.capacity() > 0 {
-            inner.older.shrink_to_fit();
-            let actual = Self::capacity_bytes(inner.older.capacity()).unwrap_or(0);
-            if inner.charged > actual {
-                let surplus = inner.charged.saturating_sub(actual);
-                budget.credit_budget().give(surplus);
-                inner.charged = actual;
+            inner.older = VecDeque::new();
+            let freed = std::mem::take(&mut inner.charged);
+            if freed > 0 {
+                budget.credit_budget().give(freed);
             }
         }
     }
@@ -2160,6 +2277,17 @@ impl RaftIndexHistory {
         if let Some((latest_ts, _)) = inner.latest {
             Self::prune_entries(&mut inner.older, latest_ts, lwm);
         }
+        // Enforce `inner.charged == capacity_bytes(inner.older.capacity())` before reusing capacity.
+        let current_actual = Self::capacity_bytes(inner.older.capacity())?;
+        if current_actual > inner.charged {
+            let gap = current_actual.saturating_sub(inner.charged);
+            budget.credit_budget().take("raft index history", gap)?;
+            inner.charged = current_actual;
+        } else if inner.charged > current_actual {
+            let surplus = inner.charged.saturating_sub(current_actual);
+            budget.credit_budget().give(surplus);
+            inner.charged = current_actual;
+        }
         let needed = inner
             .older
             .len()
@@ -2172,7 +2300,10 @@ impl RaftIndexHistory {
                 .capacity()
                 .checked_mul(2)
                 .unwrap_or(needed)
-                .max(needed);
+                .max(needed)
+                .checked_next_power_of_two()
+                .unwrap_or(needed)
+                .max(4);
             let want = Self::capacity_bytes(target_cap)?;
             let delta = want.saturating_sub(inner.charged);
             if delta > 0 {
@@ -2190,7 +2321,20 @@ impl RaftIndexHistory {
             if actual > now_charged {
                 let extra = actual.saturating_sub(now_charged);
                 if let Err(err) = budget.credit_budget().take("raft index history", extra) {
-                    inner.charged = now_charged;
+                    if inner.pinned_for_commit == 0 && inner.older.is_empty() {
+                        inner.older = VecDeque::new();
+                    } else {
+                        inner.older.shrink_to_fit();
+                    }
+                    let shrunk = Self::capacity_bytes(inner.older.capacity()).unwrap_or(0);
+                    if now_charged > shrunk {
+                        budget
+                            .credit_budget()
+                            .give(now_charged.saturating_sub(shrunk));
+                        inner.charged = shrunk;
+                    } else {
+                        inner.charged = now_charged;
+                    }
                     return Err(err);
                 }
                 inner.charged = actual;
@@ -2500,6 +2644,7 @@ struct CommitOpts {
     recycle: ScratchRecycle,
     oid_floor: u32,
     raft_index: Option<u64>,
+    defer_visible: bool,
 }
 
 /// Budget-charged contiguous byte buffer for staging commit redo payloads (`CLAUDE.md §2`).
@@ -3215,6 +3360,7 @@ impl Database {
             list,
             list_header_format,
             list_meta,
+            causal_floor_sec,
             ..
         } = journal;
         let (replay, needs_cut_checkpoint) = if cut_pending {
@@ -3234,13 +3380,16 @@ impl Database {
                 roots: stamp.roots.clone(),
             };
             let v2_headers = list_header_format == Some(HeaderFormat::V2);
-            let _ = Journal::write_with_cut_pending(
+            let _ = Journal::write_with_options(
                 &*disk,
                 &clean_stamp,
                 &list,
-                v2_headers,
-                list_meta,
-                false,
+                JournalWriteOpts {
+                    v2_headers,
+                    meta: list_meta,
+                    causal_floor_sec,
+                    cut_pending: false,
+                },
                 |_| Ok(()),
             )?;
             Self::write_header_with_flags(&*disk, &clean_stamp, false)?;
@@ -3360,7 +3509,8 @@ impl Database {
         let redo = Arc::new(Redo::new(replay.ends, turn, stamp.ts, replay.newest)?);
         redo.bound_logged_lag(checkpoint_threshold(data_bytes(stamp.allocated)?));
         let recovered_commit_sec = list_meta.commit_sec.unwrap_or(0).max(replay.max_commit_sec);
-        redo.seed_commit_sec(recovered_commit_sec);
+        redo.seed_committed_commit_sec(recovered_commit_sec);
+        redo.seed_causal_floor_sec(causal_floor_sec);
         let initial_raft = replay
             .last_raft_index
             .or_else(|| list_meta.raft_index.map(|idx| (stamp.ts, idx)));
@@ -3434,7 +3584,7 @@ impl Database {
         let cut_seq = last.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         // Step 1: persist cut checkpoint durably with `cut_pending = true` in both Journal and
         // File::Data header (never skipped as Clean even when `cut_ts == settled_ts`).
-        let (stamp, list, v2_headers, list_meta, epoch, catalog, header_ep) = {
+        let (stamp, list, v2_headers, list_meta, causal_floor_sec, epoch, catalog, header_ep) = {
             let _alone = self.gate.write();
             let (roots, catalog) = self.v.roots_with_epoch();
             let mut list = self.v.corrections(cut_ts)?;
@@ -3459,6 +3609,7 @@ impl Database {
                 list.push(Op::Header(header));
             }
             let ckpt_sec = self.redo.committed_commit_sec();
+            let causal_floor_sec = self.redo.causal_floor_sec();
             let list_meta = CommitMeta {
                 commit_sec: if ckpt_sec > 0 { Some(ckpt_sec) } else { None },
                 raft_index: self.raft_index_at(cut_ts),
@@ -3472,16 +3623,26 @@ impl Database {
             let epoch = self.v.pool.begin_copy()?;
             let header_ep = self.header_epoch.load(Ordering::Acquire);
             (
-                stamp, list, v2_headers, list_meta, epoch, catalog, header_ep,
+                stamp,
+                list,
+                v2_headers,
+                list_meta,
+                causal_floor_sec,
+                epoch,
+                catalog,
+                header_ep,
             )
         };
-        let pages = Journal::write_with_cut_pending(
+        let pages = Journal::write_with_options(
             &*self.disk,
             &stamp,
             &list,
-            v2_headers,
-            list_meta,
-            true,
+            JournalWriteOpts {
+                v2_headers,
+                meta: list_meta,
+                causal_floor_sec,
+                cut_pending: true,
+            },
             |each| self.v.pool.copy_owed(epoch, stamp.allocated, each),
         )?;
         Journal::apply_paced(&*self.disk, &stamp, &pages, true, None)?;
@@ -3509,13 +3670,16 @@ impl Database {
             seq: clean_seq,
             ..stamp
         };
-        let _ = Journal::write_with_cut_pending(
+        let _ = Journal::write_with_options(
             &*self.disk,
             &clean_stamp,
             &list,
-            v2_headers,
-            list_meta,
-            false,
+            JournalWriteOpts {
+                v2_headers,
+                meta: list_meta,
+                causal_floor_sec,
+                cut_pending: false,
+            },
             |_| Ok(()),
         )?;
         Self::write_header_with_flags(&*self.disk, &clean_stamp, false)?;
@@ -4057,6 +4221,7 @@ impl Database {
                 recycle: ScratchRecycle::Drop,
                 oid_floor: next_oid,
                 raft_index: None,
+                defer_visible: false,
             },
             None,
             Option::<fn() -> Result<()>>::None,
@@ -5125,6 +5290,10 @@ impl Database {
                 recycle: ScratchRecycle::Extract,
                 oid_floor: 0,
                 raft_index: None,
+                defer_visible: matches!(
+                    durability,
+                    CommitDurability::GroupFlusher | CommitDurability::Deferred
+                ),
             },
             Some(&mut scratch),
             with,
@@ -5150,6 +5319,10 @@ impl Database {
                 recycle: ScratchRecycle::KeepInPlace,
                 oid_floor: 0,
                 raft_index: None,
+                defer_visible: matches!(
+                    durability,
+                    CommitDurability::GroupFlusher | CommitDurability::Deferred
+                ),
             },
             None,
             with,
@@ -5181,6 +5354,7 @@ impl Database {
                 recycle,
                 oid_floor: 0,
                 raft_index: None,
+                defer_visible: false,
             },
             if keep_scratch {
                 Some(&mut scratch)
@@ -5216,6 +5390,7 @@ impl Database {
                 recycle,
                 oid_floor: 0,
                 raft_index: None,
+                defer_visible: false,
             },
             if keep_scratch {
                 Some(&mut scratch)
@@ -5300,10 +5475,7 @@ impl Database {
                 && !self.has_columns.load(Ordering::Acquire)
                 && !txn.has_buffered_writes();
             if fast_eligible {
-                let defer_visible = matches!(
-                    opts.durability,
-                    CommitDurability::GroupFlusher | CommitDurability::Deferred
-                );
+                let defer_visible = opts.defer_visible;
                 let mut lz4_stack: Option<[u8; INLINE_LZ4_BYTES]> = None;
                 let mut lz4_heap: Option<Lz4ScratchGuard<'_>> = None;
                 let (ts, lane) = self.v.commit_logged_fast_in_place(
@@ -6981,6 +7153,7 @@ impl Database {
                 recycle: ScratchRecycle::Extract,
                 oid_floor: 0,
                 raft_index,
+                defer_visible: false,
             },
             Some(&mut scratch),
             None::<fn() -> Result<()>>,
@@ -7023,29 +7196,40 @@ impl Database {
         })
     }
 
-    /// Enables lock-free standalone causal `commit_sec` capture in redo record headers (`S1c`).
+    /// Enables lock-free standalone causal `commit_sec` capture in redo record headers (`S1c`),
+    /// synchronized with `publish_gate.write()` so concurrent parallel writers never observe a
+    /// half-initialized clock state.
     pub fn enable_commit_sec_clock(&self) {
-        self.redo.enable_commit_sec_clock();
+        if self.redo.commit_sec_enabled() {
+            return;
+        }
+        self.v.clock.at_publish(|_| {
+            self.redo.enable_commit_sec_clock_exclusive();
+        });
     }
 
     /// Installs a deterministic wall clock (`Fn() -> u64`, Unix seconds) for standalone causal
-    /// `commit_sec` capture (`S1c`).
+    /// `commit_sec` capture (`S1c`), synchronized with `publish_gate.write()`.
     pub fn set_commit_sec_clock(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
-        self.redo.set_commit_sec_clock(clock);
+        self.v.clock.at_publish(|_| {
+            self.redo.set_commit_sec_clock_exclusive(clock);
+        });
     }
 
     /// Raises the standalone causal `commit_sec` floor to at least `sec`, enabling `commit_sec`
-    /// stamping in subsequent redo record headers (`S1c`). If `sec` exceeds the active parallel
-    /// epoch second, acquires `publish_gate.write()` to seal any in-flight parallel epoch before
-    /// advancing `parallel_epoch_sec` so subsequent commits satisfy `ts_a < ts_b => sec_a <= sec_b`.
+    /// stamping in subsequent redo record headers atomically under `publish_gate.write()` so
+    /// concurrent parallel writers never stamp `Some(0)` or invert `ts_a < ts_b => sec_a <= sec_b`
+    /// (`S1c`).
     pub fn observe_causal_sec(&self, sec: u64) -> u64 {
-        let res = self.redo.observe_causal_sec_floor(sec);
-        if res > self.redo.parallel_epoch_sec() {
-            self.v.clock.at_publish(|_| {
-                self.redo.advance_parallel_epoch_sec_exclusive(res);
-            });
+        if self.redo.commit_sec_enabled()
+            && sec <= self.redo.causal_floor_sec()
+            && sec <= self.redo.parallel_epoch_sec()
+        {
+            return self.redo.latest_commit_sec();
         }
-        res
+        self.v
+            .clock
+            .at_publish(|_| self.redo.observe_causal_sec_exclusive(sec))
     }
 
     /// Current standalone causal `commit_sec` floor (`0` if none recorded yet).
@@ -7053,6 +7237,26 @@ impl Database {
     #[must_use]
     pub fn latest_commit_sec(&self) -> u64 {
         self.redo.latest_commit_sec()
+    }
+
+    /// Maximum `commit_sec` actually committed to a redo record or durable checkpoint (`0` if
+    /// none), excluding uncommitted `observe_causal_sec` raises.
+    #[inline]
+    #[must_use]
+    pub fn committed_commit_sec(&self) -> u64 {
+        self.redo.committed_commit_sec()
+    }
+
+    /// Private pre-publication clock installation on a fresh unpublished generation (avoids
+    /// nesting `publish_gate.write()` inside `Storage::install_snapshot` swap locks).
+    pub(crate) fn seed_commit_sec_clock_private(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        self.redo.set_commit_sec_clock_exclusive(clock);
+    }
+
+    /// Private pre-publication causal floor seeding on a fresh unpublished generation before
+    /// `current_gen.swap` (eliminates post-swap regression windows and nested locks).
+    pub(crate) fn seed_causal_floor_private(&self, sec: u64) {
+        self.redo.seed_causal_floor_sec(sec);
     }
 
     /// Latest deterministic `raft_index` applied through [`Database::apply_resolved`], if any.
@@ -7316,7 +7520,18 @@ impl Database {
         // pause may still be refused for memory ([`Pool::copy_owed`]), which cuts no redo file and
         // leaves every byte of the log counted ([`Redo::logged`]), so the next commit finds the
         // checkpoint due still and runs it again, cutting the turn this one switched from.
-        let (stamp, list, v2_headers, list_meta, epoch, from, catalog, header_ep, settled_logged) = {
+        let (
+            stamp,
+            list,
+            v2_headers,
+            list_meta,
+            causal_floor_sec,
+            epoch,
+            from,
+            catalog,
+            header_ep,
+            settled_logged,
+        ) = {
             let _alone = self.gate.write();
             self.v.drain_orphaned_provisional_trees();
             let ts = self.v.clock.at_publish(|ts| ts);
@@ -7361,6 +7576,7 @@ impl Database {
                 list.push(Op::Header(header));
             }
             let ckpt_sec = self.redo.committed_commit_sec();
+            let causal_floor_sec = self.redo.causal_floor_sec();
             let list_meta = CommitMeta {
                 commit_sec: if ckpt_sec > 0 { Some(ckpt_sec) } else { None },
                 raft_index: self.raft_index_at(ts),
@@ -7390,6 +7606,7 @@ impl Database {
                 list,
                 v2_headers,
                 list_meta,
+                causal_floor_sec,
                 epoch,
                 from,
                 catalog,
@@ -7402,9 +7619,18 @@ impl Database {
         // Copied a page at a time into the journal: what it holds is a page, not the pages written.
         // A refusal for memory comes before the journal is sealed and before the data file is
         // touched; a recovery reads neither part, and the redo log still holds every commit.
-        let pages = Journal::write(&*self.disk, &stamp, &list, v2_headers, list_meta, |each| {
-            self.v.pool.copy_owed(epoch, stamp.allocated, each)
-        })
+        let pages = Journal::write_with_options(
+            &*self.disk,
+            &stamp,
+            &list,
+            JournalWriteOpts {
+                v2_headers,
+                meta: list_meta,
+                causal_floor_sec,
+                cut_pending: false,
+            },
+            |each| self.v.pool.copy_owed(epoch, stamp.allocated, each),
+        )
         .map_err(|e| match e {
             LimboError::MemoryBudget(_) => Unfinished::Refused(e),
             e => Unfinished::Failed(e),
@@ -8185,10 +8411,30 @@ impl<R: std::io::Read> SnapshotReader<R> {
     /// (`commit_sec` and `raft_index`) inside the installed generation's sealed `Journal` BEFORE
     /// `CURRENT` is published so restart/reopen preserves both (`S1c`, `safe-to-rerun`).
     pub fn install_to_disk_with_order_and_meta(
+        self,
+        target_disk: &dyn Disk,
+        replica_marker: Option<&[u8]>,
+        commit_meta: CommitMeta,
+        decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
+    ) -> Result<RestoredSnapshotMeta> {
+        self.install_to_disk_with_order_and_journal_meta(
+            target_disk,
+            replica_marker,
+            commit_meta,
+            0,
+            decode_order,
+        )
+    }
+
+    /// [`SnapshotReader::install_to_disk_with_order_and_meta`], also persisting an uncommitted
+    /// `causal_floor_sec` in the journal's dedicated trailer without poisoning
+    /// `Journal::list_meta.commit_sec`.
+    pub(crate) fn install_to_disk_with_order_and_journal_meta(
         mut self,
         target_disk: &dyn Disk,
         replica_marker: Option<&[u8]>,
         commit_meta: CommitMeta,
+        causal_floor_sec: u64,
         decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
     ) -> Result<RestoredSnapshotMeta> {
         let slots_usize = usize::try_from(self.tree_slots).map_err(|_| LimboError::TooBig)?;
@@ -8449,7 +8695,18 @@ impl<R: std::io::Read> SnapshotReader<R> {
         let ends = vec![[0u64, 0u64]; target_disk.lanes()];
         redo::trim(target_disk, &ends)?;
         // Write sealed Journal (0 pages because File::Data pages were already written directly 1x).
-        let _ = Journal::write(target_disk, &stamp, &list, true, commit_meta, |_| Ok(()))?;
+        let _ = Journal::write_with_options(
+            target_disk,
+            &stamp,
+            &list,
+            JournalWriteOpts {
+                v2_headers: true,
+                meta: commit_meta,
+                causal_floor_sec,
+                cut_pending: false,
+            },
+            |_| Ok(()),
+        )?;
         target_disk.sync(File::Data)?;
         Database::write_header(target_disk, &stamp)?;
         target_disk.sync(File::Data)?;
