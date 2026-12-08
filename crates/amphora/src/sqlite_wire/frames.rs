@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use amphora_api::Refusal;
+use amphora_engine::storage::versioned::switch::DurableFence;
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 
@@ -232,7 +233,7 @@ pub(crate) struct FrameWriter {
 /// unfenced answers after it, up to the next fence.
 struct Fence {
     at: usize,
-    ts: u64,
+    fence: DurableFence,
     answers: usize,
 }
 
@@ -601,22 +602,22 @@ impl FrameWriter {
         Ok(payload)
     }
 
-    /// Records the answer encoded from relative byte `at` on, fenced on commit `fence`'s
-    /// durability if it waits on one.
-    pub(crate) fn answered(&mut self, at: usize, fence: Option<u64>) {
+    /// Records the answer encoded from relative byte `at` on, fenced on `fence`'s durability if it
+    /// waits on one.
+    pub(crate) fn answered(&mut self, at: usize, fence: Option<DurableFence>) {
         self.answered_batch(at, fence, 1);
     }
 
     /// Records `count` answers encoded starting at relative byte `at`, all sharing `fence`.
-    pub(crate) fn answered_batch(&mut self, at: usize, fence: Option<u64>, count: usize) {
+    pub(crate) fn answered_batch(&mut self, at: usize, fence: Option<DurableFence>, count: usize) {
         if count == 0 {
             return;
         }
         let abs = self.cursor.saturating_add(at);
         match (fence, self.fences.back_mut()) {
-            (Some(ts), _) => self.fences.push_back(Fence {
+            (Some(fence), _) => self.fences.push_back(Fence {
                 at: abs,
-                ts,
+                fence,
                 answers: count,
             }),
             (None, Some(last)) => last.answers = last.answers.saturating_add(count),
@@ -632,18 +633,22 @@ impl FrameWriter {
     }
 
     /// The bytes that may be sent now that commits through `durable` are durable: every answer
-    /// before the first that waits on a later commit.
-    pub(crate) fn ready(&mut self, durable: u64) -> usize {
-        while self.fences.front().is_some_and(|fence| fence.ts <= durable) {
+    /// before the first that waits on a later commit or generation.
+    pub(crate) fn ready(&mut self, durable: DurableFence) -> usize {
+        while self
+            .fences
+            .front()
+            .is_some_and(|entry| entry.fence <= durable)
+        {
             let _ = self.fences.pop_front();
         }
-        let end = self.fences.front().map_or(self.buf.len(), |fence| fence.at);
+        let end = self.fences.front().map_or(self.buf.len(), |entry| entry.at);
         end.saturating_sub(self.cursor)
     }
 
-    /// The commit the first answer held back waits on.
-    pub(crate) fn waiting_on(&self) -> Option<u64> {
-        self.fences.front().map(|fence| fence.ts)
+    /// The commit fence the first answer held back waits on.
+    pub(crate) fn waiting_on(&self) -> Option<DurableFence> {
+        self.fences.front().map(|entry| entry.fence)
     }
 
     /// The first `sent` bytes ([`Self::ready`]'s) left on the connection. With every answer gone
@@ -1093,14 +1098,14 @@ mod tests {
         writer.answered(first, None);
         let second = writer.len();
         writer.push(&SqlAnswer::Agreed(4)).unwrap();
-        writer.answered(second, Some(7));
+        writer.answered(second, Some(DurableFence::new(0, 7)));
         let third = writer.len();
         writer.push(&SqlAnswer::Closed).unwrap();
         writer.answered(third, None);
 
-        assert_eq!(writer.ready(6), second);
-        assert_eq!(writer.waiting_on(), Some(7));
-        assert_eq!(writer.ready(7), writer.len());
+        assert_eq!(writer.ready(DurableFence::new(0, 6)), second);
+        assert_eq!(writer.waiting_on(), Some(DurableFence::new(0, 7)));
+        assert_eq!(writer.ready(DurableFence::new(0, 7)), writer.len());
         assert_eq!(writer.waiting_on(), None);
 
         let mut held = FrameWriter::new(Arc::clone(&writer.held.budget));
@@ -1109,7 +1114,7 @@ mod tests {
         held.answered(first, None);
         let second = held.len();
         held.push(&SqlAnswer::Agreed(4)).unwrap();
-        held.answered(second, Some(9));
+        held.answered(second, Some(DurableFence::new(0, 9)));
         let third = held.len();
         held.push(&SqlAnswer::Closed).unwrap();
         held.answered(third, None);
@@ -1129,7 +1134,7 @@ mod tests {
                 SqlAnswer::Refused(Refusal::UnknownOutcome)
             ]
         ));
-        assert_eq!(held.ready(u64::MAX), held.len());
+        assert_eq!(held.ready(DurableFence::MAX), held.len());
     }
 
     /// V2 P1 #6 (T-T1.3.1): a frame's 4-byte length naming `REQUEST_MAX` bytes, read by a reader
@@ -1217,7 +1222,7 @@ mod tests {
                 }]))
                 .unwrap();
             writer.answered(at, None);
-            let ready = writer.ready(u64::MAX);
+            let ready = writer.ready(DurableFence::MAX);
             writer.sent(ready);
         }
         let allocated = writer.buf.capacity() as u64;
@@ -1287,7 +1292,7 @@ mod tests {
             ),
             "{answers:?}"
         );
-        let ready = writer.ready(u64::MAX);
+        let ready = writer.ready(DurableFence::MAX);
         assert_eq!(ready, writer.len());
         writer.sent(ready);
         assert!(!writer.full());
@@ -1310,7 +1315,7 @@ mod tests {
         let at = writer.len();
         writer.push(&blob_answer(big)).unwrap();
         writer.answered(at, None);
-        let ready = writer.ready(u64::MAX);
+        let ready = writer.ready(DurableFence::MAX);
         writer.sent(ready);
 
         let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&budget));
@@ -1331,7 +1336,7 @@ mod tests {
                 assert_eq!(writer.len(), at, "a refused answer leaves no bytes");
             }
         }
-        let ready = writer.ready(u64::MAX);
+        let ready = writer.ready(DurableFence::MAX);
         if ready > 0 {
             writer.sent(ready);
         }

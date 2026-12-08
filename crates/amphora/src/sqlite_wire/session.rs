@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use amphora_api::{Refusal, Statement as WireStatement, Value};
-use amphora_engine::storage::versioned::switch::{ReadBurstGuard, Storage};
+use amphora_engine::storage::versioned::switch::{DurableFence, ReadBurstGuard, Storage};
 use amphora_engine::{
     Connection, LimboError, Statement, StatementStatusCounter, StepResult, ValueRef,
 };
@@ -543,8 +543,8 @@ impl ReadBurst<'_> {
 
     /// Validates SSI and returns the exact commit timestamp the burst's answers depend on, or
     /// `None` when the engine selected an already-durable snapshot.
-    pub(crate) fn finish(self) -> Result<Option<u64>, LimboError> {
-        self.guard.finish()
+    pub(crate) fn finish(self) -> Result<Option<DurableFence>, LimboError> {
+        self.guard.finish_fence()
     }
 }
 
@@ -624,42 +624,40 @@ impl Session {
         }))
     }
 
-    /// The newest commit this session has made: taken before a request so [`Self::fence`] detects
-    /// commits made by that request.
+    /// The newest commit fence this session has made: taken before a request so [`Self::fence`]
+    /// detects commits made by that request.
     #[inline]
-    pub(crate) fn mark(&self) -> u64 {
-        self.conn.last_versioned_commit_ts()
+    pub(crate) fn mark(&self) -> DurableFence {
+        self.conn.last_versioned_commit_fence()
     }
 
-    /// Exact lock-free durability fence for a request whose `mark` was captured before it ran:
-    /// delegates snapshot selection and dependency tracking to the engine (`last_dependency_ts`,
-    /// `last_read_snapshot_ts`, `last_versioned_commit_ts`), never touching `storage.newest()`.
+    /// Exact lock-free generation-bound durability fence for a request whose `mark` was captured
+    /// before it ran: delegates snapshot selection and dependency tracking to the engine, never
+    /// touching `storage.newest()`.
     #[inline]
-    pub(crate) fn fence(&self, mark: u64) -> Option<u64> {
-        let committed = self.conn.last_versioned_commit_ts();
-        let dep = self.conn.last_dependency_ts();
-        let snap = self.conn.last_read_snapshot_ts();
+    pub(crate) fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
+        let committed = self.conn.last_versioned_commit_fence();
+        let dep = self.conn.last_dependency_fence();
+        let snap = self.conn.last_read_snapshot_fence();
         let needed = committed.max(dep).max(snap);
-        if committed > mark {
-            return Some(needed);
-        }
-        if needed > self.storage.durable_published() {
+        let committed_in_req = committed.ts > 0 && committed > mark;
+        if committed_in_req || (needed.ts > 0 && needed > self.storage.durable_fence()) {
             Some(needed)
         } else {
             None
         }
     }
 
-    /// The newest commit durable on disk.
+    /// The newest generation-bound commit durable on disk.
     #[inline]
-    pub(crate) fn durable(&self) -> u64 {
-        self.storage.durable_published()
+    pub(crate) fn durable(&self) -> DurableFence {
+        self.storage.durable_fence()
     }
 
-    /// Event-driven future resolving once commit `ts` is durable via
-    /// [`Storage::register_durable_waker`], or [`Refusal::UnknownOutcome`] on flush failure.
-    pub(crate) fn durable_through(&self, ts: u64) -> Durable<'_> {
-        Durable::new(&self.storage, ts)
+    /// Event-driven future resolving once `fence` is durable via
+    /// [`Storage::register_durable_waker_fence`], or [`Refusal::UnknownOutcome`] on flush failure.
+    pub(crate) fn durable_through(&self, fence: DurableFence) -> Durable<'_> {
+        Durable::new(&self.storage, fence)
     }
 
     /// Wakes the storage's built-in group-commit flusher immediately when an answer is fenced.
@@ -1233,7 +1231,7 @@ impl Session {
         statement.set_query_timeout_override(Some(timeout));
         let mut sink = Rows::default();
         let conn = &self.conn;
-        let before = conn.last_versioned_commit_ts();
+        let before = conn.last_versioned_commit_fence();
         let mut stepping = Stepping {
             statement,
             ran: false,
@@ -1640,7 +1638,7 @@ async fn step_statement(
     *needs_reset = true;
     statement.reset().map_err(Ran::Engine)?;
     statement.set_query_timeout_override(Some(Some(left)));
-    let before = conn.last_versioned_commit_ts();
+    let before = conn.last_versioned_commit_fence();
     let mut stepping = Stepping {
         statement,
         ran: false,
@@ -1749,11 +1747,16 @@ fn finish(statement: &mut Statement) {
     }
 }
 
-fn settled(conn: &Connection, before: u64, ran: Result<(), Ran>) -> Result<(), Ran> {
+fn settled(conn: &Connection, before: DurableFence, ran: Result<(), Ran>) -> Result<(), Ran> {
     match ran {
-        Err(Ran::Engine(error)) if conn.last_versioned_commit_ts() > before => {
-            tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
-            Err(Ran::Refused(Refusal::UnknownOutcome))
+        Err(Ran::Engine(error)) => {
+            let after = conn.last_versioned_commit_fence();
+            if after.ts > 0 && after > before {
+                tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
+                Err(Ran::Refused(Refusal::UnknownOutcome))
+            } else {
+                Err(Ran::Engine(error))
+            }
         }
         ran => ran,
     }
@@ -2360,8 +2363,8 @@ mod tests {
         writer_conn
             .execute("UPDATE t SET v = 200 WHERE id = 1")
             .unwrap();
-        let deferred_ts = writer_conn.last_versioned_commit_ts();
-        assert!(deferred_ts > reader.durable());
+        let deferred_fence = writer_conn.last_versioned_commit_fence();
+        assert!(deferred_fence > reader.durable());
 
         let mut point_writer = FrameWriter::new(Arc::clone(&budget));
         let at = point_writer.len();
@@ -2405,7 +2408,7 @@ mod tests {
         let vdbe_fence = vdbe_reader
             .fence(mark)
             .expect("observing undurable commit must fence");
-        assert!(vdbe_fence >= deferred_ts);
+        assert!(vdbe_fence >= deferred_fence);
         vdbe_writer.answered(at, Some(vdbe_fence));
         assert_eq!(
             vdbe_writer.ready(vdbe_reader.durable()),
@@ -2430,8 +2433,8 @@ mod tests {
         off_conn
             .execute("UPDATE t SET v = 300 WHERE id = 1")
             .unwrap();
-        let off_ts = off_conn.last_versioned_commit_ts();
-        assert!(off_ts > reader.durable());
+        let off_fence_committed = off_conn.last_versioned_commit_fence();
+        assert!(off_fence_committed > reader.durable());
         let mut off_writer = FrameWriter::new(Arc::clone(&budget));
         let at = off_writer.len();
         let mut burst = reader
@@ -2446,7 +2449,7 @@ mod tests {
             .finish()
             .unwrap()
             .expect("OFF floor must produce durability fence");
-        assert!(off_fence >= off_ts);
+        assert!(off_fence >= off_fence_committed);
         off_writer.answered(at, Some(off_fence));
         assert_eq!(
             off_writer.ready(reader.durable()),
@@ -2610,7 +2613,7 @@ mod tests {
             }
             assert_eq!(burst.finish().unwrap(), None);
             writer.answered_batch(at, None, 64);
-            let ready = writer.ready(u64::MAX);
+            let ready = writer.ready(DurableFence::MAX);
             writer.sent(ready);
         }
 
@@ -2656,7 +2659,7 @@ mod tests {
             rest = &rest[4 + len..];
         }
         assert!(rest.is_empty());
-        let ready = writer.ready(u64::MAX);
+        let ready = writer.ready(DurableFence::MAX);
         writer.sent(ready);
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
@@ -2721,5 +2724,126 @@ mod tests {
         );
         session.close(sel_id).unwrap();
         assert_eq!(budget.held(Use::Sessions), 0);
+    }
+
+    /// V2-#9 + V2-#11 regression: `settled()` compares generation-bound `DurableFence` (not raw
+    /// `ts`), and `Session` + `FrameWriter` release held fenced replies cleanly across
+    /// `Storage::install_snapshot()` with equal `schema_cookie` and a strictly lower replacement
+    /// clock (`ts_new < ts_old`).
+    #[test]
+    fn settled_and_frame_writer_handle_lower_clock_snapshot_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+
+        let make_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let db = SqliteVersionedDb::open(&dir.path().join(name), Arc::clone(&budget)).unwrap();
+            let c = db.connect().unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (snap1, c1) = make_snap("s1.db", "gen1");
+        let (snap2, c2) = make_snap("s2.db", "gen2");
+        assert_eq!(c1, c2);
+
+        let db = SqliteVersionedDb::open(&dir.path().join("live.db"), Arc::clone(&budget)).unwrap();
+        let writer_conn = db.connect().unwrap();
+        let storage = writer_conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        // Push 60 deferred commits on gen-1 so gen-1 clock >> gen-2 clock and flusher lags.
+        writer_conn.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            writer_conn
+                .execute(format!("INSERT INTO kv VALUES ({i}, 'r-{i}')"))
+                .unwrap();
+        }
+        let high_fence = writer_conn.last_versioned_commit_fence();
+        assert_eq!(high_fence.gen_id, 1);
+        assert!(high_fence.ts >= 50);
+        assert!(storage.durable_fence() < high_fence);
+
+        // 1. Session + FrameWriter hold a pending fenced reply on gen-1, then release on gen-2 swap.
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let mut fw = FrameWriter::new(Arc::clone(&budget));
+        let (cnt_id, _) = session.prepare("SELECT count(*) FROM kv").unwrap();
+        let at = fw.len();
+        let mark = session.mark();
+        assert!(block_on(session.read_into_owned(cnt_id, &mut vec![], &mut fw, far())).unwrap());
+        let held_fence = session
+            .fence(mark)
+            .expect("reading undurable gen-1 commits must fence");
+        assert_eq!(held_fence.gen_id, 1);
+        assert!(held_fence >= high_fence);
+        fw.answered(at, Some(held_fence));
+        assert_eq!(
+            fw.ready(session.durable()),
+            0,
+            "held reply must emit 0 bytes while gen-1 flush is pending"
+        );
+        assert_eq!(fw.waiting_on(), Some(held_fence));
+
+        let (gen2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+        assert_eq!(gen2, 2);
+        let gen2_durable = storage.durable_fence();
+        assert_eq!(gen2_durable.gen_id, 2);
+        assert!(gen2_durable.ts < high_fence.ts);
+
+        block_on(session.durable_through(held_fence)).unwrap();
+        assert_eq!(
+            fw.ready(session.durable()),
+            fw.len(),
+            "held reply must release once gen-2 supersedes gen-1"
+        );
+        assert_eq!(fw.waiting_on(), None);
+
+        // Next read on same Session seamlessly refreshes across equal schema_cookie and sees gen-2.
+        let (sel_id, _) = session.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
+        let got = read_encoded(&mut session, &budget, sel_id, 1);
+        assert_eq!(got.rows, [[Value::Text("gen2".into())]]);
+
+        // 2. `settled()` across lower-clock generation swap:
+        //    (a) Pre-commit engine error on gen-2 (no commit on gen-2 -> after.ts == 0) preserves
+        //        the original `Ran::Engine` instead of false `UnknownOutcome`.
+        let pre_err = writer_conn.execute("INSERT INTO nonexistent_tbl VALUES (1)");
+        assert!(pre_err.is_err());
+        let res_no_commit = settled(
+            &writer_conn,
+            high_fence,
+            Err(Ran::Engine(LimboError::Corrupt("syntax".into()))),
+        );
+        assert!(
+            matches!(res_no_commit, Err(Ran::Engine(_))),
+            "pre-commit error on lower-clock gen-2 must not produce false UnknownOutcome"
+        );
+
+        //    (b) Post-commit durability error on gen-2 (`ts_new < high_fence.ts`, `gen_id == 2`)
+        //        MUST convert to `Refusal::UnknownOutcome` despite `after.ts < before.ts`!
+        writer_conn
+            .execute("INSERT INTO kv VALUES (2, 'post-swap')")
+            .unwrap();
+        let after_gen2 = writer_conn.last_versioned_commit_fence();
+        assert_eq!(after_gen2.gen_id, 2);
+        assert!(
+            after_gen2.ts > 0 && after_gen2.ts < high_fence.ts,
+            "non-vacuity: gen-2 commit ts {} must be strictly lower than gen-1 ts {}",
+            after_gen2.ts,
+            high_fence.ts
+        );
+        let res_committed = settled(
+            &writer_conn,
+            high_fence,
+            Err(Ran::Engine(LimboError::Corrupt("flush failed".into()))),
+        );
+        assert!(
+            matches!(res_committed, Err(Ran::Refused(Refusal::UnknownOutcome))),
+            "post-commit error on lower-clock gen-2 must return UnknownOutcome"
+        );
     }
 }

@@ -6238,7 +6238,9 @@ pub fn op_transaction_inner(
                                 if write {
                                     return Err(LimboError::ReadOnly.into());
                                 }
-                                if switch.effective_schema_cookie() != *schema_cookie {
+                                if switch.schema_gen_stale()
+                                    || switch.effective_schema_cookie() != *schema_cookie
+                                {
                                     return Err(LimboError::SchemaUpdated.into());
                                 }
                                 if conn.get_auto_commit() {
@@ -6260,7 +6262,7 @@ pub fn op_transaction_inner(
                                     // commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
                                     switch.pager_read_begins();
                                 }
-                                if switch.storage().schema_cookie_matches(*schema_cookie) {
+                                if switch.schema_cookie_matches(*schema_cookie) {
                                     if conn.get_auto_commit() {
                                         state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                                     }
@@ -6410,7 +6412,12 @@ pub fn op_transaction_inner(
                 let res = get_schema_cookie(&pager, mv_store.as_ref(), program, *db);
                 match res {
                     Ok(IOResult::Done(header_schema_cookie)) => {
-                        if header_schema_cookie != *schema_cookie {
+                        let gen_stale = is_main_db
+                            && program
+                                .connection
+                                .main_versioned()
+                                .is_some_and(|switch| switch.schema_gen_stale());
+                        if gen_stale || header_schema_cookie != *schema_cookie {
                             if is_main_db {
                                 if let Some(switch) = program.connection.main_versioned() {
                                     let _ = switch.take_pager_cookie_gen();
@@ -7092,6 +7099,24 @@ fn check_deferred_fk_on_commit(conn: &Connection) -> Result<()> {
             "FOREIGN KEY constraint failed".into(),
         ));
     }
+    Ok(())
+}
+
+/// Runs all SQL commit-verdict checks (abandoned unfinished write statements, active in-progress
+/// write statements, and deferred foreign-key violations) BEFORE a speculative transaction returns
+/// its resolved `Op` batch (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
+pub(crate) fn validate_commit_verdict_on_conn(conn: &Connection) -> Result<()> {
+    if conn.tx_is_poisoned() {
+        return Err(LimboError::TxError(
+            "cannot commit - an unfinished write statement was abandoned".to_string(),
+        ));
+    }
+    if conn.n_active_writes.load(Ordering::SeqCst) > 0 {
+        return Err(LimboError::StatementsInProgress(
+            "cannot commit transaction",
+        ));
+    }
+    check_deferred_fk_on_commit(conn)?;
     Ok(())
 }
 
@@ -24776,6 +24801,12 @@ pub fn op_morsel_aggregate(
         crate::storage::versioned::version::Snapshot,
     )> = None;
     if let Some(switch) = connection.versioned.as_ref() {
+        // Speculative capture buffers writes in a connection-local overlay that neither column
+        // copies nor parallel B-link morsels see; route through the serial VDBE cursor loop.
+        if switch.is_speculative() {
+            state.pc = data.target_pc_serial.as_offset_int();
+            return Ok(InsnFunctionStepResult::Step);
+        }
         use crate::storage::versioned::columns_sql::{Handed, RowsTiming};
         use crate::storage::versioned::switch::Reading;
         let is_columnar = program.table_references.joined_tables().iter().any(|t| {
@@ -24868,9 +24899,13 @@ pub fn op_morsel_aggregate(
             .map_err(|_| Box::new(LimboError::OutOfMemory))?;
         parameters.extend(state.parameters.iter().cloned());
     }
-    let versioned_source = versioned_reading
-        .as_ref()
-        .map(|(switch, _, snap)| (switch.storage().db().clone(), *snap));
+    let versioned_source = versioned_reading.as_ref().map(|(switch, reading, snap)| {
+        let db = match reading {
+            crate::storage::versioned::switch::Reading::Own(own) => Arc::clone(&own.gen.db),
+            crate::storage::versioned::switch::Reading::Txn(_) => Arc::clone(&*switch.db()),
+        };
+        (db, *snap)
+    });
     let jit_dialect = if connection.dialect().name() == "postgres" {
         crate::vdbe::copy_patch::Dialect::Postgres
     } else {
@@ -25258,9 +25293,9 @@ pub fn op_morsel_aggregate(
                         "versioned storage: the transaction has ended".into(),
                     )));
                 };
-                let db = switch.storage().db();
+                let db = switch.db();
                 keep_versioned_read(
-                    db,
+                    &db,
                     txn,
                     tree_of(data.root_page)?,
                     data.rowid_range.0,
@@ -25268,7 +25303,7 @@ pub fn op_morsel_aggregate(
                 )?;
                 for join in &data.joins {
                     keep_versioned_read(
-                        db,
+                        &db,
                         txn,
                         tree_of(join.root_page)?,
                         join.rowid_range.0,
@@ -25284,7 +25319,7 @@ pub fn op_morsel_aggregate(
                 let scanned = connection
                     .morsel_body_rows()
                     .saturating_sub(body_rows_before);
-                switch.storage().copies.rows_measured_elapsed(
+                switch.pinned_generation().copies.rows_measured_elapsed(
                     timed,
                     scanned,
                     started.elapsed().as_nanos(),

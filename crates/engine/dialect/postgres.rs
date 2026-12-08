@@ -72,7 +72,7 @@ impl PostgresDialect {
         for _ in 0..=live.len() {
             let oid = match self
                 .next_oid
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
                     Some(normal(next).wrapping_add(1))
                 }) {
                 Ok(previous) | Err(previous) => normal(previous),
@@ -346,7 +346,11 @@ impl super::Dialect for PostgresDialect {
     }
 
     fn load_next_oid(&self, stored: u32) {
-        self.next_oid.store(stored, Ordering::Relaxed);
+        self.next_oid.store(stored, Ordering::Release);
+    }
+
+    fn current_next_oid(&self) -> u32 {
+        self.next_oid.load(Ordering::Acquire)
     }
 
     /// The OID after the table's, as `GetNewObjectId` leaves `nextOid`: past every OID a committed

@@ -12,6 +12,7 @@
 //! and PostgreSQL 19 direct TLS (`Next::StartDirectTls` with ALPN `postgresql`), plus zero-downtime
 //! live certificate reload via [`PgTls::reload`].
 
+use amphora_engine::storage::versioned::switch::DurableFence;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -1325,22 +1326,22 @@ struct Fences {
 
 struct Fence {
     at: usize,
-    ts: u64,
+    fence: DurableFence,
 }
 
 impl Fences {
-    /// The answers of the cycle written up to byte `at` wait on commit `ts`; any fence from the
-    /// cycle's start on is merged into it, waiting on the later of their commits.
-    fn wait(&mut self, at: usize, ts: u64) {
+    /// The answers of the cycle written up to byte `at` wait on `fence`; any fence from the
+    /// cycle's start on is merged into it, waiting on the later of their fences.
+    fn wait(&mut self, at: usize, fence: DurableFence) {
         let at = self.cycle.min(at);
-        let mut ts = ts;
+        let mut fence = fence;
         while let Some(last) = self.waits.back().filter(|last| last.at >= at) {
-            ts = ts.max(last.ts);
+            fence = fence.max(last.fence);
             let _ = self.waits.pop_back();
         }
         match self.waits.back() {
-            Some(last) if last.ts >= ts => {}
-            _ => self.waits.push_back(Fence { at, ts }),
+            Some(last) if last.fence >= fence => {}
+            _ => self.waits.push_back(Fence { at, fence }),
         }
     }
 
@@ -1362,27 +1363,27 @@ impl Fences {
 
     /// The bytes of an output `len` long that may leave before the first fence.
     fn ready(&self, len: usize) -> usize {
-        self.waits.front().map_or(len, |fence| fence.at.min(len))
+        self.waits.front().map_or(len, |entry| entry.at.min(len))
     }
 
-    /// Commit `ts` is durable: the fences waiting on it or on one before it are lifted.
-    fn durable(&mut self, ts: u64) {
-        while self.waits.front().is_some_and(|fence| fence.ts <= ts) {
+    /// `fence` is durable: the fences waiting on it or on one before it are lifted.
+    fn durable(&mut self, fence: DurableFence) {
+        while self.waits.front().is_some_and(|entry| entry.fence <= fence) {
             let _ = self.waits.pop_front();
         }
     }
 
-    /// The commit the first answer held back waits on.
-    fn waiting_on(&self) -> Option<u64> {
-        self.waits.front().map(|fence| fence.ts)
+    /// The commit fence the first answer held back waits on.
+    fn waiting_on(&self) -> Option<DurableFence> {
+        self.waits.front().map(|entry| entry.fence)
     }
 
-    /// The commit the first fence waits on, when it holds back any of an output `len` long.
-    fn holding(&self, len: usize) -> Option<u64> {
+    /// The commit fence the first fence waits on, when it holds back any of an output `len` long.
+    fn holding(&self, len: usize) -> Option<DurableFence> {
         self.waits
             .front()
-            .filter(|fence| fence.at < len)
-            .map(|fence| fence.ts)
+            .filter(|entry| entry.at < len)
+            .map(|entry| entry.fence)
     }
 
     /// The output's first `sent` bytes have left.
@@ -1638,26 +1639,26 @@ mod tests {
         for ts in [7, 9] {
             let at = out.len();
             out.extend(ready.iter().copied());
-            fences.wait(at, ts);
+            fences.wait(at, DurableFence::new(0, ts));
             fences.answered(&out, at);
         }
-        fences.wait(out.len(), 8);
+        fences.wait(out.len(), DurableFence::new(0, 8));
         let cycle = ready.len();
         assert_eq!(fences.ready(out.len()), cycle);
-        assert_eq!(fences.waiting_on(), Some(7));
-        fences.durable(7);
+        assert_eq!(fences.waiting_on(), Some(DurableFence::new(0, 7)));
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(out.len()), 2 * cycle);
-        fences.durable(9);
+        fences.durable(DurableFence::new(0, 9));
         assert_eq!(fences.ready(out.len()), out.len());
         assert_eq!(fences.waiting_on(), None);
 
         let mut fences = Fences::default();
         fences.answered(&ready, 0);
-        fences.wait(cycle, 7);
+        fences.wait(cycle, DurableFence::new(0, 7));
         assert_eq!(fences.ready(cycle), cycle, "nothing after the fence yet");
         fences.sent(cycle);
         assert_eq!(fences.ready(4), 0, "what came after it waits");
-        fences.durable(7);
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(4), 4);
     }
 
@@ -1721,10 +1722,13 @@ mod tests {
         let ready = message(b'Z', b"I");
         let mut fences = Fences::default();
         fences.answered(&ready, 0);
-        fences.wait(ready.len(), 7);
+        fences.wait(ready.len(), DurableFence::new(0, 7));
         assert_eq!(fences.holding(ready.len()), None);
         assert_eq!(fences.ready(ready.len()), ready.len());
-        assert_eq!(fences.holding(2 * ready.len()), Some(7));
+        assert_eq!(
+            fences.holding(2 * ready.len()),
+            Some(DurableFence::new(0, 7))
+        );
     }
 
     /// AC-T1.1.1 (an Execute's answers are not acknowledged before the Sync that commits them is
@@ -1744,17 +1748,148 @@ mod tests {
         fences.answered(&out, at);
         let sync = out.len();
         out.extend(message(b'Z', b"I"));
-        fences.wait(sync, 7);
+        fences.wait(sync, DurableFence::new(0, 7));
         fences.answered(&out, sync);
         assert_eq!(fences.ready(out.len()), first);
-        fences.durable(7);
+        fences.durable(DurableFence::new(0, 7));
         assert_eq!(fences.ready(out.len()), out.len());
         fences.sent(out.len());
-        fences.wait(0, 9);
+        fences.wait(0, DurableFence::new(0, 9));
         assert_eq!(
             fences.ready(4),
             0,
             "the next cycle starts past the last ReadyForQuery"
+        );
+    }
+
+    /// V2-#11 regression: real `postgres/listener.rs::Fences` paired with versioned `Executor`
+    /// holds pending wire reply bytes on gen-1 and releases 100% of them cleanly across
+    /// `Storage::install_snapshot()` with equal `schema_cookie` and strictly lower clock.
+    #[test]
+    fn fences_and_executor_release_held_reply_across_equal_cookie_lower_clock_snapshot_swap() {
+        use crate::postgres::session::Statements;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_pg_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let io: Arc<dyn amphora_engine::IO> =
+                Arc::new(amphora_engine::PlatformIO::new().unwrap());
+            let opts =
+                amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                    .db_opts(amphora_engine::DatabaseOpts::new())
+                    .with_versioned_storage();
+            let db =
+                amphora_engine::Database::open(io, dir.path().join(name).to_str().unwrap(), opts)
+                    .unwrap();
+            let c = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (snap1, c1) = make_pg_snap("pg1.db", "gen1-fences");
+        let (snap2, c2) = make_pg_snap("pg2.db", "gen2-fences");
+        assert_eq!(c1, c2);
+
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::PlatformIO::new().unwrap());
+        let opts =
+            amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                .db_opts(amphora_engine::DatabaseOpts::new())
+                .with_versioned_storage();
+        let db = amphora_engine::Database::open(
+            io,
+            dir.path().join("live_pg.db").to_str().unwrap(),
+            opts,
+        )
+        .unwrap();
+        let conn = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut exec = Executor::new(
+            Arc::clone(&conn),
+            "ada",
+            zone,
+            Box::new(crate::postgres::execute::system_clock),
+        );
+
+        let writer = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        writer.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            writer
+                .execute(format!("INSERT INTO kv VALUES ({i}, 'p-{i}')"))
+                .unwrap();
+        }
+        let high_fence = writer.last_versioned_commit_fence();
+        assert_eq!(high_fence.gen_id, 1);
+        assert!(high_fence.ts >= 50);
+
+        let mut out = Vec::new();
+        let mut fences = Fences::default();
+        conn.set_versioned_deferred_sync(true);
+        let mark = exec.mark();
+        let at = out.len();
+        exec.simple_query("INSERT INTO kv VALUES (61, 'held-pg')", &mut out)
+            .unwrap();
+        let held = exec
+            .fence(mark)
+            .expect("deferred PG write on gen-1 must fence PG reply");
+        assert!(held > high_fence);
+        fences.wait(at, held);
+        fences.answered(&out, at);
+        assert_eq!(
+            fences.ready(out.len()),
+            0,
+            "Fences must hold back PG wire reply bytes until durable"
+        );
+        assert_eq!(fences.waiting_on(), Some(held));
+
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(exec.poll_durable(held, &mut cx), Poll::Pending));
+
+        let (gen2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+        assert_eq!(gen2, 2);
+        assert!(storage.durable_fence().ts < high_fence.ts);
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(matches!(
+            exec.poll_durable(held, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        fences.durable(exec.durable());
+        assert_eq!(
+            fences.ready(out.len()),
+            out.len(),
+            "Fences must release 100% of held PG wire bytes after gen-2 swap"
+        );
+        assert_eq!(fences.waiting_on(), None);
+
+        out.clear();
+        exec.simple_query("SELECT v FROM kv WHERE k = 1", &mut out)
+            .unwrap();
+        assert!(
+            out.windows(b"gen2-fences".len())
+                .any(|w| w == b"gen2-fences"),
+            "next PG query after equal-cookie swap must return gen2-fences"
         );
     }
 }

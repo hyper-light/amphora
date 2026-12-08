@@ -1172,7 +1172,10 @@ pub struct ProgramState {
     pub(crate) async_commit_durability: bool,
     /// Committed versioned transaction awaiting built-in group-commit `F_FULLFSYNC` before
     /// `Statement` may acknowledge `StepResult::Done`.
-    pub(crate) pending_durable: Option<(Arc<crate::storage::versioned::switch::Switch>, u64)>,
+    pub(crate) pending_durable: Option<(
+        Arc<crate::storage::versioned::switch::Switch>,
+        crate::storage::versioned::switch::DurableFence,
+    )>,
 }
 
 /// Intra-statement affected-row set for multi-row PostgreSQL `INSERT ... ON CONFLICT DO UPDATE`.
@@ -1758,7 +1761,7 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => (cursor.as_mut() as &mut dyn std::any::Any)
                     .downcast_mut::<crate::storage::versioned::cursor::VersionedCursor>()
                     .is_some_and(|vc| {
-                        if vc.belongs_to(db) {
+                        if vc.belongs_to(&db) {
                             vc.rebind_idle();
                             true
                         } else {
@@ -2982,7 +2985,6 @@ impl PreparedProgram {
         if !switch.has_active_escrow() {
             return false;
         }
-        let storage = switch.storage();
         self.cursor_ref.iter().any(|(_, cursor_type)| {
             let CursorType::BTreeTable(table) = cursor_type else {
                 return false;
@@ -2990,7 +2992,7 @@ impl PreparedProgram {
             if !table.has_rowid || table.root_page <= 0 {
                 return false;
             }
-            u64::try_from(table.root_page).is_ok_and(|tree| storage.tree_has_escrow(tree))
+            u64::try_from(table.root_page).is_ok_and(|tree| switch.tree_has_escrow(tree))
         })
     }
 
@@ -3778,7 +3780,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return;
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return;
                 }
                 if let Ok(rewind_pc) = usize::try_from(state.pc) {
@@ -3809,7 +3811,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return Ok(());
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return Ok(());
                 }
                 let Ok(col_idx) = u16::try_from(column) else {
@@ -3858,7 +3860,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return Ok(());
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return Ok(());
                 }
                 let Some(cursor) = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut()) else {
@@ -3953,7 +3955,7 @@ impl Program {
                     (state.rows_timed.take(), self.connection.versioned.as_ref())
                 {
                     switch
-                        .storage()
+                        .pinned_generation()
                         .copies
                         .rows_measured(timing, state.metrics.rows_read);
                 }
@@ -4442,51 +4444,62 @@ impl Program {
                 // atomically in one compound redo record with zero pager writes. When main schema
                 // changed, wrap versioned commit + shared schema publish in `SchemaHeaderWriteGuard`
                 // so lock-free `schema_cookie_packed` advances atomically with `Database::schema`.
-                let ended =
-                    if !rollback && main_schema_changed && self.connection.versioned.is_some() {
-                        let main_res = if let Some(main) = self.connection.versioned.as_ref() {
-                            let _header_guard = main.storage().begin_schema_header_write();
-                            let res = main.finish(false);
-                            if res.is_ok() {
-                                let schema = self.connection.schema.read().clone();
-                                self.connection.db.update_schema_if_newer(schema);
-                            }
-                            res
-                        } else {
-                            Ok(())
-                        };
-                        if main_res.is_ok() {
-                            self.finish_attached_versioned(false)
-                        } else {
-                            let _ = self.finish_attached_versioned(true);
-                            main_res
+                let is_speculative_main = self
+                    .connection
+                    .versioned
+                    .as_ref()
+                    .is_some_and(|main| main.is_speculative());
+                let ended = if !rollback
+                    && main_schema_changed
+                    && self.connection.versioned.is_some()
+                    && !is_speculative_main
+                {
+                    let main_res = if let Some(main) = self.connection.versioned.as_ref() {
+                        let _header_guard = main.storage().begin_schema_header_write();
+                        let res = main.finish(false);
+                        if res.is_ok() {
+                            let schema = self.connection.schema.read().clone();
+                            self.connection
+                                .db
+                                .update_schema_if_newer_for_gen(schema, main.db_gen());
                         }
-                    } else if !rollback
-                        && async_durable
-                        && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
-                    {
-                        if let Some(main) = self.connection.versioned.as_ref() {
-                            match main.finish_with_durability(false, true) {
-                                Ok(Some(ts)) => {
-                                    program_state.pending_durable = Some((Arc::clone(main), ts));
-                                    Ok(())
-                                }
-                                Ok(None) => Ok(()),
-                                Err(e) => Err(e),
+                        res
+                    } else {
+                        Ok(())
+                    };
+                    if main_res.is_ok() {
+                        self.finish_attached_versioned(false)
+                    } else {
+                        let _ = self.finish_attached_versioned(true);
+                        main_res
+                    }
+                } else if !rollback
+                    && async_durable
+                    && !is_speculative_main
+                    && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
+                {
+                    if let Some(main) = self.connection.versioned.as_ref() {
+                        match main.finish_with_durability(false, true) {
+                            Ok(Some(fence)) => {
+                                program_state.pending_durable = Some((Arc::clone(main), fence));
+                                Ok(())
                             }
-                        } else {
-                            Ok(())
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
                         }
                     } else {
-                        let main_res = self
-                            .connection
-                            .versioned
-                            .as_ref()
-                            .map_or(Ok(()), |switch| switch.finish(rollback));
-                        let attached_res =
-                            self.finish_attached_versioned(rollback || main_res.is_err());
-                        main_res.and(attached_res)
-                    };
+                        Ok(())
+                    }
+                } else {
+                    let main_res = self
+                        .connection
+                        .versioned
+                        .as_ref()
+                        .map_or(Ok(()), |switch| switch.finish(rollback));
+                    let attached_res =
+                        self.finish_attached_versioned(rollback || main_res.is_err());
+                    main_res.and(attached_res)
+                };
                 // Restore connection-local main schema on rollback or refused DDL commit when no
                 // pager rollback ran (versioned DDL never takes a pager write lock).
                 if main_schema_changed
@@ -4494,8 +4507,16 @@ impl Program {
                     && self.connection.main_versioned().is_some()
                 {
                     let _mutation_guard = self.connection.begin_schema_mutation();
-                    let shared_schema = self.connection.db.schema.lock().clone();
-                    self.connection.replace_main_schema(shared_schema);
+                    let restored_schema = if is_speculative_main {
+                        self.connection
+                            .speculative_base_schema
+                            .lock()
+                            .clone()
+                            .unwrap_or_else(|| self.connection.db.schema.lock().clone())
+                    } else {
+                        self.connection.db.schema.lock().clone()
+                    };
+                    self.connection.replace_main_schema(restored_schema);
                     self.connection.bump_prepare_context_generation();
                 }
                 // A skipping summary that took this writer's writes holds the newest commit once
@@ -4503,6 +4524,7 @@ impl Program {
                 // end is told, not read from the positions. Read-only transactions never write
                 // skipping summaries, so skip the shared database touch when `tx_state` is `Read`.
                 if matches!(tx_state, TransactionState::Write { .. })
+                    && !is_speculative_main
                     && self.connection.main_versioned().is_some()
                     && self.connection.db.skipping.installs() != 0
                 {
@@ -5177,6 +5199,11 @@ impl Program {
                         | LimboError::Raise(..)
                         | LimboError::Postgres { .. }
                         | LimboError::IntegerOverflow
+                        | LimboError::ParseError(_)
+                        | LimboError::TooBig
+                        | LimboError::SqlError(_)
+                        | LimboError::InvalidArgument(_)
+                        | LimboError::ConversionError(_)
                 )
             ) {
                 if let Err(e) = self.settle_shown_snapshot() {

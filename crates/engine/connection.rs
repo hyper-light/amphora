@@ -1154,6 +1154,10 @@ pub struct Connection {
     /// Attached database schemas frozen for the duration of `with_read_only_snap` /
     /// `with_read_only_snap_at` so concurrent attached DDL cannot outrun pinned attached snapshots.
     pub(super) pinned_attached_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
+    /// Snapshot of this connection's private main `schema` captured at `begin_speculative` so
+    /// speculative DDL is cleanly reverted on rollback, `abort_speculative`, or `finish_speculative`
+    /// without poisoning this connection or leaking into live `Database::schema`.
+    pub(crate) speculative_base_schema: crate::sync::Mutex<Option<Arc<Schema>>>,
     /// Whether to automatically commit transaction
     pub(crate) auto_commit: AtomicBool,
     pub(super) transaction_state: AtomicTransactionState,
@@ -3047,6 +3051,16 @@ impl Connection {
             .map_or(0, |switch| switch.last_commit_ts())
     }
 
+    /// Generation-bound commit fence of this connection's most recent committed versioned write
+    /// transaction (`DurableFence::ZERO` if none or versioned storage is disabled).
+    #[inline]
+    pub fn last_versioned_commit_fence(&self) -> crate::storage::versioned::switch::DurableFence {
+        self.versioned.as_ref().map_or(
+            crate::storage::versioned::switch::DurableFence::ZERO,
+            |switch| switch.last_commit_fence(),
+        )
+    }
+
     /// The snapshot this connection's most recent versioned read read at (`0` if none or
     /// versioned storage is disabled).
     #[inline]
@@ -3054,6 +3068,15 @@ impl Connection {
         self.versioned
             .as_ref()
             .map_or(0, |switch| switch.last_read_snapshot_ts())
+    }
+
+    /// Generation-bound snapshot fence of this connection's most recent versioned read.
+    #[inline]
+    pub fn last_read_snapshot_fence(&self) -> crate::storage::versioned::switch::DurableFence {
+        self.versioned.as_ref().map_or(
+            crate::storage::versioned::switch::DurableFence::ZERO,
+            |switch| switch.last_read_snapshot_fence(),
+        )
     }
 
     /// The newest commit this connection's replies and error frames depend on: nothing read,
@@ -3065,6 +3088,98 @@ impl Connection {
         self.versioned
             .as_ref()
             .map_or(0, |switch| switch.last_dependency_ts())
+    }
+
+    /// Generation-bound newest commit this connection's replies and error frames depend on.
+    #[inline]
+    pub fn last_dependency_fence(&self) -> crate::storage::versioned::switch::DurableFence {
+        self.versioned.as_ref().map_or(
+            crate::storage::versioned::switch::DurableFence::ZERO,
+            |switch| switch.last_dependency_fence(),
+        )
+    }
+
+    /// Begins a non-publishing speculative capture transaction layered over the current snapshot
+    /// (and optional frozen `parent` overlay) on main versioned storage (`§1.2`).
+    pub fn begin_speculative(
+        self: &Arc<Connection>,
+        parent: Option<Arc<crate::storage::versioned::version::VersionedOverlay>>,
+    ) -> Result<crate::storage::versioned::version::SharedSpeculative> {
+        let switch = self.versioned.as_ref().ok_or_else(|| {
+            LimboError::InternalError("speculative capture requires versioned storage".into())
+        })?;
+        self.sync_versioned_schema_if_idle()?;
+        self.maybe_update_schema();
+        let next_oid = self.db.dialect().current_next_oid();
+        let base_schema = self.schema.read().clone();
+        let shared = switch.begin_speculative(parent, next_oid)?;
+        *self.speculative_base_schema.lock() = Some(base_schema);
+        Ok(shared)
+    }
+
+    /// Validates non-publishing commit-verdict invariants (poisoned tx, abandoned unfinished write
+    /// statements, deferred FK constraints) against the active speculative capture (`§1.2`).
+    pub fn validate_commit_verdict(&self) -> Result<()> {
+        let switch = self.versioned.as_ref().ok_or_else(|| {
+            LimboError::InternalError("validate_commit_verdict requires versioned storage".into())
+        })?;
+        switch.validate_commit_verdict(self)
+    }
+
+    /// Validates commit-verdict and extracts the proposable [`ResolvedCommit`] (including frozen
+    /// chainable `Arc<VersionedOverlay>`) without publishing to live `Versioned` (`§1.2`).
+    pub fn finish_speculative(&self) -> Result<crate::storage::versioned::version::ResolvedCommit> {
+        let switch = self.versioned.as_ref().ok_or_else(|| {
+            LimboError::InternalError("finish_speculative requires versioned storage".into())
+        })?;
+        let next_oid = self.db.dialect().current_next_oid();
+        let commit = switch.finish_speculative(self, next_oid)?;
+        if let Some(saved) = self.speculative_base_schema.lock().take() {
+            let schema_changed = !Arc::ptr_eq(&saved, &*self.schema.read());
+            if schema_changed {
+                let _mutation_guard = self.begin_schema_mutation();
+                self.replace_main_schema(saved);
+                self.bump_prepare_context_generation();
+            }
+        }
+        Ok(commit)
+    }
+
+    /// Aborts the active speculative capture, freeing 100% of overlay memory, suppressing local
+    /// redo `advance_pg_next_oid`, restoring connection-local schema, and returning the highest
+    /// `spent_pg_next_oid` (`§1.2`).
+    pub fn abort_speculative(&self) -> Result<u32> {
+        let switch = self.versioned.as_ref().ok_or_else(|| {
+            LimboError::InternalError("abort_speculative requires versioned storage".into())
+        })?;
+        let next_oid = self.db.dialect().current_next_oid();
+        let spent = switch.abort_speculative(next_oid)?;
+        let saved = self
+            .speculative_base_schema
+            .lock()
+            .take()
+            .unwrap_or_else(|| self.db.clone_schema());
+        let schema_changed = !Arc::ptr_eq(&saved, &*self.schema.read());
+        if schema_changed {
+            let _mutation_guard = self.begin_schema_mutation();
+            self.replace_main_schema(saved);
+            self.bump_prepare_context_generation();
+        }
+        Ok(spent)
+    }
+
+    /// Stages a commutative delta update as an [`EscrowSpec`] (or demotes to a plain `Put` if
+    /// ineligible or previously read) inside the active speculative capture (`§1.2`).
+    pub fn record_speculative_escrow(
+        &self,
+        spec: crate::storage::versioned::escrow_bamboo::EscrowSpec,
+        resolved_record: Vec<u8>,
+        eligibility: crate::storage::versioned::escrow_bamboo::EscrowEligibility,
+    ) -> Result<bool> {
+        let switch = self.versioned.as_ref().ok_or_else(|| {
+            LimboError::InternalError("record_speculative_escrow requires versioned storage".into())
+        })?;
+        switch.record_speculative_escrow(spec, resolved_record, eligibility)
     }
 
     pub(crate) fn sorted_fetches(&self) -> bool {
@@ -3312,11 +3427,41 @@ impl Connection {
         if self.get_tx_state() != TransactionState::None {
             return Ok(false);
         }
+        if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_speculative() {
+                return Ok(false);
+            }
+            switch.refresh_if_needed();
+            if switch.schema_gen_stale()
+                || switch.storage().schema_cookie() > self.schema.read().schema_version
+            {
+                self.maybe_reparse_schema()?;
+                return Ok(true);
+            }
+        }
         if self.db.shared_wal_coordination()?.is_none() {
             return Ok(false);
         }
         self.maybe_reparse_schema()?;
         Ok(true)
+    }
+
+    fn sync_versioned_schema_if_idle(self: &Arc<Connection>) -> Result<()> {
+        let Some(switch) = self.versioned.as_ref() else {
+            return Ok(());
+        };
+        if switch.is_speculative() || self.get_tx_state() != TransactionState::None {
+            return Ok(());
+        }
+        switch.refresh_if_needed();
+        if switch.schema_gen_stale() {
+            return self.maybe_reparse_schema();
+        }
+        self.maybe_update_schema();
+        if switch.storage().schema_cookie() > self.schema.read().schema_version {
+            self.maybe_reparse_schema()?;
+        }
+        Ok(())
     }
 
     #[amphora_engine_macros::trace_stack]
@@ -3327,6 +3472,7 @@ impl Connection {
         origin: StatementOrigin,
         prepare_options: &PrepareOptions,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
+        self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
 
         let syms = self.syms.read();
@@ -3359,6 +3505,7 @@ impl Connection {
                     };
                     cmd
                 };
+                self.sync_versioned_schema_if_idle()?;
                 self.maybe_update_schema();
                 let syms = self.syms.read();
                 let pager = self.pager.load().clone();
@@ -3594,32 +3741,52 @@ impl Connection {
         }
 
         if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_speculative() {
+                return Ok(());
+            }
             if switch.is_read_only_snap_pinned() {
                 let snap_cookie = switch.effective_schema_cookie();
-                if self.schema.read().schema_version == snap_cookie {
+                let gen_id = switch.db_gen();
+                let gen_stale = switch.schema_gen_stale();
+                if !gen_stale && self.schema.read().schema_version == snap_cookie {
                     return Ok(());
                 }
-                let matching_db_schema = {
-                    let db_schema = self.db.schema.lock();
-                    if db_schema.schema_version == snap_cookie {
-                        Some(db_schema.clone())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(adopted) = matching_db_schema {
+                if let Some(adopted) = self
+                    .db
+                    .schema_for_gen(gen_id)
+                    .filter(|s| s.schema_version == snap_cookie)
+                {
                     self.replace_main_schema(adopted);
                     self.bump_prepare_context_generation();
+                    switch.mark_schema_gen_synced_to(gen_id);
                     return Ok(());
                 }
                 self.set_tx_state(TransactionState::Read);
+                if gen_stale {
+                    switch.mark_schema_gen_synced_to(gen_id);
+                }
                 let reparse_result = self.reparse_schema();
+                if gen_stale && reparse_result.is_err() {
+                    switch.mark_schema_gen_stale();
+                }
                 let previous = self.transaction_state.swap(TransactionState::None);
                 reparse_result?;
                 if !matches!(previous, TransactionState::None | TransactionState::Read) {
                     return Err(LimboError::InternalError(format!(
                         "unexpected end transaction state during pinned snapshot reparse: {previous:?}"
                     )));
+                }
+                self.bump_prepare_context_generation();
+                switch.mark_schema_gen_synced_to(gen_id);
+                if gen_stale
+                    && switch.storage().storage_gen() == gen_id
+                    && snap_cookie == switch.storage().schema_cookie()
+                {
+                    self.db
+                        .replace_schema_for_gen(self.schema.read().clone(), gen_id);
+                    self.db
+                        .dialect()
+                        .load_next_oid(switch.header_metadata().pg_next_oid);
                 }
                 return Ok(());
             }
@@ -3661,8 +3828,31 @@ impl Connection {
             db_schema_version,
             on_disk_schema_version
         );
-        // if schema_versions matches - exit early
-        if db_schema_version == on_disk_schema_version {
+        let reparse_gen = self.versioned.as_ref().and_then(|switch| {
+            switch.refresh_if_needed();
+            switch.schema_gen_stale().then(|| switch.db_gen())
+        });
+        let force_gen_reparse = reparse_gen.is_some();
+        // If another connection already reparsed `sqlite_schema` for this exact generation and
+        // cookie, adopt that fresh schema directly without re-scanning tree 1.
+        if let Some(gen_id) = reparse_gen {
+            if gen_id > 0 {
+                if let Some(adopted) = self
+                    .db
+                    .schema_for_gen(gen_id)
+                    .filter(|s| s.schema_version == on_disk_schema_version)
+                {
+                    self.replace_main_schema(adopted);
+                    self.bump_prepare_context_generation();
+                    if let Some(switch) = self.versioned.as_ref() {
+                        switch.mark_schema_gen_synced_to(gen_id);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        // if schema_versions matches and storage generation did not advance - exit early
+        if !force_gen_reparse && db_schema_version == on_disk_schema_version {
             return Ok(());
         }
 
@@ -3674,7 +3864,20 @@ impl Connection {
         pager.begin_read_tx()?;
         self.set_tx_state(TransactionState::Read);
 
+        // Mark synced before running the internal `SELECT ... FROM sqlite_schema` reparse query so
+        // `CheckSchemaCookie` does not bounce the reparse itself with `SchemaUpdated`; restore
+        // stale if reparsing fails.
+        if let Some(gen_id) = reparse_gen {
+            if let Some(switch) = self.versioned.as_ref() {
+                switch.mark_schema_gen_synced_to(gen_id);
+            }
+        }
         let reparse_result = self.reparse_schema();
+        if force_gen_reparse && reparse_result.is_err() {
+            if let Some(switch) = self.versioned.as_ref() {
+                switch.mark_schema_gen_stale();
+            }
+        }
 
         let previous = self.transaction_state.swap(TransactionState::None);
         turso_assert!(
@@ -3696,7 +3899,23 @@ impl Connection {
         reparse_result?;
 
         let schema = self.schema.read().clone();
-        self.db.update_schema_if_newer(schema);
+        if let Some(gen_id) = reparse_gen {
+            self.db.replace_schema_for_gen(schema, gen_id);
+            if let Some(switch) = self.versioned.as_ref() {
+                self.db
+                    .dialect()
+                    .load_next_oid(switch.header_metadata().pg_next_oid);
+                switch.mark_schema_gen_synced_to(gen_id);
+            }
+        } else if let Some(switch) = self.versioned.as_ref() {
+            self.db
+                .dialect()
+                .load_next_oid(switch.header_metadata().pg_next_oid);
+            self.db
+                .update_schema_if_newer_for_gen(schema, switch.db_gen());
+        } else {
+            self.db.update_schema_if_newer(schema);
+        }
         Ok(())
     }
 
@@ -3769,7 +3988,7 @@ impl Connection {
         db: &Arc<crate::storage::versioned::durable::Database>,
     ) -> Option<Arc<crate::storage::versioned::switch::Switch>> {
         let main = self.versioned.as_ref()?;
-        if Arc::ptr_eq(main.db(), db) {
+        if Arc::ptr_eq(&main.db(), db) {
             return Some(main.clone());
         }
         if !self.has_non_main_pagers.load(Ordering::Acquire) {
@@ -3778,7 +3997,7 @@ impl Connection {
         let attached = self.versioned_attached.read();
         attached
             .values()
-            .find(|switch| Arc::ptr_eq(switch.db(), db))
+            .find(|switch| Arc::ptr_eq(&switch.db(), db))
             .cloned()
     }
 
@@ -3833,8 +4052,13 @@ impl Connection {
         if let Some(switch) = self.versioned.as_ref() {
             let cookie = switch.header_metadata().schema_cookie;
             let _ = self.with_schema_mut(|schema| schema.schema_version = cookie);
+            let gen_id = switch.db_gen();
+            switch.mark_schema_gen_synced_to(gen_id);
+            self.db
+                .replace_schema_for_gen(self.schema.read().clone(), gen_id);
+        } else {
+            self.db.replace_schema(self.schema.read().clone());
         }
-        self.db.replace_schema(self.schema.read().clone());
         Ok(())
     }
 
@@ -3898,12 +4122,42 @@ impl Connection {
             HashMap::default()
         };
         if !attached.is_empty() {
-            let catalog = self.attached_databases.read();
+            let attached_dbs: Vec<(usize, Arc<Database>, Arc<Pager>)> = {
+                let catalog = self.attached_databases.read();
+                attached
+                    .iter()
+                    .filter_map(|(db_id, _)| {
+                        catalog
+                            .index_to_data
+                            .get(db_id)
+                            .map(|entry| (*db_id, Arc::clone(&entry.db), Arc::clone(&entry.pager)))
+                    })
+                    .collect()
+            };
             for (db_id, attached_switch) in &attached {
-                let _schema_hold = attached_switch.storage().hold_schema();
+                let schema_hold = attached_switch.storage().hold_schema();
                 attached_guards.push(attached_switch.enter_read_only_snap(None)?);
-                if let Some(entry) = catalog.index_to_data.get(db_id) {
-                    pinned_schemas.insert(*db_id, entry.db.schema.lock().clone());
+                if let Some((_, attached_db, attached_pager)) =
+                    attached_dbs.iter().find(|(id, _, _)| id == db_id)
+                {
+                    let gen_id = attached_switch.db_gen();
+                    let snap_cookie = attached_switch.effective_schema_cookie();
+                    let cached = attached_db
+                        .schema_for_gen(gen_id)
+                        .filter(|s| s.schema_version == snap_cookie);
+                    drop(schema_hold);
+                    let schema = if let Some(s) = cached {
+                        attached_switch.mark_schema_gen_synced_to(gen_id);
+                        s
+                    } else {
+                        let s = attached_db.reparse_pinned_versioned_schema(
+                            attached_switch,
+                            Arc::clone(attached_pager),
+                        )?;
+                        attached_switch.mark_schema_gen_synced_to(gen_id);
+                        s
+                    };
+                    pinned_schemas.insert(*db_id, schema);
                 }
             }
         }
@@ -3962,6 +4216,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        self.sync_versioned_schema_if_idle()?;
         self.maybe_update_schema();
         let syms = self.syms.read();
         let pager = self.pager.load().clone();
@@ -4000,7 +4255,26 @@ impl Connection {
         pager.begin_read_tx()?;
         self.set_tx_state(TransactionState::Read);
 
+        let is_speculative = self
+            .versioned
+            .as_ref()
+            .is_some_and(|switch| switch.is_speculative());
+        let was_gen_stale = !is_speculative
+            && self
+                .versioned
+                .as_ref()
+                .is_some_and(|switch| switch.schema_gen_stale());
+        if was_gen_stale {
+            if let Some(switch) = self.versioned.as_ref() {
+                switch.mark_schema_gen_synced();
+            }
+        }
         let reparse_result = self.reparse_schema();
+        if was_gen_stale && reparse_result.is_err() {
+            if let Some(switch) = self.versioned.as_ref() {
+                switch.mark_schema_gen_stale();
+            }
+        }
 
         let previous = self.transaction_state.swap(TransactionState::None);
         turso_assert!(
@@ -4010,16 +4284,21 @@ impl Connection {
         if previous == TransactionState::Read {
             pager.end_read_tx();
             if let Some(switch) = self.versioned.as_ref() {
-                let _ = switch.finish(true);
+                let _ = switch.finish(!is_speculative);
             }
         }
         self.clear_internal_main_mvcc_tx(&pager);
 
         reparse_result?;
 
-        if publish {
+        if publish && !is_speculative {
             let schema = self.schema.read().clone();
-            self.db.update_schema_if_newer(schema);
+            if let Some(switch) = self.versioned.as_ref() {
+                self.db
+                    .update_schema_if_newer_for_gen(schema, switch.db_gen());
+            } else {
+                self.db.update_schema_if_newer(schema);
+            }
         }
         Ok(())
     }
@@ -4349,20 +4628,23 @@ impl Connection {
                         .run_with_row_callback_nonblock(|row| constraint_state_row(row, columns)));
                     let columns = std::mem::take(columns);
                     inner.fresh.set_dropped_columns(&columns)?;
-                    inner.phase = ReparsePhase::RefreshStats {
-                        stats: Default::default(),
-                    };
+                    inner.phase = self.refresh_stats_phase(&inner.fresh)?;
                 }
                 ReparsePhase::RefreshStats { stats } => {
                     // Best-effort load stats if sqlite_stat1 is present.
                     crate::return_if_io!(crate::stats::refresh_analyze_stats_nonblock(self, stats));
+                    let loaded_stats = self.schema.read().analyze_stats.clone();
 
-                    // Finalize: install the rebuilt schema. Take ownership so the
-                    // guard drops and `state` is reusable.
+                    // Finalize: install the rebuilt schema with refreshed ANALYZE stats. Take
+                    // ownership so the guard drops and `state` is reusable.
                     let ReparseSchemaState::Building(inner) = std::mem::take(state) else {
-                        unreachable!("state is Building");
+                        return Err(LimboError::InternalError(
+                            "reparse_schema finalized from non-Building state".into(),
+                        )
+                        .into());
                     };
-                    let fresh = inner.fresh;
+                    let mut fresh = inner.fresh;
+                    fresh.analyze_stats = loaded_stats;
                     tracing::debug!(
                         "reparse_schema: schema_version={}, tables={:?}",
                         fresh.schema_version,
@@ -4454,9 +4736,7 @@ impl Connection {
             .tables
             .contains_key(crate::schema::DROPPED_COLUMNS_TABLE)
         {
-            return Ok(ReparsePhase::RefreshStats {
-                stats: Default::default(),
-            });
+            return self.refresh_stats_phase(fresh);
         }
         self.with_schema_mut(|schema| {
             *schema = fresh.try_clone()?;
@@ -4469,6 +4749,18 @@ impl Connection {
         Ok(ReparsePhase::LoadDroppedColumns {
             stmt: Box::new(stmt),
             columns: Vec::new(),
+        })
+    }
+
+    fn refresh_stats_phase(&self, fresh: &Schema) -> Result<ReparsePhase> {
+        if fresh.tables.contains_key(crate::stats::STATS_TABLE) {
+            self.with_schema_mut(|schema| {
+                *schema = fresh.try_clone()?;
+                Ok::<_, crate::alloc::TryReserveError>(())
+            })??;
+        }
+        Ok(ReparsePhase::RefreshStats {
+            stats: Default::default(),
         })
     }
 
@@ -5704,6 +5996,13 @@ impl Connection {
         if self.schema_reparse_in_progress() {
             return;
         }
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|switch| switch.is_speculative())
+        {
+            return;
+        }
         // Inside a transaction the schema cannot change under the
         // connection, so there is nothing to adopt. This runs on every step
         // of every statement in MVCC mode, and the check below takes the
@@ -5832,14 +6131,21 @@ impl Connection {
 
     pub(crate) fn refresh_schema_from_shared_for_reprepare(&self) {
         if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_speculative() {
+                return;
+            }
             if switch.is_read_only_snap_pinned() {
                 let snap_cookie = switch.effective_schema_cookie();
-                let schema = self.db.schema.lock().clone();
-                if schema.schema_version == snap_cookie
-                    && self.schema.read().schema_version != snap_cookie
-                {
-                    self.replace_main_schema(schema);
-                    self.bump_prepare_context_generation();
+                let gen_id = switch.db_gen();
+                let gen_stale = switch.schema_gen_stale();
+                if let Some(schema) = self.db.schema_for_gen(gen_id) {
+                    if schema.schema_version == snap_cookie
+                        && (gen_stale || self.schema.read().schema_version != snap_cookie)
+                    {
+                        switch.mark_schema_gen_synced_to(gen_id);
+                        self.replace_main_schema(schema);
+                        self.bump_prepare_context_generation();
+                    }
                 }
                 return;
             }
@@ -6345,6 +6651,15 @@ impl Connection {
     /// Publish the connection's current schema snapshot to the shared database
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
+        if let Some(switch) = self.versioned.as_ref() {
+            if switch.is_speculative() {
+                return;
+            }
+            let schema = self.schema.read().clone();
+            self.db
+                .update_schema_if_newer_for_gen(schema, switch.db_gen());
+            return;
+        }
         let schema = self.schema.read().clone();
         self.db.update_schema_if_newer(schema);
     }
@@ -6961,8 +7276,12 @@ impl Connection {
         &self,
     ) -> Option<(crate::skipping::WalPos, crate::skipping::WalPos)> {
         if let Some(switch) = self.versioned_for(MAIN_DB_ID) {
-            let (start, newest) = switch.skipping_positions();
-            return Some(((0, start), (0, newest)));
+            if switch.is_speculative() {
+                return None;
+            }
+            let (gen_id, start, newest) = switch.skipping_positions();
+            let gen_tag = u32::try_from(gen_id & 0xffff_ffff).unwrap_or(0);
+            return Some(((gen_tag, start), (gen_tag, newest)));
         }
         let pager = self.get_pager();
         let wal = pager.wal.as_ref()?;
@@ -9598,6 +9917,26 @@ impl Connection {
         // here is logged, and the storage refuses the ended transaction's cursors their writes.
         if let Err(e) = self.each_versioned(|switch| switch.finish(true)) {
             tracing::error!("versioned storage: rolling back the transaction: {e}");
+        }
+        self.rollback_attached_wal_txns();
+        self.index_methods_on_transaction_rolled_back();
+        self.set_tx_state(TransactionState::None);
+        self.clear_tx_poison();
+    }
+
+    /// Ends an implicit autocommit transaction before a `SchemaUpdated` / adaptive-handoff
+    /// reprepare while speculative capture is active, without rewinding prior speculative
+    /// statements back to `root_savepoint`.
+    pub(crate) fn end_autocommit_txn_state_preserving_speculative(&self, pager: &Arc<Pager>) {
+        {
+            let _mutation_guard = self.begin_schema_mutation();
+            // Do not call `pager.rollback_tx(self)` here: it invokes `switch.finish(true)` and
+            // would rewind prior speculative statements back to `root_savepoint`.
+            pager.end_read_tx();
+            self.auto_commit.store(true, Ordering::SeqCst);
+        }
+        if let Err(e) = self.each_versioned(|switch| switch.finish(!switch.is_speculative())) {
+            tracing::error!("versioned storage: ending speculative autocommit read state: {e}");
         }
         self.rollback_attached_wal_txns();
         self.index_methods_on_transaction_rolled_back();

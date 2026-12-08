@@ -850,6 +850,9 @@ pub struct Database<
     pub(crate) skipping: crate::skipping::SkipRegistry,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// Storage generation ID that [`Self::schema`] was last populated from (`0` before the first
+    /// `install_snapshot` reload; incremented monotonically via [`Self::replace_schema_for_gen`]).
+    pub(crate) schema_gen: AtomicU64,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -1126,6 +1129,7 @@ impl Database {
                 s.generated_columns_enabled = opts.enable_generated_columns;
                 s
             }))),
+            schema_gen: AtomicU64::new(0),
             _shared_page_cache: shared_page_cache,
             learned_costs,
             row_changes: Arc::new(crate::row_changes::RowChanges::new()),
@@ -3125,7 +3129,12 @@ impl Database {
         )?;
         // Amphora (G7 step 2): the database was opened on the pager's schema; the storage made
         // now holds its own (`sqlite_schema` as its tree 1), which the database takes.
-        if made {
+        if made
+            || conn.versioned.as_ref().is_some_and(|switch| {
+                switch.schema_gen_stale()
+                    || switch.storage().schema_cookie() > conn.schema.read().schema_version
+            })
+        {
             conn.load_versioned_schema()?;
         }
         Ok(conn)
@@ -3147,7 +3156,12 @@ impl Database {
             Some(context),
             StatsRefresh::Blocking,
         )?;
-        if made {
+        if made
+            || conn.versioned.as_ref().is_some_and(|switch| {
+                switch.schema_gen_stale()
+                    || switch.storage().schema_cookie() > conn.schema.read().schema_version
+            })
+        {
             conn.load_versioned_schema()?;
         }
         Ok(conn)
@@ -3199,7 +3213,12 @@ impl Database {
                     None,
                     StatsRefresh::Deferred,
                 )?;
-                if made {
+                if made
+                    || conn.versioned.as_ref().is_some_and(|switch| {
+                        switch.schema_gen_stale()
+                            || switch.storage().schema_cookie() > conn.schema.read().schema_version
+                    })
+                {
                     conn.load_versioned_schema()?;
                 }
                 state.conn = Some(conn.clone());
@@ -3263,6 +3282,7 @@ impl Database {
             encryption_key,
             default_cache_size,
             context,
+            None,
         )?;
         if stats == StatsRefresh::Blocking {
             refresh_analyze_stats(&conn);
@@ -3286,9 +3306,46 @@ impl Database {
             encryption_key,
             default_cache_size,
             None,
+            None,
         )?;
         refresh_analyze_stats(&conn);
         Ok(conn)
+    }
+
+    /// Reparses `sqlite_schema` directly against `switch`'s already-pinned wait-free read-only
+    /// `(Generation, Snapshot)` with zero `publish_gate.write()` locks, zero
+    /// `StatsRefresh::Blocking`, and without re-initializing the pager (preserving any
+    /// encryption/page_codec already configured on `pager`).
+    pub(crate) fn reparse_pinned_versioned_schema(
+        self: &Arc<Database>,
+        switch: &crate::storage::versioned::switch::Switch,
+        pager: Arc<Pager>,
+    ) -> Result<Arc<Schema>> {
+        let Some((gen, snap)) = switch.pinned_read_only_gen_snap() else {
+            return Err(LimboError::InternalError(
+                "versioned storage: reparse_pinned_versioned_schema requires a pinned read-only snapshot"
+                    .into(),
+            ));
+        };
+        let borrowed_switch = Arc::new(
+            crate::storage::versioned::switch::Switch::new_borrowed_read_only_snap(
+                Arc::clone(switch.storage()),
+                gen,
+                snap,
+            ),
+        );
+        let default_cache_size = borrowed_switch.header_metadata().default_page_cache_size;
+        let refresh_conn = self.new_connection(
+            false,
+            pager,
+            None,
+            default_cache_size,
+            None,
+            Some(borrowed_switch),
+        )?;
+        refresh_conn.maybe_reparse_schema()?;
+        let schema = refresh_conn.schema.read().clone();
+        Ok(schema)
     }
 
     /// Build the `Connection` object. Does not touch the database: the
@@ -3300,19 +3357,34 @@ impl Database {
         encryption_key: Option<EncryptionKey>,
         default_cache_size: i32,
         context: Option<Arc<dyn Any + Send + Sync>>,
+        versioned_override: Option<Arc<crate::storage::versioned::switch::Switch>>,
     ) -> Result<Arc<Connection>> {
         let encryption_cipher = self.encryption_cipher_mode.get();
-        let versioned = self
-            // The switch in the environment opens a storage the database already has (one to
-            // recover) as soon as the database opens; a fresh one is made by the first
-            // connection asked for through `connect`, which carries its memory source
-            // (`ConnectOpts::with_memory`; G7 step 2, `AC-NS.2.1`). Once made, every
-            // connection is on it.
-            .versioned_storage(
-                crate::storage::versioned::switch::asked() && self.versioned_found(),
-                None,
-            )?
-            .map(|s| Arc::new(crate::storage::versioned::switch::Switch::new(s)));
+        let (initial_schema, db_schema_gen) = {
+            let guard = self.schema.lock();
+            (guard.clone(), self.schema_gen.load(Ordering::Acquire))
+        };
+        let versioned = match versioned_override {
+            Some(switch) => Some(switch),
+            None => self
+                // The switch in the environment opens a storage the database already has (one to
+                // recover) as soon as the database opens; a fresh one is made by the first
+                // connection asked for through `connect`, which carries its memory source
+                // (`ConnectOpts::with_memory`; G7 step 2, `AC-NS.2.1`). Once made, every
+                // connection is on it.
+                .versioned_storage(
+                    crate::storage::versioned::switch::asked() && self.versioned_found(),
+                    None,
+                )?
+                .map(|s| {
+                    Arc::new(
+                        crate::storage::versioned::switch::Switch::new_with_schema_gen(
+                            s,
+                            db_schema_gen,
+                        ),
+                    )
+                }),
+        };
         let conn = Arc::new(Connection {
             cost_runs: Default::default(),
             versioned,
@@ -3321,7 +3393,8 @@ impl Database {
             db: self.clone(),
             context,
             pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
+            schema: RwLock::new(initial_schema),
+            speculative_base_schema: crate::sync::Mutex::new(None),
             database_schemas: RwLock::new(HashMap::default()),
             pinned_attached_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
@@ -3576,6 +3649,10 @@ impl Database {
                     Some(storage) => storage,
                     None => make()?,
                 });
+            }
+            if let Some(storage) = slot.as_ref() {
+                self.skipping
+                    .bind_versioned(storage.skipping_epoch_handle());
             }
             self.has_versioned.store(true, Ordering::Release);
         }
@@ -4877,6 +4954,39 @@ impl Database {
         *self.schema.lock() = schema;
     }
 
+    /// Publishes `schema` loaded from storage generation `gen_id`, atomically updating
+    /// [`Self::schema_gen`] under the schema lock. A strictly newer generation replaces the shared
+    /// schema unconditionally (even if its `schema_version` cookie is equal or lower); within the
+    /// same generation only equal-or-newer `schema_version` is accepted so in-generation DDL is
+    /// never regressed.
+    pub(crate) fn replace_schema_for_gen(&self, schema: Arc<Schema>, gen_id: u64) {
+        let mut current = self.schema.lock();
+        let cur_gen = self.schema_gen.load(Ordering::Acquire);
+        if gen_id > cur_gen
+            || (gen_id == cur_gen && schema.schema_version >= current.schema_version)
+        {
+            *current = schema;
+            self.schema_gen.store(gen_id, Ordering::Release);
+        }
+    }
+
+    /// Returns the shared schema if it was already populated for storage generation `gen_id`.
+    pub(crate) fn schema_for_gen(&self, gen_id: u64) -> Option<Arc<Schema>> {
+        let current = self.schema.lock();
+        if self.schema_gen.load(Ordering::Acquire) == gen_id {
+            Some(current.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Whether the shared schema currently published on this database matches storage generation
+    /// `gen_id`.
+    #[inline]
+    pub(crate) fn schema_gen_matches(&self, gen_id: u64) -> bool {
+        self.schema_gen.load(Ordering::Acquire) == gen_id
+    }
+
     /// Register an `InternalVirtualTable` into this database's catalog. The
     /// table is visible to connections opened after this call and is queryable
     /// like any other table.
@@ -4926,6 +5036,20 @@ impl Database {
                 schema.schema_version,
                 another.schema_version
             );
+        }
+    }
+
+    /// Publishes `another` to the shared database schema iff it belongs to a strictly newer
+    /// storage generation than [`Self::schema_gen`], or the same generation with a strictly newer
+    /// `schema_version`. Stale pre-swap generation commits are ignored.
+    pub(crate) fn update_schema_if_newer_for_gen(&self, another: Arc<Schema>, gen_id: u64) {
+        let mut current = self.schema.lock();
+        let cur_gen = self.schema_gen.load(Ordering::Acquire);
+        if gen_id > cur_gen
+            || (gen_id == cur_gen && another.schema_version > current.schema_version)
+        {
+            *current = another;
+            self.schema_gen.store(gen_id, Ordering::Release);
         }
     }
 

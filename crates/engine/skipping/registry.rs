@@ -54,8 +54,10 @@
 //! to feed before its row changed looks again after ([`SkipRegistry::installs`]).
 
 use super::{Candidates, CrackerColumn, RowWrite, SkipError, SkipMethod, Skipping};
+use crate::storage::versioned::switch::VersionedSkipEpoch;
 use crate::sync::atomic::{AtomicU64, Ordering};
-use crate::sync::Mutex;
+use crate::sync::{Arc, Mutex};
+use std::sync::OnceLock;
 
 /// A WAL position: `(checkpoint_seq, max_frame)`, as the pager reports a connection's snapshot
 /// and the newest commit.
@@ -185,6 +187,9 @@ struct Entry {
     skipping: Skipping,
     pending: Option<Pending>,
     stale: bool,
+    /// Active `(gen_id, epoch)` when this summary was installed on versioned storage; `None` on
+    /// WAL storage (where checkpoints legitimately advance `WalPos.0`).
+    versioned_stamp: Option<(u64, u64)>,
     counts: SkipCounts,
     building: Option<Building>,
     /// Lane skip-9 (T-SKU.11): how the summary's dropped method is built again.
@@ -275,6 +280,9 @@ pub struct SkipRegistry {
     /// How many summaries were installed, moved under the entries' lock (G7 step 2,
     /// `AC-NS.2.1`): a write that found none to feed reads it before and after its row changes.
     installs: AtomicU64,
+    /// Bound once when the database opens versioned storage; tracks generation swaps and
+    /// `apply_resolved` batches.
+    versioned: OnceLock<Arc<VersionedSkipEpoch>>,
 }
 
 impl Default for SkipRegistry {
@@ -288,6 +296,7 @@ impl Default for SkipRegistry {
             refused_own: AtomicU64::new(0),
             refused_deadline: AtomicU64::new(0),
             installs: AtomicU64::new(0),
+            versioned: OnceLock::new(),
         }
     }
 }
@@ -302,6 +311,28 @@ impl std::fmt::Debug for SkipRegistry {
 }
 
 impl SkipRegistry {
+    /// Binds this registry to a versioned storage's generation/mutation epoch so snapshot swaps
+    /// and `apply_resolved` batches invalidate summaries lock-free.
+    pub(crate) fn bind_versioned(&self, epoch: Arc<VersionedSkipEpoch>) {
+        let _ = self.versioned.set(epoch);
+    }
+
+    #[inline]
+    fn current_versioned_stamp(&self) -> Option<(u64, u64)> {
+        self.versioned.get().map(|v| v.snapshot())
+    }
+
+    #[inline]
+    fn entry_versioned_stale(&self, entry: &Entry) -> bool {
+        let Some(v) = self.versioned.get() else {
+            return false;
+        };
+        match entry.versioned_stamp {
+            Some(stamp) => v.snapshot() != stamp,
+            None => true,
+        }
+    }
+
     /// How builds on the versioned storage meet open writers.
     pub fn policy(&self) -> BuildPolicy {
         *self.policy.lock()
@@ -400,15 +431,20 @@ impl SkipRegistry {
             return None;
         }
         self.installs.fetch_add(1, Ordering::SeqCst);
+        let stamp_before = self.current_versioned_stamp();
         let why = missed();
+        let stamp_after = self.current_versioned_stamp();
+        let epoch_moved = stamp_before != stamp_after;
+        let is_stale = why.is_some() || epoch_moved;
         entries.push(Entry {
             root_page,
             column,
             skipping,
             pending: None,
-            stale: why.is_some(),
+            stale: is_stale,
+            versioned_stamp: stamp_after,
             counts: SkipCounts {
-                built_stale: u64::from(why.is_some()),
+                built_stale: u64::from(is_stale),
                 ..SkipCounts::default()
             },
             building: None,
@@ -521,11 +557,24 @@ impl SkipRegistry {
         else {
             return;
         };
+        if self.entry_versioned_stale(entry) {
+            entry.stale = true;
+            return;
+        }
         let Some((committed, told)) = base().filter(|_| column.is_none_or(|c| c == entry.column))
         else {
             entry.stale = true;
             return;
         };
+        if let Some((entry_gen, _)) = entry.versioned_stamp {
+            let expected_tag = u32::try_from(entry_gen & 0xffff_ffff).unwrap_or(0);
+            if committed.0 != expected_tag {
+                // Reject writes from a mismatched generation: if the entry is stale, mark it;
+                // never mix cross-generation rows into a summary.
+                entry.stale = true;
+                return;
+            }
+        }
         if entry
             .pending
             .as_ref()
@@ -646,9 +695,19 @@ impl SkipRegistry {
             return Err(SkipRefusal::Off);
         }
         let (reader_pos, committed) = positions().ok_or(SkipRefusal::Off)?;
+        if self.entry_versioned_stale(entry) {
+            entry.stale = true;
+        }
         if entry.stale {
             entry.counts.refused_stale = entry.counts.refused_stale.saturating_add(1);
             return Err(SkipRefusal::Stale);
+        }
+        if let Some((entry_gen, _)) = entry.versioned_stamp {
+            let expected_tag = u32::try_from(entry_gen & 0xffff_ffff).unwrap_or(0);
+            if reader_pos.0 != expected_tag || committed.0 != expected_tag {
+                entry.counts.refused_older = entry.counts.refused_older.saturating_add(1);
+                return Err(SkipRefusal::OlderSnapshot);
+            }
         }
         let own_write = match &entry.pending {
             Some(p) if p.writer == reader => true,
@@ -777,6 +836,9 @@ impl SkipRegistry {
         else {
             return Err(BuildEnd::OlderSnapshot);
         };
+        if self.entry_versioned_stale(entry) {
+            entry.stale = true;
+        }
         if entry.stale
             || !entry
                 .building
@@ -784,6 +846,12 @@ impl SkipRegistry {
                 .is_some_and(|building| building.ticket == claim.ticket && !building.invalidated)
         {
             return Err(BuildEnd::OlderSnapshot);
+        }
+        if let Some((entry_gen, _)) = entry.versioned_stamp {
+            let expected_tag = u32::try_from(entry_gen & 0xffff_ffff).unwrap_or(0);
+            if builder_pos.0 != expected_tag || committed.0 != expected_tag {
+                return Err(BuildEnd::OlderSnapshot);
+            }
         }
         match &entry.pending {
             Some(p) if p.writer == builder => {}

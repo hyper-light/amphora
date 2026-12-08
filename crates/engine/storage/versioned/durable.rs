@@ -1276,6 +1276,9 @@ struct DurableFlusher {
     flush_us: AtomicU64,
     commits_flushed: AtomicU64,
     has_error: AtomicBool,
+    /// Set `true` once a newer storage generation supersedes this `Database` (`install_snapshot`),
+    /// immediately unblocking all waiting async/blocking durability callers.
+    superseded: AtomicBool,
     error: parking_lot::Mutex<Option<LimboError>>,
     sleeping: AtomicBool,
     sync_waiters: AtomicUsize,
@@ -1312,6 +1315,7 @@ impl DurableFlusher {
             flush_us: AtomicU64::new(0),
             commits_flushed: AtomicU64::new(0),
             has_error: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
             sleeping: AtomicBool::new(false),
             sync_waiters: AtomicUsize::new(0),
@@ -1447,7 +1451,7 @@ impl DurableFlusher {
     /// leaves it registered: a return of `Ok(true)` or `Err` takes back what this call added,
     /// so a caller that does not wait never pins a clone of its waker.
     fn register_waker(&self, db: &Database, ts: Ts, waker: &Waker) -> Result<bool> {
-        if db.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || db.v.clock.durable_published() >= ts {
             return Ok(true);
         }
         self.current_error(&db.redo)?;
@@ -1484,11 +1488,12 @@ impl DurableFlusher {
         // Dekker re-check, after the registration is visible: a flush that published `ts` before
         // it is seen here; one after it finds the entry. Under the shard lock, so taking the
         // entry back races no flusher drain.
-        let settled = if db.v.clock.durable_published() >= ts {
-            Ok(true)
-        } else {
-            self.current_error(&db.redo).map(|()| false)
-        };
+        let settled =
+            if self.superseded.load(Ordering::SeqCst) || db.v.clock.durable_published() >= ts {
+                Ok(true)
+            } else {
+                self.current_error(&db.redo).map(|()| false)
+            };
         if matches!(settled, Ok(false)) {
             drop(list);
             self.kick_if_sleeping();
@@ -1523,7 +1528,7 @@ impl DurableFlusher {
     }
 
     fn wait_blocking(&self, db: &Database, ts: Ts) -> Result<()> {
-        if db.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || db.v.clock.durable_published() >= ts {
             return Ok(());
         }
         self.current_error(&db.redo)?;
@@ -1541,7 +1546,7 @@ impl DurableFlusher {
         self.kick_if_sleeping();
         let mut work = self.work.lock();
         loop {
-            if db.v.clock.durable_published() >= ts {
+            if self.superseded.load(Ordering::SeqCst) || db.v.clock.durable_published() >= ts {
                 return Ok(());
             }
             self.current_error(&db.redo)?;
@@ -1573,6 +1578,7 @@ impl DurableFlusher {
     }
 
     fn run_loop(&self, weak_db: &Weak<Database>) {
+        let mut woke_from_sleep = false;
         loop {
             #[cfg(test)]
             self.park_while_held();
@@ -1581,13 +1587,15 @@ impl DurableFlusher {
             };
             let errored = self.has_error.load(Ordering::Acquire);
             if !errored && self.owes_flush(&db) {
-                // On a speculative non-waiter kick (e.g. pipelined deferred writes before their
-                // ack window fills), yield one scheduler quantum so an active writer publishing
-                // its next commit can coalesce into this flush without pinning the pipeline to
-                // 1 commit/flush. Bounded to a single yield (zero sleeps, zero retry count, zero
-                // WorkerTable scan on the flusher hot path, and bypassed whenever a waiter exists).
-                if !self.has_waiters() {
+                // On a cold idle-to-active speculative kick with no waiters yet, yield one
+                // scheduler quantum so the publishing writer can coalesce its next commit; never
+                // yield on back-to-back flush rounds so continuous multi-thread streams keep full
+                // flush throughput and low tail latency.
+                if woke_from_sleep && !self.has_waiters() {
+                    woke_from_sleep = false;
                     std::thread::yield_now();
+                } else {
+                    woke_from_sleep = false;
                 }
                 let target = db.v.clock.published();
                 let t0 = Instant::now();
@@ -1617,10 +1625,10 @@ impl DurableFlusher {
             if let Some(hook) = self.after_idle_wake.lock().take() {
                 hook();
             }
-            let should_stop = {
+            let (should_stop, slept) = {
                 let mut work = self.work.lock();
                 if work.stop {
-                    true
+                    (true, false)
                 } else {
                     self.sleeping.store(true, Ordering::SeqCst);
                     atomic::fence(Ordering::SeqCst);
@@ -1633,21 +1641,22 @@ impl DurableFlusher {
                     let more_work = unwoken || (!now_errored && self.owes_flush(&db));
                     if more_work {
                         self.sleeping.store(false, Ordering::Release);
-                        false
+                        (false, false)
                     } else if let Some(last) = Arc::into_inner(db) {
                         // The last handle: the database's teardown stops this flusher, which
                         // takes `work`, so it runs once `work` is let go, and the loop ends.
                         self.sleeping.store(false, Ordering::Release);
                         drop(work);
                         drop(last);
-                        true
+                        (true, false)
                     } else {
                         self.work_cv.wait(&mut work);
                         self.sleeping.store(false, Ordering::Release);
-                        work.stop
+                        (work.stop, true)
                     }
                 }
             };
+            woke_from_sleep = slept;
             if should_stop {
                 break;
             }
@@ -1966,6 +1975,20 @@ impl HeaderAuthority {
     }
 }
 
+/// Deferred Windows-safe directory removal executed strictly AFTER `Database`'s `disk`, `v`, and
+/// `redo` fields have dropped and closed every OS file handle on `gen-<old>/` (`CLAUDE.md §12`).
+pub(crate) struct RetiredGenCleanup {
+    root_disk: Arc<dyn Disk>,
+    dir_name: String,
+}
+
+impl Drop for RetiredGenCleanup {
+    fn drop(&mut self) {
+        let _ = self.root_disk.remove_dir_all(&self.dir_name);
+        let _ = self.root_disk.sync_dir();
+    }
+}
+
 pub struct Database {
     disk: Arc<dyn Disk>,
     pub v: Versioned,
@@ -2029,6 +2052,9 @@ pub struct Database {
     bg_checkpoint: OnceLock<BgCheckpointer>,
     /// Lazily-started built-in event-driven group-commit `F_FULLFSYNC` flusher.
     durable_flusher: OnceLock<Arc<DurableFlusher>>,
+    /// Set `true` when [`super::switch::Storage::install_snapshot`] supersedes this generation,
+    /// closing any race with lazy [`DurableFlusher`] startup.
+    superseded: AtomicBool,
     /// Number of active passive [`DurableAdvanceSubscription`] handles (zero fast-path skip).
     advance_subscribers_count: AtomicUsize,
     /// Passive notification hub for [`DurableAdvanceSubscription`].
@@ -2036,6 +2062,22 @@ pub struct Database {
     /// Serializes parallel `Op::EpochSeal` flush/emission order across concurrent sync callers so
     /// lane 0 always receives strictly ascending seal timestamps (`T-T1.3.1`).
     seal_flush_lock: Mutex<()>,
+    /// Deferred generation directory cleanup armed when superseded by `Storage::install_snapshot`.
+    /// MUST remain the LAST field of `Database`: Rust drops fields in declaration order, so `disk`,
+    /// `v`, `redo`, `bg_checkpoint`, and `durable_flusher` close every OS file handle before
+    /// `RetiredGenCleanup::drop` executes `remove_dir_all` (prevents Windows
+    /// `ERROR_SHARING_VIOLATION` even when a recycled `VersionedCursor` keeps `Arc<Database>`).
+    retired_cleanup: Mutex<Option<RetiredGenCleanup>>,
+}
+
+impl Database {
+    /// Arms deferred removal of `dir_name` under `root_disk` when the final `Arc<Database>` drops.
+    pub(crate) fn arm_retire_unlink(&self, root_disk: Arc<dyn Disk>, dir_name: String) {
+        *self.retired_cleanup.lock() = Some(RetiredGenCleanup {
+            root_disk,
+            dir_name,
+        });
+    }
 }
 
 impl Drop for Database {
@@ -2118,7 +2160,7 @@ fn bytes_order() -> Comparator {
 
 /// Explicit post-publish durability and amortized GC mode for a versioned commit (`no-implicit-states`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CommitDurability {
+pub enum CommitDurability {
     /// Flush redo inline before returning and run synchronous amortized GC.
     SyncInline,
     /// Caller awaits built-in [`DurableFlusher`] (`wait_durable` or `register_durable_waker`)
@@ -2888,9 +2930,11 @@ impl Database {
             settled_ts: AtomicU64::new(stamp.ts),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(replay.newest)),
             seal_flush_lock: Mutex::new(()),
+            retired_cleanup: Mutex::new(None),
         })
     }
 
@@ -3118,9 +3162,11 @@ impl Database {
             settled_ts: AtomicU64::new(0),
             bg_checkpoint: OnceLock::new(),
             durable_flusher: OnceLock::new(),
+            superseded: AtomicBool::new(false),
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(0)),
             seal_flush_lock: Mutex::new(()),
+            retired_cleanup: Mutex::new(None),
         })
     }
 
@@ -3174,9 +3220,9 @@ impl Database {
         }
         let ready = self.v.ready_drop(tree)?;
         self.log_alone(d, Op::Dropped { tree }, |at| ready.mark(at))?;
-        self.orders.lock().remove(&tree);
         // The drop is durable: a dropped slot left unretired here is retired by the next
-        // collection or drop, which retry it.
+        // collection or drop, which retry it. Retain comparator bytes in `self.orders` until
+        // physical tree retirement so any active pinned snapshot still exports the exact order.
         if let Err(error) = self.v.dropped(tree) {
             tracing::warn!(
                 target: "amphora.versioned",
@@ -3186,6 +3232,7 @@ impl Database {
                 "a durable drop's slot was left for the next collection to retire"
             );
         }
+        self.orders.lock().retain(|&t, _| !self.v.tree_retired(t));
         Ok(())
     }
 
@@ -4441,21 +4488,8 @@ impl Database {
             .map(|(ts, _, _)| ts)
     }
 
-    /// [`Database::commit_with`], routing the commit's lane inside `Clock::publish` directly from
-    /// its consecutive timestamp (`own_lane = ts % routing_lanes`, `docs/design/engine.md §16.2`).
-    pub fn commit_with_routed(
-        &self,
-        txn: Txn,
-        d: &mut Descender,
-        durable: bool,
-        with: impl FnOnce() -> Result<()>,
-    ) -> Result<(Ts, LaneId)> {
-        self.commit_inner_opt(txn, d, None, durable, false, Some(with))
-            .map(|(ts, lane, _)| (ts, lane))
-    }
-
-    /// [`Database::commit_with_routed`], additionally returning the warmed [`TxnScratch`] bundle
-    /// for connection-level reuse across transactions.
+    /// Commits `txn` with automatic lane routing and pre-publish hook `with`, returning the warmed
+    /// [`TxnScratch`] bundle for connection-level reuse across transactions.
     pub fn commit_with_routed_returning_scratch(
         &self,
         txn: Txn,
@@ -5036,16 +5070,20 @@ impl Database {
                             ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
                         }
                         let mut orders = self.orders.lock();
+                        let mut any_dropped = false;
                         for ddl in &pending_ddl {
                             match ddl {
                                 PendingDdl::Ordered { tree, order } => {
                                     orders.insert(*tree, order.clone());
                                 }
-                                PendingDdl::Dropped { tree } => {
-                                    orders.remove(tree);
+                                PendingDdl::Dropped { .. } => {
+                                    any_dropped = true;
                                 }
                                 PendingDdl::Made { .. } => {}
                             }
+                        }
+                        if any_dropped {
+                            orders.retain(|&t, _| !self.v.tree_retired(t));
                         }
                     }
                     if let (Some((effective, updated_content_mask)), Some(hdr_guard)) =
@@ -5213,19 +5251,29 @@ impl Database {
     /// waking the built-in group-commit flusher if idle. Returns `Ok(true)` if `ts` is ALREADY
     /// durable, `Ok(false)` if registered and pending `F_FULLFSYNC`, or `Err` on flush failure.
     pub fn register_durable_waker(self: &Arc<Self>, ts: Ts, waker: &Waker) -> Result<bool> {
-        if self.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || self.v.clock.durable_published() >= ts {
             return Ok(true);
         }
-        self.durable_flusher().register_waker(self, ts, waker)
+        let flusher = self.durable_flusher();
+        if self.superseded.load(Ordering::SeqCst) {
+            flusher.superseded.store(true, Ordering::SeqCst);
+            return Ok(true);
+        }
+        flusher.register_waker(self, ts, waker)
     }
 
     /// Blocks cleanly (zero spin-loop) until the built-in group-commit flusher has made every
     /// commit through `ts` durable via `F_FULLFSYNC`, propagating any flush error.
     pub fn wait_durable(self: &Arc<Self>, ts: Ts) -> Result<()> {
-        if self.v.clock.durable_published() >= ts {
+        if self.superseded.load(Ordering::Acquire) || self.v.clock.durable_published() >= ts {
             return Ok(());
         }
-        self.durable_flusher().wait_blocking(self, ts)
+        let flusher = self.durable_flusher();
+        if self.superseded.load(Ordering::SeqCst) {
+            flusher.superseded.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        flusher.wait_blocking(self, ts)
     }
 
     /// Lazily starts (if not yet started) the built-in event-driven group-commit `F_FULLFSYNC`
@@ -5794,6 +5842,22 @@ impl Database {
         Ok(scratch)
     }
 
+    /// [`Database::abort`] suppressing the local redo `advance_pg_next_oid` write so replicated
+    /// callers (`S2b`) can replicate the monotonic OID ceiling to Raft quorum before reporting the
+    /// abort error. Returns the transaction's spent `pg_next_oid` high-water mark (`0` if none).
+    pub fn abort_suppressing_oid_redo(
+        &self,
+        txn: Txn,
+        d: &mut Descender,
+    ) -> Result<(u32, Option<TxnScratch>)> {
+        let oid_hw = txn.pg_next_oid_high_water();
+        let scratch = {
+            let _changing = self.gate.read();
+            self.v.abort_returning_scratch(txn, d)?
+        };
+        Ok((oid_hw, scratch))
+    }
+
     /// The redo log's flushes so far and the records they carried.
     pub fn log_counters(&self) -> redo::Counters {
         self.redo.counters()
@@ -6027,6 +6091,388 @@ impl Database {
         Ok(ts)
     }
 
+    /// Applies a quorum-committed batch of resolved [`Op`]s (including DDL `Made`/`Dropped`/
+    /// `Ordered`, `tree=1`, `tree=2` overflow chunks, user/index `Put`/`Remove`, `Header`, and
+    /// registration-independent `EscrowAdd`) in one atomic transaction.
+    ///
+    /// Pre-existing local [`EscrowSlot`]s on any touched `(tree, key)` (e.g. on a stepped-down
+    /// former leader) are quiesced first so `EscrowAdd` and general writes reconcile cleanly with
+    /// zero stale slot divergence (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
+    pub fn apply_resolved(
+        &self,
+        d: &mut Descender,
+        ops: &[Op],
+        durability: CommitDurability,
+        default_cmp: impl Fn() -> (Comparator, bool),
+        decode_order: impl Fn(u64, &[u8]) -> Result<(Comparator, bool)>,
+    ) -> Result<ApplyResolvedOutcome> {
+        let mut affected_trees: SmallVec<[u64; 8]> = SmallVec::new();
+        let mut applied_orders: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut dropped_trees: SmallVec<[u64; 4]> = SmallVec::new();
+        let mut schema_or_header_changed = false;
+
+        if ops.is_empty() {
+            return Ok(ApplyResolvedOutcome {
+                ts: self.v.clock.published(),
+                schema_or_header_changed: false,
+                affected_trees,
+                applied_orders,
+                dropped_trees,
+            });
+        }
+
+        // 1. Pre-scan orders for newly created trees in this batch and reconcile/quiesce any
+        //    pre-existing local EscrowSlots on touched user rows or dropped trees before opening
+        //    `txn`. Overflow (`tree=2`), reserved system trees, and trees without active escrow
+        //    slots are skipped so `user_tree()` is never invoked on non-user trees.
+        let mut batch_orders: FxHashMap<u64, &[u8]> = FxHashMap::default();
+        let has_escrow = self.v.has_escrow();
+        for op in ops {
+            match op {
+                Op::Ordered { tree, order } => {
+                    batch_orders.insert(*tree, order.as_slice());
+                }
+                Op::Dropped { tree }
+                    if has_escrow
+                        && *tree != self.overflow
+                        && !redo::is_system_tree(*tree)
+                        && self.v.tree_has_active_escrow(*tree) =>
+                {
+                    let _ = self.quiesce_escrow_tree(d, *tree)?;
+                }
+                Op::Put { tree, key, .. }
+                | Op::Remove { tree, key }
+                | Op::EscrowAdd { tree, key, .. }
+                    if has_escrow
+                        && *tree != self.overflow
+                        && !redo::is_system_tree(*tree)
+                        && self.v.tree_has_active_escrow(*tree) =>
+                {
+                    let _ = self.quiesce_escrow_row(d, *tree, key)?;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Apply all resolved ops in one atomic MVCC transaction (raw cells including tree=2
+        //    overflow chunks, transactional DDL, sparse/monotonic header merge, and registration-
+        //    independent EscrowAdd).
+        let mut txn = self.begin()?;
+        let apply_res: Result<()> = (|| {
+            for op in ops {
+                match op {
+                    Op::Made { tree } => {
+                        let (cmp, byte_order) = if let Some(order_bytes) = batch_orders.get(tree) {
+                            decode_order(*tree, order_bytes)?
+                        } else {
+                            default_cmp()
+                        };
+                        self.v
+                            .make_provisional_tree_at(&mut txn, *tree, cmp, HEADER_ROOT_SLOTS)?;
+                        if byte_order {
+                            self.v.mark_provisional_tree_byte_order(*tree, txn.id);
+                        }
+                        if !affected_trees.contains(tree) {
+                            affected_trees.push(*tree);
+                        }
+                        if *tree == 1 {
+                            schema_or_header_changed = true;
+                        }
+                    }
+                    Op::Ordered { tree, order } => {
+                        txn.stage_order_tree(*tree, order.clone());
+                        applied_orders.push((*tree, order.clone()));
+                    }
+                    Op::Dropped { tree } => {
+                        txn.stage_drop_tree(*tree);
+                        if !dropped_trees.contains(tree) {
+                            dropped_trees.push(*tree);
+                        }
+                        if !affected_trees.contains(tree) {
+                            affected_trees.push(*tree);
+                        }
+                        if *tree == 1 {
+                            schema_or_header_changed = true;
+                        }
+                    }
+                    Op::Put { tree, key, value } if *tree == redo::HEADER_DELTA_TREE => {
+                        let delta = redo::decode_header_delta_op(key, value)?;
+                        self.set_header_delta(&mut txn, delta)?;
+                        schema_or_header_changed = true;
+                    }
+                    Op::Put { tree, key, value } => {
+                        let _changing = self.gate.read();
+                        self.v.refuse_escrowed_write(*tree, key)?;
+                        self.v.with_tree_for_txn(*tree, txn.id, |t| {
+                            t.set(&self.v.pool, d, &self.v.clock, &mut txn, key, value)
+                        })?;
+                        if !affected_trees.contains(tree) {
+                            affected_trees.push(*tree);
+                        }
+                        if *tree == 1 {
+                            schema_or_header_changed = true;
+                        }
+                    }
+                    Op::Remove { tree, key } => {
+                        let _changing = self.gate.read();
+                        self.v.refuse_escrowed_write(*tree, key)?;
+                        let _ = self.v.with_tree_for_txn(*tree, txn.id, |t| {
+                            t.remove(&self.v.pool, d, &self.v.clock, &mut txn, key)
+                        })?;
+                        if !affected_trees.contains(tree) {
+                            affected_trees.push(*tree);
+                        }
+                        if *tree == 1 {
+                            schema_or_header_changed = true;
+                        }
+                    }
+                    Op::EscrowAdd {
+                        tree,
+                        key,
+                        col_idx,
+                        delta,
+                    } => {
+                        let _changing = self.gate.read();
+                        self.v.refuse_escrowed_write(*tree, key)?;
+                        let current = self
+                            .v
+                            .with_tree_for_txn(*tree, txn.id, |t| {
+                                t.get(&self.v.pool, d, &self.v.clock, &txn.newest(), key)
+                            })?
+                            .ok_or_else(|| {
+                                LimboError::Corrupt(format!(
+                                    "versioned storage: apply_resolved escrow delta on tree {tree} names no row"
+                                ))
+                            })?;
+                        if overflow::continues(key, &current) {
+                            return Err(LimboError::Corrupt(format!(
+                                "versioned storage: apply_resolved escrow delta on tree {tree} names chunked row"
+                            )));
+                        }
+                        let patched =
+                            escrow_bamboo::patch_record_int_column(&current, *col_idx, |v| {
+                                i128::from(v)
+                                    .checked_add(i128::from(*delta))
+                                    .and_then(|sum| i64::try_from(sum).ok())
+                                    .ok_or(LimboError::IntegerOverflow)
+                            })?;
+                        if !overflow::inline_len(key).is_some_and(|limit| patched.len() < limit) {
+                            return Err(LimboError::Corrupt(format!(
+                                "versioned storage: apply_resolved escrow delta on tree {tree} exceeds inline width"
+                            )));
+                        }
+                        self.v.with_tree_for_txn(*tree, txn.id, |t| {
+                            t.set(&self.v.pool, d, &self.v.clock, &mut txn, key, &patched)
+                        })?;
+                        if !affected_trees.contains(tree) {
+                            affected_trees.push(*tree);
+                        }
+                        if *tree == 1 {
+                            schema_or_header_changed = true;
+                        }
+                    }
+                    Op::Header(meta) => {
+                        self.set_header(&mut txn, *meta)?;
+                        schema_or_header_changed = true;
+                    }
+                    Op::EpochSeal { .. } => {}
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_res {
+            let _ = self.abort_suppressing_oid_redo(txn, d);
+            return Err(err);
+        }
+
+        if !txn.wrote() {
+            let _ = self.end_unwritten_durable_if(
+                txn,
+                matches!(durability, CommitDurability::GroupFlusher),
+            )?;
+            return Ok(ApplyResolvedOutcome {
+                ts: self.v.clock.published(),
+                schema_or_header_changed,
+                affected_trees,
+                applied_orders,
+                dropped_trees,
+            });
+        }
+
+        let (ts, _, _) = self.commit_opt_with_routed_returning_scratch(
+            txn,
+            d,
+            durability,
+            None::<fn() -> Result<()>>,
+        )?;
+        Ok(ApplyResolvedOutcome {
+            ts,
+            schema_or_header_changed,
+            affected_trees,
+            applied_orders,
+            dropped_trees,
+        })
+    }
+
+    /// Physical byte weight of one row cell (`key + inline val + 8B overhead`), plus all `tree=2`
+    /// overflow chunk cells when the value continues in the overflow tree (`O(1)` skip for inline
+    /// rows).
+    fn row_physical_bytes(
+        &self,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<u64> {
+        let mut total = u64::try_from(key.len().saturating_add(val.len()).saturating_add(8))
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        if overflow::continues(key, val) {
+            let max_chunks = overflow::max_chunks(key)?;
+            for idx in 0..=max_chunks {
+                let ck = overflow::chunk_key(tree, key, idx);
+                let chunk = self.v.with_tree_at(self.overflow, snap, |chunks| {
+                    chunks.get(&self.v.pool, d, &self.v.clock, snap, &ck)
+                })?;
+                match chunk {
+                    Some(bytes) => {
+                        let cb =
+                            u64::try_from(ck.len().saturating_add(bytes.len()).saturating_add(8))
+                                .map_err(|_| LimboError::IntegerOverflow)?;
+                        total = total.checked_add(cb).ok_or(LimboError::IntegerOverflow)?;
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Unconditional tree size measurement alongside an optional balanced split key
+    /// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+    ///
+    /// Uses a two-pass scan at one pinned snapshot (`O(single key)` RAM, zero full-tree key
+    /// buffer), accounting for both inline cells and `tree=2` overflow chunks: empty trees return
+    /// `{ used_bytes: 0, split: None }`, 1-key groups return `{ used_bytes > 0, split: None }`, and
+    /// `>= 2`-key trees return the split key minimizing `|left_bytes - right_bytes|` with strictly
+    /// positive weight on both sides.
+    pub fn measure_and_split(&self, tree: u64) -> Result<GroupMeasure> {
+        let snap = self.snapshot()?;
+        let res = (|| -> Result<GroupMeasure> {
+            let mut d = Descender::new();
+            let mut ov_d = Descender::new();
+            let mut total_rows: u64 = 0;
+            let mut total_bytes: u64 = 0;
+            self.v.for_each_row_at(&mut d, &snap, tree, |key, val| {
+                let row_bytes = self.row_physical_bytes(&mut ov_d, &snap, tree, key, &val)?;
+                total_rows = total_rows
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                total_bytes = total_bytes
+                    .checked_add(row_bytes)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                Ok(true)
+            })?;
+            if total_rows < 2 {
+                return Ok(GroupMeasure {
+                    used_bytes: total_bytes,
+                    split: None,
+                });
+            }
+            let mut left_bytes: u64 = 0;
+            let mut left_rows: u64 = 0;
+            let mut best: Option<(u64, WeightedSplit)> = None;
+            self.v.for_each_row_at(&mut d, &snap, tree, |key, val| {
+                let row_bytes = self.row_physical_bytes(&mut ov_d, &snap, tree, key, &val)?;
+                if left_rows > 0 && left_bytes < total_bytes {
+                    let right_bytes = total_bytes.saturating_sub(left_bytes);
+                    let right_rows = total_rows.saturating_sub(left_rows);
+                    let gap = left_bytes.abs_diff(right_bytes);
+                    let better = best.as_ref().is_none_or(|(best_gap, _)| gap < *best_gap);
+                    if better {
+                        best = Some((
+                            gap,
+                            WeightedSplit {
+                                split_key: key.to_vec(),
+                                left_bytes,
+                                right_bytes,
+                                left_rows,
+                                right_rows,
+                            },
+                        ));
+                    }
+                    // `left_bytes` is strictly increasing so `gap` is unimodal: once `left_bytes`
+                    // crosses or equals `right_bytes`, no later key can reduce `gap`.
+                    if left_bytes >= right_bytes {
+                        return Ok(false);
+                    }
+                }
+                left_bytes = left_bytes
+                    .checked_add(row_bytes)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                left_rows = left_rows
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                Ok(true)
+            })?;
+            Ok(GroupMeasure {
+                used_bytes: total_bytes,
+                split: best.map(|(_, s)| s),
+            })
+        })();
+        self.close_snapshot(snap);
+        res
+    }
+
+    /// Fast upper-bound byte estimate for a logical v2 snapshot of this database (`O(trees)` work,
+    /// zero table scan; `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+    #[must_use]
+    pub fn encoded_snapshot_bytes(&self) -> u64 {
+        let pages = self.v.pool.allocated();
+        let data = data_bytes(pages).unwrap_or(u64::MAX);
+        // Include uncheckpointed MVCC delta chains (e.g. updates pinned behind an active snapshot
+        // before checkpoint) and logged redo bytes so the bound never underestimates live rows
+        // streamed by `SnapshotWriter::write_database`.
+        let mvcc_bytes = self.v.clock.budget().held();
+        let redo_bytes = self.redo.logged();
+        let logical_bytes = data.saturating_add(mvcc_bytes.max(redo_bytes));
+        let order_bytes: u64 = self.orders.lock().values().fold(0u64, |acc, v| {
+            acc.saturating_add(
+                u64::try_from(v.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(32),
+            )
+        });
+        let tree_meta_bytes = u64::try_from(self.v.tree_slot_count())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(SNAP_FRAME_HEADER_LEN.saturating_add(16)).unwrap_or(32));
+        let frame_headers = logical_bytes
+            .div_ceil(u64::try_from(SNAP_WIRE_CHUNK_TARGET).unwrap_or(65_536))
+            .saturating_mul(u64::try_from(SNAP_FRAME_HEADER_LEN.saturating_add(12)).unwrap_or(32));
+        let header_overhead =
+            u64::try_from(SNAP_STREAM_HEADER_LEN.saturating_add(SNAP_FRAME_HEADER_LEN + 24))
+                .unwrap_or(256);
+        logical_bytes
+            .saturating_add(order_bytes)
+            .saturating_add(tree_meta_bytes)
+            .saturating_add(frame_headers)
+            .saturating_add(header_overhead)
+    }
+
+    /// Wakes every blocking and async durable waiter registered on this database after a newer
+    /// storage generation has durably superseded it (`Storage::install_snapshot`).
+    pub(crate) fn wake_waiters_for_superseded_gen(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
+        if let Some(flusher) = self.durable_flusher.get() {
+            flusher.superseded.store(true, Ordering::SeqCst);
+            let _ = flusher.wake_ready(Ts::MAX, true);
+            let _work = flusher.work.lock();
+            flusher.done_cv.notify_all();
+        }
+        self.notify_durable_advance(Ts::MAX, None);
+    }
+
     /// A checkpoint (decision 7): the pages written since the last, the rows to correct, the
     /// redo log before its timestamp cut. Its timestamp. When nothing has been logged, dirtied,
     /// committed, or changed in the tree directory since the last settled checkpoint, returns the
@@ -6083,19 +6529,31 @@ impl Database {
                 return Ok(Checkpointed::Clean(ts));
             }
             // The trees' orders and atomic header metadata go in the list beside the corrections:
-            // the redo records naming them are cut once the checkpoint is written.
+            // the redo records naming them are cut once the checkpoint is written. Emit only orders
+            // for trees live in `roots` while retaining dropped-tree orders in `self.orders` until
+            // physical retirement for concurrent pinned snapshot exports.
+            let (roots, catalog) = self.v.roots_with_epoch();
             let mut list = self.v.corrections(ts).map_err(Unfinished::Refused)?;
-            list.extend(self.orders.lock().iter().map(|(tree, order)| Op::Ordered {
-                tree: *tree,
-                order: order.clone(),
-            }));
+            {
+                let mut orders = self.orders.lock();
+                orders.retain(|&t, _| !self.v.tree_retired(t));
+                list.extend(orders.iter().filter_map(|(&tree, order)| {
+                    let live = usize::try_from(tree)
+                        .ok()
+                        .and_then(|idx| roots.get(idx))
+                        .is_some_and(|&r| r != 0);
+                    live.then(|| Op::Ordered {
+                        tree,
+                        order: order.clone(),
+                    })
+                }));
+            }
             let header = self.header.latest();
             let authority = self.header_authority();
             let v2_headers = authority == HeaderAuthority::V2Complete;
             if authority != HeaderAuthority::Absent || header != HeaderMetadata::default() {
                 list.push(Op::Header(header));
             }
-            let (roots, catalog) = self.v.roots_with_epoch();
             let stamp = Stamp {
                 seq,
                 ts,
@@ -6146,6 +6604,1012 @@ impl Database {
             Ok(Checkpointed::Wrote(stamp.ts))
         };
         finish().map_err(Unfinished::Failed)
+    }
+}
+
+/// Outcome returned by [`Database::apply_resolved`] so [`super::switch::Storage`] can refresh
+/// `schema_cookie` ONLY when `sqlite_schema` (`tree=1`) or `Op::Header` changed and invalidate
+/// column copies strictly per affected tree.
+#[derive(Debug, Clone)]
+pub struct ApplyResolvedOutcome {
+    pub ts: Ts,
+    pub schema_or_header_changed: bool,
+    pub affected_trees: SmallVec<[u64; 8]>,
+    pub applied_orders: Vec<(u64, Vec<u8>)>,
+    pub dropped_trees: SmallVec<[u64; 4]>,
+}
+
+/// Optional balanced split point returned by [`Database::measure_and_split`] for trees holding at
+/// least two keys (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightedSplit {
+    pub split_key: Vec<u8>,
+    pub left_bytes: u64,
+    pub right_bytes: u64,
+    pub left_rows: u64,
+    pub right_rows: u64,
+}
+
+/// Unconditional tree size measurement alongside optional balanced split point
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5). Even 1-key groups report `used_bytes > 0` with
+/// `split: None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMeasure {
+    pub used_bytes: u64,
+    pub split: Option<WeightedSplit>,
+}
+
+/// Outer magic tag prefixing every logical v2 snapshot stream (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md`
+/// §1.3). `.v1` and untagged payloads are refused with [`LimboError::Corrupt`] before mutation.
+pub const SNAPSHOT_V2_MAGIC: &[u8; 20] = b"amphora.snapshot.v2\0";
+
+const SNAP_FRAME_TREE_META: u8 = 1;
+const SNAP_FRAME_TREE_ROWS: u8 = 2;
+const SNAP_FRAME_END: u8 = 3;
+const SNAP_COMP_RAW: u8 = 0;
+const SNAP_COMP_LZ4: u8 = 1;
+const SNAP_STREAM_HEADER_LEN: usize = 20 + 4 + 8 + 4 + HeaderMetadata::FULL_ENCODED_LEN + 8 + 4;
+const SNAP_FRAME_HEADER_LEN: usize = 16;
+/// Host-independent portable `amphora.snapshot.v2\0` chunk target derived strictly from the LZ4
+/// block format's 16-bit match-offset window (`65_536` bytes = `16 * PAGE_SIZE`), independent of
+/// local host `MachineProfile` so heterogeneous clusters never reject each other's valid frames.
+const SNAP_WIRE_CHUNK_TARGET: usize = if (u16::MAX as usize + 1) > PAGE_SIZE {
+    u16::MAX as usize + 1
+} else {
+    PAGE_SIZE
+};
+/// Portable maximum raw frame payload accepted by `SnapshotReader` (`SNAP_WIRE_CHUNK_TARGET` plus
+/// one maximal B-link cell pair and frame metadata header).
+const SNAP_WIRE_MAX_RAW_FRAME: usize = SNAP_WIRE_CHUNK_TARGET + page::MAX_CELL * 2 + 64;
+
+/// Summary produced by [`SnapshotWriter::write_database`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotSummary {
+    pub snap_ts: Ts,
+    pub tree_slots: u64,
+    pub total_trees: u64,
+    pub total_rows: u64,
+    pub bytes_written: u64,
+}
+
+/// Metadata returned after [`SnapshotReader::install_to_disk`] finishes streaming a logical v2
+/// snapshot directly into a target generation's checkpoint file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredSnapshotMeta {
+    pub snap_ts: Ts,
+    pub header: HeaderMetadata,
+    pub tree_slots: u64,
+    pub allocated_pages: u64,
+    pub total_rows: u64,
+    pub pages_written: u64,
+}
+
+/// Chunk-framed LZ4 logical snapshot writer (`amphora.snapshot.v2\0`) covering `HeaderMetadata`,
+/// `tree_slots` + recorded tree orders, `tree=1`, `tree=2`, and all live user/index trees with
+/// escrow-resolved snapshot values at a pinned snapshot (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+pub struct SnapshotWriter<W: std::io::Write> {
+    out: W,
+    raw_chunk_target: usize,
+    raw_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+    stream_hash: twox_hash::XxHash3_64,
+    bytes_written: u64,
+    total_trees: u64,
+    total_rows: u64,
+}
+
+impl<W: std::io::Write> SnapshotWriter<W> {
+    /// Streams a complete consistent logical snapshot of `db` at pinned snapshot `snap` into `out`.
+    pub fn write_database(db: &Database, snap: &Snapshot, out: W) -> Result<SnapshotSummary> {
+        let header = db.header_at(snap.start);
+        let slots = db.v.tree_slots_at(snap);
+        let tree_slots = u64::try_from(slots.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        let orders_snapshot: HashMap<u64, Vec<u8>> = db.orders.lock().clone();
+        let mut writer = Self::begin(out, snap.start, header, tree_slots)?;
+        let mut d = Descender::new();
+        for (tree_id, exists, is_byte_order) in slots {
+            // Tree 0 is a reserved unused slot; never emit it as existing on the wire.
+            let exists = exists && tree_id != 0;
+            let is_byte_order = is_byte_order && exists;
+            let order_bytes = if exists {
+                orders_snapshot
+                    .get(&tree_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            writer.write_tree_meta(tree_id, exists, is_byte_order, order_bytes)?;
+            if !exists {
+                continue;
+            }
+            let mut row_chunk: Vec<u8> = Vec::new();
+            let mut chunk_rows: u32 = 0;
+            row_chunk.extend_from_slice(&tree_id.to_le_bytes());
+            row_chunk.extend_from_slice(&0u32.to_le_bytes());
+            db.v.for_each_row_at(&mut d, snap, tree_id, |key, raw_val| {
+                let resolved =
+                    db.v.resolve_escrow_record_at(tree_id, key, snap.start, raw_val)?;
+                let klen = u32::try_from(key.len()).map_err(|_| LimboError::TooBig)?;
+                let vlen = u32::try_from(resolved.len()).map_err(|_| LimboError::TooBig)?;
+                let entry_size = 8usize
+                    .checked_add(key.len())
+                    .and_then(|n| n.checked_add(resolved.len()))
+                    .ok_or(LimboError::IntegerOverflow)?;
+                if chunk_rows > 0
+                    && row_chunk.len().saturating_add(entry_size) > writer.raw_chunk_target
+                {
+                    if let Some(slot) = row_chunk.get_mut(8..12) {
+                        slot.copy_from_slice(&chunk_rows.to_le_bytes());
+                    }
+                    writer.write_frame(SNAP_FRAME_TREE_ROWS, &row_chunk)?;
+                    row_chunk.clear();
+                    row_chunk.extend_from_slice(&tree_id.to_le_bytes());
+                    row_chunk.extend_from_slice(&0u32.to_le_bytes());
+                    chunk_rows = 0;
+                }
+                row_chunk.extend_from_slice(&klen.to_le_bytes());
+                row_chunk.extend_from_slice(key);
+                row_chunk.extend_from_slice(&vlen.to_le_bytes());
+                row_chunk.extend_from_slice(&resolved);
+                chunk_rows = chunk_rows
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                writer.total_rows = writer
+                    .total_rows
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                Ok(true)
+            })?;
+            if chunk_rows > 0 {
+                if let Some(slot) = row_chunk.get_mut(8..12) {
+                    slot.copy_from_slice(&chunk_rows.to_le_bytes());
+                }
+                writer.write_frame(SNAP_FRAME_TREE_ROWS, &row_chunk)?;
+            }
+        }
+        writer.finish(snap.start, tree_slots)
+    }
+
+    fn begin(mut out: W, snap_ts: Ts, header: HeaderMetadata, tree_slots: u64) -> Result<Self> {
+        let mut hdr = [0u8; SNAP_STREAM_HEADER_LEN];
+        if let Some(slot) = hdr.get_mut(0..20) {
+            slot.copy_from_slice(SNAPSHOT_V2_MAGIC);
+        }
+        if let Some(slot) = hdr.get_mut(20..24) {
+            slot.copy_from_slice(&0u32.to_le_bytes());
+        }
+        if let Some(slot) = hdr.get_mut(24..32) {
+            slot.copy_from_slice(&snap_ts.to_le_bytes());
+        }
+        let encoded_hdr = header.encode_full();
+        let hdr_len = u32::try_from(encoded_hdr.len()).map_err(|_| LimboError::IntegerOverflow)?;
+        if let Some(slot) = hdr.get_mut(32..36) {
+            slot.copy_from_slice(&hdr_len.to_le_bytes());
+        }
+        const HDR_END: usize = 36 + HeaderMetadata::FULL_ENCODED_LEN;
+        const SLOTS_END: usize = HDR_END + 8;
+        const CRC_END: usize = SLOTS_END + 4;
+        if let Some(slot) = hdr.get_mut(36..HDR_END) {
+            slot.copy_from_slice(&encoded_hdr);
+        }
+        if let Some(slot) = hdr.get_mut(HDR_END..SLOTS_END) {
+            slot.copy_from_slice(&tree_slots.to_le_bytes());
+        }
+        let crc = hdr.get(..SLOTS_END).map_or(0, crc32c::crc32c);
+        if let Some(slot) = hdr.get_mut(SLOTS_END..CRC_END) {
+            slot.copy_from_slice(&crc.to_le_bytes());
+        }
+        out.write_all(&hdr)
+            .map_err(|e| crate::error::io_error(e, "writing snapshot v2 header"))?;
+        let raw_chunk_target =
+            super::disk::io_chunk_bytes(PAGE_SIZE).clamp(PAGE_SIZE, SNAP_WIRE_CHUNK_TARGET);
+        let mut stream_hash = twox_hash::XxHash3_64::with_seed(0);
+        std::hash::Hasher::write(&mut stream_hash, &hdr);
+        Ok(Self {
+            out,
+            raw_chunk_target,
+            raw_buf: Vec::new(),
+            comp_buf: Vec::new(),
+            stream_hash,
+            bytes_written: u64::try_from(hdr.len()).map_err(|_| LimboError::IntegerOverflow)?,
+            total_trees: 0,
+            total_rows: 0,
+        })
+    }
+
+    fn write_tree_meta(
+        &mut self,
+        tree_id: u64,
+        exists: bool,
+        is_byte_order: bool,
+        order_bytes: &[u8],
+    ) -> Result<()> {
+        self.raw_buf.clear();
+        self.raw_buf.extend_from_slice(&tree_id.to_le_bytes());
+        self.raw_buf.push(u8::from(exists));
+        self.raw_buf.push(u8::from(is_byte_order));
+        let olen = u32::try_from(order_bytes.len()).map_err(|_| LimboError::TooBig)?;
+        self.raw_buf.extend_from_slice(&olen.to_le_bytes());
+        self.raw_buf.extend_from_slice(order_bytes);
+        if exists {
+            self.total_trees = self
+                .total_trees
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let payload = std::mem::take(&mut self.raw_buf);
+        let res = self.write_frame(SNAP_FRAME_TREE_META, &payload);
+        self.raw_buf = payload;
+        res
+    }
+
+    fn write_frame(&mut self, kind: u8, raw: &[u8]) -> Result<()> {
+        std::hash::Hasher::write(&mut self.stream_hash, &[kind]);
+        std::hash::Hasher::write(&mut self.stream_hash, raw);
+        let raw_len = u32::try_from(raw.len()).map_err(|_| LimboError::TooBig)?;
+        let (comp, body): (u8, &[u8]) = if raw.len() >= 32 {
+            let max_out = lz4_flex::block::get_maximum_output_size(raw.len());
+            self.comp_buf.resize(max_out, 0);
+            match lz4_flex::block::compress_into(raw, &mut self.comp_buf) {
+                Ok(n) if n < raw.len() => (SNAP_COMP_LZ4, self.comp_buf.get(..n).unwrap_or(raw)),
+                _ => (SNAP_COMP_RAW, raw),
+            }
+        } else {
+            (SNAP_COMP_RAW, raw)
+        };
+        let body_len = u32::try_from(body.len()).map_err(|_| LimboError::TooBig)?;
+        let mut fhdr = [0u8; SNAP_FRAME_HEADER_LEN];
+        if let Some(b) = fhdr.get_mut(0) {
+            *b = kind;
+        }
+        if let Some(b) = fhdr.get_mut(1) {
+            *b = comp;
+        }
+        if let Some(slot) = fhdr.get_mut(4..8) {
+            slot.copy_from_slice(&raw_len.to_le_bytes());
+        }
+        if let Some(slot) = fhdr.get_mut(8..12) {
+            slot.copy_from_slice(&body_len.to_le_bytes());
+        }
+        let mut crc = crc32c::crc32c(fhdr.get(..12).unwrap_or(&[]));
+        crc = crc32c::crc32c_append(crc, body);
+        if let Some(slot) = fhdr.get_mut(12..16) {
+            slot.copy_from_slice(&crc.to_le_bytes());
+        }
+        self.out
+            .write_all(&fhdr)
+            .map_err(|e| crate::error::io_error(e, "writing snapshot v2 frame header"))?;
+        self.out
+            .write_all(body)
+            .map_err(|e| crate::error::io_error(e, "writing snapshot v2 frame body"))?;
+        let added = u64::try_from(fhdr.len().saturating_add(body.len()))
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        self.bytes_written = self
+            .bytes_written
+            .checked_add(added)
+            .ok_or(LimboError::IntegerOverflow)?;
+        Ok(())
+    }
+
+    fn finish(mut self, snap_ts: Ts, tree_slots: u64) -> Result<SnapshotSummary> {
+        let final_hash = std::hash::Hasher::finish(&self.stream_hash);
+        let mut end = [0u8; 24];
+        if let Some(slot) = end.get_mut(0..8) {
+            slot.copy_from_slice(&self.total_trees.to_le_bytes());
+        }
+        if let Some(slot) = end.get_mut(8..16) {
+            slot.copy_from_slice(&self.total_rows.to_le_bytes());
+        }
+        if let Some(slot) = end.get_mut(16..24) {
+            slot.copy_from_slice(&final_hash.to_le_bytes());
+        }
+        self.write_frame(SNAP_FRAME_END, &end)?;
+        self.out
+            .flush()
+            .map_err(|e| crate::error::io_error(e, "flushing snapshot v2 writer"))?;
+        Ok(SnapshotSummary {
+            snap_ts,
+            tree_slots,
+            total_trees: self.total_trees,
+            total_rows: self.total_rows,
+            bytes_written: self.bytes_written,
+        })
+    }
+}
+
+/// Direct-to-disk bottom-up B-link tree builder streaming finalized 4 KiB pages straight to
+/// `File::Data` with bounded `O(MAX_LEVELS * PAGE_SIZE)` RAM (`1×` physical write amp, zero pool
+/// or redo allocation; `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+struct DiskOpenLevel {
+    page_no: u64,
+    buf: Box<[u8; PAGE_SIZE]>,
+    count: usize,
+}
+
+struct DiskFreshTreeBuilder<'a> {
+    disk: &'a dyn Disk,
+    next_page: &'a mut u64,
+    pages_written: &'a mut u64,
+    cmp: Comparator,
+    last_key: Option<SmallVec<[u8; page::MAX_CELL]>>,
+    levels: SmallVec<[DiskOpenLevel; blink::MAX_LEVELS]>,
+}
+
+fn alloc_disk_page_buf() -> Result<Box<[u8; PAGE_SIZE]>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(PAGE_SIZE)
+        .map_err(|_| LimboError::OutOfMemory)?;
+    v.resize(PAGE_SIZE, 0u8);
+    Box::<[u8; PAGE_SIZE]>::try_from(v.into_boxed_slice())
+        .map_err(|_| LimboError::InternalError("disk fresh tree page allocation size".into()))
+}
+
+fn disk_packed_free_bytes(p: &[u8; PAGE_SIZE], count: usize) -> Result<usize> {
+    let content_bytes: [u8; 2] = p
+        .get(4..6)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt("page header truncated"))?;
+    let content = usize::from(u16::from_le_bytes(content_bytes));
+    // Match `blink.rs`: 24-byte page header + 2 bytes per slot entry.
+    let slot_end = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(24))
+        .ok_or(LimboError::IntegerOverflow)?;
+    Ok(content.saturating_sub(slot_end))
+}
+
+impl<'a> DiskFreshTreeBuilder<'a> {
+    fn new(
+        disk: &'a dyn Disk,
+        next_page: &'a mut u64,
+        pages_written: &'a mut u64,
+        cmp: Comparator,
+    ) -> Result<Self> {
+        let leaf_no = *next_page;
+        *next_page = leaf_no.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        let mut buf = alloc_disk_page_buf()?;
+        page::init(&mut *buf, page::Kind::Leaf, 0)?;
+        let mut levels = SmallVec::new();
+        levels.push(DiskOpenLevel {
+            page_no: leaf_no,
+            buf,
+            count: 0,
+        });
+        Ok(Self {
+            disk,
+            next_page,
+            pages_written,
+            cmp,
+            last_key: None,
+            levels,
+        })
+    }
+
+    fn alloc_page(&mut self) -> Result<u64> {
+        let no = *self.next_page;
+        *self.next_page = no.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+        Ok(no)
+    }
+
+    fn flush_page(&mut self, page_no: u64, buf: &[u8; PAGE_SIZE]) -> Result<()> {
+        self.disk.write_at(File::Data, page_offset(page_no)?, buf)?;
+        *self.pages_written = self
+            .pages_written
+            .checked_add(1)
+            .ok_or(LimboError::IntegerOverflow)?;
+        Ok(())
+    }
+
+    fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        blink::Tree::check_row(key, value)?;
+        if let Some(prev) = self.last_key.as_deref() {
+            if (self.cmp)(prev, key) != std::cmp::Ordering::Less {
+                return Err(corrupt("snapshot v2 keys are not strictly ascending"));
+            }
+        }
+        match self.last_key.as_mut() {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(key);
+            }
+            None => self.last_key = Some(SmallVec::from_slice(key)),
+        }
+        let inserted = {
+            let leaf = self
+                .levels
+                .first_mut()
+                .ok_or_else(|| corrupt("disk fresh tree builder missing leaf"))?;
+            if page::insert(&mut *leaf.buf, leaf.count, key, page::Tail::Value(value))? {
+                leaf.count = leaf
+                    .count
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            return Ok(());
+        }
+
+        let next_leaf_no = self.alloc_page()?;
+        let bound_need = key
+            .len()
+            .checked_add(2)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let (old_leaf_no, sep): (u64, SmallVec<[u8; page::MAX_CELL]>) = {
+            let leaf = self
+                .levels
+                .first_mut()
+                .ok_or_else(|| corrupt("disk fresh tree builder missing leaf"))?;
+            let old_no = leaf.page_no;
+            let free = disk_packed_free_bytes(&leaf.buf, leaf.count)?;
+            if free >= bound_need {
+                page::set_high(&mut *leaf.buf, Some(key))?;
+                page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
+                self.disk
+                    .write_at(File::Data, page_offset(old_no)?, &*leaf.buf)?;
+                *self.pages_written = self
+                    .pages_written
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                page::init(&mut *leaf.buf, page::Kind::Leaf, 0)?;
+                if !page::insert(&mut *leaf.buf, 0, key, page::Tail::Value(value))? {
+                    return Err(corrupt("disk fresh leaf without room for first cell"));
+                }
+                leaf.page_no = next_leaf_no;
+                leaf.count = 1;
+                (old_no, SmallVec::from_slice(key))
+            } else {
+                let last_idx = leaf
+                    .count
+                    .checked_sub(1)
+                    .filter(|&i| i >= 1)
+                    .ok_or_else(|| corrupt("disk fresh leaf ejection with < 2 cells"))?;
+                let last_key: SmallVec<[u8; page::MAX_CELL]> =
+                    SmallVec::from_slice(page::key(&*leaf.buf, last_idx)?);
+                let last_val: SmallVec<[u8; page::MAX_CELL]> =
+                    SmallVec::from_slice(page::value(&*leaf.buf, last_idx)?);
+                page::remove(&mut *leaf.buf, last_idx)?;
+                page::set_high(&mut *leaf.buf, Some(&last_key))?;
+                page::set_right(&mut *leaf.buf, Some(next_leaf_no))?;
+                self.disk
+                    .write_at(File::Data, page_offset(old_no)?, &*leaf.buf)?;
+                *self.pages_written = self
+                    .pages_written
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                page::init(&mut *leaf.buf, page::Kind::Leaf, 0)?;
+                if !page::insert(&mut *leaf.buf, 0, &last_key, page::Tail::Value(&last_val))? {
+                    return Err(corrupt("disk fresh leaf without room for ejected cell"));
+                }
+                if !page::insert(&mut *leaf.buf, 1, key, page::Tail::Value(value))? {
+                    return Err(corrupt("disk fresh leaf without room for second cell"));
+                }
+                leaf.page_no = next_leaf_no;
+                leaf.count = 2;
+                (old_no, last_key)
+            }
+        };
+        self.push_inner_iterative(1, old_leaf_no, &sep, next_leaf_no)
+    }
+
+    fn push_inner_iterative(
+        &mut self,
+        start_level: usize,
+        left_child: u64,
+        sep: &[u8],
+        right_child: u64,
+    ) -> Result<()> {
+        let mut cur_left = left_child;
+        let mut cur_right = right_child;
+        let mut cur_sep: SmallVec<[u8; page::MAX_CELL]> = SmallVec::from_slice(sep);
+
+        for lvl in start_level..blink::MAX_LEVELS {
+            let lvl_u8 = u8::try_from(lvl).map_err(|_| LimboError::TooBig)?;
+            if lvl == self.levels.len() {
+                let inner_no = self.alloc_page()?;
+                let mut buf = alloc_disk_page_buf()?;
+                page::init(&mut *buf, page::Kind::Inner, cur_left)?;
+                page::set_level(&mut *buf, lvl_u8)?;
+                if !page::insert(&mut *buf, 0, &cur_sep, page::Tail::Child(cur_right))? {
+                    return Err(corrupt("disk fresh inner root without room for first cell"));
+                }
+                self.levels.push(DiskOpenLevel {
+                    page_no: inner_no,
+                    buf,
+                    count: 1,
+                });
+                return Ok(());
+            }
+            let fitted = {
+                let inner = self
+                    .levels
+                    .get_mut(lvl)
+                    .ok_or_else(|| corrupt("disk fresh inner level missing"))?;
+                if page::insert(
+                    &mut *inner.buf,
+                    inner.count,
+                    &cur_sep,
+                    page::Tail::Child(cur_right),
+                )? {
+                    inner.count = inner
+                        .count
+                        .checked_add(1)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if fitted {
+                return Ok(());
+            }
+            let next_inner_no = self.alloc_page()?;
+            let (old_inner_no, promoted_sep) = {
+                let inner = self
+                    .levels
+                    .get_mut(lvl)
+                    .ok_or_else(|| corrupt("disk fresh inner level missing"))?;
+                let old_no = inner.page_no;
+                let last_idx = inner
+                    .count
+                    .checked_sub(1)
+                    .filter(|&i| i >= 1)
+                    .ok_or_else(|| corrupt("disk fresh inner split with < 2 cells"))?;
+                let last_key: SmallVec<[u8; page::MAX_CELL]> =
+                    SmallVec::from_slice(page::key(&*inner.buf, last_idx)?);
+                let last_child = page::child(&*inner.buf, last_idx)?;
+                page::remove(&mut *inner.buf, last_idx)?;
+                page::set_high(&mut *inner.buf, Some(&last_key))?;
+                page::set_right(&mut *inner.buf, Some(next_inner_no))?;
+                self.disk
+                    .write_at(File::Data, page_offset(old_no)?, &*inner.buf)?;
+                *self.pages_written = self
+                    .pages_written
+                    .checked_add(1)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                page::init(&mut *inner.buf, page::Kind::Inner, last_child)?;
+                page::set_level(&mut *inner.buf, lvl_u8)?;
+                if !page::insert(&mut *inner.buf, 0, &cur_sep, page::Tail::Child(cur_right))? {
+                    return Err(corrupt("disk fresh inner sibling without room"));
+                }
+                inner.page_no = next_inner_no;
+                inner.count = 1;
+                (old_no, last_key)
+            };
+            cur_left = old_inner_no;
+            cur_right = next_inner_no;
+            cur_sep = promoted_sep;
+        }
+        Err(LimboError::TooBig)
+    }
+
+    fn finish(mut self) -> Result<u64> {
+        let mut root = 0u64;
+        for lvl in std::mem::take(&mut self.levels) {
+            self.flush_page(lvl.page_no, &lvl.buf)?;
+            root = lvl.page_no;
+        }
+        if root == 0 {
+            return Err(corrupt("disk fresh tree builder finished with no root"));
+        }
+        Ok(root)
+    }
+}
+
+/// Direct-to-disk logical v2 snapshot reader (`amphora.snapshot.v2\0`) streaming directly into a
+/// target generation's `File::Data` checkpoint file with `O(page_size)` bounded RAM and `1×`
+/// physical write amplification (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
+pub struct SnapshotReader<R: std::io::Read> {
+    input: R,
+    snap_ts: Ts,
+    header: HeaderMetadata,
+    tree_slots: u64,
+    stream_hash: twox_hash::XxHash3_64,
+}
+
+fn read_exact_checked<R: std::io::Read>(input: &mut R, buf: &mut [u8], what: &str) -> Result<()> {
+    input.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            corrupt(&format!(
+                "truncated snapshot v2 stream while reading {what}"
+            ))
+        } else {
+            crate::error::io_error(e, "reading snapshot v2 stream")
+        }
+    })
+}
+
+fn take_u32_le(bytes: &[u8], at: &mut usize) -> Result<u32> {
+    let end = at.checked_add(4).ok_or(LimboError::IntegerOverflow)?;
+    let b: [u8; 4] = bytes
+        .get(*at..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt("snapshot v2 u32 out of bounds"))?;
+    *at = end;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn take_u64_le(bytes: &[u8], at: &mut usize) -> Result<u64> {
+    let end = at.checked_add(8).ok_or(LimboError::IntegerOverflow)?;
+    let b: [u8; 8] = bytes
+        .get(*at..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| corrupt("snapshot v2 u64 out of bounds"))?;
+    *at = end;
+    Ok(u64::from_le_bytes(b))
+}
+
+impl<R: std::io::Read> SnapshotReader<R> {
+    /// Parses and validates the outer `amphora.snapshot.v2\0` header BEFORE any disk or memory
+    /// mutation (`check-your-boundaries`). Refuses `.v1`, untagged bytes, and corrupt headers with
+    /// [`LimboError::Corrupt`].
+    pub fn open(mut input: R) -> Result<Self> {
+        let mut hdr = [0u8; SNAP_STREAM_HEADER_LEN];
+        read_exact_checked(&mut input, &mut hdr, "header")?;
+        let magic = hdr.get(0..20).unwrap_or(&[]);
+        if magic != SNAPSHOT_V2_MAGIC {
+            return Err(corrupt(
+                "unsupported or untagged snapshot format (expected amphora.snapshot.v2)",
+            ));
+        }
+        let crc_off = SNAP_STREAM_HEADER_LEN.saturating_sub(4);
+        let expected_crc = hdr.get(..crc_off).map_or(0, crc32c::crc32c);
+        let mut at = crc_off;
+        let stored_crc = take_u32_le(&hdr, &mut at)?;
+        if expected_crc != stored_crc {
+            return Err(corrupt("snapshot v2 header CRC mismatch"));
+        }
+        let mut pos = 20usize;
+        let flags = take_u32_le(&hdr, &mut pos)?;
+        if flags != 0 {
+            return Err(corrupt("unsupported snapshot v2 format flags"));
+        }
+        let snap_ts = take_u64_le(&hdr, &mut pos)?;
+        let header_len = usize::try_from(take_u32_le(&hdr, &mut pos)?)
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        if header_len != HeaderMetadata::FULL_ENCODED_LEN {
+            return Err(corrupt("unexpected snapshot v2 header metadata length"));
+        }
+        let header_end = pos
+            .checked_add(header_len)
+            .ok_or(LimboError::IntegerOverflow)?;
+        let header_slice = hdr
+            .get(pos..header_end)
+            .ok_or_else(|| corrupt("snapshot v2 header metadata truncated"))?;
+        let header = HeaderMetadata::decode(header_slice)?;
+        pos = header_end;
+        let tree_slots = take_u64_le(&hdr, &mut pos)?;
+        let slots_usize = usize::try_from(tree_slots).map_err(|_| LimboError::TooBig)?;
+        if !(3..=HEADER_ROOT_SLOTS).contains(&slots_usize) {
+            return Err(corrupt("snapshot v2 tree_slots out of valid bounds"));
+        }
+        let mut stream_hash = twox_hash::XxHash3_64::with_seed(0);
+        std::hash::Hasher::write(&mut stream_hash, &hdr);
+        Ok(Self {
+            input,
+            snap_ts,
+            header,
+            tree_slots,
+            stream_hash,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn snap_ts(&self) -> Ts {
+        self.snap_ts
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> HeaderMetadata {
+        self.header
+    }
+
+    /// Streams all trees directly into `target_disk`'s `File::Data` checkpoint file via
+    /// [`DiskFreshTreeBuilder`], verifying strict ascending key order under byte order, writing
+    /// `File::Journal` metadata + `Header` (`PAGES_FLUSHED = 1`), optionally writing
+    /// `__amphora_replica`, and syncing checkpoint files + generation directory.
+    pub fn install_to_disk(
+        self,
+        target_disk: &dyn Disk,
+        replica_marker: Option<&[u8]>,
+    ) -> Result<RestoredSnapshotMeta> {
+        self.install_to_disk_with_order(target_disk, replica_marker, |_tree, _order| {
+            Ok(Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+        })
+    }
+
+    /// Streams all trees directly into `target_disk`'s `File::Data` checkpoint file via
+    /// [`DiskFreshTreeBuilder`], decoding each ordered tree's comparator via `decode_order` to
+    /// validate strict ascending key monotonicity, enforcing required catalog/overflow trees,
+    /// exact frame consumption, and strict EOF after `SNAP_FRAME_END`.
+    pub fn install_to_disk_with_order(
+        mut self,
+        target_disk: &dyn Disk,
+        replica_marker: Option<&[u8]>,
+        decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
+    ) -> Result<RestoredSnapshotMeta> {
+        let slots_usize = usize::try_from(self.tree_slots).map_err(|_| LimboError::TooBig)?;
+        let mut roots = vec![0u64; slots_usize];
+        let mut seen_trees = vec![false; slots_usize];
+        let mut orders: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut next_page: u64 = 1;
+        let mut pages_written: u64 = 0;
+        let mut total_trees: u64 = 0;
+        let mut total_rows: u64 = 0;
+        let mut active_tree: Option<(u64, DiskFreshTreeBuilder<'_>)> = None;
+
+        // Reused frame scratch buffers strictly bounded by the host-independent wire frame ceiling
+        // (`CLAUDE.md §2`: refuse hostile/corrupt oversized frames before allocating).
+        let max_raw_frame = SNAP_WIRE_MAX_RAW_FRAME;
+        let max_body_frame = lz4_flex::block::get_maximum_output_size(max_raw_frame);
+        let mut body_buf: Vec<u8> = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+
+        // Ensure data file starts empty (page 0 reserved for Header).
+        target_disk.truncate(File::Data, 0)?;
+
+        loop {
+            let mut fhdr = [0u8; SNAP_FRAME_HEADER_LEN];
+            read_exact_checked(&mut self.input, &mut fhdr, "frame header")?;
+            let kind = *fhdr.first().ok_or_else(|| corrupt("missing frame kind"))?;
+            let comp = *fhdr.get(1).ok_or_else(|| corrupt("missing frame comp"))?;
+            if fhdr.get(2..4) != Some(&[0u8, 0u8]) {
+                return Err(corrupt(
+                    "snapshot v2 frame has non-zero reserved header bytes",
+                ));
+            }
+            let mut fpos = 4usize;
+            let raw_len = usize::try_from(take_u32_le(&fhdr, &mut fpos)?)
+                .map_err(|_| LimboError::IntegerOverflow)?;
+            let body_len = usize::try_from(take_u32_le(&fhdr, &mut fpos)?)
+                .map_err(|_| LimboError::IntegerOverflow)?;
+            let stored_crc = take_u32_le(&fhdr, &mut fpos)?;
+            if raw_len > max_raw_frame || body_len > max_body_frame {
+                return Err(corrupt("snapshot v2 frame length exceeds chunk bound"));
+            }
+            body_buf.clear();
+            body_buf
+                .try_reserve(body_len)
+                .map_err(|_| LimboError::OutOfMemory)?;
+            body_buf.resize(body_len, 0);
+            read_exact_checked(&mut self.input, &mut body_buf, "frame body")?;
+            let mut crc = crc32c::crc32c(fhdr.get(..12).unwrap_or(&[]));
+            crc = crc32c::crc32c_append(crc, &body_buf);
+            if crc != stored_crc {
+                return Err(corrupt("snapshot v2 frame CRC mismatch"));
+            }
+            let payload: &[u8] = match comp {
+                SNAP_COMP_RAW => {
+                    if body_len != raw_len {
+                        return Err(corrupt("snapshot v2 raw frame length mismatch"));
+                    }
+                    &body_buf
+                }
+                SNAP_COMP_LZ4 => {
+                    raw_buf.clear();
+                    raw_buf
+                        .try_reserve(raw_len)
+                        .map_err(|_| LimboError::OutOfMemory)?;
+                    raw_buf.resize(raw_len, 0);
+                    let decoded = lz4_flex::block::decompress_into(&body_buf, &mut raw_buf)
+                        .map_err(|_| corrupt("snapshot v2 LZ4 decompression failed"))?;
+                    if decoded != raw_len {
+                        return Err(corrupt("snapshot v2 LZ4 decoded length mismatch"));
+                    }
+                    &raw_buf
+                }
+                _ => return Err(corrupt("snapshot v2 unknown compression codec")),
+            };
+
+            match kind {
+                SNAP_FRAME_TREE_META => {
+                    std::hash::Hasher::write(&mut self.stream_hash, &[kind]);
+                    std::hash::Hasher::write(&mut self.stream_hash, payload);
+                    if let Some((prev_id, builder)) = active_tree.take() {
+                        let root_page = builder.finish()?;
+                        let idx = usize::try_from(prev_id).map_err(|_| LimboError::TooBig)?;
+                        if let Some(slot) = roots.get_mut(idx) {
+                            *slot = root_page;
+                        }
+                    }
+                    let mut p = 0usize;
+                    let tree_id = take_u64_le(payload, &mut p)?;
+                    let exists_byte = *payload
+                        .get(p)
+                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing exists"))?;
+                    let exists = match exists_byte {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(corrupt("snapshot v2 tree_meta invalid exists flag")),
+                    };
+                    p = p.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    let byte_order_flag = *payload
+                        .get(p)
+                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing order flag"))?;
+                    let _is_byte_order = match byte_order_flag {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(corrupt("snapshot v2 tree_meta invalid order flag")),
+                    };
+                    p = p.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                    let order_len = usize::try_from(take_u32_le(payload, &mut p)?)
+                        .map_err(|_| LimboError::IntegerOverflow)?;
+                    let order_end = p
+                        .checked_add(order_len)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    let order_bytes = payload
+                        .get(p..order_end)
+                        .ok_or_else(|| corrupt("snapshot v2 tree_meta order truncated"))?;
+                    if order_end != payload.len() {
+                        return Err(corrupt("snapshot v2 tree_meta has trailing payload bytes"));
+                    }
+                    if tree_id == 0 && exists {
+                        return Err(corrupt("snapshot v2 reserved tree_id 0 cannot exist"));
+                    }
+                    if !exists && !order_bytes.is_empty() {
+                        return Err(corrupt(
+                            "snapshot v2 nonexistent tree_meta cannot carry order bytes",
+                        ));
+                    }
+                    if (tree_id == 1 || tree_id == 2) && !order_bytes.is_empty() {
+                        return Err(corrupt(
+                            "snapshot v2 system tree cannot carry custom order bytes",
+                        ));
+                    }
+                    let tree_idx = usize::try_from(tree_id).map_err(|_| LimboError::TooBig)?;
+                    let Some(seen_slot) = seen_trees.get_mut(tree_idx) else {
+                        return Err(corrupt("snapshot v2 tree_id exceeds tree_slots"));
+                    };
+                    if *seen_slot {
+                        return Err(corrupt("snapshot v2 duplicate tree_id frame"));
+                    }
+                    *seen_slot = true;
+                    if exists {
+                        total_trees = total_trees
+                            .checked_add(1)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                        let cmp: Comparator = if order_bytes.is_empty() {
+                            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+                        } else {
+                            let c = decode_order(tree_id, order_bytes)?;
+                            orders.push((tree_id, order_bytes.to_vec()));
+                            c
+                        };
+                        let builder = DiskFreshTreeBuilder::new(
+                            target_disk,
+                            &mut next_page,
+                            &mut pages_written,
+                            cmp,
+                        )?;
+                        active_tree = Some((tree_id, builder));
+                    }
+                }
+                SNAP_FRAME_TREE_ROWS => {
+                    std::hash::Hasher::write(&mut self.stream_hash, &[kind]);
+                    std::hash::Hasher::write(&mut self.stream_hash, payload);
+                    let mut p = 0usize;
+                    let tree_id = take_u64_le(payload, &mut p)?;
+                    let row_count = take_u32_le(payload, &mut p)?;
+                    let Some((cur_id, ref mut builder)) = active_tree else {
+                        return Err(corrupt("snapshot v2 rows received without active tree"));
+                    };
+                    if cur_id != tree_id {
+                        return Err(corrupt("snapshot v2 rows tree_id mismatch"));
+                    }
+                    for _ in 0..row_count {
+                        let klen = usize::try_from(take_u32_le(payload, &mut p)?)
+                            .map_err(|_| LimboError::IntegerOverflow)?;
+                        let kend = p.checked_add(klen).ok_or(LimboError::IntegerOverflow)?;
+                        let key = payload
+                            .get(p..kend)
+                            .ok_or_else(|| corrupt("snapshot v2 row key truncated"))?;
+                        p = kend;
+                        let vlen = usize::try_from(take_u32_le(payload, &mut p)?)
+                            .map_err(|_| LimboError::IntegerOverflow)?;
+                        let vend = p.checked_add(vlen).ok_or(LimboError::IntegerOverflow)?;
+                        let val = payload
+                            .get(p..vend)
+                            .ok_or_else(|| corrupt("snapshot v2 row value truncated"))?;
+                        p = vend;
+                        builder.push(key, val)?;
+                        total_rows = total_rows
+                            .checked_add(1)
+                            .ok_or(LimboError::IntegerOverflow)?;
+                    }
+                    if p != payload.len() {
+                        return Err(corrupt("snapshot v2 tree_rows has trailing payload bytes"));
+                    }
+                }
+                SNAP_FRAME_END => {
+                    if let Some((prev_id, builder)) = active_tree.take() {
+                        let root_page = builder.finish()?;
+                        let idx = usize::try_from(prev_id).map_err(|_| LimboError::TooBig)?;
+                        if let Some(slot) = roots.get_mut(idx) {
+                            *slot = root_page;
+                        }
+                    }
+                    let mut p = 0usize;
+                    let expected_trees = take_u64_le(payload, &mut p)?;
+                    let expected_rows = take_u64_le(payload, &mut p)?;
+                    let expected_hash = take_u64_le(payload, &mut p)?;
+                    if p != payload.len() {
+                        return Err(corrupt("snapshot v2 end frame has trailing payload bytes"));
+                    }
+                    let actual_hash = std::hash::Hasher::finish(&self.stream_hash);
+                    if expected_trees != total_trees
+                        || expected_rows != total_rows
+                        || expected_hash != actual_hash
+                    {
+                        return Err(corrupt(
+                            "snapshot v2 stream summary or XXH3 digest mismatch",
+                        ));
+                    }
+                    if roots.get(1).copied().unwrap_or(0) == 0
+                        || roots.get(2).copied().unwrap_or(0) == 0
+                    {
+                        return Err(corrupt(
+                            "snapshot v2 missing required catalog (tree=1) or overflow (tree=2) tree",
+                        ));
+                    }
+                    break;
+                }
+                _ => return Err(corrupt("snapshot v2 unknown frame kind")),
+            }
+        }
+
+        // Verify strict EOF: reject trailing garbage bytes after `SNAP_FRAME_END`.
+        let mut trailing = [0u8; 1];
+        match self.input.read(&mut trailing) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(corrupt(
+                    "snapshot v2 stream contains trailing bytes after END frame",
+                ))
+            }
+            Err(e) => return Err(crate::error::io_error(e, "verifying snapshot v2 EOF")),
+        }
+
+        // Write checkpoint 0 metadata (`Journal` with 0 pages + `File::Data` Header with
+        // `PAGES_FLUSHED = 1`), zero-length redo files, optional `__amphora_replica`, and sync.
+        let allocated = next_page.saturating_sub(1);
+        let stamp = Stamp {
+            seq: 1,
+            ts: self.snap_ts,
+            allocated,
+            roots,
+        };
+        let mut list: Vec<Op> = Vec::with_capacity(orders.len().saturating_add(1));
+        for (tree, order) in orders {
+            list.push(Op::Ordered { tree, order });
+        }
+        list.push(Op::Header(self.header));
+        let ends = vec![[0u64, 0u64]; target_disk.lanes()];
+        redo::trim(target_disk, &ends)?;
+        // Write sealed Journal (0 pages because File::Data pages were already written directly 1x).
+        let _ = Journal::write(target_disk, &stamp, &list, true, |_| Ok(()))?;
+        target_disk.sync(File::Data)?;
+        Database::write_header(target_disk, &stamp)?;
+        target_disk.sync(File::Data)?;
+        if let Some(marker) = replica_marker {
+            target_disk.write_file("__amphora_replica", marker)?;
+            target_disk.sync_file("__amphora_replica")?;
+        }
+        target_disk.sync_dir()?;
+
+        Ok(RestoredSnapshotMeta {
+            snap_ts: self.snap_ts,
+            header: self.header,
+            tree_slots: self.tree_slots,
+            allocated_pages: allocated,
+            total_rows,
+            pages_written,
+        })
     }
 }
 

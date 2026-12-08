@@ -8,6 +8,7 @@
 use super::extended::{Message, Paired, text};
 use super::scram::{self, Binding, ScramSecret, ScramServer};
 use super::wire::{self, Frame, PROTOCOL_3_2, PgError, Reader, SqlState};
+use amphora_engine::storage::versioned::switch::DurableFence;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -227,19 +228,23 @@ pub trait Statements {
     fn sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError>;
     /// Answers with `error` a message that can't be read, and ends what a statement's refusal ends.
     fn refuse(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError>;
-    /// The newest commit this session made, taken before a message so [`Statements::fence`] sees
-    /// the commits the message made.
-    fn mark(&self) -> u64;
-    /// The commit the answers written since `mark` was taken wait on to be durable before they
-    /// may leave (a commit made since, or one they read or were refused by): none when they may
-    /// leave now.
-    fn fence(&self, mark: u64) -> Option<u64>;
-    /// The newest commit durable on disk.
-    fn durable(&self) -> u64;
-    /// Ready once commit `ts` is durable, its waker called by the flush that made it so (never a
-    /// timer), or with the refusal of a flush that failed: what it waited on is then lost or
-    /// unknown, and nothing that waits on it may be answered.
-    fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>>;
+    /// The newest commit fence this session made, taken before a message so [`Statements::fence`]
+    /// sees the commits the message made.
+    fn mark(&self) -> DurableFence;
+    /// The commit fence the answers written since `mark` was taken wait on to be durable before
+    /// they may leave (a commit made since, or one they read or were refused by): none when they
+    /// may leave now.
+    fn fence(&self, mark: DurableFence) -> Option<DurableFence>;
+    /// The newest commit fence durable on disk.
+    fn durable(&self) -> DurableFence;
+    /// Ready once `fence` is durable (or superseded by a newer durable generation), its waker
+    /// called by the flush or generation swap that settled it (never a timer), or with the refusal
+    /// of a flush that failed.
+    fn poll_durable(
+        &mut self,
+        fence: DurableFence,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), PgError>>;
 }
 
 /// PostgreSQL's deadlines of one wait for a lock, from when it began (`ProcSleep`, REL_19_0
@@ -1452,36 +1457,45 @@ impl Session {
         Ok(Step { consumed: 0, next })
     }
 
-    /// The newest commit the session made ([`Statements::mark`]).
+    /// The newest commit fence the session made ([`Statements::mark`]).
     #[must_use]
-    pub fn mark(&self) -> u64 {
-        self.statements.as_ref().map_or(0, |s| s.mark())
+    pub fn mark(&self) -> DurableFence {
+        self.statements
+            .as_ref()
+            .map_or(DurableFence::ZERO, |s| s.mark())
     }
 
-    /// The commit the answers written since `mark` wait on ([`Statements::fence`]). None for a step
-    /// begun while skipping to Sync that committed nothing: it ran nothing, and 19 answers the Sync
-    /// ending the skip with ReadyForQuery alone (REL_19_0 `postgres.c:440-443`, `:4839`,
+    /// The commit fence the answers written since `mark` wait on ([`Statements::fence`]). None for
+    /// a step begun while skipping to Sync that committed nothing: it ran nothing, and 19 answers
+    /// the Sync ending the skip with ReadyForQuery alone (REL_19_0 `postgres.c:440-443`, `:4839`,
     /// `:5054-5065`), so a refusal of what the session's earlier answers waited on, already
     /// answered by the skip's ErrorResponse, is not answered again.
     #[must_use]
-    pub fn fence(&self, mark: u64) -> Option<u64> {
+    pub fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
         let statements = self.statements.as_ref()?;
-        if self.skipped && statements.mark() <= mark {
+        let cur = statements.mark();
+        if self.skipped && (cur.ts == 0 || cur <= mark) {
             return None;
         }
         statements.fence(mark)
     }
 
-    /// The newest commit durable on disk ([`Statements::durable`]).
+    /// The newest commit fence durable on disk ([`Statements::durable`]).
     #[must_use]
-    pub fn durable(&self) -> u64 {
-        self.statements.as_ref().map_or(u64::MAX, |s| s.durable())
+    pub fn durable(&self) -> DurableFence {
+        self.statements
+            .as_ref()
+            .map_or(DurableFence::MAX, |s| s.durable())
     }
 
-    /// Ready once commit `ts` is durable ([`Statements::poll_durable`]).
-    pub fn poll_durable(&mut self, ts: u64, cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+    /// Ready once `fence` is durable ([`Statements::poll_durable`]).
+    pub fn poll_durable(
+        &mut self,
+        fence: DurableFence,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), PgError>> {
         match &mut self.statements {
-            Some(statements) => statements.poll_durable(ts, cx),
+            Some(statements) => statements.poll_durable(fence, cx),
             None => Poll::Ready(Ok(())),
         }
     }
@@ -1736,8 +1750,8 @@ mod tests {
         extended_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         deadlock_calls: usize,
         lock_timeout_calls: usize,
-        /// The commit not yet durable its answers wait on ([`Statements::fence`]).
-        pending: Option<u64>,
+        /// The commit fence not yet durable its answers wait on ([`Statements::fence`]).
+        pending: Option<DurableFence>,
     }
 
     impl Default for StubStatements {
@@ -1852,19 +1866,23 @@ mod tests {
             Ok(None)
         }
 
-        fn mark(&self) -> u64 {
-            0
+        fn mark(&self) -> DurableFence {
+            DurableFence::ZERO
         }
 
-        fn fence(&self, _mark: u64) -> Option<u64> {
+        fn fence(&self, _mark: DurableFence) -> Option<DurableFence> {
             self.pending
         }
 
-        fn durable(&self) -> u64 {
-            u64::MAX
+        fn durable(&self) -> DurableFence {
+            DurableFence::MAX
         }
 
-        fn poll_durable(&mut self, _ts: u64, _cx: &mut Context<'_>) -> Poll<Result<(), PgError>> {
+        fn poll_durable(
+            &mut self,
+            _fence: DurableFence,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), PgError>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -2214,7 +2232,7 @@ mod tests {
     fn a_sync_ending_a_skip_to_sync_waits_on_no_commit() {
         let mut session = ready_session(StubStatements {
             next_flush: Flow::Refused,
-            pending: Some(7),
+            pending: Some(DurableFence::new(0, 7)),
             ..StubStatements::default()
         });
         let mut out = Vec::new();
@@ -2223,8 +2241,8 @@ mod tests {
             .unwrap();
         assert_eq!(step.next, Next::Flush);
         assert_eq!(
-            session.fence(0),
-            Some(7),
+            session.fence(DurableFence::ZERO),
+            Some(DurableFence::new(0, 7)),
             "the refused Flush's answers wait"
         );
         let sync = frame(b'S', b"");
@@ -2234,11 +2252,19 @@ mod tests {
             Next::Continue
         );
         assert_eq!(out, b"Z\x00\x00\x00\x05I");
-        assert_eq!(session.fence(0), None, "the skip's ErrorResponse answered");
+        assert_eq!(
+            session.fence(DurableFence::ZERO),
+            None,
+            "the skip's ErrorResponse answered"
+        );
         out.clear();
         session.step(&sync, &StubRoles, &mut out).unwrap();
         assert_eq!(out, b"Z\x00\x00\x00\x05I");
-        assert_eq!(session.fence(0), Some(7), "a Sync ending no skip waits");
+        assert_eq!(
+            session.fence(DurableFence::ZERO),
+            Some(DurableFence::new(0, 7)),
+            "a Sync ending no skip waits"
+        );
     }
 
     #[test]

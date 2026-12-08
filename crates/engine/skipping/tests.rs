@@ -2826,7 +2826,8 @@ pub(super) mod builds {
         let root = fill_table(&conn, 2);
         db.skipping
             .set(root, 0, Skipping::Measured(Box::new(cracker_due())));
-        let clock = &conn.versioned.as_ref().unwrap().storage().db().v.clock;
+        let vdb = conn.versioned.as_ref().unwrap().storage().db();
+        let clock = &vdb.v.clock;
         let before = clock.published();
         let build = start_build(&conn, root, 2).unwrap();
         assert_eq!(build.join().unwrap(), BuildEnd::Installed);
