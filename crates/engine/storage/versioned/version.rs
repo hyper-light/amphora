@@ -20278,7 +20278,7 @@ impl VersionedOverlay {
         tree: u64,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
-        cmp: Option<&dyn Fn(&[u8], &[u8]) -> Order>,
+        cmp: Option<page::Compare<'_>>,
     ) -> Result<()> {
         self.check_mutable()?;
         // 1. Read-only scan to find all keys to veto and compute exact required budget up front.
@@ -20372,7 +20372,7 @@ impl VersionedOverlay {
         &self,
         tree: u64,
         base_rows: Vec<(Vec<u8>, Vec<u8>)>,
-        cmp: &dyn Fn(&[u8], &[u8]) -> Order,
+        cmp: page::Compare<'_>,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut chain: SmallVec<[&Self; 8]> = SmallVec::new();
         let mut cur: Option<&Self> = Some(self);
