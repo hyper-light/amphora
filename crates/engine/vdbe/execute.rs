@@ -24799,6 +24799,12 @@ pub fn op_morsel_aggregate(
         crate::storage::versioned::version::Snapshot,
     )> = None;
     if let Some(switch) = connection.versioned.as_ref() {
+        // Speculative capture buffers writes in a connection-local overlay that neither column
+        // copies nor parallel B-link morsels see; route through the serial VDBE cursor loop.
+        if switch.is_speculative() {
+            state.pc = data.target_pc_serial.as_offset_int();
+            return Ok(InsnFunctionStepResult::Step);
+        }
         use crate::storage::versioned::columns_sql::{Handed, RowsTiming};
         use crate::storage::versioned::switch::Reading;
         let is_columnar = program.table_references.joined_tables().iter().any(|t| {
@@ -24891,9 +24897,13 @@ pub fn op_morsel_aggregate(
             .map_err(|_| Box::new(LimboError::OutOfMemory))?;
         parameters.extend(state.parameters.iter().cloned());
     }
-    let versioned_source = versioned_reading
-        .as_ref()
-        .map(|(switch, _, snap)| (switch.storage().db().clone(), *snap));
+    let versioned_source = versioned_reading.as_ref().map(|(switch, reading, snap)| {
+        let db = match reading {
+            crate::storage::versioned::switch::Reading::Own(own) => Arc::clone(&own.gen.db),
+            crate::storage::versioned::switch::Reading::Txn(_) => Arc::clone(&*switch.db()),
+        };
+        (db, *snap)
+    });
     let jit_dialect = if connection.dialect().name() == "postgres" {
         crate::vdbe::copy_patch::Dialect::Postgres
     } else {
@@ -25281,9 +25291,9 @@ pub fn op_morsel_aggregate(
                         "versioned storage: the transaction has ended".into(),
                     )));
                 };
-                let db = switch.storage().db();
+                let db = switch.db();
                 keep_versioned_read(
-                    db,
+                    &db,
                     txn,
                     tree_of(data.root_page)?,
                     data.rowid_range.0,
@@ -25291,7 +25301,7 @@ pub fn op_morsel_aggregate(
                 )?;
                 for join in &data.joins {
                     keep_versioned_read(
-                        db,
+                        &db,
                         txn,
                         tree_of(join.root_page)?,
                         join.rowid_range.0,

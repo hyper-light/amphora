@@ -6461,4 +6461,229 @@ mod control_tests {
             node_pg.display()
         )));
     }
+
+    /// V2-#11 regression: directly drives BOTH production daemon fence adapters
+    /// (`ObservedStatements` and `SqlEngine`) holding real pending fenced replies across
+    /// `Storage::install_snapshot()` with equal `schema_cookie` and strictly lower replacement
+    /// clock (`ts_new < ts_old`), verifying `Lifecycle::in_flight` / `active_guard` settlement,
+    /// `FrameWriter` byte release, and post-swap visibility on both adapters.
+    #[test]
+    fn observed_statements_and_sqlengine_fence_adapters_settle_across_equal_cookie_lower_clock() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+
+        // --- Part 1: Production `ObservedStatements` adapter ---
+        let make_pg_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let io: Arc<dyn amphora_engine::IO> =
+                Arc::new(amphora_engine::PlatformIO::new().unwrap());
+            let opts =
+                amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                    .db_opts(amphora_engine::DatabaseOpts::new())
+                    .with_versioned_storage();
+            let db =
+                amphora_engine::Database::open(io, dir.path().join(name).to_str().unwrap(), opts)
+                    .unwrap();
+            let c = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (pg_snap1, pg_c1) = make_pg_snap("obs_pg1.db", "gen1-obs");
+        let (pg_snap2, pg_c2) = make_pg_snap("obs_pg2.db", "gen2-obs");
+        assert_eq!(pg_c1, pg_c2);
+
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::PlatformIO::new().unwrap());
+        let opts =
+            amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                .db_opts(amphora_engine::DatabaseOpts::new())
+                .with_versioned_storage();
+        let pg_db = amphora_engine::Database::open(
+            io,
+            dir.path().join("obs_live_pg.db").to_str().unwrap(),
+            opts,
+        )
+        .unwrap();
+        let pg_conn = pg_db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        let pg_storage = pg_conn.versioned_storage().unwrap();
+        pg_storage
+            .install_snapshot(&pg_snap1[..], None, None)
+            .unwrap();
+
+        let lifecycle = Arc::new(Lifecycle::new());
+        lifecycle.mark_ready();
+        let metrics = Arc::new(DaemonMetrics::new());
+        let gate = SessionGate::new(
+            1,
+            Some(8),
+            Arc::clone(&budget),
+            Arc::clone(&lifecycle),
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        let permit = gate.try_admit(0, Protocol::Pg).unwrap();
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut obs = ObservedStatements {
+            inner: Executor::new(
+                Arc::clone(&pg_conn),
+                "ada",
+                zone,
+                Box::new(crate::postgres::execute::system_clock),
+            ),
+            lifecycle: Arc::clone(&lifecycle),
+            metrics,
+            active_guard: None,
+            started: None,
+            _permit: permit,
+        };
+
+        let pg_writer = pg_db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        pg_writer.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            pg_writer
+                .execute(format!("INSERT INTO kv VALUES ({i}, 'o-{i}')"))
+                .unwrap();
+        }
+        let old_pg_fence = pg_writer.last_versioned_commit_fence();
+        assert_eq!(old_pg_fence.gen_id, 1);
+        assert!(old_pg_fence.ts >= 50);
+
+        pg_conn.set_versioned_deferred_sync(true);
+        let mark = obs.mark();
+        let mut out = Vec::new();
+        obs.simple_query("INSERT INTO kv VALUES (61, 'held-obs')", &mut out)
+            .unwrap();
+        let held_pg = obs
+            .fence(mark)
+            .expect("ObservedStatements deferred write on gen-1 must fence");
+        assert!(held_pg > old_pg_fence);
+        assert!(
+            obs.active_guard.is_some() && lifecycle.in_flight() == 1,
+            "ObservedStatements must retain active_guard while reply is fenced"
+        );
+
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(obs.poll_durable(held_pg, &mut cx), Poll::Pending));
+
+        let (pg_gen2, _) = pg_storage
+            .install_snapshot(&pg_snap2[..], None, None)
+            .unwrap();
+        assert_eq!(pg_gen2, 2);
+        assert!(pg_storage.durable_fence().ts < old_pg_fence.ts);
+        assert!(wake_flag.0.load(Ordering::SeqCst));
+        assert!(matches!(
+            obs.poll_durable(held_pg, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(
+            obs.active_guard.is_none() && lifecycle.in_flight() == 0,
+            "ObservedStatements must release active_guard after superseded fence settles"
+        );
+
+        out.clear();
+        obs.simple_query("SELECT v FROM kv WHERE k = 1", &mut out)
+            .unwrap();
+        assert!(
+            out.windows(b"gen2-obs".len()).any(|w| w == b"gen2-obs"),
+            "ObservedStatements must serve gen2-obs after equal-cookie swap"
+        );
+
+        // --- Part 2: Production `SqlEngine` + `FrameWriter` adapter ---
+        let make_sq_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let db = SqliteVersionedDb::open(&dir.path().join(name), Arc::clone(&budget)).unwrap();
+            let c = db.connect().unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (sq_snap1, sq_c1) = make_sq_snap("se_sq1.db", "gen1-se");
+        let (sq_snap2, sq_c2) = make_sq_snap("se_sq2.db", "gen2-se");
+        assert_eq!(sq_c1, sq_c2);
+
+        let sq_db =
+            SqliteVersionedDb::open(&dir.path().join("se_live.db"), Arc::clone(&budget)).unwrap();
+        let sq_writer = sq_db.connect().unwrap();
+        let sq_storage = sq_writer.versioned_storage().unwrap();
+        sq_storage
+            .install_snapshot(&sq_snap1[..], None, None)
+            .unwrap();
+
+        sq_writer.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            sq_writer
+                .execute(format!("INSERT INTO kv VALUES ({i}, 's-{i}')"))
+                .unwrap();
+        }
+        let old_sq_fence = sq_writer.last_versioned_commit_fence();
+        assert_eq!(old_sq_fence.gen_id, 1);
+        assert!(old_sq_fence.ts >= 50);
+
+        let mut engine = SqlEngine::Sqlite(Session::new(&sq_db, Arc::clone(&budget)));
+        let mut fw = crate::sqlite_wire::FrameWriter::new(Arc::clone(&budget));
+        let mark = engine.mark();
+        let at = fw.len();
+        let far = Instant::now() + Duration::from_secs(30);
+        let poll_now = |mut fut: Pin<&mut dyn Future<Output = Result<(), Refusal>>>| {
+            let w = Waker::noop();
+            let mut c = Context::from_waker(w);
+            fut.as_mut().poll(&mut c)
+        };
+        if let SqlEngine::Sqlite(Ok(ref mut session)) = engine {
+            let (cnt_id, _) = session.prepare("SELECT count(*) FROM kv").unwrap();
+            let mut empty_params = Vec::new();
+            let mut fut =
+                Box::pin(session.read_into_owned(cnt_id, &mut empty_params, &mut fw, far));
+            let w = Waker::noop();
+            let mut c = Context::from_waker(w);
+            assert!(matches!(fut.as_mut().poll(&mut c), Poll::Ready(Ok(true))));
+        } else {
+            panic!("expected SqlEngine::Sqlite(Ok(_))");
+        }
+        let held_sq = engine
+            .fence(mark)
+            .expect("SqlEngine reading undurable gen-1 commits must fence");
+        assert!(held_sq >= old_sq_fence);
+        fw.answered(at, Some(held_sq));
+        assert_eq!(fw.ready(engine.durable()), 0);
+        assert_eq!(fw.waiting_on(), Some(held_sq));
+
+        let (sq_gen2, _) = sq_storage
+            .install_snapshot(&sq_snap2[..], None, None)
+            .unwrap();
+        assert_eq!(sq_gen2, 2);
+        assert!(sq_storage.durable_fence().ts < old_sq_fence.ts);
+
+        let mut dur_fut = Box::pin(engine.durable_through(held_sq));
+        assert!(matches!(poll_now(dur_fut.as_mut()), Poll::Ready(Ok(()))));
+        assert_eq!(fw.ready(engine.durable()), fw.len());
+        assert_eq!(fw.waiting_on(), None);
+    }
 }

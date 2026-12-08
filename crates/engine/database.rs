@@ -850,6 +850,9 @@ pub struct Database<
     pub(crate) skipping: crate::skipping::SkipRegistry,
     pub(crate) allocators: DatabaseAllocators<A, F>,
     pub(crate) schema: Arc<Mutex<Arc<Schema>>>,
+    /// Storage generation ID that [`Self::schema`] was last populated from (`0` before the first
+    /// `install_snapshot` reload; incremented monotonically via [`Self::replace_schema_for_gen`]).
+    pub(crate) schema_gen: AtomicU64,
     pub db_file: Arc<dyn DatabaseStorage>,
     pub path: String,
     wal_path: String,
@@ -1126,6 +1129,7 @@ impl Database {
                 s.generated_columns_enabled = opts.enable_generated_columns;
                 s
             }))),
+            schema_gen: AtomicU64::new(0),
             _shared_page_cache: shared_page_cache,
             learned_costs,
             row_changes: Arc::new(crate::row_changes::RowChanges::new()),
@@ -3125,7 +3129,12 @@ impl Database {
         )?;
         // Amphora (G7 step 2): the database was opened on the pager's schema; the storage made
         // now holds its own (`sqlite_schema` as its tree 1), which the database takes.
-        if made {
+        if made
+            || conn
+                .versioned
+                .as_ref()
+                .is_some_and(|switch| switch.schema_gen_stale())
+        {
             conn.load_versioned_schema()?;
         }
         Ok(conn)
@@ -3147,7 +3156,12 @@ impl Database {
             Some(context),
             StatsRefresh::Blocking,
         )?;
-        if made {
+        if made
+            || conn
+                .versioned
+                .as_ref()
+                .is_some_and(|switch| switch.schema_gen_stale())
+        {
             conn.load_versioned_schema()?;
         }
         Ok(conn)
@@ -3199,7 +3213,12 @@ impl Database {
                     None,
                     StatsRefresh::Deferred,
                 )?;
-                if made {
+                if made
+                    || conn
+                        .versioned
+                        .as_ref()
+                        .is_some_and(|switch| switch.schema_gen_stale())
+                {
                     conn.load_versioned_schema()?;
                 }
                 state.conn = Some(conn.clone());
@@ -3302,6 +3321,10 @@ impl Database {
         context: Option<Arc<dyn Any + Send + Sync>>,
     ) -> Result<Arc<Connection>> {
         let encryption_cipher = self.encryption_cipher_mode.get();
+        let (initial_schema, db_schema_gen) = {
+            let guard = self.schema.lock();
+            (guard.clone(), self.schema_gen.load(Ordering::Acquire))
+        };
         let versioned = self
             // The switch in the environment opens a storage the database already has (one to
             // recover) as soon as the database opens; a fresh one is made by the first
@@ -3312,7 +3335,14 @@ impl Database {
                 crate::storage::versioned::switch::asked() && self.versioned_found(),
                 None,
             )?
-            .map(|s| Arc::new(crate::storage::versioned::switch::Switch::new(s)));
+            .map(|s| {
+                Arc::new(
+                    crate::storage::versioned::switch::Switch::new_with_schema_gen(
+                        s,
+                        db_schema_gen,
+                    ),
+                )
+            });
         let conn = Arc::new(Connection {
             cost_runs: Default::default(),
             versioned,
@@ -3321,7 +3351,8 @@ impl Database {
             db: self.clone(),
             context,
             pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
+            schema: RwLock::new(initial_schema),
+            speculative_base_schema: crate::sync::Mutex::new(None),
             database_schemas: RwLock::new(HashMap::default()),
             pinned_attached_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
@@ -4875,6 +4906,32 @@ impl Database {
 
     pub(crate) fn replace_schema(&self, schema: Arc<Schema>) {
         *self.schema.lock() = schema;
+    }
+
+    /// Publishes `schema` loaded from storage generation `gen_id`, atomically updating
+    /// [`Self::schema_gen`] under the schema lock. A strictly newer generation replaces the shared
+    /// schema unconditionally (even if its `schema_version` cookie is equal or lower); within the
+    /// same generation only equal-or-newer `schema_version` is accepted so in-generation DDL is
+    /// never regressed.
+    pub(crate) fn replace_schema_for_gen(&self, schema: Arc<Schema>, gen_id: u64) {
+        let mut current = self.schema.lock();
+        let cur_gen = self.schema_gen.load(Ordering::Acquire);
+        if gen_id > cur_gen
+            || (gen_id == cur_gen && schema.schema_version >= current.schema_version)
+        {
+            *current = schema;
+            self.schema_gen.store(gen_id, Ordering::Release);
+        }
+    }
+
+    /// Returns the shared schema if it was already populated for storage generation `gen_id`.
+    pub(crate) fn schema_for_gen(&self, gen_id: u64) -> Option<Arc<Schema>> {
+        let current = self.schema.lock();
+        if self.schema_gen.load(Ordering::Acquire) == gen_id {
+            Some(current.clone())
+        } else {
+            None
+        }
     }
 
     /// Register an `InternalVirtualTable` into this database's catalog. The

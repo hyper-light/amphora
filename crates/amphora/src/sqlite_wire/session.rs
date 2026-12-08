@@ -1231,7 +1231,7 @@ impl Session {
         statement.set_query_timeout_override(Some(timeout));
         let mut sink = Rows::default();
         let conn = &self.conn;
-        let before = conn.last_versioned_commit_ts();
+        let before = conn.last_versioned_commit_fence();
         let mut stepping = Stepping {
             statement,
             ran: false,
@@ -1638,7 +1638,7 @@ async fn step_statement(
     *needs_reset = true;
     statement.reset().map_err(Ran::Engine)?;
     statement.set_query_timeout_override(Some(Some(left)));
-    let before = conn.last_versioned_commit_ts();
+    let before = conn.last_versioned_commit_fence();
     let mut stepping = Stepping {
         statement,
         ran: false,
@@ -1747,11 +1747,16 @@ fn finish(statement: &mut Statement) {
     }
 }
 
-fn settled(conn: &Connection, before: u64, ran: Result<(), Ran>) -> Result<(), Ran> {
+fn settled(conn: &Connection, before: DurableFence, ran: Result<(), Ran>) -> Result<(), Ran> {
     match ran {
-        Err(Ran::Engine(error)) if conn.last_versioned_commit_ts() > before => {
-            tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
-            Err(Ran::Refused(Refusal::UnknownOutcome))
+        Err(Ran::Engine(error)) => {
+            let after = conn.last_versioned_commit_fence();
+            if after.ts > 0 && after > before {
+                tracing::error!(target: "amphora.sqlite_wire", event = "commit_not_durable", %error);
+                Err(Ran::Refused(Refusal::UnknownOutcome))
+            } else {
+                Err(Ran::Engine(error))
+            }
         }
         ran => ran,
     }
@@ -2719,5 +2724,126 @@ mod tests {
         );
         session.close(sel_id).unwrap();
         assert_eq!(budget.held(Use::Sessions), 0);
+    }
+
+    /// V2-#9 + V2-#11 regression: `settled()` compares generation-bound `DurableFence` (not raw
+    /// `ts`), and `Session` + `FrameWriter` release held fenced replies cleanly across
+    /// `Storage::install_snapshot()` with equal `schema_cookie` and a strictly lower replacement
+    /// clock (`ts_new < ts_old`).
+    #[test]
+    fn settled_and_frame_writer_handle_lower_clock_snapshot_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = crate::memory::process();
+
+        let make_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let db = SqliteVersionedDb::open(&dir.path().join(name), Arc::clone(&budget)).unwrap();
+            let c = db.connect().unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (snap1, c1) = make_snap("s1.db", "gen1");
+        let (snap2, c2) = make_snap("s2.db", "gen2");
+        assert_eq!(c1, c2);
+
+        let db = SqliteVersionedDb::open(&dir.path().join("live.db"), Arc::clone(&budget)).unwrap();
+        let writer_conn = db.connect().unwrap();
+        let storage = writer_conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        // Push 60 deferred commits on gen-1 so gen-1 clock >> gen-2 clock and flusher lags.
+        writer_conn.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            writer_conn
+                .execute(format!("INSERT INTO kv VALUES ({i}, 'r-{i}')"))
+                .unwrap();
+        }
+        let high_fence = writer_conn.last_versioned_commit_fence();
+        assert_eq!(high_fence.gen_id, 1);
+        assert!(high_fence.ts >= 50);
+        assert!(storage.durable_fence() < high_fence);
+
+        // 1. Session + FrameWriter hold a pending fenced reply on gen-1, then release on gen-2 swap.
+        let mut session = Session::new(&db, Arc::clone(&budget)).unwrap();
+        let mut fw = FrameWriter::new(Arc::clone(&budget));
+        let (cnt_id, _) = session.prepare("SELECT count(*) FROM kv").unwrap();
+        let at = fw.len();
+        let mark = session.mark();
+        assert!(block_on(session.read_into_owned(cnt_id, &mut vec![], &mut fw, far())).unwrap());
+        let held_fence = session
+            .fence(mark)
+            .expect("reading undurable gen-1 commits must fence");
+        assert_eq!(held_fence.gen_id, 1);
+        assert!(held_fence >= high_fence);
+        fw.answered(at, Some(held_fence));
+        assert_eq!(
+            fw.ready(session.durable()),
+            0,
+            "held reply must emit 0 bytes while gen-1 flush is pending"
+        );
+        assert_eq!(fw.waiting_on(), Some(held_fence));
+
+        let (gen2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+        assert_eq!(gen2, 2);
+        let gen2_durable = storage.durable_fence();
+        assert_eq!(gen2_durable.gen_id, 2);
+        assert!(gen2_durable.ts < high_fence.ts);
+
+        block_on(session.durable_through(held_fence)).unwrap();
+        assert_eq!(
+            fw.ready(session.durable()),
+            fw.len(),
+            "held reply must release once gen-2 supersedes gen-1"
+        );
+        assert_eq!(fw.waiting_on(), None);
+
+        // Next read on same Session seamlessly refreshes across equal schema_cookie and sees gen-2.
+        let (sel_id, _) = session.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
+        let got = read_encoded(&mut session, &budget, sel_id, 1);
+        assert_eq!(got.rows, [[Value::Text("gen2".into())]]);
+
+        // 2. `settled()` across lower-clock generation swap:
+        //    (a) Pre-commit engine error on gen-2 (no commit on gen-2 -> after.ts == 0) preserves
+        //        the original `Ran::Engine` instead of false `UnknownOutcome`.
+        let pre_err = writer_conn.execute("INSERT INTO nonexistent_tbl VALUES (1)");
+        assert!(pre_err.is_err());
+        let res_no_commit = settled(
+            &writer_conn,
+            high_fence,
+            Err(Ran::Engine(LimboError::Corrupt("syntax".into()))),
+        );
+        assert!(
+            matches!(res_no_commit, Err(Ran::Engine(_))),
+            "pre-commit error on lower-clock gen-2 must not produce false UnknownOutcome"
+        );
+
+        //    (b) Post-commit durability error on gen-2 (`ts_new < high_fence.ts`, `gen_id == 2`)
+        //        MUST convert to `Refusal::UnknownOutcome` despite `after.ts < before.ts`!
+        writer_conn
+            .execute("INSERT INTO kv VALUES (2, 'post-swap')")
+            .unwrap();
+        let after_gen2 = writer_conn.last_versioned_commit_fence();
+        assert_eq!(after_gen2.gen_id, 2);
+        assert!(
+            after_gen2.ts > 0 && after_gen2.ts < high_fence.ts,
+            "non-vacuity: gen-2 commit ts {} must be strictly lower than gen-1 ts {}",
+            after_gen2.ts,
+            high_fence.ts
+        );
+        let res_committed = settled(
+            &writer_conn,
+            high_fence,
+            Err(Ran::Engine(LimboError::Corrupt("flush failed".into()))),
+        );
+        assert!(
+            matches!(res_committed, Err(Ran::Refused(Refusal::UnknownOutcome))),
+            "post-commit error on lower-clock gen-2 must return UnknownOutcome"
+        );
     }
 }

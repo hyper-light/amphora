@@ -4445,51 +4445,60 @@ impl Program {
                 // atomically in one compound redo record with zero pager writes. When main schema
                 // changed, wrap versioned commit + shared schema publish in `SchemaHeaderWriteGuard`
                 // so lock-free `schema_cookie_packed` advances atomically with `Database::schema`.
-                let ended =
-                    if !rollback && main_schema_changed && self.connection.versioned.is_some() {
-                        let main_res = if let Some(main) = self.connection.versioned.as_ref() {
-                            let _header_guard = main.storage().begin_schema_header_write();
-                            let res = main.finish(false);
-                            if res.is_ok() {
-                                let schema = self.connection.schema.read().clone();
-                                self.connection.db.update_schema_if_newer(schema);
-                            }
-                            res
-                        } else {
-                            Ok(())
-                        };
-                        if main_res.is_ok() {
-                            self.finish_attached_versioned(false)
-                        } else {
-                            let _ = self.finish_attached_versioned(true);
-                            main_res
+                let is_speculative_main = self
+                    .connection
+                    .versioned
+                    .as_ref()
+                    .is_some_and(|main| main.is_speculative());
+                let ended = if !rollback
+                    && main_schema_changed
+                    && self.connection.versioned.is_some()
+                    && !is_speculative_main
+                {
+                    let main_res = if let Some(main) = self.connection.versioned.as_ref() {
+                        let _header_guard = main.storage().begin_schema_header_write();
+                        let res = main.finish(false);
+                        if res.is_ok() {
+                            let schema = self.connection.schema.read().clone();
+                            self.connection.db.update_schema_if_newer(schema);
                         }
-                    } else if !rollback
-                        && async_durable
-                        && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
-                    {
-                        if let Some(main) = self.connection.versioned.as_ref() {
-                            match main.finish_with_durability(false, true) {
-                                Ok(Some(fence)) => {
-                                    program_state.pending_durable = Some((Arc::clone(main), fence));
-                                    Ok(())
-                                }
-                                Ok(None) => Ok(()),
-                                Err(e) => Err(e),
+                        res
+                    } else {
+                        Ok(())
+                    };
+                    if main_res.is_ok() {
+                        self.finish_attached_versioned(false)
+                    } else {
+                        let _ = self.finish_attached_versioned(true);
+                        main_res
+                    }
+                } else if !rollback
+                    && async_durable
+                    && !is_speculative_main
+                    && !self.connection.has_non_main_pagers.load(Ordering::Acquire)
+                {
+                    if let Some(main) = self.connection.versioned.as_ref() {
+                        match main.finish_with_durability(false, true) {
+                            Ok(Some(fence)) => {
+                                program_state.pending_durable = Some((Arc::clone(main), fence));
+                                Ok(())
                             }
-                        } else {
-                            Ok(())
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
                         }
                     } else {
-                        let main_res = self
-                            .connection
-                            .versioned
-                            .as_ref()
-                            .map_or(Ok(()), |switch| switch.finish(rollback));
-                        let attached_res =
-                            self.finish_attached_versioned(rollback || main_res.is_err());
-                        main_res.and(attached_res)
-                    };
+                        Ok(())
+                    }
+                } else {
+                    let main_res = self
+                        .connection
+                        .versioned
+                        .as_ref()
+                        .map_or(Ok(()), |switch| switch.finish(rollback));
+                    let attached_res =
+                        self.finish_attached_versioned(rollback || main_res.is_err());
+                    main_res.and(attached_res)
+                };
                 // Restore connection-local main schema on rollback or refused DDL commit when no
                 // pager rollback ran (versioned DDL never takes a pager write lock).
                 if main_schema_changed
@@ -4497,8 +4506,16 @@ impl Program {
                     && self.connection.main_versioned().is_some()
                 {
                     let _mutation_guard = self.connection.begin_schema_mutation();
-                    let shared_schema = self.connection.db.schema.lock().clone();
-                    self.connection.replace_main_schema(shared_schema);
+                    let restored_schema = if is_speculative_main {
+                        self.connection
+                            .speculative_base_schema
+                            .lock()
+                            .clone()
+                            .unwrap_or_else(|| self.connection.db.schema.lock().clone())
+                    } else {
+                        self.connection.db.schema.lock().clone()
+                    };
+                    self.connection.replace_main_schema(restored_schema);
                     self.connection.bump_prepare_context_generation();
                 }
                 // A skipping summary that took this writer's writes holds the newest commit once
@@ -4506,6 +4523,7 @@ impl Program {
                 // end is told, not read from the positions. Read-only transactions never write
                 // skipping summaries, so skip the shared database touch when `tx_state` is `Read`.
                 if matches!(tx_state, TransactionState::Write { .. })
+                    && !is_speculative_main
                     && self.connection.main_versioned().is_some()
                     && self.connection.db.skipping.installs() != 0
                 {

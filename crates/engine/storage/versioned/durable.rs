@@ -1975,6 +1975,20 @@ impl HeaderAuthority {
     }
 }
 
+/// Deferred Windows-safe directory removal executed strictly AFTER `Database`'s `disk`, `v`, and
+/// `redo` fields have dropped and closed every OS file handle on `gen-<old>/` (`CLAUDE.md §12`).
+pub(crate) struct RetiredGenCleanup {
+    root_disk: Arc<dyn Disk>,
+    dir_name: String,
+}
+
+impl Drop for RetiredGenCleanup {
+    fn drop(&mut self) {
+        let _ = self.root_disk.remove_dir_all(&self.dir_name);
+        let _ = self.root_disk.sync_dir();
+    }
+}
+
 pub struct Database {
     disk: Arc<dyn Disk>,
     pub v: Versioned,
@@ -2048,6 +2062,22 @@ pub struct Database {
     /// Serializes parallel `Op::EpochSeal` flush/emission order across concurrent sync callers so
     /// lane 0 always receives strictly ascending seal timestamps (`T-T1.3.1`).
     seal_flush_lock: Mutex<()>,
+    /// Deferred generation directory cleanup armed when superseded by `Storage::install_snapshot`.
+    /// MUST remain the LAST field of `Database`: Rust drops fields in declaration order, so `disk`,
+    /// `v`, `redo`, `bg_checkpoint`, and `durable_flusher` close every OS file handle before
+    /// `RetiredGenCleanup::drop` executes `remove_dir_all` (prevents Windows
+    /// `ERROR_SHARING_VIOLATION` even when a recycled `VersionedCursor` keeps `Arc<Database>`).
+    retired_cleanup: Mutex<Option<RetiredGenCleanup>>,
+}
+
+impl Database {
+    /// Arms deferred removal of `dir_name` under `root_disk` when the final `Arc<Database>` drops.
+    pub(crate) fn arm_retire_unlink(&self, root_disk: Arc<dyn Disk>, dir_name: String) {
+        *self.retired_cleanup.lock() = Some(RetiredGenCleanup {
+            root_disk,
+            dir_name,
+        });
+    }
 }
 
 impl Drop for Database {
@@ -2904,6 +2934,7 @@ impl Database {
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(replay.newest)),
             seal_flush_lock: Mutex::new(()),
+            retired_cleanup: Mutex::new(None),
         })
     }
 
@@ -3135,6 +3166,7 @@ impl Database {
             advance_subscribers_count: AtomicUsize::new(0),
             advance_hub: Arc::new(DurableAdvanceHub::new(0)),
             seal_flush_lock: Mutex::new(()),
+            retired_cleanup: Mutex::new(None),
         })
     }
 
@@ -3188,9 +3220,9 @@ impl Database {
         }
         let ready = self.v.ready_drop(tree)?;
         self.log_alone(d, Op::Dropped { tree }, |at| ready.mark(at))?;
-        self.orders.lock().remove(&tree);
         // The drop is durable: a dropped slot left unretired here is retired by the next
-        // collection or drop, which retry it.
+        // collection or drop, which retry it. Retain comparator bytes in `self.orders` until
+        // physical tree retirement so any active pinned snapshot still exports the exact order.
         if let Err(error) = self.v.dropped(tree) {
             tracing::warn!(
                 target: "amphora.versioned",
@@ -3200,6 +3232,7 @@ impl Database {
                 "a durable drop's slot was left for the next collection to retire"
             );
         }
+        self.orders.lock().retain(|&t, _| !self.v.tree_retired(t));
         Ok(())
     }
 
@@ -5037,16 +5070,20 @@ impl Database {
                             ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
                         }
                         let mut orders = self.orders.lock();
+                        let mut any_dropped = false;
                         for ddl in &pending_ddl {
                             match ddl {
                                 PendingDdl::Ordered { tree, order } => {
                                     orders.insert(*tree, order.clone());
                                 }
-                                PendingDdl::Dropped { tree } => {
-                                    orders.remove(tree);
+                                PendingDdl::Dropped { .. } => {
+                                    any_dropped = true;
                                 }
                                 PendingDdl::Made { .. } => {}
                             }
+                        }
+                        if any_dropped {
+                            orders.retain(|&t, _| !self.v.tree_retired(t));
                         }
                     }
                     if let (Some((effective, updated_content_mask)), Some(hdr_guard)) =
@@ -6085,7 +6122,9 @@ impl Database {
         }
 
         // 1. Pre-scan orders for newly created trees in this batch and reconcile/quiesce any
-        //    pre-existing local EscrowSlots on touched rows or dropped trees before opening `txn`.
+        //    pre-existing local EscrowSlots on touched user rows or dropped trees before opening
+        //    `txn`. Overflow (`tree=2`), reserved system trees, and trees without active escrow
+        //    slots are skipped so `user_tree()` is never invoked on non-user trees.
         let mut batch_orders: FxHashMap<u64, &[u8]> = FxHashMap::default();
         let has_escrow = self.v.has_escrow();
         for op in ops {
@@ -6093,13 +6132,21 @@ impl Database {
                 Op::Ordered { tree, order } => {
                     batch_orders.insert(*tree, order.as_slice());
                 }
-                Op::Dropped { tree } if has_escrow => {
+                Op::Dropped { tree }
+                    if has_escrow
+                        && *tree != self.overflow
+                        && !redo::is_system_tree(*tree)
+                        && self.v.tree_has_active_escrow(*tree) =>
+                {
                     let _ = self.quiesce_escrow_tree(d, *tree)?;
                 }
                 Op::Put { tree, key, .. }
                 | Op::Remove { tree, key }
                 | Op::EscrowAdd { tree, key, .. }
-                    if has_escrow =>
+                    if has_escrow
+                        && *tree != self.overflow
+                        && !redo::is_system_tree(*tree)
+                        && self.v.tree_has_active_escrow(*tree) =>
                 {
                     let _ = self.quiesce_escrow_row(d, *tree, key)?;
                 }
@@ -6108,7 +6155,7 @@ impl Database {
         }
 
         // 2. Apply all resolved ops in one atomic MVCC transaction (raw cells including tree=2
-        //    overflow chunks, transactional DDL, monotonic header merge, and registration-
+        //    overflow chunks, transactional DDL, sparse/monotonic header merge, and registration-
         //    independent EscrowAdd).
         let mut txn = self.begin()?;
         let apply_res: Result<()> = (|| {
@@ -6147,6 +6194,13 @@ impl Database {
                         if *tree == 1 {
                             schema_or_header_changed = true;
                         }
+                    }
+                    Op::Put { tree, key, value } if *tree == redo::HEADER_DELTA_TREE => {
+                        let delta = redo::decode_header_delta_op(key, value)?;
+                        let cur = self.header.latest();
+                        let merged = delta.apply_to(cur).with_monotonic_oid(cur.pg_next_oid);
+                        self.set_header(&mut txn, merged)?;
+                        schema_or_header_changed = true;
                     }
                     Op::Put { tree, key, value } => {
                         let _changing = self.gate.read();
@@ -6232,7 +6286,7 @@ impl Database {
         })();
 
         if let Err(err) = apply_res {
-            let _ = self.abort(txn, d);
+            let _ = self.abort_suppressing_oid_redo(txn, d);
             return Err(err);
         }
 
@@ -6265,25 +6319,57 @@ impl Database {
         })
     }
 
+    /// Physical byte weight of one row cell (`key + inline val + 8B overhead`), plus all `tree=2`
+    /// overflow chunk cells when the value continues in the overflow tree (`O(1)` skip for inline
+    /// rows).
+    fn row_physical_bytes(
+        &self,
+        d: &mut Descender,
+        snap: &Snapshot,
+        tree: u64,
+        key: &[u8],
+        val: &[u8],
+    ) -> Result<u64> {
+        let mut total = u64::try_from(key.len().saturating_add(val.len()).saturating_add(8))
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        if overflow::continues(key, val) {
+            let max_chunks = overflow::max_chunks(key)?;
+            for idx in 0..=max_chunks {
+                let ck = overflow::chunk_key(tree, key, idx);
+                let chunk = self.v.with_tree_at(self.overflow, snap, |chunks| {
+                    chunks.get(&self.v.pool, d, &self.v.clock, snap, &ck)
+                })?;
+                match chunk {
+                    Some(bytes) => {
+                        let cb =
+                            u64::try_from(ck.len().saturating_add(bytes.len()).saturating_add(8))
+                                .map_err(|_| LimboError::IntegerOverflow)?;
+                        total = total.checked_add(cb).ok_or(LimboError::IntegerOverflow)?;
+                    }
+                    None => break,
+                }
+            }
+        }
+        Ok(total)
+    }
+
     /// Unconditional tree size measurement alongside an optional balanced split key
     /// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
     ///
     /// Uses a two-pass scan at one pinned snapshot (`O(single key)` RAM, zero full-tree key
-    /// buffer): empty trees return `{ used_bytes: 0, split: None }`, 1-key groups return
-    /// `{ used_bytes > 0, split: None }`, and `>= 2`-key trees return the split key minimizing
-    /// `|left_bytes - right_bytes|` with strictly positive weight on both sides.
+    /// buffer), accounting for both inline cells and `tree=2` overflow chunks: empty trees return
+    /// `{ used_bytes: 0, split: None }`, 1-key groups return `{ used_bytes > 0, split: None }`, and
+    /// `>= 2`-key trees return the split key minimizing `|left_bytes - right_bytes|` with strictly
+    /// positive weight on both sides.
     pub fn measure_and_split(&self, tree: u64) -> Result<GroupMeasure> {
         let snap = self.snapshot()?;
         let res = (|| -> Result<GroupMeasure> {
             let mut d = Descender::new();
+            let mut ov_d = Descender::new();
             let mut total_rows: u64 = 0;
             let mut total_bytes: u64 = 0;
             self.v.for_each_row_at(&mut d, &snap, tree, |key, val| {
-                // Exact logical cell payload weight plus 8-byte slot/cell overhead (`> 0` even for
-                // empty key/value cells so 1-key groups always report `used_bytes > 0`).
-                let row_bytes =
-                    u64::try_from(key.len().saturating_add(val.len()).saturating_add(8))
-                        .map_err(|_| LimboError::IntegerOverflow)?;
+                let row_bytes = self.row_physical_bytes(&mut ov_d, &snap, tree, key, &val)?;
                 total_rows = total_rows
                     .checked_add(1)
                     .ok_or(LimboError::IntegerOverflow)?;
@@ -6302,9 +6388,7 @@ impl Database {
             let mut left_rows: u64 = 0;
             let mut best: Option<(u64, WeightedSplit)> = None;
             self.v.for_each_row_at(&mut d, &snap, tree, |key, val| {
-                let row_bytes =
-                    u64::try_from(key.len().saturating_add(val.len()).saturating_add(8))
-                        .map_err(|_| LimboError::IntegerOverflow)?;
+                let row_bytes = self.row_physical_bytes(&mut ov_d, &snap, tree, key, &val)?;
                 if left_rows > 0 && left_bytes < total_bytes {
                     let right_bytes = total_bytes.saturating_sub(left_bytes);
                     let right_rows = total_rows.saturating_sub(left_rows);
@@ -6351,6 +6435,12 @@ impl Database {
     pub fn encoded_snapshot_bytes(&self) -> u64 {
         let pages = self.v.pool.allocated();
         let data = data_bytes(pages).unwrap_or(u64::MAX);
+        // Include uncheckpointed MVCC delta chains (e.g. updates pinned behind an active snapshot
+        // before checkpoint) and logged redo bytes so the bound never underestimates live rows
+        // streamed by `SnapshotWriter::write_database`.
+        let mvcc_bytes = self.v.clock.budget().held();
+        let redo_bytes = self.redo.logged();
+        let logical_bytes = data.saturating_add(mvcc_bytes.max(redo_bytes));
         let order_bytes: u64 = self.orders.lock().values().fold(0u64, |acc, v| {
             acc.saturating_add(
                 u64::try_from(v.len())
@@ -6358,9 +6448,19 @@ impl Database {
                     .saturating_add(32),
             )
         });
+        let tree_meta_bytes = u64::try_from(self.v.tree_slot_count())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(SNAP_FRAME_HEADER_LEN.saturating_add(16)).unwrap_or(32));
+        let frame_headers = logical_bytes
+            .div_ceil(u64::try_from(SNAP_WIRE_CHUNK_TARGET).unwrap_or(65_536))
+            .saturating_mul(u64::try_from(SNAP_FRAME_HEADER_LEN.saturating_add(12)).unwrap_or(32));
         let header_overhead =
-            u64::try_from(SNAP_STREAM_HEADER_LEN.saturating_add(64)).unwrap_or(256);
-        data.saturating_add(order_bytes)
+            u64::try_from(SNAP_STREAM_HEADER_LEN.saturating_add(SNAP_FRAME_HEADER_LEN + 24))
+                .unwrap_or(256);
+        logical_bytes
+            .saturating_add(order_bytes)
+            .saturating_add(tree_meta_bytes)
+            .saturating_add(frame_headers)
             .saturating_add(header_overhead)
     }
 
@@ -6433,19 +6533,31 @@ impl Database {
                 return Ok(Checkpointed::Clean(ts));
             }
             // The trees' orders and atomic header metadata go in the list beside the corrections:
-            // the redo records naming them are cut once the checkpoint is written.
+            // the redo records naming them are cut once the checkpoint is written. Emit only orders
+            // for trees live in `roots` while retaining dropped-tree orders in `self.orders` until
+            // physical retirement for concurrent pinned snapshot exports.
+            let (roots, catalog) = self.v.roots_with_epoch();
             let mut list = self.v.corrections(ts).map_err(Unfinished::Refused)?;
-            list.extend(self.orders.lock().iter().map(|(tree, order)| Op::Ordered {
-                tree: *tree,
-                order: order.clone(),
-            }));
+            {
+                let mut orders = self.orders.lock();
+                orders.retain(|&t, _| !self.v.tree_retired(t));
+                list.extend(orders.iter().filter_map(|(&tree, order)| {
+                    let live = usize::try_from(tree)
+                        .ok()
+                        .and_then(|idx| roots.get(idx))
+                        .is_some_and(|&r| r != 0);
+                    live.then(|| Op::Ordered {
+                        tree,
+                        order: order.clone(),
+                    })
+                }));
+            }
             let header = self.header.latest();
             let authority = self.header_authority();
             let v2_headers = authority == HeaderAuthority::V2Complete;
             if authority != HeaderAuthority::Absent || header != HeaderMetadata::default() {
                 list.push(Op::Header(header));
             }
-            let (roots, catalog) = self.v.roots_with_epoch();
             let stamp = Stamp {
                 seq,
                 ts,
@@ -6542,6 +6654,17 @@ const SNAP_COMP_RAW: u8 = 0;
 const SNAP_COMP_LZ4: u8 = 1;
 const SNAP_STREAM_HEADER_LEN: usize = 20 + 4 + 8 + 4 + HeaderMetadata::FULL_ENCODED_LEN + 8 + 4;
 const SNAP_FRAME_HEADER_LEN: usize = 16;
+/// Host-independent portable `amphora.snapshot.v2\0` chunk target derived strictly from the LZ4
+/// block format's 16-bit match-offset window (`65_536` bytes = `16 * PAGE_SIZE`), independent of
+/// local host `MachineProfile` so heterogeneous clusters never reject each other's valid frames.
+const SNAP_WIRE_CHUNK_TARGET: usize = if (u16::MAX as usize + 1) > PAGE_SIZE {
+    u16::MAX as usize + 1
+} else {
+    PAGE_SIZE
+};
+/// Portable maximum raw frame payload accepted by `SnapshotReader` (`SNAP_WIRE_CHUNK_TARGET` plus
+/// one maximal B-link cell pair and frame metadata header).
+const SNAP_WIRE_MAX_RAW_FRAME: usize = SNAP_WIRE_CHUNK_TARGET + page::MAX_CELL * 2 + 64;
 
 /// Summary produced by [`SnapshotWriter::write_database`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6676,7 +6799,8 @@ impl<W: std::io::Write> SnapshotWriter<W> {
         }
         out.write_all(&hdr)
             .map_err(|e| crate::error::io_error(e, "writing snapshot v2 header"))?;
-        let raw_chunk_target = super::disk::io_chunk_bytes(PAGE_SIZE).max(PAGE_SIZE);
+        let raw_chunk_target =
+            super::disk::io_chunk_bytes(PAGE_SIZE).clamp(PAGE_SIZE, SNAP_WIRE_CHUNK_TARGET);
         let mut stream_hash = twox_hash::XxHash3_64::with_seed(0);
         std::hash::Hasher::write(&mut stream_hash, &hdr);
         Ok(Self {
@@ -6804,6 +6928,8 @@ struct DiskFreshTreeBuilder<'a> {
     disk: &'a dyn Disk,
     next_page: &'a mut u64,
     pages_written: &'a mut u64,
+    cmp: Comparator,
+    last_key: Option<SmallVec<[u8; page::MAX_CELL]>>,
     levels: SmallVec<[DiskOpenLevel; blink::MAX_LEVELS]>,
 }
 
@@ -6831,7 +6957,12 @@ fn disk_packed_free_bytes(p: &[u8; PAGE_SIZE], count: usize) -> Result<usize> {
 }
 
 impl<'a> DiskFreshTreeBuilder<'a> {
-    fn new(disk: &'a dyn Disk, next_page: &'a mut u64, pages_written: &'a mut u64) -> Result<Self> {
+    fn new(
+        disk: &'a dyn Disk,
+        next_page: &'a mut u64,
+        pages_written: &'a mut u64,
+        cmp: Comparator,
+    ) -> Result<Self> {
         let leaf_no = *next_page;
         *next_page = leaf_no.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         let mut buf = alloc_disk_page_buf()?;
@@ -6846,6 +6977,8 @@ impl<'a> DiskFreshTreeBuilder<'a> {
             disk,
             next_page,
             pages_written,
+            cmp,
+            last_key: None,
             levels,
         })
     }
@@ -6867,6 +7000,18 @@ impl<'a> DiskFreshTreeBuilder<'a> {
 
     fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         blink::Tree::check_row(key, value)?;
+        if let Some(prev) = self.last_key.as_deref() {
+            if (self.cmp)(prev, key) != std::cmp::Ordering::Less {
+                return Err(corrupt("snapshot v2 keys are not strictly ascending"));
+            }
+        }
+        match self.last_key.as_mut() {
+            Some(buf) => {
+                buf.clear();
+                buf.extend_from_slice(key);
+            }
+            None => self.last_key = Some(SmallVec::from_slice(key)),
+        }
         let inserted = {
             let leaf = self
                 .levels
@@ -7163,15 +7308,32 @@ impl<R: std::io::Read> SnapshotReader<R> {
     }
 
     /// Streams all trees directly into `target_disk`'s `File::Data` checkpoint file via
-    /// [`DiskFreshTreeBuilder`], writes `File::Journal` metadata + `Header` (`PAGES_FLUSHED = 1`),
-    /// optionally writes `__amphora_replica`, and syncs checkpoint files + generation directory.
+    /// [`DiskFreshTreeBuilder`], verifying strict ascending key order under byte order, writing
+    /// `File::Journal` metadata + `Header` (`PAGES_FLUSHED = 1`), optionally writing
+    /// `__amphora_replica`, and syncing checkpoint files + generation directory.
     pub fn install_to_disk(
-        mut self,
+        self,
         target_disk: &dyn Disk,
         replica_marker: Option<&[u8]>,
     ) -> Result<RestoredSnapshotMeta> {
+        self.install_to_disk_with_order(target_disk, replica_marker, |_tree, _order| {
+            Ok(Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+        })
+    }
+
+    /// Streams all trees directly into `target_disk`'s `File::Data` checkpoint file via
+    /// [`DiskFreshTreeBuilder`], decoding each ordered tree's comparator via `decode_order` to
+    /// validate strict ascending key monotonicity, enforcing required catalog/overflow trees,
+    /// exact frame consumption, and strict EOF after `SNAP_FRAME_END`.
+    pub fn install_to_disk_with_order(
+        mut self,
+        target_disk: &dyn Disk,
+        replica_marker: Option<&[u8]>,
+        decode_order: impl Fn(u64, &[u8]) -> Result<Comparator>,
+    ) -> Result<RestoredSnapshotMeta> {
         let slots_usize = usize::try_from(self.tree_slots).map_err(|_| LimboError::TooBig)?;
         let mut roots = vec![0u64; slots_usize];
+        let mut seen_trees = vec![false; slots_usize];
         let mut orders: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut next_page: u64 = 1;
         let mut pages_written: u64 = 0;
@@ -7179,13 +7341,9 @@ impl<R: std::io::Read> SnapshotReader<R> {
         let mut total_rows: u64 = 0;
         let mut active_tree: Option<(u64, DiskFreshTreeBuilder<'_>)> = None;
 
-        // Reused frame scratch buffers strictly bounded by the writer's derived chunk size plus
-        // one maximal inline cell (`CLAUDE.md §2`: refuse hostile/corrupt oversized frames before
-        // allocating).
-        let max_raw_frame = super::disk::io_chunk_bytes(PAGE_SIZE)
-            .max(PAGE_SIZE)
-            .saturating_add(page::MAX_CELL.saturating_mul(2))
-            .saturating_add(64);
+        // Reused frame scratch buffers strictly bounded by the host-independent wire frame ceiling
+        // (`CLAUDE.md §2`: refuse hostile/corrupt oversized frames before allocating).
+        let max_raw_frame = SNAP_WIRE_MAX_RAW_FRAME;
         let max_body_frame = lz4_flex::block::get_maximum_output_size(max_raw_frame);
         let mut body_buf: Vec<u8> = Vec::new();
         let mut raw_buf: Vec<u8> = Vec::new();
@@ -7198,6 +7356,11 @@ impl<R: std::io::Read> SnapshotReader<R> {
             read_exact_checked(&mut self.input, &mut fhdr, "frame header")?;
             let kind = *fhdr.first().ok_or_else(|| corrupt("missing frame kind"))?;
             let comp = *fhdr.get(1).ok_or_else(|| corrupt("missing frame comp"))?;
+            if fhdr.get(2..4) != Some(&[0u8, 0u8]) {
+                return Err(corrupt(
+                    "snapshot v2 frame has non-zero reserved header bytes",
+                ));
+            }
             let mut fpos = 4usize;
             let raw_len = usize::try_from(take_u32_le(&fhdr, &mut fpos)?)
                 .map_err(|_| LimboError::IntegerOverflow)?;
@@ -7272,21 +7435,33 @@ impl<R: std::io::Read> SnapshotReader<R> {
                     let order_bytes = payload
                         .get(p..order_end)
                         .ok_or_else(|| corrupt("snapshot v2 tree_meta order truncated"))?;
-                    let tree_idx = usize::try_from(tree_id).map_err(|_| LimboError::TooBig)?;
-                    if tree_idx >= slots_usize {
-                        return Err(corrupt("snapshot v2 tree_id exceeds tree_slots"));
+                    if order_end != payload.len() {
+                        return Err(corrupt("snapshot v2 tree_meta has trailing payload bytes"));
                     }
+                    let tree_idx = usize::try_from(tree_id).map_err(|_| LimboError::TooBig)?;
+                    let Some(seen_slot) = seen_trees.get_mut(tree_idx) else {
+                        return Err(corrupt("snapshot v2 tree_id exceeds tree_slots"));
+                    };
+                    if *seen_slot {
+                        return Err(corrupt("snapshot v2 duplicate tree_id frame"));
+                    }
+                    *seen_slot = true;
                     if exists {
                         total_trees = total_trees
                             .checked_add(1)
                             .ok_or(LimboError::IntegerOverflow)?;
-                        if !order_bytes.is_empty() {
+                        let cmp: Comparator = if order_bytes.is_empty() {
+                            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+                        } else {
+                            let c = decode_order(tree_id, order_bytes)?;
                             orders.push((tree_id, order_bytes.to_vec()));
-                        }
+                            c
+                        };
                         let builder = DiskFreshTreeBuilder::new(
                             target_disk,
                             &mut next_page,
                             &mut pages_written,
+                            cmp,
                         )?;
                         active_tree = Some((tree_id, builder));
                     }
@@ -7323,6 +7498,9 @@ impl<R: std::io::Read> SnapshotReader<R> {
                             .checked_add(1)
                             .ok_or(LimboError::IntegerOverflow)?;
                     }
+                    if p != payload.len() {
+                        return Err(corrupt("snapshot v2 tree_rows has trailing payload bytes"));
+                    }
                 }
                 SNAP_FRAME_END => {
                     if let Some((prev_id, builder)) = active_tree.take() {
@@ -7336,6 +7514,9 @@ impl<R: std::io::Read> SnapshotReader<R> {
                     let expected_trees = take_u64_le(payload, &mut p)?;
                     let expected_rows = take_u64_le(payload, &mut p)?;
                     let expected_hash = take_u64_le(payload, &mut p)?;
+                    if p != payload.len() {
+                        return Err(corrupt("snapshot v2 end frame has trailing payload bytes"));
+                    }
                     let actual_hash = std::hash::Hasher::finish(&self.stream_hash);
                     if expected_trees != total_trees
                         || expected_rows != total_rows
@@ -7345,10 +7526,29 @@ impl<R: std::io::Read> SnapshotReader<R> {
                             "snapshot v2 stream summary or XXH3 digest mismatch",
                         ));
                     }
+                    if roots.get(1).copied().unwrap_or(0) == 0
+                        || roots.get(2).copied().unwrap_or(0) == 0
+                    {
+                        return Err(corrupt(
+                            "snapshot v2 missing required catalog (tree=1) or overflow (tree=2) tree",
+                        ));
+                    }
                     break;
                 }
                 _ => return Err(corrupt("snapshot v2 unknown frame kind")),
             }
+        }
+
+        // Verify strict EOF: reject trailing garbage bytes after `SNAP_FRAME_END`.
+        let mut trailing = [0u8; 1];
+        match self.input.read(&mut trailing) {
+            Ok(0) => {}
+            Ok(_) => {
+                return Err(corrupt(
+                    "snapshot v2 stream contains trailing bytes after END frame",
+                ))
+            }
+            Err(e) => return Err(crate::error::io_error(e, "verifying snapshot v2 EOF")),
         }
 
         // Write checkpoint 0 metadata (`Journal` with 0 pages + `File::Data` Header with
@@ -7376,9 +7576,7 @@ impl<R: std::io::Read> SnapshotReader<R> {
             target_disk.write_file("__amphora_replica", marker)?;
             target_disk.sync_file("__amphora_replica")?;
         }
-        // Best-effort sync_dir (supported on Files and Simulated; ignored only if custom test disk
-        // lacks directory namespace ops).
-        let _ = target_disk.sync_dir();
+        target_disk.sync_dir()?;
 
         Ok(RestoredSnapshotMeta {
             snap_ts: self.snap_ts,

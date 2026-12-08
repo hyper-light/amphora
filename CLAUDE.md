@@ -97,7 +97,7 @@ whose bytes the kernel reads later; the engine's `io_uring` feature, Linux only)
 submodules: macOS `kqueue`/`kevent`/`fcntl`/`pread`/`pwrite`, Linux `io_uring` SQE/fixed-buffer
 submission over pinned slab banks, and Windows dynamically loaded `CreateIoRing`/`BuildIoRing*`
 including `FILE_FLUSH_MIN_METADATA` with `FILE_FLUSH_DEFAULT` fallback and IOCP
-`ReadFile`/`WriteFile`/`FlushFileBuffers` fallback);
+`ReadFile`/`WriteFile`/`FlushFileBuffers`/`MoveFileExW` fallback);
 `crates/engine/storage/versioned/memory.rs` (the machine's memory and virtual-memory page size,
 for default budgets and VM alignment: `sysconf` on Unix, `GlobalMemoryStatusEx`/`GetSystemInfo`
 on Windows); `crates/engine/storage/buffer_pool.rs` (`mod arena`: page-aligned virtual-memory

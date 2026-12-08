@@ -1275,6 +1275,22 @@ impl EscrowSpec {
                         actual: meta.schema_cookie,
                     });
                 }
+                super::redo::Op::Put { tree, key, value }
+                    if *tree == super::redo::HEADER_DELTA_TREE =>
+                {
+                    if let Ok(delta) = super::redo::decode_header_delta_op(key, value) {
+                        if (delta.mask & super::txn_arena::HeaderDelta::BIT_SCHEMA_COOKIE) != 0
+                            && delta.values.schema_cookie != orig_schema_cookie
+                        {
+                            return Err(EscrowRebaseConflict::SchemaChanged {
+                                expected: orig_schema_cookie,
+                                actual: delta.values.schema_cookie,
+                            });
+                        }
+                    } else {
+                        return Err(EscrowRebaseConflict::NonEscrowRowMutation);
+                    }
+                }
                 super::redo::Op::Made { tree }
                 | super::redo::Op::Dropped { tree }
                 | super::redo::Op::Ordered { tree, .. }
@@ -1416,6 +1432,9 @@ pub fn classify_escrow_spec_bounds(
                 }
             }
         }
+    }
+    if !key_seen {
+        return None;
     }
     if let (Some(wmin), Some(wmax)) = (out.where_min, out.where_max) {
         if wmin > wmax {

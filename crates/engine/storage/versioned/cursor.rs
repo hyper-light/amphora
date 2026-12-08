@@ -671,11 +671,41 @@ pub enum Access {
 }
 
 /// Cold per-cursor cache used solely when [`Access::Speculative`] is active (`None` on all
-/// standalone read/write cursors).
+/// standalone read/write cursors). Every buffered row byte is charged to `source` before pushing
+/// and refunded strictly after freeing `rows`.
 struct SpeculativeCursor {
     overlay: SharedSpeculative,
+    source: Option<Arc<dyn super::memory::Source>>,
+    charged_rows: u64,
     cached_seq: u64,
     rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl SpeculativeCursor {
+    fn clear_rows(&mut self) {
+        drop(std::mem::take(&mut self.rows));
+        let refund = self.charged_rows;
+        self.charged_rows = 0;
+        if refund > 0 {
+            if let Some(ref src) = self.source {
+                src.give(refund);
+            }
+        }
+    }
+}
+
+impl Drop for SpeculativeCursor {
+    fn drop(&mut self) {
+        self.clear_rows();
+    }
+}
+
+fn speculative_row_bytes(key_len: usize, val_len: usize) -> Result<u64> {
+    let total = key_len
+        .checked_add(val_len)
+        .and_then(|n| n.checked_add(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()))
+        .ok_or(LimboError::IntegerOverflow)?;
+    u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)
 }
 
 fn ended() -> LimboError {
@@ -896,6 +926,8 @@ impl VersionedCursor {
                 None,
                 Some(Box::new(SpeculativeCursor {
                     overlay,
+                    source: None,
+                    charged_rows: 0,
                     cached_seq: u64::MAX,
                     rows: Vec::new(),
                 })),
@@ -1000,6 +1032,8 @@ impl VersionedCursor {
                 None,
                 Some(Box::new(SpeculativeCursor {
                     overlay,
+                    source: None,
+                    charged_rows: 0,
                     cached_seq: u64::MAX,
                     rows: Vec::new(),
                 })),
@@ -1112,31 +1146,82 @@ impl VersionedCursor {
     }
 
     /// Refreshes the speculative cursor's merged sorted view of `self.tree` against `self.db` +
-    /// overlay chain whenever the overlay's `mutation_seq` advanced.
+    /// overlay chain whenever the overlay's `mutation_seq` advanced, charging all buffered row
+    /// bytes to the overlay's memory budget source before retention (`CLAUDE.md §2`).
     fn refresh_speculative_rows(&mut self) -> Result<u64> {
         let Some(ref mut spec) = self.speculative else {
             return Err(ended());
         };
-        let guard = spec.overlay.lock();
+        let overlay = Arc::clone(&spec.overlay);
+        let guard = overlay.lock();
         let ov = guard.as_ref().ok_or_else(ended)?;
         let seq = ov.mutation_seq();
         if spec.cached_seq == seq {
             return Ok(seq);
         }
-        let mut live_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let source = ov.source();
+        spec.clear_rows();
+        spec.source = Some(Arc::clone(&source));
+
+        struct ChargedLiveRows {
+            source: Arc<dyn super::memory::Source>,
+            rows: Vec<(Vec<u8>, Vec<u8>)>,
+            charged: u64,
+        }
+        impl Drop for ChargedLiveRows {
+            fn drop(&mut self) {
+                drop(std::mem::take(&mut self.rows));
+                let refund = self.charged;
+                self.charged = 0;
+                if refund > 0 {
+                    self.source.give(refund);
+                }
+            }
+        }
+        let mut live = ChargedLiveRows {
+            source: Arc::clone(&source),
+            rows: Vec::new(),
+            charged: 0,
+        };
         if ov.tree_status(self.tree).is_none() {
             let db = &self.db;
             let snap = &self.snap;
             let tree = self.tree;
             let mut d = Descender::new();
-            let _ = db.v.for_each_row_at(&mut d, snap, tree, |k, v| {
+            db.v.for_each_row_at(&mut d, snap, tree, |k, v| {
                 let resolved = db.v.resolve_escrow_record_at(tree, k, snap.start, v)?;
-                live_rows.push((k.to_vec(), resolved));
+                let row_bytes = speculative_row_bytes(k.len(), resolved.len())?;
+                live.source.take("speculative_cursor_rows", row_bytes)?;
+                live.charged = live
+                    .charged
+                    .checked_add(row_bytes)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                live.rows.push((k.to_vec(), resolved));
                 Ok(true)
-            });
+            })?;
         }
         let cmp = self.order.comparator();
-        spec.rows = ov.merge_tree_rows(self.tree, live_rows, &*cmp);
+        let live_rows = std::mem::take(&mut live.rows);
+        let live_charged = live.charged;
+        let merged = ov.merge_tree_rows(self.tree, live_rows, &*cmp);
+        let mut merged_bytes: u64 = 0;
+        for (k, v) in &merged {
+            merged_bytes = merged_bytes
+                .checked_add(speculative_row_bytes(k.len(), v.len())?)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        if merged_bytes > live_charged {
+            let extra = merged_bytes.saturating_sub(live_charged);
+            if let Err(err) = source.take("speculative_cursor_rows", extra) {
+                drop(merged);
+                return Err(err);
+            }
+        } else if live_charged > merged_bytes {
+            source.give(live_charged.saturating_sub(merged_bytes));
+        }
+        live.charged = 0;
+        spec.rows = merged;
+        spec.charged_rows = merged_bytes;
         spec.cached_seq = seq;
         Ok(seq)
     }
@@ -1180,7 +1265,7 @@ impl VersionedCursor {
 
     fn speculative_first_after(&mut self, point: &Point<'_>) -> Result<bool> {
         let seq = self.refresh_speculative_rows()?;
-        let (start_idx, total) = {
+        let (start_idx, total, from_key, to_key) = {
             let Some(ref spec) = self.speculative else {
                 return Err(ended());
             };
@@ -1191,8 +1276,22 @@ impl VersionedCursor {
                 }
                 idx = idx.saturating_add(1);
             }
-            (idx, spec.rows.len())
+            let total = spec.rows.len();
+            let from_key: Option<Vec<u8>> = match point {
+                Point::First => None,
+                Point::Below(k) | Point::Above(k) => Some((*k).to_vec()),
+                Point::Last | Point::Probe { .. } => idx
+                    .checked_sub(1)
+                    .and_then(|p| spec.rows.get(p).map(|(k, _)| k.clone())),
+            };
+            let to_key: Option<Vec<u8>> = if idx < total {
+                spec.rows.get(idx).map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            (idx, total, from_key, to_key)
         };
+        self.note(from_key.as_deref(), to_key.as_deref())?;
         if start_idx >= total {
             self.rows.bytes.clear();
             self.rows.at.clear();
@@ -1204,9 +1303,13 @@ impl VersionedCursor {
         Ok(true)
     }
 
-    fn speculative_last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+    fn speculative_last_before_inner(
+        &mut self,
+        point: &Point<'_>,
+        record_note: bool,
+    ) -> Result<bool> {
         let seq = self.refresh_speculative_rows()?;
-        let end_idx = {
+        let (end_idx, from_key, to_key) = {
             let Some(ref spec) = self.speculative else {
                 return Err(ended());
             };
@@ -1217,8 +1320,19 @@ impl VersionedCursor {
                 }
                 idx = idx.saturating_add(1);
             }
-            idx
+            let to_key: Option<Vec<u8>> = match point {
+                Point::Last => None,
+                Point::Below(k) | Point::Above(k) => Some((*k).to_vec()),
+                Point::First | Point::Probe { .. } => spec.rows.get(idx).map(|(k, _)| k.clone()),
+            };
+            let from_key: Option<Vec<u8>> = idx
+                .checked_sub(1)
+                .and_then(|last| spec.rows.get(last).map(|(k, _)| k.clone()));
+            (idx, from_key, to_key)
         };
+        if record_note {
+            self.note(from_key.as_deref(), to_key.as_deref())?;
+        }
         if end_idx == 0 {
             self.rows.bytes.clear();
             self.rows.at.clear();
@@ -1229,6 +1343,10 @@ impl VersionedCursor {
         let last = end_idx.saturating_sub(1);
         self.load_speculative_slice(0, end_idx, seq, last)?;
         Ok(true)
+    }
+
+    fn speculative_last_before(&mut self, point: &Point<'_>) -> Result<bool> {
+        self.speculative_last_before_inner(point, true)
     }
 
     /// Seals any active unsealed parallel epoch and renews the snapshot of an autocommit write
@@ -1402,7 +1520,12 @@ impl VersionedCursor {
     pub(crate) fn largest_rowid(&mut self) -> Result<Option<i64>> {
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         let txn = self.txn.take();
-        let rowid = match self.last_before(&Point::Last) {
+        let found = if self.speculative.is_some() {
+            self.speculative_last_before_inner(&Point::Last, false)
+        } else {
+            self.last_before(&Point::Last)
+        };
+        let rowid = match found {
             Ok(true) => self.rowid_now(),
             Ok(false) => Ok(None),
             Err(error) => Err(error),
@@ -1422,7 +1545,12 @@ impl VersionedCursor {
         let txn = self.txn.take();
         let saved_snap = self.snap;
         self.snap = saved_snap.committed_only();
-        let rowid = match self.last_before(&Point::Last) {
+        let found = if self.speculative.is_some() {
+            self.speculative_last_before_inner(&Point::Last, false)
+        } else {
+            self.last_before(&Point::Last)
+        };
+        let rowid = match found {
             Ok(true) => self.rowid_now(),
             Ok(false) => Ok(None),
             Err(error) => Err(error),
@@ -1508,7 +1636,11 @@ impl VersionedCursor {
         if let Some(ref spec) = self.speculative {
             let mut guard = spec.overlay.lock();
             let ov = guard.as_mut().ok_or_else(ended)?;
-            return ov.record_read_range(self.tree, from, to);
+            if self.order.is_byte_order() {
+                return ov.record_read_range(self.tree, from, to);
+            }
+            let cmp = self.order.comparator();
+            return ov.record_read_range_with_cmp(self.tree, from, to, Some(&*cmp));
         }
         let Some(txn) = &self.txn else {
             return Ok(());
@@ -2049,6 +2181,25 @@ impl VersionedCursor {
         info: &IndexInfo,
         compare: RecordCompare,
     ) -> Result<SeekResult> {
+        if self.speculative.is_some() {
+            let point = Point::Probe {
+                values,
+                compare,
+                tie: get_tie_breaker_from_seek_op(SeekOp::GE { eq_only: false }),
+            };
+            let found = self.place(&point, SeekOp::GE { eq_only: false })?;
+            if found {
+                if let Some(k) = self.current_key()? {
+                    if compare.compare_payload(k, values.iter(), info, Ordering::Equal)?
+                        == Ordering::Equal
+                    {
+                        return Ok(SeekResult::Found);
+                    }
+                }
+            }
+            self.at = At::Nowhere;
+            return Ok(SeekResult::NotFound);
+        }
         let _ = self.ensure_unsealed_visible_if_fresh()?;
         self.null_flag = false;
         self.leave();
@@ -2665,7 +2816,13 @@ impl VersionedCursor {
     /// The transaction takes the row the cursor is on before its statement changes it, and the
     /// cursor's columns are then its newest version's ([`super::version::VTree::lock`]).
     pub(crate) fn lock_row(&mut self) -> Result<RowLocked> {
-        if self.speculative.is_some() {
+        if let Some(overlay_arc) = self.speculative.as_ref().map(|s| Arc::clone(&s.overlay)) {
+            if let Some(key) = self.current_key()?.map(<[u8]>::to_vec) {
+                let mut guard = overlay_arc.lock();
+                if let Some(ov) = guard.as_mut() {
+                    ov.record_read_key(self.tree, &key)?;
+                }
+            }
             return Ok(RowLocked::Held);
         }
         let Some(key) = self.current_key()? else {
@@ -2674,9 +2831,6 @@ impl VersionedCursor {
             ));
         };
         let key = key.to_vec();
-        if self.speculative.is_some() {
-            return Ok(RowLocked::Held);
-        }
         let shared = self.txn()?;
         let locked = {
             let mut txn = shared.lock();
@@ -3053,10 +3207,21 @@ impl VersionedCursor {
             self.settle()?;
             let row = match self.at {
                 At::Row(i) => {
-                    Some(
-                        self.rows
-                            .whole(i, &self.db, &mut self.d, &self.snap, self.tree)?,
-                    )
+                    if let Some(ref spec) = self.speculative {
+                        Some(self.rows.whole_speculative(
+                            i,
+                            &self.db,
+                            &mut self.d,
+                            &self.snap,
+                            self.tree,
+                            &spec.overlay,
+                        )?)
+                    } else {
+                        Some(
+                            self.rows
+                                .whole(i, &self.db, &mut self.d, &self.snap, self.tree)?,
+                        )
+                    }
                 }
                 _ => None,
             };
@@ -3214,9 +3379,11 @@ fn done<T>(r: Result<T>) -> IOResultOr<T> {
 
 impl CursorTrait for VersionedCursor {
     fn tracks_reads(&self) -> bool {
-        self.txn
-            .as_ref()
-            .is_some_and(|shared| shared.lock().as_ref().is_some_and(Txn::tracks_reads))
+        self.speculative.is_some()
+            || self
+                .txn
+                .as_ref()
+                .is_some_and(|shared| shared.lock().as_ref().is_some_and(Txn::tracks_reads))
     }
 
     fn blob_read_column(

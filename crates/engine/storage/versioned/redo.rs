@@ -84,6 +84,10 @@ pub const BULK_PAGE_TREE: u64 = u64::MAX - 2;
 /// System tree ID reserved exclusively for commit-bound [`PublishRoot`] records publishing a
 /// freshly built B-link tree atomically (`L4`).
 pub const PUBLISH_ROOT_TREE: u64 = u64::MAX - 3;
+/// System tree ID reserved exclusively for sparse [`super::txn_arena::HeaderDelta`] ops carried
+/// inside resolved commit batches (`apply_resolved`) so independent concurrent header updates
+/// merge against `header.latest()` without clobbering unrelated fields (`§1.2`).
+pub const HEADER_DELTA_TREE: u64 = u64::MAX - 4;
 
 /// Key width for [`BULK_PAGE_TREE`] ops: `target_tree` (`u64` LE), `rel_page` (`u64` LE),
 /// `head_len` (`u16` LE), and `tail_start` (`u16` LE).
@@ -97,7 +101,34 @@ const PUBLISH_ROOT_KEY_LEN: usize = 4 * size_of::<u64>() + size_of::<u8>();
 #[inline]
 #[must_use]
 pub const fn is_system_tree(tree: u64) -> bool {
-    tree == EPOCH_SEAL_TREE || tree == BULK_PAGE_TREE || tree == PUBLISH_ROOT_TREE
+    tree == EPOCH_SEAL_TREE
+        || tree == BULK_PAGE_TREE
+        || tree == PUBLISH_ROOT_TREE
+        || tree == HEADER_DELTA_TREE
+}
+
+/// Encodes a sparse [`super::txn_arena::HeaderDelta`] into a resolved [`Op::Put`] on
+/// [`HEADER_DELTA_TREE`] (`key` = `mask` LE `u16`, `value` = 60-byte full `HeaderMetadata`).
+pub fn encode_header_delta_op(delta: super::txn_arena::HeaderDelta) -> Op {
+    Op::Put {
+        tree: HEADER_DELTA_TREE,
+        key: delta.mask.to_le_bytes().to_vec(),
+        value: delta.values.encode_full().to_vec(),
+    }
+}
+
+/// Decodes and validates a sparse [`super::txn_arena::HeaderDelta`] from a [`HEADER_DELTA_TREE`]
+/// op payload.
+pub fn decode_header_delta_op(key: &[u8], value: &[u8]) -> Result<super::txn_arena::HeaderDelta> {
+    let mask_bytes: [u8; 2] = key
+        .try_into()
+        .map_err(|_| corrupt("header delta op key must be 2-byte mask"))?;
+    let mask = u16::from_le_bytes(mask_bytes);
+    if mask == 0 {
+        return Err(corrupt("header delta op mask must be non-zero"));
+    }
+    let values = HeaderMetadata::decode(value)?;
+    Ok(super::txn_arena::HeaderDelta { mask, values })
 }
 
 /// Borrowed view of one validated compact fresh-tree page record ([`BULK_PAGE_TREE`]).

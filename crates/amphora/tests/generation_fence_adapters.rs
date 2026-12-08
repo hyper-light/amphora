@@ -323,6 +323,57 @@ fn daemon_native_sqlite_sqlengine_adapter_serves_generation_fenced_writes() {
         })
         .unwrap();
     assert_eq!(table.rows, vec![vec![WireValue::Text("ok".to_owned())]]);
+
+    // Exercise live `Storage::install_snapshot()` with equal `schema_cookie` and strictly lower
+    // replacement clock on the running daemon's `SqlEngine` + `FrameWriter` wire server.
+    let (snap1, cookie1) = build_sqlite_snapshot(dir.path(), "daemon_s1.db", "gen1-daemon");
+    let (snap2, cookie2) = build_sqlite_snapshot(dir.path(), "daemon_s2.db", "gen2-daemon");
+    assert_eq!(cookie1, cookie2);
+    let storage = daemon
+        .sqlite()
+        .connect()
+        .unwrap()
+        .versioned_storage()
+        .unwrap();
+    let (gen1, _) = storage.install_snapshot(&snap1[..], None, None).unwrap();
+    assert_eq!(gen1, 1);
+    let t1 = client
+        .read(Statement {
+            sql: "SELECT v FROM kv WHERE k = 1".to_owned(),
+            params: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        t1.rows,
+        vec![vec![WireValue::Text("gen1-daemon".to_owned())]]
+    );
+
+    // Advance gen-1's clock past 50 deferred commits, then swap to lower-clock gen-2 with equal
+    // `schema_cookie`; verify `SqlClient` through `SqlEngine` + `FrameWriter` refreshes cleanly.
+    let writer = daemon.sqlite().connect().unwrap();
+    writer.set_versioned_deferred_sync(true);
+    for i in 2..=60 {
+        writer
+            .execute(format!("INSERT INTO kv VALUES ({i}, 'd-{i}')"))
+            .unwrap();
+    }
+    let old_fence = writer.last_versioned_commit_fence();
+    assert!(old_fence.gen_id == 1 && old_fence.ts >= 50);
+    let (gen2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+    assert_eq!(gen2, 2);
+    assert!(storage.durable_fence().ts < old_fence.ts);
+
+    let t2 = client
+        .read(Statement {
+            sql: "SELECT v FROM kv WHERE k = 1".to_owned(),
+            params: vec![],
+        })
+        .unwrap();
+    assert_eq!(
+        t2.rows,
+        vec![vec![WireValue::Text("gen2-daemon".to_owned())]]
+    );
+    assert_eq!(daemon.lifecycle().in_flight(), 0);
     drop(client);
     daemon.shutdown().unwrap();
 }

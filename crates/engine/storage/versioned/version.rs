@@ -13292,6 +13292,12 @@ impl Versioned {
 
     /// Returns `(tree_slots, live_flags)` at `snap`: `live_flags[i]` is `true` iff tree slot `i`
     /// is visible at `snap.start` (preserving exact tree IDs including dropped gaps).
+    /// Current number of allocated tree slots (`O(1)` atomic load).
+    #[inline]
+    pub(crate) fn tree_slot_count(&self) -> usize {
+        self.tree_slots.load(Ordering::Acquire)
+    }
+
     pub(crate) fn tree_slots_at(&self, snap: &Snapshot) -> Vec<(u64, bool, bool)> {
         let slots = self.tree_slots.load(Ordering::Acquire);
         let mut out = Vec::with_capacity(slots);
@@ -19379,12 +19385,12 @@ pub struct SpeculativeReadSet {
 pub enum OverlayValue {
     Put(Vec<u8>),
     Remove,
-    /// Commutative escrow update staged with its tentative resolved record (for RYOW and chained
-    /// speculative lookups) and index into `VersionedOverlay::escrow_specs` (unless vetoed by a
-    /// later read of the same row into a plain `Put`).
+    /// Commutative escrow update(s) staged with the latest tentative resolved record (for RYOW and
+    /// chained speculative lookups) and ordered indices into `VersionedOverlay::escrow_specs`
+    /// (unless vetoed by a later read of the same row into a plain `Put`).
     Escrow {
         resolved: Vec<u8>,
-        spec_idx: usize,
+        spec_indices: SmallVec<[usize; 2]>,
     },
 }
 
@@ -19407,23 +19413,31 @@ enum OverlayUndoEntry {
         tree: u64,
         key: Vec<u8>,
         prev: Option<OverlayValue>,
-        bytes_delta: i64,
+        vetoed_specs: Vec<(usize, EscrowSpec)>,
+        charged_delta: u64,
+        undo_bytes: u64,
     },
     MadeTree {
         tree: u64,
+        charged_delta: u64,
+        undo_bytes: u64,
     },
     DroppedTree {
         tree: u64,
+        charged_delta: u64,
+        undo_bytes: u64,
     },
     OrderedTree {
-        bytes: u64,
+        charged_delta: u64,
+        undo_bytes: u64,
     },
     Header {
         prev_delta: HeaderDelta,
+        undo_bytes: u64,
     },
     EscrowSpec {
         spec_idx: usize,
-        bytes: u64,
+        undo_bytes: u64,
     },
 }
 
@@ -19436,9 +19450,10 @@ pub struct OverlaySavepoint {
 /// Budget-charged, chainable uncommitted write/DDL/header overlay for speculative execution
 /// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.2).
 ///
-/// Every byte retained in `writes`, DDL metadata, read sets, and `escrow_specs` is charged to
-/// `source` before insertion (`LimboError::MemoryBudget` on refusal) and 100% refunded on `Drop`.
-/// Chained lookups walk `parent` iteratively (`CLAUDE.md §11`, zero runtime recursion).
+/// Every byte retained in `writes`, `undo_log`, DDL metadata, read sets, and `escrow_specs` is
+/// charged to `source` before insertion (`LimboError::MemoryBudget` on refusal), refunded on
+/// rollback/freeze, and 100% refunded on iterative `Drop`.
+/// Chained lookups and drops walk `parent` iteratively (`CLAUDE.md §11`, zero runtime recursion).
 pub struct VersionedOverlay {
     source: Arc<dyn Source>,
     parent: Option<Arc<VersionedOverlay>>,
@@ -19449,6 +19464,7 @@ pub struct VersionedOverlay {
     mutation_seq: u64,
     writes: FxHashMap<u64, BTreeMap<Vec<u8>, OverlayValue>>,
     undo_log: Vec<OverlayUndoEntry>,
+    undo_bytes: u64,
     made_trees: Vec<(u64, bool)>,
     dropped_trees: Vec<u64>,
     ordered_trees: Vec<(u64, Vec<u8>)>,
@@ -19456,6 +19472,9 @@ pub struct VersionedOverlay {
     spent_pg_next_oid: u32,
     read_keys: Vec<(u64, Vec<u8>)>,
     read_ranges: Vec<SpeculativeReadRange>,
+    /// Trees on which a non-byte-ordered range read occurred (conservatively treated as prior
+    /// reads in `has_prior_read` when no tree comparator is passed).
+    non_byte_order_read_trees: Vec<u64>,
     header_fields_read: u16,
     schema_cookie_read: Option<u32>,
     escrow_specs: Vec<Option<EscrowSpec>>,
@@ -19480,14 +19499,30 @@ impl Drop for VersionedOverlay {
         // Free owned heap buffers strictly BEFORE returning their byte credit to `source`.
         drop(std::mem::take(&mut self.writes));
         drop(std::mem::take(&mut self.undo_log));
+        drop(std::mem::take(&mut self.made_trees));
+        drop(std::mem::take(&mut self.dropped_trees));
         drop(std::mem::take(&mut self.ordered_trees));
         drop(std::mem::take(&mut self.read_keys));
         drop(std::mem::take(&mut self.read_ranges));
+        drop(std::mem::take(&mut self.non_byte_order_read_trees));
         drop(std::mem::take(&mut self.escrow_specs));
+        self.undo_bytes = 0;
         let refund = self.charged;
         self.charged = 0;
         if refund > 0 {
             self.source.give(refund);
+        }
+        // Iteratively unwind uniquely-owned `parent` overlays so deep chains never recurse on the
+        // call stack (`CLAUDE.md §11`).
+        let mut cur = self.parent.take();
+        while let Some(arc) = cur {
+            match Arc::try_unwrap(arc) {
+                Ok(mut inner) => {
+                    cur = inner.parent.take();
+                    drop(inner);
+                }
+                Err(_) => break,
+            }
         }
     }
 }
@@ -19512,23 +19547,47 @@ pub struct ResolvedCommit {
 /// Active speculative overlay shared between `Switch` and speculative `VersionedCursor`s.
 pub type SharedSpeculative = Arc<Mutex<Option<VersionedOverlay>>>;
 
-fn overlay_entry_bytes(key_len: usize, val: &OverlayValue) -> Result<u64> {
-    let val_len = match val {
-        OverlayValue::Put(v) | OverlayValue::Escrow { resolved: v, .. } => v.len(),
+fn overlay_value_heap_bytes(val: &OverlayValue) -> Result<u64> {
+    let bytes = match val {
+        OverlayValue::Put(v) => v.len(),
         OverlayValue::Remove => 0,
+        OverlayValue::Escrow {
+            resolved,
+            spec_indices,
+        } => {
+            let spilled = if spec_indices.spilled() {
+                spec_indices
+                    .capacity()
+                    .checked_mul(size_of::<usize>())
+                    .ok_or(LimboError::IntegerOverflow)?
+            } else {
+                0
+            };
+            resolved
+                .len()
+                .checked_add(spilled)
+                .ok_or(LimboError::IntegerOverflow)?
+        }
     };
-    let total = key_len
-        .checked_add(val_len)
-        .and_then(|n| n.checked_add(size_of::<(Vec<u8>, OverlayValue)>()))
+    u64::try_from(bytes).map_err(|_| LimboError::IntegerOverflow)
+}
+
+fn overlay_entry_bytes(key_len: usize, val: &OverlayValue) -> Result<u64> {
+    let val_bytes = overlay_value_heap_bytes(val)?;
+    let base = key_len
+        .checked_add(size_of::<(Vec<u8>, OverlayValue)>())
         .ok_or(LimboError::IntegerOverflow)?;
-    u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)
+    u64::try_from(base)
+        .map_err(|_| LimboError::IntegerOverflow)?
+        .checked_add(val_bytes)
+        .ok_or(LimboError::IntegerOverflow)
 }
 
 fn escrow_spec_bytes(spec: &EscrowSpec) -> Result<u64> {
     let total = spec
         .key
         .len()
-        .checked_add(size_of::<EscrowSpec>())
+        .checked_add(size_of::<Option<EscrowSpec>>())
         .ok_or(LimboError::IntegerOverflow)?;
     u64::try_from(total).map_err(|_| LimboError::IntegerOverflow)
 }
@@ -19560,6 +19619,7 @@ impl VersionedOverlay {
             mutation_seq: 0,
             writes: FxHashMap::default(),
             undo_log: Vec::new(),
+            undo_bytes: 0,
             made_trees: Vec::new(),
             dropped_trees: Vec::new(),
             ordered_trees: Vec::new(),
@@ -19567,12 +19627,19 @@ impl VersionedOverlay {
             spent_pg_next_oid: eff_header.pg_next_oid,
             read_keys: Vec::new(),
             read_ranges: Vec::new(),
+            non_byte_order_read_trees: Vec::new(),
             header_fields_read: 0,
             schema_cookie_read: None,
             escrow_specs: Vec::new(),
             charged: 0,
             frozen: false,
         }
+    }
+
+    /// Memory budget source backing this overlay and its speculative cursors.
+    #[inline]
+    pub(crate) fn source(&self) -> Arc<dyn Source> {
+        Arc::clone(&self.source)
     }
 
     #[inline]
@@ -19665,44 +19732,80 @@ impl VersionedOverlay {
                     tree,
                     key,
                     prev,
-                    bytes_delta,
+                    vetoed_specs,
+                    charged_delta,
+                    undo_bytes,
                 } => {
-                    if let Some(map) = self.writes.get_mut(&tree) {
-                        match prev {
-                            Some(old) => {
-                                map.insert(key, old);
-                            }
-                            None => {
-                                map.remove(&key);
-                            }
+                    for (idx, spec) in vetoed_specs {
+                        if let Some(slot) = self.escrow_specs.get_mut(idx) {
+                            *slot = Some(spec);
                         }
                     }
-                    if bytes_delta > 0 {
-                        self.refund(bytes_delta.cast_unsigned());
-                    }
+                    let removed_new = if let Some(map) = self.writes.get_mut(&tree) {
+                        match prev {
+                            Some(old) => map.insert(key, old),
+                            None => map.remove(&key),
+                        }
+                    } else {
+                        None
+                    };
+                    drop(removed_new);
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(charged_delta);
                 }
-                OverlayUndoEntry::MadeTree { tree } => {
+                OverlayUndoEntry::MadeTree {
+                    tree,
+                    charged_delta,
+                    undo_bytes,
+                } => {
                     if let Some(pos) = self.made_trees.iter().rposition(|(t, _)| *t == tree) {
                         self.made_trees.remove(pos);
                     }
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(charged_delta);
                 }
-                OverlayUndoEntry::DroppedTree { tree } => {
+                OverlayUndoEntry::DroppedTree {
+                    tree,
+                    charged_delta,
+                    undo_bytes,
+                } => {
                     if let Some(pos) = self.dropped_trees.iter().rposition(|t| *t == tree) {
                         self.dropped_trees.remove(pos);
                     }
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(charged_delta);
                 }
-                OverlayUndoEntry::OrderedTree { bytes } => {
-                    let _ = self.ordered_trees.pop();
-                    self.refund(bytes);
+                OverlayUndoEntry::OrderedTree {
+                    charged_delta,
+                    undo_bytes,
+                } => {
+                    drop(self.ordered_trees.pop());
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(charged_delta);
                 }
-                OverlayUndoEntry::Header { prev_delta } => {
+                OverlayUndoEntry::Header {
+                    prev_delta,
+                    undo_bytes,
+                } => {
                     self.header_delta = prev_delta;
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(undo_bytes);
                 }
-                OverlayUndoEntry::EscrowSpec { spec_idx, bytes } => {
+                OverlayUndoEntry::EscrowSpec {
+                    spec_idx,
+                    undo_bytes,
+                } => {
+                    let mut refund = undo_bytes;
                     if let Some(slot) = self.escrow_specs.get_mut(spec_idx) {
-                        *slot = None;
+                        if let Some(spec) = slot.take() {
+                            if let Ok(sb) = escrow_spec_bytes(&spec) {
+                                refund = refund.saturating_add(sb);
+                            }
+                            drop(spec);
+                        }
                     }
-                    self.refund(bytes);
+                    self.undo_bytes = self.undo_bytes.saturating_sub(undo_bytes);
+                    self.refund(refund);
                 }
             }
         }
@@ -19716,10 +19819,23 @@ impl VersionedOverlay {
         if self.next_tree_id >= max_slots {
             return Err(LimboError::TooBig);
         }
+        let undo_bytes = u64::try_from(size_of::<OverlayUndoEntry>())
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        let item_bytes =
+            u64::try_from(size_of::<(u64, bool)>()).map_err(|_| LimboError::IntegerOverflow)?;
+        let charged_delta = item_bytes
+            .checked_add(undo_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.charge(charged_delta)?;
         let id = self.next_tree_id;
         self.next_tree_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         self.made_trees.push((id, byte_order));
-        self.undo_log.push(OverlayUndoEntry::MadeTree { tree: id });
+        self.undo_log.push(OverlayUndoEntry::MadeTree {
+            tree: id,
+            charged_delta,
+            undo_bytes,
+        });
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(id)
     }
@@ -19727,8 +19843,21 @@ impl VersionedOverlay {
     /// Stages dropping `tree` inside this overlay without mutating live `Versioned`.
     pub fn drop_tree(&mut self, tree: u64) -> Result<()> {
         self.check_mutable()?;
+        let undo_bytes = u64::try_from(size_of::<OverlayUndoEntry>())
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        let item_bytes =
+            u64::try_from(size_of::<u64>()).map_err(|_| LimboError::IntegerOverflow)?;
+        let charged_delta = item_bytes
+            .checked_add(undo_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.charge(charged_delta)?;
         self.dropped_trees.push(tree);
-        self.undo_log.push(OverlayUndoEntry::DroppedTree { tree });
+        self.undo_log.push(OverlayUndoEntry::DroppedTree {
+            tree,
+            charged_delta,
+            undo_bytes,
+        });
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(())
     }
@@ -19736,11 +19865,25 @@ impl VersionedOverlay {
     /// Stages recording `order` bytes for `tree` inside this overlay.
     pub fn order_tree(&mut self, tree: u64, order: Vec<u8>) -> Result<()> {
         self.check_mutable()?;
-        let bytes = u64::try_from(order.len().saturating_add(size_of::<(u64, Vec<u8>)>()))
+        let undo_bytes = u64::try_from(size_of::<OverlayUndoEntry>())
             .map_err(|_| LimboError::IntegerOverflow)?;
-        self.charge(bytes)?;
+        let item_bytes = u64::try_from(
+            order
+                .len()
+                .checked_add(size_of::<(u64, Vec<u8>)>())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let charged_delta = item_bytes
+            .checked_add(undo_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        self.charge(charged_delta)?;
         self.ordered_trees.push((tree, order));
-        self.undo_log.push(OverlayUndoEntry::OrderedTree { bytes });
+        self.undo_log.push(OverlayUndoEntry::OrderedTree {
+            charged_delta,
+            undo_bytes,
+        });
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(())
     }
@@ -19758,12 +19901,19 @@ impl VersionedOverlay {
     /// Applies `delta` to this overlay's staged header without mutating live `Versioned`.
     pub fn set_header_delta(&mut self, delta: HeaderDelta) -> Result<()> {
         self.check_mutable()?;
+        let undo_bytes = u64::try_from(size_of::<OverlayUndoEntry>())
+            .map_err(|_| LimboError::IntegerOverflow)?;
+        self.charge(undo_bytes)?;
         let prev_delta = self.header_delta;
         self.header_delta = self.header_delta.merge(delta);
         if (delta.mask & HeaderDelta::BIT_PG_NEXT_OID) != 0 {
             self.record_spent_pg_next_oid(delta.values.pg_next_oid);
         }
-        self.undo_log.push(OverlayUndoEntry::Header { prev_delta });
+        self.undo_log.push(OverlayUndoEntry::Header {
+            prev_delta,
+            undo_bytes,
+        });
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(())
     }
@@ -19814,6 +19964,11 @@ impl VersionedOverlay {
     pub fn lookup(&self, tree: u64, key: &[u8]) -> OverlayLookup<'_> {
         let mut cur: Option<&Self> = Some(self);
         while let Some(ov) = cur {
+            // Dropped trees supersede any earlier staged writes in the same overlay (provisional
+            // tree IDs are monotonic and never reused after drop).
+            if ov.dropped_trees.contains(&tree) {
+                return OverlayLookup::Removed;
+            }
             if let Some(val) = ov.writes.get(&tree).and_then(|m| m.get(key)) {
                 return match val {
                     OverlayValue::Put(v) | OverlayValue::Escrow { resolved: v, .. } => {
@@ -19821,9 +19976,6 @@ impl VersionedOverlay {
                     }
                     OverlayValue::Remove => OverlayLookup::Removed,
                 };
-            }
-            if ov.dropped_trees.contains(&tree) {
-                return OverlayLookup::Removed;
             }
             if ov.made_trees.iter().any(|(t, _)| *t == tree) {
                 return OverlayLookup::TreeNewEmpty;
@@ -19833,23 +19985,70 @@ impl VersionedOverlay {
         OverlayLookup::Fallthrough
     }
 
-    fn stage_cell(&mut self, tree: u64, key: Vec<u8>, value: OverlayValue) -> Result<()> {
+    fn stage_cell_inner(
+        &mut self,
+        tree: u64,
+        key: Vec<u8>,
+        value: OverlayValue,
+        veto_existing_escrow: bool,
+    ) -> Result<()> {
         self.check_mutable()?;
-        let new_bytes = overlay_entry_bytes(key.len(), &value)?;
-        let prev_bytes = self
-            .writes
-            .get(&tree)
-            .and_then(|m| m.get(&key))
+        let new_cell_bytes = overlay_entry_bytes(key.len(), &value)?;
+        let prev_ref = self.writes.get(&tree).and_then(|m| m.get(&key));
+        let prev_cell_bytes = prev_ref
             .map(|old| overlay_entry_bytes(key.len(), old))
             .transpose()?
             .unwrap_or(0);
-        let bytes_delta = if new_bytes > prev_bytes {
-            let add = new_bytes.saturating_sub(prev_bytes);
-            self.charge(add)?;
-            i64::try_from(add).unwrap_or(i64::MAX)
+        let prev_val_heap_bytes = prev_ref
+            .map(overlay_value_heap_bytes)
+            .transpose()?
+            .unwrap_or(0);
+        let veto_count = if veto_existing_escrow {
+            self.escrow_specs
+                .iter()
+                .filter(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|s| s.tree == tree && s.key.as_slice() == key.as_slice())
+                })
+                .count()
         } else {
             0
         };
+        let veto_vec_bytes = u64::try_from(
+            veto_count
+                .checked_mul(size_of::<(usize, EscrowSpec)>())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        let undo_bytes = u64::try_from(
+            size_of::<OverlayUndoEntry>()
+                .checked_add(key.len())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?
+        .checked_add(prev_val_heap_bytes)
+        .and_then(|n| n.checked_add(veto_vec_bytes))
+        .ok_or(LimboError::IntegerOverflow)?;
+        let charged_delta = new_cell_bytes
+            .checked_add(undo_bytes)
+            .ok_or(LimboError::IntegerOverflow)?
+            .saturating_sub(prev_cell_bytes);
+        // Charge ALL memory strictly BEFORE mutating `escrow_specs`, `writes`, or `undo_log`.
+        self.charge(charged_delta)?;
+        let mut vetoed_specs = Vec::new();
+        if veto_count > 0 {
+            vetoed_specs.reserve_exact(veto_count);
+            for (idx, slot) in self.escrow_specs.iter_mut().enumerate() {
+                if slot
+                    .as_ref()
+                    .is_some_and(|s| s.tree == tree && s.key.as_slice() == key.as_slice())
+                {
+                    if let Some(spec) = slot.take() {
+                        vetoed_specs.push((idx, spec));
+                    }
+                }
+            }
+        }
         let prev = self
             .writes
             .entry(tree)
@@ -19859,23 +20058,25 @@ impl VersionedOverlay {
             tree,
             key,
             prev,
-            bytes_delta,
+            vetoed_specs,
+            charged_delta,
+            undo_bytes,
         });
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_bytes);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(())
     }
 
     /// Stages a raw `Put` cell on `tree` (including `tree=1` and `tree=2` overflow chunks).
     pub fn put(&mut self, tree: u64, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
-        // A later general overwrite supersedes any pending `EscrowSpec` on this same key.
-        self.veto_escrow_for_key(tree, &key, false);
-        self.stage_cell(tree, key, OverlayValue::Put(value))
+        // A later general overwrite supersedes any pending `EscrowSpec` on this same key only
+        // AFTER budget charging succeeds.
+        self.stage_cell_inner(tree, key, OverlayValue::Put(value), true)
     }
 
     /// Stages a raw `Remove` tombstone on `tree`.
     pub fn remove(&mut self, tree: u64, key: Vec<u8>) -> Result<()> {
-        self.veto_escrow_for_key(tree, &key, false);
-        self.stage_cell(tree, key, OverlayValue::Remove)
+        self.stage_cell_inner(tree, key, OverlayValue::Remove, true)
     }
 
     /// Checks whether `(tree, key)` has already been read in this speculative transaction (either
@@ -19889,6 +20090,9 @@ impl VersionedOverlay {
         {
             return true;
         }
+        if self.non_byte_order_read_trees.contains(&tree) {
+            return true;
+        }
         self.read_ranges.iter().any(|r| {
             r.tree == tree
                 && r.start.as_deref().is_none_or(|s| key >= s)
@@ -19896,9 +20100,13 @@ impl VersionedOverlay {
         })
     }
 
-    /// Stages a commutative delta update as an [`EscrowSpec`] iff `eligibility.is_eligible()` AND
-    /// no prior read of `(spec.tree, spec.key)` occurred in this transaction; otherwise demotes
-    /// cleanly to a regular `Put(resolved_record)` + read-key entry.
+    /// Stages a commutative delta update as an [`EscrowSpec`] iff `eligibility.is_eligible()`,
+    /// no prior read of `(spec.tree, spec.key)` occurred in this transaction, and no prior
+    /// non-escrow `Put`/`Remove` wrote to that row; otherwise demotes cleanly to a regular
+    /// `Put(resolved_record)` + read-key entry.
+    ///
+    /// Preserves all active same-column and multi-column `EscrowSpec` updates on the same row in
+    /// order.
     pub fn put_escrow_or_demote(
         &mut self,
         spec: EscrowSpec,
@@ -19906,53 +20114,118 @@ impl VersionedOverlay {
         eligibility: EscrowEligibility,
     ) -> Result<bool> {
         self.check_mutable()?;
-        if !eligibility.is_eligible() || self.has_prior_read(spec.tree, &spec.key) {
+        let has_non_escrow_write = matches!(
+            self.writes
+                .get(&spec.tree)
+                .and_then(|m| m.get(spec.key.as_slice())),
+            Some(OverlayValue::Put(_) | OverlayValue::Remove)
+        );
+        if !eligibility.is_eligible()
+            || self.has_prior_read(spec.tree, &spec.key)
+            || has_non_escrow_write
+        {
             self.record_read_key(spec.tree, &spec.key)?;
             self.put(spec.tree, spec.key, resolved_record)?;
             return Ok(false);
         }
+        let spec_idx = self.escrow_specs.len();
+        let mut next_indices: SmallVec<[usize; 2]> = SmallVec::new();
+        if let Some(OverlayValue::Escrow { spec_indices, .. }) = self
+            .writes
+            .get(&spec.tree)
+            .and_then(|m| m.get(spec.key.as_slice()))
+        {
+            for &idx in spec_indices {
+                if self.escrow_specs.get(idx).is_some_and(Option::is_some) {
+                    next_indices.push(idx);
+                }
+            }
+        }
+        next_indices.push(spec_idx);
+
         let spec_bytes = escrow_spec_bytes(&spec)?;
-        self.charge(spec_bytes)?;
+        let spec_undo_bytes = u64::try_from(size_of::<OverlayUndoEntry>())
+            .map_err(|_| LimboError::IntegerOverflow)?;
         let tree = spec.tree;
         let key = spec.key.clone();
-        let spec_idx = self.escrow_specs.len();
+        let next_val = OverlayValue::Escrow {
+            resolved: resolved_record,
+            spec_indices: next_indices,
+        };
+        let new_cell_bytes = overlay_entry_bytes(key.len(), &next_val)?;
+        let prev_ref = self.writes.get(&tree).and_then(|m| m.get(&key));
+        let prev_cell_bytes = prev_ref
+            .map(|old| overlay_entry_bytes(key.len(), old))
+            .transpose()?
+            .unwrap_or(0);
+        let prev_val_heap_bytes = prev_ref
+            .map(overlay_value_heap_bytes)
+            .transpose()?
+            .unwrap_or(0);
+        let cell_undo_bytes = u64::try_from(
+            size_of::<OverlayUndoEntry>()
+                .checked_add(key.len())
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?
+        .checked_add(prev_val_heap_bytes)
+        .ok_or(LimboError::IntegerOverflow)?;
+        let cell_charged_delta = new_cell_bytes
+            .checked_add(cell_undo_bytes)
+            .ok_or(LimboError::IntegerOverflow)?
+            .saturating_sub(prev_cell_bytes);
+        let total_charge = spec_bytes
+            .checked_add(spec_undo_bytes)
+            .and_then(|n| n.checked_add(cell_charged_delta))
+            .ok_or(LimboError::IntegerOverflow)?;
+        // Atomic charge-before-mutate: if budget refuses, zero overlay state changes.
+        self.charge(total_charge)?;
+
         self.escrow_specs.push(Some(spec));
         self.undo_log.push(OverlayUndoEntry::EscrowSpec {
             spec_idx,
-            bytes: spec_bytes,
+            undo_bytes: spec_undo_bytes,
         });
-        if let Err(err) = self.stage_cell(
+        self.undo_bytes = self.undo_bytes.saturating_add(spec_undo_bytes);
+        let prev = self
+            .writes
+            .entry(tree)
+            .or_default()
+            .insert(key.clone(), next_val);
+        self.undo_log.push(OverlayUndoEntry::Cell {
             tree,
             key,
-            OverlayValue::Escrow {
-                resolved: resolved_record,
-                spec_idx,
-            },
-        ) {
-            if let Some(slot) = self.escrow_specs.get_mut(spec_idx) {
-                *slot = None;
-            }
-            let _ = self.undo_log.pop();
-            self.refund(spec_bytes);
-            return Err(err);
-        }
+            prev,
+            vetoed_specs: Vec::new(),
+            charged_delta: cell_charged_delta,
+            undo_bytes: cell_undo_bytes,
+        });
+        self.undo_bytes = self.undo_bytes.saturating_add(cell_undo_bytes);
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
         Ok(true)
     }
 
     /// Vetoes any pending [`EscrowSpec`] on `(tree, key)` (for instance when a later statement in
-    /// the same transaction reads the column), converting its staged write to a plain `Put`.
-    fn veto_escrow_for_key(&mut self, tree: u64, key: &[u8], convert_cell_to_put: bool) {
+    /// the same transaction reads the column), converting its staged write to a plain `Put` and
+    /// refunding dropped spec bytes.
+    fn veto_escrow_for_key(&mut self, tree: u64, key: &[u8]) {
         let mut vetoed = false;
+        let mut spec_refund: u64 = 0;
         for slot in &mut self.escrow_specs {
             if slot
                 .as_ref()
                 .is_some_and(|s| s.tree == tree && s.key.as_slice() == key)
             {
-                *slot = None;
-                vetoed = true;
+                if let Some(spec) = slot.take() {
+                    if let Ok(sb) = escrow_spec_bytes(&spec) {
+                        spec_refund = spec_refund.saturating_add(sb);
+                    }
+                    drop(spec);
+                    vetoed = true;
+                }
             }
         }
-        if vetoed && convert_cell_to_put {
+        if vetoed {
             if let Some(map) = self.writes.get_mut(&tree) {
                 if let Some(entry) = map.get_mut(key) {
                     if let OverlayValue::Escrow { resolved, .. } = entry {
@@ -19961,65 +20234,130 @@ impl VersionedOverlay {
                     }
                 }
             }
+            self.refund(spec_refund);
         }
     }
 
     /// Records a point read on `(tree, key)` and vetoes any pending [`EscrowSpec`] on that row
-    /// (`later-read veto`).
+    /// (`later-read veto`). Charges memory strictly BEFORE mutating `escrow_specs` or `read_keys`.
     pub fn record_read_key(&mut self, tree: u64, key: &[u8]) -> Result<()> {
         self.check_mutable()?;
-        self.veto_escrow_for_key(tree, key, true);
-        if self
+        let already = self
             .read_keys
             .iter()
-            .any(|(t, k)| *t == tree && k.as_slice() == key)
-        {
-            return Ok(());
-        }
-        let bytes = u64::try_from(key.len().saturating_add(size_of::<(u64, Vec<u8>)>()))
+            .any(|(t, k)| *t == tree && k.as_slice() == key);
+        if !already {
+            let bytes = u64::try_from(
+                key.len()
+                    .checked_add(size_of::<(u64, Vec<u8>)>())
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )
             .map_err(|_| LimboError::IntegerOverflow)?;
-        self.charge(bytes)?;
-        self.read_keys.push((tree, key.to_vec()));
+            self.charge(bytes)?;
+            self.read_keys.push((tree, key.to_vec()));
+        }
+        self.veto_escrow_for_key(tree, key);
         Ok(())
     }
 
     /// Records a range read `[start, end]` on `tree` and vetoes any pending [`EscrowSpec`] whose
-    /// key falls inside that range (`later-read veto`).
+    /// key falls inside that range (`later-read veto`), using byte order.
     pub fn record_read_range(
         &mut self,
         tree: u64,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> Result<()> {
+        self.record_read_range_with_cmp(tree, start, end, None)
+    }
+
+    /// Records a range read `[start, end]` on `tree` using `cmp` (or byte order when `None`) and
+    /// atomically vetoes any matching [`EscrowSpec`] strictly AFTER budget charging succeeds.
+    pub fn record_read_range_with_cmp(
+        &mut self,
+        tree: u64,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        cmp: Option<&dyn Fn(&[u8], &[u8]) -> Order>,
+    ) -> Result<()> {
         self.check_mutable()?;
+        // 1. Read-only scan to find all keys to veto and compute exact required budget up front.
         let mut vetoed_keys: Vec<Vec<u8>> = Vec::new();
-        for slot in &mut self.escrow_specs {
+        for slot in &self.escrow_specs {
             if let Some(spec) = slot.as_ref() {
-                if spec.tree == tree
-                    && start.is_none_or(|s| spec.key.as_slice() >= s)
-                    && end.is_none_or(|e| spec.key.as_slice() <= e)
-                {
-                    vetoed_keys.push(spec.key.clone());
-                    *slot = None;
-                }
-            }
-        }
-        for key in vetoed_keys {
-            if let Some(map) = self.writes.get_mut(&tree) {
-                if let Some(entry) = map.get_mut(&key) {
-                    if let OverlayValue::Escrow { resolved, .. } = entry {
-                        let bytes = std::mem::take(resolved);
-                        *entry = OverlayValue::Put(bytes);
+                if spec.tree == tree {
+                    let in_range = match cmp {
+                        Some(f) => {
+                            start.is_none_or(|s| f(spec.key.as_slice(), s) != Order::Less)
+                                && end.is_none_or(|e| f(spec.key.as_slice(), e) != Order::Greater)
+                        }
+                        None => {
+                            start.is_none_or(|s| spec.key.as_slice() >= s)
+                                && end.is_none_or(|e| spec.key.as_slice() <= e)
+                        }
+                    };
+                    if in_range
+                        && !vetoed_keys
+                            .iter()
+                            .any(|k| k.as_slice() == spec.key.as_slice())
+                    {
+                        vetoed_keys.push(spec.key.clone());
                     }
                 }
             }
-            self.record_read_key(tree, &key)?;
         }
-        let extra = start
-            .map_or(0, <[u8]>::len)
-            .saturating_add(end.map_or(0, <[u8]>::len))
-            .saturating_add(size_of::<SpeculativeReadRange>());
-        self.charge(u64::try_from(extra).map_err(|_| LimboError::IntegerOverflow)?)?;
+        let mut new_read_keys: Vec<Vec<u8>> = Vec::new();
+        let mut total_charge: u64 = 0;
+        for key in &vetoed_keys {
+            if !self
+                .read_keys
+                .iter()
+                .any(|(t, k)| *t == tree && k.as_slice() == key.as_slice())
+            {
+                let kb = u64::try_from(
+                    key.len()
+                        .checked_add(size_of::<(u64, Vec<u8>)>())
+                        .ok_or(LimboError::IntegerOverflow)?,
+                )
+                .map_err(|_| LimboError::IntegerOverflow)?;
+                total_charge = total_charge
+                    .checked_add(kb)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                new_read_keys.push(key.clone());
+            }
+        }
+        let add_nbo = cmp.is_some() && !self.non_byte_order_read_trees.contains(&tree);
+        if add_nbo {
+            let nb = u64::try_from(size_of::<u64>()).map_err(|_| LimboError::IntegerOverflow)?;
+            total_charge = total_charge
+                .checked_add(nb)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let range_bytes = u64::try_from(
+            start
+                .map_or(0, <[u8]>::len)
+                .checked_add(end.map_or(0, <[u8]>::len))
+                .and_then(|n| n.checked_add(size_of::<SpeculativeReadRange>()))
+                .ok_or(LimboError::IntegerOverflow)?,
+        )
+        .map_err(|_| LimboError::IntegerOverflow)?;
+        total_charge = total_charge
+            .checked_add(range_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+
+        // 2. Charge ALL memory BEFORE mutating any overlay field.
+        self.charge(total_charge)?;
+
+        // 3. Apply mutations atomically (infallible from here).
+        for key in new_read_keys {
+            self.read_keys.push((tree, key));
+        }
+        for key in &vetoed_keys {
+            self.veto_escrow_for_key(tree, key);
+        }
+        if add_nbo {
+            self.non_byte_order_read_trees.push(tree);
+        }
         self.read_ranges.push(SpeculativeReadRange {
             tree,
             start: start.map(<[u8]>::to_vec),
@@ -20054,9 +20392,6 @@ impl VersionedOverlay {
             }
         }
         for ov in chain.into_iter().rev() {
-            if ov.dropped_trees.contains(&tree) {
-                map.clear();
-            }
             if let Some(staged) = ov.writes.get(&tree) {
                 for (k, v) in staged {
                     match v {
@@ -20072,15 +20407,37 @@ impl VersionedOverlay {
                     }
                 }
             }
+            // Dropped trees supersede any writes staged in the same or earlier overlay.
+            if ov.dropped_trees.contains(&tree) {
+                map.clear();
+            }
         }
         let mut rows: Vec<(Vec<u8>, Vec<u8>)> = map.into_iter().collect();
         rows.sort_by(|(a, _), (b, _)| cmp(a, b));
         rows
     }
 
-    /// Freezes this overlay and extracts the resolved [`Op`] batch, read/write/escrow sets, and
-    /// chainable `Arc<VersionedOverlay>` WITHOUT publishing anything to live [`Versioned`].
+    /// Freezes this overlay, frees and refunds `undo_log`, and extracts the resolved [`Op`] batch,
+    /// read/write/escrow sets, and chainable `Arc<VersionedOverlay>` WITHOUT publishing anything to
+    /// live [`Versioned`].
     pub fn into_resolved_commit(mut self) -> ResolvedCommit {
+        // Drop and refund `undo_log` (including any moved vetoed specs) immediately on freeze so
+        // frozen chained overlays retain zero rollback history.
+        let mut undo_refund = self.undo_bytes;
+        self.undo_bytes = 0;
+        let dropped_undo = std::mem::take(&mut self.undo_log);
+        for entry in &dropped_undo {
+            if let OverlayUndoEntry::Cell { vetoed_specs, .. } = entry {
+                for (_, spec) in vetoed_specs {
+                    if let Ok(sb) = escrow_spec_bytes(spec) {
+                        undo_refund = undo_refund.saturating_add(sb);
+                    }
+                }
+            }
+        }
+        drop(dropped_undo);
+        self.refund(undo_refund);
+
         let mut ops: Vec<Op> = Vec::new();
         let mut write_keys: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut escrow_specs: Vec<EscrowSpec> = Vec::new();
@@ -20116,11 +20473,19 @@ impl VersionedOverlay {
                             });
                             write_keys.push((tree, key.clone()));
                         }
-                        OverlayValue::Escrow { resolved, spec_idx } => {
-                            if let Some(Some(spec)) = self.escrow_specs.get(*spec_idx) {
-                                ops.push(spec.into_redo_op());
-                                escrow_specs.push(spec.clone());
-                            } else {
+                        OverlayValue::Escrow {
+                            resolved,
+                            spec_indices,
+                        } => {
+                            let mut emitted = false;
+                            for &spec_idx in spec_indices {
+                                if let Some(Some(spec)) = self.escrow_specs.get(spec_idx) {
+                                    ops.push(spec.into_redo_op());
+                                    escrow_specs.push(spec.clone());
+                                    emitted = true;
+                                }
+                            }
+                            if !emitted {
                                 ops.push(Op::Put {
                                     tree,
                                     key: key.clone(),
@@ -20145,8 +20510,10 @@ impl VersionedOverlay {
             if self.spent_pg_next_oid > self.base_header.pg_next_oid {
                 delta = delta.merge(HeaderDelta::pg_next_oid(self.spent_pg_next_oid));
             }
-            let merged = delta.apply_to(self.base_header);
-            ops.push(Op::Header(merged));
+            // Emit a sparse `HEADER_DELTA_TREE` op so `apply_resolved` merges strictly modified
+            // fields onto `header.latest()` without clobbering concurrent independent cookies or
+            // regressing `schema_cookie`.
+            ops.push(super::redo::encode_header_delta_op(delta));
             Some(delta)
         } else {
             None

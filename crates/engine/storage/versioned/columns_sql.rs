@@ -1625,7 +1625,9 @@ pub(crate) fn aggregate(
     if skip.is_some() {
         return Ok(Handed::Rows(None));
     }
-    let db = storage.db();
+    switch.refresh_if_needed();
+    let db_guard = switch.db();
+    let db: &VDatabase = &db_guard;
     let tree = tree_of(data.root_page)?;
     let kind = rows_kind(data);
     let Some(copy) = copies.for_statement(db, tree)? else {
@@ -1660,7 +1662,19 @@ pub(crate) fn aggregate(
             Ok(answered)
         }
         Reading::Own(own) => {
-            let answered = read(copies, db, &copy, &own.snap, tree, data, &q, connection);
+            // Pair `own.snap` with its own generation's `VDatabase` so a concurrent
+            // `install_snapshot` between `for_statement` and `switch.reading` never mixes
+            // snapshots across generations.
+            let answered = read(
+                copies,
+                &own.gen.db,
+                &copy,
+                &own.snap,
+                tree,
+                data,
+                &q,
+                connection,
+            );
             let closed = switch.close_reading(own);
             // Only an answer the copy gave was read at the snapshot its close may refuse.
             match answered {
@@ -1676,7 +1690,8 @@ pub(crate) fn aggregate(
     // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins
     // no generation the copy could let go of. A copy let go while the statement ran is not kept up.
     if answered.is_ok() && copies.keeps(tree, &copy) {
-        upkeep(copies, db, &copy, tree, refine_sizer)?;
+        let upkeep_db = switch.db();
+        upkeep(copies, &upkeep_db, &copy, tree, refine_sizer)?;
     }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
@@ -5126,7 +5141,7 @@ mod tests {
             .unwrap();
         conn.execute("DELETE FROM t WHERE g = 5").unwrap();
         let rows = At {
-            db,
+            db: &db,
             snap: &snap,
             tree,
         };
@@ -5652,7 +5667,7 @@ mod tests {
             cp,
             &copy,
             &At {
-                db: vdb,
+                db: &vdb,
                 snap: &old_snap,
                 tree,
             },

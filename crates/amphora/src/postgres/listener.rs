@@ -1761,4 +1761,135 @@ mod tests {
             "the next cycle starts past the last ReadyForQuery"
         );
     }
+
+    /// V2-#11 regression: real `postgres/listener.rs::Fences` paired with versioned `Executor`
+    /// holds pending wire reply bytes on gen-1 and releases 100% of them cleanly across
+    /// `Storage::install_snapshot()` with equal `schema_cookie` and strictly lower clock.
+    #[test]
+    fn fences_and_executor_release_held_reply_across_equal_cookie_lower_clock_snapshot_swap() {
+        use crate::postgres::session::Statements;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_pg_snap = |name: &str, val: &str| -> (Vec<u8>, u32) {
+            let io: Arc<dyn amphora_engine::IO> =
+                Arc::new(amphora_engine::PlatformIO::new().unwrap());
+            let opts =
+                amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                    .db_opts(amphora_engine::DatabaseOpts::new())
+                    .with_versioned_storage();
+            let db =
+                amphora_engine::Database::open(io, dir.path().join(name).to_str().unwrap(), opts)
+                    .unwrap();
+            let c = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+                .unwrap();
+            let st = c.versioned_storage().unwrap();
+            let cookie = st.schema_cookie();
+            let mut out = Vec::new();
+            st.write_snapshot(&mut out).unwrap();
+            (out, cookie)
+        };
+        let (snap1, c1) = make_pg_snap("pg1.db", "gen1-fences");
+        let (snap2, c2) = make_pg_snap("pg2.db", "gen2-fences");
+        assert_eq!(c1, c2);
+
+        let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::PlatformIO::new().unwrap());
+        let opts =
+            amphora_engine::OpenOptions::new(Arc::new(amphora_engine::PostgresDialect::new()))
+                .db_opts(amphora_engine::DatabaseOpts::new())
+                .with_versioned_storage();
+        let db = amphora_engine::Database::open(
+            io,
+            dir.path().join("live_pg.db").to_str().unwrap(),
+            opts,
+        )
+        .unwrap();
+        let conn = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        let storage = conn.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let mut exec = Executor::new(
+            Arc::clone(&conn),
+            "ada",
+            zone,
+            Box::new(crate::postgres::execute::system_clock),
+        );
+
+        let writer = db.connect(amphora_engine::ConnectOpts::new()).unwrap();
+        writer.set_versioned_deferred_sync(true);
+        for i in 2..=60 {
+            writer
+                .execute(format!("INSERT INTO kv VALUES ({i}, 'p-{i}')"))
+                .unwrap();
+        }
+        let high_fence = writer.last_versioned_commit_fence();
+        assert_eq!(high_fence.gen_id, 1);
+        assert!(high_fence.ts >= 50);
+
+        let mut out = Vec::new();
+        let mut fences = Fences::default();
+        conn.set_versioned_deferred_sync(true);
+        let mark = exec.mark();
+        let at = out.len();
+        exec.simple_query("INSERT INTO kv VALUES (61, 'held-pg')", &mut out)
+            .unwrap();
+        let held = exec
+            .fence(mark)
+            .expect("deferred PG write on gen-1 must fence PG reply");
+        assert!(held > high_fence);
+        fences.wait(at, held);
+        fences.answered(&out, at);
+        assert_eq!(
+            fences.ready(out.len()),
+            0,
+            "Fences must hold back PG wire reply bytes until durable"
+        );
+        assert_eq!(fences.waiting_on(), Some(held));
+
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(exec.poll_durable(held, &mut cx), Poll::Pending));
+
+        let (gen2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+        assert_eq!(gen2, 2);
+        assert!(storage.durable_fence().ts < high_fence.ts);
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(matches!(
+            exec.poll_durable(held, &mut cx),
+            Poll::Ready(Ok(()))
+        ));
+
+        fences.durable(exec.durable());
+        assert_eq!(
+            fences.ready(out.len()),
+            out.len(),
+            "Fences must release 100% of held PG wire bytes after gen-2 swap"
+        );
+        assert_eq!(fences.waiting_on(), None);
+
+        out.clear();
+        exec.simple_query("SELECT v FROM kv WHERE k = 1", &mut out)
+            .unwrap();
+        assert!(
+            out.windows(b"gen2-fences".len())
+                .any(|w| w == b"gen2-fences"),
+            "next PG query after equal-cookie swap must return gen2-fences"
+        );
+    }
 }

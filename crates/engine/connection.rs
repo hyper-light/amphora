@@ -1154,6 +1154,10 @@ pub struct Connection {
     /// Attached database schemas frozen for the duration of `with_read_only_snap` /
     /// `with_read_only_snap_at` so concurrent attached DDL cannot outrun pinned attached snapshots.
     pub(super) pinned_attached_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
+    /// Snapshot of this connection's private main `schema` captured at `begin_speculative` so
+    /// speculative DDL is cleanly reverted on rollback, `abort_speculative`, or `finish_speculative`
+    /// without poisoning this connection or leaking into live `Database::schema`.
+    pub(crate) speculative_base_schema: crate::sync::Mutex<Option<Arc<Schema>>>,
     /// Whether to automatically commit transaction
     pub(crate) auto_commit: AtomicBool,
     pub(super) transaction_state: AtomicTransactionState,
@@ -3105,7 +3109,10 @@ impl Connection {
             LimboError::InternalError("speculative capture requires versioned storage".into())
         })?;
         let next_oid = self.db.dialect().current_next_oid();
-        switch.begin_speculative(parent, next_oid)
+        let base_schema = self.schema.read().clone();
+        let shared = switch.begin_speculative(parent, next_oid)?;
+        *self.speculative_base_schema.lock() = Some(base_schema);
+        Ok(shared)
     }
 
     /// Validates non-publishing commit-verdict invariants (poisoned tx, abandoned unfinished write
@@ -3124,17 +3131,39 @@ impl Connection {
             LimboError::InternalError("finish_speculative requires versioned storage".into())
         })?;
         let next_oid = self.db.dialect().current_next_oid();
-        switch.finish_speculative(self, next_oid)
+        let commit = switch.finish_speculative(self, next_oid)?;
+        if let Some(saved) = self.speculative_base_schema.lock().take() {
+            let schema_changed = !Arc::ptr_eq(&saved, &*self.schema.read());
+            if schema_changed {
+                let _mutation_guard = self.begin_schema_mutation();
+                self.replace_main_schema(saved);
+                self.bump_prepare_context_generation();
+            }
+        }
+        Ok(commit)
     }
 
     /// Aborts the active speculative capture, freeing 100% of overlay memory, suppressing local
-    /// redo `advance_pg_next_oid`, and returning the highest `spent_pg_next_oid` (`§1.2`).
+    /// redo `advance_pg_next_oid`, restoring connection-local schema, and returning the highest
+    /// `spent_pg_next_oid` (`§1.2`).
     pub fn abort_speculative(&self) -> Result<u32> {
         let switch = self.versioned.as_ref().ok_or_else(|| {
             LimboError::InternalError("abort_speculative requires versioned storage".into())
         })?;
         let next_oid = self.db.dialect().current_next_oid();
-        switch.abort_speculative(next_oid)
+        let spent = switch.abort_speculative(next_oid)?;
+        let saved = self
+            .speculative_base_schema
+            .lock()
+            .take()
+            .unwrap_or_else(|| self.db.clone_schema());
+        let schema_changed = !Arc::ptr_eq(&saved, &*self.schema.read());
+        if schema_changed {
+            let _mutation_guard = self.begin_schema_mutation();
+            self.replace_main_schema(saved);
+            self.bump_prepare_context_generation();
+        }
+        Ok(spent)
     }
 
     /// Stages a commutative delta update as an [`EscrowSpec`] (or demotes to a plain `Put` if
@@ -3419,7 +3448,7 @@ impl Connection {
         prepare_options: &PrepareOptions,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
         if let Some(switch) = self.versioned.as_ref() {
-            if self.get_tx_state() == TransactionState::None {
+            if !switch.is_speculative() && self.get_tx_state() == TransactionState::None {
                 switch.refresh_if_needed();
                 if switch.schema_gen_stale() {
                     self.maybe_reparse_schema()?;
@@ -3768,10 +3797,29 @@ impl Connection {
             db_schema_version,
             on_disk_schema_version
         );
-        let force_gen_reparse = self.versioned.as_ref().is_some_and(|switch| {
+        let reparse_gen = self.versioned.as_ref().and_then(|switch| {
             switch.refresh_if_needed();
-            switch.schema_gen_stale()
+            switch.schema_gen_stale().then(|| switch.db_gen())
         });
+        let force_gen_reparse = reparse_gen.is_some();
+        // If another connection already reparsed `sqlite_schema` for this exact generation and
+        // cookie, adopt that fresh schema directly without re-scanning tree 1.
+        if let Some(gen_id) = reparse_gen {
+            if gen_id > 0 {
+                if let Some(adopted) = self
+                    .db
+                    .schema_for_gen(gen_id)
+                    .filter(|s| s.schema_version == on_disk_schema_version)
+                {
+                    self.replace_main_schema(adopted);
+                    self.bump_prepare_context_generation();
+                    if let Some(switch) = self.versioned.as_ref() {
+                        switch.mark_schema_gen_synced_to(gen_id);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         // if schema_versions matches and storage generation did not advance - exit early
         if !force_gen_reparse && db_schema_version == on_disk_schema_version {
             return Ok(());
@@ -3788,9 +3836,9 @@ impl Connection {
         // Mark synced before running the internal `SELECT ... FROM sqlite_schema` reparse query so
         // `CheckSchemaCookie` does not bounce the reparse itself with `SchemaUpdated`; restore
         // stale if reparsing fails.
-        if force_gen_reparse {
+        if let Some(gen_id) = reparse_gen {
             if let Some(switch) = self.versioned.as_ref() {
-                switch.mark_schema_gen_synced();
+                switch.mark_schema_gen_synced_to(gen_id);
             }
         }
         let reparse_result = self.reparse_schema();
@@ -3820,13 +3868,13 @@ impl Connection {
         reparse_result?;
 
         let schema = self.schema.read().clone();
-        if force_gen_reparse {
-            self.db.replace_schema(schema);
+        if let Some(gen_id) = reparse_gen {
+            self.db.replace_schema_for_gen(schema, gen_id);
             if let Some(switch) = self.versioned.as_ref() {
                 self.db
                     .dialect()
                     .load_next_oid(switch.header_metadata().pg_next_oid);
-                switch.mark_schema_gen_synced();
+                switch.mark_schema_gen_synced_to(gen_id);
             }
         } else {
             self.db.update_schema_if_newer(schema);
@@ -3967,9 +4015,13 @@ impl Connection {
         if let Some(switch) = self.versioned.as_ref() {
             let cookie = switch.header_metadata().schema_cookie;
             let _ = self.with_schema_mut(|schema| schema.schema_version = cookie);
-            switch.mark_schema_gen_synced();
+            let gen_id = switch.db_gen();
+            switch.mark_schema_gen_synced_to(gen_id);
+            self.db
+                .replace_schema_for_gen(self.schema.read().clone(), gen_id);
+        } else {
+            self.db.replace_schema(self.schema.read().clone());
         }
-        self.db.replace_schema(self.schema.read().clone());
         Ok(())
     }
 
@@ -4098,7 +4150,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         if let Some(switch) = self.versioned.as_ref() {
-            if self.get_tx_state() == TransactionState::None {
+            if !switch.is_speculative() && self.get_tx_state() == TransactionState::None {
                 switch.refresh_if_needed();
                 if switch.schema_gen_stale() {
                     self.maybe_reparse_schema()?;
@@ -5861,6 +5913,13 @@ impl Connection {
         if self.schema_reparse_in_progress() {
             return;
         }
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|switch| switch.is_speculative())
+        {
+            return;
+        }
         // Inside a transaction the schema cannot change under the
         // connection, so there is nothing to adopt. This runs on every step
         // of every statement in MVCC mode, and the check below takes the
@@ -6502,6 +6561,13 @@ impl Connection {
     /// Publish the connection's current schema snapshot to the shared database
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
+        if self
+            .versioned
+            .as_ref()
+            .is_some_and(|switch| switch.is_speculative())
+        {
+            return;
+        }
         let schema = self.schema.read().clone();
         self.db.update_schema_if_newer(schema);
     }

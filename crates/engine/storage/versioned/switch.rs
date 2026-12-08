@@ -167,31 +167,22 @@ pub struct AppliedReadPoint {
     pub gen_id: u64,
 }
 
-/// Deferred Windows-safe directory removal executed ONLY when the last [`Arc<Generation>`] drops
-/// after its [`VDatabase`] has closed every open file handle.
-struct RetiredGenCleanup {
-    root_disk: Arc<dyn Disk>,
-    dir_name: String,
-}
-
-impl Drop for RetiredGenCleanup {
-    fn drop(&mut self) {
-        let _ = self.root_disk.remove_dir_all(&self.dir_name);
-        let _ = self.root_disk.sync_dir();
-    }
-}
-
 /// Immutable published storage generation (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
 ///
-/// Field declaration order is load-bearing: `db` drops (stopping background threads and closing OS
-/// file handles) strictly BEFORE `retired_cleanup` drops and unlinks `gen-<old>/`.
+/// Deferred directory unlink (`RetiredGenCleanup`) lives on [`VDatabase`] itself (as its final
+/// field) so `gen-<old>/` is unlinked strictly AFTER every OS file handle in `db` closes—even if a
+/// cached `Statement`'s recycled `VersionedCursor` outlives this `Arc<Generation>`.
 pub struct Generation {
     pub gen_id: u64,
     pub db: Arc<VDatabase>,
     orders: RwLock<FxHashMap<u64, Arc<OrderSlot>>>,
     header_cache: AtomicU64,
     applied_point: Mutex<Option<AppliedReadPoint>>,
-    retired_cleanup: Mutex<Option<RetiredGenCleanup>>,
+    /// Per-generation newest snapshot an SSI read served without a transaction past
+    /// `durable_published` (Ports & Grittner PVLDB 2012 §4.3 safe snapshot). Lives on `Generation`
+    /// so lower-clock replacement generations start cleanly at `0` without cross-generation floor
+    /// contamination (`no-implicit-states`).
+    ssi_fast_read_floor: AtomicU64,
 }
 
 impl Generation {
@@ -208,15 +199,8 @@ impl Generation {
             orders: RwLock::new(orders),
             header_cache: AtomicU64::new(u64::from(initial_cookie)),
             applied_point: Mutex::new(applied_point),
-            retired_cleanup: Mutex::new(None),
+            ssi_fast_read_floor: AtomicU64::new(0),
         }
-    }
-
-    fn arm_retire_unlink(&self, root_disk: Arc<dyn Disk>, dir_name: String) {
-        *self.retired_cleanup.lock() = Some(RetiredGenCleanup {
-            root_disk,
-            dir_name,
-        });
     }
 
     #[inline]
@@ -244,10 +228,10 @@ impl Drop for Generation {
     }
 }
 
-/// Borrowed guard giving zero-`Arc::clone` access to a [`Switch`]'s cached [`VDatabase`].
-pub(crate) struct GenDbGuard<'a>(crate::sync::RwLockReadGuard<'a, Arc<Generation>>);
+/// Wait-free guard giving zero-lock, zero-`Arc::clone` access to a [`VDatabase`] handle.
+pub(crate) struct GenDbGuard(arc_swap::Guard<Arc<Generation>>);
 
-impl std::ops::Deref for GenDbGuard<'_> {
+impl std::ops::Deref for GenDbGuard {
     type Target = Arc<VDatabase>;
 
     #[inline]
@@ -275,22 +259,44 @@ fn parse_current_pointer(bytes: &[u8]) -> Result<(u64, String)> {
 }
 
 /// Resolves the active generation directory from `root_disk/CURRENT` when present (sweeping any
-/// orphan `CURRENT.tmp` or superseded `gen-*` directories left by a crashed swap), or opens the
-/// pre-`CURRENT` flat root at `gen_id = 0` when `CURRENT` is absent.
+/// orphan `CURRENT.tmp`, superseded `gen-*` directories, and retired flat-root gen-0 files left by
+/// a crashed swap), or opens the pre-`CURRENT` flat root at `gen_id = 0` after sweeping any
+/// partial `CURRENT.tmp` / `gen-*` leftovers from an interrupted first install.
 fn resolve_active_generation_disk(
     root_disk: &Arc<dyn Disk>,
     lanes: usize,
 ) -> Result<(u64, Arc<dyn Disk>)> {
     let pointer = match root_disk.read_file("CURRENT")? {
         Some(bytes) => bytes,
-        None => return Ok((0, Arc::clone(root_disk))),
+        None => {
+            if let Ok(entries) = root_disk.list_entries() {
+                let mut swept = false;
+                for entry in entries {
+                    if entry == "CURRENT.tmp" {
+                        let _ = root_disk.remove_file(&entry);
+                        swept = true;
+                    } else if entry.starts_with("gen-") {
+                        let _ = root_disk.remove_dir_all(&entry);
+                        swept = true;
+                    }
+                }
+                if swept {
+                    let _ = root_disk.sync_dir();
+                }
+            }
+            return Ok((0, Arc::clone(root_disk)));
+        }
     };
     let (gen_id, active_dir) = parse_current_pointer(&pointer)?;
     let active_disk = root_disk.open_subdir(&active_dir, lanes)?;
     if let Ok(entries) = root_disk.list_entries() {
         let mut swept = false;
         for entry in entries {
-            if entry == "CURRENT.tmp" {
+            if entry == "CURRENT.tmp"
+                || entry == "data"
+                || entry == "journal"
+                || entry.starts_with("redo")
+            {
                 let _ = root_disk.remove_file(&entry);
                 swept = true;
             } else if entry.starts_with("gen-") && entry != active_dir {
@@ -351,9 +357,6 @@ pub struct Storage {
     current_gen: arc_swap::ArcSwap<Generation>,
     /// Serializes cold [`Storage::install_snapshot`] publications (never touched on hot paths).
     install_lock: Mutex<()>,
-    /// Legacy single-gen handle kept strictly for non-`S1b`-writable callers (`columns_sql`,
-    /// `join`, `database`); all `S1b` and generation-aware paths read [`Self::current_gen`].
-    db: Arc<VDatabase>,
     source: Arc<dyn Source>,
     /// The SQL tables' column copies (G11 step 5, CS.5; [`super::columns_sql`]).
     pub(crate) copies: super::columns_sql::Copies,
@@ -366,12 +369,6 @@ pub struct Storage {
     /// again ([`Storage::hold_schema`]): the header it reads then never holds a cookie whose
     /// schema is not yet the database's.
     header_writes: RwLock<()>,
-    /// The newest snapshot an SSI read served without a transaction past `durable_published`
-    /// (Ports & Grittner PVLDB 2012 §4.3 safe snapshot, [`Switch::ssi_safe_read_snapshot`]):
-    /// an explicit SERIALIZABLE transaction never begins below it while `durable_published` is
-    /// behind it ([`Switch::txn_locked`]), so no transaction that can still write reads older
-    /// than a served safe snapshot. Monotonic; written only past `durable_published`.
-    ssi_fast_read_floor: AtomicU64,
     /// A test's pause of a skipping build ([`Switch::pause_next_build`]): the table's root page,
     /// told when the build paused, and what lets it go on.
     #[cfg(test)]
@@ -537,21 +534,19 @@ pub fn open_with_disk(
     let (gen_id, active_disk) = resolve_active_generation_disk(&root_disk, effective_lanes)?;
     let (db, recovered) = open_generation_db(active_disk, &source)?;
     let initial_cookie = db.schema_cookie();
-    let initial_gen = Arc::new(Generation::new(gen_id, Arc::clone(&db), recovered, None));
+    let initial_gen = Arc::new(Generation::new(gen_id, db, recovered, None));
     Ok(Arc::new(Storage {
         root_disk,
         lanes: effective_lanes,
         storage_gen: AtomicU64::new(gen_id),
         current_gen: arc_swap::ArcSwap::new(initial_gen),
         install_lock: Mutex::new(()),
-        db,
         source: Arc::clone(&source),
         // The copies' queues, decoded blocks and blocks take from the same source as they grow,
         // as the pages and row versions do: no share is set aside for them.
         copies: super::columns_sql::Copies::new(source),
         schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
         header_writes: RwLock::new(()),
-        ssi_fast_read_floor: AtomicU64::new(0),
         #[cfg(test)]
         build_pause: Mutex::new(None),
         #[cfg(test)]
@@ -751,9 +746,10 @@ impl Storage {
         self.current_gen.load().set_applied_point(point);
     }
 
-    /// The versioned database under it (legacy single-gen accessor for non-`S1b`-writable callers).
-    pub(crate) fn db(&self) -> &Arc<VDatabase> {
-        &self.db
+    /// Wait-free guard to the active published generation's [`VDatabase`].
+    #[inline]
+    pub(crate) fn db(&self) -> GenDbGuard {
+        GenDbGuard(self.current_gen.load())
     }
 
     /// Current steady-state active redo lane width (`docs/design/engine.md §16.2`).
@@ -1167,7 +1163,11 @@ impl Storage {
         let _ = self.root_disk.remove_dir_all(&next_dir);
         self.root_disk.create_dir(&next_dir)?;
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
-        let meta = match snap_reader.install_to_disk(next_disk.as_ref(), replica_marker) {
+        let meta = match snap_reader.install_to_disk_with_order(
+            next_disk.as_ref(),
+            replica_marker,
+            |_tree, bytes| Ok(decode_order(bytes)?.comparator()),
+        ) {
             Ok(meta) => meta,
             Err(err) => {
                 drop(next_disk);
@@ -1175,11 +1175,6 @@ impl Storage {
                 return Err(err);
             }
         };
-        if let Err(err) = next_disk.sync_dir() {
-            drop(next_disk);
-            let _ = self.root_disk.remove_dir_all(&next_dir);
-            return Err(err);
-        }
         let (new_db, recovered_orders) = match open_generation_db(next_disk, &self.source) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1221,7 +1216,7 @@ impl Storage {
             }
         }
         if old_gen.gen_id > 0 {
-            old_gen.arm_retire_unlink(
+            old_gen.db.arm_retire_unlink(
                 Arc::clone(&self.root_disk),
                 format!("gen-{}", old_gen.gen_id),
             );
@@ -1712,7 +1707,7 @@ impl Drop for SlotLease {
 #[must_use = "call finish() to validate SSI and obtain the durable dependency before sending burst answers"]
 pub struct ReadBurstGuard<'a> {
     switch: &'a Switch,
-    gen_id: u64,
+    gen: Arc<Generation>,
     lease: SlotLease,
     snap: Snapshot,
     schema_cookie_at_pin: u32,
@@ -1743,7 +1738,7 @@ impl ReadBurstGuard<'_> {
 
     /// Generation-bound version of [`Self::finish`].
     pub fn finish_fence(self) -> Result<Option<DurableFence>> {
-        let gen_id = self.gen_id;
+        let gen_id = self.gen.gen_id;
         self.finish()
             .map(|opt| opt.map(|ts| DurableFence::new(gen_id, ts)))
     }
@@ -1755,8 +1750,8 @@ impl ReadBurstGuard<'_> {
     pub fn finish(mut self) -> Result<Option<Ts>> {
         self.finished = true;
         match self.ssi_seq_before {
-            Some(before) if self.switch.db().v.clock.out_first_seq() != before => {
-                self.switch.refused();
+            Some(before) if self.gen.db.v.clock.out_first_seq() != before => {
+                self.switch.refused_on(&self.gen.db);
                 Err(LimboError::SerializationFailure)
             }
             Some(_) | None => Ok(self.durable_dependency),
@@ -1766,11 +1761,12 @@ impl ReadBurstGuard<'_> {
 
 impl Drop for ReadBurstGuard<'_> {
     fn drop(&mut self) {
-        self.switch
-            .db()
+        self.gen
+            .db
             .v
             .clock
             .unpin_leased_read_snapshot(self.lease.slot);
+        self.switch.active_bursts.fetch_sub(1, Ordering::AcqRel);
         if !self.finished && self.served.load(Ordering::Relaxed) && !std::thread::panicking() {
             tracing::error!(
                 target: "amphora.versioned",
@@ -1851,6 +1847,7 @@ pub(crate) enum Reading {
 }
 
 pub(crate) struct OwnSnapshot {
+    pub(crate) gen: Arc<Generation>,
     pub(crate) snap: Snapshot,
     pin: OwnPin,
 }
@@ -2231,9 +2228,11 @@ pub struct Switch {
     /// Generation ID for which this connection last loaded `sqlite_schema`, so even an equal
     /// `schema_cookie` across [`Storage::install_snapshot`] forces a clean schema reload.
     schema_gen_synced: AtomicU64,
-    /// Per-connection cached [`Generation`] (uncontended single-connection `RwLock`; zero
-    /// `Arc::clone` on hot paths via [`GenDbGuard`]).
-    gen: RwLock<Arc<Generation>>,
+    /// Active [`ReadBurstGuard`] count pinning `self.gen` (prevents mid-burst generation swaps).
+    active_bursts: AtomicUsize,
+    /// Per-connection cached [`Generation`] behind a wait-free [`arc_swap::ArcSwap`] (ZERO locks
+    /// and ZERO `Arc::clone` refcount RMWs on steady-state hot reads/writes; `no-shared-writes`).
+    gen: arc_swap::ArcSwap<Generation>,
     state: SwitchStateCell,
     d: Mutex<Descender>,
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
@@ -2278,7 +2277,7 @@ impl Drop for Switch {
                 tracing::error!(target: "amphora.versioned", event = "rollback_failed", %error);
             }
         }
-        let db = Arc::clone(&self.gen.read().db);
+        let db = Arc::clone(&self.gen.load().db);
         if SyncMode::from_u8(self.sync_mode.swap(SyncMode::Full as u8, Ordering::AcqRel))
             == SyncMode::Deferred
         {
@@ -2325,13 +2324,22 @@ impl Switch {
     }
 
     pub fn new(storage: Arc<Storage>) -> Self {
+        let initial_gen_id = storage.storage_gen();
+        Self::new_with_schema_gen(storage, initial_gen_id)
+    }
+
+    /// Creates a [`Switch`] whose initial schema synchronization generation matches the shared
+    /// `Database::schema`'s `schema_gen`, so a brand-new connection opened after
+    /// [`Storage::install_snapshot`] sees `schema_gen_stale() == true` and reloads `sqlite_schema`.
+    pub(crate) fn new_with_schema_gen(storage: Arc<Storage>, schema_gen: u64) -> Self {
         let initial_gen = storage.current_generation();
         let initial_gen_id = initial_gen.gen_id;
         let default_ssi = initial_gen.db.v.validation() == Validation::Ssi;
         Self {
             db_gen: AtomicU64::new(initial_gen_id),
-            schema_gen_synced: AtomicU64::new(initial_gen_id),
-            gen: RwLock::new(initial_gen),
+            schema_gen_synced: AtomicU64::new(schema_gen),
+            active_bursts: AtomicUsize::new(0),
+            gen: arc_swap::ArcSwap::new(initial_gen),
             storage,
             state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
@@ -2370,11 +2378,11 @@ impl Switch {
     #[cold]
     #[inline(never)]
     fn refresh_slow(&self) -> bool {
-        if !self.is_idle_clean() {
+        if !self.is_idle_clean() || self.active_bursts.load(Ordering::Acquire) != 0 {
             return false;
         }
         let mut state = self.state.lock();
-        if !matches!(state.tx, ActiveTx::None) {
+        if !matches!(state.tx, ActiveTx::None) || self.active_bursts.load(Ordering::Acquire) != 0 {
             return false;
         }
         let new_gen = self.storage.current_generation();
@@ -2383,14 +2391,12 @@ impl Switch {
             return false;
         }
         let mode = self.sync_mode();
-        let old_gen = {
-            let mut guard = self.gen.write();
-            std::mem::replace(&mut *guard, new_gen)
-        };
-        if mode == SyncMode::Deferred {
+        let new_db_deferred = (mode == SyncMode::Deferred).then(|| Arc::clone(&new_gen.db));
+        let old_gen = self.gen.swap(new_gen);
+        if let Some(new_db) = new_db_deferred {
             old_gen.db.v.clock.leave_deferred_writer();
             old_gen.db.wake_background_collect_if_due();
-            self.gen.read().db.v.clock.enter_deferred_writer();
+            new_db.v.clock.enter_deferred_writer();
         }
         state.spare_txn = None;
         state.local_orders.clear();
@@ -2436,6 +2442,12 @@ impl Switch {
             .store(self.db_gen.load(Ordering::Acquire), Ordering::Release);
     }
 
+    /// Marks this connection's in-memory schema as synchronized with an exact generation `gen_id`.
+    #[inline]
+    pub(crate) fn mark_schema_gen_synced_to(&self, gen_id: u64) {
+        self.schema_gen_synced.store(gen_id, Ordering::Release);
+    }
+
     /// Marks this connection's in-memory schema as stale so the next prepare/step forces a reload.
     #[inline]
     pub(crate) fn mark_schema_gen_stale(&self) {
@@ -2455,7 +2467,6 @@ impl Switch {
     #[inline]
     #[must_use]
     pub fn last_commit_fence(&self) -> DurableFence {
-        self.refresh_if_needed();
         let gen_id = self.db_gen.load(Ordering::Acquire);
         let ts = self.last_commit_ts.load(Ordering::Acquire);
         DurableFence::new(gen_id, ts)
@@ -2466,7 +2477,6 @@ impl Switch {
     #[inline]
     #[must_use]
     pub fn last_read_snapshot_fence(&self) -> DurableFence {
-        self.refresh_if_needed();
         let gen_id = self.db_gen.load(Ordering::Acquire);
         let ts = self.last_read_snapshot_ts.load(Ordering::Acquire);
         DurableFence::new(gen_id, ts)
@@ -2476,7 +2486,6 @@ impl Switch {
     #[inline]
     #[must_use]
     pub fn last_dependency_fence(&self) -> DurableFence {
-        self.refresh_if_needed();
         let gen_id = self.db_gen.load(Ordering::Acquire);
         let ts = self.last_dependency_ts.load(Ordering::Acquire);
         DurableFence::new(gen_id, ts)
@@ -2668,10 +2677,11 @@ impl Switch {
         overlay.put_escrow_or_demote(spec, resolved_record, eligibility)
     }
 
-    /// Borrowed guard giving zero-`Arc::clone` access to this switch's cached [`Generation`].
+    /// Wait-free guard giving zero-lock, zero-`Arc::clone` access to this switch's cached
+    /// [`Generation`].
     #[inline]
-    fn current_gen(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
-        self.gen.read()
+    fn current_gen(&self) -> arc_swap::Guard<Arc<Generation>> {
+        self.gen.load()
     }
 
     /// Commit timestamp assigned to this connection's most recent committed write transaction.
@@ -2709,19 +2719,27 @@ impl Switch {
         self.depend_on(ts);
     }
 
-    /// A read at snapshot `start`: what it answers may show any commit up to `start`, so it
-    /// depends on `start` while that is past `durable_published`.
+    /// A read at snapshot `start` on a specific pinned `db`: what it answers may show any commit
+    /// up to `start`, so it depends on `start` while that is past `db.durable_published()`.
     #[inline]
-    pub(crate) fn read_at(&self, start: Ts) {
+    fn read_at_on(&self, db: &VDatabase, start: Ts) {
         // Only this method writes the field, and only upward: a read at a snapshot no newer than
         // the last one's leaves it as it is, without the read-modify-write.
         if self.last_read_snapshot_ts.load(Ordering::Acquire) < start {
             self.last_read_snapshot_ts
                 .fetch_max(start, Ordering::AcqRel);
         }
-        if start > self.db().durable_published() {
+        if start > db.durable_published() {
             self.depend_on(start);
         }
+    }
+
+    /// A read at snapshot `start`: what it answers may show any commit up to `start`, so it
+    /// depends on `start` while that is past `durable_published`.
+    #[inline]
+    pub(crate) fn read_at(&self, start: Ts) {
+        let gen = self.gen.load();
+        self.read_at_on(&gen.db, start);
     }
 
     /// A read at snapshot `start` outside the connection's transaction (a blob handle whose
@@ -2760,26 +2778,32 @@ impl Switch {
     /// it directly; only in the brief in-flight publish window (or after a failed status write
     /// where `committed_floor` moved ahead of `visible`) does it fall back to `db.newest()`.
     #[inline]
-    pub(crate) fn refused(&self) {
-        let nc = self.db().v.clock.newest_committed();
-        let durable = self.db().durable_published();
+    fn refused_on(&self, db: &VDatabase) {
+        let nc = db.v.clock.newest_committed();
+        let durable = db.durable_published();
         if nc <= durable {
             return;
         }
-        if nc <= self.db().v.clock.published() {
+        if nc <= db.v.clock.published() {
             self.depend_on(nc);
             return;
         }
-        let newest = self.db().newest();
-        if newest > self.db().durable_published() {
+        let newest = db.newest();
+        if newest > db.durable_published() {
             self.depend_on(newest);
         }
     }
 
+    #[inline]
+    pub(crate) fn refused(&self) {
+        let gen = self.gen.load();
+        self.refused_on(&gen.db);
+    }
+
     /// Underlying versioned durable database shared by this connection's cached generation.
     #[inline]
-    pub(crate) fn db(&self) -> GenDbGuard<'_> {
-        GenDbGuard(self.gen.read())
+    pub(crate) fn db(&self) -> GenDbGuard {
+        GenDbGuard(self.gen.load())
     }
 
     #[inline]
@@ -2856,41 +2880,44 @@ impl Switch {
     /// this connection's owed commits, a commit an answer of its already depends on (reads never
     /// go back in time), another's at `OFF`, a reparse, catalog or header change newer than it.
     #[inline]
-    fn has_undurable_read_floor(&self, durable_ts: Ts) -> bool {
+    fn has_undurable_read_floor_on(&self, db: &VDatabase, durable_ts: Ts) -> bool {
         self.owes.load(Ordering::Acquire) > durable_ts
             || self.last_dependency_ts() > durable_ts
             || self.reparse_at.load(Ordering::Acquire) > durable_ts
-            || self.db().unflushed_external_ts() > durable_ts
-            || self.db().v.catalog_changed_at() > durable_ts
-            || self.db().header_content_ts() > durable_ts
+            || db.unflushed_external_ts() > durable_ts
+            || db.v.catalog_changed_at() > durable_ts
+            || db.header_content_ts() > durable_ts
             || self.storage.escrow_registered_at.load(Ordering::Acquire) > durable_ts
     }
 
-    /// Whether an SSI read-only snapshot at `start` may serve reads without a transaction (Ports &
-    /// Grittner PVLDB 2012 §4.3): no commit with an outgoing rw-antidependency is newer and no open
-    /// transaction is older. A snapshot past `durable_published` first raises
-    /// [`Storage::ssi_fast_read_floor`], and `SeqCst` on both sides makes this a Dekker pair with
-    /// [`Switch::txn_locked`]'s pin-then-check: either this check sees an explicit transaction
-    /// pinned below `start`, or that transaction sees the floor and begins at `visible` instead.
     #[inline]
-    fn ssi_safe_read_snapshot(&self, start: Ts) -> bool {
-        if start > self.db().durable_published() {
-            self.storage
-                .ssi_fast_read_floor
-                .fetch_max(start, Ordering::SeqCst);
+    fn has_undurable_read_floor(&self, durable_ts: Ts) -> bool {
+        let gen = self.gen.load();
+        self.has_undurable_read_floor_on(&gen.db, durable_ts)
+    }
+
+    /// Whether an SSI read-only snapshot at `start` on `gen` may serve reads without a transaction
+    /// (Ports & Grittner PVLDB 2012 §4.3): no commit with an outgoing rw-antidependency is newer
+    /// and no open transaction is older. A snapshot past `durable_published` first raises
+    /// `gen.ssi_fast_read_floor`, and `SeqCst` on both sides makes this a Dekker pair with
+    /// [`Switch::txn_locked`]'s pin-then-check.
+    #[inline]
+    fn ssi_safe_read_snapshot_on(&self, gen: &Generation, start: Ts) -> bool {
+        if start > gen.db.durable_published() {
+            gen.ssi_fast_read_floor.fetch_max(start, Ordering::SeqCst);
         }
         fence(Ordering::SeqCst);
-        let clock = &self.db().v.clock;
+        let clock = &gen.db.v.clock;
         clock.max_out_first_commit_ts() <= start && clock.has_no_older_open_txn(start)
     }
 
     /// Whether an explicit SERIALIZABLE transaction pinned at `start` is older than a snapshot an
-    /// SSI read served without a transaction ([`Switch::ssi_safe_read_snapshot`]), so it must
+    /// SSI read served without a transaction ([`Switch::ssi_safe_read_snapshot_on`]), so it must
     /// begin again at `visible`: the fence orders its pin before the floor's load.
     #[inline]
     fn below_ssi_fast_read_floor(&self, start: Ts) -> bool {
         fence(Ordering::SeqCst);
-        self.storage.ssi_fast_read_floor.load(Ordering::SeqCst) > start
+        self.gen.load().ssi_fast_read_floor.load(Ordering::SeqCst) > start
     }
 
     /// Moves `txn`, an explicit SERIALIZABLE transaction just pinned at the durable snapshot with
@@ -3464,6 +3491,7 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
+        self.refresh_if_needed();
         let (open, pinned_snap, is_ssi) = {
             let state = self.state.lock();
             let pinned_snap = match state.tx {
@@ -3482,6 +3510,7 @@ impl Switch {
         };
         if let Some(snap) = pinned_snap {
             return Ok(Reading::Own(OwnSnapshot {
+                gen: self.gen.load_full(),
                 snap,
                 pin: OwnPin::Borrowed,
             }));
@@ -3512,10 +3541,13 @@ impl Switch {
     /// commit published, marked externally visible.
     fn own_snapshot(&self, is_ssi: bool) -> Result<OwnSnapshot> {
         let mode = self.sync_mode();
+        let gen = self.gen.load_full();
+        let db = &gen.db;
         if mode == SyncMode::Full {
-            if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable(is_ssi)? {
-                self.read_at(snap.start);
+            if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable_on(&gen, is_ssi)? {
+                self.read_at_on(db, snap.start);
                 return Ok(OwnSnapshot {
+                    gen,
                     snap,
                     pin: OwnPin::Slot {
                         slot,
@@ -3524,16 +3556,17 @@ impl Switch {
                 });
             }
         }
-        let snap = self.db().snapshot()?;
+        let snap = db.snapshot()?;
         if mode == SyncMode::Off {
-            self.db().record_unflushed_external(snap.start);
+            db.record_unflushed_external(snap.start);
         }
-        if let Err(e) = self.settle_read_ts(snap.start) {
-            self.db().close_snapshot(snap);
+        if let Err(e) = self.settle_read_ts_on(db, snap.start) {
+            db.close_snapshot(snap);
             return Err(e);
         }
-        self.read_at(snap.start);
+        self.read_at_on(db, snap.start);
         Ok(OwnSnapshot {
+            gen,
             snap,
             pin: OwnPin::Visible,
         })
@@ -3543,22 +3576,23 @@ impl Switch {
     /// under SSI is refused, typed, when a transaction with an rw-antidependency out committed
     /// while it was read, as [`Switch::end`] refuses a cursor's.
     pub(crate) fn close_reading(&self, own: OwnSnapshot) -> Result<()> {
+        let db = &own.gen.db;
         match own.pin {
             OwnPin::Slot {
                 slot,
                 ssi_seq_before,
             } => {
-                self.db().v.clock.close_snapshot_slot(slot);
+                db.v.clock.close_snapshot_slot(slot);
                 match ssi_seq_before {
-                    Some(seq) if self.db().v.clock.out_first_seq() != seq => {
-                        self.refused();
+                    Some(seq) if db.v.clock.out_first_seq() != seq => {
+                        self.refused_on(db);
                         Err(LimboError::SerializationFailure)
                     }
                     _ => Ok(()),
                 }
             }
             OwnPin::Visible => {
-                self.db().close_snapshot(own.snap);
+                db.close_snapshot(own.snap);
                 Ok(())
             }
             OwnPin::Borrowed => Ok(()),
@@ -3808,7 +3842,7 @@ impl Switch {
         } else {
             self.needs_latest_snapshot(mode, durable_ts, for_write)
         } || (serializable_txn
-            && self.storage.ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
+            && self.gen.load().ssi_fast_read_floor.load(Ordering::Acquire) > durable_ts);
         let lift_checked = serializable_txn && !needs_latest;
         let header_at = self.header_at.load(Ordering::Acquire);
 
@@ -3974,11 +4008,17 @@ impl Switch {
     /// (`AC-NS.2.1`, `T-T1.3.1`). Clean reads at or below `durable_published` return after one
     /// `Acquire` load past the mode check.
     #[inline]
-    fn settle_read_ts(&self, start: Ts) -> Result<()> {
-        if !self.read_waits(start) {
+    fn settle_read_ts_on(&self, db: &VDatabase, start: Ts) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full || start <= db.durable_published() {
             return Ok(());
         }
         self.settle_durable(start)
+    }
+
+    #[inline]
+    fn settle_read_ts(&self, start: Ts) -> Result<()> {
+        let gen = self.gen.load();
+        self.settle_read_ts_on(&gen.db, start)
     }
 
     /// [`Switch::settle_read_ts`] with the connection's state lock released across any durability
@@ -4010,9 +4050,15 @@ impl Switch {
     /// must see past it (strict serializability), or under SSI when it is not a safe snapshot
     /// (Ports & Grittner §4.3).
     #[inline]
-    fn pin_safe_durable(&self, is_ssi: bool) -> Result<Option<(usize, Snapshot, Option<u64>)>> {
+    fn pin_safe_durable_on(
+        &self,
+        gen: &Generation,
+        is_ssi: bool,
+    ) -> Result<Option<(usize, Snapshot, Option<u64>)>> {
+        let db = &gen.db;
+        let clock = &db.v.clock;
         let seq_before = if is_ssi {
-            Some(self.db().v.clock.out_first_seq())
+            Some(clock.out_first_seq())
         } else {
             None
         };
@@ -4022,19 +4068,26 @@ impl Switch {
         } else {
             Some(raw_hint)
         };
-        let Some((slot, snap)) = self.db().v.clock.pin_durable_read_snapshot_slot(hint)? else {
+        let Some((slot, snap)) = clock.pin_durable_read_snapshot_slot(hint)? else {
             return Ok(None);
         };
         self.last_snap_slot.store(slot, Ordering::Relaxed);
-        let safe = !self.needs_latest_snapshot(self.sync_mode(), snap.start, false)
+        let mode = self.sync_mode();
+        let safe = !(mode != SyncMode::Full || self.has_undurable_read_floor_on(db, snap.start))
             && (!is_ssi
-                || (self.db().v.clock.max_out_first_commit_ts() <= snap.start
-                    && self.db().v.clock.has_no_older_open_txn(snap.start)));
+                || (clock.max_out_first_commit_ts() <= snap.start
+                    && clock.has_no_older_open_txn(snap.start)));
         if safe {
             return Ok(Some((slot, snap, seq_before)));
         }
-        self.db().v.clock.close_snapshot_slot(slot);
+        clock.close_snapshot_slot(slot);
         Ok(None)
+    }
+
+    #[inline]
+    fn pin_safe_durable(&self, is_ssi: bool) -> Result<Option<(usize, Snapshot, Option<u64>)>> {
+        let gen = self.gen.load();
+        self.pin_safe_durable_on(&gen, is_ssi)
     }
 
     /// Resolves cursor [`Access`] for a statement opening a tree: clean read-only autocommit
@@ -4168,21 +4221,27 @@ impl Switch {
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
         }
-        cache.invalidate_if_gen_changed(self.db_gen());
+        // Load the pinned `Generation` ONCE (wait-free `ArcSwap::load`, zero locks, zero
+        // `Arc::clone`), and execute pinning, validation, lookup, and unpinning strictly against
+        // this single pinned generation (never calling `refresh_if_needed()` mid-operation).
+        let pinned_gen = self.gen.load();
+        let pinned_db = &pinned_gen.db;
+        let pinned_gen_id = pinned_gen.gen_id;
+        cache.invalidate_if_gen_changed(pinned_gen_id);
         let seq_before = if is_ssi {
-            Some(self.db().v.clock.out_first_seq())
+            Some(pinned_db.v.clock.out_first_seq())
         } else {
             None
         };
-        let Some(slot) = self.acquire_or_reuse_fast_slot(cache) else {
+        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache) else {
             return Ok(FastRowidOutcome::Fallback);
         };
         #[cfg(test)]
         self.fast_read_paused();
         let pinned = if durable_read {
-            self.db().v.clock.pin_leased_durable_read_snapshot(slot)?
+            pinned_db.v.clock.pin_leased_durable_read_snapshot(slot)?
         } else {
-            self.db().v.clock.pin_leased_latest_read_snapshot(slot)?
+            pinned_db.v.clock.pin_leased_latest_read_snapshot(slot)?
         };
         let Some(snap) = pinned else {
             return Ok(FastRowidOutcome::Fallback);
@@ -4195,21 +4254,23 @@ impl Switch {
                 self.0.unpin_leased_read_snapshot(self.1);
             }
         }
-        let guard = LeasedUnpinGuard(&self.db().v.clock, slot);
+        let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
 
-        // A DDL committing between the first cookie check and the pin is in `snap`; the cookie
-        // read again after the pin catches it, so the plan never decodes a record it was not
-        // compiled for.
-        // At `FULL`, `needs_latest_snapshot(Full, start, false)` reduces to its floor.
-        let safe = self.schema_cookie_matches(schema_cookie)
-            && !(durable_read && self.has_undurable_read_floor(snap.start))
-            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
+        // A DDL or snapshot generation install committing between the first cookie check and the
+        // pin is caught here WITHOUT mutating `self.gen` (zero self-deadlock, zero cross-clock
+        // unpin).
+        let safe = self.storage.storage_gen() == pinned_gen_id
+            && !self.schema_gen_stale()
+            && self.storage.schema_cookie_matches(schema_cookie)
+            && !(durable_read && self.has_undurable_read_floor_on(pinned_db, snap.start))
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start));
         if !safe {
             return Ok(FastRowidOutcome::Fallback);
         }
 
-        let outcome = if !self.db().v.has_escrow() || !self.route_has_escrow(route) {
+        let outcome = if !pinned_db.v.has_escrow() || !Self::route_has_escrow_on(pinned_db, route) {
             let (outcome, _) = self.read_point_on_route_with_rowid(
+                &pinned_gen,
                 route,
                 key,
                 &snap,
@@ -4218,33 +4279,38 @@ impl Switch {
             )?;
             outcome
         } else {
-            self.read_point_under_escrow(route, key, &snap, cache, is_postgres, &mut decode)?
+            self.read_point_under_escrow(
+                &pinned_gen,
+                route,
+                (key, &snap, is_postgres),
+                cache,
+                &mut decode,
+            )?
         };
         drop(guard);
         if outcome == FastRowidOutcome::Fallback {
             return Ok(outcome);
         }
         if let Some(before) = seq_before {
-            if self.db().v.clock.out_first_seq() != before {
-                self.refused();
+            if pinned_db.v.clock.out_first_seq() != before {
+                self.refused_on(pinned_db);
                 return Err(LimboError::SerializationFailure);
             }
         }
         if mode == SyncMode::Off {
-            self.db().record_unflushed_external(snap.start);
+            pinned_db.record_unflushed_external(snap.start);
         }
-        self.read_at(snap.start);
+        self.read_at_on(pinned_db, snap.start);
         Ok(outcome)
     }
 
-    /// Whether the table `route` reads holds escrow rows its reads lay over the record. A route
-    /// with no tree is read by [`Switch::read_point_on_route_with_rowid`], which falls back.
+    /// Whether the table `route` reads holds escrow rows its reads lay over the record on `db`.
     #[cold]
     #[inline(never)]
-    fn route_has_escrow(&self, route: PointLookupRoute) -> bool {
+    fn route_has_escrow_on(db: &VDatabase, route: PointLookupRoute) -> bool {
         let (PointLookupRoute::Rowid { table_root }
         | PointLookupRoute::UniqueIntIndex { table_root, .. }) = route;
-        tree_of(table_root).is_ok_and(|tree| self.storage.tree_has_escrow(tree))
+        tree_of(table_root).is_ok_and(|tree| db.v.tree_has_escrow(tree))
     }
 
     /// [`Switch::read_rowid_point_fast`]'s read in a tree holding escrow slots: the row copied
@@ -4254,11 +4320,10 @@ impl Switch {
     #[inline(never)]
     fn read_point_under_escrow(
         &self,
+        gen: &Generation,
         route: PointLookupRoute,
-        key: i64,
-        snap: &Snapshot,
+        (key, snap, is_postgres): (i64, &Snapshot, bool),
         cache: &mut FastRowidCache,
-        is_postgres: bool,
         decode: &mut PointDecode<'_>,
     ) -> Result<FastRowidOutcome> {
         let table_tree = match route {
@@ -4267,13 +4332,19 @@ impl Switch {
         };
         let mut copied = Vec::new();
         let mut found_rowid = key;
-        let (outcome, _) =
-            self.read_point_on_route_with_rowid(route, key, snap, cache, |rowid, val_bytes| {
+        let (outcome, _) = self.read_point_on_route_with_rowid(
+            gen,
+            route,
+            key,
+            snap,
+            cache,
+            |rowid, val_bytes| {
                 found_rowid = rowid;
                 copied.clear();
                 copied.extend_from_slice(val_bytes);
                 Ok(())
-            })?;
+            },
+        )?;
         if outcome == FastRowidOutcome::Found {
             let overrides = self.escrow_overrides_for_row(
                 table_tree,
@@ -4288,8 +4359,11 @@ impl Switch {
     }
 
     #[inline]
-    fn acquire_or_reuse_fast_slot(&self, cache: &mut FastRowidCache) -> Option<usize> {
-        let db = self.db();
+    fn acquire_or_reuse_fast_slot(
+        &self,
+        db: &VDatabase,
+        cache: &mut FastRowidCache,
+    ) -> Option<usize> {
         let workers = db.v.clock.snap_workers();
         match cache.leased_slot.as_ref() {
             Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => Some(*slot),
@@ -4505,8 +4579,10 @@ impl Switch {
                 }
             },
         };
-        let (outcome, found_rowid) = if !self.storage.tree_has_escrow(table_tree) {
+        let pinned_gen = self.gen.load();
+        let (outcome, found_rowid) = if !pinned_gen.db.v.tree_has_escrow(table_tree) {
             let res = self.read_point_on_route_with_rowid(
+                &pinned_gen,
                 route,
                 key,
                 &prep.snap,
@@ -4528,6 +4604,7 @@ impl Switch {
             let mut copied = Vec::new();
             let mut hit_rowid = key;
             let res = self.read_point_on_route_with_rowid(
+                &pinned_gen,
                 route,
                 key,
                 &prep.snap,
@@ -4648,7 +4725,8 @@ impl Switch {
             let Some(prep) = self.prepare_txn_fast_read(schema_cookie)? else {
                 return Ok(BatchPointOutcome::Fallback);
             };
-            if !self.ensure_route_trees(route, &prep.snap, cache) {
+            let pinned_gen = self.gen.load();
+            if !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache) {
                 self.rollback_opened_for_fallback(prep.opened_txn)?;
                 return Ok(BatchPointOutcome::Fallback);
             }
@@ -4668,6 +4746,7 @@ impl Switch {
             let mode = self.sync_mode();
             let mut recorded_durability = false;
             let found = self.read_point_batch_on_route(
+                &pinned_gen,
                 BatchExecCtx {
                     route,
                     keys,
@@ -4706,16 +4785,20 @@ impl Switch {
         if !idle_clean {
             return Ok(BatchPointOutcome::Fallback);
         }
-        let seq_before = is_ssi.then(|| self.db().v.clock.out_first_seq());
-        let Some(slot) = self.acquire_or_reuse_fast_slot(cache) else {
+        let pinned_gen = self.gen.load();
+        let pinned_db = &pinned_gen.db;
+        let pinned_gen_id = pinned_gen.gen_id;
+        cache.invalidate_if_gen_changed(pinned_gen_id);
+        let seq_before = is_ssi.then(|| pinned_db.v.clock.out_first_seq());
+        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache) else {
             return Ok(BatchPointOutcome::Fallback);
         };
         #[cfg(test)]
         self.fast_read_paused();
         let pinned = if durable_read {
-            self.db().v.clock.pin_leased_durable_read_snapshot(slot)?
+            pinned_db.v.clock.pin_leased_durable_read_snapshot(slot)?
         } else {
-            self.db().v.clock.pin_leased_latest_read_snapshot(slot)?
+            pinned_db.v.clock.pin_leased_latest_read_snapshot(slot)?
         };
         let Some(snap) = pinned else {
             return Ok(BatchPointOutcome::Fallback);
@@ -4728,17 +4811,22 @@ impl Switch {
                 self.0.unpin_leased_read_snapshot(self.1);
             }
         }
-        let guard = LeasedUnpinGuard(&self.db().v.clock, slot);
+        let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
 
-        let safe = self.storage.schema_cookie_matches(schema_cookie)
-            && !(durable_read && self.needs_latest_snapshot(self.sync_mode(), snap.start, false))
-            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
-        if !safe || !self.ensure_route_trees(route, &snap, cache) {
+        let safe = self.storage.storage_gen() == pinned_gen_id
+            && !self.schema_gen_stale()
+            && self.storage.schema_cookie_matches(schema_cookie)
+            && !(durable_read
+                && (self.sync_mode() != SyncMode::Full
+                    || self.has_undurable_read_floor_on(pinned_db, snap.start)))
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start));
+        if !safe || !self.ensure_route_trees(&pinned_gen, route, &snap, cache) {
             return Ok(BatchPointOutcome::Fallback);
         }
 
         let mut recorded_durability = false;
         let found = self.read_point_batch_on_route(
+            &pinned_gen,
             BatchExecCtx {
                 route,
                 keys,
@@ -4752,20 +4840,26 @@ impl Switch {
             |key_idx, key, rowid, record_bytes| {
                 if !recorded_durability {
                     recorded_durability = true;
-                    self.record_batch_durability(mode, snap.start);
+                    if mode == SyncMode::Off {
+                        pinned_db.record_unflushed_external(snap.start);
+                    }
+                    self.read_at_on(pinned_db, snap.start);
                 }
                 on_row(key_idx, key, rowid, record_bytes)
             },
         )?;
         drop(guard);
         if let Some(before) = seq_before {
-            if self.db().v.clock.out_first_seq() != before {
-                self.refused();
+            if pinned_db.v.clock.out_first_seq() != before {
+                self.refused_on(pinned_db);
                 return Err(LimboError::SerializationFailure);
             }
         }
         if !recorded_durability {
-            self.record_batch_durability(mode, snap.start);
+            if mode == SyncMode::Off {
+                pinned_db.record_unflushed_external(snap.start);
+            }
+            self.read_at_on(pinned_db, snap.start);
         }
         Ok(BatchPointOutcome::Served { found })
     }
@@ -4774,6 +4868,7 @@ impl Switch {
     /// routes, verifies `KeyOrder::UniqueIntBe8` on the index tree) BEFORE a batch emits any row.
     fn ensure_route_trees(
         &self,
+        gen: &Generation,
         route: PointLookupRoute,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
@@ -4783,7 +4878,7 @@ impl Switch {
                 let Ok(tree) = tree_of(table_root) else {
                     return false;
                 };
-                self.ensure_table_tree(tree, snap, cache)
+                self.ensure_table_tree(&gen.db, tree, snap, cache)
             }
             PointLookupRoute::UniqueIntIndex {
                 index_root,
@@ -4793,21 +4888,27 @@ impl Switch {
                 else {
                     return false;
                 };
-                self.ensure_index_tree(index_tree, snap, cache)
-                    && self.ensure_table_tree(table_tree, snap, cache)
+                self.ensure_index_tree(gen, index_tree, snap, cache)
+                    && self.ensure_table_tree(&gen.db, table_tree, snap, cache)
             }
         }
     }
 
     #[inline]
-    fn ensure_table_tree(&self, tree: u64, snap: &Snapshot, cache: &mut FastRowidCache) -> bool {
+    fn ensure_table_tree(
+        &self,
+        db: &VDatabase,
+        tree: u64,
+        snap: &Snapshot,
+        cache: &mut FastRowidCache,
+    ) -> bool {
         let held = cache.tree_id == tree
             && cache
                 .vtree
                 .as_ref()
-                .is_some_and(|h| h.current(&self.db().v, Some(snap.start)).is_some());
+                .is_some_and(|h| h.current(&db.v, Some(snap.start)).is_some());
         if !held {
-            let Ok(vt) = self.db().v.tree_arc(tree, snap) else {
+            let Ok(vt) = db.v.tree_arc(tree, snap) else {
                 return false;
             };
             cache.tree_id = tree;
@@ -4817,16 +4918,18 @@ impl Switch {
         cache
             .vtree
             .as_ref()
-            .is_some_and(|h| h.current(&self.db().v, Some(snap.start)).is_some())
+            .is_some_and(|h| h.current(&db.v, Some(snap.start)).is_some())
     }
 
     #[inline]
     fn ensure_index_tree(
         &self,
+        gen: &Generation,
         index_tree: u64,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
     ) -> bool {
+        let db = &gen.db;
         let idx_cache = cache
             .index
             .get_or_insert_with(|| Box::new(FastIndexCache::default()));
@@ -4834,10 +4937,9 @@ impl Switch {
             && idx_cache
                 .vtree
                 .as_ref()
-                .is_some_and(|h| h.current(&self.db().v, Some(snap.start)).is_some());
+                .is_some_and(|h| h.current(&db.v, Some(snap.start)).is_some());
         if !held {
-            let is_unique_int = self
-                .current_gen()
+            let is_unique_int = gen
                 .orders
                 .read()
                 .get(&index_tree)
@@ -4846,7 +4948,7 @@ impl Switch {
             if !is_unique_int {
                 return false;
             }
-            let Ok(vt) = self.db().v.tree_arc(index_tree, snap) else {
+            let Ok(vt) = db.v.tree_arc(index_tree, snap) else {
                 return false;
             };
             idx_cache.tree_id = index_tree;
@@ -4856,7 +4958,7 @@ impl Switch {
         idx_cache
             .vtree
             .as_ref()
-            .is_some_and(|h| h.current(&self.db().v, Some(snap.start)).is_some())
+            .is_some_and(|h| h.current(&db.v, Some(snap.start)).is_some())
     }
 
     /// Joins overflow chunks into `row_buf` for an inline cell prefix that reached
@@ -4864,14 +4966,13 @@ impl Switch {
     /// rare large row does not bloat long-lived statement buffers.
     #[cold]
     fn finish_overflow_batch_row(
-        &self,
+        db: &VDatabase,
         d: &mut Descender,
         ovf: OverflowBatchRow<'_>,
         row_buf: &mut Vec<u8>,
         on_row: &mut impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        self.db()
-            .join(d, ovf.snap, ovf.table_tree, ovf.key8, row_buf)?;
+        db.join(d, ovf.snap, ovf.table_tree, ovf.key8, row_buf)?;
         let res = on_row(ovf.key_idx, ovf.key, ovf.rowid, row_buf);
         let retain_cap = super::page::MAX_CELL.saturating_mul(4);
         if row_buf.capacity() > retain_cap {
@@ -4883,11 +4984,13 @@ impl Switch {
 
     fn read_point_batch_on_route(
         &self,
+        gen: &Generation,
         ctx: BatchExecCtx<'_>,
         cache: &mut FastRowidCache,
         row_buf: &mut Vec<u8>,
         mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
     ) -> Result<usize> {
+        let db = &gen.db;
         let BatchExecCtx {
             route,
             keys,
@@ -4907,7 +5010,7 @@ impl Switch {
                 let Some(tbl_vt) = cache
                     .vtree
                     .as_ref()
-                    .and_then(|h| h.current(&self.db().v, Some(snap.start)))
+                    .and_then(|h| h.current(&db.v, Some(snap.start)))
                 else {
                     return Err(LimboError::InternalError(
                         "versioned storage: batch table tree missing after check".into(),
@@ -4923,8 +5026,8 @@ impl Switch {
                         return Err(LimboError::Interrupt);
                     }
                     if let Some(before) = ssi_seq_before {
-                        if self.db().v.clock.out_first_seq() != before {
-                            self.refused();
+                        if db.v.clock.out_first_seq() != before {
+                            self.refused_on(db);
                             return Err(LimboError::SerializationFailure);
                         }
                     }
@@ -4947,7 +5050,7 @@ impl Switch {
                         })?;
                         for &k in wave_keys {
                             let key8 = rowid_key(k);
-                            self.db().v.keep_point(txn, table_tree, &key8)?;
+                            db.v.keep_point(txn, table_tree, &key8)?;
                         }
                     }
                     let keys_be_slice = keys_be.get(..w).ok_or_else(|| {
@@ -4961,7 +5064,7 @@ impl Switch {
                         )
                     })?;
                     tbl_vt.tree().route_batch_u64(
-                        &self.db().v.pool,
+                        &db.v.pool,
                         &mut cache.descender,
                         keys_be_slice,
                         routes_slice,
@@ -4989,7 +5092,7 @@ impl Switch {
                         let key8 = rowid_key(key);
                         let mut overflowed = false;
                         let (probe, fid) = tbl_vt.tree().probe_routed_u64_with(
-                            &self.db().v.pool,
+                            &db.v.pool,
                             &mut cache.descender,
                             &route_i,
                             snap.start,
@@ -5017,7 +5120,8 @@ impl Switch {
                         match probe {
                             RoutedProbeOutcome::FoundInline => {
                                 if overflowed {
-                                    self.finish_overflow_batch_row(
+                                    Self::finish_overflow_batch_row(
+                                        db,
                                         &mut cache.descender,
                                         OverflowBatchRow {
                                             snap,
@@ -5039,9 +5143,9 @@ impl Switch {
                                 let mut mvcc_overflow = false;
                                 let hit = tbl_vt.read_value_fast(
                                     super::version::FastReadCtx {
-                                        pool: &self.db().v.pool,
+                                        pool: &db.v.pool,
                                         descender: &mut cache.descender,
-                                        clock: &self.db().v.clock,
+                                        clock: &db.v.clock,
                                         snap,
                                         scratch: &mut cache.scratch,
                                     },
@@ -5056,7 +5160,8 @@ impl Switch {
                                 )?;
                                 if hit.is_some() && got_mvcc {
                                     if mvcc_overflow {
-                                        self.finish_overflow_batch_row(
+                                        Self::finish_overflow_batch_row(
+                                            db,
                                             &mut cache.descender,
                                             OverflowBatchRow {
                                                 snap,
@@ -5095,7 +5200,7 @@ impl Switch {
                 let Some(tbl_vt) = cache
                     .vtree
                     .as_ref()
-                    .and_then(|h| h.current(&self.db().v, Some(snap.start)))
+                    .and_then(|h| h.current(&db.v, Some(snap.start)))
                 else {
                     return Err(LimboError::InternalError(
                         "versioned storage: batch table tree missing after check".into(),
@@ -5109,7 +5214,7 @@ impl Switch {
                 let Some(idx_vt) = idx_cache
                     .vtree
                     .as_ref()
-                    .and_then(|h| h.current(&self.db().v, Some(snap.start)))
+                    .and_then(|h| h.current(&db.v, Some(snap.start)))
                 else {
                     return Err(LimboError::InternalError(
                         "versioned storage: batch index tree missing after check".into(),
@@ -5130,8 +5235,8 @@ impl Switch {
                         return Err(LimboError::Interrupt);
                     }
                     if let Some(before) = ssi_seq_before {
-                        if self.db().v.clock.out_first_seq() != before {
-                            self.refused();
+                        if db.v.clock.out_first_seq() != before {
+                            self.refused_on(db);
                             return Err(LimboError::SerializationFailure);
                         }
                     }
@@ -5159,7 +5264,7 @@ impl Switch {
                         )
                     })?;
                     idx_vt.tree().route_batch_u64(
-                        &self.db().v.pool,
+                        &db.v.pool,
                         &mut idx_cache.descender,
                         idx_keys_slice,
                         idx_routes_slice,
@@ -5186,7 +5291,7 @@ impl Switch {
                         }
                         let mut parsed_rowid: Option<i64> = None;
                         let (probe, fid) = idx_vt.tree().probe_routed_u64_with(
-                            &self.db().v.pool,
+                            &db.v.pool,
                             &mut idx_cache.descender,
                             &route_i,
                             snap.start,
@@ -5222,9 +5327,9 @@ impl Switch {
                                 let mut mvcc_rowid: Option<i64> = None;
                                 let hit = idx_vt.read_value_fast(
                                     super::version::FastReadCtx {
-                                        pool: &self.db().v.pool,
+                                        pool: &db.v.pool,
                                         descender: &mut idx_cache.descender,
-                                        clock: &self.db().v.clock,
+                                        clock: &db.v.clock,
                                         snap,
                                         scratch: &mut cache.scratch,
                                     },
@@ -5282,10 +5387,10 @@ impl Switch {
                         })?;
                         for (&k, &resolved) in wave_keys.iter().zip(hop1_rowids.iter().take(w)) {
                             let key8 = rowid_key(k);
-                            self.db().v.keep_point(txn, index_tree, &key8)?;
+                            db.v.keep_point(txn, index_tree, &key8)?;
                             if let Some(rowid) = resolved {
                                 let rowid8 = rowid_key(rowid);
-                                self.db().v.keep_point(txn, table_tree, &rowid8)?;
+                                db.v.keep_point(txn, table_tree, &rowid8)?;
                             }
                         }
                     }
@@ -5305,7 +5410,7 @@ impl Switch {
                             )
                         })?;
                         tbl_vt.tree().route_batch_u64(
-                            &self.db().v.pool,
+                            &db.v.pool,
                             &mut cache.descender,
                             tbl_keys_slice,
                             tbl_routes_slice,
@@ -5344,7 +5449,7 @@ impl Switch {
                             let rowid8 = rowid_key(rowid);
                             let mut overflowed = false;
                             let (probe, fid) = tbl_vt.tree().probe_routed_u64_with(
-                                &self.db().v.pool,
+                                &db.v.pool,
                                 &mut cache.descender,
                                 &route_j,
                                 snap.start,
@@ -5373,7 +5478,8 @@ impl Switch {
                             match probe {
                                 RoutedProbeOutcome::FoundInline => {
                                     if overflowed {
-                                        self.finish_overflow_batch_row(
+                                        Self::finish_overflow_batch_row(
+                                            db,
                                             &mut cache.descender,
                                             OverflowBatchRow {
                                                 snap,
@@ -5396,9 +5502,9 @@ impl Switch {
                                     let mut mvcc_overflow = false;
                                     let hit = tbl_vt.read_value_fast(
                                         super::version::FastReadCtx {
-                                            pool: &self.db().v.pool,
+                                            pool: &db.v.pool,
                                             descender: &mut cache.descender,
-                                            clock: &self.db().v.clock,
+                                            clock: &db.v.clock,
                                             snap,
                                             scratch: &mut cache.scratch,
                                         },
@@ -5413,7 +5519,8 @@ impl Switch {
                                     )?;
                                     if hit.is_some() && got_mvcc {
                                         if mvcc_overflow {
-                                            self.finish_overflow_batch_row(
+                                            Self::finish_overflow_batch_row(
+                                                db,
                                                 &mut cache.descender,
                                                 OverflowBatchRow {
                                                     snap,
@@ -5451,25 +5558,28 @@ impl Switch {
         }
     }
 
-    /// Reads one point lookup along `route` at `snap`: either directly on the table tree or in
-    /// two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree, also returning the
+    /// Reads one point lookup along `route` at `snap` on `gen`: either directly on the table tree
+    /// or in two hops through a verified [`KeyOrder::UniqueIntBe8`] index tree, also returning the
     /// resolved table rowid on a hit (for exact `keep_point` tracking under SSI / Precision).
     #[inline]
     fn read_point_on_route_with_rowid(
         &self,
+        gen: &Generation,
         route: PointLookupRoute,
         key: i64,
         snap: &Snapshot,
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, Option<i64>)> {
+        let db = &gen.db;
         match route {
             PointLookupRoute::Rowid { table_root } => {
                 let Ok(tree) = tree_of(table_root) else {
                     return Ok((FastRowidOutcome::Fallback, None));
                 };
-                let outcome =
-                    self.read_point_on(tree, key, snap, cache, |val_bytes| decode(key, val_bytes))?;
+                let outcome = Self::read_point_on(db, tree, key, snap, cache, |val_bytes| {
+                    decode(key, val_bytes)
+                })?;
                 let found_key = if outcome == FastRowidOutcome::Found {
                     Some(key)
                 } else {
@@ -5485,7 +5595,7 @@ impl Switch {
                 else {
                     return Ok((FastRowidOutcome::Fallback, None));
                 };
-                if !self.ensure_index_tree(index_tree, snap, cache) {
+                if !self.ensure_index_tree(gen, index_tree, snap, cache) {
                     return Ok((FastRowidOutcome::Fallback, None));
                 }
                 let Some(idx_cache) = cache.index.as_mut() else {
@@ -5494,7 +5604,7 @@ impl Switch {
                 let Some(idx_vt) = idx_cache
                     .vtree
                     .as_ref()
-                    .and_then(|h| h.current(&self.db().v, Some(snap.start)))
+                    .and_then(|h| h.current(&db.v, Some(snap.start)))
                 else {
                     return Ok((FastRowidOutcome::Fallback, None));
                 };
@@ -5502,9 +5612,9 @@ impl Switch {
                 let mut found_rowid: Option<i64> = None;
                 let hop1 = idx_vt.read_value_fast(
                     super::version::FastReadCtx {
-                        pool: &self.db().v.pool,
+                        pool: &db.v.pool,
                         descender: &mut idx_cache.descender,
-                        clock: &self.db().v.clock,
+                        clock: &db.v.clock,
                         snap,
                         scratch: &mut cache.scratch,
                     },
@@ -5531,7 +5641,7 @@ impl Switch {
                     Some(false) => return Ok((FastRowidOutcome::Fallback, None)),
                     None => return Ok((FastRowidOutcome::NotFound, None)),
                 };
-                match self.read_point_on(table_tree, rowid, snap, cache, |val_bytes| {
+                match Self::read_point_on(db, table_tree, rowid, snap, cache, |val_bytes| {
                     decode(rowid, val_bytes)
                 })? {
                     FastRowidOutcome::Found => Ok((FastRowidOutcome::Found, Some(rowid))),
@@ -5543,12 +5653,12 @@ impl Switch {
         }
     }
 
-    /// The row at `rowid` in `tree` as `snap` shows it, through the statement's held tree and
-    /// descender: [`FastRowidOutcome::Fallback`] when the tree is missing at `snap` or the row
+    /// The row at `rowid` in `tree` as `snap` shows it on `db`, through the statement's held tree
+    /// and descender: [`FastRowidOutcome::Fallback`] when the tree is missing at `snap` or the row
     /// overflows its cell.
     #[inline]
     fn read_point_on(
-        &self,
+        db: &VDatabase,
         tree: u64,
         rowid: i64,
         snap: &Snapshot,
@@ -5559,9 +5669,9 @@ impl Switch {
             && cache
                 .vtree
                 .as_ref()
-                .is_some_and(|held| held.current(&self.db().v, Some(snap.start)).is_some());
+                .is_some_and(|held| held.current(&db.v, Some(snap.start)).is_some());
         if !held {
-            let Ok(vt) = self.db().v.tree_arc(tree, snap) else {
+            let Ok(vt) = db.v.tree_arc(tree, snap) else {
                 return Ok(FastRowidOutcome::Fallback);
             };
             cache.tree_id = tree;
@@ -5571,7 +5681,7 @@ impl Switch {
         let Some(vt) = cache
             .vtree
             .as_ref()
-            .and_then(|held| held.current(&self.db().v, Some(snap.start)))
+            .and_then(|held| held.current(&db.v, Some(snap.start)))
         else {
             return Ok(FastRowidOutcome::Fallback);
         };
@@ -5579,9 +5689,9 @@ impl Switch {
         let key8 = rowid_key(rowid);
         let read_res = vt.read_value_fast(
             super::version::FastReadCtx {
-                pool: &self.db().v.pool,
+                pool: &db.v.pool,
                 descender: &mut cache.descender,
-                clock: &self.db().v.clock,
+                clock: &db.v.clock,
                 snap,
                 scratch: &mut cache.scratch,
             },
@@ -5622,9 +5732,25 @@ impl Switch {
         let Some(schema_cookie_at_pin) = self.storage.cached_schema_cookie() else {
             return Ok(None);
         };
-        let gen_id = self.db_gen();
+        // Increment `active_bursts` BEFORE loading `self.gen` so `refresh_slow()` cannot swap
+        // generations mid-burst; decrement automatically on any early return before ownership
+        // transfers to `ReadBurstGuard`.
+        struct ActiveBurstLease<'a>(&'a AtomicUsize);
+        impl Drop for ActiveBurstLease<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        self.active_bursts.fetch_add(1, Ordering::AcqRel);
+        let burst_count_lease = ActiveBurstLease(&self.active_bursts);
+
+        let pinned_gen = self.gen.load_full();
+        let pinned_gen_id = pinned_gen.gen_id;
+        if self.storage.storage_gen() != pinned_gen_id {
+            return Ok(None);
+        }
         let pinned_commit_ts = self.last_commit_ts();
-        let db = self.db();
+        let db = &pinned_gen.db;
         let ssi_seq_before = is_ssi.then(|| db.v.clock.out_first_seq());
         let workers = Arc::clone(db.v.clock.snap_workers());
         let Ok(slot) = db.v.clock.acquire_leased_read_slot(None) else {
@@ -5635,7 +5761,7 @@ impl Switch {
         let clock = &db.v.clock;
         let durable_read = match mode {
             SyncMode::Full | SyncMode::Deferred => {
-                !self.has_undurable_read_floor(db.durable_published())
+                !self.has_undurable_read_floor_on(db, db.durable_published())
             }
             SyncMode::Off => false,
         };
@@ -5647,7 +5773,7 @@ impl Switch {
         if durable_read
             && pinned
                 .as_ref()
-                .is_some_and(|snap| self.has_undurable_read_floor(snap.start))
+                .is_some_and(|snap| self.has_undurable_read_floor_on(db, snap.start))
         {
             clock.unpin_leased_read_snapshot(slot);
             pinned = clock.pin_leased_latest_read_snapshot(slot)?;
@@ -5665,10 +5791,11 @@ impl Switch {
             }
             SyncMode::Off => None,
         };
-        drop(db);
+        // Transfer `active_bursts` count ownership into `ReadBurstGuard` (decremented in its Drop).
+        std::mem::forget(burst_count_lease);
         let burst = ReadBurstGuard {
             switch: self,
-            gen_id,
+            gen: pinned_gen,
             lease,
             snap,
             schema_cookie_at_pin,
@@ -5680,13 +5807,14 @@ impl Switch {
             served: AtomicBool::new(false),
             finished: false,
         };
-        let safe = !self.schema_gen_stale()
+        let safe = self.storage.storage_gen() == pinned_gen_id
+            && !self.schema_gen_stale()
             && self.storage.cached_schema_cookie() == Some(schema_cookie_at_pin)
-            && (!is_ssi || self.ssi_safe_read_snapshot(snap.start));
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(&burst.gen, snap.start));
         if !safe {
             return Ok(None);
         }
-        self.read_at(snap.start);
+        self.read_at_on(&burst.gen.db, snap.start);
         Ok(Some(burst))
     }
 
@@ -5724,10 +5852,12 @@ impl Switch {
                 Err(_) => return Ok(FastRowidOutcome::Fallback),
             },
         };
-        if self.storage.tree_has_escrow(table_tree) {
+        if burst.gen.db.v.tree_has_escrow(table_tree) {
             return Ok(FastRowidOutcome::Fallback);
         }
+        cache.invalidate_if_gen_changed(burst.gen.gen_id);
         let (outcome, _) = self.read_point_on_route_with_rowid(
+            &burst.gen,
             route,
             key,
             &burst.snap,
@@ -5737,7 +5867,7 @@ impl Switch {
         if outcome != FastRowidOutcome::Fallback {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {
-                self.db().record_unflushed_external(burst.snap.start);
+                burst.gen.db.record_unflushed_external(burst.snap.start);
             }
         }
         Ok(outcome)
@@ -5783,12 +5913,12 @@ impl Switch {
                 Err(_) => return Ok(BatchPointOutcome::Fallback),
             },
         };
-        if self.storage.tree_has_escrow(table_tree) {
+        if burst.gen.db.v.tree_has_escrow(table_tree) {
             return Ok(BatchPointOutcome::Fallback);
         }
-        self.refresh_if_needed();
-        cache.invalidate_if_gen_changed(self.db_gen());
-        if !self.ensure_route_trees(route, &burst.snap, cache) {
+        // Strictly stay on `burst.gen` — never swap generations mid-burst!
+        cache.invalidate_if_gen_changed(burst.gen.gen_id);
+        if !self.ensure_route_trees(&burst.gen, route, &burst.snap, cache) {
             return Ok(BatchPointOutcome::Fallback);
         }
         if keys.is_empty() {
@@ -5796,6 +5926,7 @@ impl Switch {
         }
         let mut recorded_served = false;
         let found = self.read_point_batch_on_route(
+            &burst.gen,
             BatchExecCtx {
                 route,
                 keys,
@@ -5811,7 +5942,7 @@ impl Switch {
                     recorded_served = true;
                     burst.served.store(true, Ordering::Relaxed);
                     if burst.pinned_mode == SyncMode::Off {
-                        self.db().record_unflushed_external(burst.snap.start);
+                        burst.gen.db.record_unflushed_external(burst.snap.start);
                     }
                 }
                 on_row(key_idx, key, rowid, record_bytes)
@@ -5820,7 +5951,7 @@ impl Switch {
         if !recorded_served {
             burst.served.store(true, Ordering::Relaxed);
             if burst.pinned_mode == SyncMode::Off {
-                self.db().record_unflushed_external(burst.snap.start);
+                burst.gen.db.record_unflushed_external(burst.snap.start);
             }
         }
         Ok(BatchPointOutcome::Served { found })
@@ -8873,14 +9004,14 @@ impl Switch {
         payload: &[u8],
         cache: &mut FastRowidCache,
     ) -> Result<bool> {
-        if txn.has_buffered_writes() || !self.ensure_table_tree(tree, &txn.snapshot(), cache) {
+        let db = self.db();
+        if txn.has_buffered_writes() || !self.ensure_table_tree(&db, tree, &txn.snapshot(), cache) {
             return Ok(false);
         }
         let Some(held) = cache.vtree.as_ref() else {
             return Ok(false);
         };
-        self.db()
-            .put_if_absent_on_vtree(held, d, txn, &rowid_key(rowid), payload, rowid)
+        db.put_if_absent_on_vtree(held, d, txn, &rowid_key(rowid), payload, rowid)
     }
 
     /// Probes `target.rowid` on `target.table_tree` after `insert_row_if_absent` declined the
