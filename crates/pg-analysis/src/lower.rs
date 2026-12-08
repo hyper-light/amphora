@@ -2059,39 +2059,50 @@ impl Writer<'_> {
         if matches!(mode, SelectMode::Full { .. }) && core.targets.iter().all(|t| t.junk) {
             return Err(Error::unsupported("a SELECT of no columns"));
         }
-        let evaluated_limit = if force_limit.is_none() && !matches!(mode, SelectMode::ExistsOne) {
-            self.eval_limit_opt(core.limit)?
+        let evaluated_limit = if force_limit.is_none() {
+            match mode {
+                SelectMode::ExistsOne => None,
+                SelectMode::Full { alias_first } => match self.eval_limit_opt(core.limit)? {
+                    Some(0) => {
+                        let count = core.targets.iter().filter(|t| !t.junk).count();
+                        pieces.push(Piece::Text("SELECT ".into()));
+                        for i in 0..count {
+                            if i > 0 {
+                                pieces.push(Piece::Text(", ".into()));
+                            }
+                            if i == 0
+                                && let Some(alias_name) = alias_first
+                            {
+                                pieces.push(Piece::Text(format!("NULL AS {alias_name}").into()));
+                            } else {
+                                pieces.push(Piece::Text("NULL".into()));
+                            }
+                        }
+                        pieces.push(Piece::Text(" WHERE 0".into()));
+                        return Ok(pieces);
+                    }
+                    limit => limit,
+                },
+                SelectMode::InSubquery => match self.eval_limit_opt(core.limit)? {
+                    Some(0) => {
+                        pieces.push(Piece::Text("SELECT NULL WHERE 0".into()));
+                        return Ok(pieces);
+                    }
+                    limit => limit,
+                },
+                SelectMode::Row2Check | SelectMode::DistinctTag => {
+                    match self.eval_limit_opt(core.limit)? {
+                        Some(0) => {
+                            pieces.push(Piece::Text("SELECT 1 WHERE 0".into()));
+                            return Ok(pieces);
+                        }
+                        limit => limit,
+                    }
+                }
+            }
         } else {
             None
         };
-        if force_limit.is_none() && evaluated_limit == Some(0) {
-            match mode {
-                SelectMode::Full { alias_first } => {
-                    let count = core.targets.iter().filter(|t| !t.junk).count();
-                    pieces.push(Piece::Text("SELECT ".into()));
-                    for i in 0..count {
-                        if i > 0 {
-                            pieces.push(Piece::Text(", ".into()));
-                        }
-                        if i == 0
-                            && let Some(alias_name) = alias_first
-                        {
-                            pieces.push(Piece::Text(format!("NULL AS {alias_name}").into()));
-                        } else {
-                            pieces.push(Piece::Text("NULL".into()));
-                        }
-                    }
-                    pieces.push(Piece::Text(" WHERE 0".into()));
-                }
-                SelectMode::InSubquery => {
-                    pieces.push(Piece::Text("SELECT NULL WHERE 0".into()));
-                }
-                SelectMode::ExistsOne | SelectMode::Row2Check | SelectMode::DistinctTag => {
-                    pieces.push(Piece::Text("SELECT 1 WHERE 0".into()));
-                }
-            }
-            return Ok(pieces);
-        }
         let local_ctes_to_emit: Vec<usize> = core
             .local_ctes
             .iter()
