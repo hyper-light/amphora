@@ -1,0 +1,2232 @@
+//! Comprehensive unit and real-`Storage` / `Database` integration tests for `backup::versioned`
+//! across both SQLite 3.54.1 and PostgreSQL 19.0 (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5;
+//! `AC-T1.12.1`, `AC-T1.12.4`, `AC-MB.1.2`, `T-T1.12.C8`, `T-T1.12.D2`, `T-T1.12.X2`).
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+use amphora_api::blobs::{BlobRefusal, Blobs, Listing};
+use amphora_engine::storage::versioned::disk::{Disk as _, File, Files};
+use amphora_engine::storage::versioned::durable::CommitDurability;
+use amphora_engine::storage::versioned::redo::{self, CommitMeta, EpochMembers, Op, Tally};
+use amphora_engine::storage::versioned::switch::{self, AppliedReadPoint};
+use amphora_engine::{CheckpointMode, Connection, LimboError, Value};
+
+use super::super::check::{Check, CheckCounters, CheckFailure, RowDigest};
+use super::super::drill::{CheckPolicy, DrillMeter, Foreground, Pace, Pacer, Stopped, Yield};
+use super::super::folder::FolderBlobs;
+use super::super::plan::{Link, Unrestorable};
+use super::format::{self, DialectKind, Opening, SUM_BYTES};
+use super::plan::{
+    self, BaseKey, BaseSummary, PitrCloseKey, RedoSegmentKey, ThroughKey, chunk_id, chunk_key,
+};
+use super::*;
+use crate::memory::{Budget as Memory, Reading, Readings, Use};
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+fn fixed_memory(room_bytes: u64) -> Arc<Memory> {
+    struct Fixed(u64);
+    impl Readings for Fixed {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0),
+                resident: Some(0),
+            }
+        }
+    }
+    Memory::new(Box::new(Fixed(room_bytes)))
+}
+
+/// Fault-injecting, range-counting in-memory [`Blobs`] implementation for deterministic unit &
+/// integration tests (tamper, truncation, tight `object_max`, ranged-get accounting).
+#[derive(Clone)]
+struct MemBlobs {
+    object_max: usize,
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    get_range_calls: Arc<AtomicUsize>,
+    max_get_range_len: Arc<AtomicUsize>,
+}
+
+impl MemBlobs {
+    fn new(object_max: usize) -> Self {
+        Self {
+            object_max,
+            objects: Arc::new(Mutex::new(BTreeMap::new())),
+            get_range_calls: Arc::new(AtomicUsize::new(0)),
+            max_get_range_len: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn keys_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn flip_bit(&self, key: &str, byte_offset: usize) {
+        let mut map = self.objects.lock().unwrap();
+        let bytes = map.get_mut(key).expect("key exists to flip");
+        bytes[byte_offset] ^= 1;
+    }
+
+    fn truncate(&self, key: &str, new_len: usize) {
+        let mut map = self.objects.lock().unwrap();
+        let bytes = map.get_mut(key).expect("key exists to truncate");
+        bytes.truncate(new_len);
+    }
+
+    fn get_range_calls(&self) -> usize {
+        self.get_range_calls.load(Ordering::Relaxed)
+    }
+
+    fn max_get_range_len(&self) -> usize {
+        self.max_get_range_len.load(Ordering::Relaxed)
+    }
+
+    fn reset_counters(&self) {
+        self.get_range_calls.store(0, Ordering::Relaxed);
+        self.max_get_range_len.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Blobs for MemBlobs {
+    fn object_max(&self) -> usize {
+        self.object_max
+    }
+
+    fn create(&self, key: &str, bytes: &[u8], _until: Instant) -> Result<(), BlobRefusal> {
+        if bytes.len() > self.object_max {
+            return Err(BlobRefusal::TooLarge {
+                what: "blob".to_owned(),
+                size: bytes.len(),
+                limit: self.object_max,
+            });
+        }
+        let mut map = self.objects.lock().unwrap();
+        if map.contains_key(key) {
+            return Err(BlobRefusal::Exists(key.to_owned()));
+        }
+        map.insert(key.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn get(&self, key: &str, _until: Instant) -> Result<Vec<u8>, BlobRefusal> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| BlobRefusal::NotFound(key.to_owned()))
+    }
+
+    fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: usize,
+        _until: Instant,
+    ) -> Result<Vec<u8>, BlobRefusal> {
+        self.get_range_calls.fetch_add(1, Ordering::Relaxed);
+        self.max_get_range_len.fetch_max(len, Ordering::Relaxed);
+        let map = self.objects.lock().unwrap();
+        let bytes = map
+            .get(key)
+            .ok_or_else(|| BlobRefusal::NotFound(key.to_owned()))?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= bytes.len() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        _until: Instant,
+    ) -> Result<Listing, BlobRefusal> {
+        let map = self.objects.lock().unwrap();
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for (k, v) in map.iter() {
+            if !k.starts_with(prefix) {
+                continue;
+            }
+            if let Some(cursor) = after
+                && k.as_str() <= cursor
+            {
+                continue;
+            }
+            if out.len() == limit {
+                truncated = true;
+                break;
+            }
+            out.push((k.clone(), u64::try_from(v.len()).unwrap()));
+        }
+        Ok(Listing {
+            objects: out,
+            truncated,
+        })
+    }
+
+    fn delete(&self, key: &str, _until: Instant) -> Result<(), BlobRefusal> {
+        self.objects.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+fn exec_sql(conn: &Arc<Connection>, sql: &str) -> Result<Vec<Vec<Value>>, LimboError> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        rows.push(row.get_values().cloned().collect());
+        Ok(())
+    })?;
+    Ok(rows)
+}
+
+fn exec_sql_retry(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {
+    for _ in 0..256 {
+        match exec_sql(conn, sql) {
+            Ok(rows) => return rows,
+            Err(
+                LimboError::Busy
+                | LimboError::BusySnapshot
+                | LimboError::WriteWriteConflict
+                | LimboError::SchemaUpdated
+                | LimboError::SchemaConflict,
+            ) => {
+                let _ = exec_sql(conn, "ROLLBACK");
+                std::thread::yield_now();
+            }
+            Err(other) => panic!("unexpected SQL error for `{sql}`: {other:?}"),
+        }
+    }
+    panic!("exceeded retries for `{sql}`");
+}
+
+fn fake_sec_clock(initial: u64) -> (Arc<AtomicU64>, SecClock) {
+    let now = Arc::new(AtomicU64::new(initial));
+    let reader = Arc::clone(&now);
+    (now, Arc::new(move || reader.load(Ordering::Acquire)))
+}
+
+// ---------------------------------------------------------------------------
+// Pure Core Unit Tests (format.rs & plan.rs)
+// ---------------------------------------------------------------------------
+
+/// `AC-T1.12.1`, `AC-T1.12.4`: key round-trip, strict parsing, and streaming SHA-256 `Opening`
+/// across arbitrary part boundaries.
+#[test]
+fn pure_keys_and_streaming_opening_verification() {
+    let bk = BaseKey {
+        gen_id: 2,
+        snap_ts: 41,
+        id: 7,
+    };
+    let bk_str = bk.key("db1");
+    assert_eq!(BaseKey::parse("db1", &bk_str).unwrap(), bk);
+    assert!(matches!(
+        BaseKey::parse("db1", "db1/v2/base/bad/1"),
+        Err(Unrestorable::Malformed { .. })
+    ));
+
+    let ck = chunk_key("db1", 7, 3);
+    assert_eq!(chunk_id("db1", &ck).unwrap(), 7);
+    assert!(matches!(
+        chunk_id("db1", "db1/v2/chunks/notanumber/0"),
+        Err(Unrestorable::Malformed { .. })
+    ));
+
+    let sk = RedoSegmentKey {
+        gen_id: 1,
+        first_ts: 10,
+        last_ts: 25,
+        mode: ArchiveMode::Standalone,
+        marks: Some((1036, 1037)),
+        through: 1037,
+        unknown_from: Some(1035),
+        link: Some(Link::Gap),
+    };
+    assert_eq!(RedoSegmentKey::parse("db1", &sk.key("db1")).unwrap(), sk);
+
+    let pk = PitrCloseKey {
+        close: PitrClose {
+            up_to_index: 42,
+            closed_sec: 1039,
+            unknown_from: Some(1035),
+        },
+    };
+    assert_eq!(PitrCloseKey::parse("db1", &pk.key("db1")).unwrap(), pk);
+
+    let tk = ThroughKey {
+        gen_id: 3,
+        last_ts: 99,
+        through: 1045,
+    };
+    assert_eq!(ThroughKey::parse("db1", &tk.key("db1")).unwrap(), tk);
+
+    // Streaming SHA-256 across odd chunk boundaries including < SUM_BYTES.
+    let body: Vec<u8> = (0..180u8).collect();
+    let sealed_bytes = format::sealed(&body).unwrap();
+    for part_size in [
+        1,
+        5,
+        16,
+        SUM_BYTES - 1,
+        SUM_BYTES,
+        SUM_BYTES + 1,
+        sealed_bytes.len(),
+    ] {
+        let mut opening = Opening::default();
+        let mut out = Vec::new();
+        for part in sealed_bytes.chunks(part_size) {
+            out.extend_from_slice(opening.feed(part));
+        }
+        opening.finish("k").unwrap();
+        assert_eq!(out, body, "part_size={part_size}");
+    }
+    let mut tampered = sealed_bytes.clone();
+    tampered[SUM_BYTES + 10] ^= 0x80;
+    let mut opening = Opening::default();
+    for part in tampered.chunks(11) {
+        opening.feed(part);
+    }
+    assert!(opening.finish("k").is_err());
+}
+
+/// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5: pure `plan_replicated` enforces exact `PitrClose`
+/// finality, `Unrestorable::NotYetArchived`, `Unrestorable::Inexact`, duplicate-close immutability,
+/// and generation gap refusal.
+#[test]
+fn pure_replicated_pitr_close_rules() {
+    let base0 = BaseSummary {
+        key: BaseKey {
+            gen_id: 0,
+            snap_ts: 0,
+            id: 1,
+        },
+        mode: ArchiveMode::Replicated,
+        snap_commit_sec: None,
+        snap_raft_index: Some(0),
+        through_sec: 0,
+        total_bytes: 1024,
+    };
+    let seg1 = RedoSegmentKey {
+        gen_id: 0,
+        first_ts: 1,
+        last_ts: 3,
+        mode: ArchiveMode::Replicated,
+        marks: Some((1, 3)),
+        through: 3,
+        unknown_from: None,
+        link: None,
+    };
+    let closes = vec![
+        PitrClose {
+            up_to_index: 1,
+            closed_sec: 103,
+            unknown_from: None,
+        },
+        PitrClose {
+            up_to_index: 3,
+            closed_sec: 1039,
+            unknown_from: None,
+        },
+        PitrClose {
+            up_to_index: 5,
+            closed_sec: 1042,
+            unknown_from: Some(1040),
+        },
+    ];
+
+    // Cut 103 -> earliest M with closed_sec >= 103 is (up_to_index=1, closed_sec=103).
+    let bases = [base0];
+    let segs = [seg1];
+    let p103 = plan::plan_replicated(&bases, &segs, &[], &closes, 103).unwrap();
+    assert_eq!(p103.up_to_index, 1);
+
+    // Cut 1037 -> earliest M is (up_to_index=3, closed_sec=1039, unknown_from=None).
+    let p1037 = plan::plan_replicated(&bases, &segs, &[], &closes, 1037).unwrap();
+    assert_eq!(p1037.up_to_index, 3);
+
+    // Cut 1041 -> M has unknown_from = Some(1040) <= 1041 -> Inexact!
+    assert_eq!(
+        plan::plan_replicated(&bases, &segs, &[], &closes, 1041),
+        Err(Unrestorable::Inexact {
+            asked: 1041,
+            from: 1040,
+        })
+    );
+
+    // Cut 1045 -> past max closed_sec (1042) -> NotYetArchived (never finalized by heartbeats!).
+    assert_eq!(
+        plan::plan_replicated(&bases, &segs, &[], &closes, 1045),
+        Err(Unrestorable::NotYetArchived {
+            asked: 1045,
+            through: 1042,
+        })
+    );
+
+    // Duplicate closed_sec -> Malformed.
+    let dup = vec![
+        PitrClose {
+            up_to_index: 1,
+            closed_sec: 1039,
+            unknown_from: None,
+        },
+        PitrClose {
+            up_to_index: 2,
+            closed_sec: 1039,
+            unknown_from: None,
+        },
+    ];
+    assert!(matches!(
+        plan::plan_replicated(&bases, &segs, &[], &dup, 1039),
+        Err(Unrestorable::Malformed { .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1A: Post-Base Write Restore on Real SQLite 3.54.1 (`FolderBlobs`)
+// ---------------------------------------------------------------------------
+
+/// Suite 1 (SQLite 3.54.1; `AC-T1.12.1`, `AC-T1.12.4`): create tables (rowid + WITHOUT ROWID +
+/// secondary index + BLOB + header cookies), export base to `FolderBlobs`, commit post-base writes
+/// across multiple seconds, ship redo, restore to intermediate AND final seconds, verify exact row
+/// parity + cookies + `RowDigest` + `PRAGMA integrity_check`.
+#[test]
+fn suite_1a_sqlite_post_base_write_restore_folder_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("sqlite_src.db");
+    let blobs = FolderBlobs::open(&tmp.path().join("archive"), 1024 * 1024).unwrap();
+    let (now, clock) = fake_sec_clock(1000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().expect("versioned storage");
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(&conn, "PRAGMA user_version = 42");
+    exec_sql_retry(&conn, "PRAGMA application_id = 777");
+    exec_sql_retry(
+        &conn,
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL, payload BLOB)",
+    );
+    exec_sql_retry(&conn, "CREATE INDEX idx_items_label ON items (label)");
+    exec_sql_retry(
+        &conn,
+        "CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID",
+    );
+    exec_sql_retry(
+        &conn,
+        "INSERT INTO items VALUES (1, 'base-row', X'DEADBEEF')",
+    );
+    exec_sql_retry(&conn, "INSERT INTO kv VALUES ('alpha', 10)");
+
+    let digest_1000 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "sqlite-db".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+
+    let base_manifest = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(base_manifest.dialect, DialectKind::Sqlite);
+    assert_eq!(base_manifest.header.user_version, 42);
+    assert_eq!(base_manifest.header.application_id, 777);
+
+    // Post-base writes across seconds 1001, 1002, 1003.
+    now.store(1001, Ordering::Release);
+    exec_sql_retry(
+        &conn,
+        "INSERT INTO items VALUES (2, 'sec-1001', X'01020304')",
+    );
+    exec_sql_retry(&conn, "INSERT INTO kv VALUES ('beta', 20)");
+    let digest_1001 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+
+    now.store(1002, Ordering::Release);
+    exec_sql_retry(
+        &conn,
+        "UPDATE items SET label = 'sec-1002-upd' WHERE id = 1",
+    );
+    exec_sql_retry(&conn, "INSERT INTO items VALUES (3, 'sec-1002', X'AABBCC')");
+    let digest_1002 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+
+    now.store(1003, Ordering::Release);
+    exec_sql_retry(&conn, "DELETE FROM kv WHERE k = 'alpha'");
+    exec_sql_retry(&conn, "INSERT INTO items VALUES (4, 'sec-1003', X'FF')");
+    let digest_1003 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+
+    let shipped = shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    assert!(shipped.segments >= 1);
+    assert!(shipped.bytes > 0);
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    // Restore to every second (base, intermediate, final) and verify full parity!
+    for (sec, expected_digest, expected_count) in [
+        (1000u64, &digest_1000, 1usize),
+        (1001u64, &digest_1001, 2usize),
+        (1002u64, &digest_1002, 3usize),
+        (1003u64, &digest_1003, 4usize),
+    ] {
+        let dst = tmp.path().join(format!("restored_sqlite_{sec}.db"));
+        let restored = restore_versioned(&blobs, "sqlite-db", sec, &dst, deadline()).unwrap();
+        assert_eq!(restored.dialect, DialectKind::Sqlite);
+        assert_eq!(restored.header.user_version, 42);
+        assert_eq!(restored.header.application_id, 777);
+
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        assert_eq!(
+            integrity_check_versioned(&rconn, &mut super::super::drill::Unpaced).unwrap(),
+            Ok(()),
+            "PRAGMA integrity_check must pass for SQLite restore at second {sec}"
+        );
+        let got_digest = digest_versioned(&rconn, DialectKind::Sqlite).unwrap();
+        assert_eq!(
+            &got_digest, expected_digest,
+            "RowDigest mismatch at SQLite second {sec}"
+        );
+        let rows = exec_sql_retry(&rconn, "SELECT id, label FROM items ORDER BY id");
+        assert_eq!(rows.len(), expected_count);
+        let uv = exec_sql_retry(&rconn, "PRAGMA user_version");
+        assert_eq!(uv[0][0], Value::from_i64(42));
+    }
+
+    // Before first commit & past through both refuse typed.
+    let before = restore_versioned(
+        &blobs,
+        "sqlite-db",
+        999,
+        &tmp.path().join("before.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        before.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::BeforeArchive(999))
+    );
+    let after = restore_versioned(
+        &blobs,
+        "sqlite-db",
+        1004,
+        &tmp.path().join("after.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        after.downcast_ref::<Unrestorable>(),
+        Some(Unrestorable::NotYetArchived { asked: 1004, .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1B: Post-Base Write Restore on Real PostgreSQL 19.0 (`FolderBlobs`)
+// ---------------------------------------------------------------------------
+
+/// Suite 1 (PostgreSQL 19.0; `AC-T1.12.1`, `AC-T1.12.4`): create PG tables (`NUMERIC`, `BIGINT`,
+/// `TEXT`, `BYTEA`, secondary index), verify `pg_next_oid`, export base to `FolderBlobs`, execute
+/// post-base PG DDL + DML across seconds, restore to intermediate & final seconds, verify exact
+/// row parity + `pg_next_oid` + `RowDigest` + `PRAGMA integrity_check`.
+#[test]
+fn suite_1b_postgres_19_post_base_write_restore_folder_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("pg_src.db");
+    let blobs = FolderBlobs::open(&tmp.path().join("pg_archive"), 1024 * 1024).unwrap();
+    let (now, clock) = fake_sec_clock(2000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Postgres, crate::memory::process())
+            .unwrap();
+    let storage = conn.versioned_storage().expect("versioned storage");
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(
+        &conn,
+        "CREATE TABLE invoices (id BIGINT PRIMARY KEY, amount NUMERIC(12, 2) NOT NULL, memo TEXT, raw BYTEA)",
+    );
+    exec_sql_retry(&conn, "CREATE INDEX idx_invoices_memo ON invoices (memo)");
+    exec_sql_retry(
+        &conn,
+        "INSERT INTO invoices VALUES (1, '1234.56', 'base-inv', X'CAFEBABE')",
+    );
+    let oid_at_base = storage.header_metadata().pg_next_oid;
+    assert!(
+        oid_at_base >= 16384,
+        "PostgreSQL 19 pg_next_oid must advance past FIRST_NORMAL_OID, got {oid_at_base}"
+    );
+    let digest_2000 = digest_versioned(&conn, DialectKind::Postgres).unwrap();
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "pg-db".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: None, // Auto-detected from `pg_next_oid > 0`!
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+
+    let base_manifest = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(base_manifest.dialect, DialectKind::Postgres);
+    assert_eq!(base_manifest.header.pg_next_oid, oid_at_base);
+
+    // Post-base PG writes + DDL creating a second relation (advancing `pg_next_oid`).
+    now.store(2001, Ordering::Release);
+    exec_sql_retry(
+        &conn,
+        "INSERT INTO invoices VALUES (2, '9999.95', 'sec-2001', X'0102')",
+    );
+    let digest_2001 = digest_versioned(&conn, DialectKind::Postgres).unwrap();
+
+    now.store(2002, Ordering::Release);
+    exec_sql_retry(
+        &conn,
+        "CREATE TABLE audit_log (seq BIGINT PRIMARY KEY, note TEXT NOT NULL)",
+    );
+    exec_sql_retry(&conn, "INSERT INTO audit_log VALUES (10, 'ddl-at-2002')");
+    exec_sql_retry(&conn, "UPDATE invoices SET amount = '1500.00' WHERE id = 1");
+    let oid_at_2002 = storage.header_metadata().pg_next_oid;
+    assert!(
+        oid_at_2002 > oid_at_base,
+        "post-base CREATE TABLE must advance pg_next_oid ({oid_at_2002} > {oid_at_base})"
+    );
+    let digest_2002 = digest_versioned(&conn, DialectKind::Postgres).unwrap();
+
+    let shipped = shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    assert!(shipped.segments >= 1);
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    // Restore at 2001 (before audit_log DDL) and 2002 (after audit_log DDL).
+    for (sec, want_digest, want_oid) in [
+        (2000u64, &digest_2000, oid_at_base),
+        (2001u64, &digest_2001, oid_at_base),
+        (2002u64, &digest_2002, oid_at_2002),
+    ] {
+        let dst = tmp.path().join(format!("restored_pg_{sec}.db"));
+        let restored = restore_versioned(&blobs, "pg-db", sec, &dst, deadline()).unwrap();
+        assert_eq!(restored.dialect, DialectKind::Postgres);
+        assert_eq!(restored.header.pg_next_oid, want_oid);
+
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Postgres, crate::memory::process()).unwrap();
+        assert_eq!(
+            integrity_check_versioned(&rconn, &mut super::super::drill::Unpaced).unwrap(),
+            Ok(()),
+            "PRAGMA integrity_check must pass on PG 19 restore at second {sec}"
+        );
+        let got_digest = digest_versioned(&rconn, DialectKind::Postgres).unwrap();
+        assert_eq!(
+            &got_digest, want_digest,
+            "PG 19 RowDigest mismatch at second {sec}"
+        );
+        assert_eq!(
+            rconn
+                .versioned_storage()
+                .unwrap()
+                .header_metadata()
+                .pg_next_oid,
+            want_oid
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: Tear-Free Base Export Under Concurrent Writes & Checkpoints
+// ---------------------------------------------------------------------------
+
+/// Suite 2 (`AC-T1.12.4`): concurrent 2-row bank transfer writers + background checkpoint thread
+/// running while `VersionedShipper::export_base` and `ship` execute; every restored base and
+/// post-base cut preserves `bal1 + bal2 == 2000` and `PRAGMA integrity_check == ok`.
+#[test]
+fn suite_2_tear_free_base_export_under_concurrent_writes_and_checkpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("bank.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(3000);
+
+    let (db, setup) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = setup.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(
+        &setup,
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)",
+    );
+    exec_sql_retry(&setup, "INSERT INTO accounts VALUES (1, 1000), (2, 1000)");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "bank".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicUsize::new(0));
+    let ckpts = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(Barrier::new(5));
+
+    let mut handles = Vec::new();
+    for worker in 0..3usize {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        let committed = Arc::clone(&committed);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let conn = db
+                .connect(amphora_engine::ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            barrier.wait();
+            let delta: i64 = if worker % 2 == 0 { 1 } else { -1 };
+            while !stop.load(Ordering::Acquire) {
+                let res = (|| -> Result<(), LimboError> {
+                    exec_sql(&conn, "BEGIN")?;
+                    exec_sql(
+                        &conn,
+                        &format!("UPDATE accounts SET bal = bal - ({delta}) WHERE id = 1"),
+                    )?;
+                    exec_sql(
+                        &conn,
+                        &format!("UPDATE accounts SET bal = bal + ({delta}) WHERE id = 2"),
+                    )?;
+                    exec_sql(&conn, "COMMIT")?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        committed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(
+                        LimboError::Busy
+                        | LimboError::BusySnapshot
+                        | LimboError::WriteWriteConflict,
+                    ) => {
+                        let _ = exec_sql(&conn, "ROLLBACK");
+                    }
+                    Err(e) => panic!("unexpected transfer error: {e:?}"),
+                }
+            }
+        }));
+    }
+
+    {
+        let storage = Arc::clone(&storage);
+        let stop = Arc::clone(&stop);
+        let ckpts = Arc::clone(&ckpts);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            while !stop.load(Ordering::Acquire) {
+                if storage
+                    .checkpoint(CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    })
+                    .is_ok()
+                {
+                    ckpts.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    barrier.wait();
+
+    // Export 6 bases while writers & checkpointer hammer storage concurrently.
+    let mut exported_secs = Vec::new();
+    for step in 1..=6u64 {
+        while committed.load(Ordering::Relaxed) < usize::try_from(step * 4).unwrap() {
+            std::thread::yield_now();
+        }
+        now.store(3000 + step, Ordering::Release);
+        let _ = shipper
+            .export_base(&storage, &blobs, 64 * 1024, deadline())
+            .unwrap();
+        let _ = shipper.ship(&storage, &blobs, deadline()).unwrap();
+        exported_secs.push(3000 + step);
+    }
+
+    stop.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(committed.load(Ordering::Relaxed) >= 24);
+    assert!(ckpts.load(Ordering::Relaxed) > 0);
+
+    // Commit one final post-base transfer and seal archive.
+    now.store(3010, Ordering::Release);
+    exec_sql_retry(&setup, "BEGIN");
+    exec_sql_retry(&setup, "UPDATE accounts SET bal = bal - 7 WHERE id = 1");
+    exec_sql_retry(&setup, "UPDATE accounts SET bal = bal + 7 WHERE id = 2");
+    exec_sql_retry(&setup, "COMMIT");
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+    drop(setup);
+    drop(db);
+
+    for sec in exported_secs.into_iter().chain(std::iter::once(3010)) {
+        let dst = tmp.path().join(format!("bank_restored_{sec}.db"));
+        restore_versioned(&blobs, "bank", sec, &dst, deadline()).unwrap();
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        assert_eq!(
+            integrity_check_versioned(&rconn, &mut super::super::drill::Unpaced).unwrap(),
+            Ok(())
+        );
+        let rows = exec_sql_retry(&rconn, "SELECT id, bal FROM accounts ORDER BY id");
+        assert_eq!(rows.len(), 2);
+        let bal1 = match rows[0][1] {
+            Value::Numeric(amphora_engine::Numeric::Integer(v)) => v,
+            ref other => panic!("expected integer bal1, got {other:?}"),
+        };
+        let bal2 = match rows[1][1] {
+            Value::Numeric(amphora_engine::Numeric::Integer(v)) => v,
+            ref other => panic!("expected integer bal2, got {other:?}"),
+        };
+        assert_eq!(
+            bal1 + bal2,
+            2000,
+            "torn transfer detected at second {sec}: bal1={bal1}, bal2={bal2}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3A & 3B: Causal `second 1037` (Standalone + Replicated `PitrClose`)
+// ---------------------------------------------------------------------------
+
+/// Suite 3a (`AC-T1.12.1`, `T-T1.12.X2`): standalone delayed flush + backward clock skew restores
+/// exact `second 1037` rows without leaking `1040` rows.
+#[test]
+fn suite_3a_standalone_causal_second_1037_delayed_flush_and_skew() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("causal_standalone.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(1035);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(&conn, "CREATE TABLE ev (id INTEGER PRIMARY KEY, tag TEXT)");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "causal".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+
+    // Commit W1 at 1036, W2 at 1037, observe causal jump to 1040, then skew local wall clock
+    // BACKWARD to 1035 before committing W3 -> W3 MUST stamp causal second 1040!
+    now.store(1036, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO ev VALUES (1, 'at-1036')");
+
+    now.store(1037, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO ev VALUES (2, 'at-1037')");
+
+    assert_eq!(storage.observe_causal_sec(1040), 1040);
+    now.store(1035, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO ev VALUES (3, 'after-jump-1040')");
+
+    now.store(1041, Ordering::Release);
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    // Restore at 1037: keeps {1, 2}, strictly excludes 3 (committed under skewed clock 1035!).
+    let dst_1037 = tmp.path().join("cut_1037.db");
+    restore_versioned(&blobs, "causal", 1037, &dst_1037, deadline()).unwrap();
+    let (_d1, c1) =
+        open_versioned_database(&dst_1037, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let rows_1037 = exec_sql_retry(&c1, "SELECT id, tag FROM ev ORDER BY id");
+    assert_eq!(rows_1037.len(), 2);
+    assert_eq!(rows_1037[0][1], Value::from_text("at-1036".to_owned()));
+    assert_eq!(rows_1037[1][1], Value::from_text("at-1037".to_owned()));
+
+    // Restore at 1040: includes all 3 rows.
+    let dst_1040 = tmp.path().join("cut_1040.db");
+    restore_versioned(&blobs, "causal", 1040, &dst_1040, deadline()).unwrap();
+    let (_d2, c2) =
+        open_versioned_database(&dst_1040, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let rows_1040 = exec_sql_retry(&c2, "SELECT id, tag FROM ev ORDER BY id");
+    assert_eq!(rows_1040.len(), 3);
+}
+
+/// Suite 3b (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5, `T-T1.12.X2`): replicated `PitrClose`
+/// end-to-end on real `Storage`:
+/// - stalled uncommitted write excluded (`up_to_index` excludes later index);
+/// - independent write `W` prior to causal jump included at `1037` while post-jump `decision` is
+///   strictly excluded;
+/// - duplicate close with different `up_to_index` refused (immutability), identical retry ok;
+/// - unclosed second refused `NotYetArchived` (heartbeats never finalize);
+/// - crash-gap `unknown_from: Some(1040)` refuses `Unrestorable::Inexact` at `1041`!
+#[test]
+fn suite_3b_replicated_pitr_close_all_adversarial_scenarios() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("raft_src.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+
+    let storage = switch::open(src_path.to_str().unwrap(), false, None).unwrap();
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "raft-grp".to_owned(),
+            mode: ArchiveMode::Replicated,
+            dialect: Some(DialectKind::Sqlite),
+            clock: None,
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+
+    // Base before any raft writes (`snap_raft_index == None` -> 0).
+    let base = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(base.snap_raft_index, None);
+
+    // Apply Raft entries 1 (fast), 2 (stalled at t=103, committed later), 3 (independent W before
+    // causal jump), 4 (post-jump decision).
+    for (idx, k, v) in [
+        (1u64, b"k1".as_slice(), b"fast".as_slice()),
+        (2u64, b"k2".as_slice(), b"stalled".as_slice()),
+        (3u64, b"k3".as_slice(), b"independent-W".as_slice()),
+        (4u64, b"k4".as_slice(), b"post-jump-decision".as_slice()),
+    ] {
+        storage
+            .apply_resolved_with_raft_index(
+                &[Op::Put {
+                    tree: 1,
+                    key: k.to_vec(),
+                    value: v.to_vec(),
+                }],
+                CommitDurability::SyncInline,
+                Some(idx),
+            )
+            .unwrap();
+    }
+
+    // Record quorum-committed PitrClose entries matching §1.5 scenarios.
+    let close_103 = PitrClose {
+        up_to_index: 1,
+        closed_sec: 103,
+        unknown_from: None,
+    };
+    shipper
+        .record_pitr_close(&storage, close_103, &blobs, deadline())
+        .unwrap();
+
+    // Pre-jump close sealing independent write W (idx=3) through second 1039 before decision (idx=4).
+    let close_1039 = PitrClose {
+        up_to_index: 3,
+        closed_sec: 1039,
+        unknown_from: None,
+    };
+    shipper
+        .record_pitr_close(&storage, close_1039, &blobs, deadline())
+        .unwrap();
+
+    // Idempotent duplicate retry succeeds; conflicting duplicate close for 1039 MUST be refused!
+    shipper
+        .record_pitr_close(&storage, close_1039, &blobs, deadline())
+        .unwrap();
+    assert!(
+        shipper
+            .record_pitr_close(
+                &storage,
+                PitrClose {
+                    up_to_index: 4,
+                    closed_sec: 1039,
+                    unknown_from: None,
+                },
+                &blobs,
+                deadline(),
+            )
+            .is_err(),
+        "immutable closed_sec=1039 must reject conflicting duplicate PitrClose"
+    );
+
+    // Crash-gap PitrClose marking 1040..=1042 ambiguous after a predecessor leader crash.
+    shipper
+        .record_pitr_close(
+            &storage,
+            PitrClose {
+                up_to_index: 4,
+                closed_sec: 1042,
+                unknown_from: Some(1040),
+            },
+            &blobs,
+            deadline(),
+        )
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+
+    let inspect_tree1 = |path: &std::path::Path| -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let st = switch::open(path.to_str().unwrap(), false, None).unwrap();
+        let mut buf = Vec::new();
+        let _ = st.export_consistent_base(&mut buf).unwrap();
+        let sim = Arc::new(amphora_engine::storage::versioned::disk::Simulated::new(0, 1).unwrap());
+        let reader = amphora_engine::storage::versioned::durable::SnapshotReader::open(
+            std::io::Cursor::new(buf.as_slice()),
+        )
+        .unwrap();
+        let _ = reader.install_to_disk(&*sim, None).unwrap();
+        let vdb = amphora_engine::storage::versioned::durable::Database::open(sim, 128, 2, || {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        let snap = vdb.snapshot().unwrap();
+        let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+        let rows = vdb.scan(&mut d, &snap, 1, None, usize::MAX).unwrap();
+        vdb.close_snapshot(snap);
+        rows.into_iter().collect()
+    };
+
+    // 1. Cut 103 -> keeps ONLY k1 (excludes stalled idx=2, W idx=3, decision idx=4).
+    let dst_103 = tmp.path().join("raft_103.db");
+    let r103 = restore_versioned(&blobs, "raft-grp", 103, &dst_103, deadline()).unwrap();
+    assert_eq!(r103.restored_raft_index, Some(1));
+    assert_eq!(
+        inspect_tree1(&dst_103),
+        BTreeMap::from([(b"k1".to_vec(), b"fast".to_vec())])
+    );
+
+    // 2. Cut 1037 -> INCLUDES independent W (idx=3) and EXCLUDES post-jump decision (idx=4)!
+    let dst_1037 = tmp.path().join("raft_1037.db");
+    let r1037 = restore_versioned(&blobs, "raft-grp", 1037, &dst_1037, deadline()).unwrap();
+    assert_eq!(r1037.restored_raft_index, Some(3));
+    assert_eq!(
+        inspect_tree1(&dst_1037),
+        BTreeMap::from([
+            (b"k1".to_vec(), b"fast".to_vec()),
+            (b"k2".to_vec(), b"stalled".to_vec()),
+            (b"k3".to_vec(), b"independent-W".to_vec()),
+        ])
+    );
+
+    // 3. Cut 1041 inside crash gap (unknown_from = 1040 <= 1041) -> Unrestorable::Inexact!
+    let err_inexact = restore_versioned(
+        &blobs,
+        "raft-grp",
+        1041,
+        &tmp.path().join("raft_1041.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_inexact.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::Inexact {
+            asked: 1041,
+            from: 1040,
+        })
+    );
+
+    // 4. Unclosed second 1045 -> Unrestorable::NotYetArchived!
+    let err_unclosed = restore_versioned(
+        &blobs,
+        "raft-grp",
+        1045,
+        &tmp.path().join("raft_1045.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_unclosed.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::NotYetArchived {
+            asked: 1045,
+            through: 1042,
+        })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: Multi-Lane Epoch Seal Boundary (`9, 12, 13` / seal `14`)
+// ---------------------------------------------------------------------------
+
+/// Suite 4 (`AC-T1.12.4`, `T-T1.3.1`): multi-lane parallel redo records with out-of-order
+/// timestamps across lanes (`9, 12, 13`) and `Op::EpochSeal(14)`:
+/// - partially sealed (missing `m13`) -> shipper refuses to ship partial epoch (`0` segments);
+/// - fully sealed (`9, 12, 13` + `seal14`) -> shipper ships `[m9, m12, m13]` and exact-cut restore
+///   at `1037` keeps `{base, 9, 12}` while strictly excluding `13` (`1040`).
+#[test]
+fn suite_4_multi_lane_epoch_seal_9_12_13_seal_14() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("epoch_src.db");
+    let src_dir = versioned_dir_of(&src_path);
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let blobs = MemBlobs::new(1024 * 1024);
+
+    // Seed durable checkpoint at ts=7 (commit_sec=1035) on a 2-lane Files disk.
+    let disk = Arc::new(Files::open(&src_dir, 2).unwrap());
+    let (now, clock) = fake_sec_clock(1035);
+    {
+        let st =
+            switch::open_with_disk(src_path.to_str().unwrap(), false, None, Some(disk.clone()))
+                .unwrap();
+        st.set_commit_sec_clock(Arc::clone(&clock));
+        for i in 1..=7u64 {
+            st.apply_resolved(
+                &[Op::Put {
+                    tree: 1,
+                    key: format!("k{i}").into_bytes(),
+                    value: format!("v{i}").into_bytes(),
+                }],
+                CommitDurability::SyncInline,
+            )
+            .unwrap();
+        }
+        st.checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    }
+
+    let put_op = |n: u64| {
+        vec![Op::Put {
+            tree: 1,
+            key: format!("k{n}").into_bytes(),
+            value: format!("v{n}").into_bytes(),
+        }]
+    };
+    let m9 = redo::encode_epoch_member_with_meta(
+        9,
+        &put_op(9),
+        CommitMeta {
+            commit_sec: Some(1036),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m12 = redo::encode_epoch_member_with_meta(
+        12,
+        &put_op(12),
+        CommitMeta {
+            commit_sec: Some(1037),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let m13 = redo::encode_epoch_member_with_meta(
+        13,
+        &put_op(13),
+        CommitMeta {
+            commit_sec: Some(1040),
+            raft_index: None,
+        },
+    )
+    .unwrap();
+    let seal14 = redo::encode(
+        14,
+        &[Op::EpochSeal {
+            from_ts: 7,
+            members: EpochMembers {
+                floor: 7,
+                split_ts: 7,
+                below: Tally::default(),
+                above: redo::tally([m9.as_slice(), m12.as_slice(), m13.as_slice()]).unwrap(),
+            },
+        }],
+    )
+    .unwrap();
+
+    // 1. Write PARTIAL epoch (m9 + seal14 on lane 0, m12 on lane 1, MISSING m13!).
+    let partial_l0 = [m9.clone(), seal14.clone()].concat();
+    disk.write_sync(File::Redo { lane: 0, turn: 1 }, 0, &partial_l0)
+        .unwrap();
+    disk.write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+
+    let st_partial =
+        switch::open_with_disk(src_path.to_str().unwrap(), false, None, Some(disk.clone()))
+            .unwrap();
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "epoch".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &st_partial,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    shipper
+        .export_base(&st_partial, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    let shipped_partial = shipper.ship(&st_partial, &blobs, deadline()).unwrap();
+    assert_eq!(
+        shipped_partial.segments, 0,
+        "partially sealed epoch missing m13 must NEVER be shipped"
+    );
+    drop(st_partial);
+
+    // 2. Write COMPLETE epoch (m9 + m13 + seal14 on lane 0, m12 on lane 1) and reopen storage!
+    let full_l0 = [m9, m13, seal14].concat();
+    disk.truncate(File::Redo { lane: 0, turn: 1 }, 0).unwrap();
+    disk.write_sync(File::Redo { lane: 0, turn: 1 }, 0, &full_l0)
+        .unwrap();
+    disk.truncate(File::Redo { lane: 1, turn: 1 }, 0).unwrap();
+    disk.write_sync(File::Redo { lane: 1, turn: 1 }, 0, &m12)
+        .unwrap();
+
+    let st_full =
+        switch::open_with_disk(src_path.to_str().unwrap(), false, None, Some(disk)).unwrap();
+    now.store(1041, Ordering::Release);
+    let shipped_full = shipper
+        .ship_final_through(&st_full, &blobs, deadline())
+        .unwrap();
+    assert_eq!(shipped_full.segments, 1);
+    drop(shipper);
+    drop(st_full);
+
+    let read_keys = |path: &std::path::Path| -> Vec<String> {
+        let st = switch::open(path.to_str().unwrap(), false, None).unwrap();
+        let mut buf = Vec::new();
+        let _ = st.export_consistent_base(&mut buf).unwrap();
+        let sim = Arc::new(amphora_engine::storage::versioned::disk::Simulated::new(0, 1).unwrap());
+        let reader = amphora_engine::storage::versioned::durable::SnapshotReader::open(
+            std::io::Cursor::new(buf.as_slice()),
+        )
+        .unwrap();
+        let _ = reader.install_to_disk(&*sim, None).unwrap();
+        let vdb = amphora_engine::storage::versioned::durable::Database::open(sim, 128, 2, || {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap();
+        let snap = vdb.snapshot().unwrap();
+        let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+        let rows = vdb.scan(&mut d, &snap, 1, None, usize::MAX).unwrap();
+        vdb.close_snapshot(snap);
+        rows.into_iter()
+            .map(|(k, _)| String::from_utf8(k).unwrap())
+            .collect()
+    };
+
+    // Cut 1037 keeps {k1..k7, k9, k12} and strictly excludes k13 (1040)!
+    let dst_1037 = tmp.path().join("epoch_1037.db");
+    restore_versioned(&blobs, "epoch", 1037, &dst_1037, deadline()).unwrap();
+    let keys_1037 = read_keys(&dst_1037);
+    assert!(keys_1037.contains(&"k9".to_owned()));
+    assert!(keys_1037.contains(&"k12".to_owned()));
+    assert!(!keys_1037.contains(&"k13".to_owned()));
+
+    // Cut 1040 keeps all including k13!
+    let dst_1040 = tmp.path().join("epoch_1040.db");
+    restore_versioned(&blobs, "epoch", 1040, &dst_1040, deadline()).unwrap();
+    let keys_1040 = read_keys(&dst_1040);
+    assert!(keys_1040.contains(&"k9".to_owned()));
+    assert!(keys_1040.contains(&"k12".to_owned()));
+    assert!(keys_1040.contains(&"k13".to_owned()));
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: Generation Swap (`install_snapshot`) & `Link::Gap` Handling
+// ---------------------------------------------------------------------------
+
+/// Suite 5 (`AC-T1.12.4`): `install_snapshot` advances `gen_id` (`0 -> 1`); shipper detects the
+/// generation boundary explicitly, refuses restoring across the unbridged gap, exports a fresh
+/// base on `gen_id = 1`, and restores cleanly past the new generation.
+#[test]
+fn suite_5_generation_swap_and_link_gap_handling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("gen_src.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(1035);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(&conn, "CREATE TABLE g (id INTEGER PRIMARY KEY, phase TEXT)");
+    exec_sql_retry(&conn, "INSERT INTO g VALUES (1, 'gen0-base')");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "gen".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    let b0 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(b0.gen_id, 0);
+
+    now.store(1036, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO g VALUES (2, 'gen0-post')");
+    now.store(1037, Ordering::Release);
+    shipper.ship(&storage, &blobs, deadline()).unwrap();
+
+    // Swap active generation via `Storage::install_snapshot` (`gen_id: 0 -> 1`).
+    let mut snap_bytes = Vec::new();
+    let exported = storage.export_consistent_base(&mut snap_bytes).unwrap();
+    let (new_gen, _) = storage
+        .install_snapshot(
+            std::io::Cursor::new(snap_bytes.as_slice()),
+            Some(AppliedReadPoint {
+                applied_index: 0,
+                applied_term: 0,
+                closed_micros: 0,
+                mvcc_ts: exported.snap_ts,
+                gen_id: 1,
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(new_gen, 1);
+
+    // Commit on gen_id = 1 BEFORE exporting a fresh base -> shipper detects gen swap & marks Gap!
+    now.store(1038, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO g VALUES (3, 'gen1-unbridged')");
+    now.store(1039, Ordering::Release);
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    assert_eq!(shipper.active_gen_id(), 1);
+    assert!(shipper.needs_base());
+
+    // Second 1036 (on gen 0) STILL restores cleanly!
+    let dst_1036 = tmp.path().join("gen_1036.db");
+    restore_versioned(&blobs, "gen", 1036, &dst_1036, deadline()).unwrap();
+    let (_d0, c0) =
+        open_versioned_database(&dst_1036, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    assert_eq!(exec_sql_retry(&c0, "SELECT id FROM g ORDER BY id").len(), 2);
+
+    // Second 1038 (on gen 1 before fresh base) MUST REFUSE (`Gap(1)` or `NoBase(1038)`)!
+    let gap_err = restore_versioned(
+        &blobs,
+        "gen",
+        1038,
+        &tmp.path().join("gen_1038_gap.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            gap_err.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::Gap(1) | Unrestorable::NoBase(1038))
+        ),
+        "expected Gap(1) or NoBase(1038), got {gap_err:#}"
+    );
+    assert!(!versioned_dir_of(&tmp.path().join("gen_1038_gap.db")).exists());
+
+    // Export fresh base on gen_id = 1, write at 1040, ship, and restore cleanly!
+    let b1 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    assert_eq!(b1.gen_id, 1);
+    assert!(!shipper.needs_base());
+
+    now.store(1040, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO g VALUES (4, 'gen1-after-base')");
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    let dst_1040 = tmp.path().join("gen_1040.db");
+    restore_versioned(&blobs, "gen", 1040, &dst_1040, deadline()).unwrap();
+    let (_d1, c1) =
+        open_versioned_database(&dst_1040, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    assert_eq!(exec_sql_retry(&c1, "SELECT id FROM g ORDER BY id").len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: Tight Memory Budget (`AC-MB.1.2`) & Chunked Ranged-Get Streaming
+// ---------------------------------------------------------------------------
+
+fn incompressible_hex(seed: u64, bytes: usize) -> String {
+    let mut st = seed;
+    let mut out = String::with_capacity(bytes * 2);
+    for _ in 0..bytes {
+        let byte = u8::try_from(super::super::drill::next_random(&mut st) & 0xff).unwrap();
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Suite 6 (`AC-MB.1.2`): restore a multi-chunk base and multi-part redo segment under a memory
+/// budget smaller than the base size -> succeeds via ranged gets with zero leaked budget bytes;
+/// zero-room budget refuses cleanly (`PastRoom` / `SegmentPastRoom`) creating ZERO files.
+#[test]
+fn suite_6_tight_memory_budget_ranged_gets_and_clean_refusals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("tight_src.db");
+    // Use small object_max (2048 B) to force multi-chunk base and multi-part redo segments.
+    let blobs = MemBlobs::new(2048);
+    let (now, clock) = fake_sec_clock(4000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(
+        &conn,
+        "CREATE TABLE big (id INTEGER PRIMARY KEY, body TEXT)",
+    );
+    for i in 1..=60i64 {
+        let text = incompressible_hex(u64::try_from(i).unwrap().wrapping_mul(0x9e37), 80);
+        exec_sql_retry(&conn, &format!("INSERT INTO big VALUES ({i}, '{text}')"));
+    }
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "tight".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    let manifest = shipper
+        .export_base(&storage, &blobs, 1024, deadline())
+        .unwrap();
+    assert!(
+        manifest.chunks >= 3,
+        "non-vacuity: base must span >= 3 chunks, got {}",
+        manifest.chunks
+    );
+    assert!(manifest.total_bytes > 2048);
+
+    // Post-base writes spanning multiple redo segments.
+    now.store(4001, Ordering::Release);
+    for i in 61..=75i64 {
+        let text = incompressible_hex(u64::try_from(i).unwrap().wrapping_mul(0xbf58), 80);
+        exec_sql_retry(&conn, &format!("INSERT INTO big VALUES ({i}, '{text}')"));
+    }
+    let want_digest = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    let shipped = shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    assert!(
+        shipped.segments >= 2,
+        "non-vacuity: post-base redo must span >= 2 segments, got {}",
+        shipped.segments
+    );
+
+    // 1. Restore under a tight memory budget strictly SMALLER than `manifest.total_bytes` AND
+    // smaller than one base chunk (900 bytes room for Use::Chunks < manifest.chunk_bytes == 1024).
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+    let tight_budget = fixed_memory(900);
+    let tight_stream = tight_budget.stream(Use::Chunks);
+    let tight_room = tight_budget.stream_room(Use::Chunks).unwrap();
+    drop(tight_stream);
+    assert!(
+        tight_room > 0 && tight_room < manifest.chunk_bytes,
+        "non-vacuity: tight stream room ({tight_room}) must be < chunk_bytes ({})",
+        manifest.chunk_bytes
+    );
+
+    blobs.reset_counters();
+    let dst = tmp.path().join("tight_restored.db");
+    restore_versioned_within(
+        RestoreRequest {
+            blobs: &blobs,
+            prefix: "tight",
+            second: 4001,
+            path: &dst,
+            memory: &tight_budget,
+            until: deadline(),
+        },
+        &mut super::super::drill::Unpaced,
+    )
+    .unwrap();
+
+    assert!(
+        u64::try_from(blobs.get_range_calls()).unwrap() > manifest.chunks,
+        "tight budget must fetch base chunks in multiple ranged gets ({} calls for {} chunks)",
+        blobs.get_range_calls(),
+        manifest.chunks
+    );
+    assert!(
+        u64::try_from(blobs.max_get_range_len()).unwrap() <= tight_room,
+        "every get_range ({}) must stay within tight stream room ({tight_room})",
+        blobs.max_get_range_len()
+    );
+    assert_eq!(
+        tight_budget.held(Use::Chunks),
+        0,
+        "zero leaked Use::Chunks budget bytes after restore"
+    );
+
+    let (_rdb, rconn) =
+        open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    assert_eq!(
+        digest_versioned(&rconn, DialectKind::Sqlite).unwrap(),
+        want_digest
+    );
+
+    // 2. Zero-room budget -> refuses PastRoom creating ZERO files!
+    let zero_budget = fixed_memory(0);
+    let refused_dst = tmp.path().join("no_room.db");
+    let err = restore_versioned_within(
+        RestoreRequest {
+            blobs: &blobs,
+            prefix: "tight",
+            second: 4001,
+            path: &refused_dst,
+            memory: &zero_budget,
+            until: deadline(),
+        },
+        &mut super::super::drill::Unpaced,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::PastRoom { base: manifest.id })
+    );
+    assert!(!versioned_dir_of(&refused_dst).exists());
+    assert!(!restoring_versioned_dir_of(&refused_dst).exists());
+    assert_eq!(zero_budget.held(Use::Chunks), 0);
+
+    // 3. Budget holding 1 byte (enough for base_part = 1, too small for redo segment `log_part = 0`!)
+    // -> refuses SegmentPastRoom creating ZERO files!
+    let tiny_seg_budget = fixed_memory(1);
+    let refused_seg_dst = tmp.path().join("no_seg_room.db");
+    let seg_err = restore_versioned_within(
+        RestoreRequest {
+            blobs: &blobs,
+            prefix: "tight",
+            second: 4001,
+            path: &refused_seg_dst,
+            memory: &tiny_seg_budget,
+            until: deadline(),
+        },
+        &mut super::super::drill::Unpaced,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            seg_err.downcast_ref::<Unrestorable>(),
+            Some(Unrestorable::SegmentPastRoom { .. })
+        ),
+        "expected SegmentPastRoom, got {seg_err:#}"
+    );
+    assert!(!versioned_dir_of(&refused_seg_dst).exists());
+    assert!(!restoring_versioned_dir_of(&refused_seg_dst).exists());
+    assert_eq!(tiny_seg_budget.held(Use::Chunks), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: Tamper, Truncation & Interrupted Restore (`safe-to-rerun`)
+// ---------------------------------------------------------------------------
+
+/// Suite 7 (`AC-T1.12.4`, `safe-to-rerun`): 1-bit flip in base chunk or redo segment and chunk
+/// truncation all fail closed with zero created target DB; crashed `.restoring-versioned` blocks
+/// restore until explicitly cleaned up, then retry succeeds cleanly.
+#[test]
+fn suite_7_tamper_truncation_and_interrupted_restore_safe_to_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("tamper_src.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(5000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    exec_sql_retry(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (1, 'base')");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "tamper".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+
+    now.store(5001, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO t VALUES (2, 'post')");
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    // 1. Flip 1 bit in a base chunk -> refused, zero target DB left behind.
+    {
+        let bad_blobs = MemBlobs {
+            object_max: blobs.object_max,
+            objects: Arc::new(Mutex::new(blobs.objects.lock().unwrap().clone())),
+            get_range_calls: Arc::new(AtomicUsize::new(0)),
+            max_get_range_len: Arc::new(AtomicUsize::new(0)),
+        };
+        let chunk_keys = bad_blobs.keys_with_prefix("tamper/v2/chunks/");
+        bad_blobs.flip_bit(&chunk_keys[0], SUM_BYTES + 4);
+        let dst = tmp.path().join("bad_chunk.db");
+        assert!(restore_versioned(&bad_blobs, "tamper", 5001, &dst, deadline()).is_err());
+        assert!(!versioned_dir_of(&dst).exists());
+        assert!(!restoring_versioned_dir_of(&dst).exists());
+    }
+
+    // 2. Truncate a base chunk -> refused, zero target DB left behind.
+    {
+        let bad_blobs = MemBlobs {
+            object_max: blobs.object_max,
+            objects: Arc::new(Mutex::new(blobs.objects.lock().unwrap().clone())),
+            get_range_calls: Arc::new(AtomicUsize::new(0)),
+            max_get_range_len: Arc::new(AtomicUsize::new(0)),
+        };
+        let chunk_keys = bad_blobs.keys_with_prefix("tamper/v2/chunks/");
+        bad_blobs.truncate(&chunk_keys[0], SUM_BYTES + 10);
+        let dst = tmp.path().join("trunc_chunk.db");
+        assert!(restore_versioned(&bad_blobs, "tamper", 5001, &dst, deadline()).is_err());
+        assert!(!versioned_dir_of(&dst).exists());
+        assert!(!restoring_versioned_dir_of(&dst).exists());
+    }
+
+    // 3. Flip 1 bit in a redo segment -> refused, zero target DB left behind.
+    {
+        let bad_blobs = MemBlobs {
+            object_max: blobs.object_max,
+            objects: Arc::new(Mutex::new(blobs.objects.lock().unwrap().clone())),
+            get_range_calls: Arc::new(AtomicUsize::new(0)),
+            max_get_range_len: Arc::new(AtomicUsize::new(0)),
+        };
+        let redo_keys = bad_blobs.keys_with_prefix("tamper/v2/redo/");
+        bad_blobs.flip_bit(&redo_keys[0], SUM_BYTES + 5);
+        let dst = tmp.path().join("bad_redo.db");
+        assert!(restore_versioned(&bad_blobs, "tamper", 5001, &dst, deadline()).is_err());
+        assert!(!versioned_dir_of(&dst).exists());
+        assert!(!restoring_versioned_dir_of(&dst).exists());
+    }
+
+    // 4. Simulate interrupted restore leaving `<target>.restoring-versioned/` on disk.
+    let crashed_dst = tmp.path().join("crashed_retry.db");
+    let stale_staging = restoring_versioned_dir_of(&crashed_dst);
+    std::fs::create_dir_all(&stale_staging).unwrap();
+    std::fs::write(stale_staging.join("partial"), b"half").unwrap();
+
+    // Restore refuses cleanly without clobbering the leftover staging dir.
+    assert!(restore_versioned(&blobs, "tamper", 5001, &crashed_dst, deadline()).is_err());
+    assert!(!versioned_dir_of(&crashed_dst).exists());
+    assert!(stale_staging.exists());
+
+    // After explicit cleanup, retry succeeds cleanly!
+    cleanup_restoring_versioned(&crashed_dst).unwrap();
+    restore_versioned(&blobs, "tamper", 5001, &crashed_dst, deadline()).unwrap();
+    let (_rdb, rconn) =
+        open_versioned_database(&crashed_dst, DialectKind::Sqlite, crate::memory::process())
+            .unwrap();
+    assert_eq!(
+        exec_sql_retry(&rconn, "SELECT id FROM t ORDER BY id").len(),
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Suite 8: Paced Continuous Restore-and-Check (`T-T1.12.C8`) & Background Driver
+// ---------------------------------------------------------------------------
+
+struct CountingPace {
+    ready_calls: usize,
+    done_calls: usize,
+    done_bytes: u64,
+    inner: Pacer,
+}
+
+impl Pace for CountingPace {
+    fn ready(&mut self) -> anyhow::Result<()> {
+        self.ready_calls += 1;
+        self.inner.ready()
+    }
+
+    fn done(&mut self, file: Option<&std::fs::File>, bytes: u64) -> anyhow::Result<()> {
+        self.done_calls += 1;
+        self.done_bytes += bytes;
+        self.inner.done(file, bytes)
+    }
+}
+
+/// Suite 8 (`T-T1.12.C8`): paced restore-and-check under `CheckPolicy::Shared` against active
+/// `Foreground::call()` load invokes `Pace` across base chunks, redo segments, engine recovery
+/// (`RecoveryPaceHook`), `PRAGMA integrity_check`, and `RowDigest`, detects row mismatches, stops
+/// cleanly with `Stopped` on foreground shutdown, and drives `VersionedShippingHandle` end-to-end.
+#[test]
+fn suite_8_paced_continuous_restore_and_check_and_shipping_driver() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("paced_src.db");
+    let blobs = Arc::new(MemBlobs::new(2048));
+    let (now, clock) = fake_sec_clock(6000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+
+    exec_sql_retry(&conn, "CREATE TABLE p (id INTEGER PRIMARY KEY, body TEXT)");
+    for i in 1..=25i64 {
+        exec_sql_retry(
+            &conn,
+            &format!("INSERT INTO p VALUES ({i}, 'base-{}')", "a".repeat(80)),
+        );
+    }
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "paced".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        blobs.as_ref(),
+        deadline(),
+    )
+    .unwrap();
+    let manifest = shipper
+        .export_base(&storage, blobs.as_ref(), 1024, deadline())
+        .unwrap();
+
+    now.store(6001, Ordering::Release);
+    for i in 26..=30i64 {
+        exec_sql_retry(&conn, &format!("INSERT INTO p VALUES ({i}, 'post-{i}')"));
+    }
+    let want_digest = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    let shipped = shipper
+        .ship_final_through(&storage, blobs.as_ref(), deadline())
+        .unwrap();
+    assert!(shipped.segments >= 1);
+
+    // 1. Paced check under `CheckPolicy::Shared(Duration::ZERO)` with active foreground call held!
+    let foreground = Arc::new(Foreground::default());
+    let meter = Arc::new(DrillMeter::default());
+    let counters = CheckCounters::default();
+    let policy = CheckPolicy::Shared(Duration::ZERO).pace().unwrap();
+    let mut spy = CountingPace {
+        ready_calls: 0,
+        done_calls: 0,
+        done_bytes: 0,
+        inner: Pacer::new(Arc::clone(&foreground), Arc::clone(&meter), policy),
+    };
+    let held_call = foreground.call();
+    let scratch = tmp.path().join("paced_scratch.db");
+    let source_ok = |_: u64| Ok(Some(want_digest.clone()));
+    let outcome = restore_and_check_versioned_within(
+        CheckRequest {
+            blobs: blobs.as_ref(),
+            prefix: "paced",
+            second: 6001,
+            scratch: &scratch,
+            source: &source_ok,
+            counters: &counters,
+            memory: &crate::memory::process(),
+            until: deadline(),
+        },
+        &mut spy,
+    )
+    .unwrap();
+    drop(held_call);
+
+    assert!(matches!(outcome.check, Check::Passed { second: 6001, .. }));
+    assert_eq!(counters.passed.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.failed.load(Ordering::Relaxed), 0);
+    // Must pace: base chunks + redo segments + >= 5 engine replay steps + integrity + digest!
+    let min_expected_steps = usize::try_from(manifest.chunks).unwrap() + shipped.segments + 5 + 2;
+    assert!(
+        spy.ready_calls >= min_expected_steps,
+        "expected >= {min_expected_steps} paced ready() steps (base+redo+replay+integrity+digest), got {}",
+        spy.ready_calls
+    );
+    assert!(
+        meter.forced.load(Ordering::Relaxed) >= u64::try_from(min_expected_steps).unwrap(),
+        "Shared policy must step through active foreground load via forced steps"
+    );
+
+    // 2. Mismatched source digest -> Check::Failed { why: CheckFailure::Rows }!
+    remove_versioned(&scratch).unwrap();
+    let bad_digest = RowDigest(vec![("p".to_owned(), 999, [0u8; 32])]);
+    let source_bad = |_: u64| Ok(Some(bad_digest.clone()));
+    let fail_out = restore_and_check_versioned(
+        blobs.as_ref(),
+        "paced",
+        &scratch,
+        &source_bad,
+        &counters,
+        deadline(),
+    )
+    .unwrap();
+    assert!(matches!(
+        fail_out.check,
+        Check::Failed {
+            second: 6001,
+            why: CheckFailure::Rows { .. }
+        }
+    ));
+    assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+
+    // 3. Foreground shutdown during Yield::Fully paced check stops cleanly with `Stopped` uncounted!
+    remove_versioned(&scratch).unwrap();
+    let fg_stop = Arc::new(Foreground::default());
+    let meter_stop = Arc::new(DrillMeter::default());
+    let counters_stop = Arc::new(CheckCounters::default());
+    let held = fg_stop.call();
+    let blobs_t = Arc::clone(&blobs);
+    let scratch_t = scratch.clone();
+    let want_t = want_digest.clone();
+    let counters_t = Arc::clone(&counters_stop);
+    let fg_t = Arc::clone(&fg_stop);
+    let handle = std::thread::spawn(move || {
+        let mut pacer = Pacer::new(fg_t, meter_stop, Yield::Fully);
+        let src = |_: u64| Ok(Some(want_t.clone()));
+        restore_and_check_versioned_within(
+            CheckRequest {
+                blobs: blobs_t.as_ref(),
+                prefix: "paced",
+                second: 6001,
+                scratch: &scratch_t,
+                source: &src,
+                counters: &counters_t,
+                memory: &crate::memory::process(),
+                until: deadline(),
+            },
+            &mut pacer,
+        )
+    });
+    fg_stop.end();
+    drop(held);
+    let stop_err = handle.join().unwrap().unwrap_err();
+    assert_eq!(stop_err.downcast_ref::<Stopped>(), Some(&Stopped));
+    assert_eq!(counters_stop.passed.load(Ordering::Relaxed), 0);
+    assert_eq!(counters_stop.failed.load(Ordering::Relaxed), 0);
+
+    // 4. Event-driven `VersionedShippingHandle` runs background shipping + continuous check + clean
+    // shutdown.
+    let bg_blobs: Arc<dyn Blobs> = Arc::new(MemBlobs::new(1024 * 1024));
+    let bg_scratch = tmp.path().join("bg_check.db");
+    let expected_bg = Arc::new(Mutex::new(BTreeMap::<u64, RowDigest>::new()));
+    expected_bg
+        .lock()
+        .unwrap()
+        .insert(6001, want_digest.clone());
+    let oracle_map = Arc::clone(&expected_bg);
+    let handle = VersionedShippingHandle::start(
+        Arc::clone(&storage),
+        VersionedArchive {
+            blobs: Arc::clone(&bg_blobs),
+            prefix: "bg".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory_cap: 256 * 1024,
+            memory: crate::memory::process(),
+            patience: Duration::from_secs(30),
+            check: CheckPolicy::Scratch(Some(bg_scratch)),
+            source_digest: Some(Arc::new(move |sec| {
+                Ok(oracle_map.lock().unwrap().get(&sec).cloned())
+            })),
+            source_path: Some(src_path.clone()),
+        },
+        deadline(),
+    )
+    .unwrap();
+    let shipping = handle.shipping();
+    shipping
+        .wait(deadline(), |s| s.bases >= 1 && s.rounds >= 1)
+        .unwrap();
+
+    now.store(6002, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO p VALUES (31, 'bg-event')");
+    let digest_6002 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    expected_bg.lock().unwrap().insert(6002, digest_6002);
+    now.store(6003, Ordering::Release);
+    handle.notify_commit();
+    shipping
+        .wait(deadline(), |s| {
+            s.shipped.segments >= 1 && matches!(s.last_check, Some(Check::Passed { .. }))
+        })
+        .unwrap();
+    handle.shutdown().unwrap();
+    let final_status = shipping.status().unwrap();
+    assert!(final_status.ended);
+    assert_eq!(final_status.failures, 0);
+    assert!(shipping.checks().passed.load(Ordering::Relaxed) >= 1);
+}
+
+// ---------------------------------------------------------------------------
+// Suite 9: Retention Expiration (`expire_versioned`)
+// ---------------------------------------------------------------------------
+
+/// Suite 9 (`AC-T1.12.1`): `expire_versioned` deletes old bases, chunks, and segments preceding
+/// the retention floor while strictly preserving restorability of every second at or after the
+/// retention boundary.
+#[test]
+fn suite_9_retention_expiration_preserves_unexpired_seconds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("ret_src.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(1000);
+
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    exec_sql_retry(&conn, "CREATE TABLE r (id INTEGER PRIMARY KEY)");
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (1)");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "ret".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+
+    // Base 1 at 1000, writes at 1005.
+    let b1 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    now.store(1005, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (2)");
+    now.store(1006, Ordering::Release);
+    shipper.ship(&storage, &blobs, deadline()).unwrap();
+
+    // Base 2 at 1010, writes at 1015.
+    now.store(1010, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (3)");
+    let d1010 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    let b2 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    now.store(1015, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (4)");
+    let d1015 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    now.store(1016, Ordering::Release);
+    shipper.ship(&storage, &blobs, deadline()).unwrap();
+
+    // Base 3 at 1020, writes at 1025.
+    now.store(1020, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (5)");
+    let d1020 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    let _b3 = shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    now.store(1025, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO r VALUES (6)");
+    let d1025 = digest_versioned(&conn, DialectKind::Sqlite).unwrap();
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+
+    assert_ne!(b1.id, b2.id);
+
+    // Expire everything older than 15 seconds before 1025 -> retention floor = 1010!
+    let deleted = expire_versioned(&blobs, "ret", 1025, 15, deadline()).unwrap();
+    assert!(
+        deleted >= 3,
+        "expected base 1 + its chunks + old redo deleted, got {deleted}"
+    );
+
+    // Base 1's chunks and manifest must be gone.
+    assert!(
+        blobs
+            .keys_with_prefix(&format!("ret/v2/chunks/{:020}/", b1.id))
+            .is_empty(),
+        "expired base 1 chunks must be deleted"
+    );
+
+    // Unexpired seconds 1010, 1015, 1020, 1025 MUST all restore identically!
+    for (sec, want) in [
+        (1010u64, &d1010),
+        (1015u64, &d1015),
+        (1020u64, &d1020),
+        (1025u64, &d1025),
+    ] {
+        let dst = tmp.path().join(format!("ret_keep_{sec}.db"));
+        restore_versioned(&blobs, "ret", sec, &dst, deadline()).unwrap();
+        let (_rdb, rconn) =
+            open_versioned_database(&dst, DialectKind::Sqlite, crate::memory::process()).unwrap();
+        assert_eq!(
+            digest_versioned(&rconn, DialectKind::Sqlite).unwrap(),
+            *want,
+            "retention broke restore at unexpired second {sec}"
+        );
+    }
+
+    // Expired second 1005 MUST refuse BeforeArchive!
+    let expired_err = restore_versioned(
+        &blobs,
+        "ret",
+        1005,
+        &tmp.path().join("ret_expired_1005.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        expired_err.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::BeforeArchive(1005))
+    );
+}
+
+/// Additional coverage: standalone `unknown_from` mark-gap `Unrestorable::Inexact`, `T-T1.12.X2`
+/// empty pre-jump `PitrClose { up_to_index: 0, closed_sec: 1039 }`, `VersionedShipper` reopen
+/// continuity, `sec_clock_from_ns`, and `VersionedShippingHandle::request_base` + `record_pitr_close`.
+#[test]
+fn suite_10_standalone_inexact_empty_pre_jump_close_and_shipper_reopen() {
+    let ns_clock: super::super::Clock = Arc::new(|| 1037 * super::super::SECOND_NS);
+    assert_eq!(sec_clock_from_ns(ns_clock)(), 1037);
+    assert!(system_sec_clock()() > 0);
+
+    // 1. Standalone mark-gap `unknown_from` -> Unrestorable::Inexact, plus shipper reopen continuity.
+    let tmp = tempfile::tempdir().unwrap();
+    let src_path = tmp.path().join("inexact_src.db");
+    let blobs = MemBlobs::new(1024 * 1024);
+    let (now, clock) = fake_sec_clock(1030);
+    let (_db, conn) =
+        open_versioned_database(&src_path, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    let storage = conn.versioned_storage().unwrap();
+    storage.set_commit_sec_clock(Arc::clone(&clock));
+    exec_sql_retry(&conn, "CREATE TABLE m (id INTEGER PRIMARY KEY)");
+    exec_sql_retry(&conn, "INSERT INTO m VALUES (1)");
+
+    let mut shipper = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "inexact".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    shipper
+        .export_base(&storage, &blobs, 256 * 1024, deadline())
+        .unwrap();
+    now.store(1035, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO m VALUES (2)");
+    shipper.mark_unknown_from(1032);
+    now.store(1036, Ordering::Release);
+    shipper
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    let shipped_ts_before = shipper.shipped_ts();
+    assert!(shipped_ts_before > 0);
+
+    let err = restore_versioned(
+        &blobs,
+        "inexact",
+        1034,
+        &tmp.path().join("inexact_1034.db"),
+        deadline(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Unrestorable>(),
+        Some(&Unrestorable::Inexact {
+            asked: 1034,
+            from: 1032,
+        })
+    );
+
+    // Reopen shipper on the same archive and verify cursor continuity!
+    let mut reopened = VersionedShipper::open(
+        VersionedShipperConfig {
+            prefix: "inexact".to_owned(),
+            mode: ArchiveMode::Standalone,
+            dialect: Some(DialectKind::Sqlite),
+            clock: Some(Arc::clone(&clock)),
+            memory: crate::memory::process(),
+        },
+        &storage,
+        &blobs,
+        deadline(),
+    )
+    .unwrap();
+    assert_eq!(reopened.shipped_ts(), shipped_ts_before);
+    now.store(1038, Ordering::Release);
+    exec_sql_retry(&conn, "INSERT INTO m VALUES (3)");
+    reopened
+        .ship_final_through(&storage, &blobs, deadline())
+        .unwrap();
+    drop(reopened);
+    drop(shipper);
+    drop(storage);
+    drop(conn);
+    drop(_db);
+    assert_eq!(
+        newest_versioned_second(&blobs, "inexact", deadline()).unwrap(),
+        Some(1038)
+    );
+    let dst_1038 = tmp.path().join("inexact_1038.db");
+    restore_versioned_paced(
+        &blobs,
+        "inexact",
+        1038,
+        &dst_1038,
+        &mut super::super::drill::Unpaced,
+        deadline(),
+    )
+    .unwrap();
+    let (_d, c) =
+        open_versioned_database(&dst_1038, DialectKind::Sqlite, crate::memory::process()).unwrap();
+    assert_eq!(exec_sql_retry(&c, "SELECT id FROM m ORDER BY id").len(), 3);
+    drop(c);
+    drop(_d);
+
+    // 2. Replicated empty pre-jump `PitrClose { up_to_index: 0, closed_sec: 1039, unknown_from: None }`
+    // (`T-T1.12.X2`) via background `VersionedShippingHandle` (`request_base` + `record_pitr_close`).
+    let raft_src = tmp.path().join("x2_raft.db");
+    let raft_storage = switch::open(raft_src.to_str().unwrap(), false, None).unwrap();
+    let raft_blobs: Arc<dyn Blobs> = Arc::new(MemBlobs::new(1024 * 1024));
+    let handle = VersionedShippingHandle::start(
+        Arc::clone(&raft_storage),
+        VersionedArchive {
+            blobs: Arc::clone(&raft_blobs),
+            prefix: "x2".to_owned(),
+            mode: ArchiveMode::Replicated,
+            dialect: Some(DialectKind::Sqlite),
+            clock: None,
+            memory_cap: 256 * 1024,
+            memory: crate::memory::process(),
+            patience: Duration::from_secs(30),
+            check: CheckPolicy::Off,
+            source_digest: None,
+            source_path: None,
+        },
+        deadline(),
+    )
+    .unwrap();
+    let shipping = handle.shipping();
+    shipping.wait(deadline(), |s| s.bases >= 1).unwrap();
+    handle.request_base().unwrap();
+    shipping.wait(deadline(), |s| s.bases >= 2).unwrap();
+    handle
+        .record_pitr_close(PitrClose {
+            up_to_index: 0,
+            closed_sec: 1039,
+            unknown_from: None,
+        })
+        .unwrap();
+    let _ = shipping.drills().checks();
+    let _fg = shipping.foreground().call();
+    drop(_fg);
+    handle.shutdown().unwrap();
+    drop(raft_storage);
+
+    let dst_x2 = tmp.path().join("x2_1037.db");
+    let rx2 = restore_versioned(raft_blobs.as_ref(), "x2", 1037, &dst_x2, deadline()).unwrap();
+    assert_eq!(rx2.cut.1, 0);
+    assert_eq!(
+        newest_versioned_second(raft_blobs.as_ref(), "x2", deadline()).unwrap(),
+        Some(1039)
+    );
+}

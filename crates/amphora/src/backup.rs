@@ -31,6 +31,7 @@ pub mod plan;
 mod restore;
 mod ship;
 mod shipping;
+pub mod versioned;
 
 pub use check::{
     CHECK_METRIC, Check, CheckCounters, CheckFailure, RowDigest, check_due, digest, digest_paced,
