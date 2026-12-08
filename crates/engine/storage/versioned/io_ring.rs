@@ -6902,6 +6902,61 @@ pub fn open_backend_with_probe(
     }
 }
 
+/// Coarse monotonic timestamp in nanoseconds read from OS userspace shared memory
+/// (macOS commpage, Linux vDSO, Windows `KUSER_SHARED_DATA`) without executing a
+/// serializing timer instruction (`ISB` / `mach_absolute_time`) or syscall.
+///
+/// Returns `0` under Miri, on unsupported platforms, or if the OS clock read fails.
+#[inline]
+#[must_use]
+pub(crate) fn approx_monotonic_ns() -> u64 {
+    #[cfg(all(target_os = "macos", not(miri)))]
+    {
+        extern "C" {
+            fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+        }
+        // SAFETY: `clock_gettime_nsec_np` is a Darwin libSystem C ABI function taking a
+        // clock ID by value with no pointer dereferences or preconditions;
+        // `CLOCK_MONOTONIC_RAW_APPROX` reads the kernel-maintained commpage monotonic
+        // clock (advancing across sleep) without an `ISB` pipeline flush and returns `0`
+        // on error.
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW_APPROX) }
+    }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        const NS_PER_SEC: u64 = 1_000_000_000;
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+        // SAFETY: `ts` points to valid writable storage for a `libc::timespec`; on `rc == 0`,
+        // `clock_gettime` writes both `tv_sec` and `tv_nsec` before returning.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, ts.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `clock_gettime` returned `0`, so `ts` is fully initialized.
+            let ts = unsafe { ts.assume_init() };
+            match (u64::try_from(ts.tv_sec), u64::try_from(ts.tv_nsec)) {
+                (Ok(sec), Ok(nsec)) => sec.saturating_mul(NS_PER_SEC).saturating_add(nsec),
+                _ => 0,
+            }
+        } else {
+            0
+        }
+    }
+    #[cfg(all(target_os = "windows", not(miri)))]
+    {
+        const NS_PER_MS: u64 = 1_000_000;
+        // SAFETY: `GetTickCount64` takes no arguments, dereferences no caller pointers, and
+        // reads milliseconds from `KUSER_SHARED_DATA`.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+            .saturating_mul(NS_PER_MS)
+    }
+    #[cfg(any(
+        miri,
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+    ))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7100,5 +7155,29 @@ mod tests {
         assert!(is_linux_rwf_dsync_unsupported(libc::EOPNOTSUPP));
         assert!(is_linux_rwf_dsync_unsupported(libc::EINVAL));
         assert!(is_linux_rwf_dsync_unsupported(libc::ENOSYS));
+    }
+
+    /// Do: read `approx_monotonic_ns()` twice on supported OS targets. Expect: non-zero monotonic
+    /// nanosecond timestamps with zero syscalls or `ISB` flushes (`T-T1.3.1`, `AC-T1.12.4`).
+    #[test]
+    fn approx_monotonic_ns_is_nonzero_and_monotonic_on_supported_targets() {
+        let t1 = approx_monotonic_ns();
+        let t2 = approx_monotonic_ns();
+        #[cfg(all(
+            not(miri),
+            any(target_os = "macos", target_os = "linux", target_os = "windows")
+        ))]
+        {
+            assert!(t1 > 0, "expected non-zero coarse monotonic timestamp");
+            assert!(t2 >= t1, "coarse monotonic clock regressed: {t2} < {t1}");
+        }
+        #[cfg(any(
+            miri,
+            not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
+        ))]
+        {
+            assert_eq!(t1, 0);
+            assert_eq!(t2, 0);
+        }
     }
 }

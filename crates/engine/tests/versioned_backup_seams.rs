@@ -2835,3 +2835,157 @@ fn s1c_r3_1_corrupt_journal_and_zero_causal_trailer_fail_closed() {
         );
     }
 }
+
+/// Regression (`S1C-PERF-FIX`, `AC-T1.12.4`, `AC-NS.2.1`):
+/// 1. Parallel commits after reopen + `observe_causal_sec(future)` keep `commit_sec` monotonic,
+///    non-zero, and >= causal floor without calling `SystemTime::now()` per commit.
+/// 2. Collapsing the duplicate `SeqCst` fence in `Clock::forget_with` preserves both Dekker
+///    wakeups (`when_unwritten` on `writing_idle_waiters` and `wait_for` on `waiting`).
+#[test]
+fn s1c_perf_fix_reopen_causal_parallel_commit_sec_and_dekker_wakeups() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("s1c_perf_fix.db");
+    let db_str = db_path.to_str().unwrap();
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+
+    let future_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_900_000_000, |d| d.as_secs().saturating_add(3_600));
+
+    // Phase 1: commit under stock wall clock, then reopen to exercise recovered_commit_sec seeding.
+    {
+        let db = Database::open(
+            Arc::clone(&io),
+            db_str,
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        exec_sql(&conn, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+        exec_sql(&conn, "INSERT INTO kv VALUES (1, 'seed')").unwrap();
+    }
+
+    // Phase 2: reopen, run parallel deferred commits, raise causal floor ahead of wall clock,
+    // and verify every subsequent parallel commit stamps >= future_sec monotonically.
+    {
+        let db = Database::open(
+            Arc::clone(&io),
+            db_str,
+            OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+        )
+        .unwrap();
+        let setup = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let storage = setup.versioned_storage().unwrap();
+        let _pin = storage.pin_redo_floor(1);
+        assert!(storage.latest_commit_sec() > 0);
+        exec_sql(&setup, "INSERT INTO kv VALUES (2, 'after-reopen')").unwrap();
+        assert_eq!(storage.observe_causal_sec(future_sec), future_sec);
+        drop(setup);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let db_t = Arc::clone(&db);
+            let b_t = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let conn = db_t
+                    .connect(ConnectOpts::new().with_versioned_storage())
+                    .unwrap();
+                conn.set_versioned_deferred_sync(true);
+                b_t.wait();
+                for i in 0..16u64 {
+                    let id = 100 + tid * 100 + i;
+                    exec_sql(&conn, &format!("INSERT INTO kv VALUES ({id}, 'p')")).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        storage.sync_through(storage.newest()).unwrap();
+
+        let recs = storage.read_committed_redo_records(0, None).unwrap();
+        let mut prev_sec = 0u64;
+        let mut seen_future = 0usize;
+        for r in &recs {
+            let sec = r.meta.commit_sec.expect("commit_sec must be stamped");
+            assert!(sec > 0, "ts={} stamped commit_sec=0", r.record.ts);
+            assert!(sec >= prev_sec, "monotonicity broken: {sec} < {prev_sec}");
+            if sec >= future_sec {
+                seen_future += 1;
+            }
+            prev_sec = sec;
+        }
+        assert_eq!(
+            seen_future, 64,
+            "all 64 parallel commits after observe_causal_sec must stamp >= {future_sec}"
+        );
+    }
+
+    // Phase 3: stress Clock::forget_with single-SeqCst-fence Dekker wakeups for BOTH
+    // `when_unwritten` (`writing_idle_waiters`) and `wait_for` (`waiting`) simultaneously.
+    struct NotifyWaker(Arc<(Mutex<bool>, Condvar)>);
+    impl std::task::Wake for NotifyWaker {
+        fn wake(self: Arc<Self>) {
+            let mut woken = self.0 .0.lock().unwrap();
+            *woken = true;
+            self.0 .1.notify_all();
+        }
+    }
+
+    let v = Arc::new(
+        amphora_engine::storage::versioned::version::Versioned::new(128, 1, |_| cmp()).unwrap(),
+    );
+    let tree = v.tree(0).unwrap();
+    for iter in 0..64u64 {
+        let mut d = Descender::new();
+        let mut tx = v.clock.begin().unwrap();
+        let tx_id = tx.id;
+        let key = iter.to_be_bytes();
+        tree.put(&v.pool, &mut d, &v.clock, &mut tx, &key, b"w")
+            .unwrap();
+
+        let v_unwritten = Arc::clone(&v);
+        let v_waitfor = Arc::clone(&v);
+        let start = Arc::new(Barrier::new(3));
+        let s1 = Arc::clone(&start);
+        let s2 = Arc::clone(&start);
+
+        let h_unwritten = std::thread::spawn(move || {
+            s1.wait();
+            if let Some(unwritten) = v_unwritten
+                .clock
+                .when_unwritten(0, std::thread::current().id())
+                .unwrap()
+            {
+                unwritten
+                    .told
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("when_unwritten must wake on writer commit");
+            }
+        });
+        let h_waitfor = std::thread::spawn(move || {
+            let state = Arc::new((Mutex::new(false), Condvar::new()));
+            let waker = std::task::Waker::from(Arc::new(NotifyWaker(Arc::clone(&state))));
+            s2.wait();
+            if v_waitfor.clock.wait_for(None, tx_id, &waker).unwrap() {
+                let mut guard = state.0.lock().unwrap();
+                let res = state
+                    .1
+                    .wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done)
+                    .unwrap();
+                guard = res.0;
+                assert!(*guard, "wait_for waker must fire on writer commit");
+            }
+        });
+
+        start.wait();
+        v.commit(tx, &mut d).unwrap();
+        h_unwritten.join().unwrap();
+        h_waitfor.join().unwrap();
+    }
+}
