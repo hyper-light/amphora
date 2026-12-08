@@ -1702,17 +1702,23 @@ impl Statement {
     /// VDBE whenever any precondition does not hold (`docs/design/engine.md §16.8`).
     fn try_step_direct_write_fast(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
         use crate::storage::versioned::switch::{DirectWriteOpts, DirectWriteOutcome};
-        use crate::translate::direct::{resolve_int_operand, DeltaClassification, DirectPlan};
+        use crate::translate::direct::{
+            resolve_int_operand, DeltaClassification, DirectPlan, PointLookupRoute,
+        };
 
         let Some(plan) = self.program.direct_plan() else {
             return Ok(None);
         };
-        let schema_cookie = match plan {
+        let route_table_root = |route| match route {
+            PointLookupRoute::Rowid { table_root }
+            | PointLookupRoute::UniqueIntIndex { table_root, .. } => table_root,
+        };
+        let (schema_cookie, table_root) = match plan {
             DirectPlan::PointSelect(_) => return Ok(None),
-            DirectPlan::CommutativeDeltaUpdate(p) => p.schema_cookie,
-            DirectPlan::PointUpdate(p) => p.schema_cookie,
-            DirectPlan::PointDelete(p) => p.schema_cookie,
-            DirectPlan::PointInsert(p) => p.schema_cookie,
+            DirectPlan::CommutativeDeltaUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointUpdate(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointDelete(p) => (p.schema_cookie, route_table_root(p.route)),
+            DirectPlan::PointInsert(p) => (p.schema_cookie, p.table_root),
         };
         if !matches!(self.query_mode, QueryMode::Normal)
             || self.origin != StatementOrigin::Root
@@ -1733,7 +1739,9 @@ impl Statement {
         let Some(switch) = conn.main_versioned() else {
             return Ok(None);
         };
-        if conn.is_closed()
+        let skip_installs_before = conn.db.skipping.installs();
+        if skip_installs_before != 0
+            || conn.is_closed()
             || conn.is_interrupted()
             || conn.is_readonly(crate::MAIN_DB_ID)
             || conn.has_progress_handler()
@@ -1884,6 +1892,9 @@ impl Statement {
                 last_insert_rowid,
                 pending_durable_fence,
             }) => {
+                if conn.db.skipping.installs() != skip_installs_before {
+                    conn.db.skipping.mark_stale(table_root);
+                }
                 if in_txn {
                     conn.set_tx_state(TransactionState::Write {
                         schema_did_change: false,
@@ -1932,6 +1943,9 @@ impl Statement {
                 Ok(None)
             }
             Err(err) => {
+                if conn.db.skipping.installs() != skip_installs_before {
+                    conn.db.skipping.mark_stale(table_root);
+                }
                 match err {
                     LimboError::WriteWriteConflict
                     | LimboError::SchemaConflict

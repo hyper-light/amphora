@@ -4135,7 +4135,6 @@ impl Connection {
                     .collect()
             };
             for (db_id, attached_switch) in &attached {
-                let schema_hold = attached_switch.storage().hold_schema();
                 attached_guards.push(attached_switch.enter_read_only_snap(None)?);
                 if let Some((_, attached_db, attached_pager)) =
                     attached_dbs.iter().find(|(id, _, _)| id == db_id)
@@ -4145,7 +4144,6 @@ impl Connection {
                     let cached = attached_db
                         .schema_for_gen(gen_id)
                         .filter(|s| s.schema_version == snap_cookie);
-                    drop(schema_hold);
                     let schema = if let Some(s) = cached {
                         attached_switch.mark_schema_gen_synced_to(gen_id);
                         s

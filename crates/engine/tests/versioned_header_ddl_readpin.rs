@@ -2064,3 +2064,133 @@ fn unified_group_flusher_covers_ddl_and_header_commits_and_schema_cookie_sync_ga
     assert_eq!(query_i64(&sibling, "PRAGMA user_version"), 77);
     assert_eq!(storage.header_metadata().user_version, 77);
 }
+
+#[test]
+fn r5_p3_attached_read_only_snap_wait_free_during_concurrent_ddl() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let aux_path = dir.path().join("r5_p3_aux.db");
+    let main_path = dir.path().join("r5_p3_main.db");
+
+    let (aux_db, aux_ddl) = open_versioned_sqlite(&aux_path, None);
+    let aux_probe = aux_db.connect(ConnectOpts::new()).unwrap();
+    aux_ddl
+        .execute("CREATE TABLE old_t (id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    aux_ddl
+        .execute("INSERT INTO old_t VALUES (1, 111)")
+        .unwrap();
+
+    let (_main_db, main_conn) = open_versioned_sqlite(&main_path, None);
+    main_conn
+        .execute("CREATE TABLE main_t (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    main_conn
+        .execute(format!("ATTACH DATABASE '{}' AS aux", aux_path.display()))
+        .unwrap();
+    assert_eq!(
+        query_i64(&main_conn, "SELECT v FROM aux.old_t WHERE id = 1"),
+        111
+    );
+
+    // Warm `aux_probe`'s schema cookie so `SELECT v FROM old_t WHERE id = 1` runs 0-VDBE while no
+    // `SchemaHeaderWriteGuard` is held, and deterministically flips to VDBE (`insn_delta > 0`)
+    // once `begin_schema_header_write()` acquires `header_writes.write()` and marks the packed
+    // schema generation odd.
+    let _ = query_i64(&aux_probe, "SELECT count(*) FROM sqlite_schema");
+    let mut probe_stmt = aux_probe
+        .prepare("SELECT v FROM old_t WHERE id = 1")
+        .unwrap();
+    let probe_once = |stmt: &mut amphora_engine::Statement| -> (i64, u64) {
+        stmt.reset().unwrap();
+        let before = stmt.metrics().insn_executed;
+        let rows = stmt.run_collect_rows().unwrap();
+        let delta = stmt.metrics().insn_executed.saturating_sub(before);
+        let val = match rows[0].first() {
+            Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => *n,
+            other => panic!("expected integer, got {other:?}"),
+        };
+        (val, delta)
+    };
+    assert_eq!(probe_once(&mut probe_stmt), (111, 0));
+
+    // Stage attached SQL DDL inside an open transaction so `COMMIT` acquires
+    // `aux_storage.header_writes.write()` and then parks on `publish_gate.write()`.
+    aux_ddl.execute("BEGIN").unwrap();
+    aux_ddl
+        .execute("CREATE TABLE stalled_ddl (id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let aux_storage = aux_ddl.versioned_storage().unwrap();
+    let gate_entered = Arc::new(Barrier::new(2));
+    let gate_release = Arc::new(Barrier::new(2));
+    let gate_holder = {
+        let storage = Arc::clone(&aux_storage);
+        let entered = Arc::clone(&gate_entered);
+        let release = Arc::clone(&gate_release);
+        std::thread::spawn(move || {
+            storage.at_publish(|_| {
+                entered.wait();
+                release.wait();
+            });
+        })
+    };
+    gate_entered.wait();
+
+    let ddl_committer = {
+        let conn = Arc::clone(&aux_ddl);
+        std::thread::spawn(move || conn.execute("COMMIT"))
+    };
+
+    // Wait on the exact fact that `ddl_committer` holds `header_writes.write()` (zero sleep).
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (val, insn_delta) = probe_once(&mut probe_stmt);
+        assert_eq!(val, 111);
+        if insn_delta > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for attached DDL COMMIT to acquire header_writes.write()"
+        );
+        std::thread::yield_now();
+    }
+
+    let writes_before_ro = aux_storage.publish_gate_write_count();
+    let (ro_tx, ro_rx) = mpsc::channel();
+    let ro_reader = {
+        let conn = Arc::clone(&main_conn);
+        std::thread::spawn(move || {
+            let res = conn
+                .with_read_only_snap(|c| Ok(query_i64(c, "SELECT v FROM aux.old_t WHERE id = 1")));
+            let _ = ro_tx.send(res);
+        })
+    };
+
+    let ro_while_held = ro_rx.recv_timeout(Duration::from_secs(3));
+    let writes_after_ro = aux_storage.publish_gate_write_count();
+    gate_release.wait();
+    gate_holder.join().unwrap();
+    let ddl_res = ddl_committer.join().unwrap();
+    ro_reader.join().unwrap();
+
+    let val = ro_while_held
+        .expect(
+            "with_read_only_snap on attached DB must complete wait-free while concurrent attached \
+             DDL holds header_writes.write() behind publish_gate.write()",
+        )
+        .expect("with_read_only_snap query on aux.old_t must succeed");
+    assert_eq!(val, 111);
+    assert_eq!(
+        writes_after_ro, writes_before_ro,
+        "attached with_read_only_snap must acquire zero publish_gate.write() locks"
+    );
+    ddl_res.expect("attached DDL COMMIT must succeed once publish_gate is released");
+    assert_eq!(
+        query_i64(&main_conn, "SELECT count(*) FROM aux.stalled_ddl"),
+        0
+    );
+}
