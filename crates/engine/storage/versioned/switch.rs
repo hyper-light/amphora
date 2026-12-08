@@ -2026,8 +2026,9 @@ impl ReadOnlySnapGuard<'_> {
 
 impl Drop for ReadOnlySnapGuard<'_> {
     fn drop(&mut self) {
-        {
+        let gen = {
             let mut state = self.switch.state.lock();
+            let gen = self.switch.current_gen();
             if matches!(
                 state.tx,
                 ActiveTx::ReadOnlySnap {
@@ -2037,8 +2038,9 @@ impl Drop for ReadOnlySnapGuard<'_> {
             ) {
                 state.tx = ActiveTx::None;
             }
-        }
-        self.switch.db().v.clock.close_snapshot_slot(self.slot);
+            gen
+        };
+        gen.db.v.clock.close_snapshot_slot(self.slot);
     }
 }
 
@@ -2827,6 +2829,26 @@ impl Switch {
         self.gen.load()
     }
 
+    /// Acquires `self.state.lock()` and ensures `gen` matches `self.db_gen`, reloading `*gen`
+    /// only on the cold mismatch path after a concurrent or re-entrant `refresh_slow()`.
+    #[inline]
+    fn lock_state_matching_gen(
+        &self,
+        gen: &mut arc_swap::Guard<Arc<Generation>>,
+    ) -> SwitchStateGuard<'_> {
+        let state = self.state.lock();
+        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            self.reload_gen_under_lock(gen);
+        }
+        state
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reload_gen_under_lock(&self, gen: &mut arc_swap::Guard<Arc<Generation>>) {
+        *gen = self.current_gen();
+    }
+
     /// Commit timestamp assigned to this connection's most recent committed write transaction.
     #[inline]
     pub fn last_commit_ts(&self) -> Ts {
@@ -2886,11 +2908,12 @@ impl Switch {
     }
 
     #[inline]
-    fn settle_external_read_on(&self, db: &VDatabase, start: Ts) -> Result<()> {
+    fn settle_external_read_on(&self, gen: &Generation, start: Ts) -> Result<()> {
+        let db = &gen.db;
         if self.sync_mode() == SyncMode::Off {
             db.record_unflushed_external(start);
         }
-        self.settle_read_ts_on(db, start)?;
+        self.settle_read_ts_on(gen, start)?;
         self.read_at_on(db, start);
         Ok(())
     }
@@ -2901,7 +2924,7 @@ impl Switch {
     /// to the next `FULL` reader (T-T1.3.1).
     pub(crate) fn settle_external_read(&self, start: Ts) -> Result<()> {
         let gen = self.current_gen();
-        self.settle_external_read_on(&gen.db, start)
+        self.settle_external_read_on(&gen, start)
     }
 
     /// A refusal returned outside the connection's transaction (a blob handle expired by another
@@ -2914,7 +2937,7 @@ impl Switch {
         if self.sync_mode() == SyncMode::Off {
             db.record_unflushed_external(newest);
         }
-        self.settle_read_ts_on(db, newest)?;
+        self.settle_read_ts_on(&gen, newest)?;
         if newest > db.durable_published() {
             self.depend_on(newest);
         }
@@ -3132,15 +3155,9 @@ impl Switch {
         }
     }
 
-    /// Waits until this connection's commit at `ts` is durable, then stops owing it and wakes
-    /// version collection if it is due: how every wait for a commit's durability ends (T-T1.3.1).
-    pub(crate) fn settle_durable(&self, ts: Ts) -> Result<()> {
-        let gen_id = self.db_gen.load(Ordering::Acquire);
-        self.settle_durable_fence(DurableFence::new(gen_id, ts))
-    }
-
-    /// Generation-bound [`Self::settle_durable`]: resolves immediately if `fence.gen_id` was
-    /// superseded by a newer durable [`Storage::install_snapshot`].
+    /// Waits until `fence` is durable, then stops owing commits covered by it and wakes version
+    /// collection if due (T-T1.3.1): resolves immediately if `fence.gen_id` was superseded by a
+    /// newer durable [`Storage::install_snapshot`].
     pub(crate) fn settle_durable_fence(&self, fence: DurableFence) -> Result<()> {
         self.storage.wait_durable_fence(fence)?;
         if self.db_gen.load(Ordering::Acquire) == fence.gen_id {
@@ -3228,9 +3245,9 @@ impl Switch {
             Txn(SharedTxn),
             Spec(SharedSpeculative),
         }
-        let gen = self.current_gen();
+        let mut gen = self.current_gen();
         let source = {
-            let mut state = self.state.lock();
+            let mut state = self.lock_state_matching_gen(&mut gen);
             match &state.tx {
                 ActiveTx::ReadOnlySnap { snap, .. } => PinnedHeaderSource::Snap(snap.start),
                 ActiveTx::Txn(shared) => PinnedHeaderSource::Txn(shared.clone()),
@@ -3314,8 +3331,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(delta);
         }
-        let gen = self.current_gen();
-        let shared = self.txn_on(&gen)?;
+        let mut gen = self.current_gen();
+        let shared = self.txn_on(&mut gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -3419,8 +3436,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(HeaderDelta::from_full(meta));
         }
-        let gen = self.current_gen();
-        let shared = self.txn_on(&gen)?;
+        let mut gen = self.current_gen();
+        let shared = self.txn_on(&mut gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -3475,22 +3492,24 @@ impl Switch {
 
     /// A READ COMMITTED transaction's next statement's snapshot: every durable commit published
     /// now (or latest `visible` when `synchronous = OFF` or this connection must read past
-    /// `durable_published`, settled durable first at `FULL` via [`Switch::settle_read_ts`]);
+    /// `durable_published`, settled durable first at `FULL` via [`Switch::settle_read_ts_on`]);
     /// any other level keeps its own (docs/design/postgres.md section 8). Taken after the
     /// statement's schema, so the snapshot holds every catalog change that schema has. With
     /// [`Renewal::Schema`], a transaction that has written nothing has its schema checks from
     /// the pager read begun last ([`super::version::Txn::schema_renewed`]).
     pub(crate) fn renew(&self, renewal: Renewal) -> Result<()> {
-        let Some(shared) = ({
+        let Some((shared, gen)) = ({
             let state = self.state.lock();
             if !state.level.is_some_and(Level::statement_snapshots) {
                 return Ok(());
             }
-            state.shared_txn().cloned()
+            state
+                .shared_txn()
+                .cloned()
+                .map(|shared| (shared, self.current_gen()))
         }) else {
             return Ok(());
         };
-        let gen = self.current_gen();
         let db = &gen.db;
         let mode = self.sync_mode();
         let durable_ts = db.durable_published();
@@ -3515,7 +3534,7 @@ impl Switch {
             }
             txn.start
         };
-        self.settle_read_ts_on(db, start)?;
+        self.settle_read_ts_on(&gen, start)?;
         self.read_at_on(db, start);
         Ok(())
     }
@@ -3659,33 +3678,47 @@ impl Switch {
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
         self.refresh_if_needed();
-        let gen = self.current_gen();
-        self.reading_on(&gen, autocommit)
+        let mut gen = self.current_gen();
+        let state = self.lock_state_matching_gen(&mut gen);
+        self.reading_locked(&gen, state, autocommit)
     }
 
     /// Like [`Self::reading`], pinning any new autocommit snapshot strictly on the caller's
     /// already-loaded [`Generation`] `gen` without refreshing mid-operation.
     pub(crate) fn reading_on(&self, gen: &Arc<Generation>, autocommit: bool) -> Result<Reading> {
-        let db = &gen.db;
-        let (open, pinned_snap, is_ssi) = {
-            let state = self.state.lock();
-            let pinned_snap = match state.tx {
-                ActiveTx::ReadOnlySnap { snap, pin } if pin.is_pinned_closure() => Some(snap),
-                _ => None,
-            };
-            (
-                state.shared_txn().cloned(),
-                pinned_snap,
-                self.is_ssi_on(db, &state),
-            )
-        };
-        if let Some(snap) = pinned_snap {
-            return Ok(Reading::Own(OwnSnapshot {
-                gen: Arc::clone(gen),
-                snap,
-                pin: OwnPin::Borrowed,
-            }));
+        let state = self.state.lock();
+        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            return Err(LimboError::TxError(
+                "versioned storage: storage generation changed before reading".into(),
+            ));
         }
+        self.reading_locked(gen, state, autocommit)
+    }
+
+    fn reading_locked(
+        &self,
+        gen: &Arc<Generation>,
+        mut state: SwitchStateGuard<'_>,
+        autocommit: bool,
+    ) -> Result<Reading> {
+        let db = &gen.db;
+        let (open, is_ssi) = match &state.tx {
+            ActiveTx::ReadOnlySnap { snap, pin } if pin.is_pinned_closure() => {
+                return Ok(Reading::Own(OwnSnapshot {
+                    gen: Arc::clone(gen),
+                    snap: *snap,
+                    pin: OwnPin::Borrowed,
+                }));
+            }
+            ActiveTx::Txn(txn) => (Some(txn.clone()), false),
+            _ if !autocommit => {
+                return self
+                    .txn_locked_on(gen, &mut state, false, Opening::InTransaction)
+                    .map(Reading::Txn);
+            }
+            _ => (None, self.is_ssi_on(db, &state)),
+        };
+        drop(state);
         match open {
             Some(txn) => {
                 let seen = txn
@@ -3693,22 +3726,17 @@ impl Switch {
                     .as_ref()
                     .map(|txn| txn.start.max(txn.max_seen_ts()));
                 if let Some(seen) = seen {
-                    self.settle_external_read_on(db, seen)?;
+                    self.settle_external_read_on(gen, seen)?;
                 }
                 Ok(Reading::Txn(txn))
             }
-            None if autocommit => self.own_snapshot_on(gen, is_ssi).map(Reading::Own),
-            None => {
-                let mut state = self.state.lock();
-                self.txn_locked_on(gen, &mut state, false, Opening::InTransaction)
-                    .map(Reading::Txn)
-            }
+            None => self.own_snapshot_on(gen, is_ssi).map(Reading::Own),
         }
     }
 
     /// An autocommit statement's own snapshot, taken as its first cursor's would be
-    /// ([`Switch::access_for_open`]): at `FULL`, a safe durable one when there is one, else every
-    /// commit published, settled durable first via [`Switch::settle_read_ts`]; at `OFF`, every
+    /// ([`Switch::access_for_open_on`]): at `FULL`, a safe durable one when there is one, else every
+    /// commit published, settled durable first via [`Switch::settle_read_ts_on`]; at `OFF`, every
     /// commit published, marked externally visible.
     fn own_snapshot_on(&self, gen: &Arc<Generation>, is_ssi: bool) -> Result<OwnSnapshot> {
         let mode = self.sync_mode();
@@ -3731,7 +3759,7 @@ impl Switch {
         if mode == SyncMode::Off {
             db.record_unflushed_external(snap.start);
         }
-        if let Err(e) = self.settle_read_ts_on(db, snap.start) {
+        if let Err(e) = self.settle_read_ts_on(&gen, snap.start) {
             db.close_snapshot(snap);
             return Err(e);
         }
@@ -3938,13 +3966,13 @@ impl Switch {
     /// whenever no undurable read floor holds. Non-statement-snapshot `Deferred` openings
     /// (including SQLite default `level: None`, plain `BEGIN`, `REPEATABLE READ`, and autocommit
     /// reads) begin at `visible`. At `FULL`,
-    /// reads settle their full snapshot start ([`Switch::settle_read_unlocked`]) while writes
-    /// settle only externally owed commits ([`Switch::settle_snapshot`]) so concurrent group-commit
+    /// reads settle their full snapshot start ([`Switch::settle_read_unlocked_on`]) while writes
+    /// settle only externally owed commits ([`Switch::settle_snapshot_on`]) so concurrent group-commit
     /// writers pipeline freely: an autocommit write's own `F_FULLFSYNC` covers its snapshot before
     /// it returns, and whatever a write shows before its commit is durable settles the snapshot
     /// first ([`Switch::settle_open_snapshot`]). A transaction is installed only once its snapshot
     /// settles: one that cannot settle is dropped with its worker slot, and the connection is left
-    /// with none ([`Switch::settle_before_install`]).
+    /// with none ([`Switch::settle_before_install_on`]).
     fn txn_locked_on(
         &self,
         gen: &Generation,
@@ -3952,6 +3980,11 @@ impl Switch {
         for_write: bool,
         opening: Opening,
     ) -> Result<SharedTxn> {
+        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            return Err(LimboError::InternalError(
+                "versioned storage: generation mismatch while opening transaction".into(),
+            ));
+        }
         let db = &gen.db;
         match &state.tx {
             ActiveTx::Txn(txn) => {
@@ -3968,7 +4001,8 @@ impl Switch {
                             state.unlocked(|| {
                                 self.settle_durable_fence(DurableFence::new(gen.gen_id, seen))
                             })?;
-                            let still_open = matches!(&state.tx, ActiveTx::Txn(cur) if Arc::ptr_eq(cur, &txn))
+                            let still_open = self.db_gen.load(Ordering::Acquire) == gen.gen_id
+                                && matches!(&state.tx, ActiveTx::Txn(cur) if Arc::ptr_eq(cur, &txn))
                                 && txn.lock().as_ref().is_some_and(|txn| txn.id == id);
                             if !still_open {
                                 return Err(LimboError::TxError(
@@ -4176,16 +4210,22 @@ impl Switch {
         }
     }
 
-    /// Settles every commit the open transaction's snapshot holds on `db`, as
+    /// Settles every commit the open transaction's snapshot holds on `gen`, as
     /// [`Switch::settle_external_read_on`] settles a read (T-T1.3.1).
     #[inline]
-    fn settle_open_snapshot_on(&self, db: &VDatabase) -> Result<()> {
-        let seen = self.state.lock().shared_txn().and_then(|txn| {
-            txn.lock()
-                .as_ref()
-                .map(|txn| txn.start.max(txn.max_seen_ts()))
-        });
-        seen.map_or(Ok(()), |seen| self.settle_external_read_on(db, seen))
+    fn settle_open_snapshot_on(&self, gen: &Generation) -> Result<()> {
+        let seen = {
+            let state = self.state.lock();
+            if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+                return Ok(());
+            }
+            state.shared_txn().and_then(|txn| {
+                txn.lock()
+                    .as_ref()
+                    .map(|txn| txn.start.max(txn.max_seen_ts()))
+            })
+        };
+        seen.map_or(Ok(()), |seen| self.settle_external_read_on(gen, seen))
     }
 
     /// Settles every commit the open transaction's snapshot holds, as
@@ -4196,19 +4236,29 @@ impl Switch {
     /// reader at `OFF`, and at every mode is a dependency of the connection's next answer. A
     /// snapshot at or below `durable_published` costs the state lock and one `Acquire` load.
     pub(crate) fn settle_open_snapshot(&self) -> Result<()> {
-        let gen = self.current_gen();
-        self.settle_open_snapshot_on(&gen.db)
+        let (gen, seen) = {
+            let state = self.state.lock();
+            let Some(seen) = state.shared_txn().and_then(|txn| {
+                txn.lock()
+                    .as_ref()
+                    .map(|txn| txn.start.max(txn.max_seen_ts()))
+            }) else {
+                return Ok(());
+            };
+            (self.current_gen(), seen)
+        };
+        self.settle_external_read_on(&gen, seen)
     }
 
     /// Ensures a `FULL` read at `start` exposes no commit until it is durable on disk
     /// (`AC-NS.2.1`, `T-T1.3.1`). Clean reads at or below `durable_published` return after one
     /// `Acquire` load past the mode check.
     #[inline]
-    fn settle_read_ts_on(&self, db: &VDatabase, start: Ts) -> Result<()> {
-        if self.sync_mode() != SyncMode::Full || start <= db.durable_published() {
+    fn settle_read_ts_on(&self, gen: &Generation, start: Ts) -> Result<()> {
+        if self.sync_mode() != SyncMode::Full || start <= gen.db.durable_published() {
             return Ok(());
         }
-        self.settle_durable(start)
+        self.settle_durable_fence(DurableFence::new(gen.gen_id, start))
     }
 
     /// [`Switch::settle_read_ts_on`] with the connection's state lock released across any
@@ -4291,6 +4341,11 @@ impl Switch {
         for_write: bool,
         opening: Opening,
     ) -> Result<Access> {
+        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            return Err(LimboError::InternalError(
+                "versioned storage: generation mismatch while opening cursor access".into(),
+            ));
+        }
         let db = &gen.db;
         match &state.tx {
             ActiveTx::Txn(_) => {
@@ -4345,8 +4400,8 @@ impl Switch {
             .map(Access::Write)
     }
 
-    fn txn_on(&self, gen: &Generation) -> Result<SharedTxn> {
-        let mut state = self.state.lock();
+    fn txn_on(&self, gen: &mut arc_swap::Guard<Arc<Generation>>) -> Result<SharedTxn> {
+        let mut state = self.lock_state_matching_gen(gen);
         self.txn_locked_on(gen, &mut state, true, Opening::InTransaction)
     }
 
@@ -4387,7 +4442,7 @@ impl Switch {
     /// non-overflowing. It reads the snapshot the standard path's read would ([`Switch::cursor`]):
     /// at `FULL`, a pinned safe durable snapshot; in the other modes, which never wait on
     /// durability to read, every commit published now, an answer at `OFF` marked externally
-    /// visible as [`Switch::own_snapshot`] marks it, so a later `FULL` read on any connection
+    /// visible as [`Switch::own_snapshot_on`] marks it, so a later `FULL` read on any connection
     /// waits for what it showed. Returns [`FastRowidOutcome::Fallback`] whenever any
     /// precondition does not hold (active explicit transaction, a schema cookie that does not
     /// match before and after the snapshot is pinned, a `FULL` read that must wait on durability,
@@ -4456,7 +4511,7 @@ impl Switch {
         // pin is caught here WITHOUT mutating `self.gen` (zero self-deadlock, zero cross-clock
         // unpin).
         let safe = self.storage.storage_gen() == pinned_gen_id
-            && !self.schema_gen_stale()
+            && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
             && self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read && self.has_undurable_read_floor_on(pinned_db, snap.start))
             && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start));
@@ -5020,7 +5075,7 @@ impl Switch {
             SyncMode::Off | SyncMode::Deferred => false,
         };
         if (durable_read && self.owes.load(Ordering::Acquire) != 0)
-            || !self.schema_cookie_matches(schema_cookie)
+            || !self.schema_cookie_matches_pinned(schema_cookie)
         {
             return Ok(BatchPointOutcome::Fallback);
         }
@@ -5060,7 +5115,7 @@ impl Switch {
         let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
 
         let safe = self.storage.storage_gen() == pinned_gen_id
-            && !self.schema_gen_stale()
+            && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
             && self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read
                 && (self.sync_mode() != SyncMode::Full
@@ -5959,7 +6014,7 @@ impl Switch {
 
     /// Pins one read snapshot for a burst of autocommit rowid point reads on this connection
     /// ([`Switch::read_rowid_point_in_burst`]). At `FULL` and deferred sync, the durable snapshot
-    /// unless [`Switch::has_undurable_read_floor`] says it would miss what this connection or the
+    /// unless [`Switch::has_undurable_read_floor_on`] says it would miss what this connection or the
     /// database must show (its own owed commits, a commit it already depends on, another
     /// connection's at `OFF`, a reparse, catalog or header change), then every commit published
     /// now, whose durability the burst's answers wait on ([`ReadBurstGuard::finish`] returns it);
@@ -6064,7 +6119,7 @@ impl Switch {
             finished: false,
         };
         let safe = self.storage.storage_gen() == pinned_gen_id
-            && !self.schema_gen_stale()
+            && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
             && self.storage.cached_schema_cookie() == Some(schema_cookie_at_pin)
             && (!is_ssi || self.ssi_safe_read_snapshot_on(&burst.gen, snap.start));
         if !safe {
@@ -6267,16 +6322,25 @@ impl Switch {
         self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let gen = self.current_gen();
-        let db = &gen.db;
-        let gen_id = gen.gen_id;
-        if intent.mutates_tree() && !speculative {
-            self.prepare_general_write_tree_on(db, tree)?;
-        }
+        let mut gen = self.current_gen();
         let for_write = intent.opens_write_txn();
         let (order, access) = {
-            let mut state = self.state.lock();
-            let catalog_epoch = db.v.catalog_epoch();
+            let mut state = loop {
+                let prepared_gen_id = gen.gen_id;
+                if intent.mutates_tree() && !speculative {
+                    self.prepare_general_write_tree_on(&gen.db, tree)?;
+                }
+                let state = self.lock_state_matching_gen(&mut gen);
+                if gen.gen_id == prepared_gen_id
+                    || !intent.mutates_tree()
+                    || speculative
+                    || gen.db.v.escrow_table().is_none()
+                {
+                    break state;
+                }
+                drop(state);
+            };
+            let catalog_epoch = gen.db.v.catalog_epoch();
             if state.local_orders_epoch != catalog_epoch {
                 state.local_orders.clear();
                 state.local_orders_epoch = catalog_epoch;
@@ -6308,7 +6372,7 @@ impl Switch {
                                         })?;
                                         ov.order_tree(tree, encoded)?;
                                     } else {
-                                        let shared = self.txn_on(&gen)?;
+                                        let shared = self.txn_on(&mut gen)?;
                                         {
                                             let mut guard = shared.lock();
                                             let txn = guard.as_mut().ok_or_else(|| {
@@ -6318,7 +6382,9 @@ impl Switch {
                                             })?;
                                             txn.stage_order_tree(tree, encoded);
                                             if order.is_byte_order() {
-                                                db.v.mark_provisional_tree_byte_order(tree, txn.id);
+                                                gen.db
+                                                    .v
+                                                    .mark_provisional_tree_byte_order(tree, txn.id);
                                             }
                                         }
                                     }
@@ -6326,26 +6392,26 @@ impl Switch {
                                 }
                                 None => {
                                     if spec_overlay.is_none() {
-                                        let shared = self.txn_on(&gen)?;
+                                        let shared = self.txn_on(&mut gen)?;
                                         let guard = shared.lock();
                                         if let Some(txn) = guard.as_ref() {
-                                            db.v.mark_provisional_tree_byte_order(tree, txn.id);
+                                            gen.db.v.mark_provisional_tree_byte_order(tree, txn.id);
                                         }
                                     }
                                     KeyOrder::rowid()
                                 }
                             };
-                            let mut state = self.state.lock();
+                            let mut state = self.lock_state_matching_gen(&mut gen);
                             let access =
                                 self.access_for_open_on(&gen, &mut state, for_write, opening)?;
                             return Ok(VersionedCursor::new(
-                                Arc::clone(db),
+                                Arc::clone(&gen.db),
                                 tree,
                                 resolved,
                                 access,
                                 pager,
                             )?
-                            .with_gen_id(gen_id));
+                            .with_gen_id(gen.gen_id));
                         }
                     } else if let Some(cached) = state.local_orders.get(&tree) {
                         cached.clone()
@@ -6357,7 +6423,7 @@ impl Switch {
                             .and_then(|slot| slot.get().cloned());
                         let resolved = if let Some(order) = ready_order {
                             if !speculative && order.is_byte_order() {
-                                db.v.mark_tree_byte_order(tree);
+                                gen.db.v.mark_tree_byte_order(tree);
                             }
                             if existing_slot.as_ref().is_some_and(|s| s.is_recorded()) {
                                 state.local_orders.insert(tree, order.clone());
@@ -6368,15 +6434,28 @@ impl Switch {
                             // release `self.state` before reading the connection's schema and
                             // stage `Op::Ordered` transactionally on writes (zero eager `log_alone`).
                             let spec_overlay = state.speculative().map(|s| Arc::clone(&s.overlay));
+                            let pre_make_gen_id = gen.gen_id;
                             drop(state);
+                            let info_opt = make_info()?;
+                            let mut existing_slot = existing_slot;
+                            if spec_overlay.is_none()
+                                && self.db_gen.load(Ordering::Acquire) != gen.gen_id
+                            {
+                                gen = self.current_gen();
+                                existing_slot = None;
+                                if intent.mutates_tree() && !speculative {
+                                    self.prepare_general_write_tree_on(&gen.db, tree)?;
+                                }
+                            }
                             let mut newly_staged_slot: Option<Arc<OrderSlot>> = None;
-                            let resolved = match make_info()? {
+                            let mut order_gen_id = gen.gen_id;
+                            let resolved = match &info_opt {
                                 Some(info) => {
                                     if let Some(overlay) = spec_overlay {
                                         let order = if info.unique_int_be8 {
-                                            KeyOrder::unique_int_be8(info)
+                                            KeyOrder::unique_int_be8(Arc::clone(info))
                                         } else {
-                                            KeyOrder::index(info)
+                                            KeyOrder::index(Arc::clone(info))
                                         };
                                         if for_write
                                             && !existing_slot
@@ -6395,9 +6474,9 @@ impl Switch {
                                         }
                                         order
                                     } else {
-                                        let slot = match existing_slot {
-                                            Some(slot) => slot,
-                                            None => gen
+                                        let mut slot = match existing_slot {
+                                            Some(slot) if gen.gen_id == pre_make_gen_id => slot,
+                                            _ => gen
                                                 .orders
                                                 .write()
                                                 .entry(tree)
@@ -6410,45 +6489,105 @@ impl Switch {
                                             Some(order) => order.clone(),
                                             None => {
                                                 let order = if info.unique_int_be8 {
-                                                    KeyOrder::unique_int_be8(info)
+                                                    KeyOrder::unique_int_be8(Arc::clone(info))
                                                 } else {
-                                                    KeyOrder::index(info)
+                                                    KeyOrder::index(Arc::clone(info))
                                                 };
                                                 slot.get_or_init(|| order).clone()
                                             }
                                         };
                                         if for_write && !slot.is_recorded() {
                                             let encoded = encode_order(&order)?;
-                                            let shared = self.txn_on(&gen)?;
-                                            {
-                                                let mut guard = shared.lock();
-                                                let txn = guard.as_mut().ok_or_else(|| {
-                                                    LimboError::TxError(
-                                                        "versioned storage: no transaction".into(),
-                                                    )
-                                                })?;
-                                                txn.stage_order_tree(tree, encoded);
+                                            let shared = self.txn_on(&mut gen)?;
+                                            if gen.gen_id != order_gen_id {
+                                                order_gen_id = gen.gen_id;
+                                                slot = gen
+                                                    .orders
+                                                    .write()
+                                                    .entry(tree)
+                                                    .or_insert_with(|| {
+                                                        Arc::new(OrderSlot::new_unrecorded())
+                                                    })
+                                                    .clone();
+                                                let _ = slot.get_or_init(|| order.clone());
                                             }
-                                            newly_staged_slot = Some(slot);
+                                            if !slot.is_recorded() {
+                                                {
+                                                    let mut guard = shared.lock();
+                                                    let txn = guard.as_mut().ok_or_else(|| {
+                                                        LimboError::TxError(
+                                                            "versioned storage: no transaction"
+                                                                .into(),
+                                                        )
+                                                    })?;
+                                                    txn.stage_order_tree(tree, encoded);
+                                                }
+                                                newly_staged_slot = Some(slot);
+                                            }
                                         }
                                         order
                                     }
                                 }
                                 None => {
                                     if !speculative {
-                                        db.v.mark_tree_byte_order(tree);
+                                        gen.db.v.mark_tree_byte_order(tree);
                                     }
                                     KeyOrder::rowid()
                                 }
                             };
                             if !speculative && resolved.is_byte_order() {
-                                db.v.mark_tree_byte_order(tree);
+                                gen.db.v.mark_tree_byte_order(tree);
                             }
-                            let mut state = self.state.lock();
+                            let mut state = loop {
+                                let before_lock_gen = gen.gen_id;
+                                let state = self.lock_state_matching_gen(&mut gen);
+                                if gen.gen_id == before_lock_gen
+                                    || !intent.mutates_tree()
+                                    || speculative
+                                    || gen.db.v.escrow_table().is_none()
+                                {
+                                    break state;
+                                }
+                                drop(state);
+                                self.prepare_general_write_tree_on(&gen.db, tree)?;
+                            };
+                            if !speculative && gen.gen_id != order_gen_id {
+                                if resolved.is_byte_order() {
+                                    gen.db.v.mark_tree_byte_order(tree);
+                                }
+                                if info_opt.is_some() {
+                                    let slot = gen
+                                        .orders
+                                        .write()
+                                        .entry(tree)
+                                        .or_insert_with(|| Arc::new(OrderSlot::new_unrecorded()))
+                                        .clone();
+                                    let _ = slot.get_or_init(|| resolved.clone());
+                                    if for_write && !slot.is_recorded() {
+                                        let encoded = encode_order(&resolved)?;
+                                        let shared = self.txn_locked_on(
+                                            &gen,
+                                            &mut state,
+                                            true,
+                                            Opening::InTransaction,
+                                        )?;
+                                        {
+                                            let mut guard = shared.lock();
+                                            let txn = guard.as_mut().ok_or_else(|| {
+                                                LimboError::TxError(
+                                                    "versioned storage: no transaction".into(),
+                                                )
+                                            })?;
+                                            txn.stage_order_tree(tree, encoded);
+                                        }
+                                        newly_staged_slot = Some(slot);
+                                    }
+                                }
+                            }
                             if let Some(slot) = newly_staged_slot {
                                 state.staged_recorded_orders.push(slot);
                             } else if !speculative {
-                                let latest_epoch = db.v.catalog_epoch();
+                                let latest_epoch = gen.db.v.catalog_epoch();
                                 if state.local_orders_epoch != latest_epoch {
                                     state.local_orders.clear();
                                     state.local_orders_epoch = latest_epoch;
@@ -6465,13 +6604,13 @@ impl Switch {
                             let access =
                                 self.access_for_open_on(&gen, &mut state, for_write, opening)?;
                             return Ok(VersionedCursor::new(
-                                Arc::clone(db),
+                                Arc::clone(&gen.db),
                                 tree,
                                 resolved,
                                 access,
                                 pager,
                             )?
-                            .with_gen_id(gen_id));
+                            .with_gen_id(gen.gen_id));
                         };
                         resolved
                     }
@@ -6481,12 +6620,12 @@ impl Switch {
                         ActiveTx::Txn(shared) => shared
                             .lock()
                             .as_ref()
-                            .is_some_and(|txn| db.v.has_provisional_tree(tree, txn.id)),
+                            .is_some_and(|txn| gen.db.v.has_provisional_tree(tree, txn.id)),
                         ActiveTx::Speculative(_) => true,
                         ActiveTx::None | ActiveTx::ReadOnlySnap { .. } => false,
                     };
                     if !provisional {
-                        db.v.mark_tree_byte_order(tree);
+                        gen.db.v.mark_tree_byte_order(tree);
                     }
                     KeyOrder::rowid()
                 }
@@ -6494,7 +6633,10 @@ impl Switch {
             let access = self.access_for_open_on(&gen, &mut state, for_write, opening)?;
             (order, access)
         };
-        Ok(VersionedCursor::new(Arc::clone(db), tree, order, access, pager)?.with_gen_id(gen_id))
+        Ok(
+            VersionedCursor::new(Arc::clone(&gen.db), tree, order, access, pager)?
+                .with_gen_id(gen.gen_id),
+        )
     }
 
     /// Makes a provisional tree inside the connection's active transaction (`PendingDdl::Made`,
@@ -6525,8 +6667,8 @@ impl Switch {
             }
             return i64::try_from(id).map_err(|_| LimboError::IntegerOverflow);
         }
-        let gen = self.current_gen();
-        let shared = self.txn_on(&gen)?;
+        let mut gen = self.current_gen();
+        let shared = self.txn_on(&mut gen)?;
         let db = &gen.db;
         let (id, maybe_slot) = {
             let mut guard = shared.lock();
@@ -6576,8 +6718,8 @@ impl Switch {
             self.state.lock().dropped.push(tree);
             return Ok(());
         }
-        let gen = self.current_gen();
-        let shared = self.txn_on(&gen)?;
+        let mut gen = self.current_gen();
+        let shared = self.txn_on(&mut gen)?;
         {
             let mut guard = shared.lock();
             let txn = guard
@@ -6596,8 +6738,10 @@ impl Switch {
         }
         {
             let mut state = self.state.lock();
-            for &tree in trees {
-                state.local_orders.remove(&tree);
+            if self.db_gen.load(Ordering::Acquire) == gen.gen_id {
+                for &tree in trees {
+                    state.local_orders.remove(&tree);
+                }
             }
         }
         for &tree in trees {
@@ -6628,7 +6772,7 @@ impl Switch {
         let mut d = Descender::new();
         let mut found = Vec::new();
         let checked = (|| -> Result<()> {
-            self.settle_external_read_on(db, start)?;
+            self.settle_external_read_on(&gen, start)?;
             for &(root, tree) in &trees {
                 let slot = gen.orders.read().get(&tree).cloned();
                 let order = match slot.as_ref().and_then(|s| s.get()) {
@@ -6682,19 +6826,24 @@ impl Switch {
         self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let gen = self.current_gen();
-        if !speculative {
-            self.prepare_general_write_tree_on(&gen.db, tree)?;
-        }
+        let mut gen = self.current_gen();
+        let access = loop {
+            let prepared_gen_id = gen.gen_id;
+            if !speculative {
+                self.prepare_general_write_tree_on(&gen.db, tree)?;
+            }
+            let mut state = self.lock_state_matching_gen(&mut gen);
+            if gen.gen_id != prepared_gen_id && !speculative && gen.db.v.escrow_table().is_some() {
+                drop(state);
+                continue;
+            }
+            break self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?;
+        };
         let slot = gen.orders.read().get(&tree).cloned();
         let order = match slot.as_ref().and_then(|s| s.get()) {
             Some(order) => order.clone(),
             // A table's tree, or an index's no cursor has opened: empty.
             None => KeyOrder::rowid(),
-        };
-        let access = {
-            let mut state = self.state.lock();
-            self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?
         };
         let mut cursor = VersionedCursor::new(Arc::clone(&gen.db), tree, order, access, pager)?
             .with_gen_id(gen.gen_id);
@@ -6820,14 +6969,12 @@ impl Switch {
     /// transaction's earlier ones kept).
     pub fn end_statement(&self, rollback: bool) -> Result<()> {
         let speculative = self.is_speculative();
-        let gen = (!speculative).then(|| self.current_gen());
-        if rollback {
-            if let Some(gen) = gen.as_ref() {
-                self.refused_on(&gen.db);
-            }
-        }
-        let (txn_target, spec_target) = {
-            let mut state = self.state.lock();
+        let mut gen = (!speculative).then(|| self.current_gen());
+        let (non_speculative, txn_target, spec_target) = {
+            let mut state = match gen.as_mut() {
+                Some(gen) => self.lock_state_matching_gen(gen),
+                None => self.state.lock(),
+            };
             if let Some(spec) = state.speculative_mut() {
                 let Some((sp, mark)) = spec.statements.pop() else {
                     return Ok(());
@@ -6837,30 +6984,32 @@ impl Switch {
                 }
                 let overlay = Arc::clone(&spec.overlay);
                 state.undo_to(mark);
-                (None, Some((sp, overlay)))
+                (false, None, Some((sp, overlay)))
             } else {
+                let gen_ref = gen.get_or_insert_with(|| self.current_gen());
                 // What the statement answers (its rows, its count, a `FAIL` refusal that keeps the
                 // transaction open) may show any commit its transaction has seen.
                 let seen = state
                     .shared_txn()
                     .and_then(|txn| txn.lock().as_ref().map(Txn::max_seen_ts));
                 if let Some(seen) = seen {
-                    if let Some(gen) = gen.as_ref() {
-                        self.read_at_on(&gen.db, seen);
-                    } else {
-                        self.read_at(seen);
+                    self.read_at_on(&gen_ref.db, seen);
+                }
+                let txn_target = match state.statements.pop() {
+                    Some((sp, mark)) if rollback => {
+                        state.undo_to(mark);
+                        state.shared_txn().cloned().map(|shared| (sp, shared))
                     }
-                }
-                let Some((sp, mark)) = state.statements.pop() else {
-                    return Ok(());
+                    _ => None,
                 };
-                if !rollback {
-                    return Ok(());
-                }
-                state.undo_to(mark);
-                (state.shared_txn().cloned().map(|shared| (sp, shared)), None)
+                (true, txn_target, None)
             }
         };
+        if rollback && non_speculative {
+            if let Some(gen) = gen.as_ref() {
+                self.refused_on(&gen.db);
+            }
+        }
         if let Some((sp, overlay)) = spec_target {
             let mut guard = overlay.lock();
             if let Some(ov) = guard.as_mut() {
@@ -6909,13 +7058,40 @@ impl Switch {
     /// what it saw is durable before it returns, as a commit is, unless [`Switch::set_durable`]
     /// made it not.
     fn end(&self, rollback: bool, async_durable: bool) -> Result<Option<DurableFence>> {
-        let gen = self.current_gen();
-        self.end_with_gen(&gen, rollback, async_durable)
+        let mut gen = self.current_gen();
+        let state = self.lock_state_matching_gen(&mut gen);
+        self.end_locked(&gen, state, rollback, async_durable)
     }
 
     fn end_with_gen(
         &self,
         gen: &Generation,
+        rollback: bool,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        let state = self.state.lock();
+        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            return self.end_with_reloaded_gen(state, rollback, async_durable);
+        }
+        self.end_locked(gen, state, rollback, async_durable)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_with_reloaded_gen(
+        &self,
+        state: SwitchStateGuard<'_>,
+        rollback: bool,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        let gen = self.current_gen();
+        self.end_locked(&gen, state, rollback, async_durable)
+    }
+
+    fn end_locked(
+        &self,
+        gen: &Generation,
+        state: SwitchStateGuard<'_>,
         rollback: bool,
         async_durable: bool,
     ) -> Result<Option<DurableFence>> {
@@ -6934,7 +7110,7 @@ impl Switch {
             active_tx,
             pinned_write_trees,
         ) = {
-            let mut state = self.state.lock();
+            let mut state = state;
             if matches!(state.tx, ActiveTx::Speculative(_)) {
                 // Keep speculative capture open across statements (only `finish_speculative` or
                 // `abort_speculative` terminates it). On rollback, rewind overlay mutations back
@@ -7215,7 +7391,7 @@ impl Switch {
                 };
                 if ran_in_place {
                     let mut state = self.state.lock();
-                    if state.spare_txn.is_none() {
+                    if self.db_gen.load(Ordering::Acquire) == gen_id && state.spare_txn.is_none() {
                         state.spare_txn =
                             Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
                                 SpareTxn::Warm(s)
@@ -7235,7 +7411,7 @@ impl Switch {
             if let Some(shared) = shared {
                 if Arc::strong_count(&shared) == 1 {
                     let mut state = self.state.lock();
-                    if state.spare_txn.is_none() {
+                    if self.db_gen.load(Ordering::Acquire) == gen_id && state.spare_txn.is_none() {
                         state.spare_txn = Some(SpareTxn::Empty(shared));
                     }
                 }
@@ -7350,8 +7526,10 @@ impl Switch {
         if rollback || ended.is_err() {
             if !made.is_empty() {
                 let mut state = self.state.lock();
-                for tree in &made {
-                    state.local_orders.remove(tree);
+                if self.db_gen.load(Ordering::Acquire) == gen_id {
+                    for tree in &made {
+                        state.local_orders.remove(tree);
+                    }
                 }
             }
             drop(provisional_orders);
@@ -7393,9 +7571,11 @@ impl Switch {
         }
         if let Some(ts) = pending_durable_ts {
             if db.durable_published() >= ts {
-                self.clear_owed_through(ts);
-                if !async_durable {
-                    db.owe_after_durable(&mut self.d.lock());
+                if self.db_gen.load(Ordering::Acquire) == gen_id {
+                    self.clear_owed_through(ts);
+                    if !async_durable {
+                        db.owe_after_durable(&mut self.d.lock());
+                    }
                 }
                 return Ok(None);
             }
@@ -7920,7 +8100,7 @@ impl Switch {
     /// what its open snapshot observed; settle that snapshot durably before rolling back the
     /// transaction (`T-T1.3.1`, mirroring `Program::abort`'s `settle_shown_snapshot`).
     #[inline]
-    fn settle_direct_refusal_on(&self, db: &VDatabase, err: &LimboError) -> Option<LimboError> {
+    fn settle_direct_refusal_on(&self, gen: &Generation, err: &LimboError) -> Option<LimboError> {
         if matches!(
             err,
             LimboError::Constraint(_)
@@ -7934,7 +8114,7 @@ impl Switch {
                 | LimboError::InvalidArgument(_)
                 | LimboError::ConversionError(_)
         ) {
-            self.settle_open_snapshot_on(db).err()
+            self.settle_open_snapshot_on(gen).err()
         } else {
             None
         }
@@ -7990,7 +8170,7 @@ impl Switch {
                 pending_durable_fence,
             })
         } else {
-            self.settle_open_snapshot_on(&gen.db)?;
+            self.settle_open_snapshot_on(gen)?;
             Ok(DirectWriteOutcome::Done {
                 changes,
                 last_insert_rowid,
@@ -8435,7 +8615,7 @@ impl Switch {
                 err,
                 rollback_whole_txn,
             } => {
-                let settle_err = self.settle_direct_refusal_on(db, &err);
+                let settle_err = self.settle_direct_refusal_on(&gen, &err);
                 self.rollback_direct_write_after_error_on(
                     &gen,
                     &prep,
@@ -8508,7 +8688,7 @@ impl Switch {
                                 return Ok(DirectWriteOutcome::Fallback);
                             }
                             Err(e) => {
-                                let settle_err = self.settle_direct_refusal_on(&retry_gen.db, &e);
+                                let settle_err = self.settle_direct_refusal_on(&retry_gen, &e);
                                 self.rollback_direct_write_after_error_on(
                                     &retry_gen,
                                     &fresh,
@@ -8555,7 +8735,7 @@ impl Switch {
                             return Ok(DirectWriteOutcome::Fallback);
                         }
                         Err(e) => {
-                            let settle_err = self.settle_direct_refusal_on(db, &e);
+                            let settle_err = self.settle_direct_refusal_on(&gen, &e);
                             self.rollback_direct_write_after_error_on(
                                 &gen,
                                 &prep,
@@ -9619,7 +9799,7 @@ impl Switch {
                 err,
                 rollback_whole_txn,
             } => {
-                let settle_err = self.settle_direct_refusal_on(&gen.db, &err);
+                let settle_err = self.settle_direct_refusal_on(gen, &err);
                 self.rollback_direct_write_after_error_on(
                     gen,
                     &prep,
