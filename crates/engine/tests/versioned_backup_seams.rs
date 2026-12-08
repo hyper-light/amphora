@@ -2552,3 +2552,286 @@ fn s1c_r2_6_fused_parallel_commit_never_stamps_zero_commit_sec() {
         }
     }
 }
+
+fn read_disk_file(disk: &dyn Disk, file: File) -> Vec<u8> {
+    let len = disk.len(file).unwrap();
+    let mut buf = vec![0u8; usize::try_from(len).unwrap()];
+    if len > 0 {
+        let n = disk.read_at(file, 0, &mut buf).unwrap();
+        buf.truncate(n);
+    }
+    buf
+}
+
+fn write_disk_file(disk: &dyn Disk, file: File, bytes: &[u8]) {
+    disk.truncate(file, 0).unwrap();
+    if !bytes.is_empty() {
+        disk.write_at(file, 0, bytes).unwrap();
+    }
+    disk.sync(file).unwrap();
+}
+
+fn active_journal_file(disk: &dyn Disk) -> File {
+    let mut best = (0u64, File::Journal);
+    for file in [File::Journal, File::JournalNext] {
+        let bytes = read_disk_file(disk, file);
+        if bytes.len() >= 32 {
+            let seq = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+            if seq >= best.0 {
+                best = (seq, file);
+            }
+        }
+    }
+    best.1
+}
+
+/// Regression (`R3 P2`, `R3 P4`, `AC-T1.12.4`, `check-your-boundaries`, `safe-to-rerun`):
+/// `durable::durable_checkpoint_state` (used by `redo::read_committed_records`) must fail closed
+/// with `Err(LimboError::Corrupt)` whenever `File::Data` exists (`header.is_some() || n > 0`) and
+/// no valid current checkpoint journal exists (Cases A, B, C), while still accepting an empty raw
+/// redo disk (Case D), and `Journal::read` must reject a checksum-sealed `JOURNAL_CAUSAL_TRAILER`
+/// whose `floor_sec == 0`.
+#[test]
+fn s1c_r3_1_corrupt_journal_and_zero_causal_trailer_fail_closed() {
+    use std::hash::Hasher;
+
+    const CAUSAL_TRAILER_MAGIC: u64 = 0x5343_524a_4f52_5041;
+
+    // Case D (sanity): empty raw redo disk (no File::Data, no journals) returns Ok([]).
+    let raw = Arc::new(Simulated::new(0, 1).unwrap());
+    assert!(redo::read_committed_records(&*raw, 0, None)
+        .unwrap()
+        .is_empty());
+
+    // Build a checkpointed disk with a 16-byte causal trailer (`causal_floor_sec = 5000`).
+    let sim_a = Arc::new(Simulated::new(0, 1).unwrap());
+    {
+        let db = VDatabase::open(sim_a.clone(), 128, 1, cmp).unwrap();
+        db.set_commit_sec_clock(Arc::new(|| 1036));
+        let mut d = Descender::new();
+        let lane = db.lane();
+        for key in [b"k1".as_slice(), b"k2"] {
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, key, b"base").unwrap();
+            db.commit(tx, &mut d, lane, true).unwrap();
+        }
+        assert_eq!(db.observe_causal_sec(5000), 5000);
+        assert_eq!(db.checkpoint().unwrap(), 2);
+        for key in [b"k3".as_slice(), b"k4"] {
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, key, b"post").unwrap();
+            db.commit(tx, &mut d, lane, true).unwrap();
+        }
+    }
+
+    // P4: Checksum-sealed crafted causal trailer with `floor_sec == 0` must fail closed.
+    {
+        let sim_zero = clone_sim_disk(&sim_a, 1);
+        let jf = active_journal_file(&*sim_zero);
+        let mut jb = read_disk_file(&*sim_zero, jf);
+        let n = jb.len();
+        assert!(n >= 24 + 16);
+        assert_eq!(
+            &jb[n - 16..n - 8],
+            &CAUSAL_TRAILER_MAGIC.to_le_bytes(),
+            "expected causal trailer magic at end of journal"
+        );
+        assert_eq!(&jb[n - 8..n], &5000u64.to_le_bytes());
+        jb[n - 8..n].copy_from_slice(&0u64.to_le_bytes());
+        let mut hash = twox_hash::XxHash3_64::with_seed(0);
+        hash.write(&jb[24..]);
+        jb[16..24].copy_from_slice(&hash.finish().to_le_bytes());
+        write_disk_file(&*sim_zero, jf, &jb);
+
+        assert!(
+            matches!(
+                VDatabase::open(clone_sim_disk(&sim_zero, 1), 128, 1, cmp),
+                Err(LimboError::Corrupt(_))
+            ),
+            "VDatabase::open must reject crafted floor_sec == 0 causal trailer"
+        );
+        assert!(
+            matches!(
+                redo::read_committed_records(&*sim_zero, 0, None),
+                Err(LimboError::Corrupt(_))
+            ),
+            "read_committed_records must reject crafted floor_sec == 0 causal trailer"
+        );
+    }
+
+    // Case A: 1-bit flip in active journal's causal trailer after checkpoint@2 truncated turn 0.
+    {
+        let sim_flip = clone_sim_disk(&sim_a, 1);
+        let jf = active_journal_file(&*sim_flip);
+        let mut jb = read_disk_file(&*sim_flip, jf);
+        let last = jb.len() - 1;
+        jb[last] ^= 0x01;
+        write_disk_file(&*sim_flip, jf, &jb);
+
+        assert!(matches!(
+            VDatabase::open(clone_sim_disk(&sim_flip, 1), 128, 1, cmp),
+            Err(LimboError::Corrupt(_))
+        ));
+        assert!(
+            matches!(
+                redo::read_committed_records(&*sim_flip, 0, None),
+                Err(LimboError::Corrupt(_))
+            ),
+            "Case A: corrupt causal trailer must fail closed in read_committed_records"
+        );
+    }
+
+    // Case B: Corrupt active journal when File::Data header already records `cut_pending = true`
+    // (ts=3) and unwiped post-cut redo `[4, 5, 6]` remains on disk.
+    {
+        struct FailOnNthSync {
+            inner: Arc<Simulated>,
+            fail_on: usize,
+            syncs: AtomicUsize,
+            failed: AtomicBool,
+        }
+        impl Disk for FailOnNthSync {
+            fn lanes(&self) -> usize {
+                self.inner.lanes()
+            }
+            fn read_at(
+                &self,
+                file: File,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> amphora_engine::Result<usize> {
+                self.inner.read_at(file, offset, buf)
+            }
+            fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+                self.inner.write_at(file, offset, data)
+            }
+            fn sync(&self, file: File) -> amphora_engine::Result<()> {
+                let n = self.syncs.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == self.fail_on {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(LimboError::InternalError(format!("power cut at sync #{n}")));
+                }
+                self.inner.sync(file)
+            }
+            fn len(&self, file: File) -> amphora_engine::Result<u64> {
+                self.inner.len(file)
+            }
+            fn truncate(&self, file: File, len: u64) -> amphora_engine::Result<()> {
+                self.inner.truncate(file, len)
+            }
+        }
+
+        let base_sim = Arc::new(Simulated::new(0, 2).unwrap());
+        {
+            let clock = Arc::new(AtomicU64::new(1036));
+            let db = VDatabase::open(base_sim.clone(), 128, 1, cmp).unwrap();
+            let c = Arc::clone(&clock);
+            db.set_commit_sec_clock(Arc::new(move || c.load(Ordering::Acquire)));
+            let _pin = db.pin_redo_floor(1);
+            let mut d = Descender::new();
+            let (l0, l1) = (db.lane(), db.lane());
+            for (key, sec, lane) in [(b"k1".as_slice(), 1036u64, l0), (b"k2", 1037, l1)] {
+                clock.store(sec, Ordering::Release);
+                let mut tx = db.begin().unwrap();
+                db.put(&mut d, &mut tx, 0, key, b"base").unwrap();
+                db.commit(tx, &mut d, lane, true).unwrap();
+            }
+            assert_eq!(db.checkpoint().unwrap(), 2);
+            for (key, sec, lane) in [
+                (b"k3".as_slice(), 1038u64, l0),
+                (b"k4", 1039, l1),
+                (b"k5", 1040, l0),
+                (b"k6", 1041, l1),
+            ] {
+                clock.store(sec, Ordering::Release);
+                let mut tx = db.begin().unwrap();
+                db.put(&mut d, &mut tx, 0, key, b"post").unwrap();
+                db.commit(tx, &mut d, lane, true).unwrap();
+            }
+        }
+        let mut tested_b = false;
+        for fail_at in 1..=10usize {
+            let s = clone_sim_disk(&base_sim, 2);
+            let fault = Arc::new(FailOnNthSync {
+                inner: Arc::clone(&s),
+                fail_on: fail_at,
+                syncs: AtomicUsize::new(0),
+                failed: AtomicBool::new(false),
+            });
+            let _ = VDatabase::open_recovering_through(
+                fault.clone(),
+                Room::Frames(128),
+                1,
+                cmp,
+                |_, _| Err(LimboError::Corrupt("unexpected".into())),
+                RecoveryCut::CommitSec(1038),
+                None,
+            );
+            if !fault.failed.load(Ordering::Acquire) {
+                break;
+            }
+            s.power_cut().unwrap();
+            let redo_nonempty = (0..2)
+                .flat_map(|l| (0..2).map(move |t| File::Redo { lane: l, turn: t }))
+                .any(|f| s.len(f).unwrap_or(0) > 0);
+            if !redo_nonempty {
+                continue;
+            }
+            if VDatabase::open(clone_sim_disk(&s, 2), 128, 1, cmp)
+                .unwrap()
+                .newest()
+                != 3
+            {
+                continue;
+            }
+            let jf = active_journal_file(&*s);
+            let mut jb = read_disk_file(&*s, jf);
+            jb[16] ^= 0xFF;
+            write_disk_file(&*s, jf, &jb);
+            if matches!(
+                VDatabase::open(clone_sim_disk(&s, 2), 128, 1, cmp),
+                Err(LimboError::Corrupt(_))
+            ) {
+                tested_b = true;
+                assert!(
+                    matches!(
+                        redo::read_committed_records(&*s, 3, None),
+                        Err(LimboError::Corrupt(_))
+                    ),
+                    "Case B (fail_at={fail_at}): corrupt journal with cut_pending header must \
+                     fail closed instead of leaking post-cut redo records"
+                );
+                break;
+            }
+        }
+        assert!(tested_b, "must isolate header-synced cut_pending state");
+    }
+
+    // Case C: Torn/corrupt File::Data page 0 (`n > 0`) with missing journals.
+    {
+        let sim_c = Arc::new(Simulated::new(0, 1).unwrap());
+        {
+            let db = VDatabase::open(sim_c.clone(), 128, 1, cmp).unwrap();
+            let mut d = Descender::new();
+            let lane = db.lane();
+            let mut tx = db.begin().unwrap();
+            db.put(&mut d, &mut tx, 0, b"k1", b"v1").unwrap();
+            db.commit(tx, &mut d, lane, true).unwrap();
+        }
+        write_disk_file(&*sim_c, File::Data, &[0xDE; 4096]);
+        write_disk_file(&*sim_c, File::Journal, &[]);
+        write_disk_file(&*sim_c, File::JournalNext, &[]);
+
+        assert!(matches!(
+            VDatabase::open(clone_sim_disk(&sim_c, 1), 128, 1, cmp),
+            Err(LimboError::Corrupt(_))
+        ));
+        assert!(
+            matches!(
+                redo::read_committed_records(&*sim_c, 0, None),
+                Err(LimboError::Corrupt(_))
+            ),
+            "Case C: torn File::Data page 0 must fail closed in read_committed_records"
+        );
+    }
+}

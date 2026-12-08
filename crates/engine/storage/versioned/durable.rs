@@ -300,6 +300,11 @@ pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpo
         }
     }
     let Some(journal) = newest else {
+        if header.is_some() || n > 0 {
+            return Err(corrupt(
+                "no complete checkpoint journal at or after the data file's header",
+            ));
+        }
         return Ok(DurableCheckpointState {
             checkpoint_ts: 0,
             cut_pending: false,
@@ -581,6 +586,11 @@ impl Journal {
             let Some(floor_sec) = take_u64(&trailer, &mut t_at) else {
                 return Ok(None);
             };
+            if floor_sec == 0 {
+                return Err(corrupt(
+                    "sealed checkpoint journal causal trailer floor_sec is zero",
+                ));
+            }
             (rest.saturating_sub(JOURNAL_CAUSAL_TRAILER_LEN), floor_sec)
         } else {
             return Ok(None);
@@ -2072,7 +2082,11 @@ impl HeaderHistory {
                     if !older.pinned_for_commit && older.entries.is_empty() {
                         older.entries = VecDeque::new();
                     } else {
-                        older.entries.shrink_to_fit();
+                        let min_cap = older
+                            .entries
+                            .len()
+                            .saturating_add(usize::from(older.pinned_for_commit));
+                        older.entries.shrink_to(min_cap);
                     }
                     let shrunk = Self::capacity_bytes(older.entries.capacity()).unwrap_or(0);
                     if now_charged > shrunk {
@@ -2324,7 +2338,8 @@ impl RaftIndexHistory {
                     if inner.pinned_for_commit == 0 && inner.older.is_empty() {
                         inner.older = VecDeque::new();
                     } else {
-                        inner.older.shrink_to_fit();
+                        let min_cap = inner.older.len().saturating_add(inner.pinned_for_commit);
+                        inner.older.shrink_to(min_cap);
                     }
                     let shrunk = Self::capacity_bytes(inner.older.capacity()).unwrap_or(0);
                     if now_charged > shrunk {

@@ -3889,8 +3889,9 @@ impl Redo {
     }
 
     /// Evaluates the exact parallel `commit_sec` action under caller-held `publish_gate.read()`,
-    /// guaranteeing `FusedParallelCommit` never stamps `Some(0)` even under concurrent
-    /// `enable_commit_sec_clock` / `set_commit_sec_clock` / `observe_causal_sec` transitions.
+    /// guaranteeing `FusedParallelCommit` never stamps `Some(0)` or a stale `epoch_sec` behind
+    /// the wall clock even under concurrent `enable_commit_sec_clock` / `set_commit_sec_clock` /
+    /// `observe_causal_sec` transitions.
     #[inline]
     pub(crate) fn parallel_commit_sec_locked(&self) -> ParallelCommitSec {
         if !self.commit_sec_enabled.load(Ordering::Acquire) {
@@ -3900,7 +3901,7 @@ impl Redo {
             return ParallelCommitSec::NeedExclusive;
         }
         let epoch_sec = self.parallel_epoch_sec.load(Ordering::Acquire);
-        if epoch_sec == 0 {
+        if epoch_sec == 0 || system_unix_sec() > epoch_sec {
             ParallelCommitSec::NeedExclusive
         } else {
             ParallelCommitSec::Stamp(epoch_sec)
