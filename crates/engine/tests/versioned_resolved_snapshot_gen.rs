@@ -2930,3 +2930,288 @@ fn r4_install_analyze_stats_guards_shared_schema_across_generations() {
         "fresh gen-1 connection must still plan as SEARCH (gen-0 reparse must not leak analyze_stats into gen-1 shared schema)"
     );
 }
+
+#[test]
+fn s1b_perf_cross_generation_hoisted_guard_preserves_victim_slot_and_advances_old_watermark() {
+    use amphora_engine::storage::versioned::blink::Descender;
+    use amphora_engine::storage::versioned::switch::{CursorIntent, Opening, Switch};
+    use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Part 1: Deterministic single-threaded `cursor_with_access_lazy` refresh inside `make_index`
+    // (`REV-S1B-PERF-GEMINI` P1 / `repro_cross_gen_slot`).
+    {
+        let (db, conn) =
+            open_versioned_sqlite(&dir.path().join("cross_gen_lazy_slot.db"), None, None);
+        conn.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO kv VALUES (1, 'v0')").unwrap();
+        let root_page = query_i64(
+            &conn,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'kv'",
+        );
+
+        let storage = conn.versioned_storage().unwrap();
+        let gen0 = storage.current_generation();
+        let mut snap_bytes = Vec::new();
+        storage.write_snapshot(&mut snap_bytes).unwrap();
+
+        conn.execute("INSERT INTO kv VALUES (2, 'v1')").unwrap();
+        let gen0_before_ts = gen0.db.durable_published();
+        assert!(gen0_before_ts > 0);
+
+        let sw_a = Arc::new(Switch::new(Arc::clone(&storage)));
+        assert_eq!(sw_a.db_gen(), 0);
+        let pager = conn.get_pager();
+
+        let victim_switches: RefCell<Vec<(Arc<Switch>, u64)>> = RefCell::new(Vec::new());
+        let mut gen1_holder = None;
+        let mut gen1_published_after = 0u64;
+
+        let sw_a_ref = Arc::clone(&sw_a);
+        let storage_ref = Arc::clone(&storage);
+        let db_ref = Arc::clone(&db);
+        let cursor = sw_a
+            .cursor_with_access_lazy(
+                root_page,
+                Some(|| {
+                    let (new_gen_id, _) = storage_ref
+                        .install_snapshot(&snap_bytes[..], None, None)
+                        .unwrap();
+                    assert_eq!(new_gen_id, 1);
+                    assert!(sw_a_ref.refresh_if_needed());
+                    assert_eq!(sw_a_ref.db_gen(), 1);
+
+                    let gen1 = storage_ref.current_generation();
+                    assert_eq!(gen1.gen_id, 1);
+                    gen1_holder = Some(Arc::clone(&gen1));
+
+                    let conn_gen1 = db_ref
+                        .connect(ConnectOpts::new().with_versioned_storage())
+                        .unwrap();
+                    // Pin 4 live victim readers on `gen1` at strictly increasing durable
+                    // timestamps so wiping ANY single victim slot is observable via low_watermark.
+                    let mut victims = Vec::new();
+                    for idx in 0..4i64 {
+                        let sw_v = Arc::new(Switch::new(Arc::clone(&storage_ref)));
+                        assert_eq!(sw_v.db_gen(), 1);
+                        let _victim_cursor = sw_v
+                            .cursor_with_access(
+                                root_page,
+                                None,
+                                pager.clone(),
+                                CursorIntent::ReadOnly,
+                                Opening::Autocommit,
+                            )
+                            .unwrap();
+                        let snap_ts = gen1.db.durable_published();
+                        victims.push((sw_v, snap_ts));
+                        conn_gen1
+                            .execute(format!(
+                                "INSERT INTO kv VALUES ({}, 'gen1_{idx}')",
+                                100 + idx
+                            ))
+                            .unwrap();
+                    }
+                    gen1_published_after = gen1.db.v.clock.published();
+                    assert!(gen1_published_after > victims[3].1);
+                    assert_eq!(gen1.db.v.clock.low_watermark(), victims[0].1);
+                    *victim_switches.borrow_mut() = victims;
+
+                    Ok(None)
+                }),
+                pager.clone(),
+                CursorIntent::ReadOnly,
+                Opening::Autocommit,
+            )
+            .unwrap();
+
+        let gen1 = gen1_holder.unwrap();
+        let first_victim_ts = victim_switches.borrow()[0].1;
+        assert_eq!(gen1.db.v.clock.low_watermark(), first_victim_ts);
+
+        drop(cursor);
+        sw_a.finish(false).unwrap();
+
+        // Release victims one by one: each victim's own timestamp must remain the exact
+        // low_watermark until that specific victim finishes (proves zero wiped slots on gen1).
+        for (idx, (sw_v, snap_ts)) in victim_switches.borrow_mut().drain(..).enumerate() {
+            assert_eq!(
+                gen1.db.v.clock.low_watermark(),
+                snap_ts,
+                "victim #{idx} slot on gen1 must stay pinned across sw_a.finish(false)"
+            );
+            sw_v.finish(false).unwrap();
+        }
+        assert!(
+            gen1.db.v.clock.low_watermark() >= gen1_published_after,
+            "gen1 low_watermark must advance once all victims finish"
+        );
+
+        drop(sw_a);
+        let mut d = Descender::new();
+        let mut txn0 = gen0.db.begin().unwrap();
+        gen0.db
+            .put(&mut d, &mut txn0, 1, &999_i64.to_be_bytes(), b"leak_probe")
+            .unwrap();
+        let gen0_after_ts = gen0.db.commit(txn0, &mut d, gen0.db.lane(), true).unwrap();
+        assert!(
+            gen0.db.v.clock.low_watermark() >= gen0_after_ts,
+            "gen0 low_watermark must advance cleanly after sw_a finishes and drops (got {}, expected >= {})",
+            gen0.db.v.clock.low_watermark(),
+            gen0_after_ts
+        );
+    }
+
+    // Part 2: Concurrent `Switch` refresh race across hoisted `&Generation` paths
+    // (`cursor_with_access_lazy`, `effective_header_pinned`, `set_header_delta`, `make_tree`,
+    // `drop_tree`, `clear`, `end_statement`, `finish`).
+    {
+        let (db, conn) =
+            open_versioned_sqlite(&dir.path().join("cross_gen_concurrent_race.db"), None, None);
+        conn.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("CREATE TABLE scratch (k INTEGER PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO kv VALUES (1, 'v0')").unwrap();
+        let kv_root = query_i64(
+            &conn,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'kv'",
+        );
+        let scratch_root = query_i64(
+            &conn,
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'scratch'",
+        );
+
+        let storage = conn.versioned_storage().unwrap();
+        let mut snap_bytes = Vec::new();
+        storage.write_snapshot(&mut snap_bytes).unwrap();
+        let pager = conn.get_pager();
+
+        let sw = Arc::new(Switch::new(Arc::clone(&storage)));
+        let mut prev_gen = storage.current_generation();
+
+        for round in 1..=12u64 {
+            let (new_gen_id, _) = storage
+                .install_snapshot(&snap_bytes[..], None, None)
+                .unwrap();
+            assert_eq!(new_gen_id, round);
+            let cur_gen = storage.current_generation();
+            assert_eq!(cur_gen.gen_id, round);
+
+            // Pin a live victim reader on the newly installed generation before the race starts.
+            let sw_victim = Arc::new(Switch::new(Arc::clone(&storage)));
+            assert_eq!(sw_victim.db_gen(), round);
+            let victim_cursor = sw_victim
+                .cursor_with_access(
+                    kv_root,
+                    None,
+                    pager.clone(),
+                    CursorIntent::ReadOnly,
+                    Opening::Autocommit,
+                )
+                .unwrap();
+            let victim_snap_ts = cur_gen.db.durable_published();
+
+            let writer_conn = db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            writer_conn
+                .execute(format!(
+                    "INSERT INTO kv VALUES ({}, 'r{round}')",
+                    1000 + round
+                ))
+                .unwrap();
+            let cur_published_after = cur_gen.db.v.clock.published();
+            assert!(cur_published_after > victim_snap_ts);
+            assert_eq!(cur_gen.db.v.clock.low_watermark(), victim_snap_ts);
+
+            // Race concurrent `sw.refresh_if_needed()` against hoisted `&Generation` operations.
+            let barrier = Arc::new(Barrier::new(2));
+            let stop = Arc::new(AtomicBool::new(false));
+            let sw_ref = Arc::clone(&sw);
+            let barrier_ref = Arc::clone(&barrier);
+            let stop_ref = Arc::clone(&stop);
+            let refresher = std::thread::spawn(move || {
+                barrier_ref.wait();
+                while !stop_ref.load(Ordering::Acquire) {
+                    let _ = sw_ref.refresh_if_needed();
+                    std::hint::spin_loop();
+                }
+            });
+
+            barrier.wait();
+            for iter in 0..16u32 {
+                let c = sw
+                    .cursor_with_access_lazy(
+                        kv_root,
+                        Some(|| Ok(None)),
+                        pager.clone(),
+                        CursorIntent::ReadOnly,
+                        Opening::Autocommit,
+                    )
+                    .unwrap();
+                drop(c);
+                sw.finish(false).unwrap();
+
+                let _hdr = sw.effective_header_pinned().unwrap();
+                sw.finish(false).unwrap();
+
+                sw.set_header_delta(HeaderDelta::user_version(iter as i32))
+                    .unwrap();
+                sw.begin_statement().unwrap();
+                let tmp_tree = sw.make_tree(true).unwrap();
+                sw.drop_tree(tmp_tree).unwrap();
+                sw.end_statement(true).unwrap();
+                sw.finish(true).unwrap();
+
+                let _cleared = sw.clear(scratch_root, pager.clone()).unwrap();
+                sw.finish(true).unwrap();
+            }
+            stop.store(true, Ordering::Release);
+            refresher.join().unwrap();
+            let _ = sw.refresh_if_needed();
+            assert_eq!(sw.db_gen(), round);
+
+            // Victim's live snapshot on `cur_gen` must NEVER be wiped.
+            assert_eq!(
+                cur_gen.db.v.clock.low_watermark(),
+                victim_snap_ts,
+                "round {round}: concurrent refresh race must not wipe cur_gen victim snapshot slot"
+            );
+
+            // Previous generation must have ZERO leaked snapshot slots.
+            let mut d = Descender::new();
+            let mut prev_txn = prev_gen.db.begin().unwrap();
+            prev_gen
+                .db
+                .put(
+                    &mut d,
+                    &mut prev_txn,
+                    1,
+                    &(50_000 + round as i64).to_be_bytes(),
+                    b"prev_probe",
+                )
+                .unwrap();
+            let prev_after_ts = prev_gen
+                .db
+                .commit(prev_txn, &mut d, prev_gen.db.lane(), true)
+                .unwrap();
+            assert!(
+                prev_gen.db.v.clock.low_watermark() >= prev_after_ts,
+                "round {round}: previous gen low_watermark stuck at {} (< {}) due to leaked slot",
+                prev_gen.db.v.clock.low_watermark(),
+                prev_after_ts
+            );
+
+            drop(victim_cursor);
+            sw_victim.finish(false).unwrap();
+            assert!(cur_gen.db.v.clock.low_watermark() >= cur_published_after);
+            prev_gen = cur_gen;
+        }
+    }
+}
