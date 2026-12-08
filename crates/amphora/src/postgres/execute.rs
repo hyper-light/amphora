@@ -4,8 +4,10 @@
 //! CommandComplete, under 19's transaction rules. The extended protocol's messages (unit 10) are
 //! [`super::portal`]'s.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 use std::num::NonZero;
 use std::rc::{Rc, Weak as RcWeak};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
@@ -504,12 +506,10 @@ impl Catalog {
             return Vec::new();
         };
         // The key's index and its one column (amphora_pg_analysis's `utility`).
+        let pkey = engine_index_name(&format!("{table}_pkey"));
         let found = self.first(
             "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
-            &[
-                Value::build_text(format!("{table}_pkey")),
-                Value::build_text(table),
-            ],
+            &[Value::build_text(pkey), Value::build_text(table)],
         );
         let Some(sql) = found.as_ref().and_then(|row| text_of(row.first())) else {
             return Vec::new();
@@ -530,7 +530,10 @@ impl Catalog {
         };
         self.first(
             "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1 AND tbl_name = ?2",
-            &[Value::build_text(name.to_owned()), Value::build_text(table)],
+            &[
+                Value::build_text(engine_index_name(name)),
+                Value::build_text(table),
+            ],
         )
         .is_some()
     }
@@ -541,7 +544,7 @@ impl Catalog {
         }
         self.first(
             "SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1",
-            &[Value::build_text(name.to_owned())],
+            &[Value::build_text(engine_index_name(name))],
         )
         .is_some()
     }
@@ -1939,7 +1942,8 @@ impl Executor {
         }
         if ran.is_ok() {
             for sql in &utility.sql {
-                ran = self.change_schema(sql);
+                let sql = rewrite_create_index_sql(sql);
+                ran = self.change_schema(&sql);
                 if ran.is_err() {
                     break;
                 }
@@ -4827,6 +4831,75 @@ fn unquoted(text: &str) -> Option<String> {
         .map(|name| name.replace("\"\"", "\""))
 }
 
+/// Prefix for case-preserving SQLite index storage names. SQLite folds index names ASCII
+/// case-insensitively (`normalize_ident`), so encoding PG index names that contain ASCII
+/// uppercase bytes or already start with this prefix into lowercase hex keeps quoted mixed-case
+/// PG index identifiers (e.g. `"Tag"` vs `tag` vs `"TAG"`) disjoint in `sqlite_schema` and engine
+/// `Schema::indexes` while leaving plain lowercase index names unchanged.
+const PG_CASE_INDEX_PREFIX: &str = "__pg_ci_";
+
+fn engine_index_name(pg_name: &str) -> String {
+    if !pg_name.bytes().any(|b| b.is_ascii_uppercase())
+        && !pg_name.starts_with(PG_CASE_INDEX_PREFIX)
+    {
+        return pg_name.to_owned();
+    }
+    let mut out = String::with_capacity(
+        PG_CASE_INDEX_PREFIX
+            .len()
+            .saturating_add(pg_name.len().saturating_mul(2)),
+    );
+    out.push_str(PG_CASE_INDEX_PREFIX);
+    for byte in pg_name.bytes() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn parse_leading_quoted_ident(text: &str) -> Option<(String, &str)> {
+    let inner = text.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = inner.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch == '"' {
+            if let Some(&(_, '"')) = chars.peek() {
+                let _ = chars.next();
+                name.push('"');
+                continue;
+            }
+            let rest = match chars.peek() {
+                Some(&(next_idx, _)) => inner.get(next_idx..)?,
+                None => "",
+            };
+            return Some((name, rest));
+        }
+        name.push(ch);
+    }
+    None
+}
+
+fn rewrite_create_index_sql(sql: &str) -> Cow<'_, str> {
+    const PREFIXES: [&str; 4] = [
+        "CREATE UNIQUE INDEX IF NOT EXISTS ",
+        "CREATE UNIQUE INDEX ",
+        "CREATE INDEX IF NOT EXISTS ",
+        "CREATE INDEX ",
+    ];
+    for prefix in PREFIXES {
+        if let Some(after_prefix) = sql.strip_prefix(prefix)
+            && let Some((pg_name, rest)) = parse_leading_quoted_ident(after_prefix)
+            && rest.starts_with(" ON ")
+        {
+            let storage_name = engine_index_name(&pg_name);
+            if storage_name == pg_name {
+                return Cow::Borrowed(sql);
+            }
+            return Cow::Owned(format!("{prefix}\"{storage_name}\"{rest}"));
+        }
+    }
+    Cow::Borrowed(sql)
+}
+
 fn map_utility_error(error: PgError, keyed_index: Option<&str>) -> PgError {
     match keyed_index {
         Some(index) if error.code == SqlState::new("23505") => PgError::error(
@@ -6225,5 +6298,168 @@ mod tests {
             w.last_dependency_ts()
         );
         holder.simple_query("ROLLBACK", &mut out).unwrap();
+    }
+
+    /// W4-B4a2-R7 (`T-PG.9.3`): PG 19 `case_index` quoted-index case sensitivity across tables,
+    /// same-table unique enforcement, unquoted lowercase folding, exact-case collision, and reopen.
+    #[test]
+    fn t_pg_9_3_w4_b4a2_r7_quoted_index_case_sensitivity() {
+        use super::super::session::Statements;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case_index.db");
+        let run = |exec: &mut Executor, sql: &str| -> (Vec<String>, Vec<String>) {
+            let mut out = Vec::new();
+            exec.simple_query(sql, &mut out).unwrap();
+            let codes = sqlstates(&out);
+            let mut rows = Vec::new();
+            let mut i = 0usize;
+            while i + 5 <= out.len() {
+                let kind = out[i];
+                let len = usize::try_from(i32::from_be_bytes([
+                    out[i + 1],
+                    out[i + 2],
+                    out[i + 3],
+                    out[i + 4],
+                ]))
+                .unwrap();
+                let body = &out[i + 5..i + 1 + len];
+                if kind == b'D' {
+                    let count = i16::from_be_bytes([body[0], body[1]]);
+                    let mut pos = 2usize;
+                    let mut cols = Vec::new();
+                    for _ in 0..count {
+                        let flen = i32::from_be_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]);
+                        pos += 4;
+                        if flen < 0 {
+                            cols.push("NULL".to_owned());
+                        } else {
+                            let flen = usize::try_from(flen).unwrap();
+                            cols.push(String::from_utf8_lossy(&body[pos..pos + flen]).into_owned());
+                            pos += flen;
+                        }
+                    }
+                    rows.push(cols.join(","));
+                }
+                i += 1 + len;
+            }
+            (codes, rows)
+        };
+        {
+            let db = Database::open(
+                path.to_str().unwrap(),
+                amphora_engine::storage::versioned::memory::machine(),
+            )
+            .unwrap();
+            let conn = db.connect().unwrap();
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            let mut exec = Executor::new(conn, "ada", zone, Box::new(system_clock));
+
+            // 1. PG 19 `case_index` (cross-table quoted "Tag" vs unquoted IF NOT EXISTS tag).
+            for sql in [
+                "CREATE TABLE first_items(a int)",
+                "CREATE TABLE second_items(b int)",
+                "CREATE INDEX \"Tag\" ON first_items(a)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS tag ON second_items(b)",
+            ] {
+                assert_eq!(run(&mut exec, sql).0, Vec::<String>::new(), "{sql}");
+            }
+            assert_eq!(
+                run(&mut exec, "INSERT INTO second_items VALUES(7),(7)").0,
+                vec!["23505".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "SELECT b FROM second_items ORDER BY b"),
+                (Vec::<String>::new(), Vec::<String>::new())
+            );
+
+            // 2. Same-table quoted "MixedCaseIdx" vs unquoted mixedcaseidx / MIXEDCASEIDX vs "MIXEDCASEIDX".
+            assert_eq!(
+                run(&mut exec, "CREATE TABLE codes(a int, b int)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"MixedCaseIdx\" ON codes(a)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"MixedCaseIdx\" ON codes(b)").0,
+                vec!["42P07".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE UNIQUE INDEX mixedcaseidx ON codes(b)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX MIXEDCASEIDX ON codes(a)").0,
+                vec!["42P07".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"MIXEDCASEIDX\" ON codes(a)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "INSERT INTO codes VALUES(1, 7), (2, 7)").0,
+                vec!["23505".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "SELECT a, b FROM codes ORDER BY a"),
+                (Vec::<String>::new(), Vec::<String>::new())
+            );
+
+            // 3. Embedded double-quote and internal prefix string remain collision-free.
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"A\"\"b\" ON codes(a)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"a\"\"b\" ON codes(a)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"A\"\"b\" ON codes(a)").0,
+                vec!["42P07".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"__pg_ci_546167\" ON codes(a)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"__pg_ci_546167\" ON codes(a)").0,
+                vec!["42P07".to_owned()]
+            );
+        }
+
+        // 4. Reopen persistence: exact case collisions and distinctness survive restart.
+        {
+            let db = Database::open(
+                path.to_str().unwrap(),
+                amphora_engine::storage::versioned::memory::machine(),
+            )
+            .unwrap();
+            let conn = db.connect().unwrap();
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            let mut exec = Executor::new(conn, "ada", zone, Box::new(system_clock));
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"Tag\" ON second_items(b)").0,
+                vec!["42P07".to_owned()]
+            );
+            assert_eq!(
+                run(&mut exec, "CREATE INDEX \"TAG\" ON second_items(b)").0,
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                run(
+                    &mut exec,
+                    "CREATE INDEX \"MixedCaseIdx\" ON second_items(b)"
+                )
+                .0,
+                vec!["42P07".to_owned()]
+            );
+        }
     }
 }
