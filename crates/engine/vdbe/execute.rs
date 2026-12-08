@@ -25317,7 +25317,7 @@ pub fn op_morsel_aggregate(
                 let scanned = connection
                     .morsel_body_rows()
                     .saturating_sub(body_rows_before);
-                switch.storage().copies.rows_measured_elapsed(
+                switch.pinned_generation().copies.rows_measured_elapsed(
                     timed,
                     scanned,
                     started.elapsed().as_nanos(),

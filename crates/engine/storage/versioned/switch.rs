@@ -167,13 +167,51 @@ pub struct AppliedReadPoint {
     pub gen_id: u64,
 }
 
+/// Shared lock-free generation + mutation epoch linking [`Storage`] to [`crate::skipping::SkipRegistry`],
+/// so snapshot swaps (`install_snapshot`) and replicated batches (`apply_resolved`) invalidate
+/// stale table summaries immediately without taking locks.
+#[derive(Debug, Default)]
+pub(crate) struct VersionedSkipEpoch {
+    gen_id: AtomicU64,
+    epoch: AtomicU64,
+}
+
+impl VersionedSkipEpoch {
+    pub(crate) fn new(initial_gen: u64) -> Self {
+        Self {
+            gen_id: AtomicU64::new(initial_gen),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_generation_swap(&self, next_gen_id: u64) {
+        self.gen_id.store(next_gen_id, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn on_external_mutation(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let gen_id = self.gen_id.load(Ordering::Acquire);
+        (gen_id, epoch)
+    }
+}
+
 /// Immutable published storage generation (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
 ///
 /// Deferred directory unlink (`RetiredGenCleanup`) lives on [`VDatabase`] itself (as its final
 /// field) so `gen-<old>/` is unlinked strictly AFTER every OS file handle in `db` closes—even if a
 /// cached `Statement`'s recycled `VersionedCursor` outlives this `Arc<Generation>`.
+/// `copies` is declared before `db` so per-generation column copies drop their feeds before `db`.
 pub struct Generation {
     pub gen_id: u64,
+    pub(crate) copies: super::columns_sql::Copies,
     pub db: Arc<VDatabase>,
     orders: RwLock<FxHashMap<u64, Arc<OrderSlot>>>,
     header_cache: AtomicU64,
@@ -191,10 +229,15 @@ impl Generation {
         db: Arc<VDatabase>,
         orders: FxHashMap<u64, Arc<OrderSlot>>,
         applied_point: Option<AppliedReadPoint>,
+        source: Arc<dyn Source>,
+        rebuy: super::columns_sql::Rebuy,
     ) -> Self {
         let initial_cookie = db.schema_cookie();
+        let copies = super::columns_sql::Copies::new(source);
+        copies.set_rebuy(rebuy);
         Self {
             gen_id,
+            copies,
             db,
             orders: RwLock::new(orders),
             header_cache: AtomicU64::new(u64::from(initial_cookie)),
@@ -295,6 +338,8 @@ fn resolve_active_generation_disk(
             if entry == "CURRENT.tmp"
                 || entry == "data"
                 || entry == "journal"
+                || entry == "journal-next"
+                || entry == "spill"
                 || entry.starts_with("redo")
             {
                 let _ = root_disk.remove_file(&entry);
@@ -358,8 +403,10 @@ pub struct Storage {
     /// Serializes cold [`Storage::install_snapshot`] publications (never touched on hot paths).
     install_lock: Mutex<()>,
     source: Arc<dyn Source>,
-    /// The SQL tables' column copies (G11 step 5, CS.5; [`super::columns_sql`]).
-    pub(crate) copies: super::columns_sql::Copies,
+    /// Column-copy rebuy policy propagated onto every newly installed [`Generation`].
+    copy_rebuy: Mutex<super::columns_sql::Rebuy>,
+    /// Shared lock-free skipping invalidation epoch linked into `Database::skipping`.
+    skipping_epoch: Arc<VersionedSkipEpoch>,
     /// Packed `(gen << 32) | schema_cookie` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md §1.2`):
     /// odd `gen` marks an in-flight schema header commit (`SchemaHeaderWriteGuard`), even `gen`
     /// publishes the current committed `schema_cookie` lock-free in a single `Acquire` load.
@@ -534,17 +581,24 @@ pub fn open_with_disk(
     let (gen_id, active_disk) = resolve_active_generation_disk(&root_disk, effective_lanes)?;
     let (db, recovered) = open_generation_db(active_disk, &source)?;
     let initial_cookie = db.schema_cookie();
-    let initial_gen = Arc::new(Generation::new(gen_id, db, recovered, None));
+    let initial_rebuy = super::columns_sql::Rebuy::asked();
+    let initial_gen = Arc::new(Generation::new(
+        gen_id,
+        db,
+        recovered,
+        None,
+        Arc::clone(&source),
+        initial_rebuy,
+    ));
     Ok(Arc::new(Storage {
         root_disk,
         lanes: effective_lanes,
         storage_gen: AtomicU64::new(gen_id),
         current_gen: arc_swap::ArcSwap::new(initial_gen),
         install_lock: Mutex::new(()),
-        source: Arc::clone(&source),
-        // The copies' queues, decoded blocks and blocks take from the same source as they grow,
-        // as the pages and row versions do: no share is set aside for them.
-        copies: super::columns_sql::Copies::new(source),
+        source,
+        copy_rebuy: Mutex::new(initial_rebuy),
+        skipping_epoch: Arc::new(VersionedSkipEpoch::new(gen_id)),
         schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
         header_writes: RwLock::new(()),
         #[cfg(test)]
@@ -686,37 +740,44 @@ impl Storage {
         }
     }
 
+    /// Shared lock-free generation/mutation epoch handle wired into `Database::skipping`.
+    #[inline]
+    pub(crate) fn skipping_epoch_handle(&self) -> Arc<VersionedSkipEpoch> {
+        Arc::clone(&self.skipping_epoch)
+    }
+
     /// What the SQL tables' column copies have counted (G11 step 5): copies kept, statements
     /// they answered, statements sent to the rows, rebuilds.
     pub fn copy_counts(&self) -> super::columns_sql::CopyCounts {
-        self.copies.counts()
+        self.current_gen.load().copies.counts()
     }
 
     /// The last SQL table's column copy let go for its memory, and why (G11 step 5).
     pub fn copy_dropped(&self) -> Option<super::columns_sql::Dropped> {
-        self.copies.last_dropped()
+        self.current_gen.load().copies.last_dropped()
     }
 
     /// Sets how a copy the memory source refused is bought again, as `AMPHORA_COLUMN_REBUY` does
     /// at open (lane colcopy-5, AC-CB.4.2).
     pub fn set_copy_rebuy(&self, rebuy: super::columns_sql::Rebuy) {
-        self.copies.set_rebuy(rebuy);
+        *self.copy_rebuy.lock() = rebuy;
+        self.current_gen.load().copies.set_rebuy(rebuy);
     }
 
     /// What the copies asked their memory source for (lane colcopy-5, AC-CB.4.2).
     pub fn copy_meter(&self) -> super::columns_sql::Meter {
-        self.copies.meter()
+        self.current_gen.load().copies.meter()
     }
 
     /// The copies' resident bytes and the bytes granted them (lane colcopy-5, AC-CB.4.2).
     pub fn copy_held(&self) -> (u64, u64) {
-        self.copies.held()
+        self.current_gen.load().copies.held()
     }
 
     /// The copies let go and waiting for room, what each waits for and how long it has waited
     /// (lane colcopy-7, AC-CB.3.2), for the bench's records.
     pub fn copy_waiting(&self) -> Vec<super::columns_sql::Wait> {
-        self.copies.waiting()
+        self.current_gen.load().copies.waiting()
     }
 
     /// Current published storage generation ID (`0` before the first [`Self::install_snapshot`]).
@@ -790,12 +851,6 @@ impl Storage {
     #[inline]
     pub fn escrow_direct_hits(&self) -> u64 {
         self.escrow_hits.load(Ordering::Relaxed)
-    }
-
-    /// Whether `tree` currently has any active or quiesced escrow columns requiring read overlays.
-    #[inline]
-    pub(crate) fn tree_has_escrow(&self, tree: u64) -> bool {
-        self.current_gen.load().db.v.tree_has_escrow(tree)
     }
 
     fn note_escrow_registered_at(&self, registered_at: Ts) {
@@ -1193,14 +1248,21 @@ impl Storage {
             drop(new_db);
             return Err(err);
         }
+        let rebuy = *self.copy_rebuy.lock();
         let new_gen = Arc::new(Generation::new(
             next_gen_id,
             new_db,
             recovered_orders,
             applied_point,
+            Arc::clone(&self.source),
+            rebuy,
         ));
         let old_gen = self.current_gen.swap(new_gen);
+        // Re-apply rebuy in case `set_copy_rebuy` raced between creating and publishing `new_gen`.
+        let latest_rebuy = *self.copy_rebuy.lock();
+        self.current_gen.load().copies.set_rebuy(latest_rebuy);
         self.storage_gen.store(next_gen_id, Ordering::Release);
+        self.skipping_epoch.on_generation_swap(next_gen_id);
         self.invalidate_schema_cookie();
         self.escrow_registered_at.store(0, Ordering::Release);
         self.escrow_capacity.store(0, Ordering::Release);
@@ -1208,12 +1270,6 @@ impl Storage {
             let mut pending = self.pending_escrow.lock();
             pending.clear();
             self.pending_escrow_flag.store(false, Ordering::Release);
-        }
-        let old_slots = old_gen.db.v.root_slots();
-        for tree in 1..old_slots {
-            if let Ok(tree_id) = u64::try_from(tree) {
-                self.copies.forget(&old_gen.db, tree_id);
-            }
         }
         if old_gen.gen_id > 0 {
             old_gen.db.arm_retire_unlink(
@@ -1276,7 +1332,10 @@ impl Storage {
             self.prune_retired_escrow(&outcome.dropped_trees);
         }
         for &tree in &outcome.affected_trees {
-            self.copies.forget(&gen.db, tree);
+            gen.copies.forget(&gen.db, tree);
+        }
+        if !outcome.affected_trees.is_empty() {
+            self.skipping_epoch.on_external_mutation();
         }
         if outcome.schema_or_header_changed {
             self.sync_schema_cookie_from_db();
@@ -1293,7 +1352,7 @@ impl Storage {
             pool_pages: pool.pages,
             versions: gen.db.v.budget_held(),
             versioned_rows: u64::try_from(gen.db.v.versioned_rows()).unwrap_or(u64::MAX),
-            copies: self.copies.held().0,
+            copies: gen.copies.held().0,
         }
     }
 
@@ -2361,6 +2420,18 @@ impl Switch {
     #[must_use]
     pub fn db_gen(&self) -> u64 {
         self.db_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns a cloned strong handle to this connection's currently pinned [`Generation`].
+    #[inline]
+    pub(crate) fn pinned_generation(&self) -> Arc<Generation> {
+        self.gen.load_full()
+    }
+
+    /// Whether `tree` has active or quiesced escrow entries on this connection's pinned generation.
+    #[inline]
+    pub(crate) fn tree_has_escrow(&self, tree: u64) -> bool {
+        self.db().v.tree_has_escrow(tree)
     }
 
     /// Refreshes this connection's cached [`Generation`] when [`Storage::storage_gen`] has
@@ -3492,6 +3563,13 @@ impl Switch {
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
         self.refresh_if_needed();
+        let gen = self.gen.load_full();
+        self.reading_on(&gen, autocommit)
+    }
+
+    /// Like [`Self::reading`], pinning any new autocommit snapshot strictly on the caller's
+    /// already-loaded [`Generation`] `gen` without refreshing mid-operation.
+    pub(crate) fn reading_on(&self, gen: &Arc<Generation>, autocommit: bool) -> Result<Reading> {
         let (open, pinned_snap, is_ssi) = {
             let state = self.state.lock();
             let pinned_snap = match state.tx {
@@ -3510,7 +3588,7 @@ impl Switch {
         };
         if let Some(snap) = pinned_snap {
             return Ok(Reading::Own(OwnSnapshot {
-                gen: self.gen.load_full(),
+                gen: Arc::clone(gen),
                 snap,
                 pin: OwnPin::Borrowed,
             }));
@@ -3526,7 +3604,7 @@ impl Switch {
                 }
                 Ok(Reading::Txn(txn))
             }
-            None if autocommit => self.own_snapshot(is_ssi).map(Reading::Own),
+            None if autocommit => self.own_snapshot_on(gen, is_ssi).map(Reading::Own),
             None => {
                 let mut state = self.state.lock();
                 self.txn_locked(&mut state, false, Opening::InTransaction)
@@ -3539,9 +3617,9 @@ impl Switch {
     /// ([`Switch::access_for_open`]): at `FULL`, a safe durable one when there is one, else every
     /// commit published, settled durable first via [`Switch::settle_read_ts`]; at `OFF`, every
     /// commit published, marked externally visible.
-    fn own_snapshot(&self, is_ssi: bool) -> Result<OwnSnapshot> {
+    fn own_snapshot_on(&self, gen: &Arc<Generation>, is_ssi: bool) -> Result<OwnSnapshot> {
         let mode = self.sync_mode();
-        let gen = self.gen.load_full();
+        let gen = Arc::clone(gen);
         let db = &gen.db;
         if mode == SyncMode::Full {
             if let Some((slot, snap, ssi_seq_before)) = self.pin_safe_durable_on(&gen, is_ssi)? {
@@ -3599,18 +3677,20 @@ impl Switch {
         }
     }
 
-    /// The connection's snapshot and the newest commit published, as commit timestamps, for the
-    /// skipping summaries (G7 step 2, `AC-NS.2.1`): the open transaction's start, or with none
-    /// open the newest commit, where the connection's next read begins.
-    pub(crate) fn skipping_positions(&self) -> (super::version::Ts, super::version::Ts) {
-        let newest = self.db().newest();
+    /// The connection's generation ID, snapshot timestamp, and newest commit published on that
+    /// generation, for skipping summaries (G7 step 2, `AC-NS.2.1`): the open transaction's start,
+    /// or with none open the newest commit where the connection's next read begins.
+    pub(crate) fn skipping_positions(&self) -> (u64, super::version::Ts, super::version::Ts) {
+        self.refresh_if_needed();
+        let gen = self.gen.load();
+        let newest = gen.db.newest();
         let start = match &self.state.lock().tx {
             ActiveTx::None => None,
             ActiveTx::ReadOnlySnap { snap, .. } => Some(snap.start),
             ActiveTx::Txn(shared) => shared.lock().as_ref().map(|txn| txn.start),
             ActiveTx::Speculative(spec) => Some(spec.snap.start),
         };
-        (start.unwrap_or(newest), newest)
+        (gen.gen_id, start.unwrap_or(newest), newest)
     }
 
     /// Why a skipping summary of the table at `root_page`, built in the connection's open
@@ -3621,6 +3701,10 @@ impl Switch {
     /// commit is published, so one that ended between is seen by its commit.
     pub(crate) fn skipping_build_missed(&self, root_page: i64) -> Result<Option<&'static str>> {
         let tree = tree_of(root_page)?;
+        let gen = self.gen.load();
+        if gen.gen_id != self.storage.storage_gen() {
+            return Ok(Some("storage generation changed during build"));
+        }
         let (start, own) = match &self.state.lock().tx {
             ActiveTx::None => (None, false),
             ActiveTx::ReadOnlySnap { snap, .. } => (Some(snap.start), false),
@@ -3630,8 +3714,8 @@ impl Switch {
             },
             ActiveTx::Speculative(spec) => (Some(spec.snap.start), true),
         };
-        let writers = self.db().v.clock.writers_of(tree);
-        let newest = self.db().newest();
+        let writers = gen.db.v.clock.writers_of(tree);
+        let newest = gen.db.newest();
         if writers > u64::from(own) {
             return Ok(Some("another open transaction has changed the table"));
         }
@@ -4347,6 +4431,7 @@ impl Switch {
         )?;
         if outcome == FastRowidOutcome::Found {
             let overrides = self.escrow_overrides_for_row(
+                &gen.db,
                 table_tree,
                 found_rowid,
                 snap.start,
@@ -4632,6 +4717,7 @@ impl Switch {
                     let mut guard = prep.shared.lock();
                     match guard.as_mut() {
                         Some(txn) if txn.id == prep.txn_id => self.escrow_overrides_for_row(
+                            &pinned_gen.db,
                             table_tree,
                             hit_rowid,
                             prep.snap.start,
@@ -4715,9 +4801,6 @@ impl Switch {
                 Err(_) => return Ok(BatchPointOutcome::Fallback),
             },
         };
-        if self.storage.tree_has_escrow(table_tree) {
-            return Ok(BatchPointOutcome::Fallback);
-        }
         self.refresh_if_needed();
         cache.invalidate_if_gen_changed(self.db_gen());
         let mut on_row = on_row;
@@ -4726,7 +4809,9 @@ impl Switch {
                 return Ok(BatchPointOutcome::Fallback);
             };
             let pinned_gen = self.gen.load();
-            if !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache) {
+            if pinned_gen.db.v.tree_has_escrow(table_tree)
+                || !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache)
+            {
                 self.rollback_opened_for_fallback(prep.opened_txn)?;
                 return Ok(BatchPointOutcome::Fallback);
             }
@@ -4787,6 +4872,9 @@ impl Switch {
         }
         let pinned_gen = self.gen.load();
         let pinned_db = &pinned_gen.db;
+        if pinned_db.v.tree_has_escrow(table_tree) {
+            return Ok(BatchPointOutcome::Fallback);
+        }
         let pinned_gen_id = pinned_gen.gen_id;
         cache.invalidate_if_gen_changed(pinned_gen_id);
         let seq_before = is_ssi.then(|| pinned_db.v.clock.out_first_seq());
@@ -6342,7 +6430,7 @@ impl Switch {
             }
         }
         for &tree in trees {
-            self.storage.copies.forget(&gen.db, tree);
+            gen.copies.forget(&gen.db, tree);
         }
         // A dropped index's order stays while a snapshot older than its drop may read it
         // ([`Switch::check`]), and goes once its tree is retired (`AC-NS.2.5`).
@@ -7132,9 +7220,10 @@ impl Switch {
     }
 
     /// Reads any active or pre-quiesce escrow column overrides for `(tree, rowid)` at `snap_start`
-    /// (plus own uncommitted escrow deltas when `txn` is `Some`).
+    /// (plus own uncommitted escrow deltas when `txn` is `Some`) on `db`.
     fn escrow_overrides_for_row(
         &self,
+        db: &VDatabase,
         tree: u64,
         rowid: i64,
         snap_start: Ts,
@@ -7142,15 +7231,13 @@ impl Switch {
         is_postgres: bool,
     ) -> Result<SmallVec<[(u16, i64); 2]>> {
         let rowid8 = rowid_key(rowid);
-        self.db()
-            .v
-            .escrow_overrides_for_snapshot(tree, &rowid8, snap_start, txn, |domain| {
-                if is_postgres {
-                    PgIntDomain::from_escrow_domain(domain).overflow_error()
-                } else {
-                    LimboError::IntegerOverflow
-                }
-            })
+        db.v.escrow_overrides_for_snapshot(tree, &rowid8, snap_start, txn, |domain| {
+            if is_postgres {
+                PgIntDomain::from_escrow_domain(domain).overflow_error()
+            } else {
+                LimboError::IntegerOverflow
+            }
+        })
     }
 
     /// Reads an escrowed column value for the connection's currently active transaction or
@@ -7163,7 +7250,8 @@ impl Switch {
         col_idx: u16,
         is_postgres: bool,
     ) -> Result<Option<i64>> {
-        if !self.db().v.tree_has_escrow(tree) {
+        let db = self.db();
+        if !db.v.tree_has_escrow(tree) {
             return Ok(None);
         }
         let active = {
@@ -7202,7 +7290,7 @@ impl Switch {
                     return Ok(None);
                 };
                 let start = txn.snapshot().start;
-                self.db().v.escrow_column_override_at(
+                db.v.escrow_column_override_at(
                     tree,
                     &rowid8,
                     col_idx,
@@ -7211,14 +7299,9 @@ impl Switch {
                     on_overflow,
                 )
             }
-            ActiveEscrowRead::Snap(start) => self.db().v.escrow_column_override_at(
-                tree,
-                &rowid8,
-                col_idx,
-                start,
-                None,
-                on_overflow,
-            ),
+            ActiveEscrowRead::Snap(start) => {
+                db.v.escrow_column_override_at(tree, &rowid8, col_idx, start, None, on_overflow)
+            }
         }
     }
 
@@ -7231,7 +7314,8 @@ impl Switch {
         rowid: i64,
         is_postgres: bool,
     ) -> Result<SmallVec<[(u16, i64); 2]>> {
-        if !self.db().v.tree_has_escrow(tree) {
+        let db = self.db();
+        if !db.v.tree_has_escrow(tree) {
             return Ok(SmallVec::new());
         }
         let active = {
@@ -7262,10 +7346,10 @@ impl Switch {
                     return Ok(SmallVec::new());
                 };
                 let start = txn.snapshot().start;
-                self.escrow_overrides_for_row(tree, rowid, start, Some(txn), is_postgres)
+                self.escrow_overrides_for_row(&db, tree, rowid, start, Some(txn), is_postgres)
             }
             ActiveEscrowRead::Snap(start) => {
-                self.escrow_overrides_for_row(tree, rowid, start, None, is_postgres)
+                self.escrow_overrides_for_row(&db, tree, rowid, start, None, is_postgres)
             }
         }
     }

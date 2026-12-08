@@ -1609,8 +1609,10 @@ pub(crate) fn aggregate(
     connection: &crate::Connection,
     statement_memory: usize,
 ) -> Result<Handed> {
-    let storage = switch.storage();
-    let copies = &storage.copies;
+    switch.refresh_if_needed();
+    let gen = switch.pinned_generation();
+    let copies = &gen.copies;
+    let db: &VDatabase = &gen.db;
     // A statement no copy can answer reads the rows, counted with its reason (lane colcopy-9,
     // AC-CB.4.6) so an A/B can leave it out: it reads the rows under either rebuy policy.
     let skip = match &data.body {
@@ -1625,9 +1627,6 @@ pub(crate) fn aggregate(
     if skip.is_some() {
         return Ok(Handed::Rows(None));
     }
-    switch.refresh_if_needed();
-    let db_guard = switch.db();
-    let db: &VDatabase = &db_guard;
     let tree = tree_of(data.root_page)?;
     let kind = rows_kind(data);
     let Some(copy) = copies.for_statement(db, tree)? else {
@@ -1640,9 +1639,10 @@ pub(crate) fn aggregate(
     };
     let q = query(data, statement_memory)?;
     // At the transaction's own snapshot (lane colcopy-10, AC-CB.4.7); in autocommit with none
-    // open, at one of the statement's own, taken as its first cursor's would be (T-T1.3.1).
+    // open, at one of the statement's own pinned strictly on `gen`, so `&copy`, `&gen.db`, and
+    // `&snap` always come from the exact same `Generation` (`T-T1.3.1`).
     let mut refine_sizer = false;
-    let answered = match switch.reading(connection.get_auto_commit())? {
+    let answered = match switch.reading_on(&gen, connection.get_auto_commit())? {
         Reading::Txn(shared) => {
             let snap = shared
                 .lock()
@@ -1662,19 +1662,7 @@ pub(crate) fn aggregate(
             Ok(answered)
         }
         Reading::Own(own) => {
-            // Pair `own.snap` with its own generation's `VDatabase` so a concurrent
-            // `install_snapshot` between `for_statement` and `switch.reading` never mixes
-            // snapshots across generations.
-            let answered = read(
-                copies,
-                &own.gen.db,
-                &copy,
-                &own.snap,
-                tree,
-                data,
-                &q,
-                connection,
-            );
+            let answered = read(copies, db, &copy, &own.snap, tree, data, &q, connection);
             let closed = switch.close_reading(own);
             // Only an answer the copy gave was read at the snapshot its close may refuse.
             match answered {
@@ -1690,8 +1678,7 @@ pub(crate) fn aggregate(
     // The copy's upkeep runs once the statement's own snapshot is closed, so that snapshot pins
     // no generation the copy could let go of. A copy let go while the statement ran is not kept up.
     if answered.is_ok() && copies.keeps(tree, &copy) {
-        let upkeep_db = switch.db();
-        upkeep(copies, &upkeep_db, &copy, tree, refine_sizer)?;
+        upkeep(copies, db, &copy, tree, refine_sizer)?;
     }
     if matches!(answered, Ok(Handed::Rows(_))) {
         copies.by_rows(tree, !copies.has(tree));
@@ -2088,8 +2075,24 @@ mod tests {
         Some(r)
     }
 
-    fn copies(conn: &Arc<crate::Connection>) -> &Copies {
-        &conn.versioned.as_ref().unwrap().storage().copies
+    struct CopiesGuard(Arc<crate::storage::versioned::switch::Generation>);
+
+    impl std::ops::Deref for CopiesGuard {
+        type Target = Copies;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0.copies
+        }
+    }
+
+    fn copies(conn: &Arc<crate::Connection>) -> CopiesGuard {
+        CopiesGuard(
+            conn.versioned
+                .as_ref()
+                .unwrap()
+                .storage()
+                .current_generation(),
+        )
     }
 
     fn rows(conn: &Arc<crate::Connection>, sql: &str) -> Vec<Vec<Value>> {
@@ -4135,7 +4138,7 @@ mod tests {
             let room = Arc::new(PressuredRoom::new(u64::MAX / 2));
             let shared: Arc<dyn Source> = room.clone();
             let (_a, on) = connect_in(Some(shared));
-            room.bind(copies(&on));
+            room.bind(&copies(&on));
             let (_b, off) = plain();
             copies(&on).set_rebuy(rebuy);
             for (c, declared) in [(&on, true), (&off, false)] {
@@ -5664,7 +5667,7 @@ mod tests {
         // `copy.columns.granules` into `sources.fallbacks > 0`, incrementing `zone_map_fallbacks`.
         let before = cp.counts();
         let skipped = count_skipped_granules(
-            cp,
+            &cp,
             &copy,
             &At {
                 db: &vdb,

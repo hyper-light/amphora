@@ -2985,7 +2985,6 @@ impl PreparedProgram {
         if !switch.has_active_escrow() {
             return false;
         }
-        let storage = switch.storage();
         self.cursor_ref.iter().any(|(_, cursor_type)| {
             let CursorType::BTreeTable(table) = cursor_type else {
                 return false;
@@ -2993,7 +2992,7 @@ impl PreparedProgram {
             if !table.has_rowid || table.root_page <= 0 {
                 return false;
             }
-            u64::try_from(table.root_page).is_ok_and(|tree| storage.tree_has_escrow(tree))
+            u64::try_from(table.root_page).is_ok_and(|tree| switch.tree_has_escrow(tree))
         })
     }
 
@@ -3781,7 +3780,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return;
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return;
                 }
                 if let Ok(rewind_pc) = usize::try_from(state.pc) {
@@ -3812,7 +3811,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return Ok(());
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return Ok(());
                 }
                 let Ok(col_idx) = u16::try_from(column) else {
@@ -3861,7 +3860,7 @@ impl Program {
                 let Ok(tree) = u64::try_from(table.root_page) else {
                     return Ok(());
                 };
-                if !switch.storage().tree_has_escrow(tree) {
+                if !switch.tree_has_escrow(tree) {
                     return Ok(());
                 }
                 let Some(cursor) = state.cursors.get_mut(cursor_id).and_then(|c| c.as_mut()) else {
@@ -3956,7 +3955,7 @@ impl Program {
                     (state.rows_timed.take(), self.connection.versioned.as_ref())
                 {
                     switch
-                        .storage()
+                        .pinned_generation()
                         .copies
                         .rows_measured(timing, state.metrics.rows_read);
                 }
@@ -4460,7 +4459,9 @@ impl Program {
                         let res = main.finish(false);
                         if res.is_ok() {
                             let schema = self.connection.schema.read().clone();
-                            self.connection.db.update_schema_if_newer(schema);
+                            self.connection
+                                .db
+                                .update_schema_if_newer_for_gen(schema, main.db_gen());
                         }
                         res
                     } else {

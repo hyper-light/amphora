@@ -2692,7 +2692,14 @@ impl Statement {
             || attached_leaked
             || self.state.auto_txn_cleanup != vdbe::TxnCleanup::None;
         if conn.get_auto_commit() && has_implicit_txn_state {
-            conn.rollback_current_txn_state(&main_pager, true);
+            if conn
+                .main_versioned()
+                .is_some_and(|switch| switch.is_speculative())
+            {
+                conn.end_autocommit_txn_state_preserving_speculative(&main_pager);
+            } else {
+                conn.rollback_current_txn_state(&main_pager, true);
+            }
             self.state.auto_txn_cleanup = vdbe::TxnCleanup::None;
         }
 
@@ -2757,7 +2764,9 @@ impl Statement {
         // change's whose commit has yet to publish its schema to the database's; it does before
         // it lets go of the header, so the shared schema is the header's once that is waited out.
         if let Some(switch) = conn.main_versioned() {
-            drop(switch.storage().hold_schema());
+            if !switch.is_speculative() {
+                drop(switch.storage().hold_schema());
+            }
         }
 
         // Refresh from shared schema only when shared is newer; this preserves a

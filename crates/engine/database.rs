@@ -3130,10 +3130,10 @@ impl Database {
         // Amphora (G7 step 2): the database was opened on the pager's schema; the storage made
         // now holds its own (`sqlite_schema` as its tree 1), which the database takes.
         if made
-            || conn
-                .versioned
-                .as_ref()
-                .is_some_and(|switch| switch.schema_gen_stale())
+            || conn.versioned.as_ref().is_some_and(|switch| {
+                switch.schema_gen_stale()
+                    || switch.storage().schema_cookie() > conn.schema.read().schema_version
+            })
         {
             conn.load_versioned_schema()?;
         }
@@ -3157,10 +3157,10 @@ impl Database {
             StatsRefresh::Blocking,
         )?;
         if made
-            || conn
-                .versioned
-                .as_ref()
-                .is_some_and(|switch| switch.schema_gen_stale())
+            || conn.versioned.as_ref().is_some_and(|switch| {
+                switch.schema_gen_stale()
+                    || switch.storage().schema_cookie() > conn.schema.read().schema_version
+            })
         {
             conn.load_versioned_schema()?;
         }
@@ -3214,10 +3214,10 @@ impl Database {
                     StatsRefresh::Deferred,
                 )?;
                 if made
-                    || conn
-                        .versioned
-                        .as_ref()
-                        .is_some_and(|switch| switch.schema_gen_stale())
+                    || conn.versioned.as_ref().is_some_and(|switch| {
+                        switch.schema_gen_stale()
+                            || switch.storage().schema_cookie() > conn.schema.read().schema_version
+                    })
                 {
                     conn.load_versioned_schema()?;
                 }
@@ -3607,6 +3607,10 @@ impl Database {
                     Some(storage) => storage,
                     None => make()?,
                 });
+            }
+            if let Some(storage) = slot.as_ref() {
+                self.skipping
+                    .bind_versioned(storage.skipping_epoch_handle());
             }
             self.has_versioned.store(true, Ordering::Release);
         }
@@ -4983,6 +4987,20 @@ impl Database {
                 schema.schema_version,
                 another.schema_version
             );
+        }
+    }
+
+    /// Publishes `another` to the shared database schema iff it belongs to a strictly newer
+    /// storage generation than [`Self::schema_gen`], or the same generation with a strictly newer
+    /// `schema_version`. Stale pre-swap generation commits are ignored.
+    pub(crate) fn update_schema_if_newer_for_gen(&self, another: Arc<Schema>, gen_id: u64) {
+        let mut current = self.schema.lock();
+        let cur_gen = self.schema_gen.load(Ordering::Acquire);
+        if gen_id > cur_gen
+            || (gen_id == cur_gen && another.schema_version > current.schema_version)
+        {
+            *current = another;
+            self.schema_gen.store(gen_id, Ordering::Release);
         }
     }
 

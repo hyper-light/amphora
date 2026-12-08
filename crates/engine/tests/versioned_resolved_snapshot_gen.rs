@@ -1101,6 +1101,12 @@ fn speculative_unique_index_seek_exact_scan_read_set_and_multi_escrow_preservati
             .collect::<Vec<_>>(),
         vec![(2, 5), (2, 7), (3, 3)]
     );
+    let applied_multi = storage
+        .apply_resolved(&multi_commit.ops, CommitDurability::GroupFlusher)
+        .unwrap();
+    storage.wait_durable(applied_multi.ts).unwrap();
+    assert_eq!(query_i64(&conn, "SELECT a FROM u WHERE id = 1"), 22);
+    assert_eq!(query_i64(&conn, "SELECT b FROM u WHERE id = 1"), 23);
 
     // 3. Iterative Drop of deep chained VersionedOverlay (500 levels) must never overflow stack.
     let src: Arc<dyn amphora_engine::storage::versioned::memory::Source> = budget;
@@ -1165,14 +1171,13 @@ fn concurrent_fast_point_read_morsel_burst_new_conn_and_cached_stmt_unlink_acros
     assert_eq!(query_i64(&fresh_conn, "SELECT SUM(k) FROM kv"), 528);
 
     // Hold a cached Statement on gen-1 and verify RetiredGenCleanup waits for it before unlink.
+    fresh_conn.set_parallel_mode(amphora_engine::morsel::ParallelMode::Off);
     let gen1_dir = dir
         .path()
         .join("concurrent_swaps.db-versioned")
         .join("gen-1");
     let gen1_weak = Arc::downgrade(&storage.current_generation().db);
-    let mut cached_stmt = fresh_conn
-        .prepare("SELECT k, v FROM kv ORDER BY v")
-        .unwrap();
+    let mut cached_stmt = fresh_conn.prepare("SELECT k, v FROM kv").unwrap();
     let _ = cached_stmt.run_collect_rows().unwrap();
     cached_stmt.reset().unwrap();
 
@@ -1209,14 +1214,27 @@ fn concurrent_fast_point_read_morsel_burst_new_conn_and_cached_stmt_unlink_acros
         h.join().unwrap();
     }
 
-    // While `cached_stmt` still holds a recycled cursor on gen-1, gen-1/ must still exist on disk.
+    // Refresh `conn` and `fresh_conn` to the latest generation so ONLY `cached_stmt`'s recycled
+    // cursor pins gen-1; gen-1/ must stay on disk until `cached_stmt` drops, then unlink cleanly.
     assert_eq!(query_text(&conn, "SELECT v FROM kv WHERE k = 1"), "alpha-1");
+    assert_eq!(
+        query_text(&fresh_conn, "SELECT v FROM kv WHERE k = 1"),
+        "alpha-1"
+    );
     assert!(
-        gen1_dir.exists() || gen1_weak.strong_count() == 0,
-        "gen-1 directory must not be unlinked while VDatabase still has strong refs"
+        gen1_weak.strong_count() > 0 && gen1_dir.exists(),
+        "gen-1 directory must remain on disk while cached_stmt still pins gen-1 VDatabase"
     );
     drop(cached_stmt);
-    let _ = query_text(&fresh_conn, "SELECT v FROM kv WHERE k = 1");
+    assert_eq!(
+        gen1_weak.strong_count(),
+        0,
+        "gen-1 VDatabase must be fully released once cached_stmt drops"
+    );
+    assert!(
+        !gen1_dir.exists(),
+        "RetiredGenCleanup must unlink gen-1/ once the last gen-1 VDatabase strong ref drops"
+    );
     assert_eq!(
         gen0_weak.strong_count(),
         0,
@@ -1309,4 +1327,777 @@ fn snapshot_v2_dropped_index_comparator_hostile_rejection_and_encoded_bytes_boun
         "encoded_snapshot_bytes ({est}) must not underestimate actual snapshot ({})",
         actual.len()
     );
+}
+
+#[test]
+fn wave2_v1_speculative_ddl_apply_visibility_reprepare_isolation_and_maybe_reparse_guard() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. R2-V1-#1: Speculative DDL applied via `Storage::apply_resolved` must be visible to both
+    // existing observer connections and brand-new `db.connect()` connections in the same generation.
+    {
+        let (db, spec_conn) = open_versioned_sqlite(&dir.path().join("apply_ddl.db"), None, None);
+        let observer = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        spec_conn.execute("BEGIN").unwrap();
+        spec_conn
+            .execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        spec_conn.execute("INSERT INTO t1 VALUES (10)").unwrap();
+        spec_conn.execute("SAVEPOINT sp1").unwrap();
+        spec_conn
+            .execute("CREATE TABLE t2 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        spec_conn.execute("ROLLBACK TO sp1").unwrap();
+        assert!(spec_conn.prepare("SELECT * FROM t2").is_err());
+        assert_eq!(query_i64(&spec_conn, "SELECT count(*) FROM t1"), 1);
+        spec_conn.execute("COMMIT").unwrap();
+        let commit = spec_conn.finish_speculative().unwrap();
+        assert!(observer.prepare("SELECT * FROM t1").is_err());
+
+        let storage = spec_conn.versioned_storage().unwrap();
+        let out = storage
+            .apply_resolved(&commit.ops, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out.ts).unwrap();
+
+        assert_eq!(query_i64(&observer, "SELECT count(*) FROM t1"), 1);
+        let fresh = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(query_i64(&fresh, "SELECT count(*) FROM t1"), 1);
+        assert!(observer.prepare("SELECT * FROM t2").is_err());
+    }
+
+    // 2. R2-V1-#2 & R2-V1-#3: `maybe_reparse_schema()`, `force_reparse_schema_without_publish()`,
+    // and cached `Statement::reprepare()` during speculative capture must neither leak uncommitted
+    // DDL into live `Database::schema`, nor rewind prior autocommit speculative DDL, nor adopt
+    // concurrent future live DDL into the speculative connection.
+    {
+        let (db, spec_conn) = open_versioned_sqlite(&dir.path().join("reprepare.db"), None, None);
+        let observer = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        spec_conn
+            .execute("CREATE TABLE base_t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        spec_conn
+            .execute("INSERT INTO base_t VALUES (1, 'orig')")
+            .unwrap();
+        let mut cached_stmt = spec_conn
+            .prepare("SELECT v FROM base_t WHERE id = 1")
+            .unwrap();
+        assert_eq!(cached_stmt.run_collect_rows().unwrap().len(), 1);
+        cached_stmt.reset().unwrap();
+
+        let _ = spec_conn.begin_speculative(None).unwrap();
+        observer
+            .execute("CREATE TABLE live_future1 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        observer
+            .execute("CREATE TABLE live_future2 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        spec_conn
+            .execute("CREATE TABLE spec_only (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        spec_conn
+            .execute("INSERT INTO spec_only VALUES (7)")
+            .unwrap();
+
+        // Direct `maybe_reparse_schema` and `force_reparse_schema_without_publish` must not leak
+        // `spec_only` or rewind the overlay.
+        spec_conn.maybe_reparse_schema().unwrap();
+        spec_conn.force_reparse_schema_without_publish().unwrap();
+        assert!(observer.prepare("SELECT * FROM spec_only").is_err());
+
+        // Cached statement hits `SchemaUpdated` -> reprepare must preserve `spec_only` and refuse
+        // adopting concurrent live v3 table `live_future2`.
+        assert_eq!(cached_stmt.run_collect_rows().unwrap().len(), 1);
+        assert_eq!(query_i64(&spec_conn, "SELECT count(*) FROM spec_only"), 1);
+        assert!(spec_conn.prepare("SELECT * FROM live_future2").is_err());
+        assert!(observer.prepare("SELECT * FROM spec_only").is_err());
+
+        let _ = spec_conn.abort_speculative().unwrap();
+        assert!(observer.prepare("SELECT * FROM spec_only").is_err());
+        let fresh = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert!(fresh.prepare("SELECT * FROM spec_only").is_err());
+        assert_eq!(query_i64(&fresh, "SELECT count(*) FROM live_future2"), 0);
+    }
+}
+
+#[test]
+fn wave2_v1_rollback_to_veto_non_resurrection_multi_header_apply_and_budget_atomicity() {
+    use amphora_engine::storage::versioned::memory::Source;
+    use amphora_engine::storage::versioned::txn_arena::{HeaderDelta, HeaderMetadata};
+    use amphora_engine::storage::versioned::version::VersionedOverlay;
+
+    let dir = tempfile::tempdir().unwrap();
+    let eligible = EscrowEligibility {
+        has_returning: false,
+        read_col_before: false,
+        read_col_after: false,
+        has_triggers: false,
+        has_secondary_index_on_col: false,
+        has_foreign_key: false,
+        is_generated_col: false,
+        has_multi_col_check: false,
+        is_non_null_int_cell: true,
+        affected_rows: 1,
+    };
+
+    // 1. R2-V1-#4: Savepoint overwrite + later read + ROLLBACK TO must never resurrect EscrowSpec
+    // (both SQL path and direct VersionedOverlay + budget conservation check).
+    {
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join("sp_veto.db"), None, None);
+        conn.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL, tag TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO acct VALUES (1, 100, 'a')")
+            .unwrap();
+        let tree = query_i64(
+            &conn,
+            "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='acct'",
+        ) as u64;
+        let key1 = amphora_engine::storage::versioned::cursor::rowid_key(1);
+        let storage = conn.versioned_storage().unwrap();
+        let gen = storage.current_generation();
+        let snap = gen.db.snapshot().unwrap();
+        let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+        let base_rec = gen.db.get(&mut d, &snap, tree, &key1).unwrap().unwrap();
+        gen.db.close_snapshot(snap);
+
+        let spec = EscrowSpec {
+            tree,
+            key: key1.to_vec(),
+            col_idx: 1,
+            delta: -10,
+            domain: IntDomain::Int8,
+            min_bound: Some(0),
+            max_bound: None,
+            where_min: Some(10),
+            where_max: None,
+            max_inline_bytes: 1024,
+        };
+        let patched = amphora_engine::storage::versioned::escrow_bamboo::patch_record_int_column(
+            &base_rec,
+            1,
+            |_| Ok(90),
+        )
+        .unwrap();
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("BEGIN").unwrap();
+        assert!(conn
+            .record_speculative_escrow(spec, patched, eligible)
+            .unwrap());
+        conn.execute("SAVEPOINT sp").unwrap();
+        conn.execute("UPDATE acct SET tag = 'b' WHERE id = 1")
+            .unwrap();
+        assert_eq!(query_i64(&conn, "SELECT bal FROM acct WHERE id = 1"), 90);
+        conn.execute("ROLLBACK TO sp").unwrap();
+        conn.execute("COMMIT").unwrap();
+        let commit = conn.finish_speculative().unwrap();
+        assert!(
+            commit.escrow_specs.is_empty(),
+            "ROLLBACK TO sp must not resurrect a later-read-vetoed EscrowSpec"
+        );
+        assert!(
+            !commit
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::EscrowAdd { tree: t, .. } if *t == tree)),
+            "ROLLBACK TO sp must emit plain Put, never Op::EscrowAdd after read veto"
+        );
+
+        // Direct overlay budget conservation across veto + rollback_to(sp) + rollback_to(sp0) + drop.
+        let budget = Arc::new(Capped::new(4 * 1024 * 1024));
+        let src: Arc<dyn Source> = budget.clone();
+        let mut ov = VersionedOverlay::new(src, None, 1, 0, HeaderMetadata::default(), 4);
+        let sp0 = ov.savepoint();
+        let k = key1.to_vec();
+        let spec_b = EscrowSpec {
+            tree: 4,
+            key: k.clone(),
+            col_idx: 1,
+            delta: -10,
+            domain: IntDomain::Int8,
+            min_bound: Some(0),
+            max_bound: None,
+            where_min: Some(10),
+            where_max: None,
+            max_inline_bytes: 1024,
+        };
+        assert!(ov
+            .put_escrow_or_demote(spec_b, vec![0x11; 24], eligible)
+            .unwrap());
+        let sp = ov.savepoint();
+        ov.put(4, k.clone(), vec![0x22; 24]).unwrap();
+        ov.record_read_key(4, &k).unwrap();
+        ov.rollback_to(sp).unwrap();
+        let c = ov.into_resolved_commit();
+        assert!(c.escrow_specs.is_empty());
+        assert!(!c.ops.iter().any(|op| matches!(op, Op::EscrowAdd { .. })));
+        assert_eq!(c.overlay.charged_bytes(), budget.held());
+        drop(c);
+        assert_eq!(budget.held(), 0);
+        let _ = sp0;
+    }
+
+    // 2. R2-V1-#5: Coalesced multi-`HEADER_DELTA_TREE` apply_resolved batches must chain cleanly
+    // without clobbering earlier deltas or regressing `schema_cookie`.
+    {
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join("multi_hdr.db"), None, None);
+        conn.execute("CREATE TABLE t0 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let storage = conn.versioned_storage().unwrap();
+
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("PRAGMA user_version = 77").unwrap();
+        let c1 = conn.finish_speculative().unwrap();
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("PRAGMA application_id = 88").unwrap();
+        let c2 = conn.finish_speculative().unwrap();
+        let mut combined = c1.ops;
+        combined.extend(c2.ops);
+        let out = storage
+            .apply_resolved(&combined, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out.ts).unwrap();
+        let hdr = storage.header_metadata();
+        assert_eq!(hdr.user_version, 77);
+        assert_eq!(hdr.application_id, 88);
+
+        let cookie_before = storage.schema_cookie();
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let c3 = conn.finish_speculative().unwrap();
+        let _ = conn.begin_speculative(None).unwrap();
+        conn.execute("PRAGMA user_version = 99").unwrap();
+        let c4 = conn.finish_speculative().unwrap();
+        let mut combined2 = c3.ops;
+        combined2.extend(c4.ops);
+        let out2 = storage
+            .apply_resolved(&combined2, CommitDurability::GroupFlusher)
+            .unwrap();
+        storage.wait_durable(out2.ts).unwrap();
+        let hdr2 = storage.header_metadata();
+        assert!(hdr2.schema_cookie > cookie_before);
+        assert_eq!(hdr2.user_version, 99);
+        assert_eq!(hdr2.application_id, 88);
+    }
+
+    // 3. V1 P3: Atomic charge-before-mutate on `put_escrow_or_demote` demotion OOM + bounded
+    // `SpeculativeCursor` windowing under a tight `Capped` budget.
+    {
+        let budget = Arc::new(Capped::new(1024));
+        let src: Arc<dyn Source> = budget.clone();
+        let mut ov = VersionedOverlay::new(src, None, 1, 0, HeaderMetadata::default(), 4);
+        let key1 = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        let spec1 = EscrowSpec {
+            tree: 4,
+            key: key1,
+            col_idx: 1,
+            delta: 5,
+            domain: IntDomain::Int8,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+            max_inline_bytes: 1024,
+        };
+        assert!(ov
+            .put_escrow_or_demote(spec1.clone(), vec![1; 32], eligible)
+            .unwrap());
+        let held_before = budget.held();
+        let mut ineligible = eligible;
+        ineligible.has_returning = true;
+        // Oversized resolved value forces MemoryBudget refusal in demotion path: must NOT mutate
+        // `read_keys`, `escrow_specs`, or `budget.held()`.
+        let err = ov.put_escrow_or_demote(spec1, vec![2; 4096], ineligible);
+        assert!(matches!(err, Err(LimboError::MemoryBudget(_))));
+        assert_eq!(budget.held(), held_before);
+        let c = ov.into_resolved_commit();
+        assert_eq!(c.escrow_specs.len(), 1);
+        assert!(c.read_set.read_keys.is_empty());
+        drop(c);
+        assert_eq!(budget.held(), 0);
+        let _ = HeaderDelta::default();
+    }
+
+    // Multi-page forward & backward speculative cursor scan through PAGE_SIZE-bounded windows.
+    {
+        let budget = Arc::new(Capped::new(16 * 1024 * 1024));
+        let (_db, conn) =
+            open_versioned_sqlite(&dir.path().join("spec_window.db"), Some(budget), None);
+        conn.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        let _ = conn.begin_speculative(None).unwrap();
+        let pad = "x".repeat(400);
+        conn.execute("BEGIN").unwrap();
+        for i in 1..=60 {
+            conn.execute(format!("INSERT INTO big VALUES ({i}, '{pad}-{i}')"))
+                .unwrap();
+        }
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM big"), 60);
+        assert_eq!(
+            query_i64(&conn, "SELECT id FROM big ORDER BY id DESC LIMIT 1"),
+            60
+        );
+        assert_eq!(
+            query_rows(&conn, "SELECT id FROM big ORDER BY id DESC").len(),
+            60
+        );
+        let _ = conn.abort_speculative().unwrap();
+    }
+}
+
+#[test]
+fn wave2_v2_skipping_copies_escrow_schema_gen_and_isolated_hostile_snapshots() {
+    use amphora_engine::skipping::{set_skipping, skipping_counts, SkipKind};
+    use amphora_engine::storage::versioned::columns_sql::Rebuy;
+    use amphora_engine::storage::versioned::cursor::rowid_key;
+    use amphora_engine::storage::versioned::escrow_bamboo::EscrowDelta;
+    use std::hash::Hasher;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. R2-V2-#1: SkipRegistry (ZoneMaps + Cracking) across `install_snapshot` AND `apply_resolved`.
+    {
+        let make_snap = |name: &str, extra: bool| -> Vec<u8> {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join(name), None, None);
+            c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+                .unwrap();
+            if extra {
+                c.execute("CREATE TABLE extra_tbl (id INTEGER PRIMARY KEY)")
+                    .unwrap();
+            }
+            c.execute("BEGIN").unwrap();
+            for i in 1..=100i64 {
+                c.execute(format!("INSERT INTO t VALUES ({i}, {})", 5000 + i))
+                    .unwrap();
+            }
+            c.execute("COMMIT").unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let snap_eq = make_snap("skip_eq.db", false);
+        let snap_diff = make_snap("skip_diff.db", true);
+
+        for (label, kind, snap) in [
+            ("zm_eq", SkipKind::ZoneMaps, &snap_eq),
+            ("cr_eq", SkipKind::Cracking, &snap_eq),
+            ("zm_diff", SkipKind::ZoneMaps, &snap_diff),
+        ] {
+            let (live_db, conn) =
+                open_versioned_sqlite(&dir.path().join(format!("skip_{label}.db")), None, None);
+            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+                .unwrap();
+            conn.execute("BEGIN").unwrap();
+            for i in 1..=100i64 {
+                conn.execute(format!("INSERT INTO t VALUES ({i}, {i})"))
+                    .unwrap();
+            }
+            conn.execute("COMMIT").unwrap();
+            set_skipping(&conn, "t", "v", Some(kind)).unwrap();
+            assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM t WHERE v = 50"), 1);
+            assert!(skipping_counts(&conn, "t").unwrap().consulted > 0);
+
+            let storage = conn.versioned_storage().unwrap();
+            storage.install_snapshot(&snap[..], None, None).unwrap();
+            assert_eq!(query_i64(&conn, "SELECT COUNT(*) FROM t WHERE v = 5050"), 1);
+            assert_eq!(
+                query_i64(&conn, "SELECT COUNT(*) FROM t WHERE v >= 5001"),
+                100
+            );
+            let fresh = live_db
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            assert_eq!(
+                query_i64(&fresh, "SELECT COUNT(*) FROM t WHERE v = 5050"),
+                1
+            );
+            assert_eq!(
+                query_i64(&fresh, "SELECT COUNT(*) FROM t WHERE v >= 5001"),
+                100
+            );
+
+            // Rebuild on gen-1, then mutate via `Storage::apply_resolved` (bypasses VDBE hooks):
+            // skipping must invalidate so new out-of-range row is immediately visible!
+            set_skipping(&fresh, "t", "v", Some(kind)).unwrap();
+            assert_eq!(
+                query_i64(&fresh, "SELECT COUNT(*) FROM t WHERE v = 5050"),
+                1
+            );
+            let _ = fresh.begin_speculative(None).unwrap();
+            fresh.execute("INSERT INTO t VALUES (999, 99999)").unwrap();
+            let c_apply = fresh.finish_speculative().unwrap();
+            let out = storage
+                .apply_resolved(&c_apply.ops, CommitDurability::GroupFlusher)
+                .unwrap();
+            storage.wait_durable(out.ts).unwrap();
+            assert_eq!(
+                query_i64(&fresh, "SELECT COUNT(*) FROM t WHERE v = 99999"),
+                1
+            );
+        }
+    }
+
+    // 2. R2-V2-#2: Per-Generation `Copies` isolation across `install_snapshot` + Rebuy propagation.
+    {
+        let make_col_snap = |name: &str, offset: i64| -> Vec<u8> {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join(name), None, None);
+            c.execute("CREATE TABLE col_tbl (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, v INTEGER NOT NULL, pad TEXT) COLUMNAR").unwrap();
+            c.execute("BEGIN").unwrap();
+            for i in 1..=2000i64 {
+                c.execute(format!(
+                    "INSERT INTO col_tbl VALUES ({i}, {i}, {}, 'p_{}')",
+                    offset + i,
+                    i % 25
+                ))
+                .unwrap();
+            }
+            c.execute("COMMIT").unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let snap1 = make_col_snap("col_g1.db", 0);
+        let snap2 = make_col_snap("col_g2.db", 10_000);
+        const SUM_G1: i64 = 40_200;
+        const SUM_G2: i64 = 2_050_200;
+        let sql = "SELECT SUM(v) FROM col_tbl WHERE k BETWEEN 100 AND 300";
+
+        let (live_db, old_tx) = open_versioned_sqlite(&dir.path().join("col_live.db"), None, None);
+        let storage = old_tx.versioned_storage().unwrap();
+        storage.set_copy_rebuy(Rebuy::Rent);
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+
+        old_tx.execute("BEGIN").unwrap();
+        assert_eq!(query_i64(&old_tx, "SELECT COUNT(*) FROM col_tbl"), 2000);
+        storage.install_snapshot(&snap2[..], None, None).unwrap();
+
+        // Pre-swap txn populates gen-1's isolated `Copies` AFTER gen-2 is installed.
+        for _ in 0..5 {
+            assert_eq!(query_i64(&old_tx, sql), SUM_G1);
+        }
+        old_tx.execute("ROLLBACK").unwrap();
+
+        // Fresh gen-2 connection must see gen-2 data AND subsequent gen-2 inserts!
+        let fresh = live_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        for _ in 0..4 {
+            assert_eq!(query_i64(&fresh, sql), SUM_G2);
+        }
+        fresh
+            .execute("INSERT INTO col_tbl VALUES (99999, 200, 1000000, 'new_g2')")
+            .unwrap();
+        assert_eq!(query_i64(&fresh, sql), SUM_G2 + 1_000_000);
+    }
+
+    // 3. R2-V2-#3: Active pre-swap gen-0 txn sees exact escrow deltas across point, scan, and IN batch.
+    {
+        let snap2 = {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join("esc_s2.db"), None, None);
+            c.execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+                .unwrap();
+            c.execute("INSERT INTO acct VALUES (1, 999), (2, 888)")
+                .unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let (live_db, setup) = open_versioned_sqlite(&dir.path().join("esc_live.db"), None, None);
+        setup
+            .execute("CREATE TABLE acct (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL)")
+            .unwrap();
+        setup
+            .execute("INSERT INTO acct VALUES (1, 10), (2, 20)")
+            .unwrap();
+        let acct_tree = query_i64(
+            &setup,
+            "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='acct'",
+        ) as u64;
+        let storage = setup.versioned_storage().unwrap();
+        let gen0 = storage.current_generation();
+        let key1 = rowid_key(1);
+        gen0.db.v.enable_escrow(16).unwrap();
+        gen0.db
+            .v
+            .register_escrow_column(acct_tree, &key1, 1, IntDomain::Int8, Some(10))
+            .unwrap();
+        {
+            let mut txn = gen0.db.begin().unwrap();
+            gen0.db
+                .v
+                .escrow_add(
+                    &mut txn,
+                    acct_tree,
+                    &key1,
+                    1,
+                    EscrowDelta {
+                        delta: 50,
+                        min_bound: None,
+                        max_bound: None,
+                        where_min: None,
+                        where_max: None,
+                    },
+                )
+                .unwrap();
+            let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+            gen0.db.commit(txn, &mut d, gen0.db.lane(), true).unwrap();
+        }
+        let reader = live_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        reader.execute("BEGIN").unwrap();
+        assert_eq!(query_i64(&reader, "SELECT bal FROM acct WHERE id = 1"), 60);
+        storage.install_snapshot(&snap2[..], None, None).unwrap();
+
+        assert_eq!(query_i64(&reader, "SELECT bal FROM acct WHERE id = 1"), 60);
+        let scan_vals: Vec<i64> = query_rows(&reader, "SELECT bal FROM acct ORDER BY id")
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Numeric(amphora_engine::Numeric::Integer(n)) => n,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let batch_vals: Vec<i64> = query_rows(
+            &reader,
+            "SELECT bal FROM acct WHERE id IN (1, 2) ORDER BY id",
+        )
+        .into_iter()
+        .map(|r| match r[0] {
+            Value::Numeric(amphora_engine::Numeric::Integer(n)) => n,
+            ref other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+        assert_eq!(scan_vals, vec![60, 20]);
+        assert_eq!(batch_vals, vec![60, 20]);
+        reader.execute("ROLLBACK").unwrap();
+    }
+
+    // 4. R2-V2-#4: Pre-swap gen-0 DDL commit with higher cookie never overwrites lower-cookie gen-1 schema.
+    {
+        let snap1 = {
+            let (_db, c) = open_versioned_sqlite(&dir.path().join("sg_s1.db"), None, None);
+            c.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            c.execute("INSERT INTO kv VALUES (1, 'gen1-ok')").unwrap();
+            let mut out = Vec::new();
+            c.versioned_storage()
+                .unwrap()
+                .write_snapshot(&mut out)
+                .unwrap();
+            out
+        };
+        let (live_db, old_writer) =
+            open_versioned_sqlite(&dir.path().join("sg_live.db"), None, None);
+        for i in 1..=4 {
+            old_writer
+                .execute(format!("CREATE TABLE old_t{i} (id INTEGER PRIMARY KEY)"))
+                .unwrap();
+        }
+        old_writer.execute("BEGIN").unwrap();
+        old_writer
+            .execute("CREATE TABLE old_t5 (id INTEGER PRIMARY KEY)")
+            .unwrap();
+
+        let storage = old_writer.versioned_storage().unwrap();
+        storage.install_snapshot(&snap1[..], None, None).unwrap();
+        let gen1_conn = live_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(query_i64(&gen1_conn, "SELECT COUNT(*) FROM kv"), 1);
+
+        // Stale gen-0 DDL commits with cookie 5 > gen-1's cookie 1.
+        old_writer.execute("COMMIT").unwrap();
+
+        let fresh = live_db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(
+            query_text(&fresh, "SELECT v FROM kv WHERE k = 1"),
+            "gen1-ok"
+        );
+        assert!(fresh.prepare("SELECT * FROM old_t5").is_err());
+        gen1_conn.maybe_update_schema();
+        assert_eq!(
+            query_text(&gen1_conn, "SELECT v FROM kv WHERE k = 1"),
+            "gen1-ok"
+        );
+    }
+
+    // 5. R2-V2-#5: Each hostile `SNAP_FRAME_TREE_META` defect tested in complete isolation, plus
+    // positive control proving post-DROP-INDEX snapshots still install cleanly.
+    {
+        let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("h_src.db"), None, None);
+        src_conn
+            .execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        src_conn.execute("CREATE INDEX idx_kv_v ON kv(v)").unwrap();
+        src_conn
+            .execute("INSERT INTO kv VALUES (1, 'one'), (2, 'two')")
+            .unwrap();
+        // Positive control: DROP INDEX while retaining comparator in `db.orders`, then stream!
+        src_conn.execute("DROP INDEX idx_kv_v").unwrap();
+        let mut post_drop_snap = Vec::new();
+        src_conn
+            .versioned_storage()
+            .unwrap()
+            .write_snapshot(&mut post_drop_snap)
+            .unwrap();
+        let (_ok_db, ok_conn) = open_versioned_sqlite(&dir.path().join("h_ok.db"), None, None);
+        ok_conn
+            .versioned_storage()
+            .unwrap()
+            .install_snapshot(&post_drop_snap[..], None, None)
+            .unwrap();
+        assert_eq!(query_i64(&ok_conn, "SELECT COUNT(*) FROM kv"), 2);
+
+        let src_storage = src_conn.versioned_storage().unwrap();
+        let src_gen = src_storage.current_generation();
+        let header = src_storage.header_metadata();
+        let snap = src_gen.db.snapshot().unwrap();
+        let mut d = amphora_engine::storage::versioned::blink::Descender::new();
+        let k1 = rowid_key(1);
+        let schema_row = src_gen.db.get(&mut d, &snap, 1, &k1).unwrap().unwrap();
+        src_gen.db.close_snapshot(snap);
+
+        let write_frame =
+            |out: &mut Vec<u8>, hash: &mut twox_hash::XxHash3_64, kind: u8, payload: &[u8]| {
+                if kind != 3 {
+                    hash.write(&[kind]);
+                    hash.write(payload);
+                }
+                let mut fhdr = [0u8; 16];
+                fhdr[0] = kind;
+                fhdr[1] = 0;
+                fhdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                fhdr[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+                let mut crc = crc32c::crc32c(&fhdr[..12]);
+                crc = crc32c::crc32c_append(crc, payload);
+                fhdr[12..16].copy_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&fhdr);
+                out.extend_from_slice(payload);
+            };
+        let encode_meta = |tree_id: u64, exists: u8, byte_order: u8, order: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&tree_id.to_le_bytes());
+            b.push(exists);
+            b.push(byte_order);
+            b.extend_from_slice(&(order.len() as u32).to_le_bytes());
+            b.extend_from_slice(order);
+            b
+        };
+        let encode_rows = |tree_id: u64, rows: &[(&[u8], &[u8])]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&tree_id.to_le_bytes());
+            b.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            for (k, v) in rows {
+                b.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                b.extend_from_slice(k);
+                b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                b.extend_from_slice(v);
+            }
+            b
+        };
+        let build_hostile =
+            |t0: (u8, u8, &[u8], bool), t1_order: &[u8], t2_order: &[u8]| -> Vec<u8> {
+                let encoded_hdr = header.encode_full();
+                let mut hdr = Vec::new();
+                hdr.extend_from_slice(SNAPSHOT_V2_MAGIC);
+                hdr.extend_from_slice(&0u32.to_le_bytes());
+                hdr.extend_from_slice(&10u64.to_le_bytes());
+                hdr.extend_from_slice(&(encoded_hdr.len() as u32).to_le_bytes());
+                hdr.extend_from_slice(&encoded_hdr);
+                hdr.extend_from_slice(&4u64.to_le_bytes());
+                let crc = crc32c::crc32c(&hdr);
+                hdr.extend_from_slice(&crc.to_le_bytes());
+                let mut stream = Vec::new();
+                let mut hash = twox_hash::XxHash3_64::with_seed(0);
+                hash.write(&hdr);
+                stream.extend_from_slice(&hdr);
+                write_frame(&mut stream, &mut hash, 1, &encode_meta(0, t0.0, t0.1, t0.2));
+                let mut trees = 2u64;
+                let mut rows = 1u64;
+                if t0.3 {
+                    trees += 1;
+                    rows += 1;
+                    write_frame(
+                        &mut stream,
+                        &mut hash,
+                        2,
+                        &encode_rows(0, &[(&k1, b"ghost-tree-0")]),
+                    );
+                }
+                write_frame(&mut stream, &mut hash, 1, &encode_meta(1, 1, 1, t1_order));
+                write_frame(
+                    &mut stream,
+                    &mut hash,
+                    2,
+                    &encode_rows(1, &[(&k1, &schema_row)]),
+                );
+                write_frame(&mut stream, &mut hash, 1, &encode_meta(2, 1, 1, t2_order));
+                write_frame(&mut stream, &mut hash, 1, &encode_meta(3, 0, 0, &[]));
+                let digest = hash.finish();
+                let mut end = Vec::new();
+                end.extend_from_slice(&trees.to_le_bytes());
+                end.extend_from_slice(&rows.to_le_bytes());
+                end.extend_from_slice(&digest.to_le_bytes());
+                write_frame(&mut stream, &mut hash, 3, &end);
+                stream
+            };
+
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("tree0_exists", build_hostile((1, 1, &[], true), &[], &[])),
+            (
+                "nonexistent_order",
+                build_hostile((0, 0, b"GARBAGE", false), &[], &[]),
+            ),
+            (
+                "tree1_custom_order",
+                build_hostile((0, 0, &[], false), b"ORD1", &[]),
+            ),
+            (
+                "tree2_custom_order",
+                build_hostile((0, 0, &[], false), &[], b"ORD2"),
+            ),
+            (
+                "bad_exists_flag",
+                build_hostile((2, 0, &[], false), &[], &[]),
+            ),
+            (
+                "bad_order_flag",
+                build_hostile((0, 2, &[], false), &[], &[]),
+            ),
+        ];
+        for (name, bytes) in cases {
+            let (_dst_db, dst_conn) =
+                open_versioned_sqlite(&dir.path().join(format!("h_{name}.db")), None, None);
+            let res =
+                dst_conn
+                    .versioned_storage()
+                    .unwrap()
+                    .install_snapshot(&bytes[..], None, None);
+            assert!(
+                matches!(res, Err(LimboError::Corrupt(_))),
+                "hostile snapshot variant `{name}` must fail with Corrupt, got {res:?}"
+            );
+        }
+    }
 }

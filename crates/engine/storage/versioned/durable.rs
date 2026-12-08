@@ -6197,9 +6197,7 @@ impl Database {
                     }
                     Op::Put { tree, key, value } if *tree == redo::HEADER_DELTA_TREE => {
                         let delta = redo::decode_header_delta_op(key, value)?;
-                        let cur = self.header.latest();
-                        let merged = delta.apply_to(cur).with_monotonic_oid(cur.pg_next_oid);
-                        self.set_header(&mut txn, merged)?;
+                        self.set_header_delta(&mut txn, delta)?;
                         schema_or_header_changed = true;
                     }
                     Op::Put { tree, key, value } => {
@@ -6274,9 +6272,7 @@ impl Database {
                         }
                     }
                     Op::Header(meta) => {
-                        let cur = self.header.latest();
-                        let merged = meta.with_monotonic_oid(cur.pg_next_oid);
-                        self.set_header(&mut txn, merged)?;
+                        self.set_header(&mut txn, *meta)?;
                         schema_or_header_changed = true;
                     }
                     Op::EpochSeal { .. } => {}
@@ -6712,10 +6708,17 @@ impl<W: std::io::Write> SnapshotWriter<W> {
         let mut writer = Self::begin(out, snap.start, header, tree_slots)?;
         let mut d = Descender::new();
         for (tree_id, exists, is_byte_order) in slots {
-            let order_bytes = orders_snapshot
-                .get(&tree_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            // Tree 0 is a reserved unused slot; never emit it as existing on the wire.
+            let exists = exists && tree_id != 0;
+            let is_byte_order = is_byte_order && exists;
+            let order_bytes = if exists {
+                orders_snapshot
+                    .get(&tree_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
             writer.write_tree_meta(tree_id, exists, is_byte_order, order_bytes)?;
             if !exists {
                 continue;
@@ -7417,15 +7420,23 @@ impl<R: std::io::Read> SnapshotReader<R> {
                     }
                     let mut p = 0usize;
                     let tree_id = take_u64_le(payload, &mut p)?;
-                    let exists = *payload
+                    let exists_byte = *payload
                         .get(p)
-                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing exists"))?
-                        != 0;
+                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing exists"))?;
+                    let exists = match exists_byte {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(corrupt("snapshot v2 tree_meta invalid exists flag")),
+                    };
                     p = p.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
-                    let _is_byte_order = *payload
+                    let byte_order_flag = *payload
                         .get(p)
-                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing order flag"))?
-                        != 0;
+                        .ok_or_else(|| corrupt("snapshot v2 tree_meta missing order flag"))?;
+                    let _is_byte_order = match byte_order_flag {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(corrupt("snapshot v2 tree_meta invalid order flag")),
+                    };
                     p = p.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
                     let order_len = usize::try_from(take_u32_le(payload, &mut p)?)
                         .map_err(|_| LimboError::IntegerOverflow)?;
@@ -7437,6 +7448,19 @@ impl<R: std::io::Read> SnapshotReader<R> {
                         .ok_or_else(|| corrupt("snapshot v2 tree_meta order truncated"))?;
                     if order_end != payload.len() {
                         return Err(corrupt("snapshot v2 tree_meta has trailing payload bytes"));
+                    }
+                    if tree_id == 0 && exists {
+                        return Err(corrupt("snapshot v2 reserved tree_id 0 cannot exist"));
+                    }
+                    if !exists && !order_bytes.is_empty() {
+                        return Err(corrupt(
+                            "snapshot v2 nonexistent tree_meta cannot carry order bytes",
+                        ));
+                    }
+                    if (tree_id == 1 || tree_id == 2) && !order_bytes.is_empty() {
+                        return Err(corrupt(
+                            "snapshot v2 system tree cannot carry custom order bytes",
+                        ));
                     }
                     let tree_idx = usize::try_from(tree_id).map_err(|_| LimboError::TooBig)?;
                     let Some(seen_slot) = seen_trees.get_mut(tree_idx) else {

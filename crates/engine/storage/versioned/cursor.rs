@@ -671,19 +671,24 @@ pub enum Access {
 }
 
 /// Cold per-cursor cache used solely when [`Access::Speculative`] is active (`None` on all
-/// standalone read/write cursors). Every buffered row byte is charged to `source` before pushing
-/// and refunded strictly after freeing `rows`.
+/// standalone read/write cursors). Merged rows are pre-charged to `source` before retention and
+/// refunded strictly after freeing `rows`; `VersionedCursor::rows` materializes only one
+/// [`super::page::PAGE_SIZE`]-bounded window `[window_start..window_end]` at a time.
 struct SpeculativeCursor {
     overlay: SharedSpeculative,
     source: Option<Arc<dyn super::memory::Source>>,
     charged_rows: u64,
     cached_seq: u64,
     rows: Vec<(Vec<u8>, Vec<u8>)>,
+    window_start: usize,
+    window_end: usize,
 }
 
 impl SpeculativeCursor {
     fn clear_rows(&mut self) {
         drop(std::mem::take(&mut self.rows));
+        self.window_start = 0;
+        self.window_end = 0;
         let refund = self.charged_rows;
         self.charged_rows = 0;
         if refund > 0 {
@@ -930,6 +935,8 @@ impl VersionedCursor {
                     charged_rows: 0,
                     cached_seq: u64::MAX,
                     rows: Vec::new(),
+                    window_start: 0,
+                    window_end: 0,
                 })),
             ),
         };
@@ -1010,8 +1017,14 @@ impl VersionedCursor {
         self.blob = None;
         self.blob_expired = false;
         self.rows.exact = false;
-        self.rows.bytes.clear();
-        self.rows.at.clear();
+        let retain_cap = super::page::PAGE_SIZE.saturating_mul(2);
+        if self.rows.bytes.capacity() > retain_cap {
+            self.rows.bytes = Vec::new();
+            self.rows.at = Vec::new();
+        } else {
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+        }
         self.rows.joined.row = None;
         if self.rows.joined.value.capacity() > 0 {
             self.rows.joined.value = Vec::new();
@@ -1036,6 +1049,8 @@ impl VersionedCursor {
                     charged_rows: 0,
                     cached_seq: u64::MAX,
                     rows: Vec::new(),
+                    window_start: 0,
+                    window_end: 0,
                 })),
             ),
         };
@@ -1051,8 +1066,14 @@ impl VersionedCursor {
         self.blob = None;
         self.blob_expired = false;
         self.rows.exact = false;
-        self.rows.bytes.clear();
-        self.rows.at.clear();
+        let retain_cap = super::page::PAGE_SIZE.saturating_mul(2);
+        if self.rows.bytes.capacity() > retain_cap {
+            self.rows.bytes = Vec::new();
+            self.rows.at = Vec::new();
+        } else {
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+        }
         self.rows.joined.row = None;
         self.rows.bump_copy();
         Ok(())
@@ -1200,9 +1221,17 @@ impl VersionedCursor {
                 Ok(true)
             })?;
         }
+        let overlay_bound = ov.overlay_tree_row_bytes_bound(self.tree)?;
+        if overlay_bound > 0 {
+            live.source.take("speculative_cursor_rows", overlay_bound)?;
+            live.charged = live
+                .charged
+                .checked_add(overlay_bound)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
         let cmp = self.order.comparator();
         let live_rows = std::mem::take(&mut live.rows);
-        let live_charged = live.charged;
+        let pre_charged = live.charged;
         let merged = ov.merge_tree_rows(self.tree, live_rows, &*cmp);
         let mut merged_bytes: u64 = 0;
         for (k, v) in &merged {
@@ -1210,32 +1239,78 @@ impl VersionedCursor {
                 .checked_add(speculative_row_bytes(k.len(), v.len())?)
                 .ok_or(LimboError::IntegerOverflow)?;
         }
-        if merged_bytes > live_charged {
-            let extra = merged_bytes.saturating_sub(live_charged);
+        if merged_bytes > pre_charged {
+            let extra = merged_bytes.saturating_sub(pre_charged);
             if let Err(err) = source.take("speculative_cursor_rows", extra) {
                 drop(merged);
                 return Err(err);
             }
-        } else if live_charged > merged_bytes {
-            source.give(live_charged.saturating_sub(merged_bytes));
+        } else if pre_charged > merged_bytes {
+            source.give(pre_charged.saturating_sub(merged_bytes));
         }
         live.charged = 0;
         spec.rows = merged;
+        spec.window_start = 0;
+        spec.window_end = 0;
         spec.charged_rows = merged_bytes;
         spec.cached_seq = seq;
         Ok(seq)
     }
 
-    fn load_speculative_slice(
+    fn load_speculative_window(
         &mut self,
-        start_idx: usize,
-        end_idx: usize,
+        anchor_idx: usize,
+        forward: bool,
         seq: u64,
-        at_idx: usize,
     ) -> Result<()> {
-        let Some(ref spec) = self.speculative else {
+        let Some(ref mut spec) = self.speculative else {
             return Err(ended());
         };
+        let total = spec.rows.len();
+        if anchor_idx >= total {
+            spec.window_start = total;
+            spec.window_end = total;
+            self.rows.bytes.clear();
+            self.rows.at.clear();
+            self.rows.end = true;
+            self.rows.mutation_seq = seq;
+            self.at = At::Nowhere;
+            return Ok(());
+        }
+        let budget = super::page::PAGE_SIZE;
+        let (win_start, win_end, at_idx) = if forward {
+            let mut end = anchor_idx;
+            let mut bytes = 0usize;
+            while let Some((k, v)) = spec.rows.get(end) {
+                let row_bytes = k.len().saturating_add(v.len());
+                if end > anchor_idx && bytes.saturating_add(row_bytes) > budget {
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                end = end.saturating_add(1);
+            }
+            (anchor_idx, end, 0usize)
+        } else {
+            let mut start = anchor_idx;
+            let mut bytes = 0usize;
+            while let Some((k, v)) = spec.rows.get(start) {
+                let row_bytes = k.len().saturating_add(v.len());
+                if start < anchor_idx && bytes.saturating_add(row_bytes) > budget {
+                    start = start.saturating_add(1);
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                let Some(prev) = start.checked_sub(1) else {
+                    break;
+                };
+                start = prev;
+            }
+            let end = anchor_idx.saturating_add(1);
+            let at = anchor_idx.saturating_sub(start);
+            (start, end, at)
+        };
+        spec.window_start = win_start;
+        spec.window_end = win_end;
         self.rows.bump_copy();
         self.rows.exact = false;
         self.rows.leaf = 0;
@@ -1244,12 +1319,12 @@ impl VersionedCursor {
         self.rows.high = None;
         self.rows.right = None;
         self.rows.edge = None;
-        self.rows.end = true;
+        self.rows.end = win_end >= total;
         self.rows.mutation_seq = seq;
         self.rows.bytes.clear();
         self.rows.at.clear();
         self.rows.joined.row = None;
-        let slice = spec.rows.get(start_idx..end_idx).unwrap_or(&[]);
+        let slice = spec.rows.get(win_start..win_end).unwrap_or(&[]);
         for (k, v) in slice {
             self.rows.at.push((self.rows.bytes.len(), k.len(), v.len()));
             self.rows.bytes.extend_from_slice(k);
@@ -1299,7 +1374,7 @@ impl VersionedCursor {
             self.at = At::Nowhere;
             return Ok(false);
         }
-        self.load_speculative_slice(start_idx, total, seq, 0)?;
+        self.load_speculative_window(start_idx, true, seq)?;
         Ok(true)
     }
 
@@ -1341,7 +1416,7 @@ impl VersionedCursor {
             return Ok(false);
         }
         let last = end_idx.saturating_sub(1);
-        self.load_speculative_slice(0, end_idx, seq, last)?;
+        self.load_speculative_window(last, false, seq)?;
         Ok(true)
     }
 
@@ -1723,6 +1798,17 @@ impl VersionedCursor {
                         self.at = At::Row(next);
                         return Ok(());
                     }
+                    if let Some(ref spec) = self.speculative {
+                        let next_global = spec.window_end;
+                        let seq = spec.cached_seq;
+                        let cur_key = self.rows.key(i)?.to_vec();
+                        if let Some((next_key, _)) = spec.rows.get(next_global) {
+                            let next_key = next_key.clone();
+                            self.note(Some(&cur_key), Some(&next_key))?;
+                            return self.load_speculative_window(next_global, true, seq);
+                        }
+                        return self.note(Some(&cur_key), None);
+                    }
                     // Past the copy's last row, where the copy stops short of the leaf's end
                     // (copied going back): the rest of this leaf, then on (T-NS.1.1).
                     if !self.rows.end {
@@ -1760,6 +1846,18 @@ impl VersionedCursor {
                         self.note(Some(self.rows.key(prev)?), Some(self.rows.key(i)?))?;
                         self.at = At::Row(prev);
                         return Ok(());
+                    }
+                    if let Some(ref spec) = self.speculative {
+                        let cur_key = self.rows.key(i)?.to_vec();
+                        let seq = spec.cached_seq;
+                        if let Some(prev_global) = spec.window_start.checked_sub(1) {
+                            if let Some((prev_key, _)) = spec.rows.get(prev_global) {
+                                let prev_key = prev_key.clone();
+                                self.note(Some(&prev_key), Some(&cur_key))?;
+                                return self.load_speculative_window(prev_global, false, seq);
+                            }
+                        }
+                        return self.note(None, Some(&cur_key));
                     }
                 }
                 CursorKey::from_slice(self.rows.key(i)?)
@@ -3058,6 +3156,12 @@ impl VersionedCursor {
     fn count_rows(&mut self) -> Result<usize> {
         // A count reads every row and every gap: the whole tree, kept once.
         self.note(None, None)?;
+        if self.speculative.is_some() {
+            let _ = self.refresh_speculative_rows()?;
+            let count = self.speculative.as_ref().map_or(0, |spec| spec.rows.len());
+            self.at = At::Nowhere;
+            return Ok(count);
+        }
         let mut n = 0usize;
         let mut found = self.first_after(&Point::First, None)?;
         while found {
