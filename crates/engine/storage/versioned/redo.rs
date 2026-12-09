@@ -1941,16 +1941,19 @@ impl StripeTurn {
 
     /// Discards every pending record with `ts <= ceiling` from this turn buffer so commits already
     /// durably covered by a checkpoint (`Redo::cut`) are never flushed behind newer records later.
-    fn drop_through(&mut self, ceiling: u64) {
+    /// Returns the exact number of discarded framed bytes.
+    fn drop_through(&mut self, ceiling: u64) -> u64 {
         if self.index.is_empty() || self.first_ts > ceiling {
-            return;
+            return 0;
         }
         if self.last_ts <= ceiling {
+            let dropped = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
             self.clear_reset();
-            return;
+            return dropped;
         }
         let mut discarded = Self::new();
         let _ = self.take_through_reusing(ceiling, &mut discarded);
+        u64::try_from(discarded.bytes.len()).unwrap_or(u64::MAX)
     }
 
     fn earliest_above(&self, lane_durable: u64) -> Option<u64> {
@@ -4706,7 +4709,9 @@ impl Redo {
         let other = 1usize.saturating_sub(from);
         if self.held(other) > 0 {
             if let Some(slot) = self.turn_sealed_max_ts.get(other) {
-                if slot.load(Ordering::Acquire) == 0 {
+                let frozen = slot.load(Ordering::Acquire);
+                let floor = halves.floor.load(Ordering::Acquire);
+                if frozen == 0 || floor < frozen {
                     slot.store(checkpoint_ts, Ordering::Release);
                 }
             }
@@ -4717,6 +4722,21 @@ impl Redo {
         }
         self.turn.store(other, Ordering::Release);
         Ok(from)
+    }
+
+    /// True when [`Redo::held_by_checkpoint`] at `checkpoint_ts` would discard the open parity's
+    /// pre-checkpoint `below` tally or raise `floor` past an active [`RedoFloorPin`] protecting
+    /// `<= split_ts` (in which case the caller must settle the spanning epoch seal first).
+    pub(crate) fn needs_pinned_seal_before_drop(&self, checkpoint_ts: u64) -> bool {
+        let Some(halves) = self.halves.get(self.current_parity()) else {
+            return false;
+        };
+        let split_ts = halves.split_ts.load(Ordering::Acquire);
+        if split_ts > checkpoint_ts || !self.is_turn_pinned(split_ts) {
+            return false;
+        }
+        halves.floor.load(Ordering::Acquire) < split_ts
+            || halves.below_count.load(Ordering::Acquire) > 0
     }
 
     /// Checkpoint `checkpoint_ts` is durable (call while no commit publishes, before its cut): it
@@ -5134,6 +5154,7 @@ impl Redo {
                     if let Some(logged) = self.logged.get(current_turn) {
                         logged.fetch_add(n, Ordering::AcqRel);
                     }
+                    self.logged_since_settled.fetch_add(n, Ordering::AcqRel);
                     self.flushes.fetch_add(1, Ordering::Relaxed);
                     let d = lane.durable.load(Ordering::Acquire).max(seal_ts).max(ts);
                     lane.durable.fetch_max(d, Ordering::AcqRel);
@@ -5349,10 +5370,12 @@ impl Redo {
                         ends.sealed_through = ends.sealed_through.max(seal_ts);
                     }
                     if seal_len > 0 {
+                        let seal_u64 = u64::try_from(seal_len).unwrap_or(0);
                         if let Some(logged) = self.logged.get(t) {
-                            logged
-                                .fetch_add(u64::try_from(seal_len).unwrap_or(0), Ordering::AcqRel);
+                            logged.fetch_add(seal_u64, Ordering::AcqRel);
                         }
+                        self.logged_since_settled
+                            .fetch_add(seal_u64, Ordering::AcqRel);
                     }
                 }
                 for mut st in drained {
@@ -5705,6 +5728,12 @@ impl Redo {
 
     /// Exact gap-free durable commit prefix across untouched lanes, parallel in-flight appends,
     /// recovery, and retried checkpoints (`docs/design/engine.md §16.2`, `T-T1.3.1`).
+    ///
+    /// Callers using parallel epochs (`Op::EpochSeal`) must clamp this value with
+    /// `Clock::seal_fence()` (as `Database::durable()` and `Clock::advance_durable()` do): when
+    /// lane 0 has no pending data records and a concurrent post-seal serial commit raises
+    /// `self.appended` while lane 0's `Op::EpochSeal` is still in flight or has failed,
+    /// `Redo::durable()` alone reflects data-record durability and does not gate on the seal.
     pub fn durable(&self) -> u64 {
         let cp = self.checkpoint_durable.load(Ordering::Acquire);
         let min_inflight = self.min_in_flight();
@@ -5790,6 +5819,7 @@ impl Redo {
             return Ok(());
         }
         let other = 1usize.saturating_sub(turn);
+        let mut other_dropped_folded = 0u64;
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
             for stripe in lane.stripes() {
@@ -5825,7 +5855,10 @@ impl Redo {
                 *e = 0;
             }
             ends.scratch = Vec::new();
-            let d = lane.durable.load(Ordering::Acquire).max(covered);
+            let other_covered = self
+                .min_pinned_redo_floor()
+                .map_or(covered, |pin| covered.min(pin.saturating_sub(1)));
+            let d = lane.durable.load(Ordering::Acquire).max(other_covered);
             for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     let has_other = bucket
@@ -5834,11 +5867,28 @@ impl Redo {
                         .is_some_and(|f| f.load(Ordering::Acquire));
                     if has_other || bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
                         let mut p = bucket.pending.lock();
-                        if let Some(tb) = p.turns.get_mut(other) {
-                            tb.drop_through(d);
+                        let dropped = if let Some(tb) = p.turns.get_mut(other) {
+                            let dropped = tb.drop_through(d);
                             if let Some(flag) = bucket.has_pending.get(other) {
                                 flag.store(!tb.index.is_empty(), Ordering::Release);
                             }
+                            dropped
+                        } else {
+                            0
+                        };
+                        if dropped > 0 {
+                            let mut rem = dropped;
+                            if let Some(unrep) = bucket.unreported_logged.get(other) {
+                                let mut taken = 0u64;
+                                let _ =
+                                    unrep.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        let take = cur.min(rem);
+                                        taken = take;
+                                        (take > 0).then(|| cur.saturating_sub(take))
+                                    });
+                                rem = rem.saturating_sub(taken);
+                            }
+                            other_dropped_folded = other_dropped_folded.saturating_add(rem);
                         }
                         let next_dirty = p.earliest_undurable(d);
                         bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
@@ -5865,6 +5915,15 @@ impl Redo {
             }
             owed.store(false, Ordering::Release);
             drop(cutting);
+        }
+        if other_dropped_folded > 0 {
+            if let Some(logged) = self.logged.get(other) {
+                let _ = logged
+                    .0
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        Some(cur.saturating_sub(other_dropped_folded))
+                    });
+            }
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
@@ -8472,6 +8531,115 @@ mod tests {
         assert_eq!(
             replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
             vec![40, 50, 51]
+        );
+    }
+
+    /// Do: (1) pin `RedoFloorPin(2)` after a refused checkpoint freezes turn 0 at `1`, buffer
+    /// un-flushed commit `2` in turn 1, run `cut(0, 2)`, then append and sync `3`; (2) repeat
+    /// without a pin and check `held(other)` / `logged()` immediately after `cut(0, 2)`; (3) check
+    /// `logged_since_settled()` increments symmetrically by `EPOCH_SEAL_RECORD_LEN` across both
+    /// seal-only (`turn_to_flush == None`) and `vectored_epoch_fast` seal flush paths (`T-T1.3.1`,
+    /// `AC-T1.12.1`).
+    /// Expect: (1) pinned commit `2` survives `cut(0, 2)` and replays `[2, 3]`; (2) unpinned
+    /// `cut(0, 2)` leaves zero phantom bytes (`held(0) == 0`, `held(1) == 0`, `logged() == 0`);
+    /// (3) `logged_since_settled` includes exact `EPOCH_SEAL_RECORD_LEN` on both seal paths.
+    #[test]
+    fn w4_b1a_cut_preserves_pinned_other_turn_and_subtracts_dropped_logged_bytes() {
+        let push_serial = |redo: &Redo, lane: LaneId, ts: u64| {
+            let mut raw = Vec::new();
+            encode_op_into(
+                &mut raw,
+                &Op::Put {
+                    tree: 0,
+                    key: format!("k{ts}").into_bytes(),
+                    value: format!("v{ts}").into_bytes(),
+                },
+            )
+            .unwrap();
+            let frame = PreparedFrame::prepare_raw(&raw, 1).unwrap();
+            let ready = redo.ready_framed(lane, ts, &frame, &raw).unwrap();
+            redo.push_framed(ready).unwrap();
+        };
+
+        // Part 1: RedoFloorPin(2) preserves un-flushed commit 2 in active turn 1 across cut(0, 2).
+        let disk_pinned: Arc<dyn Disk> = Arc::new(Simulated::new(181, 2).unwrap());
+        let redo_pinned = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        let l0 = redo_pinned.lane();
+        push_serial(&redo_pinned, l0, 1);
+        redo_pinned.sync(&*disk_pinned, l0, 1).unwrap();
+        assert_eq!(redo_pinned.switch(1).unwrap(), 0);
+        let _pin = redo_pinned.pin_redo_floor(2);
+        push_serial(&redo_pinned, l0, 2);
+        assert_eq!(redo_pinned.switch(2).unwrap(), 0);
+        redo_pinned.cut(&*disk_pinned, 0, 2).unwrap();
+        assert_eq!(redo_pinned.checkpoint_durable(), 2);
+        assert!(
+            redo_pinned.held(1) > 0,
+            "pinned un-flushed commit 2 must remain accounted in turn 1"
+        );
+        push_serial(&redo_pinned, l0, 3);
+        redo_pinned.sync(&*disk_pinned, l0, 3).unwrap();
+        let replay = merge(read(&*disk_pinned).unwrap(), 2, 1).unwrap();
+        assert_eq!(replay.newest, 3);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        // Part 2: Without a pin, cut(0, 2) evicts turn 1's pending commit 2 AND subtracts its
+        // bytes from unreported_logged/logged so zero phantom bytes remain.
+        let disk_unpinned: Arc<dyn Disk> = Arc::new(Simulated::new(182, 2).unwrap());
+        let redo_unpinned = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        let l0u = redo_unpinned.lane();
+        push_serial(&redo_unpinned, l0u, 1);
+        redo_unpinned.sync(&*disk_unpinned, l0u, 1).unwrap();
+        assert_eq!(redo_unpinned.switch(1).unwrap(), 0);
+        push_serial(&redo_unpinned, l0u, 2);
+        assert!(redo_unpinned.held(1) > 0);
+        assert_eq!(redo_unpinned.switch(2).unwrap(), 0);
+        redo_unpinned.cut(&*disk_unpinned, 0, 2).unwrap();
+        assert_eq!(redo_unpinned.held(0), 0);
+        assert_eq!(
+            redo_unpinned.held(1),
+            0,
+            "dropped opposite-turn bytes must not remain as phantom held(1)"
+        );
+        assert_eq!(
+            redo_unpinned.logged(),
+            0,
+            "dropped opposite-turn bytes must not remain as phantom logged()"
+        );
+
+        // Part 3: Op::EpochSeal bytes increment logged_since_settled symmetrically on both
+        // seal-only (`turn_to_flush == None`) and `vectored_epoch_fast` flush paths.
+        let disk_seal: Arc<dyn Disk> = Arc::new(Simulated::new(183, 2).unwrap());
+        let redo_seal = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        let seal_bytes = u64::try_from(EPOCH_SEAL_RECORD_LEN).unwrap();
+
+        // Seal-only path (lane 0 has zero pending records).
+        let before_empty = redo_seal.logged_since_settled();
+        let _ = redo_seal.flip_epoch_parity(2);
+        redo_seal
+            .sync_all_arc_with_seal(&disk_seal, 2, Some((0, 2)))
+            .unwrap();
+        assert_eq!(
+            redo_seal.logged_since_settled() - before_empty,
+            seal_bytes,
+            "seal-only flush path must add EPOCH_SEAL_RECORD_LEN to logged_since_settled"
+        );
+
+        // Vectored epoch fast path (lane 0 has one FLAG_EPOCH_MEMBER record fused with seal).
+        parallel(&redo_seal, 0, 3, 0);
+        redo_seal.fold_all_unreported();
+        let before_fast = redo_seal.logged_since_settled();
+        let _ = redo_seal.flip_epoch_parity(4);
+        redo_seal
+            .sync_all_arc_with_seal(&disk_seal, 4, Some((2, 4)))
+            .unwrap();
+        assert_eq!(
+            redo_seal.logged_since_settled() - before_fast,
+            seal_bytes,
+            "vectored_epoch_fast seal flush path must add EPOCH_SEAL_RECORD_LEN to logged_since_settled"
         );
     }
 }

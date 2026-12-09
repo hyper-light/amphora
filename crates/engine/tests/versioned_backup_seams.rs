@@ -3335,3 +3335,207 @@ fn s1c_redo_floor_pin_survives_multi_checkpoint_rotations_under_concurrent_write
         "expected exact remaining post-turn0 records plus final insert"
     );
 }
+
+/// Regression test for `REV-W4-B1A` Blocker 1 (`AC-T1.12.1`, `T-T1.3.1`):
+/// 1. A checkpoint completing inside an open parallel epoch while `RedoFloorPin` is held must
+///    settle the spanning epoch before `held_by_checkpoint` drops `below`, so
+///    `read_committed_redo_records(after_ts, Some(durable))` returns every post-base commit with
+///    zero spurious truncation gap.
+/// 2. Advancing the pin past turn 0 and running a second checkpoint inside a new open parallel
+///    epoch legally truncates turn 0: `read_committed_redo_records(turn0_max, Some(durable2))`
+///    succeeds across the new seals while `read_committed_redo_records(after_ts, Some(durable2))`
+///    fails closed with `InvalidArgument` (never admitting an unvouched gap).
+/// 3. Dropping the pin and checkpointing again reclaims old turns cleanly and survives reopen with
+///    every acknowledged row intact.
+#[test]
+fn w4_b1a_pinned_checkpoint_in_open_parallel_epoch_preserves_pitr_across_pin_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("w4_b1a_pinned_open_epoch.db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        Arc::clone(&io),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(&setup, "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT)");
+    exec_sql_retry(&setup, "INSERT INTO kv VALUES (1, 'base')");
+
+    let storage = setup.versioned_storage().unwrap();
+    let mut base_buf = Vec::new();
+    let base = storage.export_consistent_base(&mut base_buf).unwrap();
+    let mut pin = storage
+        .pin_redo_floor_on_gen(base.gen_id, base.snap_ts.saturating_add(1))
+        .expect("pin on active generation");
+    let after_ts = base.snap_ts;
+
+    // Phase 1: open parallel epoch -> checkpoint -> more parallel writes -> durable flush.
+    let writer = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    writer.set_versioned_deferred_sync(true);
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (2, 'p2')");
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (3, 'p3')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (4, 'p4')");
+    let flusher = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (5, 'p5')");
+    let durable1 = storage.durable_published();
+
+    let recs1 = storage
+        .read_committed_redo_records(after_ts, Some(durable1))
+        .expect("pinned checkpoint inside open parallel epoch must preserve all post-base records");
+    assert_eq!(
+        recs1.len(),
+        4,
+        "expected exact 4 post-base committed inserts [2..=5], got {:?}",
+        recs1.iter().map(|e| e.record.ts).collect::<Vec<_>>()
+    );
+
+    // Phase 2: advance pin past turn 0, open another parallel epoch, run a second checkpoint
+    // (truncating turn 0 while keeping turn 1 pinned), then finish the epoch durably.
+    let segs1 = storage.inspect_redo_segments().unwrap();
+    let turn0_max = segs1
+        .iter()
+        .filter(|s| s.turn == 0)
+        .filter_map(|s| s.max_ts)
+        .max()
+        .expect("turn 0 must hold pre-checkpoint commits while pinned");
+    let expected_after_turn0 = recs1
+        .iter()
+        .filter(|e| e.record.ts > turn0_max)
+        .count()
+        .saturating_add(4);
+    pin.advance(turn0_max.saturating_add(1));
+
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (6, 'p6')");
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (7, 'p7')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (8, 'p8')");
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (9, 'p9')");
+    let durable2 = storage.durable_published();
+
+    let recs2 = storage
+        .read_committed_redo_records(turn0_max, Some(durable2))
+        .expect("reading from advanced RedoFloorPin after turn-0 truncation must succeed");
+    assert_eq!(
+        recs2.len(),
+        expected_after_turn0,
+        "expected exact post-turn0 committed records after pin.advance"
+    );
+    let truncated_err = storage.read_committed_redo_records(after_ts, Some(durable2));
+    assert!(
+        matches!(truncated_err, Err(LimboError::InvalidArgument(_))),
+        "reading before legally truncated turn 0 must still fail closed InvalidArgument, got {truncated_err:?}"
+    );
+
+    // Phase 3: drop pin, run another open-epoch checkpoint + durable flush + idle reclaim, then
+    // reopen from disk and verify every committed row [1..=11] survives cleanly.
+    drop(pin);
+    exec_sql_retry(&writer, "INSERT INTO kv VALUES (10, 'p10')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    exec_sql_retry(&flusher, "INSERT INTO kv VALUES (11, 'p11')");
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    drop(flusher);
+    drop(writer);
+    drop(storage);
+    drop(setup);
+    drop(db);
+
+    let reopened = Database::open(
+        io,
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let check = reopened
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let mut ids = Vec::new();
+    let mut stmt = check.prepare("SELECT id FROM kv ORDER BY id").unwrap();
+    stmt.run_with_row_callback(|row| {
+        if let Value::Numeric(amphora_engine::Numeric::Integer(id)) = row.get_value(0) {
+            ids.push(*id);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids, (1..=11).collect::<Vec<i64>>());
+}
+
+/// Regression test for `REV-W4-B1A` Blocker 2 (`AC-T1.12.1`, `T-T1.3.1`):
+/// After `pin.advance(2)` leaves turn 0 (`frozen_max = 1`) unpinned while protecting `ts >= 2` in
+/// active turn 1, Checkpoint 2's `Redo::cut(0, 2)` must truncate turn 0 without evicting un-flushed
+/// commit `t2 = 2` from turn 1 — for BOTH routed (`commit_routed(..., false)`) and pure serial
+/// (`commit(..., false)`) commits.
+#[test]
+fn w4_b1a_cut_preserves_pinned_other_turn_commits_for_routed_and_serial() {
+    for routed in [true, false] {
+        let seed = if routed { 242 } else { 243 };
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(seed, 2).unwrap());
+        let db = Arc::new(VDatabase::open(Arc::clone(&disk), 2_000, 1, cmp).unwrap());
+        let l0 = db.lane();
+        let mut d = Descender::new();
+
+        let mut pin = db.pin_redo_floor(1);
+        let mut tx1 = db.begin().unwrap();
+        db.put(&mut d, &mut tx1, 0, b"k1", b"v1").unwrap();
+        let t1 = db.commit(tx1, &mut d, l0, true).unwrap();
+        assert_eq!(t1, 1);
+
+        let ckpt1 = db.checkpoint().unwrap();
+        assert_eq!(ckpt1, t1);
+
+        pin.advance(t1 + 1);
+        assert_eq!(pin.floor_ts(), 2);
+
+        let mut tx2 = db.begin().unwrap();
+        db.put(&mut d, &mut tx2, 0, b"k2", b"v2").unwrap();
+        let t2 = if routed {
+            db.commit_routed(tx2, &mut d, false).unwrap().0
+        } else {
+            db.commit(tx2, &mut d, l0, false).unwrap()
+        };
+        assert_eq!(t2, 2);
+
+        let ckpt2 = db.checkpoint().unwrap();
+        assert_eq!(ckpt2, t2);
+
+        let mut tx3 = db.begin().unwrap();
+        db.put(&mut d, &mut tx3, 0, b"k3", b"v3").unwrap();
+        let t3 = db.commit(tx3, &mut d, l0, true).unwrap();
+        assert!(t3 > t2);
+        db.sync_through(t3).unwrap();
+
+        let entries = db
+            .read_committed_redo_records(t1, None)
+            .expect("pinned commit t2 in active turn must not be evicted by Redo::cut");
+        let got_ts: Vec<u64> = entries.iter().map(|e| e.record.ts).collect();
+        assert_eq!(
+            got_ts,
+            vec![t2, t3],
+            "routed={routed}: expected exact pinned commits [{t2}, {t3}], got {got_ts:?}"
+        );
+    }
+}

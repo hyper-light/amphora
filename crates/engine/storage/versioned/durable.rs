@@ -7774,9 +7774,22 @@ impl Database {
         })?;
         let finish = || -> Result<Checkpointed> {
             Journal::apply(&*self.disk, &stamp, &pages)?;
-            self.v
-                .clock
-                .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
+            let need_pinned_seal = self.v.clock.at_publish(|_| {
+                if self.v.clock.has_pending_seal()
+                    && self.redo.needs_pinned_seal_before_drop(stamp.ts)
+                {
+                    true
+                } else {
+                    self.redo.held_by_checkpoint(stamp.ts);
+                    false
+                }
+            });
+            if need_pinned_seal {
+                let _ = self.flush_durable_through(stamp.ts)?;
+                self.v
+                    .clock
+                    .at_publish(|_| self.redo.held_by_checkpoint(stamp.ts));
+            }
             self.v.pool.settle(epoch, stamp.allocated)?;
             self.settled_ts.store(stamp.ts, Ordering::Release);
             // Commits up to T are in the file now; the redo file switched from holds no others.
