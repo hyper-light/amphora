@@ -777,7 +777,7 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
     // pooled client between requests. A dead peer's link is closed when it opens its next.
     socket.set_read_timeout(None)?;
     match kind {
-        [RECORDS] | [CONTROL] => {
+        [kind @ (RECORDS | CONTROL)] => {
             let mut from = [0u8; 8];
             r.read_exact(&mut from)?;
             let from = u64::from_le_bytes(from);
@@ -785,57 +785,66 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                 from != shared.node && shared.ids.contains(&from),
                 "records from {from}, not a peer"
             );
+            let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
             let link = socket.try_clone()?;
             let conn_id = shared.next_link_id.fetch_add(1, Ordering::Relaxed);
             if let Some((_, old)) = shared
                 .links
                 .lock()
                 .map_err(|_| anyhow!("links poisoned"))?
-                .insert((from, kind[0]), (conn_id, link))
+                .insert((from, kind), (conn_id, link))
             {
                 let _ = old.shutdown(std::net::Shutdown::Both);
             }
-            let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
-            let read_res: anyhow::Result<()> = loop {
+            struct PeerLinkGuard<'a> {
+                shared: &'a Shared,
+                handle: &'a crate::replication::ReplicaHandle,
+                from: u64,
+                kind: u8,
+                conn_id: u64,
+            }
+            impl Drop for PeerLinkGuard<'_> {
+                fn drop(&mut self) {
+                    let still_current = self.shared.links.lock().ok().is_some_and(|mut links| {
+                        if links
+                            .get(&(self.from, self.kind))
+                            .is_some_and(|(id, _)| *id == self.conn_id)
+                        {
+                            links.remove(&(self.from, self.kind));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if self.kind == RECORDS && still_current {
+                        let _ = self.handle.peer_disconnected(self.from);
+                    }
+                }
+            }
+            let _link_guard = PeerLinkGuard {
+                shared,
+                handle: &handle,
+                from,
+                kind,
+                conn_id,
+            };
+            loop {
                 // The replica's wire record bound in force (QB.1), read at each record.
                 let wire = handle.wire_bytes();
                 let mut len = [0u8; 4];
-                if let Err(err) = r.read_exact(&mut len) {
-                    break Err(err.into());
-                }
-                let len = match usize::try_from(u32::from_le_bytes(len)) {
-                    Ok(n) => n,
-                    Err(err) => break Err(err.into()),
-                };
+                r.read_exact(&mut len)?;
+                let len = usize::try_from(u32::from_le_bytes(len))?;
                 if len > wire {
-                    break Err(anyhow!(
+                    return Err(anyhow!(
                         "a record of {len} bytes, past the replica's {wire}"
                     ));
                 }
                 let mut bytes = vec![0u8; len];
-                if let Err(err) = r.read_exact(&mut bytes) {
-                    break Err(err.into());
-                }
+                r.read_exact(&mut bytes)?;
                 if !shared.cut.load(Ordering::Relaxed) {
                     let _ = handle.receive(from, bytes, after(shared.deadline)?);
                 }
-            };
-            let still_current = shared.links.lock().ok().is_some_and(|mut links| {
-                if links
-                    .get(&(from, kind[0]))
-                    .is_some_and(|(id, _)| *id == conn_id)
-                {
-                    links.remove(&(from, kind[0]));
-                    true
-                } else {
-                    false
-                }
-            });
-            if kind[0] == RECORDS && still_current {
-                let _ = handle.peer_disconnected(from);
             }
-            read_res?;
-            Ok(())
         }
         [CLIENT] => loop {
             let Some(line) = read_line(&mut r)? else {

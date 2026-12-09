@@ -82,24 +82,32 @@ impl Wake for WakeSignal {
     }
 }
 
-/// Serializes tests that temporarily tighten the process-wide `amphora::memory::process()` budget.
-static BUDGET_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes tests that inspect or tighten the process-wide `amphora::memory::process()` budget.
+static PROCESS_BUDGET_LOCK: Mutex<()> = Mutex::new(());
 
-fn lock_budget() -> MutexGuard<'static, ()> {
-    match BUDGET_LOCK.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+/// Compile-time proof that the caller holds `PROCESS_BUDGET_LOCK`.
+struct BudgetLock {
+    _guard: MutexGuard<'static, ()>,
+}
+
+fn lock_budget() -> BudgetLock {
+    BudgetLock {
+        _guard: match PROCESS_BUDGET_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        },
     }
 }
 
-/// RAII guard holding `Use::Sessions` charges so `Use::Images` / `Use::Queues` headroom shrinks to
+/// RAII guard holding process budget charges so `Use::Images` / `Use::Queues` headroom shrinks to
 /// a deterministic tight ceiling, automatically releasing all held bytes on drop (even on panic).
+/// Requires a `&BudgetLock` witness so parallel tests can never race on `memory::process()`.
 struct BudgetSqueezeGuard {
     _charges: Vec<Charge>,
 }
 
 impl BudgetSqueezeGuard {
-    fn squeeze_images_room_to(target_room: u64) -> (Self, u64) {
+    fn squeeze_images_room_to(_lock: &BudgetLock, target_room: u64) -> (Self, u64) {
         let budget = amphora::memory::process();
         let mut charges = Vec::new();
         for _ in 0..16 {
@@ -117,7 +125,7 @@ impl BudgetSqueezeGuard {
         (Self { _charges: charges }, observed)
     }
 
-    fn squeeze_images_room_below(ceiling: u64) -> (Self, u64) {
+    fn squeeze_images_room_below(_lock: &BudgetLock, ceiling: u64) -> (Self, u64) {
         let budget = amphora::memory::process();
         let mut charges = Vec::new();
         for _ in 0..32 {
@@ -140,6 +148,50 @@ impl BudgetSqueezeGuard {
         }
         let observed = budget.room(Use::Images).expect("read exhausted image room");
         (Self { _charges: charges }, observed)
+    }
+
+    fn squeeze_queues_room_to(_lock: &BudgetLock, target_room: u64) -> (Self, u64) {
+        let budget = amphora::memory::process();
+        let mut charges = Vec::new();
+        for _ in 0..32 {
+            let cur = budget.room(Use::Queues).expect("queues room");
+            if cur <= target_room + 512 {
+                break;
+            }
+            let take = cur.saturating_sub(target_room);
+            match budget.take(Use::Sessions, take) {
+                Ok(c) => charges.push(c),
+                Err(_) => break,
+            }
+        }
+        let observed = budget.room(Use::Queues).expect("queues room");
+        (Self { _charges: charges }, observed)
+    }
+
+    /// Charges `Use::Queues` until `room(Use::Images)` drops to `0` while `room(Use::Queues)`
+    /// stays large (because `room(Use::Queues)` excludes `Use::Queues`'s own charges).
+    fn squeeze_images_room_to_zero_via_queues(_lock: &BudgetLock) -> (Self, u64, u64) {
+        let budget = amphora::memory::process();
+        let mut charges = Vec::new();
+        for _ in 0..32 {
+            let img_room = budget.room(Use::Images).expect("read image room");
+            if img_room == 0 {
+                break;
+            }
+            match budget.take(Use::Queues, img_room) {
+                Ok(c) => charges.push(c),
+                Err(_) => {
+                    if let Ok(c) = budget.take(Use::Queues, (img_room / 2).max(1)) {
+                        charges.push(c);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let queues_room = budget.room(Use::Queues).expect("read queues room");
+        let images_room = budget.room(Use::Images).expect("read image room");
+        (Self { _charges: charges }, queues_room, images_room)
     }
 }
 
@@ -436,44 +488,31 @@ fn has_any_snap_files(dir: &Path) -> bool {
 }
 
 fn wait_for_zero_leaked_gens(
+    signal: &WakeSignal,
     versioned_dir: &Path,
     expected_len: usize,
     timeout: Duration,
 ) -> Vec<String> {
     let deadline = Instant::now() + timeout;
-    let gate = (Mutex::new(()), Condvar::new());
     loop {
         let gens = list_gen_dirs(versioned_dir);
         if gens.len() == expected_len || Instant::now() >= deadline {
             return gens;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        let guard = match gate.0.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let _ = gate
-            .1
-            .wait_timeout(guard, left.min(Duration::from_millis(5)));
+        signal.wait_timeout(left.min(Duration::from_millis(5)));
     }
 }
 
-fn wait_for_zero_images_held(timeout: Duration) -> u64 {
+fn wait_for_zero_images_held(signal: &WakeSignal, timeout: Duration) -> u64 {
     let deadline = Instant::now() + timeout;
-    let gate = (Mutex::new(()), Condvar::new());
     loop {
         let held = amphora::memory::process().held(Use::Images);
         if held == 0 || Instant::now() >= deadline {
             return held;
         }
         let left = deadline.saturating_duration_since(Instant::now());
-        let guard = match gate.0.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let _ = gate
-            .1
-            .wait_timeout(guard, left.min(Duration::from_millis(5)));
+        signal.wait_timeout(left.min(Duration::from_millis(5)));
     }
 }
 
@@ -531,7 +570,7 @@ fn build_data_frame(
 /// budget bytes, `0` leaked staging directories, and byte-for-byte data parity across reopen.
 #[test]
 fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_write_amp() {
-    let _budget_lock = lock_budget();
+    let budget_lock = lock_budget();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cluster = Cluster::open_three(dir.path());
     let leader = cluster.elect_leader(Duration::from_secs(15));
@@ -612,7 +651,7 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
     // > 3.6 MiB logical snapshot we are about to compact and stream!
     let target_budget_room: u64 = 2 * 1024 * 1024;
     let (_squeeze_guard, observed_budget_room) =
-        BudgetSqueezeGuard::squeeze_images_room_to(target_budget_room);
+        BudgetSqueezeGuard::squeeze_images_room_to(&budget_lock, target_budget_room);
     assert!(
         observed_budget_room <= target_budget_room + 128 * 1024,
         "squeezed budget room ({observed_budget_room} B) must be tight (~2 MiB)"
@@ -716,7 +755,7 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
     );
 
     // Proof 3: Zero leaked budget bytes post-transfer.
-    let leaked_ram = wait_for_zero_images_held(Duration::from_secs(5));
+    let leaked_ram = wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5));
     assert_eq!(
         leaked_ram, 0,
         "zero Use::Images bytes may leak after transfer"
@@ -741,7 +780,8 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
         !has_any_snap_files(&follower_vdir),
         "1x write amp: streaming install must NEVER write an intermediate .snap file to disk"
     );
-    let gens = wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5));
+    let gens =
+        wait_for_zero_leaked_gens(&cluster.signal, &follower_vdir, 1, Duration::from_secs(5));
     assert_eq!(
         gens.len(),
         1,
@@ -792,7 +832,7 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
 /// budget bytes, `0` leaked `gen-*` staging directories, and clean recovery once room is restored.
 #[test]
 fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministically() {
-    let _budget_lock = lock_budget();
+    let budget_lock = lock_budget();
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cluster = Cluster::open_three(dir.path());
     let leader = cluster.elect_leader(Duration::from_secs(15));
@@ -860,7 +900,8 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
 
     // Part B: Chunk RAM exhausted below MIN_CHUNK_RAM_BYTES (~8 KiB) -> deterministic TooLarge.
     {
-        let (_ram_guard, squeezed) = BudgetSqueezeGuard::squeeze_images_room_below(6144);
+        let (_ram_guard, squeezed) =
+            BudgetSqueezeGuard::squeeze_images_room_below(&budget_lock, 6144);
         assert!(
             squeezed < 6144,
             "must squeeze Use::Images room below MIN_CHUNK_RAM_BYTES, got {squeezed}"
@@ -877,7 +918,10 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
             "expected Refusal::TooLarge on chunk RAM exhaustion, got {ram_err:?}"
         );
     }
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
 
     // Part C: Leader compacts cleanly, but follower staging disk budget is exhausted ->
     // follower refuses Frame::Start BEFORE CURRENT swap, leaks 0 gens & 0 budget bytes, then
@@ -925,13 +969,17 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
     let expected_before_gens = expected_gens(&gen_before);
     assert_eq!(
         wait_for_zero_leaked_gens(
+            &cluster.signal,
             &follower_vdir,
             expected_before_gens.len(),
             Duration::from_secs(5),
         ),
         expected_before_gens
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
 
     // Restore follower staging disk room and confirm retry installs cleanly via streaming snapshot.
     cluster
@@ -962,9 +1010,12 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
         recovered,
         "follower must catch up once staging disk budget is restored"
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5)).len(),
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
+    assert_eq!(
+        wait_for_zero_leaked_gens(&cluster.signal, &follower_vdir, 1, Duration::from_secs(5)).len(),
         1
     );
 }
@@ -1044,6 +1095,7 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
         );
         let expected_baseline_gens = expected_gens(&baseline_gen);
         let gens = wait_for_zero_leaked_gens(
+            &cluster.signal,
             &follower_vdir,
             expected_baseline_gens.len(),
             Duration::from_secs(5),
@@ -1053,7 +1105,7 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
             "zero leaked staging gen-* dirs"
         );
         assert_eq!(
-            wait_for_zero_images_held(Duration::from_secs(5)),
+            wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
             0,
             "zero leaked Use::Images bytes"
         );
@@ -1284,9 +1336,12 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
         recovered,
         "follower must recover and catch up to {target_idx} after disconnect + corrupt + term jump"
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5)).len(),
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
+    assert_eq!(
+        wait_for_zero_leaked_gens(&cluster.signal, &follower_vdir, 1, Duration::from_secs(5)).len(),
         1
     );
     let total_rows: i64 = cluster
@@ -1518,13 +1573,17 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
     let expected_before_gens = expected_gens(&gen_before);
     assert_eq!(
         wait_for_zero_leaked_gens(
+            &cluster.signal,
             &follower_vdir,
             expected_before_gens.len(),
             Duration::from_secs(5),
         ),
         expected_before_gens
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
     cluster
         .nodes
         .get(&follower)
@@ -1891,7 +1950,10 @@ fn streaming_snapshot_respects_negotiated_smaller_start_ack_and_midstream_shrink
         cluster.applied_index(follower) >= target_idx,
         "follower must complete install under smaller & shrinking negotiated chunk sizes"
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
 }
 
 /// Regression (V2 #2 + V2 #6): Leader rejects premature `Ack { completed: true }` with
@@ -2066,7 +2128,10 @@ fn streaming_snapshot_enforces_stop_and_wait_and_preserves_finalizing_on_stray_d
             >= target_idx),
         "finalizing snapshot must complete cleanly after stray Data"
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
 
     // Part B: Verify stop-and-wait on pipelined Data(0..3) on a fresh follower stream.
     let dir2 = tempfile::tempdir().expect("dir2");
@@ -2147,49 +2212,38 @@ fn streaming_snapshot_enforces_stop_and_wait_and_preserves_finalizing_on_stray_d
 /// `StartAck { max_chunk_bytes: 0 }`).
 #[test]
 fn streaming_snapshot_admission_wire_room_monotonic_and_stream_room_typed_refusal() {
-    let _budget_lock = lock_budget();
+    let budget_lock = lock_budget();
     let dir = tempfile::tempdir().expect("tempdir");
 
     // Part A: `wire_room` monotonicity across `api::REQUEST_MAX` (30 MiB vs 32 MiB + 2 KiB).
     let request_max = u64::try_from(amphora_api::REQUEST_MAX).expect("REQUEST_MAX fits u64");
     let signal = Arc::new(WakeSignal::default());
     let solo = Node::open(dir.path(), 1, &[1, 2, 3], &signal);
-    let squeeze_queues = |target: u64| -> (BudgetSqueezeGuard, u64) {
-        let budget = amphora::memory::process();
-        let mut charges = Vec::new();
-        for _ in 0..32 {
-            let cur = budget.room(Use::Queues).expect("queues room");
-            if cur <= target + 512 {
-                break;
-            }
-            let take = cur.saturating_sub(target);
-            match budget.take(Use::Sessions, take) {
-                Ok(c) => charges.push(c),
-                Err(_) => break,
-            }
-        }
-        let obs = budget.room(Use::Queues).expect("queues room");
-        (BudgetSqueezeGuard { _charges: charges }, obs)
-    };
     let wire_below = {
-        let (_g, _) = squeeze_queues(30 << 20);
+        let (_g, _) = BudgetSqueezeGuard::squeeze_queues_room_to(&budget_lock, 30 << 20);
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && solo.handle().wire_bytes() > (16 << 20) {
-            signal.wait_timeout(Duration::from_millis(10));
+            let left = deadline.saturating_duration_since(Instant::now());
+            signal.wait_timeout(left.min(Duration::from_millis(10)));
         }
         solo.handle().wire_bytes()
     };
     let wire_above = {
-        let (_g, obs) = squeeze_queues(request_max + 2048);
+        let (_g, obs) =
+            BudgetSqueezeGuard::squeeze_queues_room_to(&budget_lock, request_max + 2048);
         assert!(obs > request_max);
-        // Wait at least one rebound tick using Condvar wait (no sleep).
-        signal.wait_timeout(Duration::from_millis(120));
+        // Wait for the actor's rebound tick to update `wire_bytes()` from `wire_below`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && solo.handle().wire_bytes() == wire_below {
+            let left = deadline.saturating_duration_since(Instant::now());
+            signal.wait_timeout(left.min(Duration::from_millis(10)));
+        }
         solo.handle().wire_bytes()
     };
     drop(solo);
     assert!(
-        wire_above >= 4205 && wire_above >= wire_below,
-        "wire_bytes must stay monotonic above REQUEST_MAX: 30 MiB -> {wire_below}, 32 MiB+2 KiB -> {wire_above}"
+        wire_above >= 4205 && wire_above > wire_below,
+        "wire_bytes must stay strictly monotonic above REQUEST_MAX: 30 MiB -> {wire_below}, 32 MiB+2 KiB -> {wire_above}"
     );
 
     // Part B + C: stream_room exhaustion returns Err(Refusal::TooLarge), and Start accounts for
@@ -2205,7 +2259,7 @@ fn streaming_snapshot_admission_wire_room_monotonic_and_stream_room_typed_refusa
     {
         let _s1 = budget.stream(Use::Images);
         let _s2 = budget.stream(Use::Images);
-        let (_squeeze, room) = BudgetSqueezeGuard::squeeze_images_room_to(12_288);
+        let (_squeeze, room) = BudgetSqueezeGuard::squeeze_images_room_to(&budget_lock, 12_288);
         let _ = room;
         let res = cluster
             .nodes
@@ -2241,7 +2295,7 @@ fn streaming_snapshot_admission_wire_room_monotonic_and_stream_room_typed_refusa
     // (8 KiB/stream < 8301 B) -> must refuse Start with TooLarge, NEVER emit StartAck(0)!
     {
         let _existing = budget.stream(Use::Images);
-        let (_squeeze, _) = BudgetSqueezeGuard::squeeze_images_room_to(16_384);
+        let (_squeeze, _) = BudgetSqueezeGuard::squeeze_images_room_to(&budget_lock, 16_384);
         let res = cluster
             .nodes
             .get(&follower)
@@ -2271,7 +2325,10 @@ fn streaming_snapshot_admission_wire_room_monotonic_and_stream_room_typed_refusa
             }
         }
     }
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
 }
 
 /// Regression (V1 #3 + V2 P3 #3): Replaying a duplicate `Frame::Start` for an already-installed
@@ -2369,5 +2426,382 @@ fn streaming_snapshot_duplicate_start_already_installed_does_not_brick_follower(
             >= target2),
         "follower must install subsequent streaming snapshot cleanly"
     );
-    assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
+}
+
+/// Regression (R2 V2 #1, P1): When `Use::Images` room drops to `0` while `Use::Queues` retains
+/// headroom, `wire_room` floors the `Use::Images` term at `CONTROL_RECORD_BYTES` (`186 B`) so
+/// healthy Raft leaders continue heartbeating and never fence.
+#[test]
+fn streaming_snapshot_wire_room_zero_images_room_never_fences_leader() {
+    let budget_lock = lock_budget();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = Cluster::open_three(dir.path());
+    let leader = cluster.elect_leader(Duration::from_secs(15));
+    // Wait for the initial term no-op to apply across the cluster so idle heartbeats run
+    // without concurrent SQLite/Versioned startup allocations while process RAM is pinned at 0.
+    assert!(
+        cluster.pump_until(Duration::from_secs(10), |c| {
+            [1u64, 2, 3].into_iter().all(|id| c.applied_index(id) >= 1)
+        }),
+        "initial term no-op must apply before squeezing Use::Images room to zero"
+    );
+    let lhandle = cluster.nodes.get(&leader).expect("leader").handle().clone();
+    let before_wire = lhandle.wire_bytes();
+
+    let (_guard, queues_room, images_room) =
+        BudgetSqueezeGuard::squeeze_images_room_to_zero_via_queues(&budget_lock);
+    assert!(
+        queues_room >= 1024 && images_room == 0,
+        "expected room(Use::Queues)={queues_room} large and room(Use::Images)={images_room} == 0"
+    );
+
+    // Pump across multiple rebound ticks and heartbeats; wait until `wire_bytes` drops to the
+    // squeezed bound (or 400ms elapses), verifying heartbeats keep running unfenced.
+    let mut min_wire = before_wire;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        min_wire = min_wire.min(lhandle.wire_bytes());
+        let status = lhandle.status();
+        assert!(
+            status.is_ok(),
+            "leader must never fence when Use::Images room == 0 (min_wire={min_wire}, status={status:?})"
+        );
+        let _ = cluster.relay_once();
+        let left = deadline.saturating_duration_since(Instant::now());
+        cluster
+            .signal
+            .wait_timeout(left.min(Duration::from_millis(10)));
+    }
+    assert!(
+        min_wire >= 186,
+        "wire_bytes must stay at or above CONTROL_RECORD_BYTES (186 B), observed {min_wire} B"
+    );
+    assert!(
+        lhandle.status().is_ok_and(|s| s.leader == leader),
+        "leader must remain elected and unfenced"
+    );
+}
+
+/// Regression (R2 V2 #2, P2): Stale or mismatched `Frame::Ack` (`acked_seq` does not match
+/// `OutboundSnapPhase`) is ignored BEFORE evaluating `negotiated_max`, cancelling on
+/// `ResourceExhausted`, or refreshing `last_activity`.
+#[test]
+fn streaming_snapshot_stale_or_mismatched_ack_ignored_without_mutating_or_cancelling() {
+    let _budget_lock = lock_budget();
+
+    // Part A: Negotiate StartAck, cap Ack(0) at 8192 B, then inject stale StartAck(65536) before
+    // leader emits Data(1) -> Data(1) must stay <= 8192 B.
+    let dir1 = tempfile::tempdir().expect("dir1");
+    let mut cluster1 = Cluster::open_three(dir1.path());
+    let (leader1, _healthy1, follower1) = setup_lagging_follower(&mut cluster1, 10, 32768);
+    cluster1.heal(follower1);
+
+    let mut injected_stale = false;
+    let mut chunk1_len: Option<usize> = None;
+    let mut routing: Option<(u64, u64, u64, u64)> = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && chunk1_len.is_none() {
+        let mut stale_to_inject = None;
+        let moved = cluster1.relay_once_with(|from, to, mut bytes| {
+            if from == follower1
+                && to == leader1
+                && snap_wire_kind(&bytes) == Some(SNAP_KIND_ACK)
+                && let Some((0, _, false)) = snap_ack_info(&bytes)
+                && !injected_stale
+            {
+                let hdr = snap_wire_header(&bytes).expect("hdr");
+                routing = Some(hdr);
+                bytes[64..68].copy_from_slice(&8192u32.to_le_bytes());
+                recompute_frame_checksum(&mut bytes);
+                stale_to_inject = Some(build_ack_frame(
+                    hdr.0,
+                    hdr.1,
+                    hdr.2,
+                    hdr.3,
+                    u64::MAX,
+                    65536,
+                    false,
+                ));
+                injected_stale = true;
+                return Some(bytes);
+            }
+            if from == leader1
+                && to == follower1
+                && snap_wire_kind(&bytes) == Some(SNAP_KIND_DATA)
+                && let Some((1, _, plen)) = snap_data_info(&bytes)
+                && injected_stale
+            {
+                chunk1_len = Some(plen);
+            }
+            Some(bytes)
+        });
+        if let Some(stale) = stale_to_inject {
+            let (f, _, _, _) = routing.expect("routing");
+            let _ = cluster1
+                .nodes
+                .get(&leader1)
+                .expect("leader1")
+                .handle()
+                .receive(f, stale, Instant::now() + Duration::from_secs(5));
+        }
+        if moved == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            cluster1
+                .signal
+                .wait_timeout(left.min(Duration::from_millis(5)));
+        }
+    }
+    assert!(injected_stale, "must inject stale StartAck after Ack(0)");
+    let len1 = chunk1_len.expect("leader must emit Data(1)");
+    assert!(
+        len1 <= 8192,
+        "stale StartAck must not inflate negotiated_max back above 8192 B (got {len1} B)"
+    );
+
+    // Part B: Bogus Ack(acked_seq=999999, max_chunk_bytes=0) during StartAck must NOT cancel.
+    let dir2 = tempfile::tempdir().expect("dir2");
+    let mut cluster2 = Cluster::open_three(dir2.path());
+    let (leader2, _healthy2, follower2) = setup_lagging_follower(&mut cluster2, 6, 16384);
+    let start2 = capture_start_frame(&mut cluster2, leader2, follower2);
+    let (_, _, term2, sid2) = snap_wire_header(&start2).expect("hdr");
+    let lhandle2 = cluster2
+        .nodes
+        .get(&leader2)
+        .expect("leader2")
+        .handle()
+        .clone();
+    let cancelled_before = lhandle2.snapshot_stats().outbound_cancelled;
+    let bogus = build_ack_frame(follower2, leader2, term2, sid2, 999_999, 0, false);
+    lhandle2
+        .receive(follower2, bogus, Instant::now() + Duration::from_secs(5))
+        .expect("mismatched Ack ignored cleanly");
+    assert_eq!(
+        lhandle2.snapshot_stats().outbound_cancelled,
+        cancelled_before,
+        "mismatched Ack(max_chunk_bytes=0) must never cancel an active outbound snapshot"
+    );
+}
+
+/// Regression (R2 V2 #3, P2): A delayed/replayed `Frame::Start` for the SAME `(from, term,
+/// stream_id)` arriving after `expected_seq >= 1` is ignored as a stale duplicate without
+/// cancelling the active install, emitting `Abort`, or spawning a zombie stream.
+#[test]
+fn streaming_snapshot_duplicate_start_after_chunk0_ignored_without_abort() {
+    let _budget_lock = lock_budget();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = Cluster::open_three(dir.path());
+    let (leader, _healthy, follower) = setup_lagging_follower(&mut cluster, 10, 32768);
+    let target_idx = cluster.applied_index(leader);
+
+    cluster.heal(follower);
+    let mut saved_start: Option<Vec<u8>> = None;
+    let mut delivered_chunk0 = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !delivered_chunk0 {
+        let moved = cluster.relay_once_with(|from, to, bytes| {
+            if from == leader && to == follower {
+                match snap_wire_kind(&bytes) {
+                    Some(SNAP_KIND_START) if saved_start.is_none() => {
+                        saved_start = Some(bytes.clone());
+                    }
+                    Some(SNAP_KIND_DATA) => {
+                        if let Some((0, false, _)) = snap_data_info(&bytes) {
+                            delivered_chunk0 = true;
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(bytes)
+        });
+        if moved == 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            cluster
+                .signal
+                .wait_timeout(left.min(Duration::from_millis(5)));
+        }
+    }
+    let dup_start = saved_start.expect("captured Start");
+    let fhandle = cluster
+        .nodes
+        .get(&follower)
+        .expect("follower")
+        .handle()
+        .clone();
+    let _ = fhandle.drain_all();
+    let before = fhandle.snapshot_stats();
+    assert!(before.inbound_chunks >= 1, "expected_seq must be >= 1");
+
+    fhandle
+        .receive(leader, dup_start, Instant::now() + Duration::from_secs(5))
+        .expect("stale duplicate Start must return Ok");
+    let after = fhandle.snapshot_stats();
+    let emitted_abort = fhandle
+        .drain_all()
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.to == leader && snap_wire_kind(&m.bytes) == Some(SNAP_KIND_ABORT));
+    assert_eq!(after.inbound_started, before.inbound_started);
+    assert_eq!(after.inbound_cancelled, before.inbound_cancelled);
+    assert!(!emitted_abort, "stale duplicate Start must not emit Abort");
+
+    // Active transfer still completes cleanly without restart.
+    assert!(
+        cluster.pump_until(Duration::from_secs(20), |c| c.applied_index(follower)
+            >= target_idx),
+        "follower must complete active streaming snapshot after ignored duplicate Start"
+    );
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
+}
+
+/// Regression (R2 V2 #4, P2): While `cur_leader == 0` (before Raft learns an authenticated leader
+/// via `Route::Control`), `Frame::Start` from any peer (including a non-leader member) is refused,
+/// preventing non-leader hijack and ensuring clean recovery once Raft learns the true leader.
+#[test]
+fn streaming_snapshot_rejects_non_leader_start_while_leader_unknown_and_recovers() {
+    let _budget_lock = lock_budget();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = Cluster::open_three(dir.path());
+    let (leader, non_leader, follower) = setup_lagging_follower(&mut cluster, 6, 16384);
+    let leader_term = cluster
+        .nodes
+        .get(&leader)
+        .expect("leader")
+        .handle()
+        .status()
+        .expect("status")
+        .term;
+    let target_idx = cluster.applied_index(leader);
+
+    let real_start = capture_start_frame(&mut cluster, leader, follower);
+    cluster.partition(follower);
+    let fhandle = cluster
+        .nodes
+        .get(&follower)
+        .expect("follower")
+        .handle()
+        .clone();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let _ = cluster.relay_once();
+        if fhandle
+            .status()
+            .is_ok_and(|s| s.leader == 0 && s.term == leader_term)
+        {
+            break;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        cluster
+            .signal
+            .wait_timeout(left.min(Duration::from_millis(5)));
+    }
+    let fstatus = fhandle.status().expect("follower status");
+    assert_eq!(fstatus.term, leader_term);
+    assert_eq!(fstatus.leader, 0);
+
+    // Non-leader Start while `cur_leader == 0` must be rejected (`inbound_started == 0`).
+    let mut hijack_start = real_start.clone();
+    hijack_start[24..32].copy_from_slice(&non_leader.to_le_bytes());
+    hijack_start[48..56].copy_from_slice(&88_888u64.to_le_bytes());
+    recompute_frame_checksum(&mut hijack_start);
+    let _ = fhandle.receive(
+        non_leader,
+        hijack_start,
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert_eq!(
+        fhandle.snapshot_stats().inbound_started,
+        0,
+        "non-leader Start while cur_leader == 0 must be refused"
+    );
+
+    // Real leader's Start while `cur_leader == 0` also waits for Route::Control leader recognition.
+    let _ = fhandle.receive(leader, real_start, Instant::now() + Duration::from_secs(5));
+    assert_eq!(
+        fhandle.snapshot_stats().inbound_started,
+        0,
+        "Start while cur_leader == 0 must wait for authenticated Raft leader on Route::Control"
+    );
+
+    // Once healed, Route::Control heartbeat establishes `cur_leader == leader` and snapshot completes!
+    cluster.heal(follower);
+    assert!(
+        cluster.pump_until(Duration::from_secs(20), |c| c.applied_index(follower)
+            >= target_idx),
+        "follower must learn real leader and install snapshot cleanly after healing"
+    );
+    assert_eq!(
+        wait_for_zero_images_held(&cluster.signal, Duration::from_secs(5)),
+        0
+    );
+}
+
+/// Regression (R2 V2 #5, P2): Enqueuing a newer `Route::Log` snapshot frame (`Data(0)`) while a
+/// stale `Frame::Start` retransmit is still sitting in `outgoing.messages` replaces the stale
+/// frame in place instead of silently dropping `Data(0)` via `SnapshotEnqueue::AlreadyQueued`.
+#[test]
+fn streaming_snapshot_newer_log_frame_replaces_stale_queued_start() {
+    let _budget_lock = lock_budget();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cluster = Cluster::open_three(dir.path());
+    let (leader, _healthy, follower) = setup_lagging_follower(&mut cluster, 8, 16384);
+
+    let start = capture_start_frame(&mut cluster, leader, follower);
+    let (_, _, term, sid) = snap_wire_header(&start).expect("hdr");
+    let lhandle = cluster.nodes.get(&leader).expect("leader").handle().clone();
+
+    // Wait just past one heartbeat_span (~35ms, below election_timeout) without draining `leader`
+    // so a stale `Start` retransmit sits in `outgoing.messages`.
+    let retransmit_wait = Instant::now() + Duration::from_millis(40);
+    while Instant::now() < retransmit_wait {
+        let left = retransmit_wait.saturating_duration_since(Instant::now());
+        cluster
+            .signal
+            .wait_timeout(left.min(Duration::from_millis(5)));
+    }
+
+    let chunks_before = lhandle.snapshot_stats().outbound_chunks;
+    let ack = build_ack_frame(follower, leader, term, sid, u64::MAX, 16384, false);
+    lhandle
+        .receive(follower, ack, Instant::now() + Duration::from_secs(5))
+        .expect("StartAck received");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && lhandle.snapshot_stats().outbound_chunks == chunks_before {
+        let left = deadline.saturating_duration_since(Instant::now());
+        cluster
+            .signal
+            .wait_timeout(left.min(Duration::from_millis(5)));
+    }
+    assert!(
+        lhandle.snapshot_stats().outbound_chunks > chunks_before,
+        "leader must advance outbound_chunks after StartAck"
+    );
+
+    let drained = lhandle.drain_all().unwrap_or_default();
+    let queued_starts = drained
+        .iter()
+        .filter(|m| m.to == follower && snap_wire_kind(&m.bytes) == Some(SNAP_KIND_START))
+        .count();
+    let queued_datas = drained
+        .iter()
+        .filter(|m| m.to == follower && snap_wire_kind(&m.bytes) == Some(SNAP_KIND_DATA))
+        .count();
+    assert_eq!(
+        queued_datas, 1,
+        "new Data(0) must replace stale queued Start in outgoing (Start={queued_starts}, Data={queued_datas})"
+    );
+    assert_eq!(
+        queued_starts, 0,
+        "stale Start must be evicted when Data(0) replaces it"
+    );
 }
