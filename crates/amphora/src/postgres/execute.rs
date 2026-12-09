@@ -1807,13 +1807,28 @@ impl Executor {
         }
     }
 
+    /// Releases optional cached transaction-control statements (`Use::Caches`) under memory
+    /// pressure so active queries and fused pipelines are never starved by a pure compile cache.
+    fn evict_optional_caches(&self) -> bool {
+        if let Ok(mut controls) = self.controls.try_borrow_mut() {
+            controls.take().is_some()
+        } else {
+            false
+        }
+    }
+
     /// `bytes` of the session's charged directly against `Budget` (`copy.rs` and `Send` `Compiled`
     /// programs), refused `53200` when there is no room for them.
     pub(super) fn charge(&self, bytes: usize) -> Result<Option<Charge>, PgError> {
         let Some(budget) = &self.budget else {
             return Ok(None);
         };
-        let taken = budget.take(Use::Sessions, u64::try_from(bytes).unwrap_or(u64::MAX));
+        let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let taken = match budget.take(Use::Sessions, asked) {
+            Ok(charge) => Ok(charge),
+            Err(_) if self.evict_optional_caches() => budget.take(Use::Sessions, asked),
+            Err(err) => Err(err),
+        };
         taken.map(Some).map_err(|_| {
             PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {bytes}."))
@@ -1827,10 +1842,12 @@ impl Executor {
             return Ok(None);
         };
         let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
-        lease.hold(asked).map_err(|_| {
-            PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
-                .with_detail(format!("Failed on request of size {bytes}."))
-        })?;
+        if lease.hold(asked).is_err()
+            && (!self.evict_optional_caches() || lease.hold(asked).is_err())
+        {
+            return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {bytes}.")));
+        }
         Ok(Some(LeasedCharge {
             lease: Rc::clone(lease),
             bytes: asked,

@@ -2771,21 +2771,22 @@ fn w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening() {
         }
     }
 
-    let run_simple =
-        |session: &mut Executor, sql: &str| -> (Vec<String>, Vec<Vec<Option<Vec<u8>>>>) {
-            let mut out = Vec::new();
-            match session.simple_query(sql, &mut out) {
-                Ok(_) => (sqlstates(&out), data_rows(&out)),
-                Err(error) => (vec![error.code.code().to_owned()], Vec::new()),
-            }
-        };
+    type WireRows = Vec<Vec<Option<Vec<u8>>>>;
+
+    let run_simple = |session: &mut Executor, sql: &str| -> (Vec<String>, WireRows) {
+        let mut out = Vec::new();
+        match session.simple_query(sql, &mut out) {
+            Ok(_) => (sqlstates(&out), data_rows(&out)),
+            Err(error) => (vec![error.code.code().to_owned()], Vec::new()),
+        }
+    };
     let run_prepared = |session: &mut Executor,
                         name: &str,
                         sql: &str,
                         types: &[u32],
                         params: &[Option<&[u8]>],
                         pair: bool|
-     -> (Vec<String>, Vec<Vec<Option<Vec<u8>>>>, u64) {
+     -> (Vec<String>, WireRows, u64) {
         assert_eq!(
             parse_typed(session, name, sql, types),
             None,
@@ -3126,6 +3127,7 @@ fn w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening() {
         &mut out,
     );
     assert!(sqlstates(&out).is_empty());
+    fmt_session.park();
     let held_inline = budget.held(Use::Sessions);
     fmt_session
         .simple_query("ROLLBACK;", &mut Vec::new())
@@ -3142,6 +3144,7 @@ fn w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening() {
         &mut out,
     );
     assert!(sqlstates(&out).is_empty());
+    fmt_session.park();
     let held_percol = budget.held(Use::Sessions);
     assert!(
         held_percol >= held_inline + 70 * std::mem::size_of::<i16>() as u64,
@@ -3736,4 +3739,101 @@ fn w4_b2a_lease_release_scratch_cleanup_and_multihop_lock_wait_resume() {
         .unwrap();
         close_statement(&mut ex3, "upd_pk");
     }
+}
+
+/// AC-MB.1.2, T-PG.10.1: Under a tight `64 KiB` memory budget, optional cached `TxnControls`
+/// (`Use::Caches`) must evict cleanly on memory pressure rather than starving an intra-pipeline
+/// `SELECT` with `53200` and suppressing Wave-2 `FusedBatch` `bulk_insert_rows` execution.
+#[test]
+fn w4_b2a_tight_budget_evicts_txn_controls_so_wave2_bulk_insert_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tight_wave2.db");
+    let (_db, conn) = open_pg_engine(&path);
+    conn.execute("CREATE TABLE nums (id integer primary key, pad text)")
+        .unwrap();
+    conn.execute("CREATE TABLE trig_t (id integer primary key, val text)")
+        .unwrap();
+    conn.execute("CREATE TABLE fixed_c (id integer primary key, code char(4))")
+        .unwrap();
+
+    let budget = Budget::new(Box::new(FixedLimit(64 * 1024)));
+    let mut ex = Executor::new(
+        Arc::clone(&conn),
+        "ada",
+        amphora_pg_analysis::datetime::TimeZone::fixed(0),
+        Box::new(|| 0),
+    )
+    .charged_to(Arc::clone(&budget));
+
+    assert_eq!(
+        parse(&mut ex, "ins", "INSERT INTO nums (id, pad) VALUES ($1, $2)"),
+        None
+    );
+    assert_eq!(parse(&mut ex, "cnt", "SELECT count(*) FROM nums"), None);
+    assert_eq!(
+        parse(
+            &mut ex,
+            "ins_trig",
+            "INSERT INTO trig_t (id, val) VALUES ($1, $2)"
+        ),
+        None
+    );
+    assert_eq!(
+        parse(
+            &mut ex,
+            "ins_c4",
+            "INSERT INTO fixed_c (id, code) VALUES ($1, $2)"
+        ),
+        None
+    );
+
+    let runs_before = conn.bulk_insert_fast_path_runs();
+    let mut mixed = Vec::new();
+    for i in 1..=5 {
+        let s = i.to_string();
+        mixed.extend(bind_raw_message(
+            "",
+            "ins",
+            &[],
+            &[Some(s.as_bytes()), Some(b"w1")],
+            &[],
+        ));
+        mixed.extend(execute_message("", 0));
+    }
+    mixed.extend(bind_raw_message("", "cnt", &[], &[], &[]));
+    mixed.extend(execute_message("", 0));
+    for i in 6..=10 {
+        let s = i.to_string();
+        mixed.extend(bind_raw_message(
+            "",
+            "ins",
+            &[],
+            &[Some(s.as_bytes()), Some(b"w2")],
+            &[],
+        ));
+        mixed.extend(execute_message("", 0));
+    }
+    mixed.extend(sync_message());
+
+    let mut out = Vec::new();
+    drive(&mut ex, &mixed, true, &mut out);
+    assert_eq!(sqlstates(&out), Vec::<String>::new());
+    assert_eq!(data_rows(&out), vec![vec![Some(b"5".to_vec())]]);
+    assert_eq!(
+        conn.bulk_insert_fast_path_runs(),
+        runs_before + 2,
+        "both homogeneous INSERT waves around intra-pipeline SELECT must run bulk_insert_rows"
+    );
+    let mut count_out = Vec::new();
+    ex.simple_query("SELECT count(*) FROM nums;", &mut count_out)
+        .unwrap();
+    assert_eq!(sqlstates(&count_out), Vec::<String>::new());
+    assert_eq!(
+        data_rows(&count_out),
+        vec![vec![Some(b"10".to_vec())]],
+        "all 10 rows across both waves must commit cleanly at Sync"
+    );
+    drop(ex);
+    assert_eq!(budget.held(Use::Sessions), 0);
+    assert_eq!(budget.held(Use::Caches), 0);
 }
