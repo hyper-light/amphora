@@ -219,6 +219,12 @@ impl<'a> Values<'a> {
             }
             _ => {
                 let count = usize::from(count_u16);
+                let needed = count.saturating_mul(2);
+                if self.0.remaining() < needed {
+                    return Err(PgError::of_statement(PgError::violation(
+                        "insufficient data left in message",
+                    )));
+                }
                 let mut all_text = true;
                 let mut all_binary = true;
                 let mut bits = 0u64;
@@ -485,5 +491,13 @@ mod tests {
         assert_eq!(multi_bad.of(1), 1);
         assert_eq!(multi_bad.of(2), 9);
         assert!(!multi_bad.is_all_valid(3));
+
+        // Hostile truncated format list declaring 65535 codes in a 4-byte payload must reject
+        // 08P01 before any Vec::with_capacity allocation.
+        let truncated_hostile = [0xffu8, 0xff, 0x00, 0x09];
+        let err = Values::from_bytes(&truncated_hostile)
+            .formats()
+            .unwrap_err();
+        assert_eq!(err.code.code(), "08P01");
     }
 }

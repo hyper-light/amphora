@@ -577,15 +577,40 @@ pub(super) struct TxnControls {
     begin: Statement,
     commit: Statement,
     rollback: Statement,
+    /// Declared after the statements so they release memory before the cache charge refunds.
+    _held: Option<Charge>,
 }
 
 impl TxnControls {
-    pub(super) fn new(conn: &Arc<Connection>) -> Result<Self, LimboError> {
-        Ok(Self {
-            begin: prepare_txn_stmt(conn, TxnOp::Begin)?,
-            commit: prepare_txn_stmt(conn, TxnOp::Commit)?,
-            rollback: prepare_txn_stmt(conn, TxnOp::Rollback)?,
-        })
+    /// Compiles and charges (`Use::Caches`) the three transaction-control statements. Returns
+    /// `Ok(None)` without failing the transaction when `budget` has no room, letting callers fall
+    /// back to [`run_txn_control_once`] cleanly under tight memory budgets.
+    pub(super) fn new(
+        conn: &Arc<Connection>,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Option<Self>, LimboError> {
+        let begin = prepare_txn_stmt(conn, TxnOp::Begin)?;
+        let commit = prepare_txn_stmt(conn, TxnOp::Commit)?;
+        let rollback = prepare_txn_stmt(conn, TxnOp::Rollback)?;
+        let held = match budget {
+            Some(budget) => {
+                let bytes = std::mem::size_of::<Self>()
+                    .saturating_add(begin.memory_footprint_bytes())
+                    .saturating_add(commit.memory_footprint_bytes())
+                    .saturating_add(rollback.memory_footprint_bytes());
+                match budget.take(Use::Caches, u64::try_from(bytes).unwrap_or(u64::MAX)) {
+                    Ok(charge) => Some(charge),
+                    Err(_) => return Ok(None),
+                }
+            }
+            None => None,
+        };
+        Ok(Some(Self {
+            begin,
+            commit,
+            rollback,
+            _held: held,
+        }))
     }
 
     pub(super) fn run(&mut self, conn: &Arc<Connection>, op: TxnOp) -> Result<(), LimboError> {
@@ -599,9 +624,9 @@ impl TxnControls {
         }
         let res = stmt.run_ignore_rows();
         let _ = stmt.reset();
-        // Reset cumulative per-statement `VmStep` count after each reuse so `conn.metrics` records
-        // only this execution's instructions instead of adding the statement's lifetime total again.
-        stmt.reset_stmt_status(amphora_engine::StatementStatusCounter::VmStep);
+        // Reset all per-statement metrics after each reuse so `conn.metrics` records only this
+        // execution's work instead of quadratically accumulating lifetime statement counters.
+        stmt.reset_metrics();
         res
     }
 }
@@ -1397,7 +1422,7 @@ pub struct Executor {
     catalog: Catalog,
     role: String,
     path: SearchPath,
-    time_zone: TimeZone,
+    pub(super) time_zone: TimeZone,
     default_gucs: bool,
     clock: Box<dyn Fn() -> i64>,
     pub(super) block: Block,
@@ -1439,8 +1464,8 @@ pub struct Executor {
     /// Lazily compiled `BEGIN`/`COMMIT`/`ROLLBACK` engine statements (zero SQL parses).
     controls: RefCell<Option<Box<TxnControls>>>,
     /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
-    /// cleared and shrunk when idle).
-    pub(super) stored_scratch: RefCell<Vec<Value>>,
+    /// cleared immediately after each Bind and shrunk when idle).
+    pub(super) stored_scratch: Rc<RefCell<Vec<Value>>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -1495,7 +1520,7 @@ enum Work {
 }
 
 /// Statement source retained so `RowTaken(None)` retries on a renewed snapshot under READ COMMITTED.
-enum ChangeSource {
+pub(super) enum ChangeSource {
     Lowered(Lowered),
     Template {
         sql: Box<str>,
@@ -1521,10 +1546,10 @@ pub(super) struct Running {
 
 /// A statement that changes rows, ended partway to run again: what it runs, and the prepared
 /// statement its program is kept in.
-struct Undone {
-    command: Command,
-    source: ChangeSource,
-    home: Option<Rc<Prepared>>,
+pub(super) struct Undone {
+    pub(super) command: Command,
+    pub(super) source: ChangeSource,
+    pub(super) home: Option<Rc<Prepared>>,
 }
 
 /// Why a statement didn't complete: a refusal, a row another session's open transaction changed,
@@ -1534,6 +1559,7 @@ pub(super) enum Stop {
     Wait {
         holder: u64,
         running: Option<Box<Running>>,
+        undone: Option<Box<Undone>>,
     },
     /// A COPY FROM STDIN began: its data is to come.
     Copy(Box<CopyIn>),
@@ -1619,7 +1645,7 @@ impl Executor {
             budget: None,
             lease: None,
             controls: RefCell::new(None),
-            stored_scratch: RefCell::new(Vec::new()),
+            stored_scratch: Rc::new(RefCell::new(Vec::new())),
             committer: None,
             storage,
             coalescer: None,
@@ -1811,8 +1837,14 @@ impl Executor {
         }))
     }
 
-    /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget`.
+    /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget` and shrinks
+    /// an empty parameter scratch allocation back to zero.
     pub(super) fn release_idle_lease(&self) {
+        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
+            && scratch.is_empty()
+        {
+            scratch.shrink_to_fit();
+        }
         if let Some(lease) = &self.lease {
             lease.release();
         }
@@ -1827,10 +1859,12 @@ impl Executor {
             )
         })?;
         if let Ok(mut slot) = self.controls.try_borrow_mut() {
-            if slot.is_none() {
+            if slot.is_none()
+                && let Some(controls) = TxnControls::new(conn, self.budget.as_ref())?
+            {
                 self.txn_control_compiles
                     .set(self.txn_control_compiles.get().saturating_add(1));
-                *slot = Some(Box::new(TxnControls::new(conn)?));
+                *slot = Some(Box::new(controls));
             }
             if let Some(controls) = slot.as_deref_mut() {
                 return controls.run(conn, op);
@@ -2298,9 +2332,7 @@ impl Executor {
         }
         let count = i64::try_from(locked.rows.len()).unwrap_or(i64::MAX);
         drop(locked);
-        if self.block == Block::None {
-            self.release_idle_lease();
-        }
+        self.release_idle_lease();
         Ok(wire::complete_count(out, b"SELECT ", count)?)
     }
 
@@ -2351,6 +2383,7 @@ impl Executor {
                             return Err(Stop::Wait {
                                 holder,
                                 running: None,
+                                undone: None,
                             });
                         }
                         LockWait::Error => return Err(not_locked(&lock.relation).into()),
@@ -2629,23 +2662,26 @@ impl Executor {
                     return Err(Stop::Wait {
                         holder,
                         running: Some(running),
+                        undone: None,
                     });
                 }
                 Err(error) => error,
             };
-            let Undone {
-                command,
-                source,
-                home,
-            } = self.undo(running)?;
+            let undone = self.undo(running)?;
             match error {
                 LimboError::RowTaken(Some(holder)) => {
                     return Err(Stop::Wait {
                         holder,
                         running: None,
+                        undone: Some(Box::new(undone)),
                     });
                 }
                 LimboError::RowTaken(None) if policy(self.level).needs_epq() => {
+                    let Undone {
+                        command,
+                        source,
+                        home,
+                    } = undone;
                     conn.renew_snapshot().map_err(engine)?;
                     running = self.begin_change_source(command, source, home.as_ref())?;
                 }
@@ -3112,6 +3148,7 @@ impl Executor {
                     portal.fail();
                 }
                 self.abandon();
+                self.release_idle_lease();
             }
         }
         wire::error_response(out, error)
@@ -3159,8 +3196,13 @@ impl Executor {
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
         match self.statements(&mut query, running, out) {
-            Ok(()) => Ok(Flow::Done),
-            Err(Stop::Wait { holder, running }) => {
+            Ok(()) => {
+                self.release_idle_lease();
+                Ok(Flow::Done)
+            }
+            Err(Stop::Wait {
+                holder, running, ..
+            }) => {
                 self.stopped = Some(Stopped {
                     work: Work::Query(query),
                     holder,
@@ -3208,7 +3250,9 @@ impl Executor {
     ) -> Result<Flow, PgError> {
         match ran {
             Ok(()) => Ok(Flow::Done),
-            Err(Stop::Wait { holder, running }) => {
+            Err(Stop::Wait {
+                holder, running, ..
+            }) => {
                 self.stopped = Some(Stopped {
                     work: Work::Execute(name.to_owned()),
                     holder,
@@ -3626,7 +3670,9 @@ impl Executor {
                         replay.front_bind_emitted = false;
                         continue;
                     }
-                    Err(Stop::Wait { holder, running }) => {
+                    Err(Stop::Wait {
+                        holder, running, ..
+                    }) => {
                         return Ok(ReplayOutcome::Waiting {
                             holder,
                             replay,
@@ -3669,7 +3715,9 @@ impl Executor {
                     replay.remaining.pop_front();
                     replay.front_bind_emitted = false;
                 }
-                Err(Stop::Wait { holder, running }) => {
+                Err(Stop::Wait {
+                    holder, running, ..
+                }) => {
                     return Ok(ReplayOutcome::Waiting {
                         holder,
                         replay,
@@ -4859,7 +4907,10 @@ impl Statements for Executor {
             return Ok(Flow::Fatal);
         }
         match self.flush_fused(out)? {
-            FlushOutcome::Done => Ok(Flow::Done),
+            FlushOutcome::Done => {
+                self.release_idle_lease();
+                Ok(Flow::Done)
+            }
             FlushOutcome::Refused => Ok(Flow::Refused),
             FlushOutcome::Fatal => Ok(Flow::Fatal),
             FlushOutcome::Waiting {
@@ -5018,6 +5069,7 @@ impl Statements for Executor {
                 Work::Query(_) => Flow::Done,
                 Work::Execute(_) | Work::FusedReplay(_) => Flow::Refused,
             };
+            drop(work);
             self.refused(&error, out)?;
             return Ok(flow);
         }
@@ -5025,7 +5077,21 @@ impl Statements for Executor {
             Work::Query(query) => self.run_query(query, running, out)?,
             Work::Execute(name) => {
                 let ran = match running {
-                    Some(running) => self.change(running, out),
+                    Some(running) => match self.change(running, out) {
+                        Err(Stop::Wait {
+                            holder,
+                            running: None,
+                            undone: Some(undone),
+                        }) => match self.restore_undone_portal(&name, *undone) {
+                            Ok(()) => Err(Stop::Wait {
+                                holder,
+                                running: None,
+                                undone: None,
+                            }),
+                            Err(error) => Err(error.into()),
+                        },
+                        other => other,
+                    },
                     None => self.execute(&name, 0, out),
                 };
                 if ran.is_ok() {
@@ -5141,6 +5207,10 @@ impl Statements for Executor {
             Err(error) => return self.fail_commit(committing.then, error, out),
         };
         self.launch_commit(flow, out)
+    }
+
+    fn park(&mut self) {
+        self.release_idle_lease();
     }
 }
 

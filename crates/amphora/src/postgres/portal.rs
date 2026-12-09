@@ -17,6 +17,7 @@ use amphora_engine::{LimboError, Numeric, Statement, StepResult, Value as Stored
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
+use amphora_pg_analysis::datetime::{self, TimeZone};
 use amphora_pg_analysis::expr::{ExprId, Exprs, Series, Table};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
@@ -28,7 +29,8 @@ use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{
-    Block, Executor, LeasedCharge, Ran, Stop, aborted, complete, engine, refusal, unparsed,
+    Block, ChangeSource, Executor, LeasedCharge, Ran, Stop, Undone, aborted, complete, engine,
+    refusal, unparsed,
 };
 use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::wire::{self, PgError, SqlState};
@@ -207,8 +209,11 @@ enum ParamBinding {
     DirectWire { wire_idx: usize, type_oid: u32 },
     /// Immutable constant value folded once when building the template.
     Const(Stored),
-    /// Transaction timestamp (`CURRENT_TIMESTAMP`), bound from `Executor::began`.
+    /// Transaction timestamp (`CURRENT_TIMESTAMP` -> `TIMESTAMPTZ`), bound from UTC `Executor::began`.
     CurrentTimestamp,
+    /// Transaction timestamp coerced to `TIMESTAMP` without time zone, converted via
+    /// [`datetime::to_timestamp`] against the session's active `TimeZone`.
+    CurrentTimestampLocal,
 }
 
 /// Pre-lowered engine SQL and bind-slot mapping compiled once per schema generation on
@@ -235,7 +240,8 @@ impl WireTemplatePlan {
                 ParamBinding::Const(Stored::Blob(b)) => b.len(),
                 ParamBinding::Const(Stored::Null | Stored::Numeric(_))
                 | ParamBinding::DirectWire { .. }
-                | ParamBinding::CurrentTimestamp => 0,
+                | ParamBinding::CurrentTimestamp
+                | ParamBinding::CurrentTimestampLocal => 0,
             })
             .fold(0usize, usize::saturating_add);
         std::mem::size_of::<usize>()
@@ -252,21 +258,31 @@ impl WireTemplatePlan {
         statement: &mut Statement,
         wire: &[Stored],
         began: i64,
-    ) -> Result<(), LimboError> {
+        time_zone: &TimeZone,
+    ) -> Result<(), PgError> {
         for (at, binding) in self.bindings.iter().enumerate() {
             let value = match binding {
                 ParamBinding::DirectWire { wire_idx, .. } => {
                     wire.get(*wire_idx).cloned().ok_or_else(|| {
-                        LimboError::InternalError("wire parameter out of bounds".to_owned())
+                        engine(LimboError::InternalError(
+                            "wire parameter out of bounds".to_owned(),
+                        ))
                     })?
                 }
                 ParamBinding::Const(val) => val.clone(),
                 ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+                ParamBinding::CurrentTimestampLocal => {
+                    let local =
+                        datetime::to_timestamp(began, time_zone).map_err(|e| refusal(e, ""))?;
+                    Stored::from_i64(local)
+                }
             };
             let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
+                engine(LimboError::InternalError(
+                    "a statement has too many parameters".to_owned(),
+                ))
             })?;
-            statement.bind_at(index, value)?;
+            statement.bind_at(index, value).map_err(engine)?;
         }
         Ok(())
     }
@@ -277,17 +293,25 @@ impl WireTemplatePlan {
         &self,
         wire: &[Stored],
         began: i64,
-    ) -> Result<Vec<Stored>, LimboError> {
+        time_zone: &TimeZone,
+    ) -> Result<Vec<Stored>, PgError> {
         let mut out = Vec::with_capacity(self.bindings.len());
         for binding in &self.bindings {
             let value = match binding {
                 ParamBinding::DirectWire { wire_idx, .. } => {
                     wire.get(*wire_idx).cloned().ok_or_else(|| {
-                        LimboError::InternalError("wire parameter out of bounds".to_owned())
+                        engine(LimboError::InternalError(
+                            "wire parameter out of bounds".to_owned(),
+                        ))
                     })?
                 }
                 ParamBinding::Const(val) => val.clone(),
                 ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+                ParamBinding::CurrentTimestampLocal => {
+                    let local =
+                        datetime::to_timestamp(began, time_zone).map_err(|e| refusal(e, ""))?;
+                    Stored::from_i64(local)
+                }
             };
             out.push(value);
         }
@@ -300,25 +324,33 @@ impl WireTemplatePlan {
         statement: &mut Statement,
         params: &[Option<Value>],
         began: i64,
-    ) -> Result<(), LimboError> {
+        time_zone: &TimeZone,
+    ) -> Result<(), PgError> {
         for (at, binding) in self.bindings.iter().enumerate() {
             let value = match binding {
                 ParamBinding::DirectWire { wire_idx, type_oid } => match params.get(*wire_idx) {
-                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(Some(val)) => to_engine(*type_oid, val).map_err(engine)?,
                     Some(None) => Stored::Null,
                     None => {
-                        return Err(LimboError::InternalError(
+                        return Err(engine(LimboError::InternalError(
                             "wire parameter out of bounds".to_owned(),
-                        ));
+                        )));
                     }
                 },
                 ParamBinding::Const(val) => val.clone(),
                 ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+                ParamBinding::CurrentTimestampLocal => {
+                    let local =
+                        datetime::to_timestamp(began, time_zone).map_err(|e| refusal(e, ""))?;
+                    Stored::from_i64(local)
+                }
             };
             let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
-                LimboError::InternalError("a statement has too many parameters".to_owned())
+                engine(LimboError::InternalError(
+                    "a statement has too many parameters".to_owned(),
+                ))
             })?;
-            statement.bind_at(index, value)?;
+            statement.bind_at(index, value).map_err(engine)?;
         }
         Ok(())
     }
@@ -328,25 +360,54 @@ impl WireTemplatePlan {
         &self,
         params: &[Option<Value>],
         began: i64,
-    ) -> Result<Vec<Stored>, LimboError> {
+        time_zone: &TimeZone,
+    ) -> Result<Vec<Stored>, PgError> {
         let mut out = Vec::with_capacity(self.bindings.len());
         for binding in &self.bindings {
             let value = match binding {
                 ParamBinding::DirectWire { wire_idx, type_oid } => match params.get(*wire_idx) {
-                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(Some(val)) => to_engine(*type_oid, val).map_err(engine)?,
                     Some(None) => Stored::Null,
                     None => {
-                        return Err(LimboError::InternalError(
+                        return Err(engine(LimboError::InternalError(
                             "wire parameter out of bounds".to_owned(),
-                        ));
+                        )));
                     }
                 },
                 ParamBinding::Const(val) => val.clone(),
                 ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+                ParamBinding::CurrentTimestampLocal => {
+                    let local =
+                        datetime::to_timestamp(began, time_zone).map_err(|e| refusal(e, ""))?;
+                    Stored::from_i64(local)
+                }
             };
             out.push(value);
         }
         Ok(out)
+    }
+}
+
+/// RAII guard that clears `Executor::stored_scratch` on every exit path (normal return, fallback,
+/// or error) so decoded `Stored::Text`/`Stored::Blob` parameter payloads are never retained past
+/// binding.
+struct ClearScratchOnDrop {
+    scratch: Rc<RefCell<Vec<Stored>>>,
+}
+
+impl ClearScratchOnDrop {
+    fn new(scratch: &Rc<RefCell<Vec<Stored>>>) -> Self {
+        Self {
+            scratch: Rc::clone(scratch),
+        }
+    }
+}
+
+impl Drop for ClearScratchOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            scratch.clear();
+        }
     }
 }
 
@@ -774,6 +835,7 @@ impl Portal {
     /// Its transaction failed (`AtAbort_Portals`): its rows go, its columns stay.
     pub(super) fn fail(&mut self) {
         self.run = Run::Done;
+        self.formats = FormatSpec::default();
         self._held.clear();
     }
 }
@@ -1023,8 +1085,8 @@ const fn command_prefix(command: Command) -> &'static [u8] {
     }
 }
 
-/// Distinct valid non-NULL probe values for `type_oid` used to self-verify `WireTemplatePlan`
-/// SQL invariance and map wire parameters to engine `?k` bind slots.
+/// Distinct valid non-NULL probe values for `type_oid` used to map wire parameters to engine `?k`
+/// bind slots once structural eligibility has been verified.
 fn probe_pair(type_oid: u32) -> Option<(Value, Value)> {
     Some(match type_oid {
         type_oid::INT4 => (Value::Int4(101), Value::Int4(202)),
@@ -1035,13 +1097,7 @@ fn probe_pair(type_oid: u32) -> Option<(Value, Value)> {
         }
         type_oid::OID | type_oid::REGCLASS => (Value::Oid(101), Value::Oid(202)),
         type_oid::CHAR => (Value::Char(b'a'), Value::Char(b'b')),
-        type_oid::TIMESTAMP | type_oid::TIMESTAMPTZ => {
-            (Value::Timestamp(1_000_000), Value::Timestamp(2_000_000))
-        }
-        type_oid::NUMERIC => (
-            Value::Numeric("1.25".to_owned()),
-            Value::Numeric("2.50".to_owned()),
-        ),
+        type_oid::TIMESTAMP | type_oid::TIMESTAMPTZ => (Value::Timestamp(0), Value::Timestamp(1)),
         _ => return None,
     })
 }
@@ -1067,47 +1123,26 @@ fn is_bare_var(exprs: &Exprs, id: ExprId) -> bool {
     }
 }
 
-/// Iterative (non-recursive) check whether `root` reaches any `ExprKind::Param(_)` inside `exprs`.
-fn expr_has_param(exprs: &Exprs, root: ExprId, max_steps: usize) -> bool {
-    let mut stack = vec![root];
-    let mut steps = 0usize;
-    while let Some(id) = stack.pop() {
-        if steps >= max_steps {
-            return true;
-        }
-        steps = steps.saturating_add(1);
-        let Ok(expr) = exprs.get(id) else {
-            return true;
-        };
-        match &expr.kind {
-            ExprKind::Param(_) => return true,
-            ExprKind::Const(_) | ExprKind::Var { .. } | ExprKind::CurrentTimestamp => {}
-            ExprKind::Relabel { arg, .. }
-            | ExprKind::ViaIo { arg, .. }
-            | ExprKind::NullTest { arg, .. } => stack.push(*arg),
-            ExprKind::ScalarArrayOp { left, right, .. } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExprKind::Agg { args, .. }
-            | ExprKind::Op { args, .. }
-            | ExprKind::Func { args, .. }
-            | ExprKind::Bool { args, .. }
-            | ExprKind::Array { elements: args } => {
-                stack.extend(args.iter().copied());
-            }
-        }
-    }
-    false
+/// Structural shape of a `CURRENT_TIMESTAMP` expression inside a [`WireTemplatePlan`] candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NowShape {
+    None,
+    /// Bare `CURRENT_TIMESTAMP` (`TIMESTAMPTZ`).
+    Tz,
+    /// Direct `timestamptz_timestamp(CURRENT_TIMESTAMP)` (`TIMESTAMP` without time zone).
+    Local,
 }
 
-/// Builds a fail-closed, perturbation-verified [`WireTemplatePlan`] once per schema generation.
+/// Builds a fail-closed, structurally verified [`WireTemplatePlan`] once per schema generation.
 ///
-/// Any statement whose lowered SQL depends on parameter values, evaluates plan-time coercions or
-/// casts (`bpchar`, `varchar(n)`, `ViaIo`, `CASE`, `COALESCE`, `IS NULL`, `LIMIT $1`, volatile
-/// functions, or constant-folded expressions over `$n`), returns `None` and falls back to
-/// `lower_without_fields` cleanly with zero behavioral divergence.
+/// Any statement with CTEs, subqueries, set operations, row locking, dynamic SQL, volatile
+/// functions, `CASE`/`COALESCE`/sublinks, `LIMIT` referencing parameters/timestamps,
+/// `bpchar`/`varchar(n)` or other function coercions over parameters, or unsupported
+/// `CURRENT_TIMESTAMP` wrappers returns `None` and falls back to `lower_without_fields` cleanly.
+/// Strict-`NULL` safety (`null_safe`) propagates bottom-up across the expression arena so nested
+/// parameter-bearing expressions never lose strict-`NULL` short-circuiting.
 fn build_wire_template(
+    tree: &Tree,
     query: &Query,
     node: &Node,
     session_a: &amphora_pg_analysis::Session<'_>,
@@ -1116,21 +1151,43 @@ fn build_wire_template(
     if query.locking.is_some() {
         return None;
     }
-    if !matches!(
-        node,
-        Node::SelectStmt(_)
-            | Node::InsertStmt { .. }
-            | Node::UpdateStmt { .. }
-            | Node::DeleteStmt { .. }
-    ) {
-        return None;
+    match node {
+        Node::SelectStmt(select) => {
+            if select.with_clause.is_some() || select.op != 0 || select.limit_offset.is_some() {
+                return None;
+            }
+        }
+        Node::InsertStmt {
+            with_clause: None,
+            select_stmt,
+            ..
+        } => {
+            if let Some(sel_id) = select_stmt {
+                let Ok(Node::SelectStmt(select)) = tree.get(*sel_id) else {
+                    return None;
+                };
+                if select.with_clause.is_some()
+                    || select.op != 0
+                    || select.limit_count.is_some()
+                    || select.limit_offset.is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        Node::UpdateStmt {
+            with_clause: None, ..
+        }
+        | Node::DeleteStmt {
+            with_clause: None, ..
+        } => {}
+        _ => return None,
     }
-    if query.tables.iter().any(|t| t.series.is_some()) {
-        return None;
-    }
-    let expr_count = query.exprs.iter().count().saturating_add(1);
-    if let Some(limit_id) = query.limit
-        && expr_has_param(&query.exprs, limit_id, expr_count)
+    // Reject CTE references, FROM-subqueries (`outputs`), `generate_series`, and `excluded`.
+    if query
+        .tables
+        .iter()
+        .any(|t| t.oid == 0 || t.series.is_some() || t.outputs.is_some())
     {
         return None;
     }
@@ -1138,74 +1195,187 @@ fn build_wire_template(
     let mut has_current_timestamp = false;
     let mut null_safe = true;
     let mut param_referenced = vec![false; query.params.len()];
-    let is_param =
+    let mut addr_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut has_param: Vec<bool> = Vec::new();
+    let mut now_shape: Vec<NowShape> = Vec::new();
+    let is_direct_param =
         |id: ExprId| matches!(query.exprs.get(id).map(|e| &e.kind), Ok(ExprKind::Param(_)));
 
-    for expr in query.exprs.iter() {
+    for (idx, expr) in query.exprs.iter().enumerate() {
+        let resolve_child = |id: ExprId| -> Option<usize> {
+            let child = query.exprs.get(id).ok()?;
+            let &child_idx = addr_to_idx.get(&std::ptr::from_ref(child).addr())?;
+            if child_idx < idx {
+                Some(child_idx)
+            } else {
+                None
+            }
+        };
+        let child_has_param = |id: ExprId| -> Option<bool> {
+            let child_idx = resolve_child(id)?;
+            has_param.get(child_idx).copied()
+        };
+        let child_now = |id: ExprId| -> Option<NowShape> {
+            let child_idx = resolve_child(id)?;
+            now_shape.get(child_idx).copied()
+        };
+
+        let mut node_has_param = false;
+        let mut node_now = NowShape::None;
+
         match &expr.kind {
             ExprKind::Param(num) => {
-                let idx = usize::try_from(*num).ok()?.checked_sub(1)?;
-                let slot = param_referenced.get_mut(idx)?;
+                let slot_idx = usize::try_from(*num).ok()?.checked_sub(1)?;
+                let slot = param_referenced.get_mut(slot_idx)?;
                 *slot = true;
+                node_has_param = true;
             }
             ExprKind::CurrentTimestamp => {
-                has_current_timestamp = true;
-            }
-            ExprKind::Func { function, args, .. } => {
-                if function.volatile == b'v' || args.iter().any(|arg| is_param(*arg)) {
+                if expr.type_oid != type_oid::TIMESTAMPTZ {
                     return None;
+                }
+                has_current_timestamp = true;
+                node_now = NowShape::Tz;
+            }
+            ExprKind::Const(_) | ExprKind::Var { .. } => {}
+            ExprKind::Func { function, args, .. } => {
+                if function.volatile == b'v' {
+                    return None;
+                }
+                let mut any_now = false;
+                for &arg in args {
+                    if child_has_param(arg)? {
+                        return None;
+                    }
+                    if child_now(arg)? != NowShape::None {
+                        any_now = true;
+                    }
+                }
+                if any_now {
+                    let [only] = args.as_slice() else {
+                        return None;
+                    };
+                    if function.src == "timestamptz_timestamp"
+                        && expr.type_oid == type_oid::TIMESTAMP
+                        && child_now(*only)? == NowShape::Tz
+                    {
+                        node_now = NowShape::Local;
+                    } else {
+                        return None;
+                    }
                 }
             }
             ExprKind::Op { function, args, .. } => {
-                if args.iter().any(|arg| is_param(*arg)) {
+                let mut any_param = false;
+                let mut any_direct = false;
+                for &arg in args {
+                    if child_now(arg)? != NowShape::None {
+                        return None;
+                    }
+                    if child_has_param(arg)? {
+                        any_param = true;
+                    }
+                    if is_direct_param(arg) {
+                        any_direct = true;
+                    }
+                }
+                if any_param {
                     if !function.strict {
                         return None;
                     }
-                    let [left, right] = args.as_slice() else {
-                        return None;
-                    };
-                    let other = if is_param(*left) && !is_param(*right) {
-                        *right
-                    } else if is_param(*right) && !is_param(*left) {
-                        *left
-                    } else {
-                        return None;
-                    };
-                    match query.exprs.get(other).map(|e| &e.kind) {
-                        Ok(
-                            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::CurrentTimestamp,
-                        )
-                        | Err(_) => return None,
-                        Ok(_) if is_bare_var(&query.exprs, other) => {}
-                        Ok(_) => {
-                            if expr_has_param(&query.exprs, other, expr_count) {
-                                return None;
-                            }
-                            null_safe = false;
+                    node_has_param = true;
+                    if any_direct {
+                        let [left, right] = args.as_slice() else {
+                            return None;
+                        };
+                        let other = if is_direct_param(*left) && !is_direct_param(*right) {
+                            *right
+                        } else if is_direct_param(*right) && !is_direct_param(*left) {
+                            *left
+                        } else {
+                            return None;
+                        };
+                        if child_has_param(other)? {
+                            return None;
                         }
+                        match query.exprs.get(other).map(|e| &e.kind) {
+                            Ok(
+                                ExprKind::Param(_)
+                                | ExprKind::Const(_)
+                                | ExprKind::CurrentTimestamp,
+                            )
+                            | Err(_) => return None,
+                            Ok(_) if is_bare_var(&query.exprs, other) => {}
+                            Ok(_) => {
+                                null_safe = false;
+                            }
+                        }
+                    } else {
+                        // Any strict op over a descendant parameter-bearing expression (e.g.
+                        // `(10 / denom) + (amt + $1)`) can fold to NULL when `$1 IS NULL`,
+                        // short-circuiting sibling evaluation in `lower_without_fields`.
+                        null_safe = false;
                     }
                 }
             }
             ExprKind::Relabel { arg, .. }
             | ExprKind::ViaIo { arg, .. }
             | ExprKind::NullTest { arg, .. } => {
-                if is_param(*arg) {
+                if child_now(*arg)? != NowShape::None || is_direct_param(*arg) {
                     return None;
+                }
+                if child_has_param(*arg)? {
+                    if matches!(&expr.kind, ExprKind::ViaIo { .. }) {
+                        return None;
+                    }
+                    node_has_param = true;
+                    null_safe = false;
                 }
             }
             ExprKind::ScalarArrayOp { left, right, .. } => {
-                if is_param(*left) || is_param(*right) {
+                if child_now(*left)? != NowShape::None
+                    || child_now(*right)? != NowShape::None
+                    || is_direct_param(*left)
+                    || is_direct_param(*right)
+                {
                     return None;
+                }
+                if child_has_param(*left)? || child_has_param(*right)? {
+                    node_has_param = true;
+                    null_safe = false;
                 }
             }
             ExprKind::Agg { args, .. }
             | ExprKind::Bool { args, .. }
             | ExprKind::Array { elements: args } => {
-                if args.iter().any(|arg| is_param(*arg)) {
-                    return None;
+                let mut any_param = false;
+                for &arg in args {
+                    if child_now(arg)? != NowShape::None || is_direct_param(arg) {
+                        return None;
+                    }
+                    if child_has_param(arg)? {
+                        any_param = true;
+                    }
+                }
+                if any_param {
+                    node_has_param = true;
+                    null_safe = false;
                 }
             }
-            ExprKind::Const(_) | ExprKind::Var { .. } => {}
+        }
+
+        addr_to_idx.insert(std::ptr::from_ref(expr).addr(), idx);
+        has_param.push(node_has_param);
+        now_shape.push(node_now);
+    }
+
+    if let Some(limit_id) = query.limit {
+        let limit_expr = query.exprs.get(limit_id).ok()?;
+        let &limit_idx = addr_to_idx.get(&std::ptr::from_ref(limit_expr).addr())?;
+        if has_param.get(limit_idx).copied().unwrap_or(true)
+            || now_shape.get(limit_idx).copied().unwrap_or(NowShape::Tz) != NowShape::None
+        {
+            return None;
         }
     }
 
@@ -1269,19 +1439,31 @@ fn build_wire_template(
         }
         let now_a = session_a.now?;
         let now_b = session_b.now?;
+        let local_a = datetime::to_timestamp(now_a, session_a.time_zone).ok()?;
+        let local_b = datetime::to_timestamp(now_b, session_b.time_zone).ok()?;
         let mut matched_ts = false;
         for (k, (base_bind, next_bind)) in base.binds.iter().zip(&ts_next.binds).enumerate() {
             if base_bind != next_bind {
-                if base_bind.1 != Some(Value::Timestamp(now_a))
-                    || next_bind.1 != Some(Value::Timestamp(now_b))
+                let binding = if base_bind.0 == type_oid::TIMESTAMPTZ
+                    && next_bind.0 == type_oid::TIMESTAMPTZ
+                    && base_bind.1 == Some(Value::Timestamp(now_a))
+                    && next_bind.1 == Some(Value::Timestamp(now_b))
                 {
+                    ParamBinding::CurrentTimestamp
+                } else if base_bind.0 == type_oid::TIMESTAMP
+                    && next_bind.0 == type_oid::TIMESTAMP
+                    && base_bind.1 == Some(Value::Timestamp(local_a))
+                    && next_bind.1 == Some(Value::Timestamp(local_b))
+                {
+                    ParamBinding::CurrentTimestampLocal
+                } else {
                     return None;
-                }
+                };
                 let target = slots.get_mut(k)?;
                 if target.is_some() {
                     return None;
                 }
-                *target = Some(ParamBinding::CurrentTimestamp);
+                *target = Some(binding);
                 matched_ts = true;
             }
         }
@@ -1548,13 +1730,14 @@ impl Executor {
     fn build_analyzed(
         &self,
         generation: u64,
+        tree: &Tree,
         query: Query,
         node: &Node,
         meta: Option<Rc<WireResultMeta>>,
     ) -> Result<Analyzed, PgError> {
-        let session_a = self.analysis(Some(1_000_000));
-        let session_b = self.analysis(Some(2_000_000));
-        let template = build_wire_template(&query, node, &session_a, &session_b).map(Rc::new);
+        let session_a = self.analysis(Some(0));
+        let session_b = self.analysis(Some(1));
+        let template = build_wire_template(tree, &query, node, &session_a, &session_b).map(Rc::new);
         let held =
             self.lease_charge(analyzed_bytes(&query, meta.as_deref(), template.as_deref()))?;
         Ok(Analyzed {
@@ -1646,7 +1829,7 @@ impl Executor {
         let analyzed = match pending_analyzed {
             Some((generation, query, id)) => {
                 let node = raw(&tree, id)?;
-                Some(self.build_analyzed(generation, query, node, meta.clone())?)
+                Some(self.build_analyzed(generation, &tree, query, node, meta.clone())?)
             }
             None => None,
         };
@@ -1850,6 +2033,12 @@ impl Executor {
         let mut defined = self.define(portal, &prepared, &params)?;
         if let Some(meta) = &defined.meta {
             formats_fit(&result_formats, meta.fields().len())?;
+            let fmt_bytes = result_formats.heap_bytes();
+            if fmt_bytes > 0
+                && let Some(charge) = self.lease_charge(fmt_bytes)?
+            {
+                defined._held.push(charge);
+            }
             defined.formats = result_formats;
         }
         self.portals.insert(portal, defined);
@@ -1900,20 +2089,39 @@ impl Executor {
             )
         })?;
         scratch.clear();
+        if scratch.capacity() < prepared.params.len() {
+            scratch.reserve_exact(prepared.params.len());
+        }
         let mut saw_null = false;
         for (at, type_oid) in prepared.params.iter().enumerate() {
             let number = at.saturating_add(1);
             let mut shown = None;
-            let stored = self
+            let stored = match self
                 .decode_wire_stored(*type_oid, param_formats.of(at), number, values, &mut shown)
-                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))?;
+                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))
+            {
+                Ok(stored) => stored,
+                Err(error) => {
+                    scratch.clear();
+                    return Err(error);
+                }
+            };
             if matches!(stored, Stored::Null) {
                 saw_null = true;
             }
             scratch.push(stored);
         }
-        let result_formats = values.formats()?;
-        values.end()?;
+        let result_formats = match values.formats() {
+            Ok(formats) => formats,
+            Err(error) => {
+                scratch.clear();
+                return Err(error);
+            }
+        };
+        if let Err(error) = values.end() {
+            scratch.clear();
+            return Err(error);
+        }
         Ok((result_formats, saw_null))
     }
 
@@ -1979,6 +2187,7 @@ impl Executor {
 
         let mut fast_result: Option<(SelectProgram, FormatSpec)> = None;
         if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
+            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
             let mut vals = values_after_header;
             let (result_formats, saw_null) =
                 self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
@@ -2020,9 +2229,12 @@ impl Executor {
         let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
         formats_fit(&formats, columns.len())?;
         let meta_bytes = meta.as_deref().map_or(0, WireResultMeta::held_bytes);
+        let fmt_bytes = formats.heap_bytes();
         let kept = !unit.portal_ends || self.block == Block::Explicit;
         let held: Vec<LeasedCharge> = if kept {
-            let bytes = std::mem::size_of::<Portal>().saturating_add(meta_bytes);
+            let bytes = std::mem::size_of::<Portal>()
+                .saturating_add(meta_bytes)
+                .saturating_add(fmt_bytes);
             self.lease_charge(bytes)?.into_iter().collect()
         } else {
             Vec::new()
@@ -2032,7 +2244,9 @@ impl Executor {
         let unkept = if kept {
             0
         } else {
-            std::mem::size_of::<Portal>().saturating_add(meta_bytes)
+            std::mem::size_of::<Portal>()
+                .saturating_add(meta_bytes)
+                .saturating_add(fmt_bytes)
         };
         let unit_start = out.len();
         out.extend_from_slice(&wire::BIND_COMPLETE);
@@ -2125,6 +2339,7 @@ impl Executor {
 
         // Fast zero-alloc path: direct wire decode into `stored_scratch` + cached `WireTemplatePlan`.
         if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
+            let _clear_scratch = ClearScratchOnDrop::new(&self.stored_scratch);
             let mut vals = values_after_header;
             let (_result_formats, saw_null) =
                 self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
@@ -2169,7 +2384,17 @@ impl Executor {
                         return Ok(());
                     }
                     Ok(Ran::Waits(holder)) => {
-                        let values = self.materialize_template_from_scratch(tpl)?;
+                        let values = match self.materialize_template_from_scratch(tpl) {
+                            Ok(values) => values,
+                            Err(err) => {
+                                drop(statement);
+                                drop(keep);
+                                if in_block {
+                                    let _ = conn.close_statement(true);
+                                }
+                                return Err(err.into());
+                            }
+                        };
                         let running = Self::suspended_template_change(
                             statement,
                             command,
@@ -2185,6 +2410,7 @@ impl Executor {
                         return Err(Stop::Wait {
                             holder,
                             running: Some(running),
+                            undone: None,
                         });
                     }
                     Err(error) => {
@@ -2197,6 +2423,7 @@ impl Executor {
                             LimboError::RowTaken(Some(holder)) => {
                                 let values = self.materialize_template_from_scratch(tpl)?;
                                 self.insert_retry_template_portal(
+                                    "",
                                     command,
                                     Box::from(tpl.sql.as_ref()),
                                     values,
@@ -2205,6 +2432,7 @@ impl Executor {
                                 return Err(Stop::Wait {
                                     holder,
                                     running: None,
+                                    undone: None,
                                 });
                             }
                             LimboError::RowTaken(None) if self.needs_epq() => {
@@ -2222,13 +2450,28 @@ impl Executor {
                                 prepared,
                             )?;
                             let ran = self.change(running, out);
-                            if let Err(Stop::Wait { running: None, .. }) = &ran {
-                                self.insert_retry_template_portal(command, sql, values, prepared)?;
-                            } else if kept {
-                                self.portals
-                                    .insert("", Portal::done_with_charge(portal_charge));
-                            } else {
-                                self.portals.remove("");
+                            match &ran {
+                                Err(Stop::Wait { running: None, .. }) => {
+                                    self.insert_retry_template_portal(
+                                        "", command, sql, values, prepared,
+                                    )?;
+                                }
+                                Err(Stop::Wait {
+                                    running: Some(_), ..
+                                }) => {
+                                    if kept {
+                                        self.portals
+                                            .insert("", Portal::done_with_charge(portal_charge));
+                                    }
+                                }
+                                _ => {
+                                    if kept {
+                                        self.portals
+                                            .insert("", Portal::done_with_charge(portal_charge));
+                                    } else {
+                                        self.portals.remove("");
+                                    }
+                                }
                             }
                             if ran.is_ok() {
                                 self.pipelining = true;
@@ -2256,9 +2499,7 @@ impl Executor {
             .filter(|t| t.null_safe || params.iter().all(Option::is_some))
         {
             let sql: Box<str> = Box::from(tpl.sql.as_ref());
-            let values = tpl
-                .materialize_from_values(&params, self.began)
-                .map_err(engine)?;
+            let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
             out.extend_from_slice(&wire::BIND_COMPLETE);
             if unit.describe {
                 self.start_command()?;
@@ -2270,13 +2511,26 @@ impl Executor {
             let running =
                 self.begin_template_change(command, sql.clone(), values.clone(), prepared)?;
             let ran = self.change(running, out);
-            if let Err(Stop::Wait { running: None, .. }) = &ran {
-                self.insert_retry_template_portal(command, sql, values, prepared)?;
-            } else if kept {
-                self.portals
-                    .insert("", Portal::done_with_charge(portal_charge));
-            } else {
-                self.portals.remove("");
+            match &ran {
+                Err(Stop::Wait { running: None, .. }) => {
+                    self.insert_retry_template_portal("", command, sql, values, prepared)?;
+                }
+                Err(Stop::Wait {
+                    running: Some(_), ..
+                }) => {
+                    if kept {
+                        self.portals
+                            .insert("", Portal::done_with_charge(portal_charge));
+                    }
+                }
+                _ => {
+                    if kept {
+                        self.portals
+                            .insert("", Portal::done_with_charge(portal_charge));
+                    } else {
+                        self.portals.remove("");
+                    }
+                }
             }
             if ran.is_ok() {
                 self.pipelining = true;
@@ -2312,23 +2566,36 @@ impl Executor {
         self.take_snapshot()?;
         let running = self.begin_change(command, lowered.clone(), Some(prepared))?;
         let ran = self.change(running, out);
-        if let Err(Stop::Wait { running: None, .. }) = &ran {
-            let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
-            let held = self.lease_charge(bytes)?.into_iter().collect();
-            self.portals.insert(
-                "",
-                Portal {
-                    meta: None,
-                    formats: FormatSpec::default(),
-                    run: Run::Change(command, lowered, Rc::clone(prepared)),
-                    _held: held,
-                },
-            );
-        } else if kept {
-            self.portals
-                .insert("", Portal::done_with_charge(portal_charge));
-        } else {
-            self.portals.remove("");
+        match &ran {
+            Err(Stop::Wait { running: None, .. }) => {
+                let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
+                let held = self.lease_charge(bytes)?.into_iter().collect();
+                self.portals.insert(
+                    "",
+                    Portal {
+                        meta: None,
+                        formats: FormatSpec::default(),
+                        run: Run::Change(command, lowered, Rc::clone(prepared)),
+                        _held: held,
+                    },
+                );
+            }
+            Err(Stop::Wait {
+                running: Some(_), ..
+            }) => {
+                if kept {
+                    self.portals
+                        .insert("", Portal::done_with_charge(portal_charge));
+                }
+            }
+            _ => {
+                if kept {
+                    self.portals
+                        .insert("", Portal::done_with_charge(portal_charge));
+                } else {
+                    self.portals.remove("");
+                }
+            }
         }
         if ran.is_ok() {
             self.pipelining = true;
@@ -2346,23 +2613,24 @@ impl Executor {
                 "parameter scratch buffer already borrowed",
             )
         })?;
-        tpl.materialize_from_stored(&scratch, self.began)
-            .map_err(engine)
+        tpl.materialize_from_stored(&scratch, self.began, &self.time_zone)
     }
 
     fn insert_retry_template_portal(
         &mut self,
+        name: &str,
         command: Command,
         sql: Box<str>,
         values: Vec<Stored>,
         prepared: &Rc<Prepared>,
     ) -> Result<(), PgError> {
         let bytes = std::mem::size_of::<Portal>()
+            .saturating_add(name.len())
             .saturating_add(sql.len())
             .saturating_add(stored_row_bytes(&values));
         let held = self.lease_charge(bytes)?.into_iter().collect();
         self.portals.insert(
-            "",
+            name,
             Portal {
                 meta: None,
                 formats: FormatSpec::default(),
@@ -2376,6 +2644,70 @@ impl Executor {
             },
         );
         Ok(())
+    }
+
+    /// Restores a retryable portal entry after a resumed DML statement hit a subsequent row-lock
+    /// conflict (`RowTaken(Some)` -> `Stop::Wait { running: None, undone: Some(..) }`), so the
+    /// next `resume()` can re-execute the statement from scratch without `55000` or `34000`.
+    pub(super) fn restore_undone_portal(
+        &mut self,
+        name: &str,
+        undone: Undone,
+    ) -> Result<(), PgError> {
+        let Undone {
+            command,
+            source,
+            home,
+        } = undone;
+        match source {
+            ChangeSource::Template { sql, values } => {
+                let prepared = home.ok_or_else(|| {
+                    PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "missing prepared statement for template retry",
+                    )
+                })?;
+                self.insert_retry_template_portal(name, command, sql, values, &prepared)
+            }
+            ChangeSource::Lowered(lowered) => {
+                let prepared = home.ok_or_else(|| {
+                    PgError::error(
+                        SqlState::INTERNAL_ERROR,
+                        "missing prepared statement for lowered retry",
+                    )
+                })?;
+                let bytes = std::mem::size_of::<Portal>()
+                    .saturating_add(name.len())
+                    .saturating_add(change_bytes(&lowered));
+                let held = self.lease_charge(bytes)?.into_iter().collect();
+                self.portals.insert(
+                    name,
+                    Portal {
+                        meta: None,
+                        formats: FormatSpec::default(),
+                        run: Run::Change(command, lowered, prepared),
+                        _held: held,
+                    },
+                );
+                Ok(())
+            }
+            ChangeSource::Fused { plan, values } => {
+                let bytes = std::mem::size_of::<Portal>()
+                    .saturating_add(name.len())
+                    .saturating_add(stored_row_bytes(&values));
+                let held = self.lease_charge(bytes)?.into_iter().collect();
+                self.portals.insert(
+                    name,
+                    Portal {
+                        meta: None,
+                        formats: FormatSpec::default(),
+                        run: Run::FusedInsert { plan, values },
+                        _held: held,
+                    },
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Unified `Bind + [Describe] + Execute` of a plain prepared `BEGIN` / `START TRANSACTION` /
@@ -2426,7 +2758,11 @@ impl Executor {
             self.portals
                 .insert("", Portal::done_with_charge(portal_charge));
         } else {
+            drop(portal_charge);
             self.portals.remove("");
+            if self.block == Block::None {
+                self.release_idle_lease();
+            }
         }
         if ran.is_ok() {
             self.pipelining = true;
@@ -2783,7 +3119,8 @@ impl Executor {
         }
         let node = raw(&prepared.tree, id)?;
         if self.schema_generation_now()? == generation {
-            let built = self.build_analyzed(generation, query, node, meta.clone())?;
+            let built =
+                self.build_analyzed(generation, &prepared.tree, query, node, meta.clone())?;
             let q = Rc::clone(&built.query);
             let t = built.template.clone();
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
@@ -2791,9 +3128,10 @@ impl Executor {
             }
             return Ok((q, meta, t));
         }
-        let session_a = self.analysis(Some(1_000_000));
-        let session_b = self.analysis(Some(2_000_000));
-        let template = build_wire_template(&query, node, &session_a, &session_b).map(Rc::new);
+        let session_a = self.analysis(Some(0));
+        let session_b = self.analysis(Some(1));
+        let template =
+            build_wire_template(&prepared.tree, &query, node, &session_a, &session_b).map(Rc::new);
         Ok((Rc::new(query), meta, template))
     }
 
@@ -2864,12 +3202,12 @@ impl Executor {
                     "parameter scratch buffer already borrowed",
                 )
             })?;
-            tpl.bind_from_stored(&mut statement, &scratch, self.began)
+            tpl.bind_from_stored(&mut statement, &scratch, self.began, &self.time_zone)
         };
         if let Err(error) = bound {
             drop(statement);
             drop(held);
-            return Err(engine(error));
+            return Err(error);
         }
         Ok((
             statement,
@@ -2888,10 +3226,12 @@ impl Executor {
         params: &[Option<Value>],
     ) -> Result<(Statement, Keep), PgError> {
         let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.sql)?;
-        if let Err(error) = tpl.bind_from_values(&mut statement, params, self.began) {
+        if let Err(error) =
+            tpl.bind_from_values(&mut statement, params, self.began, &self.time_zone)
+        {
             drop(statement);
             drop(held);
-            return Err(engine(error));
+            return Err(error);
         }
         Ok((
             statement,
@@ -3008,9 +3348,8 @@ impl Executor {
                         }
                     } else {
                         let sql: Box<str> = Box::from(tpl.sql.as_ref());
-                        let values = tpl
-                            .materialize_from_values(params, self.began)
-                            .map_err(engine)?;
+                        let values =
+                            tpl.materialize_from_values(params, self.began, &self.time_zone)?;
                         held = sql.len().saturating_add(stored_row_bytes(&values));
                         Run::ChangeTemplate {
                             command: query.command,
@@ -3189,9 +3528,13 @@ impl Executor {
             return Err(no_portal(name).into());
         };
         let ran = self.run_portal(name, &mut portal, max_rows, out);
-        // A transaction's end takes its portals with it.
+        // A transaction's end takes its portals with it; drop the portal before releasing idle
+        // lease spare bytes so its charge does not remain stuck in `Lease::spare`.
         if self.block != Block::None {
             self.portals.insert(name, portal);
+        } else {
+            drop(portal);
+            self.release_idle_lease();
         }
         if ran.is_ok() {
             self.pipelining = true;

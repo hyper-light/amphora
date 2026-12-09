@@ -1010,7 +1010,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                     if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
                         return ended;
                     }
-                    park(&mut inbox, &mut held, &mut out, conn);
+                    park(&mut inbox, &mut held, &mut out, conn, &mut session);
                 }
                 if let Err(error) = waited_out(&mut session).await {
                     return Ended::Socket(error);
@@ -1022,7 +1022,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
             // client, so what was answered before it waits for the burst's one write.
             Next::WaitCommit => {
                 if let Some(conn) = transport.as_mut() {
-                    park(&mut inbox, &mut held, &mut out, conn);
+                    park(&mut inbox, &mut held, &mut out, conn, &mut session);
                 }
                 commit_done(&mut session).await;
                 drive = Drive::FinishCommit;
@@ -1070,7 +1070,7 @@ pub(crate) async fn drive_pg_session<R: Roles>(
                         if let Err(ended) = send(conn, &mut out, &mut fences, &mut session).await {
                             return ended;
                         }
-                        park(&mut inbox, &mut held, &mut out, conn);
+                        park(&mut inbox, &mut held, &mut out, conn, &mut session);
                         match race_auth_deadline(conn.readable(), &mut auth_timer).await {
                             Some(Ok(())) => {}
                             Some(Err(error)) => return map_tls_err(error),
@@ -1293,8 +1293,15 @@ async fn refuse_frame(
 }
 
 /// A session about to wait holds no buffer it is not using (AC-MB.1.2): the receive buffer and
-/// its charge go back when no frame is begun, the send buffers when every answer has left.
-fn park(inbox: &mut Inbox, held: &mut Option<Charge>, out: &mut Vec<u8>, conn: &mut PgTransport) {
+/// its charge go back when no frame is begun, the send buffers when every answer has left, and any
+/// spare leased session bytes return to the shared budget.
+fn park(
+    inbox: &mut Inbox,
+    held: &mut Option<Charge>,
+    out: &mut Vec<u8>,
+    conn: &mut PgTransport,
+    session: &mut Session,
+) {
     if inbox.is_empty() {
         inbox.release();
         drop(held.take());
@@ -1303,6 +1310,7 @@ fn park(inbox: &mut Inbox, held: &mut Option<Charge>, out: &mut Vec<u8>, conn: &
         *out = Vec::new();
     }
     conn.release();
+    session.park();
 }
 
 /// Waits until the off-thread commit that returned [`Next::WaitCommit`] finishes. Never arms

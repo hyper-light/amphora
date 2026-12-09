@@ -313,6 +313,11 @@ impl<'a> Reader<'a> {
     }
 
     #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
+    #[must_use]
     pub fn rest(&mut self) -> &'a [u8] {
         std::mem::take(&mut self.rest)
     }

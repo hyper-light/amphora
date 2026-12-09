@@ -1465,53 +1465,79 @@ DML (`UPDATE`, `INSERT`, `DELETE`), and plain transaction-control (`BEGIN`, `STA
 
 1. **Inline `FormatSpec` (`extended.rs`).** Replaces heap-allocated `Formats(Vec<i16>)` with an
    inline enum (`AllText`, `AllBinary`, `MixedBits { given: u8, bits: u64 }`, `Single(i16)`, and
-   `PerCol(Box<[i16]>)` only past `u64::BITS` mixed columns or multi-code custom lists), giving zero
-   per-`Bind` heap allocation while preserving wire count validation (`08P01`) and exact column codes
-   (`22023`, `RowDescription`).
+   `PerCol(Box<[i16]>)` only past `u64::BITS` mixed columns or multi-code custom lists), validating
+   `count * 2 <= remaining` wire bytes before any `Vec::with_capacity` allocation and charging
+   `FormatSpec::heap_bytes()` on `Portal` (released in `Portal::fail()`), giving zero per-`Bind`
+   heap allocation on common queries while preserving wire count validation (`08P01`) and exact
+   column codes (`22023`, `RowDescription`).
 2. **Pre-compiled `WireResultMeta` + `WireTemplatePlan` (`portal.rs`).** Once per schema generation
    (`Connection::schema_generation`), `Analyzed` caches:
    - `WireResultMeta`: immutable pre-encoded `RowDescription` wire frames for `AllText` and
      `AllBinary` (copied straight to `out` on `Describe` with zero re-encoding, falling back cleanly
      for mixed/custom formats; invalidated immediately on DDL / schema-generation advance).
-   - `WireTemplatePlan`: a fail-closed, perturbation-verified engine SQL string and `ParamBinding`
-     map (`DirectWire`, `Const`, `CurrentTimestamp`), rejecting dynamic SQL, volatile functions,
-     `CASE`/`COALESCE`/sublinks, `LIMIT $1`, `bpchar`/`varchar(n)` coercions, and constant-folded
-     expressions, and flagging strict-`NULL` safety (`null_safe`) so non-`Var` strict expressions
-     (e.g. `(1 / col) = $1` with `$1 = NULL`) fall back to `lower_without_fields` without losing
-     strict-`NULL` short-circuiting. For direct scalar wire types (`int4`, `int8`, `bool`, `text`,
-     `varchar`), `Bind` decodes wire bytes into a reusable per-executor `stored_scratch` buffer and
-     binds directly onto the cached engine `Statement`, doing **0** `lower_without_fields` calls,
-     **0** SQL `String` allocations, **0** `Vec<Option<Value>>` allocations, **0** `"'...'".to_owned()`
-     allocations, and **0** `format!` command-tag allocations (`wire::complete_count` + 5-byte
-     pre-framed constants).
+   - `WireTemplatePlan`: a fail-closed, structurally verified engine SQL string and `ParamBinding`
+     map (`DirectWire`, `Const`, `CurrentTimestamp`, `CurrentTimestampLocal`), rejecting CTEs
+     (`with_clause` / `table.oid == 0`), FROM-subqueries (`table.outputs`), `generate_series`, set
+     operations (`op != 0`), row locking, dynamic SQL, volatile functions, `CASE`/`COALESCE`/
+     sublinks, `LIMIT` referencing parameters or timestamps, any function over a parameter-bearing
+     expression (including `bpchar` and `varchar(n)` coercions), and unsupported `CURRENT_TIMESTAMP`
+     wrappers. Strict-`NULL` safety (`null_safe`) propagates bottom-up across the topologically
+     ordered `query.exprs` arena so both direct and nested parameter-bearing expressions (e.g.
+     `(10 / denom) + (amt + $1)`, `((amt + $1) IS NOT NULL)` in `AND`, `abs(amt + $1)`) fall back
+     to `lower_without_fields` when a wire parameter is `NULL` without losing strict-`NULL`
+     short-circuiting. `CURRENT_TIMESTAMP` binds raw UTC `began` (`CurrentTimestamp`) strictly for
+     `TIMESTAMPTZ` targets and converts via `datetime::to_timestamp(began, &self.time_zone)`
+     (`CurrentTimestampLocal`) strictly for `TIMESTAMP` targets (preserving zero-alloc templating
+     for `pgbench_history.mtime` with exact DST behavior across all IANA time zones and runtime
+     `SET TIME ZONE`). For direct scalar wire types (`int4`, `int8`, `bool`, `text`, `varchar`),
+     `Bind` decodes wire bytes into a reusable per-executor `stored_scratch` buffer, binds directly
+     onto the cached engine `Statement`, and clears `stored_scratch` via an RAII guard on every exit
+     path (normal, fallback, and error) while shrinking empty capacity on idle, doing **0**
+     `lower_without_fields` calls, **0** SQL `String` allocations, **0** `Vec<Option<Value>>`
+     allocations, **0** `"'...'".to_owned()` allocations, and **0** `format!` command-tag
+     allocations (`wire::complete_count` + 5-byte pre-framed constants).
    - `Statements::bind_execute` unifies `PairedKind::{Select, Dml, Txn}` onto one paired execution
      seam while preserving `FusedBatch`/`Coalescer` pipelining for `Bind+Execute` `INSERT`s without
-     `Describe`.
+     `Describe`, closing statement savepoints on retry-materialization errors, and carrying `Undone`
+     across multi-hop row-lock waits (`Ran::Waits` -> `RowTaken(Some)` -> `restore_undone_portal`)
+     without dropping the unnamed portal or raising `55000`/`34000`.
 3. **Zero-SQL-parse `TxnControls` (`execute.rs`, `coalesce.rs`).** Every production
    `conn.execute("BEGIN" / "COMMIT" / "ROLLBACK")` call on session and coalescer paths is replaced
    by cached typed engine statements compiled once via `Connection::prepare_translated_stmt`
-   (`ast::Stmt::{Begin, Commit, Rollback}`), preserving 100% of PostgreSQL 19 `25P02`, `READ ONLY`,
-   `PendingAck`, `ReadyForQuery` (`'I'`/`'T'`/`'E'`), and off-thread `Committer` ownership (moving
-   `TxnControls` into `SlotState::Abandoned` if an executor drops mid-commit).
-4. **Per-connection `Budget::lease` (`execute.rs`, `portal.rs`, `AC-MB.1.2`).** Session charges
-   (`Prepared`, `Analyzed`, `Portal`, `FusedBatch`, `LockedRows`, `DeferredBarrier`, collected rows)
-   draw from one per-executor `Rc<Lease>` (`Use::Sessions`), eliminating steady-state global atomic
-   and `Readings::read()` traffic across pipelines and explicit transaction blocks while enforcing
+   (`ast::Stmt::{Begin, Commit, Rollback}`), charged best-effort to `Budget` (`Use::Caches`,
+   matching `Catalog` relcache and falling back cleanly to `run_txn_control_once` under tight
+   budgets), resetting all statement metrics via `stmt.reset_metrics()` on reuse, and preserving
+   100% of PostgreSQL 19 `25P02`, `READ ONLY`, `PendingAck`, `ReadyForQuery` (`'I'`/`'T'`/`'E'`),
+   and off-thread `Committer` ownership (moving `TxnControls` and its `Charge` into
+   `SlotState::Abandoned` if an executor drops mid-commit).
+4. **Per-connection `Budget::lease` (`execute.rs`, `portal.rs`, `session.rs`, `listener.rs`,
+   `AC-MB.1.2`).** Session charges (`Prepared`, `Analyzed`, `Portal` including
+   `FormatSpec::heap_bytes`, `FusedBatch`, `LockedRows`, `DeferredBarrier`, collected rows) draw
+   from one per-executor `Rc<Lease>` (`Use::Sessions`), eliminating steady-state global atomic and
+   `Readings::read()` traffic across pipelines and explicit transaction blocks while enforcing
    deterministic `53200` refusals and returning all spare leased bytes on idle (`Parse`, `Close`,
-   `end()`, and `Sync` outside explicit transaction blocks) and drop so idle RSS stays `< 25.0 MiB`.
+   `end()`, `refused()`, `SimpleQuery` / `lock_rows` completion, `Flush`, `Sync` outside explicit
+   transaction blocks, `COMMIT`/`ROLLBACK` after dropping the portal charge, and `listener::park()`
+   via `Session::park()`) and drop so idle RSS stays `< 25.0 MiB` and `Budget::try_take` is never
+   starved by idle sessions.
 
 **Evidence.** `tests/postgres_wire_1000x.rs`:
 `w4_b2a_wire_template_format_spec_parity_and_ddl_invalidation`,
 `w4_b2a_budget_lease_zero_steady_readings_deterministic_53200_and_zero_leaks`,
-`w4_b2a_txn_controls_state_transitions_and_read_only_semantics`, and
-`w4_b2a_tpcb_non_pipelined_and_pipelined_conservation_and_crash_reopen`, plus
+`w4_b2a_txn_controls_state_transitions_and_read_only_semantics`,
+`w4_b2a_tpcb_non_pipelined_and_pipelined_conservation_and_crash_reopen`,
+`w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening`, and
+`w4_b2a_lease_release_scratch_cleanup_and_multihop_lock_wait_resume`, plus
 `extended::tests::format_spec_parses_inline_without_heap_and_preserves_wire_counts`.
 
 **What would falsify it.** A non-zero per-`Bind` lowering or `RowDescription` re-encode count on
-steady-state `SELECT`/DML/TPC-B; a `varchar(n)` `22001` or strict-`NULL` `(1 / col) = NULL`
-divergence; stale `RowDescription` table OIDs after DDL; >1 `TxnControls` compile across a
-session's transactions; unbounded `Readings::read()` per message inside a transaction or pipeline;
-or non-zero `Budget::held(Use::Sessions)` after `Close`/idle `Sync`/drop.
+steady-state `SELECT`/DML/TPC-B; a CTE parameter fold or `LIMIT $1` bypass; a DST timestamp drift
+in `Europe/London` or after `SET TIME ZONE`; a `varchar(n)` `22001` or nested strict-`NULL`
+`22012` divergence; stale `RowDescription` table OIDs after DDL; >1 `TxnControls` compile across a
+session's transactions or uncharged `TxnControls` cache bytes; unbounded `Readings::read()` per
+message inside a transaction or pipeline; retained `stored_scratch` payload bytes after `Bind`;
+multi-hop lock-wait `55000`/`34000` errors; or stuck `Lease::spare` bytes after `COMMIT+Flush`,
+`SimpleQuery`, `refused()`, `Close`, idle `Sync`, `park()`, or drop.
 
 ## Choices for Ada
 
