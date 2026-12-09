@@ -3215,3 +3215,331 @@ fn s1b_perf_cross_generation_hoisted_guard_preserves_victim_slot_and_advances_ol
         }
     }
 }
+
+/// Regression test for `crash-112` (P0):
+/// 1. A failed `Pool::allocate()` (e.g. `MemoryBudget` when every frame is latched) MUST NOT leave
+///    an uninitialized page below `pool.allocated()` that causes reopen to fail with
+///    `Corrupt("versioned storage: a page past the data file's end")`.
+/// 2. Concurrent `Op::Made` (`apply_resolved`), `Switch::make_tree` (committed & rolled-back
+///    provisional trees), `collect()` (`drain_orphaned_provisional_trees`), and `checkpoint()`
+///    against a `Simulated` crash disk MUST NEVER corrupt reopen with a short `File::Data`.
+#[test]
+fn crash_112_failed_pool_allocate_and_provisional_tree_checkpoint_reopen() {
+    use amphora_engine::storage::versioned::{
+        blink::Descender, disk::File, durable::Database as VDatabase, page::PAGE_SIZE, pool::Pool,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    // Part A: deterministic `Pool::allocate()` failure after bumping `allocated`.
+    {
+        let sim = Arc::new(Simulated::new(0, 1).unwrap());
+        let disk: Arc<dyn Disk> = sim.clone();
+        let pool = Pool::backed(2, disk.clone(), 0).unwrap();
+        let (p1, p2) = (pool.allocate().unwrap(), pool.allocate().unwrap());
+        pool.write(p1).unwrap()[0] = 1;
+        pool.write(p2).unwrap()[0] = 2;
+        assert_eq!(pool.allocated(), 2);
+
+        let r1 = pool.read(p1).unwrap();
+        let r2 = pool.read(p2).unwrap();
+        assert!(matches!(pool.allocate(), Err(LimboError::MemoryBudget(_))));
+        drop((r1, r2));
+
+        assert_eq!(
+            pool.allocated(),
+            2,
+            "failed Pool::allocate() must rewind allocated rather than leaving an uninitialized tail page"
+        );
+        let epoch = pool.begin_copy().unwrap();
+        let pages = pool.allocated();
+        pool.copy_owed(epoch, pages, &mut |page, bytes| {
+            sim.write_at(File::Data, page * PAGE_SIZE as u64, bytes)
+        })
+        .unwrap();
+        sim.sync(File::Data).unwrap();
+        let reopened = Pool::backed(2, disk, pages).expect(
+            "reopening pool after failed allocate + checkpoint must not fail with short data file",
+        );
+        assert_eq!(reopened.read(p1).unwrap()[0], 1);
+        assert_eq!(reopened.read(p2).unwrap()[0], 2);
+    }
+
+    // Part B: concurrent `Op::Made`, `Switch::make_tree` (committed & aborted), `collect`, and
+    // `checkpoint` over `Simulated` disk with repeated power-cut reopen verification.
+    {
+        use amphora_engine::CheckpointMode;
+        let dir = tempfile::tempdir().unwrap();
+        let sim = Arc::new(Simulated::new(0, 2).unwrap());
+        let (db, setup) =
+            open_versioned_sqlite(&dir.path().join("crash112.db"), None, Some(sim.clone()));
+        setup
+            .execute("CREATE TABLE base_t (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        let storage = setup.versioned_storage().unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(4));
+
+        // Thread 1: hammers `CREATE TABLE` / `ROLLBACK` (provisional trees via `Switch::make_tree`
+        // + abandoned provisional trees reclaimed by `drain_orphaned_provisional_trees`).
+        let db1 = Arc::clone(&db);
+        let stop1 = Arc::clone(&stop);
+        let b1 = Arc::clone(&barrier);
+        let t_ddl = std::thread::spawn(move || {
+            let conn = db1
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            b1.wait();
+            let mut n = 0u64;
+            while !stop1.load(Ordering::Acquire) {
+                n = n.saturating_add(1);
+                let _ = conn.execute("BEGIN");
+                let _ = conn.execute(format!("CREATE TABLE tmp_{n} (id INTEGER PRIMARY KEY)"));
+                let _ = conn.execute("ROLLBACK");
+                if n % 4 == 0 {
+                    let _ = conn.execute(format!("CREATE TABLE kept_{n} (id INTEGER PRIMARY KEY)"));
+                    let _ = conn.execute(format!("DROP TABLE kept_{n}"));
+                }
+            }
+        });
+
+        // Thread 2: hammers `apply_resolved([Op::Made { tree }, Op::Dropped { tree }])`.
+        let st2 = Arc::clone(&storage);
+        let stop2 = Arc::clone(&stop);
+        let b2 = Arc::clone(&barrier);
+        let t_apply = std::thread::spawn(move || {
+            b2.wait();
+            let mut next_tree = 200u64;
+            while !stop2.load(Ordering::Acquire) && next_tree < 450 {
+                let tree = next_tree;
+                next_tree += 1;
+                let _ = st2.apply_resolved(
+                    &[Op::Made { tree }, Op::Dropped { tree }],
+                    CommitDurability::Deferred,
+                );
+            }
+        });
+
+        // Thread 3: hammers `collect()` (`drain_orphaned_provisional_trees`).
+        let st3 = Arc::clone(&storage);
+        let stop3 = Arc::clone(&stop);
+        let b3 = Arc::clone(&barrier);
+        let t_gc = std::thread::spawn(move || {
+            b3.wait();
+            let mut d = Descender::new();
+            while !stop3.load(Ordering::Acquire) {
+                let cur = st3.current_generation();
+                let _ = cur.db.collect(&mut d);
+                std::thread::yield_now();
+            }
+        });
+
+        barrier.wait();
+        for _ in 0..40 {
+            let _ = storage.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            });
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        t_ddl.join().unwrap();
+        t_apply.join().unwrap();
+        t_gc.join().unwrap();
+
+        storage
+            .checkpoint(CheckpointMode::Truncate {
+                upper_bound_inclusive: None,
+            })
+            .unwrap();
+        drop(storage);
+        drop(setup);
+        drop(db);
+
+        sim.power_cut().unwrap();
+        let reopened = VDatabase::open(sim, 256, 2, || Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+            .expect(
+                "reopen after concurrent provisional trees + checkpoints + power cut must succeed",
+            );
+        let snap = reopened.snapshot().unwrap();
+        let mut d = Descender::new();
+        let schema_rows = reopened.scan(&mut d, &snap, 1, None, usize::MAX).unwrap();
+        reopened.close_snapshot(snap);
+        assert!(
+            !schema_rows.is_empty(),
+            "sqlite_schema must survive concurrent provisional tree checkpoints"
+        );
+    }
+}
+
+/// Regression test for `S1b` / `S2A-S3` (P1):
+/// `Storage::apply_resolved_with_raft_index` MUST update an existing `OrderSlot` in place (rather
+/// than replacing `gen.orders[tree]` with a brand-new `Arc<OrderSlot>`), so any live `VTree`
+/// holding `late(old_slot)` immediately switches from fallback byte order to the real SQL index
+/// comparator (`DESC`, `COLLATE NOCASE`, etc.) — both for locally-created empty index trees and
+/// for split `Op::Made` + later `Op::Ordered` Raft batches.
+#[test]
+fn s1b_apply_resolved_initializes_existing_order_slot_in_place_for_late_comparator() {
+    use amphora_engine::storage::versioned::blink::Descender;
+    use amphora_engine::storage::versioned::switch::Switch;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Source DB: create `t`, then speculatively capture `CREATE INDEX idx_v_desc ON t(v DESC)`
+    //    + 5 inserts so we capture authentic `Op::Made`, `Op::Ordered` (DESC), and `Op::Put` ops.
+    let (_, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+
+    let _ = src_conn.begin_speculative(None).unwrap();
+    src_conn
+        .execute("CREATE INDEX idx_v_desc ON t(v DESC)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO t VALUES (1, 10), (2, 30), (3, 20), (4, 5), (5, 40)")
+        .unwrap();
+    let captured = src_conn.finish_speculative().unwrap();
+    let ordered_op = captured
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Ordered { tree, order } => Some((*tree, order.clone())),
+            _ => None,
+        })
+        .expect("CREATE INDEX + INSERT must emit Op::Ordered");
+    let idx_tree = ordered_op.0;
+    let idx_puts: Vec<(Vec<u8>, Vec<u8>)> = captured
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Put { tree, key, value } if *tree == idx_tree => Some((key.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(idx_puts.len(), 5, "must capture all 5 index puts");
+
+    // Reference truth: apply the full captured commit onto a clean DB and record exact DESC keys.
+    let (_, ref_conn) = open_versioned_sqlite(&dir.path().join("ref.db"), None, None);
+    ref_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    let ref_storage = ref_conn.versioned_storage().unwrap();
+    ref_storage
+        .apply_resolved_with_raft_index(&captured.ops, CommitDurability::SyncInline, Some(1))
+        .unwrap();
+    let scan_keys =
+        |st: &Arc<amphora_engine::storage::versioned::switch::Storage>| -> Vec<Vec<u8>> {
+            let gen = st.current_generation();
+            let snap = gen.db.snapshot().unwrap();
+            let mut d = Descender::new();
+            let rows = gen
+                .db
+                .scan(&mut d, &snap, idx_tree, None, usize::MAX)
+                .unwrap();
+            gen.db.close_snapshot(snap);
+            rows.into_iter().map(|(k, _)| k).collect()
+        };
+    let expected_keys = scan_keys(&ref_storage);
+    assert_eq!(expected_keys.len(), 5);
+    // Confirm DESC order genuinely differs from raw ascending byte order (non-vacuity!).
+    let mut raw_sorted = expected_keys.clone();
+    raw_sorted.sort();
+    assert_ne!(
+        expected_keys, raw_sorted,
+        "non-vacuity: DESC index keys must differ from raw ascending byte order"
+    );
+
+    // Part A: Destination DB creates `t`, then allocates `idx_tree` via `Switch::make_tree(false)`
+    // (holding `late(old_slot)` in `gen.orders[idx_tree]`, unrecorded). Applying `Op::Ordered` +
+    // `Op::Put` (excluding `Op::Made`, since `idx_tree` already exists!) MUST initialize `old_slot`
+    // IN PLACE so `VTree`'s `late(old_slot)` sorts keys in exact DESC order (NOT raw byte order!).
+    let (_dst_db, dst_conn) = open_versioned_sqlite(&dir.path().join("dst_a.db"), None, None);
+    dst_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    let dst_storage = dst_conn.versioned_storage().unwrap();
+    {
+        let sw = Switch::new(Arc::clone(&dst_storage));
+        let made_id = sw.make_tree(false).unwrap();
+        assert_eq!(u64::try_from(made_id).unwrap(), idx_tree);
+        sw.finish(false).unwrap();
+    }
+    let ops_without_made: Vec<Op> = captured
+        .ops
+        .iter()
+        .filter(|op| !matches!(op, Op::Made { tree } if *tree == idx_tree))
+        .cloned()
+        .collect();
+    let outcome = dst_storage
+        .apply_resolved_with_raft_index(&ops_without_made, CommitDurability::SyncInline, Some(10))
+        .unwrap();
+    assert_eq!(outcome.raft_index, Some(10));
+
+    assert_eq!(
+        scan_keys(&dst_storage),
+        expected_keys,
+        "Part A: existing late(OrderSlot) index tree must sort in DESC order after apply_resolved"
+    );
+    let desc_vals: Vec<i64> = query_rows(&dst_conn, "SELECT v FROM t INDEXED BY idx_v_desc")
+        .into_iter()
+        .map(|row| match row.first() {
+            Some(Value::Numeric(amphora_engine::Numeric::Integer(n))) => *n,
+            other => panic!("expected integer, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        desc_vals,
+        vec![40, 30, 20, 10, 5],
+        "Part A: SQL index scan must return DESC values"
+    );
+    assert_eq!(
+        query_text(&dst_conn, "PRAGMA integrity_check"),
+        "ok",
+        "Part A: PRAGMA integrity_check must pass after apply_resolved on existing late(OrderSlot)"
+    );
+    for expected_v in [5i64, 10, 20, 30, 40] {
+        assert_eq!(
+            query_i64(
+                &dst_conn,
+                &format!("SELECT v FROM t INDEXED BY idx_v_desc WHERE v = {expected_v}")
+            ),
+            expected_v,
+            "Part A: DESC index seek for v={expected_v} must succeed"
+        );
+    }
+
+    // Part B: Split Raft batches — Batch 1 runs `Op::Made { tree: idx_tree }` WITHOUT `Op::Ordered`,
+    // Batch 2 runs `Op::Ordered { tree: idx_tree, .. }` + `Op::Put { tree: idx_tree, .. }`.
+    let (_, split_conn) = open_versioned_sqlite(&dir.path().join("dst_b.db"), None, None);
+    let split_storage = split_conn.versioned_storage().unwrap();
+    split_storage
+        .apply_resolved_with_raft_index(
+            &[Op::Made { tree: idx_tree }],
+            CommitDurability::SyncInline,
+            Some(1),
+        )
+        .unwrap();
+    let mut batch2 = vec![Op::Ordered {
+        tree: ordered_op.0,
+        order: ordered_op.1.clone(),
+    }];
+    for (k, v) in &idx_puts {
+        batch2.push(Op::Put {
+            tree: idx_tree,
+            key: k.clone(),
+            value: v.clone(),
+        });
+    }
+    split_storage
+        .apply_resolved_with_raft_index(&batch2, CommitDurability::SyncInline, Some(2))
+        .unwrap();
+
+    assert_eq!(
+        scan_keys(&split_storage),
+        expected_keys,
+        "Part B: split Op::Made then Op::Ordered+Op::Put must store keys in exact DESC comparator order"
+    );
+}

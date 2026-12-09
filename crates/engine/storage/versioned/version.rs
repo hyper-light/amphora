@@ -16071,7 +16071,7 @@ impl Versioned {
                                         slice,
                                         Some(meta),
                                     )?;
-                                    redo.push_framed(ready)?;
+                                    redo.push_framed_serial(ready, self.clock.has_pending_seal())?;
                                     if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
                                         hist.record_reserved(ts, idx, &self.clock);
                                     }
@@ -17931,7 +17931,10 @@ impl Versioned {
             .unwrap_or(1)
             .max(1);
         let _steam_guard = self.clock.snap_workers.enter_steam_window();
-        self.drain_orphaned_provisional_trees();
+        {
+            let _changing = gate.map(ShardedGate::read);
+            self.drain_orphaned_provisional_trees();
+        }
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);

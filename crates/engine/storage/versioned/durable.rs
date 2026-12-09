@@ -3984,6 +3984,19 @@ impl Database {
         logged.map(|_| id)
     }
 
+    /// Allocates an uncommitted provisional tree owned by `txn` under `self.gate.read()` so a
+    /// concurrent checkpoint cannot advance `pool.epoch` between `pool.allocate()` and
+    /// `pool.write(root)`.
+    pub(crate) fn make_provisional_tree(
+        &self,
+        txn: &mut Txn,
+        cmp: Comparator,
+        max_slots: usize,
+    ) -> Result<u64> {
+        let _changing = self.gate.read();
+        self.v.make_provisional_tree(txn, cmp, max_slots)
+    }
+
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
     /// refused (`Busy`) while a transaction still open has changed one of its rows or holds an
     /// escrow reservation on one; its escrow registrations are retired with it (§16.6). The tree is
@@ -4067,7 +4080,8 @@ impl Database {
                 let routed = self.redo.route_lane(ts);
                 lane = routed;
                 let ready = self.redo.ready_framed(routed, ts, &frame, payload)?;
-                self.redo.push_framed(ready)?;
+                self.redo
+                    .push_framed_serial(ready, self.v.clock.has_pending_seal())?;
                 // The record is in the log: memory left short of it would disagree with what
                 // recovery replays, so the log takes no more records.
                 logged(ts).inspect_err(|e| self.redo.poison(e))
@@ -5884,7 +5898,8 @@ impl Database {
                     if let Some(with) = with {
                         with()?;
                     }
-                    self.redo.push_framed(ready)?;
+                    self.redo
+                        .push_framed_serial(ready, self.v.clock.has_pending_seal())?;
                     if let Some(raft_idx) = opts.raft_index {
                         self.raft_index.record_reserved(ts, raft_idx, &self.v.clock);
                     }
@@ -6966,6 +6981,25 @@ impl Database {
         default_cmp: impl Fn() -> (Comparator, bool),
         decode_order: impl Fn(u64, &[u8]) -> Result<(Comparator, bool)>,
     ) -> Result<ApplyResolvedOutcome> {
+        self.apply_resolved_for_trees(
+            d,
+            ops,
+            durability,
+            raft_index,
+            |_| default_cmp(),
+            decode_order,
+        )
+    }
+
+    pub(crate) fn apply_resolved_for_trees(
+        &self,
+        d: &mut Descender,
+        ops: &[Op],
+        durability: CommitDurability,
+        raft_index: Option<u64>,
+        mut default_cmp: impl FnMut(u64) -> (Comparator, bool),
+        decode_order: impl Fn(u64, &[u8]) -> Result<(Comparator, bool)>,
+    ) -> Result<ApplyResolvedOutcome> {
         let mut affected_trees: SmallVec<[u64; 8]> = SmallVec::new();
         let mut applied_orders: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut dropped_trees: SmallVec<[u64; 4]> = SmallVec::new();
@@ -7027,8 +7061,9 @@ impl Database {
                         let (cmp, byte_order) = if let Some(order_bytes) = batch_orders.get(tree) {
                             decode_order(*tree, order_bytes)?
                         } else {
-                            default_cmp()
+                            default_cmp(*tree)
                         };
+                        let _changing = self.gate.read();
                         self.v
                             .make_provisional_tree_at(&mut txn, *tree, cmp, HEADER_ROOT_SLOTS)?;
                         if byte_order {

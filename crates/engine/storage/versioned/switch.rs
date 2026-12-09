@@ -774,6 +774,13 @@ impl Storage {
         self.cached_schema_cookie() == Some(expected)
     }
 
+    /// Advisory `Relaxed` pre-pin check paired with a post-pin `Acquire` [`Self::schema_cookie_matches`].
+    #[inline]
+    pub(crate) fn schema_cookie_matches_relaxed(&self, expected: u32) -> bool {
+        let packed = self.schema_cookie_packed.load(Ordering::Relaxed);
+        ((packed >> 32) & 1) == 0 && (packed & 0xffff_ffff) == u64::from(expected)
+    }
+
     /// The verified committed schema cookie when no schema write is in flight, or `None` while
     /// [`SchemaHeaderWriteGuard`] holds an odd generation. Single `Acquire` load.
     #[inline]
@@ -1548,25 +1555,63 @@ impl Storage {
         raft_index: Option<u64>,
     ) -> Result<ApplyResolvedOutcome> {
         let gen = self.current_gen.load();
+        let mut made_trees: SmallVec<[u64; 4]> = SmallVec::new();
+        for op in ops {
+            if let Op::Made { tree } = op {
+                if !made_trees.contains(tree) {
+                    made_trees.push(*tree);
+                }
+            }
+        }
+        // Pre-validate and initialize existing unrecorded `OrderSlot`s in place BEFORE applying
+        // `ops` so any `Op::Put` in the same batch immediately uses the real SQL index comparator
+        // instead of `late(slot)`'s byte-order fallback (`S1b` / `S2A-S3`).
+        for op in ops {
+            if let Op::Ordered { tree, order } = op {
+                if !made_trees.contains(tree) {
+                    let decoded = decode_order(order)?;
+                    if let Some(existing) = gen.orders.read().get(tree) {
+                        if existing.get().is_none() {
+                            let _ = existing.get_or_init(|| decoded);
+                        }
+                    }
+                }
+            }
+        }
+        let mut created_slots: SmallVec<[(u64, Arc<OrderSlot>); 4]> = SmallVec::new();
         let mut d = Descender::new();
-        let outcome = gen.db.apply_resolved(
+        let outcome = gen.db.apply_resolved_for_trees(
             &mut d,
             ops,
             durability,
             raft_index,
-            || (KeyOrder::rowid().comparator(), true),
+            |tree| {
+                let slot = Arc::new(OrderSlot::new_unrecorded());
+                created_slots.push((tree, Arc::clone(&slot)));
+                (late(slot), false)
+            },
             |_tree, bytes| {
                 let order = decode_order(bytes)?;
                 let byte_order = order.is_byte_order();
                 Ok((order.comparator(), byte_order))
             },
         )?;
-        if !outcome.applied_orders.is_empty() {
+        if !created_slots.is_empty() || !outcome.applied_orders.is_empty() {
             let mut orders = gen.orders.write();
+            for (tree, slot) in created_slots {
+                orders.insert(tree, slot);
+            }
             for (tree, encoded) in &outcome.applied_orders {
                 let order = decode_order(encoded)?;
                 if order.is_byte_order() {
                     gen.db.v.mark_tree_byte_order(*tree);
+                }
+                if !made_trees.contains(tree) {
+                    if let Some(existing) = orders.get(tree) {
+                        let _ = existing.get_or_init(|| order);
+                        existing.mark_recorded();
+                        continue;
+                    }
                 }
                 orders.insert(*tree, Arc::new(OrderSlot::new_recorded(order)));
             }
@@ -1928,7 +1973,7 @@ impl FastIndexCache {
     }
 }
 
-pub(crate) struct FastRowidCache {
+struct FastRowidState {
     gen_id: u64,
     tree_id: u64,
     vtree: Option<HeldTree>,
@@ -1940,7 +1985,7 @@ pub(crate) struct FastRowidCache {
     leased_slot: Option<(Arc<WorkerTable>, usize)>,
 }
 
-impl Default for FastRowidCache {
+impl Default for FastRowidState {
     fn default() -> Self {
         Self {
             gen_id: u64::MAX,
@@ -1954,14 +1999,7 @@ impl Default for FastRowidCache {
     }
 }
 
-impl FastRowidCache {
-    #[inline]
-    fn invalidate_if_gen_changed(&mut self, gen_id: u64) {
-        if self.gen_id != gen_id {
-            self.invalidate_slow(gen_id);
-        }
-    }
-
+impl FastRowidState {
     #[cold]
     #[inline(never)]
     fn invalidate_slow(&mut self, gen_id: u64) {
@@ -1974,22 +2012,55 @@ impl FastRowidCache {
             workers.release_read_snapshot_slot(slot);
         }
     }
+}
+
+impl Drop for FastRowidState {
+    fn drop(&mut self) {
+        if let Some((workers, slot)) = self.leased_slot.take() {
+            workers.release_read_snapshot_slot(slot);
+        }
+    }
+}
+
+pub(crate) struct FastRowidCache {
+    /// Declared before `gen` so cached tree handles and the leased snapshot slot release strictly
+    /// before the pinned `Arc<Generation>` drops.
+    state: FastRowidState,
+    gen: Option<Arc<Generation>>,
+}
+
+impl Default for FastRowidCache {
+    fn default() -> Self {
+        Self {
+            state: FastRowidState::default(),
+            gen: None,
+        }
+    }
+}
+
+impl FastRowidCache {
+    #[inline]
+    fn invalidate_if_gen_changed(&mut self, gen_id: u64) {
+        if self.state.gen_id != gen_id {
+            self.gen = None;
+            self.state.invalidate_slow(gen_id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_gen(&mut self) {
+        self.state.invalidate_slow(u64::MAX);
+        self.gen = None;
+    }
 
     /// Bytes owned by this cached fast-path state (the boxed cache itself, its scratch buffer,
     /// and its cached table/index descender routing tables).
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.scratch.capacity())
-            .saturating_add(self.descender.heap_bytes())
-            .saturating_add(self.index.as_ref().map_or(0, |idx| idx.heap_bytes()))
-    }
-}
-
-impl Drop for FastRowidCache {
-    fn drop(&mut self) {
-        if let Some((workers, slot)) = self.leased_slot.take() {
-            workers.release_read_snapshot_slot(slot);
-        }
+            .saturating_add(self.state.scratch.capacity())
+            .saturating_add(self.state.descender.heap_bytes())
+            .saturating_add(self.state.index.as_ref().map_or(0, |idx| idx.heap_bytes()))
     }
 }
 
@@ -4732,6 +4803,75 @@ impl Switch {
     /// match before and after the snapshot is pinned, a `FULL` read that must wait on durability,
     /// unsafe SSI snapshot, overflow row, or missing tree) so the caller runs standard VDBE with
     /// zero semantic divergence.
+    #[cold]
+    #[inline(never)]
+    fn refresh_fast_cache_slow(&self, schema_cookie: u32, cache: &mut FastRowidCache) -> bool {
+        let target = self.storage.storage_gen.load(Ordering::Acquire);
+        let mut cur = self.db_gen.load(Ordering::Relaxed);
+        if target != cur {
+            if self.refresh_slow() {
+                cur = self.db_gen.load(Ordering::Acquire);
+            } else {
+                return false;
+            }
+        }
+        if self.schema_gen_synced.load(Ordering::Acquire) != cur
+            || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            if cache.state.gen_id != cur && cache.gen.is_some() {
+                cache.clear_gen();
+            }
+            return false;
+        }
+        if cache.state.gen_id != cur || cache.gen.is_none() {
+            self.refresh_fast_cache_gen(cache);
+        }
+        cache.state.gen_id == cur && cache.gen.is_some()
+    }
+
+    #[inline]
+    fn read_rowid_point_fast_gen<'a>(
+        &self,
+        schema_cookie: u32,
+        cache: &'a mut FastRowidCache,
+    ) -> Option<(&'a Generation, &'a mut FastRowidState)> {
+        let cached_id = cache.state.gen_id;
+        if self.storage.storage_gen.load(Ordering::Relaxed) != cached_id
+            || self.schema_gen_synced.load(Ordering::Relaxed) != cached_id
+            || cache.gen.is_none()
+        {
+            if !self.refresh_fast_cache_slow(schema_cookie, cache) {
+                return None;
+            }
+        } else if !self.storage.schema_cookie_matches_relaxed(schema_cookie) {
+            return None;
+        }
+        let gen = cache.gen.as_deref()?;
+        Some((gen, &mut cache.state))
+    }
+
+    #[inline]
+    fn pinned_gen_from_cache<'a>(
+        &self,
+        live_gen_id: u64,
+        cache: &'a mut FastRowidCache,
+    ) -> Option<(&'a Generation, &'a mut FastRowidState)> {
+        if cache.state.gen_id != live_gen_id || cache.gen.is_none() {
+            self.refresh_fast_cache_gen(cache);
+        }
+        let gen = cache.gen.as_deref()?;
+        Some((gen, &mut cache.state))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_fast_cache_gen(&self, cache: &mut FastRowidCache) {
+        let gen = self.gen.load_full();
+        let gen_id = gen.gen_id;
+        cache.state.invalidate_slow(gen_id);
+        cache.gen = Some(gen);
+    }
+
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
@@ -4747,28 +4887,30 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
-            || !self.schema_cookie_matches(schema_cookie)
-        {
+        if durable_read && self.owes.load(Ordering::Acquire) != 0 {
             return Ok(FastRowidOutcome::Fallback);
         }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
         }
-        // Load the pinned `Generation` ONCE (wait-free `ArcSwap::load`, zero locks, zero
-        // `Arc::clone`), and execute pinning, validation, lookup, and unpinning strictly against
-        // this single pinned generation (never calling `refresh_if_needed()` mid-operation).
-        let pinned_gen = self.gen.load();
+        // Borrow the cached `Arc<Generation>` straight out of `FastRowidCache` when `storage_gen`
+        // and `schema_gen_synced` match `cache.state.gen_id` (zero `ArcSwap::load()`, zero
+        // `arc_swap::debt` TLS traffic, zero `Arc::clone`, zero `Guard` drop on the hot path) and
+        // execute pinning, validation, lookup, and unpinning strictly against this single pinned
+        // generation.
+        let Some((pinned_gen, cache_state)) = self.read_rowid_point_fast_gen(schema_cookie, cache)
+        else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
         let pinned_db = &pinned_gen.db;
         let pinned_gen_id = pinned_gen.gen_id;
-        cache.invalidate_if_gen_changed(pinned_gen_id);
         let seq_before = if is_ssi {
             Some(pinned_db.v.clock.out_first_seq())
         } else {
             None
         };
-        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache) else {
+        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache_state) else {
             return Ok(FastRowidOutcome::Fallback);
         };
         #[cfg(test)]
@@ -4794,31 +4936,36 @@ impl Switch {
         // A DDL or snapshot generation install committing between the first cookie check and the
         // pin is caught here WITHOUT mutating `self.gen` (zero self-deadlock, zero cross-clock
         // unpin).
-        let safe = self.storage.storage_gen() == pinned_gen_id
-            && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
+        let gen_current = self.storage.storage_gen() == pinned_gen_id;
+        let safe = gen_current
+            && self.schema_gen_synced.load(Ordering::Relaxed) == pinned_gen_id
             && self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read && self.has_undurable_read_floor_on(pinned_db, snap.start))
-            && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start));
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(pinned_gen, snap.start));
         if !safe {
+            drop(guard);
+            if !gen_current {
+                cache.clear_gen();
+            }
             return Ok(FastRowidOutcome::Fallback);
         }
 
         let outcome = if !pinned_db.v.has_escrow() || !Self::route_has_escrow_on(pinned_db, route) {
             let (outcome, _) = self.read_point_on_route_with_rowid(
-                &pinned_gen,
+                pinned_gen,
                 route,
                 key,
                 &snap,
-                cache,
+                cache_state,
                 |rowid, val_bytes| decode(rowid, val_bytes, &[]),
             )?;
             outcome
         } else {
             self.read_point_under_escrow(
-                &pinned_gen,
+                pinned_gen,
                 route,
                 (key, &snap, is_postgres),
-                cache,
+                cache_state,
                 &mut decode,
             )?
         };
@@ -4858,7 +5005,7 @@ impl Switch {
         gen: &Generation,
         route: PointLookupRoute,
         (key, snap, is_postgres): (i64, &Snapshot, bool),
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
         decode: &mut PointDecode<'_>,
     ) -> Result<FastRowidOutcome> {
         let table_tree = match route {
@@ -4898,27 +5045,28 @@ impl Switch {
     fn acquire_or_reuse_fast_slot(
         &self,
         db: &VDatabase,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
     ) -> Option<usize> {
-        let workers = db.v.clock.snap_workers();
-        match cache.leased_slot.as_ref() {
-            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => Some(*slot),
-            _ => {
-                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
-                    old_workers.release_read_snapshot_slot(old_slot);
-                }
-                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-                let hint = if raw_hint == usize::MAX {
-                    None
-                } else {
-                    Some(raw_hint)
-                };
-                let acquired = db.v.clock.acquire_leased_read_slot(hint).ok()?;
-                self.last_snap_slot.store(acquired, Ordering::Relaxed);
-                cache.leased_slot = Some((Arc::clone(workers), acquired));
-                Some(acquired)
-            }
+        if let Some((_, slot)) = cache.leased_slot.as_ref() {
+            return Some(*slot);
         }
+        self.acquire_fast_slot_slow(db, cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_fast_slot_slow(&self, db: &VDatabase, cache: &mut FastRowidState) -> Option<usize> {
+        let workers = db.v.clock.snap_workers();
+        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+        let hint = if raw_hint == usize::MAX {
+            None
+        } else {
+            Some(raw_hint)
+        };
+        let acquired = db.v.clock.acquire_leased_read_slot(hint).ok()?;
+        self.last_snap_slot.store(acquired, Ordering::Relaxed);
+        cache.leased_slot = Some((Arc::clone(workers), acquired));
+        Some(acquired)
     }
 
     /// Cheap pre-check before opening a pager read transaction for statement #1 inside an explicit
@@ -5128,39 +5276,41 @@ impl Switch {
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, bool)> {
         self.refresh_if_needed();
-        let pinned_gen = self.current_gen();
-        let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
+        let live_gen_id = self.db_gen.load(Ordering::Acquire);
+        let Some((pinned_gen, cache_state)) = self.pinned_gen_from_cache(live_gen_id, cache) else {
             return Ok((FastRowidOutcome::Fallback, false));
         };
-        cache.invalidate_if_gen_changed(pinned_gen.gen_id);
+        let Some(prep) = self.prepare_txn_fast_read_on(pinned_gen, schema_cookie)? else {
+            return Ok((FastRowidOutcome::Fallback, false));
+        };
         let table_tree = match route {
             PointLookupRoute::Rowid { table_root }
             | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
                 Ok(t) => t,
                 Err(_) => {
-                    self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
+                    self.rollback_opened_for_fallback_on(pinned_gen, prep.opened_txn)?;
                     return Ok((FastRowidOutcome::Fallback, false));
                 }
             },
         };
         let (outcome, found_rowid) = if !pinned_gen.db.v.tree_has_escrow(table_tree) {
             let res = self.read_point_on_route_with_rowid(
-                &pinned_gen,
+                pinned_gen,
                 route,
                 key,
                 &prep.snap,
-                cache,
+                cache_state,
                 |rowid, val_bytes| decode(rowid, val_bytes, &[]),
             );
             match res {
                 Ok((FastRowidOutcome::Fallback, _)) => {
-                    self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
+                    self.rollback_opened_for_fallback_on(pinned_gen, prep.opened_txn)?;
                     return Ok((FastRowidOutcome::Fallback, false));
                 }
                 Ok(pair) => pair,
                 Err(err) => {
                     self.rollback_opened_after_error_on(
-                        &pinned_gen,
+                        pinned_gen,
                         prep.opened_txn,
                         "read_rowid_point_in_txn",
                     );
@@ -5171,11 +5321,11 @@ impl Switch {
             let mut copied = Vec::new();
             let mut hit_rowid = key;
             let res = self.read_point_on_route_with_rowid(
-                &pinned_gen,
+                pinned_gen,
                 route,
                 key,
                 &prep.snap,
-                cache,
+                cache_state,
                 |rowid, val_bytes| {
                     hit_rowid = rowid;
                     copied.clear();
@@ -5185,13 +5335,13 @@ impl Switch {
             );
             let (outcome, found_rowid) = match res {
                 Ok((FastRowidOutcome::Fallback, _)) => {
-                    self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
+                    self.rollback_opened_for_fallback_on(pinned_gen, prep.opened_txn)?;
                     return Ok((FastRowidOutcome::Fallback, false));
                 }
                 Ok(pair) => pair,
                 Err(err) => {
                     self.rollback_opened_after_error_on(
-                        &pinned_gen,
+                        pinned_gen,
                         prep.opened_txn,
                         "read_rowid_point_in_txn",
                     );
@@ -5219,7 +5369,7 @@ impl Switch {
                     Ok(overrides) => {
                         if let Err(err) = decode(hit_rowid, &copied, &overrides) {
                             self.rollback_opened_after_error_on(
-                                &pinned_gen,
+                                pinned_gen,
                                 prep.opened_txn,
                                 "read_rowid_point_in_txn_decode",
                             );
@@ -5228,7 +5378,7 @@ impl Switch {
                     }
                     Err(err) => {
                         self.rollback_opened_after_error_on(
-                            &pinned_gen,
+                            pinned_gen,
                             prep.opened_txn,
                             "read_rowid_point_in_txn_escrow",
                         );
@@ -5256,7 +5406,7 @@ impl Switch {
             };
             if let Err(err) = tracked {
                 self.rollback_opened_after_error_on(
-                    &pinned_gen,
+                    pinned_gen,
                     prep.opened_txn,
                     "read_rowid_point_in_txn_track",
                 );
@@ -5300,20 +5450,23 @@ impl Switch {
         self.refresh_if_needed();
         let mut on_row = on_row;
         if in_txn {
-            let pinned_gen = self.current_gen();
-            cache.invalidate_if_gen_changed(pinned_gen.gen_id);
-            let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
+            let live_gen_id = self.db_gen.load(Ordering::Acquire);
+            let Some((pinned_gen, cache_state)) = self.pinned_gen_from_cache(live_gen_id, cache)
+            else {
+                return Ok(BatchPointOutcome::Fallback);
+            };
+            let Some(prep) = self.prepare_txn_fast_read_on(pinned_gen, schema_cookie)? else {
                 return Ok(BatchPointOutcome::Fallback);
             };
             if pinned_gen.db.v.tree_has_escrow(table_tree)
-                || !self.ensure_route_trees(&pinned_gen, route, &prep.snap, cache)
+                || !self.ensure_route_trees(pinned_gen, route, &prep.snap, cache_state)
             {
-                self.rollback_opened_for_fallback_on(&pinned_gen, prep.opened_txn)?;
+                self.rollback_opened_for_fallback_on(pinned_gen, prep.opened_txn)?;
                 return Ok(BatchPointOutcome::Fallback);
             }
             if is_interrupted() {
                 self.rollback_opened_after_error_on(
-                    &pinned_gen,
+                    pinned_gen,
                     prep.opened_txn,
                     "read_rowid_point_batch_fast_interrupt",
                 );
@@ -5328,7 +5481,7 @@ impl Switch {
             let mode = self.sync_mode();
             let mut recorded_durability = false;
             let found = self.read_point_batch_on_route(
-                &pinned_gen,
+                pinned_gen,
                 BatchExecCtx {
                     route,
                     keys,
@@ -5337,7 +5490,7 @@ impl Switch {
                     ssi_seq_before: None,
                     is_interrupted,
                 },
-                cache,
+                cache_state,
                 row_buf,
                 |key_idx, key, rowid, record_bytes| {
                     if !recorded_durability {
@@ -5358,24 +5511,24 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
-            || !self.schema_cookie_matches_pinned(schema_cookie)
-        {
+        if durable_read && self.owes.load(Ordering::Acquire) != 0 {
             return Ok(BatchPointOutcome::Fallback);
         }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(BatchPointOutcome::Fallback);
         }
-        let pinned_gen = self.gen.load();
+        let Some((pinned_gen, cache_state)) = self.read_rowid_point_fast_gen(schema_cookie, cache)
+        else {
+            return Ok(BatchPointOutcome::Fallback);
+        };
         let pinned_db = &pinned_gen.db;
         if pinned_db.v.tree_has_escrow(table_tree) {
             return Ok(BatchPointOutcome::Fallback);
         }
         let pinned_gen_id = pinned_gen.gen_id;
-        cache.invalidate_if_gen_changed(pinned_gen_id);
         let seq_before = is_ssi.then(|| pinned_db.v.clock.out_first_seq());
-        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache) else {
+        let Some(slot) = self.acquire_or_reuse_fast_slot(pinned_db, cache_state) else {
             return Ok(BatchPointOutcome::Fallback);
         };
         #[cfg(test)]
@@ -5398,20 +5551,25 @@ impl Switch {
         }
         let guard = LeasedUnpinGuard(&pinned_db.v.clock, slot);
 
-        let safe = self.storage.storage_gen() == pinned_gen_id
+        let gen_current = self.storage.storage_gen() == pinned_gen_id;
+        let safe = gen_current
             && self.schema_gen_synced.load(Ordering::Acquire) == pinned_gen_id
             && self.storage.schema_cookie_matches(schema_cookie)
             && !(durable_read
                 && (self.sync_mode() != SyncMode::Full
                     || self.has_undurable_read_floor_on(pinned_db, snap.start)))
-            && (!is_ssi || self.ssi_safe_read_snapshot_on(&pinned_gen, snap.start));
-        if !safe || !self.ensure_route_trees(&pinned_gen, route, &snap, cache) {
+            && (!is_ssi || self.ssi_safe_read_snapshot_on(pinned_gen, snap.start));
+        if !safe || !self.ensure_route_trees(pinned_gen, route, &snap, cache_state) {
+            drop(guard);
+            if !gen_current {
+                cache.clear_gen();
+            }
             return Ok(BatchPointOutcome::Fallback);
         }
 
         let mut recorded_durability = false;
         let found = self.read_point_batch_on_route(
-            &pinned_gen,
+            pinned_gen,
             BatchExecCtx {
                 route,
                 keys,
@@ -5420,7 +5578,7 @@ impl Switch {
                 ssi_seq_before: seq_before,
                 is_interrupted,
             },
-            cache,
+            cache_state,
             row_buf,
             |key_idx, key, rowid, record_bytes| {
                 if !recorded_durability {
@@ -5456,7 +5614,7 @@ impl Switch {
         gen: &Generation,
         route: PointLookupRoute,
         snap: &Snapshot,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
     ) -> bool {
         match route {
             PointLookupRoute::Rowid { table_root } => {
@@ -5485,7 +5643,7 @@ impl Switch {
         db: &VDatabase,
         tree: u64,
         snap: &Snapshot,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
     ) -> bool {
         let held = cache.tree_id == tree
             && cache
@@ -5512,7 +5670,7 @@ impl Switch {
         gen: &Generation,
         index_tree: u64,
         snap: &Snapshot,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
     ) -> bool {
         let db = &gen.db;
         let idx_cache = cache
@@ -5571,7 +5729,7 @@ impl Switch {
         &self,
         gen: &Generation,
         ctx: BatchExecCtx<'_>,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
         row_buf: &mut Vec<u8>,
         mut on_row: impl FnMut(usize, i64, i64, &[u8]) -> Result<()>,
     ) -> Result<usize> {
@@ -6153,7 +6311,7 @@ impl Switch {
         route: PointLookupRoute,
         key: i64,
         snap: &Snapshot,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
         mut decode: impl FnMut(i64, &[u8]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, Option<i64>)> {
         let db = &gen.db;
@@ -6247,7 +6405,7 @@ impl Switch {
         tree: u64,
         rowid: i64,
         snap: &Snapshot,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
         mut decode: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<FastRowidOutcome> {
         let held = cache.tree_id == tree
@@ -6456,7 +6614,7 @@ impl Switch {
             route,
             key,
             &burst.snap,
-            cache,
+            &mut cache.state,
             |rowid, val_bytes| decode(rowid, val_bytes, &[]),
         )?;
         if outcome != FastRowidOutcome::Fallback {
@@ -6513,7 +6671,7 @@ impl Switch {
         }
         // Strictly stay on `burst.gen` — never swap generations mid-burst!
         cache.invalidate_if_gen_changed(burst.gen.gen_id);
-        if !self.ensure_route_trees(&burst.gen, route, &burst.snap, cache) {
+        if !self.ensure_route_trees(&burst.gen, route, &burst.snap, &mut cache.state) {
             return Ok(BatchPointOutcome::Fallback);
         }
         if keys.is_empty() {
@@ -6530,7 +6688,7 @@ impl Switch {
                 ssi_seq_before: burst.ssi_seq_before,
                 is_interrupted,
             },
-            cache,
+            &mut cache.state,
             row_buf,
             |key_idx, key, rowid, record_bytes| {
                 if !recorded_served {
@@ -6960,7 +7118,7 @@ impl Switch {
                 .as_mut()
                 .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
             if table {
-                let id = db.v.make_provisional_tree(
+                let id = db.make_provisional_tree(
                     txn,
                     KeyOrder::rowid().comparator(),
                     HEADER_ROOT_SLOTS,
@@ -6969,8 +7127,7 @@ impl Switch {
                 (id, None)
             } else {
                 let slot = Arc::new(OrderSlot::new_unrecorded());
-                let id =
-                    db.v.make_provisional_tree(txn, late(slot.clone()), HEADER_ROOT_SLOTS)?;
+                let id = db.make_provisional_tree(txn, late(slot.clone()), HEADER_ROOT_SLOTS)?;
                 (id, Some(slot))
             }
         };
@@ -9563,7 +9720,10 @@ impl Switch {
             }
         };
         self.refresh_if_needed();
-        let gen = self.current_gen();
+        let live_gen_id = self.db_gen.load(Ordering::Acquire);
+        let Some((gen, cache_state)) = self.pinned_gen_from_cache(live_gen_id, cache) else {
+            return Ok(DirectWriteOutcome::Fallback);
+        };
         let db = &gen.db;
         let unique_pk = match &plan.unique_int_pk {
             None => None,
@@ -9750,7 +9910,7 @@ impl Switch {
                 let mut written = false;
                 if explicit_rowid.is_some() {
                     match self.insert_row_if_absent_on(
-                        &gen,
+                        gen,
                         &mut d,
                         txn,
                         DirectInsertRow {
@@ -9758,7 +9918,7 @@ impl Switch {
                             rowid,
                             payload: record.get_payload(),
                         },
-                        cache,
+                        cache_state,
                     ) {
                         Ok(true) => {
                             written = true;
@@ -9870,9 +10030,8 @@ impl Switch {
         d: &mut Descender,
         txn: &mut Txn,
         row: DirectInsertRow<'_>,
-        cache: &mut FastRowidCache,
+        cache: &mut FastRowidState,
     ) -> Result<bool> {
-        cache.invalidate_if_gen_changed(gen.gen_id);
         let db = &gen.db;
         if txn.has_buffered_writes()
             || !self.ensure_table_tree(db, row.tree, &txn.snapshot(), cache)

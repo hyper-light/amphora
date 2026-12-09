@@ -2071,6 +2071,14 @@ impl ParityHalves {
         self.below_count.store(below.count, Ordering::Release);
         self.below_digest.store(below.digest, Ordering::Release);
     }
+
+    /// Advances the parity's empty-epoch floor past a standalone serial commit (`!FLAG_EPOCH_MEMBER`)
+    /// so the next parallel epoch's [`EpochMembers`] vouches strictly for `(from_ts, seal_ts)` and
+    /// never includes pre-`from_ts` serial commits.
+    fn advance_serial_floor(&self, ts: u64) {
+        self.floor.fetch_max(ts, Ordering::AcqRel);
+        self.split_ts.fetch_max(ts, Ordering::AcqRel);
+    }
 }
 
 /// Double-buffer epoch parity count (`0` and `1`) per [`AppendStripe`].
@@ -4449,14 +4457,28 @@ impl Redo {
     pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
         let turn = self.turn.load(Ordering::Acquire);
         let parity = self.current_parity();
-        self.push_framed_inner(ready, turn, parity, true)
+        self.push_framed_inner(ready, turn, parity, true, true)
+    }
+
+    /// Appends a serial (`!FLAG_EPOCH_MEMBER`) commit under `Clock::publish_gate.write()`.
+    /// When `in_open_epoch` is `false` (no parallel epoch currently unsealed on `current_parity()`),
+    /// advances the open parity's floor past `ready.ts` without tallying it into the next
+    /// `Op::EpochSeal`'s [`EpochMembers`].
+    pub(crate) fn push_framed_serial(
+        &self,
+        ready: ReadyFrame<'_>,
+        in_open_epoch: bool,
+    ) -> Result<()> {
+        let turn = self.turn.load(Ordering::Acquire);
+        let parity = self.current_parity();
+        self.push_framed_inner(ready, turn, parity, true, in_open_epoch)
     }
 
     /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
     /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
     pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
         let parity = self.parity_of(ready.ts);
-        self.push_framed_inner(ready, turn, parity, false)
+        self.push_framed_inner(ready, turn, parity, false, true)
     }
 
     /// Parallel append targeting an explicit double-buffer `parity` (`0` or `1`) captured under
@@ -4467,7 +4489,7 @@ impl Redo {
         turn: usize,
         parity: usize,
     ) -> Result<()> {
-        self.push_framed_inner(ready, turn, parity, false)
+        self.push_framed_inner(ready, turn, parity, false, true)
     }
 
     fn push_framed_inner(
@@ -4476,6 +4498,7 @@ impl Redo {
         turn: usize,
         parity: usize,
         update_appended: bool,
+        tally_in_epoch: bool,
     ) -> Result<()> {
         let ReadyFrame {
             lane,
@@ -4557,10 +4580,14 @@ impl Redo {
                 }
             }
             turn_buf.index.push((ts, off_u32, total_u32));
-            bucket.member_count.fetch_add(1, Ordering::Relaxed);
-            bucket
-                .member_digest
-                .fetch_xor(record_digest_bytes(header.as_slice()), Ordering::Relaxed);
+            if tally_in_epoch {
+                bucket.member_count.fetch_add(1, Ordering::Relaxed);
+                bucket
+                    .member_digest
+                    .fetch_xor(record_digest_bytes(header.as_slice()), Ordering::Relaxed);
+            } else if let Some(halves) = self.halves.get(parity & 1) {
+                halves.advance_serial_floor(ts);
+            }
             if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
                     flag.store(true, Ordering::Release);
@@ -5608,6 +5635,9 @@ impl Redo {
         for slot in &self.turn_sealed_max_ts {
             slot.store(0, Ordering::Release);
         }
+        for halves in &self.halves {
+            halves.open_at(covered_ts);
+        }
         self.turn.store(next_turn & 1, Ordering::Release);
         self.checkpoint_durable.store(covered_ts, Ordering::Release);
         self.appended.store(covered_ts, Ordering::Release);
@@ -6048,9 +6078,16 @@ pub(crate) fn read_committed_records_from_floor(
         for f in &found {
             for (record, _, _) in &f.records {
                 max_ts_on_disk = max_ts_on_disk.max(record.ts);
-                if let Some((from_ts, _)) = extract_epoch_seal(record)? {
+                if let Some((from_ts, members)) = extract_epoch_seal(record)? {
                     if from_ts < lowered && record.ts > lowered {
-                        lowered = from_ts;
+                        let needed = if lowered >= members.split_ts {
+                            from_ts.max(members.split_ts)
+                        } else {
+                            from_ts.max(members.floor)
+                        };
+                        if needed < lowered {
+                            lowered = needed;
+                        }
                     }
                 }
             }
