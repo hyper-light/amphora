@@ -1989,21 +1989,11 @@ impl StripePending {
             .is_some_and(|tb| !tb.index.is_empty() && tb.first_ts <= ceiling)
     }
 
-    fn earliest_undurable(&mut self, lane_durable: u64) -> u64 {
+    fn earliest_undurable(&self, lane_durable: u64) -> u64 {
         let mut earliest = u64::MAX;
-        for t in 0..2 {
-            if let Some(turn) = self.turns.get_mut(t) {
-                match turn.earliest_above(lane_durable) {
-                    Some(ts) => {
-                        turn.first_ts = ts;
-                        earliest = earliest.min(ts);
-                    }
-                    None => {
-                        if turn.index.is_empty() {
-                            turn.first_ts = 0;
-                        }
-                    }
-                }
+        for turn in &self.turns {
+            if let Some(ts) = turn.earliest_above(lane_durable) {
+                earliest = earliest.min(ts);
             }
         }
         earliest
@@ -5078,6 +5068,29 @@ impl Redo {
         self.flush_through_with_seal(disk, i, ts, None, false)
     }
 
+    /// True when `[min_ts, max_ts]` spans any active checkpoint or epoch-split boundary `b > 0`
+    /// (`min_ts <= b < max_ts`), so multi-stripe writes must sort by `ts` rather than using
+    /// unsorted vectored `pwritev` (`T-T1.3.1`, `AC-T1.12.1`).
+    fn straddles_boundary(&self, min_ts: u64, max_ts: u64) -> bool {
+        let straddles = |b: u64| b > 0 && min_ts <= b && max_ts > b;
+        if straddles(self.checkpoint_durable.load(Ordering::Acquire)) {
+            return true;
+        }
+        for halves in &self.halves {
+            if straddles(halves.split_ts.load(Ordering::Acquire))
+                || straddles(halves.floor.load(Ordering::Acquire))
+            {
+                return true;
+            }
+        }
+        for slot in &self.turn_sealed_max_ts {
+            if straddles(slot.load(Ordering::Acquire)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn flush_through_with_seal(
         &self,
         disk: &dyn Disk,
@@ -5163,7 +5176,7 @@ impl Redo {
                 for stripe in lane.stripes() {
                     for bucket in &stripe.buckets {
                         if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
-                            let mut p = bucket.pending.lock();
+                            let p = bucket.pending.lock();
                             let next_dirty = p.earliest_undurable(d);
                             bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
                         }
@@ -5198,6 +5211,7 @@ impl Redo {
             // after this pass, and no seal goes ahead of it.
             let mut other_below_ceiling = false;
             let mut records = 0u64;
+            let mut drained_first = u64::MAX;
             let mut drained_last = 0u64;
             let mut total_bytes = 0usize;
             let mut folded_logged = 0u64;
@@ -5276,6 +5290,7 @@ impl Redo {
                     if taken_any {
                         records = records
                             .saturating_add(u64::try_from(spare.index.len()).unwrap_or(u64::MAX));
+                        drained_first = drained_first.min(spare.first_ts);
                         drained_last = drained_last.max(spare.last_ts);
                         total_bytes = total_bytes.saturating_add(spare.bytes.len());
                         drained.push(spare);
@@ -5317,8 +5332,10 @@ impl Redo {
                 None => None,
             };
             let wrote_seal = seal_to_append.is_some();
-            let vectored_epoch_fast =
-                !drained.is_empty() && drained.iter().all(|st| st.all_epoch_member);
+            let vectored_epoch_fast = !drained.is_empty()
+                && drained.iter().all(|st| st.all_epoch_member)
+                && ((drained.len() == 1 && drained.first().is_some_and(|st| st.sorted))
+                    || !self.straddles_boundary(drained_first, drained_last));
             if vectored_epoch_fast {
                 let seal_buf = seal_to_append.map(|(from_ts, seal_ts, members)| {
                     encode_epoch_seal_record(from_ts, seal_ts, members)
@@ -5529,7 +5546,7 @@ impl Redo {
             for stripe in lane.stripes() {
                 for bucket in &stripe.buckets {
                     if bucket.dirty_since_ts.load(Ordering::Acquire) <= d {
-                        let mut p = bucket.pending.lock();
+                        let p = bucket.pending.lock();
                         let next_dirty = p.earliest_undurable(d);
                         bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
                     }
@@ -5819,7 +5836,6 @@ impl Redo {
             return Ok(());
         }
         let other = 1usize.saturating_sub(turn);
-        let mut other_dropped_folded = 0u64;
         for (i, lane) in self.lanes.iter().enumerate() {
             let mut ends = lane.ends.lock();
             for stripe in lane.stripes() {
@@ -5878,17 +5894,32 @@ impl Redo {
                         };
                         if dropped > 0 {
                             let mut rem = dropped;
-                            if let Some(unrep) = bucket.unreported_logged.get(other) {
+                            if let Some(logged) = self.logged.get(other) {
                                 let mut taken = 0u64;
-                                let _ =
-                                    unrep.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                if logged
+                                    .0
+                                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                         let take = cur.min(rem);
                                         taken = take;
                                         (take > 0).then(|| cur.saturating_sub(take))
-                                    });
-                                rem = rem.saturating_sub(taken);
+                                    })
+                                    .is_ok()
+                                {
+                                    rem = rem.saturating_sub(taken);
+                                }
                             }
-                            other_dropped_folded = other_dropped_folded.saturating_add(rem);
+                            if rem > 0 {
+                                if let Some(unrep) = bucket.unreported_logged.get(other) {
+                                    let _ = unrep.try_update(
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                        |cur| {
+                                            let take = cur.min(rem);
+                                            (take > 0).then(|| cur.saturating_sub(take))
+                                        },
+                                    );
+                                }
+                            }
                         }
                         let next_dirty = p.earliest_undurable(d);
                         bucket.dirty_since_ts.store(next_dirty, Ordering::Release);
@@ -5915,15 +5946,6 @@ impl Redo {
             }
             owed.store(false, Ordering::Release);
             drop(cutting);
-        }
-        if other_dropped_folded > 0 {
-            if let Some(logged) = self.logged.get(other) {
-                let _ = logged
-                    .0
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        Some(cur.saturating_sub(other_dropped_folded))
-                    });
-            }
         }
         if let Some(n) = self.logged.get(turn) {
             n.store(0, Ordering::Release);
@@ -6219,7 +6241,8 @@ pub(crate) fn read_committed_records_from_floor(
     }
     let (replay, mut entries) =
         merge_through_entries(found, disk.lanes(), validate_from, cut, true)?;
-    if replay.durable_newest < checkpoint_ts
+    let required_ts = through_ts.map_or(checkpoint_ts, |limit| checkpoint_ts.min(limit));
+    if replay.durable_newest < required_ts
         && (replay.durable_newest <= after_ts || max_ts_on_disk > replay.durable_newest)
     {
         return Err(LimboError::InvalidArgument(format!(
@@ -8640,6 +8663,208 @@ mod tests {
             redo_seal.logged_since_settled() - before_fast,
             seal_bytes,
             "vectored_epoch_fast seal flush path must add EPOCH_SEAL_RECORD_LEN to logged_since_settled"
+        );
+    }
+
+    /// Do: (1) pin turn 0 (`held(0) > 0`), append pre-checkpoint `FLAG_EPOCH_MEMBER` records `11`
+    /// and `12` from two distinct writer threads (distinct `AppendStripe`s) on lane 0 turn 1, run
+    /// `Redo::switch(12)` (setting `split_ts = 12` while keeping active turn 1), append
+    /// post-checkpoint records `16` and `17` from the same two threads, and seal at `18`; (2) in a
+    /// clean steady-state epoch `(18, 28)` with NO checkpoint inside it, append `[21, 26]` and
+    /// `[22, 27]` from two distinct threads, seal at `28`, then seal `(28, 35)` with `30` and read
+    /// with mid-epoch `after_ts = 22` both when `checkpoint_ts = 18` (`after_ts >= checkpoint_ts`)
+    /// and when `checkpoint_ts = 35` (`after_ts < checkpoint_ts`) (`T-T1.3.1`, `AC-T1.12.1`).
+    /// Expect: (1) multi-stripe straddling `split_ts = 12` falls back to sorted merge so on-disk
+    /// order is strictly `[11, 12, 16, 17, 18]` and recovery from `t = 12` recovers `[16, 17]` with
+    /// `newest == 18`; (2) steady-state multi-stripe epoch `(18, 28)` STILL uses zero-sort
+    /// `vectored_epoch_fast` (unsorted on disk when `stripe_count >= 2`), and
+    /// `read_committed_records_from_floor` at mid-epoch `after_ts = 22` lowers `validate_from` to
+    /// `18` and returns exact `[26, 27]` / `[26, 27, 30]` with zero truncation.
+    #[test]
+    fn w4_b1a_vectored_fast_sorts_split_boundary_and_mid_epoch_after_ts_reads_intact() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(191, 1).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 1], 0, 0, 0).unwrap());
+
+        // Populate and freeze turn 0 so the next switch keeps turn 1 active.
+        parallel(&redo, 0, 1, 0);
+        let _ = redo.flip_epoch_parity(2);
+        redo.sync_all_arc_with_seal(&disk, 2, Some((0, 2))).unwrap();
+        assert_eq!(redo.switch(2).unwrap(), 0);
+        assert_eq!(redo.current_turn(), 1);
+        assert!(redo.held(0) > 0);
+
+        let spawn_writer = |redo: Arc<Redo>| {
+            let (tx, rx) = std::sync::mpsc::channel::<Option<(u64, usize)>>();
+            let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+            let handle = std::thread::spawn(move || {
+                while let Ok(Some((ts, turn))) = rx.recv() {
+                    parallel(&redo, 0, ts, turn);
+                    tx_done.send(()).unwrap();
+                }
+            });
+            (tx, rx_done, handle)
+        };
+        let (tx_a, rx_a, th_a) = spawn_writer(Arc::clone(&redo));
+        let (tx_b, rx_b, th_b) = spawn_writer(Arc::clone(&redo));
+
+        // Part 1: two stripes straddling `split_ts = 12` in active turn 1.
+        tx_a.send(Some((11, 1))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((12, 1))).unwrap();
+        rx_b.recv().unwrap();
+        assert_eq!(redo.switch(12).unwrap(), 0);
+        assert_eq!(redo.current_turn(), 1);
+        tx_a.send(Some((16, 1))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((17, 1))).unwrap();
+        rx_b.recv().unwrap();
+
+        let _ = redo.flip_epoch_parity(18);
+        redo.sync_all_arc_with_seal(&disk, 18, Some((2, 18)))
+            .unwrap();
+
+        assert_eq!(
+            held(&*disk, 0, 1),
+            vec![11, 12, 16, 17, 18],
+            "multi-stripe batch straddling split_ts=12 must be written sorted across boundary"
+        );
+        let replay = merge(read(&*disk).unwrap(), 1, 12).unwrap();
+        assert_eq!(replay.newest, 18);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![16, 17]
+        );
+
+        // Part 2: steady-state epoch `(18, 28)` with NO checkpoint inside it keeps
+        // `vectored_epoch_fast` active (unsorted across stripes on disk), and mid-epoch
+        // `after_ts = 22` reads cleanly via `read_committed_records_from_floor`.
+        redo.held_by_checkpoint(12);
+        tx_a.send(Some((21, 1))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((22, 1))).unwrap();
+        rx_b.recv().unwrap();
+        tx_a.send(Some((26, 1))).unwrap();
+        rx_a.recv().unwrap();
+        tx_b.send(Some((27, 1))).unwrap();
+        rx_b.recv().unwrap();
+        let _ = redo.flip_epoch_parity(28);
+        redo.sync_all_arc_with_seal(&disk, 28, Some((18, 28)))
+            .unwrap();
+
+        tx_a.send(None).unwrap();
+        tx_b.send(None).unwrap();
+        th_a.join().unwrap();
+        th_b.join().unwrap();
+
+        let turn1_ts = held(&*disk, 0, 1);
+        assert_eq!(turn1_ts.len(), 10);
+        if redo.stripe_count >= 2 {
+            let epoch2 = &turn1_ts[5..9];
+            assert_ne!(
+                epoch2,
+                &[21, 22, 26, 27],
+                "steady-state multi-stripe epoch with no split boundary must keep vectored_epoch_fast (unsorted stripes)"
+            );
+        }
+
+        // Mid-epoch `after_ts = 22 >= checkpoint_ts = 18`:
+        let mid_ge = read_committed_records_from_floor(&*disk, 18, 22, Some(28)).unwrap();
+        assert_eq!(
+            mid_ge.iter().map(|e| e.record.ts).collect::<Vec<_>>(),
+            vec![26, 27]
+        );
+
+        // Seal a following epoch `(28, 35)` and test `after_ts = 22 < checkpoint_ts = 35`
+        // (exercises `validate_from` lowering `22 -> 18` across unsorted `vectored_epoch_fast`).
+        parallel(&redo, 0, 30, 1);
+        let _ = redo.flip_epoch_parity(35);
+        redo.sync_all_arc_with_seal(&disk, 35, Some((28, 35)))
+            .unwrap();
+        let mid_lt = read_committed_records_from_floor(&*disk, 35, 22, Some(35)).unwrap();
+        assert_eq!(
+            mid_lt.iter().map(|e| e.record.ts).collect::<Vec<_>>(),
+            vec![26, 27, 30]
+        );
+
+        // Unsealed post-`through_ts` epoch member (`40`) written while a later checkpoint (`40`)
+        // already updated `settled_ts` before its reserved `Op::EpochSeal` settles: reading up to
+        // `through_ts = Some(35)` must succeed (zero truncation in `(30, 35]`), whereas asking
+        // through `40` while `40` is still unsealed must still fail closed.
+        parallel(&redo, 0, 40, 1);
+        redo.sync_all_arc(&disk, 40).unwrap();
+        let through_sealed = read_committed_records_from_floor(&*disk, 40, 30, Some(35)).unwrap();
+        assert!(through_sealed.is_empty());
+        let past_sealed = read_committed_records_from_floor(&*disk, 40, 30, Some(40));
+        assert!(
+            matches!(past_sealed, Err(LimboError::InvalidArgument(_))),
+            "requesting through unsealed commit 40 must still fail closed, got {past_sealed:?}"
+        );
+    }
+
+    /// Do: raise `fold_bytes` via `bound_logged_lag`, switch turn `0 -> 1` with turn 0 held, push
+    /// pre-switch commit `2` into turn 1, call `Redo::switch(2)` (folding `2` into `logged[1]` and
+    /// `settled_logged`), push post-switch commit `3` (`< fold_bytes`, remaining in
+    /// `bucket.unreported_logged[1]`) into turn 1, then run `Redo::cut(0, 2)` and
+    /// `subtract_logged_since_settled(settled_logged)` (`T-T1.3.1`).
+    /// Expect: `Redo::cut` subtracts dropped pre-switch bytes from `logged[1]` first rather than
+    /// stealing post-switch `unreported_logged[1]`, so BOTH `held(1)` AND `logged_since_settled()`
+    /// equal the exact byte length of commit `3`.
+    #[test]
+    fn w4_b1a_cut_preserves_post_switch_logged_since_settled_and_held_other() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(193, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        redo.bound_logged_lag(1024 * 1024);
+        let l0 = redo.lane();
+
+        let push_serial = |ts: u64| -> u64 {
+            let mut raw = Vec::new();
+            encode_op_into(
+                &mut raw,
+                &Op::Put {
+                    tree: 0,
+                    key: format!("k{ts}").into_bytes(),
+                    value: format!("v{ts}").into_bytes(),
+                },
+            )
+            .unwrap();
+            let frame = PreparedFrame::prepare_raw(&raw, 1).unwrap();
+            let len = u64::try_from(HEAD_V2 + raw.len()).unwrap();
+            let ready = redo.ready_framed(l0, ts, &frame, &raw).unwrap();
+            redo.push_framed(ready).unwrap();
+            len
+        };
+
+        let _n1 = push_serial(1);
+        redo.sync(&*disk, l0, 1).unwrap();
+        assert_eq!(redo.switch(1).unwrap(), 0);
+
+        let _n2 = push_serial(2);
+        assert_eq!(redo.switch(2).unwrap(), 0);
+        let settled_logged = redo.logged_since_settled_fast();
+        assert!(settled_logged > 0);
+
+        let n3 = push_serial(3);
+        // Confirm non-vacuously that commit 3 sits in `bucket.unreported_logged[1]` (< fold_bytes).
+        assert_eq!(
+            redo.logged_since_settled_fast(),
+            settled_logged,
+            "post-switch commit 3 must remain unfolded in bucket.unreported_logged[1]"
+        );
+        assert_eq!(redo.logged_since_settled(), settled_logged + n3);
+
+        redo.cut(&*disk, 0, 2).unwrap();
+        redo.subtract_logged_since_settled(settled_logged);
+
+        assert_eq!(redo.held(0), 0);
+        assert_eq!(
+            redo.held(1),
+            n3,
+            "held(1) must equal exact post-switch commit 3 bytes"
+        );
+        assert_eq!(
+            redo.logged_since_settled(),
+            n3,
+            "logged_since_settled() must equal exact post-switch commit 3 bytes without double subtraction"
         );
     }
 }
