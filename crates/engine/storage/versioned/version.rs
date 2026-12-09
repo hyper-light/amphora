@@ -3928,7 +3928,13 @@ struct FastPublishReq {
     waiter: Option<Arc<CommitWaiter>>,
 }
 
-type PublishOutcome = (Ts, LaneId, usize, Option<u64>);
+struct PublishOutcome {
+    ts: Ts,
+    lane: LaneId,
+    turn: usize,
+    commit_sec: Option<u64>,
+    in_open_epoch: bool,
+}
 
 struct WaiterOutcome {
     result: Result<PublishOutcome>,
@@ -3945,17 +3951,19 @@ const SLOT_PARKED: u8 = 3;
 const COMBINER_SLOTS: usize = u64::BITS as usize;
 
 #[inline]
-fn pack_lane_turn(lane: LaneId, turn: usize) -> u64 {
+fn pack_lane_turn(lane: LaneId, turn: usize, in_open_epoch: bool) -> u64 {
     let lane_u64 = u64::try_from(lane.index()).unwrap_or(0);
     let turn_bit = u64::try_from(turn & 1).unwrap_or(0);
-    (lane_u64 << 1) | turn_bit
+    let epoch_bit = if in_open_epoch { 2u64 } else { 0u64 };
+    (lane_u64 << 2) | epoch_bit | turn_bit
 }
 
 #[inline]
-fn unpack_lane_turn(packed: u64) -> (LaneId, usize) {
+fn unpack_lane_turn(packed: u64) -> (LaneId, usize, bool) {
     let turn = usize::try_from(packed & 1).unwrap_or(0);
-    let lane_idx = usize::try_from(packed >> 1).unwrap_or(0);
-    (LaneId::from_index(lane_idx), turn)
+    let in_open_epoch = (packed & 2) != 0;
+    let lane_idx = usize::try_from(packed >> 2).unwrap_or(0);
+    (LaneId::from_index(lane_idx), turn, in_open_epoch)
 }
 
 struct CommitWaiter {
@@ -15109,6 +15117,7 @@ impl Versioned {
         slot_idx: Option<usize>,
         ctx: &mut PublishBatchCtx<'_>,
         batch_wall_sec: &mut Option<Option<u64>>,
+        in_open_epoch: bool,
     ) -> Result<PublishOutcome> {
         let mut chosen_lane = req
             .fixed_lane
@@ -15154,7 +15163,13 @@ impl Versioned {
                 Ok(())
             },
         )?;
-        Ok((ts, chosen_lane, chosen_turn, chosen_commit_sec))
+        Ok(PublishOutcome {
+            ts,
+            lane: chosen_lane,
+            turn: chosen_turn,
+            commit_sec: chosen_commit_sec,
+            in_open_epoch,
+        })
     }
 
     fn publish_inline_slot_locked(
@@ -15164,6 +15179,7 @@ impl Versioned {
         redo: &Redo,
         ctx: &mut PublishBatchCtx<'_>,
         batch_wall_sec: &mut Option<Option<u64>>,
+        in_open_epoch: bool,
     ) -> Result<PublishOutcome> {
         let txn_id = slot.inline_txn_id.load(Ordering::Relaxed);
         let start = slot.inline_start.load(Ordering::Relaxed);
@@ -15212,7 +15228,13 @@ impl Versioned {
                 Ok(())
             },
         )?;
-        Ok((ts, chosen_lane, chosen_turn, chosen_commit_sec))
+        Ok(PublishOutcome {
+            ts,
+            lane: chosen_lane,
+            turn: chosen_turn,
+            commit_sec: chosen_commit_sec,
+            in_open_epoch,
+        })
     }
 
     fn drain_combiner_slots(&self) {
@@ -15292,6 +15314,7 @@ impl Versioned {
             let pass_start;
             let batch_freed = {
                 let (_pub_guard, last) = self.clock.lock_publish_exclusive();
+                let in_open_epoch = self.clock.has_pending_seal();
                 let mut recent = self.recent.write();
                 pass_start = Instant::now();
                 let parallel_max_ts = if self.clock.any_parallel.load(Ordering::Acquire) {
@@ -15346,6 +15369,7 @@ impl Versioned {
                                     redo,
                                     &mut ctx,
                                     &mut batch_wall_sec,
+                                    in_open_epoch,
                                 )
                             } else {
                                 Err(LimboError::InternalError(
@@ -15358,6 +15382,7 @@ impl Versioned {
                                 Some(idx),
                                 &mut ctx,
                                 &mut batch_wall_sec,
+                                in_open_epoch,
                             );
                             if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
                                 fallback_redo = Some(Arc::clone(&req.redo));
@@ -15367,13 +15392,13 @@ impl Versioned {
                             continue;
                         };
                         match res {
-                            Ok((ts, lane, turn, commit_sec)) => {
-                                if let Some(out) = ok_results.get_mut(ok_count) {
-                                    *out = (
+                            Ok(out) => {
+                                if let Some(dst) = ok_results.get_mut(ok_count) {
+                                    *dst = (
                                         idx_u8,
-                                        ts,
-                                        pack_lane_turn(lane, turn),
-                                        encode_commit_sec(commit_sec),
+                                        out.ts,
+                                        pack_lane_turn(out.lane, out.turn, out.in_open_epoch),
+                                        encode_commit_sec(out.commit_sec),
                                     );
                                     ok_count = ok_count.saturating_add(1);
                                 }
@@ -15387,6 +15412,7 @@ impl Versioned {
                             None,
                             &mut ctx,
                             &mut batch_wall_sec,
+                            in_open_epoch,
                         );
                         if res.is_ok() && cached_redo.is_none() && fallback_redo.is_none() {
                             fallback_redo = Some(Arc::clone(&req.redo));
@@ -15399,6 +15425,9 @@ impl Versioned {
                 }
                 if batch_ts > last {
                     if let Some(redo) = cached_redo.map(Arc::as_ref).or(fallback_redo.as_deref()) {
+                        if !in_open_epoch {
+                            redo.advance_serial_floor_locked(batch_ts);
+                        }
                         redo.note_published(batch_ts);
                     }
                     self.clock.epoch_base.store(batch_ts, Ordering::Release);
@@ -15467,10 +15496,17 @@ impl Versioned {
         let read_done = |slot: &CommitSlot| -> Result<PublishOutcome> {
             let ts = slot.result_ts.load(Ordering::Relaxed);
             if ts != 0 {
-                let (lane, turn) = unpack_lane_turn(slot.lane_turn.load(Ordering::Relaxed));
+                let (lane, turn, in_open_epoch) =
+                    unpack_lane_turn(slot.lane_turn.load(Ordering::Relaxed));
                 let commit_sec = decode_commit_sec(slot.result_commit_sec.load(Ordering::Relaxed));
                 slot.state.store(SLOT_IDLE, Ordering::Release);
-                Ok((ts, lane, turn, commit_sec))
+                Ok(PublishOutcome {
+                    ts,
+                    lane,
+                    turn,
+                    commit_sec,
+                    in_open_epoch,
+                })
             } else {
                 let err = slot.err.lock().take().unwrap_or_else(|| {
                     LimboError::InternalError("versioned storage: missing combiner error".into())
@@ -16244,7 +16280,13 @@ impl Versioned {
                         waiter.wait(self).result
                     };
                     match publish_res {
-                        Ok((ts, lane, turn, commit_sec)) => {
+                        Ok(PublishOutcome {
+                            ts,
+                            lane,
+                            turn,
+                            commit_sec,
+                            in_open_epoch,
+                        }) => {
                             struct InFlightGuard<'r> {
                                 redo: &'r Redo,
                                 slot_idx: Option<usize>,
@@ -16276,7 +16318,9 @@ impl Versioned {
                                     ts,
                                 };
                                 redo.ready_framed_with_meta(lane, ts, &frame, slice, Some(meta))
-                                    .and_then(|ready| redo.push_framed_parallel(ready, turn))
+                                    .and_then(|ready| {
+                                        redo.push_framed_parallel(ready, turn, in_open_epoch)
+                                    })
                             };
                             if let Some(slot_idx) = claimed_slot {
                                 if let Some(slot) = self.combiner.slots.get(slot_idx) {

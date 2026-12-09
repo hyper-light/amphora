@@ -2462,15 +2462,34 @@ fn w4_b1b_unsealed_autocommit_single_key_rmw_zero_publish_gate_writes_and_linear
         setup
             .execute(format!("CREATE TABLE t (id {int_pk}, v INT NOT NULL)"))
             .unwrap();
+        // Establish a checkpointed baseline data file well above the burst's redo footprint so
+        // `amphora-vckpt` does not trigger a background checkpoint mid-burst (checkpointing itself
+        // acquires `publish_gate.write()` inside `checkpoint_as`).
+        setup
+            .execute(format!(
+                "CREATE TABLE ckpt_baseline (id {int_pk}, pad TEXT NOT NULL)"
+            ))
+            .unwrap();
         setup.execute("BEGIN").unwrap();
         for id in 1..=(THREADS as i64 * OPS_PER_THREAD) {
             setup
                 .execute(format!("INSERT INTO t VALUES ({id}, {})", id * 10))
                 .unwrap();
         }
+        let pad = "x".repeat(4096);
+        for pad_id in 1..=24i64 {
+            setup
+                .execute(format!(
+                    "INSERT INTO ckpt_baseline VALUES ({pad_id}, '{pad}')"
+                ))
+                .unwrap();
+        }
         setup.execute("COMMIT").unwrap();
-        // Ensure prior setup commit is settled before measuring the unsealed RMW burst.
+        // Ensure prior setup commit is checkpointed and settled before measuring the RMW burst.
         let storage = setup.versioned_storage().unwrap();
+        storage
+            .checkpoint(amphora_engine::CheckpointMode::Full)
+            .unwrap();
         let _ = storage.latest_published();
 
         let p1 = dialect.param(1);
@@ -2497,8 +2516,17 @@ fn w4_b1b_unsealed_autocommit_single_key_rmw_zero_publish_gate_writes_and_linear
             })
             .collect();
 
-        // Seal any setup epoch cleanly so the burst starts from a clean epoch.
+        // Seal any setup epoch cleanly so the burst starts from a clean epoch, and pin the
+        // causal `commit_sec` floor ahead of wall time so an arbitrary Unix second rollover
+        // cannot trigger a legitimate `ParallelCommitSec::NeedExclusive` refresh mid-burst.
         let _ = query_i64(&setup, "SELECT COUNT(*) FROM t");
+        let pinned_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_add(3600);
+        storage.observe_causal_sec(pinned_sec);
+        let bg_before = storage.background_checkpoints();
         let writes_before = storage.publish_gate_write_count();
         let barrier = Arc::new(Barrier::new(THREADS));
         let vdbe_insns = Arc::new(AtomicU64::new(0));
@@ -2551,6 +2579,12 @@ fn w4_b1b_unsealed_autocommit_single_key_rmw_zero_publish_gate_writes_and_linear
         });
 
         let writes_after = storage.publish_gate_write_count();
+        let bg_after = storage.background_checkpoints();
+        assert_eq!(
+            bg_after, bg_before,
+            "{label}: setup baseline must prevent background checkpoints during the burst \
+             (bg_before={bg_before}, bg_after={bg_after})"
+        );
         assert_eq!(
             writes_after, writes_before,
             "{label}: disjoint autocommit single-key RMW must acquire 0 ShardedGate::write() locks \
@@ -2568,6 +2602,11 @@ fn w4_b1b_unsealed_autocommit_single_key_rmw_zero_publish_gate_writes_and_linear
                 "{label}: DirectPlan RMW must execute 0 VDBE instructions"
             );
         }
+
+        // Flush deferred commits durably before `SyncMode::Full` `setup` verifies the final state.
+        drop(conns);
+        let latest = storage.latest_published();
+        storage.sync_through(latest).unwrap();
 
         // Verify exact final state of every updated and deleted row.
         let remaining = query_i64(&setup, "SELECT COUNT(*) FROM t");
@@ -2753,6 +2792,7 @@ fn w4_b1b_elle_ssi_mixed_autocommit_rmw_explicit_txns_and_ddl() {
                             }
                             Err(
                                 LimboError::WriteWriteConflict
+                                | LimboError::RowTaken(_)
                                 | LimboError::SerializationFailure
                                 | LimboError::SchemaConflict
                                 | LimboError::SchemaUpdated,
@@ -2886,4 +2926,142 @@ fn w4_b1b_elle_ssi_mixed_autocommit_rmw_explicit_txns_and_ddl() {
         expected_kv_sum.load(Ordering::Acquire) as i64,
         "autocommit RMW lost update detected"
     );
+}
+
+/// Regression test (`T-T1.3.1`, `AC-T1.12.1`): a flat-combiner serial commit (`!FLAG_EPOCH_MEMBER`)
+/// executing when `!has_pending_seal()` must advance the open parity's serial floor instead of
+/// tallying into `EpochMembers::above`. Otherwise a subsequent standalone serial commit (DDL /
+/// escrow `push_framed_serial(_, false)`) raises `halves.floor` past the combiner commit while
+/// leaving its orphaned count+digest in `bucket`, causing the next parallel epoch's `Op::EpochSeal`
+/// to fail `seal_holds` on reopen and silently truncate all post-DDL commits.
+#[test]
+fn combiner_serial_commit_before_ddl_and_parallel_epoch_recovers_without_dropped_seal() {
+    for dialect in DIALECTS {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(format!("combiner_epoch_seal_{dialect:?}.db"));
+        let pk = match dialect {
+            Dialect::Sqlite => "INTEGER PRIMARY KEY",
+            Dialect::Postgres => "INT PRIMARY KEY",
+        };
+
+        // Case 1: Clean epoch (`!has_pending_seal()`) -> flat-combiner serial commit (non-subsumed
+        // read + write) -> standalone serial DDL (`push_framed_serial(_, false)`) -> parallel
+        // epoch commit (`FLAG_EPOCH_MEMBER`, emits `Op::EpochSeal`) -> close & reopen.
+        {
+            let (_db, conn) = dialect.open_at(&path);
+            conn.execute(format!("CREATE TABLE t (id {pk}, bal INT NOT NULL)"))
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 100), (2, 200)")
+                .unwrap();
+
+            // Settle setup epoch so `!has_pending_seal()` holds before the combiner commit.
+            let storage = conn.versioned_storage().unwrap();
+            let setup_ts = storage.latest_published();
+            storage.sync_through(setup_ts).unwrap();
+
+            // Step A: flat-combiner serial commit (`!FLAG_EPOCH_MEMBER`, `!has_pending_seal()`).
+            // Reading row 2 while updating row 1 keeps `reads` non-empty, bypassing parallel epoch
+            // commit and routing through `CommitCombiner`.
+            conn.execute("BEGIN").unwrap();
+            assert_eq!(query_i64(&conn, "SELECT bal FROM t WHERE id = 2"), 200);
+            conn.execute("UPDATE t SET bal = 111 WHERE id = 1").unwrap();
+            conn.execute("COMMIT").unwrap();
+
+            // Step B: standalone serial commit (`push_framed_serial(_, false)`) advances
+            // `halves.floor` past Step A.
+            conn.execute(format!("CREATE TABLE ddl_after_combiner (id {pk}, v INT)"))
+                .unwrap();
+            conn.execute("INSERT INTO ddl_after_combiner VALUES (10, 42)")
+                .unwrap();
+
+            // Step C: parallel epoch commit (`FLAG_EPOCH_MEMBER`) emits `Op::EpochSeal`.
+            conn.execute("UPDATE t SET bal = 333 WHERE id = 1").unwrap();
+            conn.execute("INSERT INTO t VALUES (3, 300)").unwrap();
+
+            assert_eq!(query_i64(&conn, "SELECT bal FROM t WHERE id = 1"), 333);
+            assert_eq!(query_i64(&conn, "SELECT bal FROM t WHERE id = 3"), 300);
+            assert_eq!(
+                query_i64(&conn, "SELECT v FROM ddl_after_combiner WHERE id = 10"),
+                42
+            );
+        }
+
+        // Reopen and verify zero dropped `Op::EpochSeal` and zero truncated commits.
+        {
+            let (_db, conn) = dialect.open_at(&path);
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM t WHERE id = 1"),
+                333,
+                "{dialect:?}: post-DDL parallel commit was silently truncated on reopen (dropped EpochSeal)"
+            );
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM t WHERE id = 2"),
+                200,
+                "{dialect:?}: row 2 mismatch after reopen"
+            );
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM t WHERE id = 3"),
+                300,
+                "{dialect:?}: post-DDL parallel insert was silently truncated on reopen"
+            );
+            assert_eq!(
+                query_i64(&conn, "SELECT v FROM ddl_after_combiner WHERE id = 10"),
+                42,
+                "{dialect:?}: DDL table row mismatch after reopen"
+            );
+        }
+
+        // Case 2: Open parallel epoch (`has_pending_seal() == true`, deferred sync) -> combiner
+        // serial commit (must tally as `EpochTally::Member`) -> DDL (`in_open_epoch == true`) ->
+        // parallel commit -> durable sync -> close & reopen.
+        let path2 = dir
+            .path()
+            .join(format!("combiner_in_open_epoch_{dialect:?}.db"));
+        {
+            let (db, conn) = dialect.open_at(&path2);
+            conn.execute(format!("CREATE TABLE t (id {pk}, bal INT NOT NULL)"))
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 100), (2, 200)")
+                .unwrap();
+            let storage = conn.versioned_storage().unwrap();
+            storage.sync_through(storage.latest_published()).unwrap();
+
+            let def = connect(&db);
+            def.set_versioned_deferred_sync(true);
+
+            // Open a parallel epoch without emitting `Op::EpochSeal` yet.
+            def.execute("UPDATE t SET bal = 105 WHERE id = 1").unwrap();
+
+            // Combiner serial commit inside the open parallel epoch (`in_open_epoch == true`).
+            def.execute("BEGIN").unwrap();
+            assert_eq!(query_i64(&def, "SELECT bal FROM t WHERE id = 2"), 200);
+            def.execute("UPDATE t SET bal = 222 WHERE id = 1").unwrap();
+            def.execute("COMMIT").unwrap();
+
+            // Standalone DDL commit while the open parallel epoch is still unsealed.
+            def.execute(format!("CREATE TABLE ddl_mid_epoch (id {pk}, v INT)"))
+                .unwrap();
+
+            // Final parallel commit + durable flush sealing the whole open epoch.
+            def.execute("UPDATE t SET bal = 444 WHERE id = 1").unwrap();
+            drop(def);
+            storage.sync_through(storage.latest_published()).unwrap();
+        }
+
+        {
+            let (_db, conn) = dialect.open_at(&path2);
+            assert_eq!(
+                query_i64(&conn, "SELECT bal FROM t WHERE id = 1"),
+                444,
+                "{dialect:?}: open-epoch combiner + DDL + parallel commit truncated on reopen"
+            );
+            assert_eq!(
+                query_i64(&conn, "SELECT COUNT(*) FROM ddl_mid_epoch"),
+                0,
+                "{dialect:?}: DDL table created mid-epoch missing after reopen"
+            );
+        }
+    }
 }

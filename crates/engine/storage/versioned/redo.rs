@@ -2088,6 +2088,25 @@ impl ParityHalves {
     }
 }
 
+/// How a redo append interacts with the active parity's [`EpochMembers`] tally and serial floor
+/// (`no-implicit-states`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EpochTally {
+    /// Record belongs to an open parallel epoch (either `FLAG_EPOCH_MEMBER` or a serial commit
+    /// stamped while `Clock::has_pending_seal()` is true): tally into `bucket.member_count` and
+    /// `bucket.member_digest`.
+    Member,
+    /// Standalone serial commit stamped under `Clock::publish_gate.write()` while
+    /// `!Clock::has_pending_seal()`: skip bucket tallying and advance `halves.floor` /
+    /// `halves.split_ts` inline.
+    SerialAdvanceFloor,
+    /// Flat-combiner serial commit stamped while `!Clock::has_pending_seal()` whose `ts` was
+    /// already reflected in `halves.floor` / `halves.split_ts` via
+    /// [`Redo::advance_serial_floor_locked`] under `Clock::publish_gate.write()`: skip bucket
+    /// tallying without modifying `halves`.
+    SerialPreAdvanced,
+}
+
 /// Double-buffer epoch parity count (`0` and `1`) per [`AppendStripe`].
 const EPOCH_PARITIES: usize = 2;
 
@@ -4468,12 +4487,21 @@ impl Redo {
         })
     }
 
+    /// Advances the active parity's empty-epoch floor and split watermark past `ts` while the
+    /// caller holds `Clock::publish_gate.write()` and `!Clock::has_pending_seal()`.
+    #[inline]
+    pub(crate) fn advance_serial_floor_locked(&self, ts: u64) {
+        if let Some(halves) = self.halves.get(self.current_parity()) {
+            halves.advance_serial_floor(ts);
+        }
+    }
+
     /// Appends a framed `MAGIC_V2` record into the caller's thread-local stripe on `lane`
     /// (called under `Clock::publish` for custom/DDL commits).
     pub fn push_framed(&self, ready: ReadyFrame<'_>) -> Result<()> {
         let turn = self.turn.load(Ordering::Acquire);
         let parity = self.current_parity();
-        self.push_framed_inner(ready, turn, parity, true, true)
+        self.push_framed_inner(ready, turn, parity, true, EpochTally::Member)
     }
 
     /// Appends a serial (`!FLAG_EPOCH_MEMBER`) commit under `Clock::publish_gate.write()`.
@@ -4487,14 +4515,33 @@ impl Redo {
     ) -> Result<()> {
         let turn = self.turn.load(Ordering::Acquire);
         let parity = self.current_parity();
-        self.push_framed_inner(ready, turn, parity, true, in_open_epoch)
+        let tally = if in_open_epoch {
+            EpochTally::Member
+        } else {
+            EpochTally::SerialAdvanceFloor
+        };
+        self.push_framed_inner(ready, turn, parity, true, tally)
     }
 
     /// Parallel off-`Clock::publish` append for commits whose `ts` and `turn` were stamped under
-    /// `Clock::publish` + `begin_in_flight` while holding `gate.read()` (`T-T1.3.1`).
-    pub(crate) fn push_framed_parallel(&self, ready: ReadyFrame<'_>, turn: usize) -> Result<()> {
+    /// `Clock::publish` + `begin_in_flight` (`T-T1.3.1`).
+    /// When `in_open_epoch` is `false` (flat-combiner serial commit outside any open parallel
+    /// epoch), the caller already advanced the parity floor under `Clock::publish_gate.write()`
+    /// via [`Redo::advance_serial_floor_locked`], so the append skips tallying into
+    /// [`EpochMembers`].
+    pub(crate) fn push_framed_parallel(
+        &self,
+        ready: ReadyFrame<'_>,
+        turn: usize,
+        in_open_epoch: bool,
+    ) -> Result<()> {
         let parity = self.parity_of(ready.ts);
-        self.push_framed_inner(ready, turn, parity, false, true)
+        let tally = if in_open_epoch {
+            EpochTally::Member
+        } else {
+            EpochTally::SerialPreAdvanced
+        };
+        self.push_framed_inner(ready, turn, parity, false, tally)
     }
 
     /// Parallel append targeting an explicit double-buffer `parity` (`0` or `1`) captured under
@@ -4505,7 +4552,7 @@ impl Redo {
         turn: usize,
         parity: usize,
     ) -> Result<()> {
-        self.push_framed_inner(ready, turn, parity, false, true)
+        self.push_framed_inner(ready, turn, parity, false, EpochTally::Member)
     }
 
     fn push_framed_inner(
@@ -4514,7 +4561,7 @@ impl Redo {
         turn: usize,
         parity: usize,
         update_appended: bool,
-        tally_in_epoch: bool,
+        tally: EpochTally,
     ) -> Result<()> {
         let ReadyFrame {
             lane,
@@ -4596,13 +4643,19 @@ impl Redo {
                 }
             }
             turn_buf.index.push((ts, off_u32, total_u32));
-            if tally_in_epoch {
-                bucket.member_count.fetch_add(1, Ordering::Relaxed);
-                bucket
-                    .member_digest
-                    .fetch_xor(record_digest_bytes(header.as_slice()), Ordering::Relaxed);
-            } else if let Some(halves) = self.halves.get(parity & 1) {
-                halves.advance_serial_floor(ts);
+            match tally {
+                EpochTally::Member => {
+                    bucket.member_count.fetch_add(1, Ordering::Relaxed);
+                    bucket
+                        .member_digest
+                        .fetch_xor(record_digest_bytes(header.as_slice()), Ordering::Relaxed);
+                }
+                EpochTally::SerialAdvanceFloor => {
+                    if let Some(halves) = self.halves.get(parity & 1) {
+                        halves.advance_serial_floor(ts);
+                    }
+                }
+                EpochTally::SerialPreAdvanced => {}
             }
             if let Some(flag) = bucket.has_pending.get(turn) {
                 if !flag.load(Ordering::Relaxed) {
@@ -7206,13 +7259,13 @@ mod tests {
             (raw, frame)
         };
         let (r1, f1) = encode(1);
-        redo.push_framed_parallel(redo.ready_framed(lane, 1, &f1, &r1).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(lane, 1, &f1, &r1).unwrap(), 0, false)
             .unwrap();
         let (r5, f5) = encode(5);
-        redo.push_framed_parallel(redo.ready_framed(lane, 5, &f5, &r5).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(lane, 5, &f5, &r5).unwrap(), 0, false)
             .unwrap();
         let (r2, f2) = encode(2);
-        redo.push_framed_parallel(redo.ready_framed(lane, 2, &f2, &r2).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(lane, 2, &f2, &r2).unwrap(), 0, false)
             .unwrap();
         redo.end_in_flight(s2, 2);
         redo.note_published(2);
@@ -7222,10 +7275,10 @@ mod tests {
         assert_eq!(held(&disk, 0, 0), vec![1, 2]);
 
         let (r4, f4) = encode(4);
-        redo.push_framed_parallel(redo.ready_framed(lane, 4, &f4, &r4).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(lane, 4, &f4, &r4).unwrap(), 0, false)
             .unwrap();
         let (r3, f3) = encode(3);
-        redo.push_framed_parallel(redo.ready_framed(lane, 3, &f3, &r3).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(lane, 3, &f3, &r3).unwrap(), 0, false)
             .unwrap();
         redo.end_in_flight(s3, 3);
         redo.note_published(5);
@@ -7256,15 +7309,15 @@ mod tests {
         let (r2, f2) = encode_epoch(2);
         let (r3, f3) = encode_epoch(3);
         let (r5, f5) = encode_epoch(5);
-        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 2, &f2, &r2).unwrap(), 0, true)
             .unwrap();
-        redo.push_framed_parallel(redo.ready_framed(LaneId(1), 3, &f3, &r3).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(LaneId(1), 3, &f3, &r3).unwrap(), 0, true)
             .unwrap();
         // `seal_for_durable_flush` reserves `EpochSeal(0, 4)` and flips the parity under
         // `publish_gate.write()`, before any commit past 4 is stamped.
         let _ = redo.flip_epoch_parity(4);
         // Commit 5 is already buffered on lane 0 past `seal_ts = 4` (and advertised in `appended`).
-        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 5, &f5, &r5).unwrap(), 0)
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 5, &f5, &r5).unwrap(), 0, true)
             .unwrap();
         redo.note_published(5);
 
@@ -7549,7 +7602,7 @@ mod tests {
                 .unwrap()
                 .with_epoch_member();
             let ready = redo.ready_framed(LaneId(lane), ts, &frame, &raw).unwrap();
-            redo.push_framed_parallel(ready, turn).unwrap();
+            redo.push_framed_parallel(ready, turn, true).unwrap();
         };
         push(0, 9, 0);
         push(1, 12, 0);
@@ -7610,7 +7663,7 @@ mod tests {
             .unwrap()
             .with_epoch_member();
         let ready = redo.ready_framed(LaneId(lane), ts, &frame, &raw).unwrap();
-        redo.push_framed_parallel(ready, turn).unwrap();
+        redo.push_framed_parallel(ready, turn, true).unwrap();
     }
 
     /// Overwrites the record at offset 0 of `file` with a stale checkpointed commit 1 of the same
@@ -8865,6 +8918,78 @@ mod tests {
             redo.logged_since_settled(),
             n3,
             "logged_since_settled() must equal exact post-switch commit 3 bytes without double subtraction"
+        );
+    }
+
+    /// Do: mimic flat-combiner serial commit `ts = 1` outside an open epoch
+    /// (`advance_serial_floor_locked(1)` + `push_framed_parallel(..., in_open_epoch = false)`),
+    /// followed by standalone serial commit `ts = 2` (`push_framed_serial(..., false)`), followed
+    /// by parallel epoch commit `ts = 4` (`FLAG_EPOCH_MEMBER`), then `EpochSeal(2, 5)`.
+    /// Expect: `sealed_members()` vouches strictly for `(2, 5)` (`floor == 2`, `above.count == 1`),
+    /// leaving zero orphaned tally from `ts = 1`, and `merge()` recovers `[1, 2, 4]` with `newest == 5`.
+    #[test]
+    fn combiner_serial_pre_advanced_floor_keeps_subsequent_epoch_seal_valid() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(209, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+
+        let encode_serial = |ts: u64| {
+            let mut raw = Vec::new();
+            let o = ops(u8::try_from(ts).unwrap());
+            for op in &o {
+                encode_op_into(&mut raw, op).unwrap();
+            }
+            let frame = PreparedFrame::prepare_raw(&raw, u32::try_from(o.len()).unwrap()).unwrap();
+            (raw, frame)
+        };
+
+        // 1. Flat-combiner serial commit `ts = 1` (`!has_pending_seal()`):
+        //    `drain_combiner_slots` advances floor under `publish_gate.write()`, then the worker
+        //    pushes the record off-lock with `in_open_epoch = false`.
+        let slot = redo.begin_in_flight(Some(0), 1);
+        redo.advance_serial_floor_locked(1);
+        let (r1, f1) = encode_serial(1);
+        redo.push_framed_parallel(redo.ready_framed(LaneId(0), 1, &f1, &r1).unwrap(), 0, false)
+            .unwrap();
+        redo.end_in_flight(slot, 1);
+
+        // 2. Standalone serial commit `ts = 2` (DDL / EscrowAdd, `!has_pending_seal()`).
+        let (r2, f2) = encode_serial(2);
+        redo.push_framed_serial(redo.ready_framed(LaneId(1), 2, &f2, &r2).unwrap(), false)
+            .unwrap();
+
+        // 3. Parallel epoch commit `ts = 4` (`FLAG_EPOCH_MEMBER`, `from_ts = 2`), sealed at `5`.
+        let parity = redo.current_parity();
+        let o4 = ops(4);
+        let mut r4 = Vec::new();
+        for op in &o4 {
+            encode_op_into(&mut r4, op).unwrap();
+        }
+        let f4 = PreparedFrame::prepare_raw(&r4, u32::try_from(o4.len()).unwrap())
+            .unwrap()
+            .with_epoch_member();
+        redo.push_framed_parallel_parity(
+            redo.ready_framed(LaneId(0), 4, &f4, &r4).unwrap(),
+            0,
+            parity,
+        )
+        .unwrap();
+
+        let _ = redo.flip_epoch_parity(5);
+        let members = redo.sealed_members().unwrap();
+        assert_eq!(members.floor, 2, "serial floor must match ts=2");
+        assert_eq!(members.split_ts, 2, "split_ts must match ts=2");
+        assert_eq!(members.below.count, 0);
+        assert_eq!(
+            members.above.count, 1,
+            "only ts=4 must be tallied above floor=2 (ts=1 must not be orphaned)"
+        );
+
+        redo.sync_all_arc_with_seal(&disk, 5, Some((2, 5))).unwrap();
+        let replay = merge(read(&*disk).unwrap(), 2, 0).unwrap();
+        assert_eq!(replay.newest, 5);
+        assert_eq!(
+            replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![1, 2, 4]
         );
     }
 }
