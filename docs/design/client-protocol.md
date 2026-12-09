@@ -53,7 +53,9 @@ last change touched and the last rowid; or a typed `Refusal`, a statement the en
 by its place in the request, the statements before it rolled back with it. The first request is
 `Hello`, the oldest and newest versions the client speaks, answered with the newest both speak;
 variants are only appended, each raising the version, as the local protocol's do [p23]. The client
-is `serve::SqlClient`.
+is `serve::SqlClient`. Protocol versions 3–5 (prepared statements, pipelining, `Serialization`
+refusals, and v5 `ExecReadBatch` / `ExecWriteBatch` / `SqlAnswer::Batch`) are specified in
+`docs/design/daemon.md` §4.
 
 **Bounds, derived, never picked.** A request frame is at most the API's request bound
 (`amphora_api::REQUEST_MAX`) and an answer at most its result bound (`amphora_api::RESULT_MAX`):

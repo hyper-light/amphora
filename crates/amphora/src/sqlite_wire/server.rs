@@ -22,16 +22,16 @@ use crate::daemon::{
     AsyncStream, DaemonContext, SqlEngine, answer_or_refuse, handle_local_connection, with_deadline,
 };
 use crate::lifecycle::{InFlightGuard, Refused};
-use crate::memory::{Lease, Use};
+use crate::memory::{Budget, Use};
 use crate::metrics_http::Protocol;
 use crate::serve::{
     SQL_VERSION, SQL_VERSION_BATCH, SQL_VERSION_MIN, SQL_VERSION_PREPARED,
     SQL_VERSION_SERIALIZATION, SqlAnswer, SqlRequest,
 };
 use crate::sqlite_wire::{
-    AmacScratch, BurstStep, DecodedBatch, FrameReader, FrameWriter, Next, PointBatchOutcome,
-    PreparedExec, Session, WriteReply, decode_prepared_batch, decode_prepared_exec,
-    decode_single_i64_exec_read,
+    AmacScratch, BurstStep, DecodedBatch, EXEC_READ_BATCH_TAG, EXEC_WRITE_BATCH_TAG, FrameReader,
+    FrameWriter, Next, PointBatchOutcome, PreparedExec, READ_TAG, Session, WriteReply,
+    decode_prepared_batch, decode_prepared_exec, decode_request_tag, decode_single_i64_exec_read,
 };
 
 /// Serves one `Q` connection, its requests pipelined: every whole request buffered is run and
@@ -52,7 +52,6 @@ pub(crate) async fn run_native_q_loop(
     let mut reader = FrameReader::new(amphora_api::REQUEST_MAX, Arc::clone(&ctx.budget));
     let mut writer = FrameWriter::new(Arc::clone(&ctx.budget));
     let mut amac_scratch = AmacScratch::new(&ctx.budget);
-    let queue_lease = ctx.budget.lease(Use::Queues);
     let mut engine = SqlEngine::for_connection(ctx);
     let mut ended = false;
     // Held from a batch's first request until its last answer has left, so graceful shutdown
@@ -76,7 +75,7 @@ pub(crate) async fn run_native_q_loop(
         let mut drained = false;
         let mut metrics = BatchMetrics::default();
         {
-            let mut burst_charge = BurstCharge::new(&queue_lease);
+            let mut burst_charge = BurstCharge::new(&ctx.budget);
             let mut params_scratch: Vec<Value> = Vec::new();
             while !writer.full() {
                 if ended {
@@ -110,47 +109,68 @@ pub(crate) async fn run_native_q_loop(
                     if skip_burst_remaining > 0 {
                         skip_burst_remaining = skip_burst_remaining.saturating_sub(1);
                     }
-                    if version >= SQL_VERSION_BATCH
-                        && let Some(batch_res) = decode_prepared_batch(
+                    let req_tag = match decode_request_tag(reader.payload(range.clone())) {
+                        Ok(tag) => tag,
+                        Err(refusal) => {
+                            let at = writer.len();
+                            writer.push_refusal(refusal)?;
+                            writer.answered(at, None);
+                            continue;
+                        }
+                    };
+                    if matches!(req_tag, EXEC_READ_BATCH_TAG | EXEC_WRITE_BATCH_TAG) {
+                        if version < SQL_VERSION_BATCH {
+                            let at = writer.len();
+                            writer
+                                .push_refusal(crate::serve::unagreed_version(SQL_VERSION_BATCH))?;
+                            writer.answered(at, None);
+                            continue;
+                        }
+                        if let Some(batch_res) = decode_prepared_batch(
                             reader.payload(range.clone()),
-                            &mut amac_scratch,
+                            Some(&mut amac_scratch),
                             |bytes| burst_charge.cover(bytes),
-                        )
-                    {
-                        match batch_res {
-                            Ok(decoded_batch) => {
-                                if let Err(refusal) = admit_request(ctx, &mut batch) {
+                        ) {
+                            match batch_res {
+                                Ok(decoded_batch) => {
+                                    if let Err(refusal) = admit_request(ctx, &mut batch) {
+                                        amac_scratch.clear();
+                                        let at = writer.len();
+                                        answer_or_refuse(
+                                            &mut writer,
+                                            Err(refusal),
+                                            version,
+                                            false,
+                                        )?;
+                                        writer.answered(at, None);
+                                        continue;
+                                    }
+                                    let req_ctx = BatchCtx {
+                                        version,
+                                        ..batch_ctx
+                                    };
+                                    answer_sqlite_prepared_batch(
+                                        session,
+                                        req_ctx,
+                                        &mut writer,
+                                        decoded_batch,
+                                        &amac_scratch,
+                                        &mut metrics,
+                                    )
+                                    .await?;
+                                    amac_scratch.clear();
+                                }
+                                Err(err) => {
                                     amac_scratch.clear();
                                     let at = writer.len();
-                                    answer_or_refuse(&mut writer, Err(refusal), version, false)?;
+                                    answer_or_refuse(
+                                        &mut writer,
+                                        Err(err.into_refusal()),
+                                        version,
+                                        false,
+                                    )?;
                                     writer.answered(at, None);
-                                    continue;
                                 }
-                                let req_ctx = BatchCtx {
-                                    version,
-                                    ..batch_ctx
-                                };
-                                answer_sqlite_prepared_batch(
-                                    session,
-                                    req_ctx,
-                                    &mut writer,
-                                    decoded_batch,
-                                    &amac_scratch,
-                                    &mut metrics,
-                                )
-                                .await?;
-                                amac_scratch.clear();
-                            }
-                            Err(err) => {
-                                amac_scratch.clear();
-                                let at = writer.len();
-                                answer_or_refuse(
-                                    &mut writer,
-                                    Err(err.into_refusal()),
-                                    version,
-                                    false,
-                                )?;
-                                writer.answered(at, None);
                             }
                         }
                         continue;
@@ -374,13 +394,16 @@ pub(crate) async fn run_native_q_loop(
                 let at = writer.len();
                 let mark = engine.mark();
                 answer_frame(
-                    &mut engine,
-                    ctx,
-                    protocol,
-                    &mut agreed,
-                    &mut writer,
+                    FrameTarget {
+                        engine: &mut engine,
+                        ctx,
+                        protocol,
+                        agreed: &mut agreed,
+                        writer: &mut writer,
+                        burst_charge: &mut burst_charge,
+                        until: batch_until,
+                    },
                     reader.payload(range),
-                    &mut burst_charge,
                 )
                 .await?;
                 let fence = engine.fence(mark);
@@ -397,7 +420,6 @@ pub(crate) async fn run_native_q_loop(
             writer.sent(ready);
         }
         if let Some(ts) = writer.waiting_on() {
-            writer.release_idle();
             let durable = with_deadline(ctx.deadline, engine.durable_through(ts))
                 .await
                 .unwrap_or(Err(Refusal::Timeout));
@@ -413,8 +435,6 @@ pub(crate) async fn run_native_q_loop(
         }
         batch = None;
         amac_scratch.settle_idle();
-        writer.release_idle();
-        reader.release_idle();
         if ended {
             return Ok(());
         }
@@ -486,17 +506,18 @@ enum PendingFallback {
     Refused(Refusal),
 }
 
-/// High-water `Use::Queues` charge backed by a per-connection [`Lease`] (`Budget::lease`),
-/// amortizing `Readings::read()` across the burst and releasing live + spare bytes back to `0` on
-/// drop before sending, waiting on durability, or parking (`AC-MB.1.1`, `AC-MB.1.2`).
+/// High-water `Use::Queues` charge over lock-free [`Budget::hold`] / [`Budget::give`] reused
+/// across one contiguous buffered drain so a pipelined burst reads the platform memory limit at
+/// most once (`AC-MB.1.1`) without sweeping sibling `Use::Caches` idle credits, and returns every
+/// byte to `0` on drop before sending, waiting on durability, or parking (`AC-MB.1.2`).
 struct BurstCharge<'a> {
-    lease: &'a Lease,
+    budget: &'a Budget,
     bytes: u64,
 }
 
 impl<'a> BurstCharge<'a> {
-    fn new(lease: &'a Lease) -> Self {
-        Self { lease, bytes: 0 }
+    fn new(budget: &'a Budget) -> Self {
+        Self { budget, bytes: 0 }
     }
 
     fn cover(&mut self, bytes: u64) -> Result<(), Refusal> {
@@ -504,7 +525,7 @@ impl<'a> BurstCharge<'a> {
             return Ok(());
         }
         let delta = bytes.saturating_sub(self.bytes);
-        self.lease.hold(delta)?;
+        self.budget.hold(Use::Queues, delta)?;
         self.bytes = bytes;
         Ok(())
     }
@@ -521,10 +542,7 @@ impl<'a> BurstCharge<'a> {
 impl Drop for BurstCharge<'_> {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.lease.give(self.bytes);
-        }
-        if self.lease.held() > self.lease.out() {
-            self.lease.release();
+            self.budget.give(Use::Queues, self.bytes);
         }
     }
 }
@@ -754,9 +772,19 @@ fn step_burst_read(
     run: &mut BurstRun<'_, '_>,
     frame_start: usize,
     req: ReadReq,
+    amac_declined_id: &mut Option<u32>,
 ) -> BurstReadOutcome {
     match req {
         ReadReq::PreparedSingleI64(id, first_key) => {
+            if *amac_declined_id == Some(id) {
+                return match stream_single_i64_prepared_fallback(burst, id, first_key, run) {
+                    Ok(done) => BurstReadOutcome::Done(done),
+                    Err(fallback) => BurstReadOutcome::Fallback {
+                        emitted: 0,
+                        fallback,
+                    },
+                };
+            }
             match burst.is_prepared_point_batch_eligible(id) {
                 Err(refusal) => BurstReadOutcome::Fallback {
                     emitted: 0,
@@ -818,17 +846,27 @@ fn step_burst_read(
                                 fallback: PendingFallback::Refused(refusal),
                             }
                         }
-                        Ok(PointBatchOutcome::Fallback) => {
-                            if let Some(&rewind_pos) = run.amac.frame_starts().get(1) {
-                                run.reader.rewind(rewind_pos);
-                            }
-                            run.amac.clear();
-                            match stream_single_i64_prepared_fallback(burst, id, first_key, run) {
-                                Ok(done) => BurstReadOutcome::Done(done),
-                                Err(fallback) => BurstReadOutcome::Fallback {
-                                    emitted: 0,
-                                    fallback,
-                                },
+                        Ok(PointBatchOutcome::Fallback { emitted }) => {
+                            *amac_declined_id = Some(id);
+                            if emitted > 0 {
+                                if let Some(&rewind_pos) = run.amac.frame_starts().get(emitted) {
+                                    run.reader.rewind(rewind_pos);
+                                }
+                                run.amac.clear();
+                                BurstReadOutcome::Done(emitted)
+                            } else {
+                                if let Some(&rewind_pos) = run.amac.frame_starts().get(1) {
+                                    run.reader.rewind(rewind_pos);
+                                }
+                                run.amac.clear();
+                                match stream_single_i64_prepared_fallback(burst, id, first_key, run)
+                                {
+                                    Ok(done) => BurstReadOutcome::Done(done),
+                                    Err(fallback) => BurstReadOutcome::Fallback {
+                                        emitted: 0,
+                                        fallback,
+                                    },
+                                }
                             }
                         }
                         Err(err) => {
@@ -910,11 +948,15 @@ fn next_burst_read(
                 }
             }
             Ok(PreparedExec::Write(_)) | Err(_) => {
-                params_scratch.clear();
+                *params_scratch = Vec::new();
                 reader.rewind(next_pos);
                 None
             }
         };
+    }
+    if decode_request_tag(reader.payload(next_range.clone())) != Ok(READ_TAG) {
+        reader.rewind(next_pos);
+        return None;
     }
     let Ok(next_req) = postcard::from_bytes::<SqlRequest>(reader.payload(next_range)) else {
         reader.rewind(next_pos);
@@ -1079,54 +1121,72 @@ async fn run_read_burst(
     let burst_writer_pos = run.writer.len();
     let mut burst_count = 0usize;
     let mut pending: Option<PendingFallback> = None;
-    let burst_phase = match session.try_begin_read_burst(batch.ctx.deadline) {
-        Err(refusal) => {
+    let burst_phase = match batch
+        .until
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    {
+        None => {
             run.params.clear();
-            BurstPhase::BeginErr(refusal)
+            BurstPhase::BeginErr(Refusal::Timeout)
         }
-        Ok(None) => BurstPhase::NoBurst(first_req),
-        Ok(Some(mut burst)) => {
-            let mut current = first_req;
-            let mut current_frame_start = burst_reader_pos;
-            let mut ssi_abort: Option<LimboError> = None;
-            loop {
-                match step_burst_read(&mut burst, batch.ctx, run, current_frame_start, current) {
-                    BurstReadOutcome::Done(done) => {
-                        burst_count = burst_count.saturating_add(done);
-                    }
-                    BurstReadOutcome::WriterFull { emitted } => {
-                        burst_count = burst_count.saturating_add(emitted);
-                        break;
-                    }
-                    BurstReadOutcome::Fallback { emitted, fallback } => {
-                        burst_count = burst_count.saturating_add(emitted);
-                        pending = Some(fallback);
-                        break;
-                    }
-                    BurstReadOutcome::SsiAbort { count, err } => {
-                        burst_count = burst_count.saturating_add(count);
-                        ssi_abort = Some(err);
-                        break;
-                    }
-                }
-                if run.writer.full() || batch.ctx.lifecycle.check_admission().is_err() {
-                    break;
-                }
-                let Some((next_pos, next_req)) =
-                    next_burst_read(run.reader, batch.version, run.params, run.charge)
-                else {
-                    break;
-                };
-                current_frame_start = next_pos;
-                current = next_req;
+        Some(remaining) => match session.try_begin_read_burst(remaining) {
+            Err(refusal) => {
+                run.params.clear();
+                BurstPhase::BeginErr(refusal)
             }
-            if let Some(err) = ssi_abort {
-                let _ = burst.finish();
-                BurstPhase::Finished(Err(err))
-            } else {
-                BurstPhase::Finished(burst.finish())
+            Ok(None) => BurstPhase::NoBurst(first_req),
+            Ok(Some(mut burst)) => {
+                let mut current = first_req;
+                let mut current_frame_start = burst_reader_pos;
+                let mut ssi_abort: Option<LimboError> = None;
+                let mut amac_declined_id: Option<u32> = None;
+                loop {
+                    match step_burst_read(
+                        &mut burst,
+                        batch.ctx,
+                        run,
+                        current_frame_start,
+                        current,
+                        &mut amac_declined_id,
+                    ) {
+                        BurstReadOutcome::Done(done) => {
+                            burst_count = burst_count.saturating_add(done);
+                        }
+                        BurstReadOutcome::WriterFull { emitted } => {
+                            burst_count = burst_count.saturating_add(emitted);
+                            break;
+                        }
+                        BurstReadOutcome::Fallback { emitted, fallback } => {
+                            burst_count = burst_count.saturating_add(emitted);
+                            pending = Some(fallback);
+                            break;
+                        }
+                        BurstReadOutcome::SsiAbort { count, err } => {
+                            burst_count = burst_count.saturating_add(count);
+                            ssi_abort = Some(err);
+                            break;
+                        }
+                    }
+                    if run.writer.full() || batch.ctx.lifecycle.check_admission().is_err() {
+                        break;
+                    }
+                    let Some((next_pos, next_req)) =
+                        next_burst_read(run.reader, batch.version, run.params, run.charge)
+                    else {
+                        break;
+                    };
+                    current_frame_start = next_pos;
+                    current = next_req;
+                }
+                if let Some(err) = ssi_abort {
+                    let _ = burst.finish();
+                    BurstPhase::Finished(Err(err))
+                } else {
+                    BurstPhase::Finished(burst.finish())
+                }
             }
-        }
+        },
     };
     let finished = match burst_phase {
         BurstPhase::BeginErr(refusal) => {
@@ -1225,26 +1285,23 @@ async fn run_write_wave(
     let burst_charge = &mut *run.charge;
     let metrics = &mut *run.metrics;
     let wave_writer_start = writer.len();
-    let wave_left = match session.begin_write_wave(id, batch_until).await {
-        Ok(left) => left,
-        Err(refusal) => {
-            params_scratch.clear();
-            let mark = session.mark();
-            metrics.record(false);
-            answer_or_refuse(writer, Err(refusal), version, false)?;
-            record_fence(session, writer, wave_writer_start, mark);
-            return Ok(());
-        }
-    };
+    if let Err(refusal) = session.begin_write_wave(id, batch_until).await {
+        params_scratch.clear();
+        let mark = session.mark();
+        metrics.record(false);
+        answer_or_refuse(writer, Err(refusal), version, false)?;
+        record_fence(session, writer, wave_writer_start, mark);
+        return Ok(());
+    }
     let mut wave_count = 0usize;
     let mut wave_max_fence: Option<DurableFence> = None;
     loop {
         let item_mark = session.mark();
         let res = session
-            .exec_write_wave_item(id, params_scratch, batch_until, wave_left)
+            .exec_write_wave_item(id, params_scratch, batch_until)
             .await;
         metrics.record(res.is_ok());
-        let committed = session.mark() > item_mark;
+        let committed = session.committed_since(item_mark);
         wave_max_fence = merge_fence(wave_max_fence, session.fence(item_mark));
         answer_write_reply(writer, res, version, committed)?;
         wave_count = wave_count.saturating_add(1);
@@ -1275,7 +1332,7 @@ async fn run_write_wave(
             }
             continue;
         }
-        params_scratch.clear();
+        *params_scratch = Vec::new();
         reader.rewind(next_pos);
         break;
     }
@@ -1299,6 +1356,7 @@ async fn answer_sqlite_prepared_batch(
     metrics: &mut BatchMetrics,
 ) -> anyhow::Result<()> {
     let at = writer.len();
+    let mark = session.mark();
     match decoded {
         DecodedBatch::ReadPoints { id } => {
             let keys = amac.keys();
@@ -1325,19 +1383,29 @@ async fn answer_sqlite_prepared_batch(
                             metrics.record_many(stats.ok, stats.err);
                             record_optional_fence(session, writer, at, stats.fence);
                         }
-                        Err(refusal) => {
+                        Err((refusal, err_fence)) => {
                             metrics.record(false);
                             writer.truncate(at);
                             answer_or_refuse(writer, Err(refusal), batch.version, false)?;
-                            writer.answered(at, None);
+                            record_optional_fence(
+                                session,
+                                writer,
+                                at,
+                                merge_fence(err_fence, session.fence(mark)),
+                            );
                         }
                     }
                 }
-                Err(refusal) => {
+                Err((refusal, err_fence)) => {
                     metrics.record(false);
                     writer.truncate(at);
                     answer_or_refuse(writer, Err(refusal), batch.version, false)?;
-                    writer.answered(at, None);
+                    record_optional_fence(
+                        session,
+                        writer,
+                        at,
+                        merge_fence(err_fence, session.fence(mark)),
+                    );
                 }
             }
         }
@@ -1353,11 +1421,16 @@ async fn answer_sqlite_prepared_batch(
                     metrics.record_many(stats.ok, stats.err);
                     record_optional_fence(session, writer, at, stats.fence);
                 }
-                Err(refusal) => {
+                Err((refusal, err_fence)) => {
                     metrics.record(false);
                     writer.truncate(at);
                     answer_or_refuse(writer, Err(refusal), batch.version, false)?;
-                    writer.answered(at, None);
+                    record_optional_fence(
+                        session,
+                        writer,
+                        at,
+                        merge_fence(err_fence, session.fence(mark)),
+                    );
                 }
             }
         }
@@ -1374,13 +1447,20 @@ async fn answer_sqlite_prepared_batch(
                     record_optional_fence(session, writer, at, stats.fence);
                 }
                 Err((refusal, stats)) => {
-                    metrics.record_many(stats.ok, stats.err);
-                    if stats.ok == 0 && stats.err == 0 {
-                        metrics.record(false);
-                    }
+                    metrics.record_many(stats.ok, stats.err.saturating_add(1));
                     writer.truncate(at);
-                    answer_or_refuse(writer, Err(refusal), batch.version, stats.committed)?;
-                    record_optional_fence(session, writer, at, stats.fence);
+                    let out_refusal = if stats.committed {
+                        Refusal::UnknownOutcome
+                    } else {
+                        refusal
+                    };
+                    answer_or_refuse(writer, Err(out_refusal), batch.version, stats.committed)?;
+                    record_optional_fence(
+                        session,
+                        writer,
+                        at,
+                        merge_fence(stats.fence, session.fence(mark)),
+                    );
                 }
             }
         }
@@ -1402,7 +1482,7 @@ async fn answer_sqlite_exec_write(
     let mark = session.mark();
     let res = session.write_exec_owned(id, params, batch.until).await;
     metrics.record(res.is_ok());
-    let committed = session.mark() > mark;
+    let committed = session.committed_since(mark);
     answer_write_reply(writer, res, batch.version, committed)?;
     record_fence(session, writer, at, mark);
     Ok(())
@@ -1472,13 +1552,13 @@ async fn answer_sqlite_non_burst(
         SqlRequest::Write(statements) => {
             let res = session.write_sql_owned(statements, batch_until).await;
             metrics.record(res.is_ok());
-            let committed = session.mark() > mark;
+            let committed = session.committed_since(mark);
             answer_write_reply(writer, res, version, committed)?;
         }
         SqlRequest::ExecWriteTx { ops } => {
             let res = session.write_tx_owned(ops, batch_until).await;
             metrics.record(res.is_ok());
-            let committed = session.mark() > mark;
+            let committed = session.committed_since(mark);
             answer_write_reply(writer, res, version, committed)?;
         }
         SqlRequest::ExecReadBatch {
@@ -1494,10 +1574,17 @@ async fn answer_sqlite_non_burst(
                     record_optional_fence(session, writer, at, stats.fence);
                     return Ok(());
                 }
-                Err(refusal) => {
+                Err((refusal, err_fence)) => {
                     metrics.record(false);
                     writer.truncate(at);
                     answer_or_refuse(writer, Err(refusal), version, false)?;
+                    record_optional_fence(
+                        session,
+                        writer,
+                        at,
+                        merge_fence(err_fence, session.fence(mark)),
+                    );
+                    return Ok(());
                 }
             }
         }
@@ -1515,13 +1602,20 @@ async fn answer_sqlite_non_burst(
                     return Ok(());
                 }
                 Err((refusal, stats)) => {
-                    metrics.record_many(stats.ok, stats.err);
-                    if stats.ok == 0 && stats.err == 0 {
-                        metrics.record(false);
-                    }
+                    metrics.record_many(stats.ok, stats.err.saturating_add(1));
                     writer.truncate(at);
-                    answer_or_refuse(writer, Err(refusal), version, stats.committed)?;
-                    record_optional_fence(session, writer, at, stats.fence);
+                    let out_refusal = if stats.committed {
+                        Refusal::UnknownOutcome
+                    } else {
+                        refusal
+                    };
+                    answer_or_refuse(writer, Err(out_refusal), version, stats.committed)?;
+                    record_optional_fence(
+                        session,
+                        writer,
+                        at,
+                        merge_fence(stats.fence, session.fence(mark)),
+                    );
                     return Ok(());
                 }
             }
@@ -1671,17 +1765,86 @@ async fn write_vectored_local(
     Ok(())
 }
 
+struct FrameTarget<'a, 'b> {
+    engine: &'a mut SqlEngine,
+    ctx: &'a Arc<DaemonContext>,
+    protocol: Protocol,
+    agreed: &'a mut Option<u32>,
+    writer: &'a mut FrameWriter,
+    burst_charge: &'a mut BurstCharge<'b>,
+    until: Instant,
+}
+
+async fn answer_frame_batch_payload(
+    target: FrameTarget<'_, '_>,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let Some(version) = *target.agreed else {
+        target
+            .writer
+            .push_refusal(amphora_api::invalid("SQL request", "asked before Hello"))?;
+        return Ok(());
+    };
+    if version < SQL_VERSION_BATCH {
+        target
+            .writer
+            .push_refusal(crate::serve::unagreed_version(SQL_VERSION_BATCH))?;
+        return Ok(());
+    }
+    if let Some(batch_res) =
+        decode_prepared_batch(payload, None, |bytes| target.burst_charge.cover(bytes))
+    {
+        let batch_target = BatchFrameTarget {
+            engine: target.engine,
+            ctx: target.ctx,
+            protocol: target.protocol,
+            version,
+            writer: target.writer,
+            until: target.until,
+        };
+        match batch_res {
+            Ok(DecodedBatch::ReadGeneral { id, batch }) => {
+                answer_frame_batch(batch_target, id, batch, BatchKind::Read).await?;
+            }
+            Ok(DecodedBatch::Write { id, batch }) => {
+                answer_frame_batch(batch_target, id, batch, BatchKind::Write).await?;
+            }
+            Ok(DecodedBatch::ReadPoints { .. }) => {
+                batch_target.writer.push_refusal(amphora_api::invalid(
+                    "SQL request",
+                    "unexpected point batch without scratch",
+                ))?;
+            }
+            Err(err) => {
+                answer_or_refuse(batch_target.writer, Err(err.into_refusal()), version, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One request's answer, encoded into `writer` (used for pre-Hello negotiation, store engine, and
 /// failed-open SQLite sessions).
-async fn answer_frame(
-    engine: &mut SqlEngine,
-    ctx: &Arc<DaemonContext>,
-    protocol: Protocol,
-    agreed: &mut Option<u32>,
-    writer: &mut FrameWriter,
-    payload: &[u8],
-    burst_charge: &mut BurstCharge<'_>,
-) -> anyhow::Result<()> {
+async fn answer_frame(target: FrameTarget<'_, '_>, payload: &[u8]) -> anyhow::Result<()> {
+    let req_tag = match decode_request_tag(payload) {
+        Ok(tag) => tag,
+        Err(refusal) => {
+            target.writer.push_refusal(refusal)?;
+            return Ok(());
+        }
+    };
+    if matches!(req_tag, EXEC_READ_BATCH_TAG | EXEC_WRITE_BATCH_TAG) {
+        return answer_frame_batch_payload(target, payload).await;
+    }
+    let FrameTarget {
+        engine,
+        ctx,
+        protocol,
+        agreed,
+        writer,
+        burst_charge,
+        until,
+    } = target;
     let request = match postcard::from_bytes::<SqlRequest>(payload) {
         Ok(request) => request,
         Err(err) => {
@@ -1786,6 +1949,7 @@ async fn answer_frame(
                     protocol,
                     version,
                     writer,
+                    until,
                 },
                 id,
                 batch,
@@ -1801,6 +1965,7 @@ async fn answer_frame(
                     protocol,
                     version,
                     writer,
+                    until,
                 },
                 id,
                 batch,
@@ -1821,12 +1986,12 @@ async fn answer_frame(
             );
             let started = Instant::now();
             let mark = engine.mark();
-            let res = engine.answer(ctx, request).await;
+            let res = engine.answer_until(ctx, request, until).await;
             ctx.metrics
                 .query_finished(protocol, res.is_ok(), started.elapsed());
             let committed = match &*engine {
                 SqlEngine::Records(_) => is_write && res.is_ok(),
-                SqlEngine::Sqlite(_) => engine.mark() > mark,
+                SqlEngine::Sqlite(_) => engine.committed_since(mark),
             };
             answer_or_refuse(writer, res, version, committed)?;
         }
@@ -1840,6 +2005,7 @@ struct BatchFrameTarget<'a> {
     protocol: Protocol,
     version: u32,
     writer: &'a mut FrameWriter,
+    until: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1930,14 +2096,18 @@ async fn answer_frame_batch(
         }
         Err((refusal, ok, err, committed)) => {
             target.writer.truncate(at);
-            let reported_err = if ok == 0 && err == 0 { 1 } else { err };
             target.ctx.metrics.queries_finished(
                 target.protocol,
                 ok,
-                reported_err,
+                err.saturating_add(1),
                 started.elapsed(),
             );
-            answer_or_refuse(target.writer, Err(refusal), target.version, committed)?;
+            let out_refusal = if committed {
+                Refusal::UnknownOutcome
+            } else {
+                refusal
+            };
+            answer_or_refuse(target.writer, Err(out_refusal), target.version, committed)?;
         }
     }
     Ok(())
@@ -1962,30 +2132,46 @@ async fn encode_frame_batch(
             BatchKind::Read => SqlRequest::ExecRead { id, params },
         };
         let item_mark = target.engine.mark();
-        let res = target.engine.answer(target.ctx, req).await;
+        let res = if Instant::now() >= target.until {
+            Err(Refusal::Timeout)
+        } else {
+            target
+                .engine
+                .answer_until(target.ctx, req, target.until)
+                .await
+        };
         if kind == BatchKind::Write {
+            let uncertain = matches!(res, Err(Refusal::Timeout | Refusal::UnknownOutcome));
             match &*target.engine {
-                SqlEngine::Records(_) if res.is_ok() => committed = true,
-                SqlEngine::Sqlite(_) if target.engine.mark() > item_mark => committed = true,
+                SqlEngine::Records(_) if res.is_ok() || uncertain => committed = true,
+                SqlEngine::Sqlite(_) if target.engine.committed_since(item_mark) || uncertain => {
+                    committed = true;
+                }
                 _ => {}
             }
         }
         let encoded = match res {
             Ok(mut tables) => {
-                ok = ok.saturating_add(1);
-                match tables.pop() {
+                let pushed = match tables.pop() {
                     Some(table) => frame.push_table(&table),
                     None => frame.push_empty_table(0, 0),
+                };
+                if pushed.is_ok() {
+                    ok = ok.saturating_add(1);
                 }
+                pushed
             }
             Err(refusal) => {
-                err = err.saturating_add(1);
                 let adapted = if target.version >= SQL_VERSION_SERIALIZATION {
                     refusal
                 } else {
                     refusal.without_serialization()
                 };
-                frame.push_refusal(&adapted)
+                let pushed = frame.push_refusal(&adapted);
+                if pushed.is_ok() {
+                    err = err.saturating_add(1);
+                }
+                pushed
             }
         };
         if let Err(refusal) = encoded {
@@ -2164,10 +2350,9 @@ mod tests {
         let budget = crate::memory::Budget::new(Box::new(CountingReadings {
             reads: Arc::clone(&reads),
         }));
-        let lease = budget.lease(crate::memory::Use::Queues);
         {
-            let mut charge = super::BurstCharge::new(&lease);
-            // First cover grows the lease; all 63 subsequent <= high-water frames read 0 times.
+            let mut charge = super::BurstCharge::new(&budget);
+            // First cover grows the charge; all 63 subsequent <= high-water frames read 0 times.
             charge.cover(256).unwrap();
             let after_first = reads.load(Ordering::SeqCst);
             assert_eq!(after_first, 1, "first burst cover must read budget once");
@@ -2186,8 +2371,6 @@ mod tests {
             0,
             "BurstCharge drop must refund Use::Queues to exact 0"
         );
-        drop(lease);
-        assert_eq!(budget.held(crate::memory::Use::Queues), 0);
 
         let metrics = Arc::new(crate::metrics_http::DaemonMetrics::default());
         metrics.queries_finished(

@@ -7,7 +7,7 @@ use amphora_engine::storage::versioned::switch::DurableFence;
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 
-use crate::memory::{Budget, Lease, Use};
+use crate::memory::{Budget, Use};
 use crate::serve::{SqlAnswer, Table, batch_item_decoded_bytes};
 
 /// The `Q` wire's frame: a little-endian `u32` length, then that many postcard bytes.
@@ -77,11 +77,6 @@ impl FrameReader {
             held: Held::new(&budget),
             max,
         }
-    }
-
-    /// Releases any idle lease spare credit back to the shared budget before parking (`AC-MB.1.2`).
-    pub(crate) fn release_idle(&self) {
-        self.held.release_spare();
     }
 
     /// The next whole frame buffered, taken from the buffer.
@@ -159,7 +154,6 @@ impl FrameReader {
                 self.buf = Vec::new();
                 self.held.cover(0)?;
             }
-            self.held.release_spare();
         }
         let needed = self.wanted.max(held.saturating_add(1));
         let target = match self.grow(needed.max(self.burst)) {
@@ -243,41 +237,43 @@ struct Fence {
     answers: usize,
 }
 
-/// A buffer's bytes charged through a per-connection `Use::Sessions` [`Lease`], amortizing
-/// `Readings::read()` across growths and returning spare credit on idle/shrink or drop
-/// (`AC-MB.1.2`).
+/// A buffer's bytes charged directly to `Use::Sessions` via lock-free [`Budget::hold`] /
+/// [`Budget::give`], releasing shrunk capacity immediately with zero spare hoarding and zero
+/// blocking reclaim sweeps on async shard threads (`AC-MB.1.2`).
 struct Held {
-    lease: Lease,
+    budget: Arc<Budget>,
     bytes: u64,
 }
 
 impl Held {
     fn new(budget: &Arc<Budget>) -> Self {
         Self {
-            lease: budget.lease(Use::Sessions),
+            budget: Arc::clone(budget),
             bytes: 0,
         }
     }
 
-    /// Charges exactly `bytes`: more taken from the lease (reading the platform budget only when
-    /// spare credit runs out), or excess returned to lease spare credit. Past the budget's room,
-    /// its refusal, the charge left where it was.
+    /// Charges exactly `bytes`: takes only the net increase via [`Budget::hold`] (never reclaiming
+    /// sibling `Use::Caches` idle credits), or gives back any shrink immediately via
+    /// [`Budget::give`]. Past the budget's room, its refusal, the charge left where it was.
     fn cover(&mut self, bytes: usize) -> Result<(), Refusal> {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         match bytes.checked_sub(self.bytes) {
             Some(0) => return Ok(()),
-            Some(more) => self.lease.hold(more)?,
-            None => self.lease.give(self.bytes.saturating_sub(bytes)),
+            Some(more) => self.budget.hold(Use::Sessions, more)?,
+            None => self
+                .budget
+                .give(Use::Sessions, self.bytes.saturating_sub(bytes)),
         }
         self.bytes = bytes;
         Ok(())
     }
+}
 
-    /// Returns idle spare credit to the shared budget without acquiring the registry lock when no
-    /// spare credit is held.
-    fn release_spare(&self) {
-        if self.lease.held() > self.lease.out() {
-            self.lease.release();
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.give(Use::Sessions, self.bytes);
         }
     }
 }
@@ -350,7 +346,6 @@ impl AmacScratch {
                     self.keys = Vec::new();
                     self.frame_starts = Vec::new();
                     let _ = self.held.cover(0);
-                    self.held.release_spare();
                 }
                 return Err(refusal);
             }
@@ -386,7 +381,6 @@ impl AmacScratch {
                 if self.keys.is_empty() {
                     self.keys = Vec::new();
                     let _ = self.held.cover(self.allocated_bytes());
-                    self.held.release_spare();
                 }
                 return Err(refusal);
             }
@@ -396,7 +390,7 @@ impl AmacScratch {
     }
 
     /// Settles `Peaks` hysteresis at the end of a drained burst, shrinking spike allocations and
-    /// releasing any idle lease spare credit (`AC-MB.1.2`).
+    /// releasing shrunk bytes immediately (`AC-MB.1.2`).
     pub(crate) fn settle_idle(&mut self) {
         self.clear();
         let saw = std::mem::take(&mut self.burst_peak);
@@ -409,7 +403,6 @@ impl AmacScratch {
             self.frame_starts = Vec::new();
             let _ = self.held.cover(0);
         }
-        self.held.release_spare();
     }
 
     pub(crate) fn keys(&self) -> &[i64] {
@@ -425,12 +418,13 @@ impl AmacScratch {
     }
 }
 
-/// `SqlRequest` prepared variant indices in postcard wire order
+/// `SqlRequest` variant indices in postcard wire order
 /// (`crate::serve::SqlRequest` variants are append-only).
-const EXEC_READ_TAG: u8 = 4;
-const EXEC_WRITE_TAG: u8 = 5;
-const EXEC_READ_BATCH_TAG: u8 = 8;
-const EXEC_WRITE_BATCH_TAG: u8 = 9;
+pub(crate) const READ_TAG: u64 = 2;
+const EXEC_READ_TAG: u64 = 4;
+const EXEC_WRITE_TAG: u64 = 5;
+pub(crate) const EXEC_READ_BATCH_TAG: u64 = 8;
+pub(crate) const EXEC_WRITE_BATCH_TAG: u64 = 9;
 
 /// A prepared-statement request decoded directly into a caller-reused parameter buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,8 +464,10 @@ impl BatchDecodeError {
     }
 }
 
-/// Reads an unsigned LEB128 varint (postcard format) from `bytes`, advancing the slice.
-fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
+/// Reads a canonical unsigned LEB128 varint (postcard format) from `bytes`, advancing the slice.
+/// Rejects truncated, overflowing, and non-canonical overlong encodings (trailing zero group such
+/// as `[0x88, 0x00]`).
+fn read_canonical_varint(bytes: &mut &[u8]) -> Option<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
     for _ in 0..10 {
@@ -483,11 +479,22 @@ fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
         }
         out |= low.checked_shl(shift)?;
         if byte & 0x80 == 0 {
+            if shift > 0 && low == 0 {
+                return None;
+            }
             return Some(out);
         }
         shift = shift.checked_add(7)?;
     }
     None
+}
+
+/// Decodes the leading `SqlRequest` enum discriminant as a canonical LEB128 varint, refusing
+/// empty frames or non-canonical/overlong encodings before any payload deserialization.
+pub(crate) fn decode_request_tag(payload: &[u8]) -> Result<u64, Refusal> {
+    let mut rest = payload;
+    read_canonical_varint(&mut rest)
+        .ok_or_else(|| amphora_api::invalid("SQL request", "invalid request variant tag"))
 }
 
 fn unzigzag(n: u64) -> i64 {
@@ -497,23 +504,23 @@ fn unzigzag(n: u64) -> i64 {
 }
 
 /// Zero-allocation fast decoder for `SqlRequest::ExecRead { id, params: vec![Value::Integer(k)] }`.
-/// Returns `None` for any other variant, parameter count != 1, non-integer parameter, or malformed
-/// trailing bytes so callers fall through cleanly to full decoding.
+/// Returns `None` for any other variant, parameter count != 1, non-integer parameter, non-canonical
+/// varint, or malformed trailing bytes so callers fall through cleanly to full decoding.
 pub(crate) fn decode_single_i64_exec_read(payload: &[u8]) -> Option<(u32, i64)> {
-    let (&tag, mut rest) = payload.split_first()?;
-    if tag != EXEC_READ_TAG {
+    let mut rest = payload;
+    if read_canonical_varint(&mut rest)? != EXEC_READ_TAG {
         return None;
     }
-    let id = u32::try_from(read_varint(&mut rest)?).ok()?;
-    let param_count = read_varint(&mut rest)?;
+    let id = u32::try_from(read_canonical_varint(&mut rest)?).ok()?;
+    let param_count = read_canonical_varint(&mut rest)?;
     if param_count != 1 {
         return None;
     }
-    let val_tag = read_varint(&mut rest)?;
+    let val_tag = read_canonical_varint(&mut rest)?;
     if val_tag != INTEGER {
         return None;
     }
-    let key = unzigzag(read_varint(&mut rest)?);
+    let key = unzigzag(read_canonical_varint(&mut rest)?);
     if !rest.is_empty() {
         return None;
     }
@@ -524,19 +531,19 @@ pub(crate) fn decode_single_i64_exec_read(payload: &[u8]) -> Option<(u32, i64)> 
 /// with no trailing bytes (pure read-only scan, zero allocation).
 fn all_single_i64_batch_items(mut rest: &[u8], count: usize) -> bool {
     for _ in 0..count {
-        let Some(param_count) = read_varint(&mut rest) else {
+        let Some(param_count) = read_canonical_varint(&mut rest) else {
             return false;
         };
         if param_count != 1 {
             return false;
         }
-        let Some(val_tag) = read_varint(&mut rest) else {
+        let Some(val_tag) = read_canonical_varint(&mut rest) else {
             return false;
         };
         if val_tag != INTEGER {
             return false;
         }
-        if read_varint(&mut rest).is_none() {
+        if read_canonical_varint(&mut rest).is_none() {
             return false;
         }
     }
@@ -624,27 +631,37 @@ where
 }
 
 /// Decodes `SqlRequest::ExecReadBatch` or `SqlRequest::ExecWriteBatch` validating item count
-/// (`<= TX_MAX`), total decoded bytes (`<= REQUEST_MAX`), and live `MemoryBudget` room via
-/// `cover_bytes` BEFORE allocating per-item storage (zero `Vec::with_capacity` DoS on hostile
-/// varint counts, zero leaked bytes on refusal). Returns `None` for other variants.
+/// (`<= TX_MAX`), total decoded bytes (`<= REQUEST_MAX`), trailing bytes, and live `MemoryBudget`
+/// room via `cover_bytes` BEFORE allocating per-item storage (zero `Vec::with_capacity` DoS on
+/// hostile varint counts, zero leaked bytes on refusal). Returns `None` for other canonical
+/// variants.
 pub(crate) fn decode_prepared_batch(
     payload: &[u8],
-    amac: &mut AmacScratch,
+    amac: Option<&mut AmacScratch>,
     mut cover_bytes: impl FnMut(u64) -> Result<(), Refusal>,
 ) -> Option<Result<DecodedBatch, BatchDecodeError>> {
-    let (&tag, mut rest) = payload.split_first()?;
+    let mut rest = payload;
+    let tag = match read_canonical_varint(&mut rest) {
+        Some(tag) => tag,
+        None => {
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "invalid request variant tag",
+            ))));
+        }
+    };
     let is_read = match tag {
         EXEC_READ_BATCH_TAG => true,
         EXEC_WRITE_BATCH_TAG => false,
         _ => return None,
     };
-    let Some(id) = read_varint(&mut rest).and_then(|v| u32::try_from(v).ok()) else {
+    let Some(id) = read_canonical_varint(&mut rest).and_then(|v| u32::try_from(v).ok()) else {
         return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
             "SQL request",
             "invalid prepared batch id",
         ))));
     };
-    let Some(count_u64) = read_varint(&mut rest) else {
+    let Some(count_u64) = read_canonical_varint(&mut rest) else {
         return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
             "SQL request",
             "invalid batch item count",
@@ -662,13 +679,17 @@ pub(crate) fn decode_prepared_batch(
             "batch item count exceeds bound",
         ))));
     }
-    if is_read && count > 0 && all_single_i64_batch_items(rest, count) {
+    if is_read
+        && count > 0
+        && let Some(amac) = amac
+        && all_single_i64_batch_items(rest, count)
+    {
         amac.clear();
         let mut scan = rest;
         for _ in 0..count {
-            let _ = read_varint(&mut scan);
-            let _ = read_varint(&mut scan);
-            let Some(raw) = read_varint(&mut scan) else {
+            let _ = read_canonical_varint(&mut scan);
+            let _ = read_canonical_varint(&mut scan);
+            let Some(raw) = read_canonical_varint(&mut scan) else {
                 amac.clear();
                 return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
                     "SQL request",
@@ -745,6 +766,23 @@ pub(crate) fn decode_prepared_batch(
             }
         }
     }
+    match de.finalize() {
+        Ok([]) => {}
+        Ok(_) => {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "trailing bytes in batch request",
+            ))));
+        }
+        Err(err) => {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                &err.to_string(),
+            ))));
+        }
+    }
     Some(Ok(if is_read {
         DecodedBatch::ReadGeneral { id, batch }
     } else {
@@ -796,7 +834,14 @@ pub(crate) fn decode_prepared_exec(
     payload: &[u8],
     params: &mut Vec<amphora_api::Value>,
 ) -> Option<Result<PreparedExec, postcard::Error>> {
-    let (&tag, rest) = payload.split_first()?;
+    let mut rest = payload;
+    let tag = match read_canonical_varint(&mut rest) {
+        Some(tag) => tag,
+        None => {
+            *params = Vec::new();
+            return Some(Err(postcard::Error::DeserializeBadEncoding));
+        }
+    };
     let is_read = match tag {
         EXEC_READ_TAG => true,
         EXEC_WRITE_TAG => false,
@@ -807,6 +852,10 @@ pub(crate) fn decode_prepared_exec(
     let parsed = (|| -> Result<u32, postcard::Error> {
         let id = u32::deserialize(&mut de)?;
         BoundedParamsInto(params).deserialize(&mut de)?;
+        let rem = de.finalize()?;
+        if !rem.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
         Ok(id)
     })();
     match parsed {
@@ -1003,11 +1052,6 @@ impl FrameWriter {
             held: Held::new(&budget),
             full: false,
         }
-    }
-
-    /// Releases any idle lease spare credit back to the shared budget before parking (`AC-MB.1.2`).
-    pub(crate) fn release_idle(&self) {
-        self.held.release_spare();
     }
 
     /// Marks this writer full so the connection flushes buffered replies before running more work.
@@ -2077,6 +2121,11 @@ mod tests {
             allocated < 1 << 20,
             "{allocated} still held after the spike"
         );
+        assert!(
+            budget.held(Use::Sessions) < 1 << 20,
+            "held {} still charged to Use::Sessions after the spike",
+            budget.held(Use::Sessions)
+        );
     }
 
     /// A `Tables` answer of one blob of `n` bytes.
@@ -2436,11 +2485,32 @@ mod tests {
         }
 
         // TX_MAX + 1 elements rejected and scratch capacity dropped to 0.
-        let mut over = vec![EXEC_READ_TAG, 0];
+        let mut over = vec![u8::try_from(EXEC_READ_TAG).unwrap(), 0];
         varint(&mut over, u64::try_from(amphora_api::TX_MAX + 1).unwrap());
         over.extend(std::iter::repeat_n(0u8, amphora_api::TX_MAX + 1));
         assert!(decode_prepared_exec(&over, &mut scratch).unwrap().is_err());
         assert_eq!(scratch.capacity(), 0);
+
+        // Trailing garbage bytes and overlong varint tags must be rejected.
+        let mut with_trailing = postcard::to_allocvec(&SqlRequest::ExecRead {
+            id: 3,
+            params: vec![Value::Integer(7)],
+        })
+        .unwrap();
+        with_trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert!(
+            decode_prepared_exec(&with_trailing, &mut scratch)
+                .unwrap()
+                .is_err(),
+            "trailing bytes must be refused in decode_prepared_exec"
+        );
+        let overlong_exec = [0x84u8, 0x00, 0x00, 0x00];
+        assert!(
+            decode_prepared_exec(&overlong_exec, &mut scratch)
+                .unwrap()
+                .is_err(),
+            "overlong varint tag must be refused in decode_prepared_exec"
+        );
     }
 
     /// W2C (`T-T1.3.1`): `FrameWriter::push_empty_table` matches postcard's encoding of a single
@@ -2558,18 +2628,22 @@ mod tests {
         }));
         {
             let mut writer = FrameWriter::new(Arc::clone(&budget));
-            for i in 0..64i64 {
-                writer.push_empty_table(1, i).unwrap();
+            // Two bursts settle `Peaks` hysteresis (`min(this, last)`); steady-state bursts reuse
+            // settled capacity with 0 `Readings::read()` calls and zero spare hoarding.
+            for _ in 0..2 {
+                for i in 0..64i64 {
+                    writer.push_empty_table(1, i).unwrap();
+                }
+                writer.answered_batch(0, None, 64);
+                let sent = writer.bytes().len();
+                writer.sent(sent);
             }
-            writer.answered_batch(0, None, 64);
             let first_reads = reads.load(Ordering::SeqCst);
             assert!(
                 first_reads >= 1,
                 "non-vacuity: initial growth must read budget at least once"
             );
-            let sent = writer.bytes().len();
-            writer.sent(sent);
-            // Warm burst reuse: capacity stays covered by the lease -> 0 extra Readings::read().
+            // Warm burst reuse: capacity stays covered -> 0 extra Readings::read().
             reads.store(0, Ordering::SeqCst);
             for i in 0..64i64 {
                 writer.push_empty_table(1, i).unwrap();
@@ -2582,7 +2656,6 @@ mod tests {
             );
             let sent = writer.bytes().len();
             writer.sent(sent);
-            writer.release_idle();
         }
         assert_eq!(
             budget.held(Use::Sessions),
@@ -2651,24 +2724,65 @@ mod tests {
 
         // Hostile huge varint counts (u64::MAX and TX_MAX + 1) must refuse before any allocation.
         let mut scratch = AmacScratch::new(&budget);
-        let mut huge = vec![EXEC_READ_BATCH_TAG, 0];
+        let mut huge = vec![u8::try_from(EXEC_READ_BATCH_TAG).unwrap(), 0];
         varint(&mut huge, u64::MAX);
         assert!(
-            decode_prepared_batch(&huge, &mut scratch, |_| Ok(()))
+            decode_prepared_batch(&huge, Some(&mut scratch), |_| Ok(()))
                 .unwrap()
                 .is_err()
         );
         assert_eq!(scratch.len(), 0);
-        let mut over_tx = vec![EXEC_WRITE_BATCH_TAG, 0];
+        let mut over_tx = vec![u8::try_from(EXEC_WRITE_BATCH_TAG).unwrap(), 0];
         varint(
             &mut over_tx,
             u64::try_from(amphora_api::TX_MAX + 1).unwrap(),
         );
         assert!(
-            decode_prepared_batch(&over_tx, &mut scratch, |_| Ok(()))
+            decode_prepared_batch(&over_tx, Some(&mut scratch), |_| Ok(()))
                 .unwrap()
                 .is_err()
         );
+
+        // Overlong varint tags ([0x88, 0x00] / [0x89, 0x00]) and trailing garbage bytes must
+        // refuse Invalid immediately.
+        for overlong in [[0x88u8, 0x00, 0x00, 0x00], [0x89u8, 0x00, 0x00, 0x00]] {
+            assert!(
+                decode_request_tag(&overlong).is_err(),
+                "overlong tag {overlong:?} must be refused"
+            );
+            assert!(
+                matches!(
+                    decode_prepared_batch(&overlong, Some(&mut scratch), |_| Ok(())),
+                    Some(Err(BatchDecodeError::Invalid(_)))
+                ),
+                "overlong tag {overlong:?} must return Invalid in decode_prepared_batch"
+            );
+        }
+        for req in [
+            crate::serve::SqlRequest::ExecWriteBatch {
+                id: 0,
+                batch: vec![vec![Value::Integer(1)]],
+            },
+            crate::serve::SqlRequest::ExecReadBatch {
+                id: 0,
+                batch: vec![vec![Value::Integer(1)]],
+            },
+            crate::serve::SqlRequest::ExecReadBatch {
+                id: 0,
+                batch: vec![],
+            },
+        ] {
+            let mut trailing = postcard::to_allocvec(&req).unwrap();
+            trailing.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+            assert!(
+                matches!(
+                    decode_prepared_batch(&trailing, Some(&mut scratch), |_| Ok(())),
+                    Some(Err(BatchDecodeError::Invalid(_)))
+                ),
+                "trailing bytes must be refused Invalid for {req:?}"
+            );
+        }
+
         scratch.settle_idle();
         drop(scratch);
         drop(writer);

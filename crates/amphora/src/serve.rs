@@ -1317,15 +1317,17 @@ impl PreparedSql {
     }
 }
 
-/// A request of a version newer than its connection agreed.
-pub(crate) fn unagreed(request: &SqlRequest) -> Refusal {
+/// A request of `version` newer than its connection agreed.
+pub(crate) fn unagreed_version(version: u32) -> Refusal {
     amphora_api::invalid(
         "SQL request",
-        &format!(
-            "asked of version {}, newer than the connection agreed",
-            request.version()
-        ),
+        &format!("asked of version {version}, newer than the connection agreed"),
     )
+}
+
+/// A request of a version newer than its connection agreed.
+pub(crate) fn unagreed(request: &SqlRequest) -> Refusal {
+    unagreed_version(request.version())
 }
 
 /// The refusal the wire sends for a SQL layer error.
@@ -2015,6 +2017,9 @@ impl Shared {
                             }
                         }
                         Err(refusal) => {
+                            if matches!(refusal, Refusal::Timeout | Refusal::UnknownOutcome) {
+                                committed_any = true;
+                            }
                             Err(if agreed.is_some_and(|v| v >= SQL_VERSION_SERIALIZATION) {
                                 refusal
                             } else {
@@ -2580,20 +2585,40 @@ pub struct SqlClient {
     broken: bool,
     /// How long an answer's frame may wait for room in this process's memory budget.
     deadline: Duration,
+    /// Protocol version agreed during the `Hello` handshake.
+    agreed: u32,
 }
 
 impl SqlClient {
     /// A SQL client of the member at `addr`, its link proving `keys`, the versions agreed.
     pub fn connect(addr: &str, keys: &Keys, deadline: Duration) -> anyhow::Result<Self> {
+        Self::connect_version(addr, keys, deadline, SQL_VERSION)
+    }
+
+    /// Connects like [`Self::connect`], advertising at most `max_version` in `Hello`.
+    pub fn connect_version(
+        addr: &str,
+        keys: &Keys,
+        deadline: Duration,
+        max_version: u32,
+    ) -> anyhow::Result<Self> {
         let (r, socket) = open(addr, keys, deadline, SQL)?;
         let mut client = Self {
             r,
             socket,
             broken: false,
             deadline,
+            agreed: 0,
         };
-        client.ask(&hello())?.into_agreed()?;
+        let agreed = client.ask(&hello_version(max_version))?.into_agreed()?;
+        client.agreed = agreed;
         Ok(client)
+    }
+
+    /// The SQL wire protocol version agreed with the server during `Hello`.
+    #[must_use]
+    pub fn agreed_version(&self) -> u32 {
+        self.agreed
     }
 
     /// `statements` run in order as one transaction on the member's group's writer: each one's
@@ -2732,11 +2757,11 @@ fn answers(
         .collect()
 }
 
-/// The greeting a client opens a `Q` connection with: every version this side speaks.
-pub(crate) fn hello() -> SqlRequest {
+/// The greeting a client opens a `Q` connection with, advertising up to `newest`.
+fn hello_version(newest: u32) -> SqlRequest {
     SqlRequest::Hello {
         oldest: SQL_VERSION_MIN,
-        newest: SQL_VERSION,
+        newest,
     }
 }
 

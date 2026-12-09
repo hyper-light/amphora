@@ -288,9 +288,10 @@ pub(crate) enum PointBatchOutcome {
     /// Key `emitted` hit a typed refusal (e.g. `Use::Sessions` budget on an empty writer, row
     /// decoded size past `RESULT_MAX`, or statement timeout); `0..emitted` are complete frames.
     Refused { emitted: usize, refusal: Refusal },
-    /// Statement or snapshot was not eligible (e.g. schema changed, active escrow, non-`Param(1)`);
-    /// 0 bytes were written to `writer`.
-    Fallback,
+    /// Statement or snapshot was not eligible (e.g. schema changed, active escrow, non-`Param(1)`),
+    /// or a mid-wave engine error occurred after `emitted` complete frames were encoded;
+    /// `0..emitted` are complete frames in `writer`, `emitted..` must fall back individually.
+    Fallback { emitted: usize },
 }
 
 /// Per-batch outcome counters and exact coalesced durability fence for `ExecReadBatch` /
@@ -544,7 +545,7 @@ impl ReadBurst<'_> {
             });
         }
         if !prepared.statement.is_point_select_batch_eligible() {
-            return Ok(PointBatchOutcome::Fallback);
+            return Ok(PointBatchOutcome::Fallback { emitted: 0 });
         }
         let cookie = self.guard.schema_cookie_at_pin();
         if let Err(refusal) = Statements::refresh_prepared_columns(prepared, cookie) {
@@ -662,6 +663,30 @@ impl ReadBurst<'_> {
                         return Err(LimboError::Interrupt);
                     }
                 }
+                if col_idx.saturating_add(1) == col_count
+                    && let Some(done) = open.take()
+                {
+                    let done_at = done.at;
+                    match writer.finish_open_point_frame(done, true) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                stop = Some(Stop::WriterFull);
+                                return Err(LimboError::Interrupt);
+                            }
+                        }
+                        Ok(false) => {
+                            stop = Some(Stop::TooLargeFrame);
+                            return Err(LimboError::Interrupt);
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            stop = Some(classify(err, done_at, writer));
+                            return Err(LimboError::Interrupt);
+                        }
+                    }
+                }
                 Ok(())
             },
         );
@@ -740,7 +765,7 @@ impl ReadBurst<'_> {
             }
             Ok(None) => {
                 writer.truncate(committed_pos);
-                Ok(PointBatchOutcome::Fallback)
+                Ok(PointBatchOutcome::Fallback { emitted: 0 })
             }
             Err(err) => {
                 writer.truncate(committed_pos);
@@ -762,10 +787,7 @@ impl ReadBurst<'_> {
                         Ok(PointBatchOutcome::Refused { emitted, refusal })
                     }
                     None if matches!(err, LimboError::SerializationFailure) => Err(err),
-                    None => Ok(PointBatchOutcome::Refused {
-                        emitted,
-                        refusal: Ran::Engine(err).refusal(0),
-                    }),
+                    None => Ok(PointBatchOutcome::Fallback { emitted }),
                 }
             }
         }
@@ -931,6 +953,14 @@ impl Session {
     #[inline]
     pub(crate) fn mark(&self) -> DurableFence {
         self.conn.last_versioned_commit_fence()
+    }
+
+    /// Whether this session committed on the active generation after `mark` was captured
+    /// (`after.ts > 0` guards against snapshot generation swaps resetting `ts` to `0`).
+    #[inline]
+    pub(crate) fn committed_since(&self, mark: DurableFence) -> bool {
+        let after = self.mark();
+        after.ts > 0 && after > mark
     }
 
     /// Exact lock-free generation-bound durability fence for a request whose `mark` was captured
@@ -1293,39 +1323,39 @@ impl Session {
         params: &mut Vec<Value>,
         until: Instant,
     ) -> Result<WriteReply, Refusal> {
-        let wave_left = self.begin_write_wave(id, until).await?;
-        let res = self
-            .exec_write_wave_item(id, params, until, wave_left)
-            .await;
+        self.begin_write_wave(id, until).await?;
+        let res = self.exec_write_wave_item(id, params, until).await;
         self.finish_write_wave();
         res
     }
 
-    /// Validates prepared statement `id`, clears any stray open transaction, and captures the
-    /// wave's deadline budget once for a homogeneous `ExecWrite` / `ExecWriteBatch` wave.
+    /// Validates prepared statement `id`, clears any stray open transaction, and checks the
+    /// deadline before starting a homogeneous `ExecWrite` / `ExecWriteBatch` wave.
     pub(crate) async fn begin_write_wave(
         &mut self,
         id: u32,
         until: Instant,
-    ) -> Result<Duration, Refusal> {
+    ) -> Result<(), Refusal> {
         self.roll_back().await?;
         let _ = self
             .statements
             .prepared_mut(id)
             .map_err(|ran| ran.refusal(0))?;
-        left(until).map_err(|ran| ran.refusal(0))
+        let _ = left(until).map_err(|ran| ran.refusal(0))?;
+        Ok(())
     }
 
     /// Executes one autocommit write for prepared statement `id` inside an active homogeneous
-    /// wave, keeping `prepared.statement` hot, retrying transient conflicts until `until`, and
-    /// isolating SQL errors without disturbing prior or subsequent writes.
+    /// wave, recomputing remaining deadline per item, keeping `prepared.statement` hot, retrying
+    /// transient conflicts until `until`, and isolating SQL errors without disturbing prior or
+    /// subsequent writes.
     pub(crate) async fn exec_write_wave_item(
         &mut self,
         id: u32,
         params: &mut Vec<Value>,
         until: Instant,
-        wave_left: Duration,
     ) -> Result<WriteReply, Refusal> {
+        let item_left = left(until).map_err(|ran| ran.refusal(0))?;
         if !self.conn.get_auto_commit() {
             self.roll_back().await?;
         }
@@ -1354,7 +1384,7 @@ impl Session {
                 conn,
                 &mut prepared.statement,
                 &mut prepared.needs_reset,
-                wave_left,
+                item_left,
                 &mut rows,
             )
             .await
@@ -1410,40 +1440,49 @@ impl Session {
         keys: &[i64],
         writer: &mut FrameWriter,
         until: Instant,
-    ) -> Result<Option<(usize, Option<DurableFence>)>, Refusal> {
+    ) -> Result<Option<(usize, Option<DurableFence>)>, (Refusal, Option<DurableFence>)> {
         {
             let prepared = self
                 .statements
                 .prepared_mut(id)
-                .map_err(|ran| ran.refusal(0))?;
+                .map_err(|ran| (ran.refusal(0), None))?;
             if !prepared.reads {
-                return Err(amphora_api::invalid(
-                    "SQL read",
-                    "a read runs no statement that writes",
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    None,
                 ));
             }
             if !prepared.statement.is_point_select_batch_eligible() {
                 return Ok(None);
             }
         }
-        self.roll_back().await?;
-        let wave_left = left(until).map_err(|ran| ran.refusal(0))?;
+        self.roll_back().await.map_err(|r| (r, None))?;
+        let wave_left = left(until).map_err(|ran| (ran.refusal(0), None))?;
         let start = writer.len();
-        let Some(burst) = self.try_begin_read_burst(wave_left)? else {
+        let Some(burst) = self
+            .try_begin_read_burst(wave_left)
+            .map_err(|r| (r, None))?
+        else {
             return Ok(None);
         };
         let streamed = {
-            let prepared = burst
-                .statements
-                .prepared_mut(id)
-                .map_err(|ran| ran.refusal(0))?;
+            let prepared = match burst.statements.prepared_mut(id) {
+                Ok(p) => p,
+                Err(ran) => {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((ran.refusal(0), fence));
+                }
+            };
             let cookie = burst.guard.schema_cookie_at_pin();
-            Statements::refresh_prepared_columns(prepared, cookie)?;
+            if let Err(r) = Statements::refresh_prepared_columns(prepared, cookie) {
+                let fence = burst.finish().ok().flatten();
+                return Err((r, fence));
+            }
             if prepared.needs_reset {
-                prepared
-                    .statement
-                    .reset()
-                    .map_err(|e| Ran::Engine(e).refusal(0))?;
+                if let Err(e) = prepared.statement.reset() {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((Ran::Engine(e).refusal(0), fence));
+                }
                 prepared.needs_reset = false;
             }
             if burst.timeout < Duration::from_millis(1) {
@@ -1454,7 +1493,13 @@ impl Session {
             let encoded_columns = prepared.columns.encoded.as_slice();
             let col_count = prepared.columns.names.len();
             let col_decoded_bytes = prepared.columns.decoded_bytes;
-            let mut batch_frame = writer.begin_batch(keys.len())?;
+            let mut batch_frame = match writer.begin_batch(keys.len()) {
+                Ok(f) => f,
+                Err(r) => {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((r, fence));
+                }
+            };
             let mut emitted = 0usize;
             let mut open: Option<OpenBatchPoint> = None;
             let mut write_refusal: Option<Refusal> = None;
@@ -1501,6 +1546,15 @@ impl Session {
                     {
                         write_refusal = Some(refusal);
                         return Err(LimboError::Interrupt);
+                    }
+                    if col_idx.saturating_add(1) == col_count
+                        && let Some(done) = open.take()
+                    {
+                        if let Err(refusal) = batch_frame.finish_point_item(done) {
+                            write_refusal = Some(refusal);
+                            return Err(LimboError::Interrupt);
+                        }
+                        emitted = emitted.saturating_add(1);
                     }
                     Ok(())
                 },
@@ -1561,7 +1615,7 @@ impl Session {
                 }
                 Err(err) => {
                     writer.truncate(start);
-                    Err(Ran::Engine(err).refusal(0))
+                    Err((Ran::Engine(err).refusal(0), None))
                 }
             },
             Ok(false) => {
@@ -1570,9 +1624,9 @@ impl Session {
                 Ok(None)
             }
             Err(refusal) => {
-                let _ = burst.finish();
+                let fence = burst.finish().ok().flatten();
                 writer.truncate(start);
-                Err(refusal)
+                Err((refusal, fence))
             }
         }
     }
@@ -1586,30 +1640,35 @@ impl Session {
         writer: &mut FrameWriter,
         until: Instant,
         version: u32,
-    ) -> Result<BatchStats, Refusal> {
+    ) -> Result<BatchStats, (Refusal, Option<DurableFence>)> {
         {
             let prepared = self
                 .statements
                 .prepared_mut(id)
-                .map_err(|ran| ran.refusal(0))?;
+                .map_err(|ran| (ran.refusal(0), None))?;
             if !prepared.reads {
-                return Err(amphora_api::invalid(
-                    "SQL read",
-                    "a read runs no statement that writes",
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    None,
                 ));
             }
         }
-        self.roll_back().await?;
-        let mut frame = writer.begin_batch(keys.len())?;
+        self.roll_back().await.map_err(|r| (r, None))?;
+        let mut frame = writer.begin_batch(keys.len()).map_err(|r| (r, None))?;
         let mut stats = BatchStats::default();
         let mut scratch = Vec::with_capacity(1);
         for &key in keys {
             let item_mark = self.mark();
             scratch.clear();
             scratch.push(Value::Integer(key));
-            match self.read_one_prepared_drain(id, &mut scratch, until).await {
+            let item_res = self.read_one_prepared_drain(id, &mut scratch, until).await;
+            stats.fence = max_fence(stats.fence, self.fence(item_mark));
+            match item_res {
                 Ok(table) => {
-                    frame.push_table(&table)?;
+                    if let Err(refusal) = frame.push_table(&table) {
+                        drop(frame);
+                        return Err((refusal, stats.fence));
+                    }
                     stats.ok = stats.ok.saturating_add(1);
                 }
                 Err(refusal) => {
@@ -1618,13 +1677,17 @@ impl Session {
                     } else {
                         refusal.without_serialization()
                     };
-                    frame.push_refusal(&adapted)?;
+                    if let Err(refusal) = frame.push_refusal(&adapted) {
+                        drop(frame);
+                        return Err((refusal, stats.fence));
+                    }
                     stats.err = stats.err.saturating_add(1);
                 }
             }
-            stats.fence = max_fence(stats.fence, self.fence(item_mark));
         }
-        frame.finish()?;
+        if let Err(refusal) = frame.finish() {
+            return Err((refusal, stats.fence));
+        }
         Ok(stats)
     }
 
@@ -1637,27 +1700,32 @@ impl Session {
         writer: &mut FrameWriter,
         until: Instant,
         version: u32,
-    ) -> Result<BatchStats, Refusal> {
+    ) -> Result<BatchStats, (Refusal, Option<DurableFence>)> {
         {
             let prepared = self
                 .statements
                 .prepared_mut(id)
-                .map_err(|ran| ran.refusal(0))?;
+                .map_err(|ran| (ran.refusal(0), None))?;
             if !prepared.reads {
-                return Err(amphora_api::invalid(
-                    "SQL read",
-                    "a read runs no statement that writes",
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    None,
                 ));
             }
         }
-        self.roll_back().await?;
-        let mut frame = writer.begin_batch(batch.len())?;
+        self.roll_back().await.map_err(|r| (r, None))?;
+        let mut frame = writer.begin_batch(batch.len()).map_err(|r| (r, None))?;
         let mut stats = BatchStats::default();
         for params in batch.iter_mut() {
             let item_mark = self.mark();
-            match self.read_one_prepared_drain(id, params, until).await {
+            let item_res = self.read_one_prepared_drain(id, params, until).await;
+            stats.fence = max_fence(stats.fence, self.fence(item_mark));
+            match item_res {
                 Ok(table) => {
-                    frame.push_table(&table)?;
+                    if let Err(refusal) = frame.push_table(&table) {
+                        drop(frame);
+                        return Err((refusal, stats.fence));
+                    }
                     stats.ok = stats.ok.saturating_add(1);
                 }
                 Err(refusal) => {
@@ -1666,13 +1734,17 @@ impl Session {
                     } else {
                         refusal.without_serialization()
                     };
-                    frame.push_refusal(&adapted)?;
+                    if let Err(refusal) = frame.push_refusal(&adapted) {
+                        drop(frame);
+                        return Err((refusal, stats.fence));
+                    }
                     stats.err = stats.err.saturating_add(1);
                 }
             }
-            stats.fence = max_fence(stats.fence, self.fence(item_mark));
         }
-        frame.finish()?;
+        if let Err(refusal) = frame.finish() {
+            return Err((refusal, stats.fence));
+        }
         Ok(stats)
     }
 
@@ -1686,8 +1758,7 @@ impl Session {
         until: Instant,
         version: u32,
     ) -> Result<BatchStats, (Refusal, BatchStats)> {
-        let wave_left = self
-            .begin_write_wave(id, until)
+        self.begin_write_wave(id, until)
             .await
             .map_err(|r| (r, BatchStats::default()))?;
         let mut frame = writer
@@ -1696,10 +1767,10 @@ impl Session {
         let mut stats = BatchStats::default();
         for params in batch.iter_mut() {
             let item_mark = self.mark();
-            let item_res = self
-                .exec_write_wave_item(id, params, until, wave_left)
-                .await;
-            if self.mark() > item_mark {
+            let item_res = self.exec_write_wave_item(id, params, until).await;
+            if self.committed_since(item_mark)
+                || matches!(item_res, Err(Refusal::Timeout | Refusal::UnknownOutcome))
+            {
                 stats.committed = true;
             }
             stats.fence = max_fence(stats.fence, self.fence(item_mark));
@@ -1708,24 +1779,33 @@ impl Session {
                     affected,
                     last_insert_rowid,
                 }) => {
-                    stats.ok = stats.ok.saturating_add(1);
-                    frame.push_empty_table(affected, last_insert_rowid)
+                    let pushed = frame.push_empty_table(affected, last_insert_rowid);
+                    if pushed.is_ok() {
+                        stats.ok = stats.ok.saturating_add(1);
+                    }
+                    pushed
                 }
                 Ok(WriteReply::Tables(mut tables)) => {
-                    stats.ok = stats.ok.saturating_add(1);
-                    match tables.pop() {
+                    let pushed = match tables.pop() {
                         Some(table) => frame.push_table(&table),
                         None => frame.push_empty_table(0, 0),
+                    };
+                    if pushed.is_ok() {
+                        stats.ok = stats.ok.saturating_add(1);
                     }
+                    pushed
                 }
                 Err(refusal) => {
-                    stats.err = stats.err.saturating_add(1);
                     let adapted = if version >= SQL_VERSION_SERIALIZATION {
                         refusal
                     } else {
                         refusal.without_serialization()
                     };
-                    frame.push_refusal(&adapted)
+                    let pushed = frame.push_refusal(&adapted);
+                    if pushed.is_ok() {
+                        stats.err = stats.err.saturating_add(1);
+                    }
+                    pushed
                 }
             };
             if let Err(err) = encoded {
@@ -2423,6 +2503,7 @@ fn bind_drain(
     let count = params.len();
     if *bound_params > count {
         statement.clear_bindings();
+        *bound_params = 0;
     }
     for (at, value) in params.drain(..).enumerate() {
         let index = at
@@ -2432,8 +2513,8 @@ fn bind_drain(
         statement
             .bind_at(index, native_owned(value))
             .map_err(Ran::Engine)?;
+        *bound_params = (*bound_params).max(at.saturating_add(1));
     }
-    *bound_params = count;
     Ok(())
 }
 
@@ -2445,6 +2526,7 @@ fn bind_ref(
     let count = params.len();
     if *bound_params > count {
         statement.clear_bindings();
+        *bound_params = 0;
     }
     for (at, value) in params.iter().enumerate() {
         let index = at
@@ -2459,8 +2541,8 @@ fn bind_ref(
             Value::Blob(bytes) => amphora_engine::Value::from_blob(bytes.clone()),
         };
         statement.bind_at(index, native).map_err(Ran::Engine)?;
+        *bound_params = (*bound_params).max(at.saturating_add(1));
     }
-    *bound_params = count;
     Ok(())
 }
 
@@ -3643,6 +3725,24 @@ mod tests {
         let (sel_id, _) = session.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
         let got = read_encoded(&mut session, &budget, sel_id, 1);
         assert_eq!(got.rows, [[Value::Text("gen2".into())]]);
+        // Across a generation swap with zero gen-2 commits, `mark() == (2, 0) > high_fence` yet
+        // `committed_since(high_fence)` must be `false` (`after.ts > 0` guard).
+        let swapped_mark = session.mark();
+        assert_eq!(swapped_mark.gen_id, 2);
+        assert_eq!(swapped_mark.ts, 0);
+        assert!(swapped_mark > high_fence);
+        assert!(
+            !session.committed_since(high_fence),
+            "generation swap with ts == 0 must not report committed_since == true"
+        );
+        // Once `session` actually commits on gen-2 (`ts > 0`), `committed_since` turns `true`.
+        let (ins_id, _) = session.prepare("INSERT INTO kv VALUES (?1, ?2)").unwrap();
+        let mut ins_params = vec![Value::Integer(99), Value::Text("gen2-write".into())];
+        let _ = block_on(session.write_exec_owned(ins_id, &mut ins_params, far())).unwrap();
+        assert!(
+            session.committed_since(high_fence),
+            "actual gen-2 commit with ts > 0 must report committed_since == true"
+        );
 
         // 2. `settled()` across lower-clock generation swap:
         //    (a) Pre-commit engine error on gen-2 (no commit on gen-2 -> after.ts == 0) preserves

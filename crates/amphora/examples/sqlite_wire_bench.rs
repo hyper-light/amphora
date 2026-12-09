@@ -136,10 +136,6 @@ impl Workload {
         matches!(self, Self::SelectBatch | Self::SimpleUpdateBatch)
     }
 
-    pub fn protocol(self) -> &'static str {
-        if self.is_batch() { "v5" } else { "v4" }
-    }
-
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         match text {
             "select_only" => Ok(Self::SelectOnly),
@@ -747,18 +743,30 @@ impl Server {
     }
 
     pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
+        self.connect_version(transport, 5)
+    }
+
+    pub fn connect_version(
+        &self,
+        transport: Transport,
+        max_version: u32,
+    ) -> anyhow::Result<Client> {
         match transport {
-            Transport::Tcp => {
-                SqlClient::connect(&self.native.to_string(), &self.keys, self.deadline)
-                    .map(|c| Client::Tcp(Box::new(c)))
-            }
+            Transport::Tcp => SqlClient::connect_version(
+                &self.native.to_string(),
+                &self.keys,
+                self.deadline,
+                max_version,
+            )
+            .map(|c| Client::Tcp(Box::new(c))),
             Transport::Uds => {
                 let local = self.local.as_ref().ok_or_else(|| {
                     anyhow!(
                         "the server was started with --local off; local UDS transport is disabled"
                     )
                 })?;
-                LocalOwnerClient::connect(local, self.deadline).map(|c| Client::Uds(Box::new(c)))
+                LocalOwnerClient::connect_version(local, self.deadline, max_version)
+                    .map(|c| Client::Uds(Box::new(c)))
             }
         }
     }
@@ -816,11 +824,19 @@ impl Client {
         }
     }
 
-    /// The connection's protocol 4 requests: prepared statements and pipelines.
+    /// The connection's protocol requests: prepared statements, pipelines, and batches.
     pub fn pipe(&mut self) -> &mut dyn SqlPipe {
         match self {
             Self::Tcp(c) => c.as_mut(),
             Self::Uds(c) => c.as_mut(),
+        }
+    }
+
+    /// The SQL wire protocol version agreed during `Hello`.
+    pub fn agreed_version(&self) -> u32 {
+        match self {
+            Self::Tcp(c) => c.agreed_version(),
+            Self::Uds(c) => c.agreed_version(),
         }
     }
 }
@@ -1212,6 +1228,8 @@ pub struct RunSpec {
 pub struct RunResult {
     pub engine: SqliteEngine,
     pub spec: RunSpec,
+    /// SQL wire protocol version actually negotiated on the wire during `Hello`.
+    pub protocol_version: u32,
     pub ops: u64,
     pub errors: u64,
     pub first_error: Option<String>,
@@ -1235,6 +1253,7 @@ impl RunResult {
 }
 
 struct ClientOutcome {
+    protocol_version: u32,
     ops: u64,
     errors: u64,
     first_error: Option<String>,
@@ -1247,6 +1266,7 @@ struct ClientOutcome {
 impl ClientOutcome {
     fn new() -> Self {
         Self {
+            protocol_version: 0,
             ops: 0,
             errors: 0,
             first_error: None,
@@ -1684,6 +1704,16 @@ pub fn gated<T: Send>(
     clients: usize,
     work: impl Fn(usize, Client) -> T + Sync,
 ) -> anyhow::Result<(Instant, Vec<T>)> {
+    gated_version(server, transport, clients, 5, work)
+}
+
+fn gated_version<T: Send>(
+    server: &Server,
+    transport: Transport,
+    clients: usize,
+    max_version: u32,
+    work: impl Fn(usize, Client) -> T + Sync,
+) -> anyhow::Result<(Instant, Vec<T>)> {
     ensure!(clients >= 1, "a run needs at least one client");
     let gate = RwLock::new(false);
     let (connected_tx, connected_rx) = mpsc::channel::<anyhow::Result<()>>();
@@ -1696,7 +1726,7 @@ pub fn gated<T: Send>(
         let mut refused: Option<anyhow::Error> = None;
         for i in 0..clients {
             let (gate, connected) = (&gate, connected_tx.clone());
-            let body = move || match server.connect(transport) {
+            let body = move || match server.connect_version(transport, max_version) {
                 Ok(client) => {
                     let _ = connected.send(Ok(()));
                     drop(connected);
@@ -1757,13 +1787,33 @@ pub fn gated<T: Send>(
 
 /// Runs `spec` against `server`, every client released together once all have connected.
 pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
-    let outcomes = gated(server, spec.transport, spec.clients, |i, client| {
-        client_loop(client, spec, i)
-    })?;
+    run_one_with_protocol(server, spec, 5)
+}
+
+/// Runs `spec` against `server`, negotiating at most `max_version` during `Hello`.
+pub fn run_one_with_protocol(
+    server: &Server,
+    spec: RunSpec,
+    max_version: u32,
+) -> anyhow::Result<RunResult> {
+    let outcomes = gated_version(
+        server,
+        spec.transport,
+        spec.clients,
+        max_version,
+        |i, client| {
+            let agreed = client.agreed_version();
+            let mut outcome = client_loop(client, spec, i);
+            outcome.protocol_version = agreed;
+            outcome
+        },
+    )?;
     let (began, outcomes) = outcomes;
+    let protocol_version = outcomes.first().map_or(max_version, |o| o.protocol_version);
     let mut result = RunResult {
         engine: server.engine(),
         spec,
+        protocol_version,
         ops: 0,
         errors: 0,
         first_error: None,
@@ -1815,6 +1865,10 @@ fn list<T>(text: &str, parse: impl Fn(&str) -> anyhow::Result<T>) -> anyhow::Res
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
+    parse_args_with_protocol(args).map(|(config, _)| config)
+}
+
+pub fn parse_args_with_protocol(args: &[String]) -> anyhow::Result<(Config, u32)> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -1855,11 +1909,11 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .copied()
             .unwrap_or(SqliteEngine::Versioned.name()),
     )?;
-    let protocol = flags.get("--protocol").copied().unwrap_or("v5");
-    ensure!(
-        matches!(protocol, "v4" | "v5"),
-        "--protocol {protocol}: expected v4 or v5"
-    );
+    let max_version = match flags.get("--protocol").copied().unwrap_or("v5") {
+        "v4" => 4u32,
+        "v5" => 5u32,
+        other => bail!("--protocol {other}: expected v4 or v5"),
+    };
     let pipeline: usize = flags
         .get("--pipeline")
         .copied()
@@ -1889,7 +1943,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             Ok(n)
         },
     )?;
-    Ok(Config {
+    let config = Config {
         amphora_bin: PathBuf::from(required("--amphora-bin")?),
         data: PathBuf::from(required("--data")?),
         engine,
@@ -1915,7 +1969,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
                     .unwrap_or("select_only,simple_update,tpcb"),
                 Workload::parse,
             )?;
-            if protocol == "v4" && workloads.iter().any(|w| w.is_batch()) {
+            if max_version < 5 && workloads.iter().any(|w| w.is_batch()) {
                 bail!(
                     "--protocol v4 does not support batch workloads (select_batch, \
                      simple_update_batch); use --protocol v5"
@@ -1930,7 +1984,8 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .unwrap_or("1")
             .parse()
             .context("--seed")?,
-    })
+    };
+    Ok((config, max_version))
 }
 
 /// The ledger checked against the database while the server ran, and again after it was killed
@@ -1980,14 +2035,14 @@ pub fn json_string(text: &str) -> String {
 pub fn run_json(r: &RunResult) -> String {
     let us = |ns: u64| ns as f64 / 1_000.0;
     format!(
-        "{{\"bench\":\"sqlite_wire\",\"engine\":\"{}\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"{}\",\
+        "{{\"bench\":\"sqlite_wire\",\"engine\":\"{}\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v{}\",\
          \"pipeline\":{},\"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
          \"per_second\":{:.1},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\
          \"max_us\":{:.1},\"acked_writes\":{},\"read_sum\":{},\"server_rss_bytes\":{}}}",
         r.engine.name(),
         r.spec.workload.name(),
         r.spec.transport.name(),
-        r.spec.workload.protocol(),
+        r.protocol_version,
         r.spec.pipeline,
         r.spec.clients,
         r.spec.scale.branches,
@@ -2071,6 +2126,15 @@ pub fn markdown(report: &Report) -> String {
 /// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
 /// to `jsonl` as it ends.
 pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
+    run_with_protocol(config, 5, jsonl)
+}
+
+/// Like [`run`], negotiating at most `max_version` during `Hello` on every client connection.
+pub fn run_with_protocol(
+    config: &Config,
+    max_version: u32,
+    jsonl: &mut impl Write,
+) -> anyhow::Result<Report> {
     let admin_transport = config
         .transports
         .first()
@@ -2085,7 +2149,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
     for &transport in &config.transports {
         for &workload in &config.workloads {
             for &clients in &config.clients {
-                let result = run_one(
+                let result = run_one_with_protocol(
                     &server,
                     RunSpec {
                         workload,
@@ -2096,6 +2160,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
                         scale: config.scale,
                         seed: SplitMix64::seed_of(config.seed, runs.len()),
                     },
+                    max_version,
                 )?;
                 ledger.merge(&result.ledger)?;
                 writeln!(jsonl, "{}", run_json(&result))?;
@@ -2129,8 +2194,10 @@ pub fn main() -> ExitCode {
         .collect();
     let outcome = args
         .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| parse_args(&args))
-        .and_then(|config| run(&config, &mut std::io::stdout().lock()));
+        .and_then(|args| parse_args_with_protocol(&args))
+        .and_then(|(config, max_version)| {
+            run_with_protocol(&config, max_version, &mut std::io::stdout().lock())
+        });
     let mut stderr = std::io::stderr().lock();
     match outcome {
         Ok(report) => {

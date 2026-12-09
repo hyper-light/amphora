@@ -3837,10 +3837,10 @@ fn exec_read_batch_and_exec_write_batch_roundtrip_bounds_schema_sigkill_and_comp
         assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
 
         // Tight MemoryBudget refusal on oversized ExecWriteBatch (> 16 KiB headroom) leaves 0
-        // leaked Use::Queues bytes and keeps the connection healthy.
-        let huge_batch: Vec<Vec<Value>> = (0..256)
-            .map(|_| vec![Value::Text("A".repeat(256)), Value::Integer(1)])
-            .collect();
+        // leaked Use::Queues bytes and keeps the connection healthy: 64 x 32 Value::Null is
+        // ~2.1 KiB on the wire (< 16 KiB so FrameReader admits it) and ~65.5 KiB decoded (> 16 KiB
+        // so decode_prepared_batch refuses TooLarge on Use::Queues without closing the connection).
+        let huge_batch: Vec<Vec<Value>> = (0..64).map(|_| vec![Value::Null; 32]).collect();
         limit.store(held_total(&budget) + (16 << 10), Ordering::SeqCst);
         let refused_batch = pipe
             .ask(&SqlRequest::ExecWriteBatch {
@@ -4025,4 +4025,505 @@ fn exec_read_batch_and_exec_write_batch_roundtrip_bounds_schema_sigkill_and_comp
         let i = i64::try_from(idx).unwrap() + 1;
         assert_eq!(item.unwrap().rows, [[Value::Integer(i * 17)]]);
     }
+}
+
+/// W4-B3 regression (V1 #1/#4 + V2 #1, `T-T1.3.1`, `CLAUDE.md §3`/`§10`): when an
+/// `ExecWriteBatch` commits one or more items and a later item overflows `RESULT_MAX`, BOTH
+/// `SqlEngine::Sqlite` and `SqlEngine::Records` MUST answer `Refusal::UnknownOutcome` (never
+/// `Refusal::TooLarge`, which contracts full rollback) and increment `outcome="error"` in
+/// `DaemonMetrics`.
+#[test]
+fn exec_write_batch_partial_commit_refusal_returns_unknown_outcome_and_records_metrics_error() {
+    use std::io::Read as _;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    use amphora::serve::SqlPipe as _;
+
+    let scrape_native_errors = |addr: SocketAddr| -> u64 {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        s.read_to_string(&mut body).unwrap();
+        body.lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    "amphora_daemon_queries_total{protocol=\"native\",outcome=\"error\"} ",
+                )
+                .map(|v| v.trim().parse::<u64>().unwrap())
+            })
+            .unwrap_or(0)
+    };
+
+    let check_case = |label: &str, addr: SocketAddr, metrics_addr: SocketAddr| {
+        let mut conn = amphora::serve::SqlClient::connect(
+            &addr.to_string(),
+            &amphora::serve::Keys::plain(SECRET.to_vec()),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        conn.write(vec![st(
+            "CREATE TABLE pb (id INTEGER PRIMARY KEY, payload BLOB NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+        let (ins, _) = conn
+            .prepare(
+                "INSERT INTO pb (id, payload) VALUES (?1, zeroblob(4194304)) RETURNING payload",
+            )
+            .unwrap();
+        let err_before = scrape_native_errors(metrics_addr);
+        let items: Vec<Vec<Value>> = (1..=9i64).map(|i| vec![Value::Integer(i)]).collect();
+        let ans = conn
+            .ask(&SqlRequest::ExecWriteBatch {
+                id: ins,
+                batch: items,
+            })
+            .unwrap();
+        let err_after = scrape_native_errors(metrics_addr);
+        let committed_rows = conn
+            .read(st("SELECT COUNT(*) FROM pb", vec![]))
+            .unwrap()
+            .rows;
+        assert!(
+            matches!(committed_rows.as_slice(), [row] if matches!(row.as_slice(), [Value::Integer(n)] if *n > 0)),
+            "{label}: expected committed prefix rows, got {committed_rows:?}"
+        );
+        assert!(
+            matches!(ans, SqlAnswer::Refused(Refusal::UnknownOutcome)),
+            "{label}: partially committed ExecWriteBatch must refuse UnknownOutcome, got {ans:?}"
+        );
+        assert!(
+            err_after > err_before,
+            "{label}: refused ExecWriteBatch must increment native error metric (before={err_before}, after={err_after})"
+        );
+    };
+
+    let dir_v = tempfile::tempdir().unwrap();
+    let daemon_v = Daemon::start_versioned(ServerSpec {
+        metrics_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        ..spec(dir_v.path())
+    })
+    .unwrap();
+    check_case(
+        "versioned",
+        daemon_v.native_addr().unwrap(),
+        daemon_v.metrics_addr().unwrap(),
+    );
+    daemon_v.shutdown().unwrap();
+
+    let dir_r = tempfile::tempdir().unwrap();
+    let daemon_r = Daemon::start(ServerSpec {
+        metrics_listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        ..spec(dir_r.path())
+    })
+    .unwrap();
+    check_case(
+        "records",
+        daemon_r.native_addr().unwrap(),
+        daemon_r.metrics_addr().unwrap(),
+    );
+    daemon_r.shutdown().unwrap();
+}
+
+/// W4-B3 regression (V1 #2, `T-T1.3.1`): an `ExecReadBatch` refusal triggered by observing an
+/// undurable commit must fence behind `durable_published() >= deferred_fence.ts` before leaving
+/// the socket.
+#[test]
+fn exec_read_batch_refusal_fences_undurable_commit_before_reply() {
+    use amphora::serve::SqlPipe as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE fb (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, v BLOB NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    drop(setup);
+
+    let blob_len: usize = 1 << 20;
+    let count = (amphora_api::RESULT_MAX / blob_len) + 3;
+    let raw_writer = daemon.sqlite().connect().unwrap();
+    let storage = raw_writer.versioned_storage().unwrap();
+    raw_writer.set_versioned_deferred_sync(true);
+    raw_writer
+        .execute(format!(
+            "INSERT INTO fb (id, tag, v) VALUES (1, 'u', zeroblob({blob_len}))"
+        ))
+        .unwrap();
+    let deferred_fence = raw_writer.last_versioned_commit_fence();
+    assert!(deferred_fence.ts > storage.durable_published());
+
+    let mut client = tcp(&daemon);
+    let (sel, _) = client
+        .prepare("SELECT v FROM fb WHERE id = ?1 AND tag = ?2")
+        .unwrap();
+    let batch: Vec<Vec<Value>> = (0..count)
+        .map(|_| vec![Value::Integer(1), Value::Text("u".to_owned())])
+        .collect();
+    let ans = client
+        .ask(&SqlRequest::ExecReadBatch { id: sel, batch })
+        .unwrap();
+    let durable_after = storage.durable_published();
+    assert!(
+        matches!(ans, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "expected Refusal::TooLarge from observing undurable rows, got {ans:?}"
+    );
+    assert!(
+        durable_after >= deferred_fence.ts,
+        "ExecReadBatch refusal left socket before durability (durable={durable_after} < fence={})",
+        deferred_fence.ts
+    );
+}
+
+/// W4-B3 regression (V2 #2, `AC-MB.1.2`): shrinking `FrameWriter` after a ~1.1 MiB reply with
+/// additional frames already buffered (`!drained`) must release shrunk bytes immediately so
+/// subsequent `Prepare` calls (`SessionCharge::cover` -> `Budget::hold`) are never starved.
+#[cfg(unix)]
+#[test]
+fn frame_writer_spike_shrink_across_pipelined_turn_never_starves_prepare() {
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let budget = amphora::memory::Budget::new(Box::new(Limit(Arc::clone(&limit))));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+
+    {
+        let mut setup = tcp(&daemon);
+        let mut seed = vec![st(
+            "CREATE TABLE spk (id INTEGER PRIMARY KEY, v BLOB NOT NULL)",
+            vec![],
+        )];
+        for id in 1..=17i64 {
+            seed.push(st(
+                "INSERT INTO spk (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Blob(vec![7u8; 64 << 10])],
+            ));
+        }
+        setup.write(seed).unwrap();
+    }
+    let zero_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while budget.held(amphora::memory::Use::Sessions) != 0 {
+        assert!(std::time::Instant::now() < zero_deadline);
+        std::thread::yield_now();
+    }
+
+    let mut s = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let send_one = |s: &mut std::os::unix::net::UnixStream, req: &SqlRequest| {
+        let b = postcard::to_allocvec(req).unwrap();
+        s.write_all(&u32::try_from(b.len()).unwrap().to_le_bytes())
+            .unwrap();
+        s.write_all(&b).unwrap();
+    };
+    let read_one = |s: &mut std::os::unix::net::UnixStream| -> SqlAnswer {
+        let mut lb = [0u8; 4];
+        s.read_exact(&mut lb).unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(lb) as usize];
+        s.read_exact(&mut body).unwrap();
+        postcard::from_bytes(&body).unwrap()
+    };
+
+    s.write_all(b"Q").unwrap();
+    send_one(
+        &mut s,
+        &SqlRequest::Hello {
+            oldest: 1,
+            newest: 5,
+        },
+    );
+    assert!(matches!(read_one(&mut s), SqlAnswer::Agreed(5)));
+    send_one(
+        &mut s,
+        &SqlRequest::Prepare {
+            sql: "SELECT v FROM spk ORDER BY id".into(),
+        },
+    );
+    let sel = match read_one(&mut s) {
+        SqlAnswer::Prepared { id, .. } => id,
+        other => panic!("prepare sel: {other:?}"),
+    };
+    for _ in 0..3 {
+        let mut burst = Vec::new();
+        for _ in 0..256 {
+            let b = postcard::to_allocvec(&SqlRequest::ClosePrepared { id: 9999 }).unwrap();
+            burst.extend_from_slice(&u32::try_from(b.len()).unwrap().to_le_bytes());
+            burst.extend_from_slice(&b);
+        }
+        s.write_all(&burst).unwrap();
+        for _ in 0..256 {
+            let _ = read_one(&mut s);
+        }
+    }
+
+    const PREPARES: usize = 64;
+    let baseline = held_total(&budget);
+    limit.store(baseline + (1_250 << 10), Ordering::SeqCst);
+
+    let mut pipe_bytes = Vec::new();
+    let req1 = postcard::to_allocvec(&SqlRequest::ExecRead {
+        id: sel,
+        params: vec![],
+    })
+    .unwrap();
+    pipe_bytes.extend_from_slice(&u32::try_from(req1.len()).unwrap().to_le_bytes());
+    pipe_bytes.extend_from_slice(&req1);
+    for i in 1..=PREPARES {
+        let req = postcard::to_allocvec(&SqlRequest::Prepare {
+            sql: format!("SELECT {i}"),
+        })
+        .unwrap();
+        pipe_bytes.extend_from_slice(&u32::try_from(req.len()).unwrap().to_le_bytes());
+        pipe_bytes.extend_from_slice(&req);
+    }
+    s.write_all(&pipe_bytes).unwrap();
+
+    let a1 = read_one(&mut s);
+    assert!(
+        matches!(&a1, SqlAnswer::Tables(ts) if ts.len() == 1 && ts[0].rows.len() == 17),
+        "spike reply failed: {a1:?}"
+    );
+    for i in 0..PREPARES {
+        let ans = read_one(&mut s);
+        assert!(
+            matches!(ans, SqlAnswer::Prepared { .. }),
+            "Prepare {i} after spike shrink was starved: {ans:?}"
+        );
+    }
+    limit.store(1 << 40, Ordering::SeqCst);
+}
+
+/// W4-B3 regression (V2 #3 + #4, `CLAUDE.md §2`/`§3`): overlong LEB128 varint tags
+/// (`[0x88, 0x00]` / `[0x89, 0x00]`) on v5, v5 batch tags on v4, and trailing garbage bytes on
+/// `ExecWriteBatch` / `ExecReadBatch` / `ExecRead` all refuse `Refusal::Invalid` cleanly without
+/// executing or committing writes.
+#[cfg(unix)]
+#[test]
+fn batch_wire_rejects_overlong_varint_v4_and_trailing_garbage_bytes() {
+    use std::io::Read as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+    let sock = daemon.local_path().unwrap().to_path_buf();
+
+    let send_raw = |s: &mut std::os::unix::net::UnixStream, payload: &[u8]| {
+        s.write_all(&u32::try_from(payload.len()).unwrap().to_le_bytes())
+            .unwrap();
+        s.write_all(payload).unwrap();
+    };
+    let read_one = |s: &mut std::os::unix::net::UnixStream| -> SqlAnswer {
+        let mut lb = [0u8; 4];
+        s.read_exact(&mut lb).unwrap();
+        let mut body = vec![0u8; u32::from_le_bytes(lb) as usize];
+        s.read_exact(&mut body).unwrap();
+        postcard::from_bytes(&body).unwrap()
+    };
+
+    let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(b"Q").unwrap();
+    let hello = postcard::to_allocvec(&SqlRequest::Hello {
+        oldest: 1,
+        newest: 5,
+    })
+    .unwrap();
+    send_raw(&mut s, &hello);
+    assert!(matches!(read_one(&mut s), SqlAnswer::Agreed(5)));
+
+    let create = postcard::to_allocvec(&SqlRequest::Write(vec![st(
+        "CREATE TABLE tb (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        vec![],
+    )]))
+    .unwrap();
+    send_raw(&mut s, &create);
+    assert!(matches!(read_one(&mut s), SqlAnswer::Tables(_)));
+
+    let prep_ins = postcard::to_allocvec(&SqlRequest::Prepare {
+        sql: "INSERT INTO tb (id, v) VALUES (?1, ?2)".into(),
+    })
+    .unwrap();
+    send_raw(&mut s, &prep_ins);
+    let ins = match read_one(&mut s) {
+        SqlAnswer::Prepared { id, .. } => id,
+        other => panic!("prepare ins: {other:?}"),
+    };
+    let prep_sel = postcard::to_allocvec(&SqlRequest::Prepare {
+        sql: "SELECT v FROM tb WHERE id = ?1".into(),
+    })
+    .unwrap();
+    send_raw(&mut s, &prep_sel);
+    let sel = match read_one(&mut s) {
+        SqlAnswer::Prepared { id, .. } => id,
+        other => panic!("prepare sel: {other:?}"),
+    };
+
+    // Overlong varint tags [0x88, 0x00] and [0x89, 0x00] must refuse Invalid.
+    for tag in [[0x88u8, 0x00], [0x89u8, 0x00]] {
+        let mut payload = tag.to_vec();
+        payload.extend_from_slice(&[0u8, 0u8]);
+        send_raw(&mut s, &payload);
+        let ans = read_one(&mut s);
+        assert!(
+            matches!(ans, SqlAnswer::Refused(Refusal::Invalid { .. })),
+            "overlong tag {tag:?} must refuse Invalid, got {ans:?}"
+        );
+    }
+
+    // Trailing garbage bytes on ExecWriteBatch, ExecReadBatch (single-i64 & empty), and ExecRead.
+    let garbage = [0xdeu8, 0xad, 0xbe, 0xef];
+    for req in [
+        SqlRequest::ExecWriteBatch {
+            id: ins,
+            batch: vec![vec![Value::Integer(1), Value::Integer(100)]],
+        },
+        SqlRequest::ExecReadBatch {
+            id: sel,
+            batch: vec![vec![Value::Integer(1)]],
+        },
+        SqlRequest::ExecReadBatch {
+            id: sel,
+            batch: vec![],
+        },
+        SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(1)],
+        },
+    ] {
+        let mut bytes = postcard::to_allocvec(&req).unwrap();
+        bytes.extend_from_slice(&garbage);
+        send_raw(&mut s, &bytes);
+        let ans = read_one(&mut s);
+        assert!(
+            matches!(ans, SqlAnswer::Refused(Refusal::Invalid { .. })),
+            "trailing bytes on {req:?} must refuse Invalid, got {ans:?}"
+        );
+    }
+
+    // Verify the refused ExecWriteBatch committed 0 rows.
+    let count_req =
+        postcard::to_allocvec(&SqlRequest::Read(st("SELECT COUNT(*) FROM tb", vec![]))).unwrap();
+    send_raw(&mut s, &count_req);
+    assert_eq!(table_of(read_one(&mut s)).rows, [[Value::Integer(0)]]);
+}
+
+/// W4-B3 regression (V1 #3 + V2 P3, `CLAUDE.md §2`): homogeneous `ExecWrite` waves and
+/// `ExecWriteBatch` recompute remaining request deadline per item instead of reusing a stale
+/// wave-start duration across every item.
+#[test]
+fn exec_write_wave_and_exec_write_batch_enforce_shared_request_deadline() {
+    use amphora::serve::SqlPipe as _;
+
+    const DEADLINE: Duration = Duration::from_millis(120);
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(ServerSpec {
+        deadline: DEADLINE,
+        ..spec(dir.path())
+    })
+    .unwrap();
+    let mut client = tcp(&daemon);
+    client
+        .write(vec![st(
+            "CREATE TABLE dl (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let (ins, _) = client
+        .prepare(
+            "INSERT INTO dl (id, n) SELECT ?1, count(*) FROM (\
+             WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?2) \
+             SELECT x FROM c)",
+        )
+        .unwrap();
+
+    // Calibrate K with two consecutive in-range timings so 1 write reliably takes ~45..80 ms
+    // (< 120 ms deadline) without being fooled by a single scheduling blip.
+    let mut k: i64 = 10_000;
+    let mut next_id: i64 = 1;
+    let mut stable_hits = 0u8;
+    loop {
+        let t0 = std::time::Instant::now();
+        let res = client
+            .ask(&SqlRequest::ExecWrite {
+                id: ins,
+                params: vec![Value::Integer(next_id), Value::Integer(k)],
+            })
+            .unwrap();
+        let dt = t0.elapsed();
+        next_id += 1;
+        match res {
+            SqlAnswer::Tables(_)
+                if dt >= Duration::from_millis(45) && dt <= Duration::from_millis(85) =>
+            {
+                stable_hits += 1;
+                if stable_hits >= 2 {
+                    break;
+                }
+            }
+            SqlAnswer::Tables(_) if dt < Duration::from_millis(45) => {
+                stable_hits = 0;
+                k = k.saturating_mul(2);
+            }
+            SqlAnswer::Tables(_) => {
+                stable_hits = 0;
+                k = (k * 2) / 3;
+            }
+            _ => {
+                stable_hits = 0;
+                k /= 2;
+                assert!(k >= 100, "calibration failed");
+            }
+        }
+    }
+
+    // Warm FrameReader's burst buffer so the 8-item homogeneous ExecWrite pipeline arrives in one
+    // socket read and executes inside a single write wave sharing one `batch_until`.
+    for round in 0..3i64 {
+        let warm: Vec<SqlRequest> = (0..16i64)
+            .map(|i| SqlRequest::ExecWrite {
+                id: ins,
+                params: vec![Value::Integer(500 + round * 16 + i), Value::Integer(1)],
+            })
+            .collect();
+        let _ = client.pipeline(&warm).unwrap();
+    }
+
+    let wave_reqs: Vec<SqlRequest> = (0..8i64)
+        .map(|i| SqlRequest::ExecWrite {
+            id: ins,
+            params: vec![Value::Integer(1000 + i), Value::Integer(k)],
+        })
+        .collect();
+    let wave_ans = client.pipeline(&wave_reqs).unwrap();
+    let wave_timeouts = wave_ans
+        .iter()
+        .filter(|a| matches!(a, SqlAnswer::Refused(Refusal::Timeout)))
+        .count();
+    assert!(
+        wave_timeouts >= 1,
+        "homogeneous ExecWrite wave must enforce shared deadline with Timeout refusals, got {wave_ans:?}"
+    );
+
+    let batch_items: Vec<Vec<Value>> = (0..8i64)
+        .map(|i| vec![Value::Integer(2000 + i), Value::Integer(k)])
+        .collect();
+    let batch_ans = client.exec_write_batch(ins, batch_items).unwrap();
+    let batch_timeouts = batch_ans
+        .iter()
+        .filter(|r| matches!(r, Err(Refusal::Timeout)))
+        .count();
+    assert!(
+        batch_timeouts >= 1,
+        "ExecWriteBatch must enforce shared deadline with Timeout refusals, got {batch_ans:?}"
+    );
 }

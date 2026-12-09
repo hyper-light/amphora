@@ -1665,6 +1665,17 @@ impl SqlEngine {
         }
     }
 
+    /// Whether a SQLite session committed on the active generation after `mark` was captured.
+    pub(crate) fn committed_since(
+        &self,
+        mark: amphora_engine::storage::versioned::switch::DurableFence,
+    ) -> bool {
+        match self {
+            Self::Sqlite(Ok(session)) => session.committed_since(mark),
+            Self::Records(_) | Self::Sqlite(Err(_)) => false,
+        }
+    }
+
     /// The commit fence a request's answer waits on before it may be sent. The store answers a
     /// write once it is durable, so none of its answers waits.
     pub(crate) fn fence(
@@ -1765,11 +1776,26 @@ impl SqlEngine {
         ctx: &Arc<DaemonContext>,
         request: SqlRequest,
     ) -> Result<Vec<Table>, Refusal> {
+        let until = Instant::now()
+            .checked_add(ctx.deadline)
+            .unwrap_or_else(Instant::now);
+        self.answer_until(ctx, request, until).await
+    }
+
+    /// Like [`Self::answer`], bounded by an explicit shared deadline `until` (for batch execution).
+    pub(crate) async fn answer_until(
+        &mut self,
+        ctx: &Arc<DaemonContext>,
+        request: SqlRequest,
+        until: Instant,
+    ) -> Result<Vec<Table>, Refusal> {
         match self {
             Self::Records(prepared) => match prepared.resolve(request)? {
-                SqlRequest::Write(statements) => execute_native_async(ctx, true, statements).await,
+                SqlRequest::Write(statements) => {
+                    execute_native_async(ctx, true, statements, until).await
+                }
                 SqlRequest::Read(statement) => {
-                    execute_native_async(ctx, false, vec![statement]).await
+                    execute_native_async(ctx, false, vec![statement], until).await
                 }
                 _ => Err(amphora_api::invalid(
                     "SQL request",
@@ -1779,9 +1805,6 @@ impl SqlEngine {
             Self::Sqlite(Err(refusal)) => Err(refusal.clone()),
             Self::Sqlite(Ok(session)) => {
                 let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
-                let until = Instant::now()
-                    .checked_add(ctx.deadline)
-                    .unwrap_or_else(Instant::now);
                 match request {
                     SqlRequest::Write(statements) => session.write(&statements, until).await,
                     SqlRequest::ExecWrite { id, params } => {
@@ -1839,6 +1862,7 @@ async fn execute_native_async(
     ctx: &Arc<DaemonContext>,
     is_write: bool,
     statements: Vec<Statement>,
+    until: Instant,
 ) -> Result<Vec<Table>, Refusal> {
     let DaemonStorage::Records(db) = &ctx.storage else {
         return Err(Refusal::Unavailable(
@@ -1847,14 +1871,10 @@ async fn execute_native_async(
     };
     let guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
     let db = Arc::clone(db);
-    let deadline = ctx.deadline;
     let rx = ctx
         .pool
         .run_async(move || {
             let _guard = guard;
-            let until = Instant::now()
-                .checked_add(deadline)
-                .unwrap_or_else(Instant::now);
             if is_write {
                 db.call(until, AnswerMax::bytes(amphora_api::RESULT_MAX), move |c| {
                     run_native_sql_tables(c, statements)
@@ -1882,6 +1902,10 @@ pub(crate) fn answer_or_refuse(
     version: u32,
     committed: bool,
 ) -> anyhow::Result<()> {
+    let res = match res {
+        Err(_) if committed => Err(Refusal::UnknownOutcome),
+        other => other,
+    };
     let at = writer.len();
     if let Err(refusal) = encode_sql_answer(writer, res, version) {
         writer.truncate(at);
@@ -3191,6 +3215,10 @@ pub struct LocalOwnerClient {
     path: PathBuf,
     /// How long connecting, or one exchange of requests and answers, may take.
     deadline: Duration,
+    /// Maximum SQL wire protocol version advertised during `Hello` (and on reconnect).
+    max_version: u32,
+    /// Protocol version agreed with the server during `Hello`.
+    agreed: u32,
     /// The owner answered a `Prepare` on this client's connection: its ids name statements on that
     /// connection only, so once it ends the client opens no other (an id would run another's).
     prepared: bool,
@@ -3202,7 +3230,8 @@ fn open_local(
     runtime: &mut LocalRuntime,
     path: &Path,
     deadline: Duration,
-) -> anyhow::Result<LocalStream> {
+    max_version: u32,
+) -> anyhow::Result<(LocalStream, u32)> {
     let target = path.to_path_buf();
     runtime
         .block_on(with_deadline(deadline, async move {
@@ -3216,21 +3245,21 @@ fn open_local(
             let mut wrapped = AsyncStream::Local(stream);
             let hello = postcard::to_allocvec(&SqlRequest::Hello {
                 oldest: SQL_VERSION_MIN,
-                newest: SQL_VERSION,
+                newest: max_version,
             })?;
             write_u32_frame(&mut wrapped, &hello).await?;
             let Some(reply) = read_u32_frame(&mut wrapped, amphora_api::RESULT_MAX).await? else {
                 bail!("local owner closed during handshake");
             };
-            match postcard::from_bytes::<SqlAnswer>(&reply)? {
-                SqlAnswer::Agreed(_) => {}
+            let agreed = match postcard::from_bytes::<SqlAnswer>(&reply)? {
+                SqlAnswer::Agreed(v) => v,
                 SqlAnswer::Refused(refusal) => return Err(refusal.into()),
                 _ => bail!("unexpected local handshake reply"),
-            }
+            };
             let AsyncStream::Local(stream) = wrapped else {
                 bail!("unexpected stream variant");
             };
-            Ok::<LocalStream, anyhow::Error>(stream)
+            Ok::<(LocalStream, u32), anyhow::Error>((stream, agreed))
         }))
         .map_err(|e| anyhow!("local runtime error: {e}"))?
         .unwrap_or_else(|| Err(anyhow!("connecting to the local owner: past the deadline")))
@@ -3240,17 +3269,34 @@ impl LocalOwnerClient {
     /// Connects to the local owner socket at `path` and negotiates the `Q` protocol version,
     /// within `deadline`, which also bounds each exchange after.
     pub fn connect(path: &Path, deadline: Duration) -> anyhow::Result<Self> {
+        Self::connect_version(path, deadline, SQL_VERSION)
+    }
+
+    /// Connects like [`Self::connect`], advertising at most `max_version` in `Hello`.
+    pub fn connect_version(
+        path: &Path,
+        deadline: Duration,
+        max_version: u32,
+    ) -> anyhow::Result<Self> {
         let cfg = runtime_config(1, 16)?;
         let mut runtime =
             LocalRuntime::new(&cfg).map_err(|e| anyhow!("starting local client runtime: {e}"))?;
-        let stream = open_local(&mut runtime, path, deadline)?;
+        let (stream, agreed) = open_local(&mut runtime, path, deadline, max_version)?;
         Ok(Self {
             stream: Some(stream),
             runtime,
             path: path.to_path_buf(),
             deadline,
+            max_version,
+            agreed,
             prepared: false,
         })
+    }
+
+    /// The SQL wire protocol version agreed with the local owner during `Hello`.
+    #[must_use]
+    pub fn agreed_version(&self) -> u32 {
+        self.agreed
     }
 
     /// Executes `statements` atomically as one write transaction on the canonical owner.
@@ -3330,7 +3376,14 @@ impl SqlPipe for LocalOwnerClient {
                     "the connection this client prepared statements on ended, and its ids name \
                      nothing on another: open another client"
                 );
-                open_local(&mut self.runtime, &self.path, self.deadline)?
+                let (stream, agreed) = open_local(
+                    &mut self.runtime,
+                    &self.path,
+                    self.deadline,
+                    self.max_version,
+                )?;
+                self.agreed = agreed;
+                stream
             }
         };
         let tables: Vec<usize> = requests.iter().map(SqlRequest::tables).collect();

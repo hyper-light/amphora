@@ -196,7 +196,7 @@ Falsified by: `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes`
 wait is refused with the held answers a refused commit drops, as a COPY FROM STDIN is, and answered
 once).
 
-## 4. SQLite wire wave batching, `Budget::lease`, and `ExecReadBatch` / `ExecWriteBatch`
+## 4. SQLite wire wave batching, lock-free credit amortization, and `ExecReadBatch` / `ExecWriteBatch`
 
 Native SQLite wire sessions (`crates/amphora/src/sqlite_wire/{server.rs,session.rs,frames.rs}` and
 `crates/amphora/src/serve.rs`) coalesce buffered frames per socket read burst without locks on the
@@ -204,8 +204,8 @@ hot path:
 
 - **Lock-free AMAC `ExecRead` wave batching.** Consecutive buffered single-`i64` `ExecRead` frames
   for the same prepared statement inside one read burst scan into a per-connection `AmacScratch`
-  buffer (charged to `Use::Sessions` via `Budget::lease` with `Peaks` hysteresis) and stream
-  through `Statement::try_stream_point_batch_fast_in_burst` inside the session's `ReadBurstGuard`.
+  buffer (charged to `Use::Sessions` with `Peaks` hysteresis) and stream through
+  `Statement::try_stream_point_batch_fast_in_burst` inside the session's `ReadBurstGuard`.
   Eligibility strictly guards `IntOperand::Param(1)` with `parameters_count() == 1` so sparse `?2`
   and multi-param queries fall through to VDBE with zero parameter fabrication. Pure point reads
   pin the durable snapshot without taking `storage.newest()` or triggering flushes while a
@@ -213,21 +213,24 @@ hot path:
   admitted frames flush cleanly and the exact failing frame returns `Refusal::TooLarge` with zero
   leaked budget bytes.
 - **Homogeneous `ExecWrite` wave batching.** Consecutive buffered `ExecWrite` frames for the same
-  prepared statement execute as one wave keeping the statement hot, preserving per-statement
-  autocommit semantics, transient-conflict retry, per-item error isolation, and one coalesced
-  `DurableFence { gen_id, ts }` (`writer.answered_batch`) so zero ready bytes leave before
-  `durable_published() >= fence_ts`.
-- **Amortized `Budget::lease` and single-atomic metrics.** `FrameReader`, `FrameWriter`,
-  `AmacScratch` (`Use::Sessions`), and `BurstCharge` (`Use::Queues`) hold per-connection leases
-  that amortize `Readings::read()` across bursts and release spare credit only when `held > out`,
-  refunding `Use::Queues` to `0` on drop and `Use::Sessions` to `0` on close. `BatchMetrics::flush`
-  records the entire burst's `ok`, `err`, and duration counters through one
-  `DaemonMetrics::queries_finished` call (`crates/amphora/src/metrics_http.rs`).
+  prepared statement execute as one wave keeping the statement hot, recomputing remaining request
+  deadline per item, preserving per-statement autocommit semantics, transient-conflict retry,
+  per-item error isolation, and one coalesced `DurableFence { gen_id, ts }`
+  (`writer.answered_batch`) so zero ready bytes leave before `durable_published() >= fence_ts`.
+- **Amortized lock-free budget charging and batched-counter metrics.** `FrameReader`,
+  `FrameWriter`, `AmacScratch` (`Use::Sessions`), and `BurstCharge` (`Use::Queues`) charge via
+  non-blocking `Budget::hold`/`Budget::give` (never locking `Budget::leases` or triggering blocking
+  `Budget::reclaim` sweeps on async shard threads). Warm steady-state bursts reuse `Peaks`-settled
+  buffers with zero `Readings::read()` calls, shrunk spike buffers return bytes immediately with
+  zero spare hoarding, `Use::Queues` refunds to `0` on burst drop, and `Use::Sessions` refunds to
+  `0` on close. `BatchMetrics::flush` records the entire burst's `ok`, `err`, and duration counters
+  through one batched `DaemonMetrics::queries_finished` call (`crates/amphora/src/metrics_http.rs`).
 - **Protocol v5 `ExecReadBatch` / `ExecWriteBatch`.** Appended at the end of `SqlRequest` (tags
   `8`, `9`) and `SqlAnswer::Batch` (tag `6`) so existing v1–v4 postcard discriminants stay
-  unchanged (`SQL_VERSION = 5`). Decoders validate item counts against `TX_MAX` and live
-  `MemoryBudget` before allocating so hostile huge varint counts refuse `Refusal::Invalid` with
-  zero pre-allocation.
+  unchanged (`SQL_VERSION = 5`). Decoders require canonical LEB128 variant tags, reject v5 batch
+  requests upfront on `< v5` connections with zero payload allocation, reject trailing bytes via
+  `de.finalize()`, and validate item counts against `TX_MAX` and live `MemoryBudget` before
+  allocating so hostile huge varint counts refuse `Refusal::Invalid` with zero pre-allocation.
 
 Falsified by: `sparse_param2_and_multi_param_exec_read_pipeline_never_misbinds_or_fabricates_rows`,
 `concurrent_undurable_writer_never_stalls_pipelined_amac_read_and_mid_batch_budget_refuses_cleanly`,
