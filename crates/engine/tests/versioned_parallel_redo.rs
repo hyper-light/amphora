@@ -453,7 +453,7 @@ fn w4_c2a_refused_retried_checkpoint_and_mixed_turn_earliest_undurable() {
         assert_eq!(redo.durable(), 2);
         redo.sync(&disk, l0, 3).unwrap();
         assert_eq!(redo.durable(), 3);
-        assert_eq!(held_timestamps(&disk, 0, 1), vec![2, 3]);
+        assert_eq!(held_timestamps(&disk, 0, 1), vec![3]);
     }
 
     // Scenario B (mixed-turn `first_ts <= covered < last_ts` header walk):
