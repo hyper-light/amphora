@@ -7,8 +7,8 @@ use amphora_engine::storage::versioned::switch::DurableFence;
 use serde::Serialize;
 use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 
-use crate::memory::{Budget, Use};
-use crate::serve::SqlAnswer;
+use crate::memory::{Budget, Lease, Use};
+use crate::serve::{SqlAnswer, Table, batch_item_decoded_bytes};
 
 /// The `Q` wire's frame: a little-endian `u32` length, then that many postcard bytes.
 const LENGTH_BYTES: usize = std::mem::size_of::<u32>();
@@ -74,9 +74,14 @@ impl FrameReader {
             chain: 0,
             last_full: false,
             peaks: Peaks::default(),
-            held: Held { budget, bytes: 0 },
+            held: Held::new(&budget),
             max,
         }
+    }
+
+    /// Releases any idle lease spare credit back to the shared budget before parking (`AC-MB.1.2`).
+    pub(crate) fn release_idle(&self) {
+        self.held.release_spare();
     }
 
     /// The next whole frame buffered, taken from the buffer.
@@ -154,6 +159,7 @@ impl FrameReader {
                 self.buf = Vec::new();
                 self.held.cover(0)?;
             }
+            self.held.release_spare();
         }
         let needed = self.wanted.max(held.saturating_add(1));
         let target = match self.grow(needed.max(self.burst)) {
@@ -237,45 +243,513 @@ struct Fence {
     answers: usize,
 }
 
-/// A buffer's bytes charged to its budget's `Use::Sessions`, given back when it drops.
+/// A buffer's bytes charged through a per-connection `Use::Sessions` [`Lease`], amortizing
+/// `Readings::read()` across growths and returning spare credit on idle/shrink or drop
+/// (`AC-MB.1.2`).
 struct Held {
-    budget: Arc<Budget>,
+    lease: Lease,
     bytes: u64,
 }
 
 impl Held {
-    /// Charges exactly `bytes`: more taken, or the rest given back. Past the budget's room, its
-    /// refusal, the charge left where it was.
+    fn new(budget: &Arc<Budget>) -> Self {
+        Self {
+            lease: budget.lease(Use::Sessions),
+            bytes: 0,
+        }
+    }
+
+    /// Charges exactly `bytes`: more taken from the lease (reading the platform budget only when
+    /// spare credit runs out), or excess returned to lease spare credit. Past the budget's room,
+    /// its refusal, the charge left where it was.
     fn cover(&mut self, bytes: usize) -> Result<(), Refusal> {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         match bytes.checked_sub(self.bytes) {
             Some(0) => return Ok(()),
-            Some(more) => self.budget.hold(Use::Sessions, more)?,
-            None => self
-                .budget
-                .give(Use::Sessions, self.bytes.saturating_sub(bytes)),
+            Some(more) => self.lease.hold(more)?,
+            None => self.lease.give(self.bytes.saturating_sub(bytes)),
         }
         self.bytes = bytes;
         Ok(())
     }
-}
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        self.budget.give(Use::Sessions, self.bytes);
+    /// Returns idle spare credit to the shared budget without acquiring the registry lock when no
+    /// spare credit is held.
+    fn release_spare(&self) {
+        if self.lease.held() > self.lease.out() {
+            self.lease.release();
+        }
     }
 }
 
-/// `SqlRequest::ExecRead` and `SqlRequest::ExecWrite` variant indices in postcard wire order
+/// Reusable scratch buffers for collecting consecutive homogeneous single-`i64` `ExecRead` frames
+/// (and single-`i64` `ExecReadBatch` items) for `Statement::try_stream_point_batch_fast_in_burst`.
+/// Bound strictly by live `Use::Sessions` `Budget::lease` room (zero picked batch cap), keeping
+/// settled burst capacity via `Peaks` hysteresis and releasing spikes/spare credit on idle.
+pub(crate) struct AmacScratch {
+    keys: Vec<i64>,
+    frame_starts: Vec<usize>,
+    peaks: Peaks,
+    held: Held,
+    burst_peak: usize,
+}
+
+const AMAC_FRAMED_ENTRY_BYTES: usize = std::mem::size_of::<i64>() + std::mem::size_of::<usize>();
+
+impl AmacScratch {
+    pub(crate) fn new(budget: &Arc<Budget>) -> Self {
+        Self {
+            keys: Vec::new(),
+            frame_starts: Vec::new(),
+            peaks: Peaks::default(),
+            held: Held::new(budget),
+            burst_peak: 0,
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.keys
+            .capacity()
+            .saturating_mul(std::mem::size_of::<i64>())
+            .saturating_add(
+                self.frame_starts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            )
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.burst_peak = self.burst_peak.max(self.keys.len());
+        self.keys.clear();
+        self.frame_starts.clear();
+    }
+
+    pub(crate) fn push_framed(&mut self, key: i64, frame_start: usize) -> Result<(), Refusal> {
+        let needed = self.keys.len().saturating_add(1);
+        if needed > self.keys.capacity() || needed > self.frame_starts.capacity() {
+            let cap = self.keys.capacity().max(self.frame_starts.capacity());
+            let doubled = needed.max(cap.saturating_mul(2));
+            let doubled_bytes = doubled.saturating_mul(AMAC_FRAMED_ENTRY_BYTES);
+            let target = if self.held.cover(doubled_bytes).is_ok() {
+                doubled
+            } else {
+                let exact_bytes = needed.saturating_mul(AMAC_FRAMED_ENTRY_BYTES);
+                self.held.cover(exact_bytes)?;
+                needed
+            };
+            if target > self.keys.capacity() {
+                self.keys
+                    .reserve_exact(target.saturating_sub(self.keys.len()));
+            }
+            if target > self.frame_starts.capacity() {
+                self.frame_starts
+                    .reserve_exact(target.saturating_sub(self.frame_starts.len()));
+            }
+            if let Err(refusal) = self.held.cover(self.allocated_bytes()) {
+                if self.keys.is_empty() && self.frame_starts.is_empty() {
+                    self.keys = Vec::new();
+                    self.frame_starts = Vec::new();
+                    let _ = self.held.cover(0);
+                    self.held.release_spare();
+                }
+                return Err(refusal);
+            }
+        }
+        self.keys.push(key);
+        self.frame_starts.push(frame_start);
+        Ok(())
+    }
+
+    pub(crate) fn push_key(&mut self, key: i64) -> Result<(), Refusal> {
+        let needed = self.keys.len().saturating_add(1);
+        if needed > self.keys.capacity() {
+            let doubled = needed.max(self.keys.capacity().saturating_mul(2));
+            let other = self
+                .frame_starts
+                .capacity()
+                .saturating_mul(std::mem::size_of::<usize>());
+            let doubled_bytes = doubled
+                .saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(other);
+            let target = if self.held.cover(doubled_bytes).is_ok() {
+                doubled
+            } else {
+                let exact_bytes = needed
+                    .saturating_mul(std::mem::size_of::<i64>())
+                    .saturating_add(other);
+                self.held.cover(exact_bytes)?;
+                needed
+            };
+            self.keys
+                .reserve_exact(target.saturating_sub(self.keys.len()));
+            if let Err(refusal) = self.held.cover(self.allocated_bytes()) {
+                if self.keys.is_empty() {
+                    self.keys = Vec::new();
+                    let _ = self.held.cover(self.allocated_bytes());
+                    self.held.release_spare();
+                }
+                return Err(refusal);
+            }
+        }
+        self.keys.push(key);
+        Ok(())
+    }
+
+    /// Settles `Peaks` hysteresis at the end of a drained burst, shrinking spike allocations and
+    /// releasing any idle lease spare credit (`AC-MB.1.2`).
+    pub(crate) fn settle_idle(&mut self) {
+        self.clear();
+        let saw = std::mem::take(&mut self.burst_peak);
+        self.peaks.saw(saw);
+        let keep = self.peaks.settle();
+        self.keys.shrink_to(keep);
+        self.frame_starts.shrink_to(keep);
+        if self.held.cover(self.allocated_bytes()).is_err() {
+            self.keys = Vec::new();
+            self.frame_starts = Vec::new();
+            let _ = self.held.cover(0);
+        }
+        self.held.release_spare();
+    }
+
+    pub(crate) fn keys(&self) -> &[i64] {
+        &self.keys
+    }
+
+    pub(crate) fn frame_starts(&self) -> &[usize] {
+        &self.frame_starts
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+/// `SqlRequest` prepared variant indices in postcard wire order
 /// (`crate::serve::SqlRequest` variants are append-only).
 const EXEC_READ_TAG: u8 = 4;
 const EXEC_WRITE_TAG: u8 = 5;
+const EXEC_READ_BATCH_TAG: u8 = 8;
+const EXEC_WRITE_BATCH_TAG: u8 = 9;
 
 /// A prepared-statement request decoded directly into a caller-reused parameter buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreparedExec {
     Read(u32),
     Write(u32),
+}
+
+/// A native `ExecReadBatch` / `ExecWriteBatch` frame decoded under live `MemoryBudget` bounds.
+pub(crate) enum DecodedBatch {
+    /// All items in `ExecReadBatch` are single `[Value::Integer(k)]` parameters, decoded straight
+    /// into `AmacScratch::keys()` with zero `Vec<Vec<Value>>` allocation.
+    ReadPoints { id: u32 },
+    /// General `ExecReadBatch` (empty, multi-param, or non-integer parameters).
+    ReadGeneral {
+        id: u32,
+        batch: Vec<Vec<amphora_api::Value>>,
+    },
+    /// `ExecWriteBatch` parameter lists.
+    Write {
+        id: u32,
+        batch: Vec<Vec<amphora_api::Value>>,
+    },
+}
+
+/// Why a native batch frame was refused before execution.
+pub(crate) enum BatchDecodeError {
+    Invalid(Refusal),
+    Budget(Refusal),
+}
+
+impl BatchDecodeError {
+    pub(crate) fn into_refusal(self) -> Refusal {
+        match self {
+            Self::Invalid(r) | Self::Budget(r) => r,
+        }
+    }
+}
+
+/// Reads an unsigned LEB128 varint (postcard format) from `bytes`, advancing the slice.
+fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let (&byte, rest) = bytes.split_first()?;
+        *bytes = rest;
+        let low = u64::from(byte & 0x7f);
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        out |= low.checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(out);
+        }
+        shift = shift.checked_add(7)?;
+    }
+    None
+}
+
+fn unzigzag(n: u64) -> i64 {
+    let half = n.wrapping_shr(1);
+    let sign = (n & 1).wrapping_neg();
+    i64::from_ne_bytes((half ^ sign).to_ne_bytes())
+}
+
+/// Zero-allocation fast decoder for `SqlRequest::ExecRead { id, params: vec![Value::Integer(k)] }`.
+/// Returns `None` for any other variant, parameter count != 1, non-integer parameter, or malformed
+/// trailing bytes so callers fall through cleanly to full decoding.
+pub(crate) fn decode_single_i64_exec_read(payload: &[u8]) -> Option<(u32, i64)> {
+    let (&tag, mut rest) = payload.split_first()?;
+    if tag != EXEC_READ_TAG {
+        return None;
+    }
+    let id = u32::try_from(read_varint(&mut rest)?).ok()?;
+    let param_count = read_varint(&mut rest)?;
+    if param_count != 1 {
+        return None;
+    }
+    let val_tag = read_varint(&mut rest)?;
+    if val_tag != INTEGER {
+        return None;
+    }
+    let key = unzigzag(read_varint(&mut rest)?);
+    if !rest.is_empty() {
+        return None;
+    }
+    Some((id, key))
+}
+
+/// Scans `rest` to check whether all `count` batch items are single `[Value::Integer(k)]` lists
+/// with no trailing bytes (pure read-only scan, zero allocation).
+fn all_single_i64_batch_items(mut rest: &[u8], count: usize) -> bool {
+    for _ in 0..count {
+        let Some(param_count) = read_varint(&mut rest) else {
+            return false;
+        };
+        if param_count != 1 {
+            return false;
+        }
+        let Some(val_tag) = read_varint(&mut rest) else {
+            return false;
+        };
+        if val_tag != INTEGER {
+            return false;
+        }
+        if read_varint(&mut rest).is_none() {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
+fn value_decoded_bytes(value: &amphora_api::Value) -> usize {
+    let extra = match value {
+        amphora_api::Value::Text(s) => s.capacity(),
+        amphora_api::Value::Blob(b) => b.capacity(),
+        amphora_api::Value::Null | amphora_api::Value::Integer(_) | amphora_api::Value::Real(_) => {
+            0
+        }
+    };
+    std::mem::size_of::<amphora_api::Value>().saturating_add(extra)
+}
+
+struct BudgetParamsSeed<'a, F> {
+    decoded_bytes: &'a mut usize,
+    budget_refused: &'a mut Option<Refusal>,
+    cover: &'a mut F,
+}
+
+impl<'de, F> DeserializeSeed<'de> for BudgetParamsSeed<'_, F>
+where
+    F: FnMut(u64) -> Result<(), Refusal>,
+{
+    type Value = Vec<amphora_api::Value>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ParamsVisitor<'a, F> {
+            decoded_bytes: &'a mut usize,
+            budget_refused: &'a mut Option<Refusal>,
+            cover: &'a mut F,
+        }
+
+        impl<'de, F> Visitor<'de> for ParamsVisitor<'_, F>
+        where
+            F: FnMut(u64) -> Result<(), Refusal>,
+        {
+            type Value = Vec<amphora_api::Value>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "at most {} parameters", amphora_api::TX_MAX)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if seq.size_hint().is_some_and(|n| n > amphora_api::TX_MAX) {
+                    return Err(de::Error::custom("transport sequence exceeds bound"));
+                }
+                let mut params = Vec::new();
+                for _ in 0..amphora_api::TX_MAX {
+                    let Some(value) = seq.next_element::<amphora_api::Value>()? else {
+                        return Ok(params);
+                    };
+                    let next = self
+                        .decoded_bytes
+                        .checked_add(value_decoded_bytes(&value))
+                        .ok_or_else(|| de::Error::custom("batch size overflow"))?;
+                    if next > amphora_api::REQUEST_MAX {
+                        return Err(de::Error::custom("batch decoded bytes exceed bound"));
+                    }
+                    let charge = u64::try_from(next)
+                        .map_err(|_| de::Error::custom("batch size overflow"))?;
+                    if let Err(refusal) = (self.cover)(charge) {
+                        *self.budget_refused = Some(refusal);
+                        return Err(de::Error::custom("batch exceeds live memory budget"));
+                    }
+                    *self.decoded_bytes = next;
+                    params.push(value);
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("transport sequence exceeds bound"));
+                }
+                Ok(params)
+            }
+        }
+
+        deserializer.deserialize_seq(ParamsVisitor {
+            decoded_bytes: self.decoded_bytes,
+            budget_refused: self.budget_refused,
+            cover: self.cover,
+        })
+    }
+}
+
+/// Decodes `SqlRequest::ExecReadBatch` or `SqlRequest::ExecWriteBatch` validating item count
+/// (`<= TX_MAX`), total decoded bytes (`<= REQUEST_MAX`), and live `MemoryBudget` room via
+/// `cover_bytes` BEFORE allocating per-item storage (zero `Vec::with_capacity` DoS on hostile
+/// varint counts, zero leaked bytes on refusal). Returns `None` for other variants.
+pub(crate) fn decode_prepared_batch(
+    payload: &[u8],
+    amac: &mut AmacScratch,
+    mut cover_bytes: impl FnMut(u64) -> Result<(), Refusal>,
+) -> Option<Result<DecodedBatch, BatchDecodeError>> {
+    let (&tag, mut rest) = payload.split_first()?;
+    let is_read = match tag {
+        EXEC_READ_BATCH_TAG => true,
+        EXEC_WRITE_BATCH_TAG => false,
+        _ => return None,
+    };
+    let Some(id) = read_varint(&mut rest).and_then(|v| u32::try_from(v).ok()) else {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "invalid prepared batch id",
+        ))));
+    };
+    let Some(count_u64) = read_varint(&mut rest) else {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "invalid batch item count",
+        ))));
+    };
+    let Ok(count) = usize::try_from(count_u64) else {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "batch item count exceeds bound",
+        ))));
+    };
+    if count > amphora_api::TX_MAX {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "batch item count exceeds bound",
+        ))));
+    }
+    if is_read && count > 0 && all_single_i64_batch_items(rest, count) {
+        amac.clear();
+        let mut scan = rest;
+        for _ in 0..count {
+            let _ = read_varint(&mut scan);
+            let _ = read_varint(&mut scan);
+            let Some(raw) = read_varint(&mut scan) else {
+                amac.clear();
+                return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    "truncated batch integer parameter",
+                ))));
+            };
+            if let Err(refusal) = amac.push_key(unzigzag(raw)) {
+                amac.clear();
+                return Some(Err(BatchDecodeError::Budget(refusal)));
+            }
+        }
+        return Some(Ok(DecodedBatch::ReadPoints { id }));
+    }
+
+    let base_bytes = std::mem::size_of::<Vec<Vec<amphora_api::Value>>>();
+    let Ok(base_u64) = u64::try_from(base_bytes) else {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "batch size overflow",
+        ))));
+    };
+    if let Err(refusal) = cover_bytes(base_u64) {
+        return Some(Err(BatchDecodeError::Budget(refusal)));
+    }
+
+    let mut decoded_bytes = base_bytes;
+    let mut budget_refused: Option<Refusal> = None;
+    let mut batch: Vec<Vec<amphora_api::Value>> = Vec::new();
+    let mut de = postcard::Deserializer::from_bytes(rest);
+    for _ in 0..count {
+        let Some(next) = decoded_bytes.checked_add(std::mem::size_of::<Vec<amphora_api::Value>>())
+        else {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "batch size overflow",
+            ))));
+        };
+        if next > amphora_api::REQUEST_MAX {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "batch decoded bytes exceed bound",
+            ))));
+        }
+        let Ok(next_u64) = u64::try_from(next) else {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                "SQL request",
+                "batch size overflow",
+            ))));
+        };
+        if let Err(refusal) = cover_bytes(next_u64) {
+            drop(batch);
+            return Some(Err(BatchDecodeError::Budget(refusal)));
+        }
+        decoded_bytes = next;
+        let seed = BudgetParamsSeed {
+            decoded_bytes: &mut decoded_bytes,
+            budget_refused: &mut budget_refused,
+            cover: &mut cover_bytes,
+        };
+        match seed.deserialize(&mut de) {
+            Ok(params) => batch.push(params),
+            Err(err) => {
+                drop(batch);
+                if let Some(refusal) = budget_refused {
+                    return Some(Err(BatchDecodeError::Budget(refusal)));
+                }
+                return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+                    "SQL request",
+                    &err.to_string(),
+                ))));
+            }
+        }
+    }
+    Some(Ok(if is_read {
+        DecodedBatch::ReadGeneral { id, batch }
+    } else {
+        DecodedBatch::Write { id, batch }
+    }))
 }
 
 struct BoundedParamsInto<'a>(&'a mut Vec<amphora_api::Value>);
@@ -348,9 +822,13 @@ pub(crate) fn decode_prepared_exec(
     }
 }
 
-/// `SqlAnswer::Tables`' index: postcard encodes an enum's variant as its index's varint, and
-/// [`crate::serve::SqlAnswer`]'s variants are only appended (a format value).
+/// `SqlAnswer::Tables` and `SqlAnswer::Batch` indices: postcard encodes an enum's variant as its
+/// index's varint, and [`crate::serve::SqlAnswer`]'s variants are only appended (format values).
 const TABLES: u64 = 1;
+const BATCH: u64 = 6;
+/// `Result::Ok` / `Result::Err` variant indices in postcard wire order.
+const RESULT_OK: u8 = 0;
+const RESULT_ERR: u8 = 1;
 /// `amphora_api::Value`'s variants' indexes, in its declared order (a format value).
 const NULL: u64 = 0;
 const INTEGER: u64 = 1;
@@ -462,6 +940,59 @@ fn framed_size<T: Serialize>(value: &T) -> Result<usize, Refusal> {
     .ok_or_else(overflow)
 }
 
+/// Failure reason while streaming a point-lookup frame into [`FrameWriter`], distinguishing
+/// session buffer budget pressure (which may succeed once buffered replies flush) from per-answer
+/// protocol bounds (`ROWS_MAX` / `RESULT_MAX`).
+pub(crate) enum PointWriteErr {
+    Budget(Refusal),
+    Bound(Refusal),
+}
+
+impl PointWriteErr {
+    pub(crate) fn into_refusal(self) -> Refusal {
+        match self {
+            Self::Budget(r) | Self::Bound(r) => r,
+        }
+    }
+}
+
+/// Pure-index cursor for one open point-lookup `Tables` frame inside [`FrameWriter`], enabling
+/// streaming AMAC point batches (`try_stream_point_batch_fast_in_burst`) without holding a long
+/// mutable borrow across callbacks.
+pub(crate) struct OpenPoint {
+    pub(crate) key_idx: usize,
+    pub(crate) at: usize,
+    row_count_at: usize,
+    col_count_wire: u64,
+    decoded: usize,
+    has_row: bool,
+}
+
+/// One open `SqlAnswer::Batch(Vec<Result<Table, Refusal>>)` frame being streamed directly into a
+/// [`FrameWriter`]. Drops every byte it wrote unless [`Self::finish`] ends it within `RESULT_MAX`.
+pub(crate) struct BatchFrame<'w> {
+    writer: &'w mut FrameWriter,
+    at: usize,
+    decoded: usize,
+    ended: bool,
+}
+
+impl Drop for BatchFrame<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.writer.buf.truncate(self.at);
+        }
+    }
+}
+
+/// Pure-index cursor for one open `Ok(Table)` point-lookup item inside a [`BatchFrame`].
+pub(crate) struct OpenBatchPoint {
+    pub(crate) key_idx: usize,
+    row_count_at: usize,
+    col_count_wire: u64,
+    has_row: bool,
+}
+
 impl FrameWriter {
     pub(crate) fn new(budget: Arc<Budget>) -> Self {
         Self {
@@ -469,9 +1000,19 @@ impl FrameWriter {
             cursor: 0,
             fences: VecDeque::new(),
             peaks: Peaks::default(),
-            held: Held { budget, bytes: 0 },
+            held: Held::new(&budget),
             full: false,
         }
+    }
+
+    /// Releases any idle lease spare credit back to the shared budget before parking (`AC-MB.1.2`).
+    pub(crate) fn release_idle(&self) {
+        self.held.release_spare();
+    }
+
+    /// Marks this writer full so the connection flushes buffered replies before running more work.
+    pub(crate) fn mark_full(&mut self) {
+        self.full = true;
     }
 
     fn compact(&mut self) {
@@ -663,7 +1204,9 @@ impl FrameWriter {
             self.buf.shrink_to(keep);
             if self.held.cover(self.buf.capacity()).is_err() {
                 self.buf = Vec::new();
+                let _ = self.held.cover(0);
             }
+            self.held.release_spare();
             self.full = false;
         } else if self.cursor.saturating_mul(2) >= self.buf.len() {
             self.compact();
@@ -710,6 +1253,9 @@ impl FrameWriter {
 
     /// Begins a `Tables` answer of one table whose rows come straight from the engine.
     pub(crate) fn begin_table(&mut self) -> Result<TableFrame<'_>, Refusal> {
+        if self.cursor > 0 {
+            self.compact();
+        }
         let at = self.buf.len();
         self.reserve(LENGTH_BYTES.saturating_add(2))?;
         self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
@@ -733,6 +1279,9 @@ impl FrameWriter {
         encoded_columns: &[u8],
         col_count: usize,
     ) -> Result<PointFrame<'_>, Refusal> {
+        if self.cursor > 0 {
+            self.compact();
+        }
         let at = self.buf.len();
         let prefix = LENGTH_BYTES
             .saturating_add(2)
@@ -754,6 +1303,301 @@ impl FrameWriter {
             has_row: false,
             ended: false,
         })
+    }
+
+    /// Opens an individual point-lookup `Tables` frame inside an AMAC batch run (`OpenPoint`).
+    pub(crate) fn open_point_table_frame(
+        &mut self,
+        key_idx: usize,
+        encoded_columns: &[u8],
+        col_count: usize,
+    ) -> Result<OpenPoint, PointWriteErr> {
+        if self.cursor > 0 {
+            self.compact();
+        }
+        let prefix = LENGTH_BYTES
+            .saturating_add(2)
+            .saturating_add(encoded_columns.len())
+            .saturating_add(1);
+        self.reserve(prefix).map_err(PointWriteErr::Budget)?;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
+        varint(&mut self.buf, TABLES);
+        varint(&mut self.buf, 1);
+        self.buf.extend_from_slice(encoded_columns);
+        let row_count_at = self.buf.len();
+        self.buf.push(0);
+        Ok(OpenPoint {
+            key_idx,
+            at,
+            row_count_at,
+            col_count_wire: u64::try_from(col_count).unwrap_or(u64::MAX),
+            decoded: 0,
+            has_row: false,
+        })
+    }
+
+    /// Streams one column of an open AMAC point-lookup `Tables` frame.
+    pub(crate) fn push_open_point_column(
+        &mut self,
+        open: &mut OpenPoint,
+        index: usize,
+        value: amphora_engine::ValueRef<'_>,
+    ) -> Result<(), PointWriteErr> {
+        if index == 0 {
+            amphora_api::bound("a SQL answer's rows", 1, ROWS_MAX).map_err(PointWriteErr::Bound)?;
+            let header_wire = varint_len(open.col_count_wire);
+            open.decoded = std::mem::size_of::<Vec<amphora_api::Value>>();
+            self.reserve(header_wire).map_err(PointWriteErr::Budget)?;
+            varint(&mut self.buf, open.col_count_wire);
+            open.has_row = true;
+        }
+        let wire = encoded_len_ref(value);
+        let decoded = open
+            .decoded
+            .saturating_add(std::mem::size_of::<amphora_api::Value>())
+            .saturating_add(payload_ref(value));
+        amphora_api::bound("a SQL answer", decoded, amphora_api::RESULT_MAX)
+            .map_err(PointWriteErr::Bound)?;
+        self.reserve(wire).map_err(PointWriteErr::Budget)?;
+        encode_value_ref(&mut self.buf, value);
+        open.decoded = decoded;
+        Ok(())
+    }
+
+    /// Seals an open AMAC point-lookup `Tables` frame; truncates its bytes if it exceeds
+    /// `RESULT_MAX` and returns `Ok(false)`.
+    pub(crate) fn finish_open_point_frame(
+        &mut self,
+        open: OpenPoint,
+        found: bool,
+    ) -> Result<bool, PointWriteErr> {
+        if found {
+            if !open.has_row {
+                amphora_api::bound("a SQL answer's rows", 1, ROWS_MAX)
+                    .map_err(PointWriteErr::Bound)?;
+                self.reserve(varint_len(open.col_count_wire))
+                    .map_err(PointWriteErr::Budget)?;
+                varint(&mut self.buf, open.col_count_wire);
+            }
+            if let Some(slot) = self.buf.get_mut(open.row_count_at) {
+                *slot = 1;
+            }
+        }
+        self.reserve(2).map_err(PointWriteErr::Budget)?;
+        self.buf.push(0);
+        self.buf.push(0);
+        let size = self.seal(open.at).map_err(PointWriteErr::Bound)?;
+        if size <= amphora_api::RESULT_MAX {
+            Ok(true)
+        } else {
+            self.buf.truncate(open.at);
+            Ok(false)
+        }
+    }
+
+    /// Encodes a complete 0-row point-lookup `Tables` frame in one reservation.
+    pub(crate) fn push_miss_point_table_frame(
+        &mut self,
+        encoded_columns: &[u8],
+    ) -> Result<bool, PointWriteErr> {
+        let total = LENGTH_BYTES
+            .saturating_add(2)
+            .saturating_add(encoded_columns.len())
+            .saturating_add(3);
+        self.reserve(total).map_err(PointWriteErr::Budget)?;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
+        varint(&mut self.buf, TABLES);
+        varint(&mut self.buf, 1);
+        self.buf.extend_from_slice(encoded_columns);
+        self.buf.push(0);
+        self.buf.push(0);
+        self.buf.push(0);
+        let size = self.seal(at).map_err(PointWriteErr::Bound)?;
+        if size <= amphora_api::RESULT_MAX {
+            Ok(true)
+        } else {
+            self.buf.truncate(at);
+            Ok(false)
+        }
+    }
+
+    /// Begins a `SqlAnswer::Batch` frame of `item_count` `Result<Table, Refusal>` entries.
+    pub(crate) fn begin_batch(&mut self, item_count: usize) -> Result<BatchFrame<'_>, Refusal> {
+        if self.cursor > 0 {
+            self.compact();
+        }
+        let count_wire = u64::try_from(item_count).unwrap_or(u64::MAX);
+        let header = LENGTH_BYTES
+            .saturating_add(varint_len(BATCH))
+            .saturating_add(varint_len(count_wire));
+        self.reserve(header)?;
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&[0u8; LENGTH_BYTES]);
+        varint(&mut self.buf, BATCH);
+        varint(&mut self.buf, count_wire);
+        Ok(BatchFrame {
+            writer: self,
+            at,
+            decoded: 0,
+            ended: false,
+        })
+    }
+}
+
+impl BatchFrame<'_> {
+    fn account_decoded(&mut self, more: usize) -> Result<(), Refusal> {
+        let next = self.decoded.saturating_add(more);
+        amphora_api::bound("a SQL batch answer", next, amphora_api::RESULT_MAX)?;
+        self.decoded = next;
+        Ok(())
+    }
+
+    /// Appends an `Ok(Table)` item with zero columns and zero rows (a non-`RETURNING` write).
+    pub(crate) fn push_empty_table(
+        &mut self,
+        affected: u64,
+        last_insert_rowid: i64,
+    ) -> Result<(), Refusal> {
+        self.account_decoded(std::mem::size_of::<Result<Table, Refusal>>())?;
+        let rowid = zigzag(last_insert_rowid);
+        let wire = 3usize
+            .saturating_add(varint_len(affected))
+            .saturating_add(varint_len(rowid));
+        self.writer.reserve(wire)?;
+        self.writer.buf.push(RESULT_OK);
+        self.writer.buf.push(0);
+        self.writer.buf.push(0);
+        varint(&mut self.writer.buf, affected);
+        varint(&mut self.writer.buf, rowid);
+        Ok(())
+    }
+
+    /// Appends a full `Ok(Table)` item (e.g. VDBE read or `RETURNING` write).
+    pub(crate) fn push_table(&mut self, table: &Table) -> Result<(), Refusal> {
+        let item = Ok(table.clone());
+        self.account_decoded(batch_item_decoded_bytes(&item))?;
+        let size = postcard::serialize_with_flavor::<_, postcard::ser_flavors::Size, usize>(
+            &item,
+            postcard::ser_flavors::Size::default(),
+        )
+        .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))?;
+        self.writer.reserve(size)?;
+        postcard::serialize_with_flavor::<_, Append<'_>, ()>(&item, Append(&mut self.writer.buf))
+            .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))
+    }
+
+    /// Appends an `Err(Refusal)` item (mid-batch error isolation).
+    pub(crate) fn push_refusal(&mut self, refusal: &Refusal) -> Result<(), Refusal> {
+        let item: Result<Table, Refusal> = Err(refusal.clone());
+        self.account_decoded(batch_item_decoded_bytes(&item))?;
+        let size = postcard::serialize_with_flavor::<_, postcard::ser_flavors::Size, usize>(
+            refusal,
+            postcard::ser_flavors::Size::default(),
+        )
+        .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))?
+        .checked_add(1)
+        .ok_or_else(overflow)?;
+        self.writer.reserve(size)?;
+        self.writer.buf.push(RESULT_ERR);
+        postcard::serialize_with_flavor::<_, Append<'_>, ()>(refusal, Append(&mut self.writer.buf))
+            .map_err(|e| amphora_api::invalid("SQL answer", &e.to_string()))
+    }
+
+    /// Appends a 0-row `Ok(Table)` point-lookup miss inside this batch frame.
+    pub(crate) fn push_miss_point_item(
+        &mut self,
+        encoded_columns: &[u8],
+        col_decoded_bytes: usize,
+    ) -> Result<(), Refusal> {
+        self.account_decoded(
+            std::mem::size_of::<Result<Table, Refusal>>().saturating_add(col_decoded_bytes),
+        )?;
+        let wire = 1usize
+            .saturating_add(encoded_columns.len())
+            .saturating_add(3);
+        self.writer.reserve(wire)?;
+        self.writer.buf.push(RESULT_OK);
+        self.writer.buf.extend_from_slice(encoded_columns);
+        self.writer.buf.push(0);
+        self.writer.buf.push(0);
+        self.writer.buf.push(0);
+        Ok(())
+    }
+
+    /// Opens a 1-row `Ok(Table)` point-lookup hit inside this batch frame.
+    pub(crate) fn open_point_item(
+        &mut self,
+        key_idx: usize,
+        encoded_columns: &[u8],
+        col_count: usize,
+        col_decoded_bytes: usize,
+    ) -> Result<OpenBatchPoint, Refusal> {
+        self.account_decoded(
+            std::mem::size_of::<Result<Table, Refusal>>().saturating_add(col_decoded_bytes),
+        )?;
+        let wire = 1usize
+            .saturating_add(encoded_columns.len())
+            .saturating_add(1);
+        self.writer.reserve(wire)?;
+        self.writer.buf.push(RESULT_OK);
+        self.writer.buf.extend_from_slice(encoded_columns);
+        let row_count_at = self.writer.buf.len();
+        self.writer.buf.push(0);
+        Ok(OpenBatchPoint {
+            key_idx,
+            row_count_at,
+            col_count_wire: u64::try_from(col_count).unwrap_or(u64::MAX),
+            has_row: false,
+        })
+    }
+
+    /// Streams one column of an open point-lookup item inside this batch frame.
+    pub(crate) fn push_point_item_column(
+        &mut self,
+        open: &mut OpenBatchPoint,
+        index: usize,
+        value: amphora_engine::ValueRef<'_>,
+    ) -> Result<(), Refusal> {
+        if index == 0 {
+            self.account_decoded(std::mem::size_of::<Vec<amphora_api::Value>>())?;
+            let header_wire = varint_len(open.col_count_wire);
+            self.writer.reserve(header_wire)?;
+            varint(&mut self.writer.buf, open.col_count_wire);
+            open.has_row = true;
+        }
+        let decoded_more =
+            std::mem::size_of::<amphora_api::Value>().saturating_add(payload_ref(value));
+        self.account_decoded(decoded_more)?;
+        let wire = encoded_len_ref(value);
+        self.writer.reserve(wire)?;
+        encode_value_ref(&mut self.writer.buf, value);
+        Ok(())
+    }
+
+    /// Finishes an open point-lookup item inside this batch frame.
+    pub(crate) fn finish_point_item(&mut self, open: OpenBatchPoint) -> Result<(), Refusal> {
+        if !open.has_row {
+            self.account_decoded(std::mem::size_of::<Vec<amphora_api::Value>>())?;
+            self.writer.reserve(varint_len(open.col_count_wire))?;
+            varint(&mut self.writer.buf, open.col_count_wire);
+        }
+        if let Some(slot) = self.writer.buf.get_mut(open.row_count_at) {
+            *slot = 1;
+        }
+        self.writer.reserve(2)?;
+        self.writer.buf.push(0);
+        self.writer.buf.push(0);
+        Ok(())
+    }
+
+    /// Seals this `SqlAnswer::Batch` frame within `RESULT_MAX`.
+    pub(crate) fn finish(mut self) -> Result<(), Refusal> {
+        let size = self.writer.seal(self.at)?;
+        amphora_api::bound("a SQL batch answer", size, amphora_api::RESULT_MAX)?;
+        self.ended = true;
+        Ok(())
     }
 }
 
@@ -1092,7 +1936,7 @@ mod tests {
         // allocated, so the limit must be readable), nothing resident yet.
         let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
         let (budget, _guard) = crate::memory::tests::budget(&fed);
-        let mut writer = FrameWriter::new(budget);
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
         let first = writer.len();
         writer.push(&SqlAnswer::Closed).unwrap();
         writer.answered(first, None);
@@ -1108,7 +1952,7 @@ mod tests {
         assert_eq!(writer.ready(DurableFence::new(0, 7)), writer.len());
         assert_eq!(writer.waiting_on(), None);
 
-        let mut held = FrameWriter::new(Arc::clone(&writer.held.budget));
+        let mut held = FrameWriter::new(budget);
         let first = held.len();
         held.push(&SqlAnswer::Closed).unwrap();
         held.answered(first, None);
@@ -1688,5 +2532,147 @@ mod tests {
                 "round {round}: capacity must not oscillate"
             );
         }
+    }
+
+    /// W4-B3 (`AC-MB.1.2`): `FrameWriter` backed by `Budget::lease(Use::Sessions)` amortizes
+    /// `Readings::read()` across burst writes and refunds `Use::Sessions` to exact 0 on idle/drop.
+    #[test]
+    fn frame_writer_lease_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingReadings {
+            reads: Arc<AtomicU64>,
+        }
+        impl crate::memory::Readings for CountingReadings {
+            fn read(&self) -> crate::memory::Reading {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                crate::memory::Reading {
+                    limit: Some(4 << 30),
+                    resident: Some(0),
+                }
+            }
+        }
+
+        let reads = Arc::new(AtomicU64::new(0));
+        let budget = crate::memory::Budget::new(Box::new(CountingReadings {
+            reads: Arc::clone(&reads),
+        }));
+        {
+            let mut writer = FrameWriter::new(Arc::clone(&budget));
+            for i in 0..64i64 {
+                writer.push_empty_table(1, i).unwrap();
+            }
+            writer.answered_batch(0, None, 64);
+            let first_reads = reads.load(Ordering::SeqCst);
+            assert!(
+                first_reads >= 1,
+                "non-vacuity: initial growth must read budget at least once"
+            );
+            let sent = writer.bytes().len();
+            writer.sent(sent);
+            // Warm burst reuse: capacity stays covered by the lease -> 0 extra Readings::read().
+            reads.store(0, Ordering::SeqCst);
+            for i in 0..64i64 {
+                writer.push_empty_table(1, i).unwrap();
+            }
+            writer.answered_batch(0, None, 64);
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                0,
+                "warm FrameWriter burst must perform 0 Readings::read() calls"
+            );
+            let sent = writer.bytes().len();
+            writer.sent(sent);
+            writer.release_idle();
+        }
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "FrameWriter drop must refund Use::Sessions to exact 0"
+        );
+    }
+
+    /// W4-B3 (`CLAUDE.md §2`): `BatchFrame` matches `postcard::to_allocvec(&SqlAnswer::Batch(..))`
+    /// byte-for-byte across hits, misses, empty tables, and mid-batch `Refusal`s, and
+    /// `decode_prepared_batch` refuses hostile huge varint counts before allocating.
+    #[test]
+    fn batch_frame_matches_postcard_and_decode_prepared_batch_rejects_hostile_varint_count() {
+        let fed = crate::memory::tests::Fed::new(Some(4 << 30), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        let cols = [String::from("v")];
+        let encoded_cols = encode_columns(&cols);
+        let col_decoded = cols.len().saturating_mul(std::mem::size_of::<String>()) + 1;
+
+        let mut frame = writer.begin_batch(4).unwrap();
+        let mut open = frame
+            .open_point_item(0, &encoded_cols, 1, col_decoded)
+            .unwrap();
+        let val77 = Native::from_i64(77);
+        frame
+            .push_point_item_column(&mut open, 0, val77.as_ref())
+            .unwrap();
+        frame.finish_point_item(open).unwrap();
+        frame
+            .push_miss_point_item(&encoded_cols, col_decoded)
+            .unwrap();
+        frame.push_empty_table(1, 99).unwrap();
+        let refusal = amphora_api::invalid("constraint", "check failed");
+        frame.push_refusal(&refusal).unwrap();
+        frame.finish().unwrap();
+
+        let expected = postcard::to_allocvec(&SqlAnswer::Batch(vec![
+            Ok(Table {
+                columns: vec!["v".to_owned()],
+                rows: vec![vec![Value::Integer(77)]],
+                affected: 0,
+                last_insert_rowid: 0,
+            }),
+            Ok(Table {
+                columns: vec!["v".to_owned()],
+                rows: vec![],
+                affected: 0,
+                last_insert_rowid: 0,
+            }),
+            Ok(Table {
+                columns: vec![],
+                rows: vec![],
+                affected: 1,
+                last_insert_rowid: 99,
+            }),
+            Err(refusal),
+        ]))
+        .unwrap();
+        let bytes = writer.bytes();
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
+            expected.len()
+        );
+        assert_eq!(&bytes[4..], expected.as_slice());
+
+        // Hostile huge varint counts (u64::MAX and TX_MAX + 1) must refuse before any allocation.
+        let mut scratch = AmacScratch::new(&budget);
+        let mut huge = vec![EXEC_READ_BATCH_TAG, 0];
+        varint(&mut huge, u64::MAX);
+        assert!(
+            decode_prepared_batch(&huge, &mut scratch, |_| Ok(()))
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(scratch.len(), 0);
+        let mut over_tx = vec![EXEC_WRITE_BATCH_TAG, 0];
+        varint(
+            &mut over_tx,
+            u64::try_from(amphora_api::TX_MAX + 1).unwrap(),
+        );
+        assert!(
+            decode_prepared_batch(&over_tx, &mut scratch, |_| Ok(()))
+                .unwrap()
+                .is_err()
+        );
+        scratch.settle_idle();
+        drop(scratch);
+        drop(writer);
+        assert_eq!(budget.held(Use::Sessions), 0);
     }
 }

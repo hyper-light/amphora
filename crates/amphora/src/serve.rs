@@ -97,8 +97,8 @@ pub(crate) const CONTROL: u8 = b'H';
 /// [`SqlRequest`] or [`SqlAnswer`] raises it and is sent only at a version agreed that takes it
 /// (docs/design/client-protocol.md, decision 2). A format value. 3: Refusal gained
 /// Serialization ([`SQL_VERSION_SERIALIZATION`]). 4: prepared statements run by id
-/// ([`SQL_VERSION_PREPARED`]).
-pub const SQL_VERSION: u32 = 4;
+/// ([`SQL_VERSION_PREPARED`]). 5: native prepared batch reads/writes ([`SQL_VERSION_BATCH`]).
+pub const SQL_VERSION: u32 = 5;
 /// The oldest version of a `Q` connection's frames this side speaks. A format value.
 pub(crate) const SQL_VERSION_MIN: u32 = 1;
 /// The first `Q` version whose clients take [`Refusal::Serialization`]; an older one is sent the
@@ -107,6 +107,9 @@ pub(crate) const SQL_VERSION_SERIALIZATION: u32 = 3;
 /// The first `Q` version whose clients prepare a statement once and run it by its id
 /// ([`SqlRequest::Prepare`] through [`SqlRequest::ClosePrepared`]); an older one is refused them.
 pub(crate) const SQL_VERSION_PREPARED: u32 = 4;
+/// The first `Q` version whose clients send native prepared batch frames
+/// ([`SqlRequest::ExecReadBatch`], [`SqlRequest::ExecWriteBatch`]); an older one is refused them.
+pub(crate) const SQL_VERSION_BATCH: u32 = 5;
 /// The challenge's length: SHA-256's output length (FIPS 180-4), HMAC-SHA256's block of proof.
 pub(crate) const NONCE: usize = 32;
 /// HMAC-SHA256's tag length (RFC 2104 with SHA-256: 32 bytes).
@@ -952,13 +955,32 @@ pub enum SqlRequest {
     /// Version 4: prepared statement `id` dropped, its memory given back: answered
     /// [`SqlAnswer::Closed`].
     ClosePrepared { id: u32 },
+    /// Version 5: prepared read `id` run once per parameter list in `batch`, answered in order
+    /// with [`SqlAnswer::Batch`].
+    ExecReadBatch {
+        id: u32,
+        #[serde(deserialize_with = "bounded_batch")]
+        batch: Vec<Vec<Value>>,
+    },
+    /// Version 5: prepared write `id` run once per parameter list in `batch` (each item its own
+    /// autocommit statement with independent error isolation), answered in order with
+    /// [`SqlAnswer::Batch`].
+    ExecWriteBatch {
+        id: u32,
+        #[serde(deserialize_with = "bounded_batch")]
+        batch: Vec<Vec<Value>>,
+    },
 }
 
 impl SqlRequest {
     /// The tables its answer holds when it is not refused.
     pub fn tables(&self) -> usize {
         match self {
-            Self::Hello { .. } | Self::Prepare { .. } | Self::ClosePrepared { .. } => 0,
+            Self::Hello { .. }
+            | Self::Prepare { .. }
+            | Self::ClosePrepared { .. }
+            | Self::ExecReadBatch { .. }
+            | Self::ExecWriteBatch { .. } => 0,
             Self::Write(statements) => statements.len(),
             Self::Read(_) | Self::ExecRead { .. } | Self::ExecWrite { .. } => 1,
             Self::ExecWriteTx { ops } => ops.len(),
@@ -974,6 +996,7 @@ impl SqlRequest {
             | Self::ExecWrite { .. }
             | Self::ExecWriteTx { .. }
             | Self::ClosePrepared { .. } => SQL_VERSION_PREPARED,
+            Self::ExecReadBatch { .. } | Self::ExecWriteBatch { .. } => SQL_VERSION_BATCH,
         }
     }
 }
@@ -997,6 +1020,162 @@ fn bounded_ops<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(u32, Vec<V
             .map(|Op(id, params)| (id, params))
             .collect(),
     )
+}
+
+/// A prepared batch's parameter lists (`SqlRequest::ExecReadBatch` / `ExecWriteBatch`): at most
+/// `TX_MAX` items, each item bounded by `TX_MAX` parameters, and total decoded memory bounded by
+/// `REQUEST_MAX` without pre-allocating from untrusted varint counts (`CLAUDE.md §2`).
+fn bounded_batch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<Value>>, D::Error> {
+    use serde::de::{self, SeqAccess, Visitor};
+
+    #[derive(Deserialize)]
+    struct Item(#[serde(deserialize_with = "bounded_params")] Vec<Value>);
+
+    struct BatchVisitor;
+    impl<'de> Visitor<'de> for BatchVisitor {
+        type Value = Vec<Vec<Value>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {} batch items", amphora_api::TX_MAX)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if seq.size_hint().is_some_and(|n| n > amphora_api::TX_MAX) {
+                return Err(de::Error::custom("batch item count exceeds bound"));
+            }
+            let mut items = Vec::new();
+            let mut bytes = 0usize;
+            for _ in 0..amphora_api::TX_MAX {
+                let Some(Item(params)) = seq.next_element()? else {
+                    return Ok(items);
+                };
+                bytes = bytes
+                    .checked_add(std::mem::size_of::<Vec<Value>>())
+                    .ok_or_else(|| de::Error::custom("batch size overflow"))?;
+                for value in &params {
+                    bytes = bytes
+                        .checked_add(value_bytes(value))
+                        .ok_or_else(|| de::Error::custom("batch size overflow"))?;
+                }
+                if bytes > amphora_api::REQUEST_MAX {
+                    return Err(de::Error::custom("batch decoded bytes exceed bound"));
+                }
+                items.push(params);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("batch item count exceeds bound"));
+            }
+            Ok(items)
+        }
+    }
+
+    d.deserialize_seq(BatchVisitor)
+}
+
+fn refusal_payload_bytes(refusal: &Refusal) -> usize {
+    match refusal {
+        Refusal::Conflict { family, key, .. } => family.len().saturating_add(key.len()),
+        Refusal::TooLarge { what, .. } => what.len(),
+        Refusal::Invalid { what, why } | Refusal::Serialization { what, why } => {
+            what.len().saturating_add(why.len())
+        }
+        Refusal::Unavailable(why) | Refusal::Fenced(why) => why.len(),
+        Refusal::Full { .. }
+        | Refusal::Compacted { .. }
+        | Refusal::Ahead { .. }
+        | Refusal::Timeout
+        | Refusal::UnknownOutcome
+        | Refusal::NotLeader { .. } => 0,
+    }
+}
+
+/// Decoded byte footprint of one [`SqlAnswer::Batch`] item, matching `bounded_batch_results`.
+pub(crate) fn batch_item_decoded_bytes(item: &Result<Table, Refusal>) -> usize {
+    let base = std::mem::size_of::<Result<Table, Refusal>>();
+    match item {
+        Ok(table) => {
+            let cols = table.columns.iter().fold(0usize, |acc, col| {
+                acc.saturating_add(std::mem::size_of::<String>())
+                    .saturating_add(col.len())
+            });
+            let rows = table.rows.iter().fold(0usize, |acc, row| {
+                let r = row.iter().fold(std::mem::size_of::<Vec<Value>>(), |s, v| {
+                    s.saturating_add(value_bytes(v))
+                });
+                acc.saturating_add(r)
+            });
+            base.saturating_add(cols).saturating_add(rows)
+        }
+        Err(refusal) => base.saturating_add(refusal_payload_bytes(refusal)),
+    }
+}
+
+/// A batch answer's per-item results (`SqlAnswer::Batch`): at most `TX_MAX` items and total
+/// decoded memory bounded by `RESULT_MAX` without pre-allocating from untrusted varint counts.
+fn bounded_batch_results<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<Result<Table, Refusal>>, D::Error> {
+    use serde::de::{self, SeqAccess, Visitor};
+
+    struct ResultsVisitor;
+    impl<'de> Visitor<'de> for ResultsVisitor {
+        type Value = Vec<Result<Table, Refusal>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {} batch answers", amphora_api::TX_MAX)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            if seq.size_hint().is_some_and(|n| n > amphora_api::TX_MAX) {
+                return Err(de::Error::custom("batch answer count exceeds bound"));
+            }
+            let mut out = Vec::new();
+            let mut bytes = 0usize;
+            for _ in 0..amphora_api::TX_MAX {
+                let Some(item) = seq.next_element::<Result<Table, Refusal>>()? else {
+                    return Ok(out);
+                };
+                bytes = bytes
+                    .checked_add(std::mem::size_of::<Result<Table, Refusal>>())
+                    .ok_or_else(|| de::Error::custom("batch answer size overflow"))?;
+                match &item {
+                    Ok(table) => {
+                        for col in &table.columns {
+                            bytes = bytes
+                                .checked_add(std::mem::size_of::<String>())
+                                .and_then(|n| n.checked_add(col.len()))
+                                .ok_or_else(|| de::Error::custom("batch answer size overflow"))?;
+                        }
+                        for row in &table.rows {
+                            bytes = bytes
+                                .checked_add(std::mem::size_of::<Vec<Value>>())
+                                .ok_or_else(|| de::Error::custom("batch answer size overflow"))?;
+                            for value in row {
+                                bytes = bytes.checked_add(value_bytes(value)).ok_or_else(|| {
+                                    de::Error::custom("batch answer size overflow")
+                                })?;
+                            }
+                        }
+                    }
+                    Err(refusal) => {
+                        bytes = bytes
+                            .checked_add(refusal_payload_bytes(refusal))
+                            .ok_or_else(|| de::Error::custom("batch answer size overflow"))?;
+                    }
+                }
+                if bytes > amphora_api::RESULT_MAX {
+                    return Err(de::Error::custom("batch answer allocation exceeds bound"));
+                }
+                out.push(item);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("batch answer count exceeds bound"));
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_seq(ResultsVisitor)
 }
 
 /// The tables of one answer at most: a request's statements, `TX_MAX` at most.
@@ -1038,6 +1217,10 @@ pub enum SqlAnswer {
     },
     /// Version 4: [`SqlRequest::ClosePrepared`]'s statement dropped.
     Closed,
+    /// Version 5: per-item outcomes of [`SqlRequest::ExecReadBatch`] or
+    /// [`SqlRequest::ExecWriteBatch`], in the order asked: each item either its [`Table`] or its
+    /// typed [`Refusal`] (with prior and subsequent items unaffected).
+    Batch(#[serde(deserialize_with = "bounded_batch_results")] Vec<Result<Table, Refusal>>),
 }
 
 /// A `Q` connection's prepared statements (version 4) where each request compiles its SQL (the
@@ -1305,6 +1488,12 @@ pub(crate) fn request_bytes(request: &SqlRequest) -> Result<u64, Refusal> {
             .iter()
             .map(|(_, p)| params(p))
             .fold(0, usize::saturating_add),
+        SqlRequest::ExecReadBatch { batch, .. } | SqlRequest::ExecWriteBatch { batch, .. } => {
+            batch.iter().map(|p| params(p)).fold(
+                std::mem::size_of::<Vec<Vec<Value>>>(),
+                usize::saturating_add,
+            )
+        }
     };
     u64::try_from(bytes).map_err(|_| amphora_api::invalid("SQL bytes", "past u64"))
 }
@@ -1738,6 +1927,123 @@ impl Shared {
                     _held: None,
                 }));
             }
+            SqlRequest::ExecReadBatch { id, batch } => {
+                let sql = match prepared.sql(id) {
+                    Ok(sql) => sql.to_owned(),
+                    Err(refusal) => return Ok(Frames::one(refused_frame(refusal)?)),
+                };
+                match crate::sql::selects(&sql).map_err(sql_refusal) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(Frames::one(refused_frame(amphora_api::invalid(
+                            "SQL read",
+                            "a read runs no statement that writes",
+                        ))?));
+                    }
+                    Err(refusal) => return Ok(Frames::one(refused_frame(refusal)?)),
+                }
+                let mut results = Vec::new();
+                let mut batch_charged = Charged::new();
+                for params in batch {
+                    let stmt = Statement {
+                        sql: sql.clone(),
+                        params,
+                    };
+                    let item = match self.db.query_local(until, move |c| {
+                        let mut charged = Charged::new();
+                        let mut spill = Spill::None;
+                        tables(c, vec![stmt], &mut charged, &mut spill)
+                    }) {
+                        Ok(mut list) => match list.pop() {
+                            Some(table) => Ok(table),
+                            None => Err(Refusal::Unavailable("no table answered".into())),
+                        },
+                        Err(refusal) => {
+                            Err(if agreed.is_some_and(|v| v >= SQL_VERSION_SERIALIZATION) {
+                                refusal
+                            } else {
+                                refusal.without_serialization()
+                            })
+                        }
+                    };
+                    let item_bytes = batch_item_decoded_bytes(&item);
+                    if let Err(refusal) = batch_charged.row(item_bytes) {
+                        return Ok(Frames::one(refused_frame(refusal)?));
+                    }
+                    results.push(item);
+                }
+                return match frame(&SqlAnswer::Batch(results)) {
+                    Ok(encoded) => Ok(Frames::one(encoded)),
+                    Err(err) => match err.downcast::<Refusal>() {
+                        Ok(refusal) => Ok(Frames::one(refused_frame(refusal)?)),
+                        Err(other) => Err(other),
+                    },
+                };
+            }
+            SqlRequest::ExecWriteBatch { id, batch } => {
+                if self.cut.load(Ordering::Relaxed) {
+                    return Ok(Frames::one(refused_frame(Refusal::Unavailable(
+                        "this member is cut off (a drill)".into(),
+                    ))?));
+                }
+                let sql = match prepared.sql(id) {
+                    Ok(sql) => sql.to_owned(),
+                    Err(refusal) => return Ok(Frames::one(refused_frame(refusal)?)),
+                };
+                let mut results = Vec::new();
+                let mut batch_charged = Charged::new();
+                let mut committed_any = false;
+                for params in batch {
+                    let stmt = Statement {
+                        sql: sql.clone(),
+                        params,
+                    };
+                    let item = match self.db.call(
+                        until,
+                        crate::database::AnswerMax::bytes(amphora_api::RESULT_MAX),
+                        move |c| {
+                            let mut charged = Charged::new();
+                            let mut spill = Spill::None;
+                            tables(c, vec![stmt], &mut charged, &mut spill)
+                        },
+                    ) {
+                        Ok(mut list) => {
+                            committed_any = true;
+                            match list.pop() {
+                                Some(table) => Ok(table),
+                                None => Err(Refusal::Unavailable("no table answered".into())),
+                            }
+                        }
+                        Err(refusal) => {
+                            Err(if agreed.is_some_and(|v| v >= SQL_VERSION_SERIALIZATION) {
+                                refusal
+                            } else {
+                                refusal.without_serialization()
+                            })
+                        }
+                    };
+                    let item_bytes = batch_item_decoded_bytes(&item);
+                    if let Err(refusal) = batch_charged.row(item_bytes) {
+                        return Ok(Frames::one(refused_frame(if committed_any {
+                            Refusal::UnknownOutcome
+                        } else {
+                            refusal
+                        })?));
+                    }
+                    results.push(item);
+                }
+                return match frame(&SqlAnswer::Batch(results)) {
+                    Ok(encoded) => Ok(Frames::one(encoded)),
+                    Err(err) => match err.downcast::<Refusal>() {
+                        Ok(refusal) => Ok(Frames::one(refused_frame(if committed_any {
+                            Refusal::UnknownOutcome
+                        } else {
+                            refusal
+                        })?)),
+                        Err(other) => Err(other),
+                    },
+                };
+            }
             request => match prepared.resolve(request) {
                 Ok(resolved) => resolved,
                 Err(refusal) => return Ok(Frames::one(refused_frame(refusal)?)),
@@ -1791,7 +2097,9 @@ impl Shared {
             | SqlRequest::ExecRead { .. }
             | SqlRequest::ExecWrite { .. }
             | SqlRequest::ExecWriteTx { .. }
-            | SqlRequest::ClosePrepared { .. } => Err(amphora_api::invalid(
+            | SqlRequest::ClosePrepared { .. }
+            | SqlRequest::ExecReadBatch { .. }
+            | SqlRequest::ExecWriteBatch { .. } => Err(amphora_api::invalid(
                 "SQL request",
                 "a prepared request reached the store unresolved",
             )),
@@ -2490,9 +2798,39 @@ pub trait SqlPipe {
     fn close_prepared(&mut self, id: u32) -> anyhow::Result<()> {
         self.ask(&SqlRequest::ClosePrepared { id })?.into_closed()
     }
+
+    /// Prepared read `id` run once per parameter list in `batch`: each item's table or refusal.
+    fn exec_read_batch(
+        &mut self,
+        id: u32,
+        batch: Vec<Vec<Value>>,
+    ) -> anyhow::Result<Vec<Result<Table, Refusal>>> {
+        self.ask(&SqlRequest::ExecReadBatch { id, batch })?
+            .into_batch()
+    }
+
+    /// Prepared write `id` run once per parameter list in `batch` (each item its own autocommit
+    /// statement): each item's table or refusal.
+    fn exec_write_batch(
+        &mut self,
+        id: u32,
+        batch: Vec<Vec<Value>>,
+    ) -> anyhow::Result<Vec<Result<Table, Refusal>>> {
+        self.ask(&SqlRequest::ExecWriteBatch { id, batch })?
+            .into_batch()
+    }
 }
 
 impl SqlAnswer {
+    /// The answer's batch outcomes; its top-level refusal (a [`Refusal`] inside the error); or an
+    /// error naming the answer that came instead.
+    pub fn into_batch(self) -> anyhow::Result<Vec<Result<Table, Refusal>>> {
+        match self {
+            Self::Batch(results) => Ok(results),
+            Self::Refused(refusal) => Err(refusal.into()),
+            other => bail!("a batch request answered {}", other.kind()),
+        }
+    }
     /// The answer's tables; its refusal (a [`Refusal`] inside the error); or an error naming the
     /// answer that came instead.
     pub fn into_tables(self) -> anyhow::Result<Vec<Table>> {
@@ -2549,6 +2887,7 @@ impl SqlAnswer {
             Self::Rows { .. } => "Rows",
             Self::Prepared { .. } => "Prepared",
             Self::Closed => "Closed",
+            Self::Batch(_) => "Batch",
         }
     }
 }

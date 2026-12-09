@@ -153,19 +153,33 @@ impl DaemonMetrics {
         }
     }
 
-    pub fn query_finished(&self, protocol: Protocol, ok: bool, elapsed: Duration) {
+    pub fn queries_finished(&self, protocol: Protocol, ok: u64, err: u64, elapsed: Duration) {
         let idx = protocol.index();
-        let target = if ok {
-            self.queries_ok.get(idx)
-        } else {
-            self.queries_err.get(idx)
-        };
-        if let Some(counter) = target {
-            counter.fetch_add(1, Ordering::Relaxed);
+        if ok > 0
+            && let Some(counter) = self.queries_ok.get(idx)
+        {
+            counter.fetch_add(ok, Ordering::Relaxed);
         }
-        if let Some(ns_slot) = self.query_duration_ns.get(idx) {
+        if err > 0
+            && let Some(counter) = self.queries_err.get(idx)
+        {
+            counter.fetch_add(err, Ordering::Relaxed);
+        }
+        if (ok > 0 || err > 0)
+            && let Some(ns_slot) = self.query_duration_ns.get(idx)
+        {
             let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-            ns_slot.fetch_add(ns, Ordering::Relaxed);
+            if ns > 0 {
+                ns_slot.fetch_add(ns, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn query_finished(&self, protocol: Protocol, ok: bool, elapsed: Duration) {
+        if ok {
+            self.queries_finished(protocol, 1, 0, elapsed);
+        } else {
+            self.queries_finished(protocol, 0, 1, elapsed);
         }
     }
 

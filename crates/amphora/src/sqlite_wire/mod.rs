@@ -16,6 +16,7 @@ mod session;
 
 pub use db::SqliteVersionedDb;
 pub(crate) use frames::{
-    FrameReader, FrameWriter, Next, PreparedExec, ROWS_MAX, decode_prepared_exec,
+    AmacScratch, DecodedBatch, FrameReader, FrameWriter, Next, PreparedExec, ROWS_MAX,
+    decode_prepared_batch, decode_prepared_exec, decode_single_i64_exec_read,
 };
-pub(crate) use session::{BurstStep, Op, Session, WriteReply};
+pub(crate) use session::{BurstStep, Op, PointBatchOutcome, Session, WriteReply};

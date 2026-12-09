@@ -3127,3 +3127,902 @@ fn database_open_and_replicated_fail_closed_on_versioned_metadata_eacces_without
     drop(client);
     reopened.shutdown().unwrap();
 }
+
+/// W4-B3 (`T-T1.3.1`): sparse `?2` and multi-param `ExecRead` pipelines over TCP and UDS guard
+/// `Param(1)` strictly — never misbinding a single `?1` integer into `?2` or fabricating rows —
+/// while adjacent `Param(1)` lookups still answer cleanly in pipeline order.
+#[test]
+fn sparse_param2_and_multi_param_exec_read_pipeline_never_misbinds_or_fabricates_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE sp (id INTEGER PRIMARY KEY, tag TEXT NOT NULL, v INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let seed: Vec<Statement> = (1..=64)
+        .map(|id| {
+            let tag = if id % 2 == 0 { "even" } else { "odd" };
+            st(
+                "INSERT INTO sp (id, tag, v) VALUES (?1, ?2, ?3)",
+                vec![
+                    Value::Integer(id),
+                    Value::Text(tag.to_owned()),
+                    Value::Integer(id * 10),
+                ],
+            )
+        })
+        .collect();
+    setup.write(seed).unwrap();
+    drop(setup);
+
+    for use_uds in [false, true] {
+        let mut tcp_conn;
+        let mut uds_conn;
+        let pipe: &mut dyn amphora::serve::SqlPipe = if use_uds {
+            uds_conn = amphora::daemon::LocalOwnerClient::connect(
+                daemon.local_path().unwrap(),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            &mut uds_conn
+        } else {
+            tcp_conn = tcp(&daemon);
+            &mut tcp_conn
+        };
+
+        let (sparse2, _) = pipe.prepare("SELECT v FROM sp WHERE id = ?2").unwrap();
+        let (multi, _) = pipe
+            .prepare("SELECT v FROM sp WHERE id = ?1 AND tag = ?2")
+            .unwrap();
+        let (point1, _) = pipe.prepare("SELECT v FROM sp WHERE id = ?1").unwrap();
+
+        // 1) Sparse `?2` given only 1 integer param: `?2` is NULL -> MUST return 0 rows, never
+        //    misbind param 1 as `?2` via the single-i64 AMAC fast path.
+        let single_arg_sparse: Vec<SqlRequest> = (1..=32)
+            .map(|id| SqlRequest::ExecRead {
+                id: sparse2,
+                params: vec![Value::Integer(id)],
+            })
+            .collect();
+        let sparse_single_ans = pipe.pipeline(&single_arg_sparse).unwrap();
+        assert_eq!(sparse_single_ans.len(), 32, "uds={use_uds}");
+        for (idx, ans) in sparse_single_ans.into_iter().enumerate() {
+            assert!(
+                table_of(ans).rows.is_empty(),
+                "uds={use_uds} idx={idx}: sparse ?2 with 1 param must return 0 rows, never misbind ?1"
+            );
+        }
+
+        // 2) Sparse `?2` given `[Null, Integer(id)]`: MUST return exact matching rows.
+        let valid_sparse: Vec<SqlRequest> = (1..=32)
+            .map(|id| SqlRequest::ExecRead {
+                id: sparse2,
+                params: vec![Value::Null, Value::Integer(id)],
+            })
+            .collect();
+        let sparse_ans = pipe.pipeline(&valid_sparse).unwrap();
+        assert_eq!(sparse_ans.len(), 32, "uds={use_uds}");
+        for (idx, ans) in sparse_ans.into_iter().enumerate() {
+            let id = i64::try_from(idx).unwrap() + 1;
+            assert_eq!(
+                table_of(ans).rows,
+                [[Value::Integer(id * 10)]],
+                "uds={use_uds} sparse ?2 id={id}"
+            );
+        }
+
+        // 3) Multi-param pipeline with matching and non-matching tag predicates + interleaved
+        //    normal `Param(1)` single-i64 AMAC waves and non-i64 parameter values.
+        let mut mixed = Vec::new();
+        for id in 1..=16i64 {
+            mixed.push(SqlRequest::ExecRead {
+                id: point1,
+                params: vec![Value::Integer(id)],
+            });
+        }
+        for id in 1..=16i64 {
+            mixed.push(SqlRequest::ExecRead {
+                id: multi,
+                params: vec![Value::Integer(id), Value::Text("even".to_owned())],
+            });
+        }
+        mixed.push(SqlRequest::ExecRead {
+            id: sparse2,
+            params: vec![Value::Integer(999)],
+        });
+        mixed.push(SqlRequest::ExecRead {
+            id: sparse2,
+            params: vec![Value::Null, Value::Integer(42)],
+        });
+        mixed.push(SqlRequest::ExecRead {
+            id: point1,
+            params: vec![Value::Text("not-an-int".to_owned())],
+        });
+        for id in 17..=32i64 {
+            mixed.push(SqlRequest::ExecRead {
+                id: point1,
+                params: vec![Value::Integer(id)],
+            });
+        }
+
+        let answers = pipe.pipeline(&mixed).unwrap();
+        assert_eq!(answers.len(), mixed.len(), "uds={use_uds}");
+        let mut it = answers.into_iter();
+        for id in 1..=16i64 {
+            assert_eq!(
+                table_of(it.next().unwrap()).rows,
+                [[Value::Integer(id * 10)]],
+                "uds={use_uds} prefix AMAC id={id}"
+            );
+        }
+        for id in 1..=16i64 {
+            let expected = if id % 2 == 0 {
+                vec![vec![Value::Integer(id * 10)]]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                table_of(it.next().unwrap()).rows,
+                expected,
+                "uds={use_uds} multi-param id={id}"
+            );
+        }
+        assert!(
+            table_of(it.next().unwrap()).rows.is_empty(),
+            "uds={use_uds}: sparse ?2 single param mid-burst must return 0 rows"
+        );
+        assert_eq!(
+            table_of(it.next().unwrap()).rows,
+            [[Value::Integer(420)]],
+            "uds={use_uds}: sparse ?2 valid mid-burst must return row 42"
+        );
+        assert!(
+            table_of(it.next().unwrap()).rows.is_empty(),
+            "uds={use_uds}: non-i64 param on integer PK must return 0 rows"
+        );
+        for id in 17..=32i64 {
+            assert_eq!(
+                table_of(it.next().unwrap()).rows,
+                [[Value::Integer(id * 10)]],
+                "uds={use_uds} suffix AMAC id={id}"
+            );
+        }
+        assert!(it.next().is_none());
+    }
+}
+
+/// W4-B3 (`AC-MB.1.2`, `T-T1.3.1`): while a concurrent writer holds an undurable commit, a
+/// pipelined `P=64` `ExecRead` AMAC batch (and a 64-key `ExecReadBatch`) answers immediately on
+/// the pinned durable snapshot with ZERO flush stalls, observes the write once durable, and
+/// cleanly emits earlier admitted replies before returning a typed `Refusal::TooLarge` on an
+/// oversized mid-batch row under tight `Use::Sessions` budget with 0 leaked bytes.
+#[test]
+fn concurrent_undurable_writer_never_stalls_pipelined_amac_read_and_mid_batch_budget_refuses_cleanly()
+ {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = amphora::memory::Budget::new(Box::new(CountingLimit {
+        limit: Arc::clone(&limit),
+        reads: Arc::clone(&reads),
+    }));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE amac_t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let mut seed: Vec<Statement> = (1..=64)
+        .map(|id| {
+            st(
+                "INSERT INTO amac_t (id, v) VALUES (?1, ?2)",
+                vec![Value::Integer(id), Value::Text(format!("val-{id}"))],
+            )
+        })
+        .collect();
+    let big_payload = "X".repeat(64 << 10);
+    seed.push(st(
+        "INSERT INTO amac_t (id, v) VALUES (65, ?1)",
+        vec![Value::Text(big_payload)],
+    ));
+    setup.write(seed).unwrap();
+    drop(setup);
+
+    let raw_writer = daemon.sqlite().connect().unwrap();
+    let storage = raw_writer.versioned_storage().unwrap();
+    // Hold an undurable commit on a concurrent connection.
+    raw_writer.set_versioned_deferred_sync(true);
+    raw_writer
+        .execute("UPDATE amac_t SET v = 'undurable-v2' WHERE id = 1")
+        .unwrap();
+    let deferred_fence = raw_writer.last_versioned_commit_fence();
+    let durable_before = storage.durable_published();
+    assert!(
+        deferred_fence.ts > durable_before,
+        "non-vacuity: concurrent writer must hold an undurable commit ({deferred_fence:?} > {durable_before:?})"
+    );
+
+    let mut conn = tcp(&daemon);
+    let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+    let (sel, _) = pipe.prepare("SELECT v FROM amac_t WHERE id = ?1").unwrap();
+
+    // 1) Pipelined P=64 ExecRead AMAC wave MUST answer immediately without stalling or triggering
+    //    any flush of the concurrent undurable commit.
+    let wave: Vec<SqlRequest> = (1..=64)
+        .map(|id| SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(id)],
+        })
+        .collect();
+    let answers = pipe.pipeline(&wave).unwrap();
+    assert_eq!(answers.len(), 64);
+    for (idx, ans) in answers.into_iter().enumerate() {
+        let id = i64::try_from(idx).unwrap() + 1;
+        assert_eq!(
+            table_of(ans).rows,
+            [[Value::Text(format!("val-{id}"))]],
+            "pipelined AMAC read while writer undurable must observe durable snapshot at id={id}"
+        );
+    }
+    assert!(
+        storage.durable_published() < deferred_fence.ts,
+        "pipelined AMAC ExecRead wave must not flush or stall on concurrent undurable writer"
+    );
+
+    // 2) Native 64-key ExecReadBatch MUST also answer immediately without flushing.
+    let batch_keys: Vec<Vec<Value>> = (1..=64).map(|id| vec![Value::Integer(id)]).collect();
+    let batch_res = pipe.exec_read_batch(sel, batch_keys).unwrap();
+    assert_eq!(batch_res.len(), 64);
+    for (idx, item) in batch_res.into_iter().enumerate() {
+        let id = i64::try_from(idx).unwrap() + 1;
+        assert_eq!(item.unwrap().rows, [[Value::Text(format!("val-{id}"))]]);
+    }
+    assert!(
+        storage.durable_published() < deferred_fence.ts,
+        "ExecReadBatch AMAC fast path must not flush or stall on concurrent undurable writer"
+    );
+
+    // 3) Once the concurrent writer's commit becomes durable, the next burst observes it.
+    storage.kick_durable_flusher();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while storage.durable_published() < deferred_fence.ts {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "concurrent writer commit never became durable"
+        );
+        std::thread::yield_now();
+    }
+    let after = pipe.pipeline(&wave[..4]).unwrap();
+    assert_eq!(
+        table_of(after.into_iter().next().unwrap()).rows,
+        [[Value::Text("undurable-v2".to_owned())]],
+        "burst after commit durability must observe the updated row"
+    );
+
+    // 4) Mid-batch Use::Sessions budget refusal: 16 small rows, then id=65 (64 KiB payload),
+    //    then 16 more small rows under an 8 KiB headroom limit -> prefix emitted cleanly, id=65
+    //    refused TooLarge, suffix emitted cleanly, 0 leaked budget bytes on drop.
+    let mut mid_refuse = Vec::new();
+    for id in 2..=17i64 {
+        mid_refuse.push(SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(id)],
+        });
+    }
+    mid_refuse.push(SqlRequest::ExecRead {
+        id: sel,
+        params: vec![Value::Integer(65)],
+    });
+    for id in 18..=33i64 {
+        mid_refuse.push(SqlRequest::ExecRead {
+            id: sel,
+            params: vec![Value::Integer(id)],
+        });
+    }
+    limit.store(held_total(&budget) + (8 << 10), Ordering::SeqCst);
+    let mid_answers = pipe.pipeline(&mid_refuse).unwrap();
+    limit.store(1 << 40, Ordering::SeqCst);
+    assert_eq!(mid_answers.len(), 33);
+    let mut it = mid_answers.into_iter();
+    for id in 2..=17i64 {
+        assert_eq!(
+            table_of(it.next().unwrap()).rows,
+            [[Value::Text(format!("val-{id}"))]],
+            "prefix frame id={id} before mid-batch refusal must succeed"
+        );
+    }
+    let big_ans = it.next().unwrap();
+    assert!(
+        matches!(big_ans, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+        "mid-batch 64 KiB row under 8 KiB headroom must refuse TooLarge, got {big_ans:?}"
+    );
+    for id in 18..=33i64 {
+        assert_eq!(
+            table_of(it.next().unwrap()).rows,
+            [[Value::Text(format!("val-{id}"))]],
+            "suffix frame id={id} after mid-batch refusal must succeed"
+        );
+    }
+    assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+    drop(conn);
+    drop(raw_writer);
+
+    let zero_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while budget.held(amphora::memory::Use::Sessions) != 0 {
+        assert!(
+            std::time::Instant::now() < zero_deadline,
+            "Use::Sessions leaked after mid-batch refusal: {}",
+            budget.held(amphora::memory::Use::Sessions)
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// W4-B3 (`T-T1.3.1`): a `P=128` homogeneous `ExecWrite` wave with a mid-batch constraint error
+/// isolates the failing write without disturbing prior or subsequent writes, fences every
+/// committed reply on `durable_published() >= fence_ts`, and survives `SIGKILL` against a real
+/// `amphora start` process (`P=256`).
+#[test]
+fn exec_write_homogeneous_wave_isolates_mid_batch_error_and_survives_sigkill() {
+    // Part 1: in-process verification of `durable_published() >= fence_ts` + mid-batch constraint
+    // isolation on a P=128 homogeneous wave.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start_versioned(spec(dir.path())).unwrap();
+        let mut conn = tcp(&daemon);
+        let pipe: &mut dyn amphora::serve::SqlPipe = &mut conn;
+        pipe.ask(&SqlRequest::Write(vec![st(
+            "CREATE TABLE ww (id INTEGER PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 0))",
+            vec![],
+        )]))
+        .unwrap();
+        let (ins, _) = pipe
+            .prepare("INSERT INTO ww (id, v) VALUES (?1, ?2)")
+            .unwrap();
+        let raw = daemon.sqlite().connect().unwrap();
+        let storage = raw.versioned_storage().unwrap();
+        let durable_before = storage.durable_published();
+
+        let mut reqs = Vec::with_capacity(128);
+        for i in 1..=128i64 {
+            let val = if i == 64 { -1 } else { i * 3 };
+            reqs.push(SqlRequest::ExecWrite {
+                id: ins,
+                params: vec![Value::Integer(i), Value::Integer(val)],
+            });
+        }
+        let answers = pipe.pipeline(&reqs).unwrap();
+        let durable_after = storage.durable_published();
+        assert!(
+            durable_after > durable_before,
+            "homogeneous ExecWrite wave must advance durable_published ({durable_after:?} > {durable_before:?})"
+        );
+        assert_eq!(answers.len(), 128);
+        for (idx, ans) in answers.into_iter().enumerate() {
+            let id = i64::try_from(idx).unwrap() + 1;
+            if id == 64 {
+                assert!(
+                    matches!(ans, SqlAnswer::Refused(Refusal::Invalid { .. })),
+                    "mid-wave CHECK violation at id=64 must return Invalid, got {ans:?}"
+                );
+            } else {
+                assert_eq!(
+                    table_of(ans).affected,
+                    1,
+                    "write at id={id} must commit cleanly"
+                );
+            }
+        }
+        let rows = conn
+            .read(st("SELECT id, v FROM ww ORDER BY id", vec![]))
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 127);
+        assert!(rows.iter().all(|r| r[0] != Value::Integer(64)));
+    }
+
+    // Part 2: real subprocess `amphora start` with P=256 homogeneous ExecWrite wave + mid-batch
+    // UNIQUE violation -> immediate SIGKILL + restart -> exact survival of all 255 committed rows.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let server = Server::start(&amphora_bin(), &data).unwrap();
+    let mut client = server.connect(Transport::Tcp).unwrap();
+    client
+        .write(vec![st(
+            "CREATE TABLE kw (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+            vec![],
+        )])
+        .unwrap();
+    let (ins, _) = client
+        .pipe()
+        .prepare("INSERT INTO kw (id, v) VALUES (?1, ?2)")
+        .unwrap();
+
+    let mut reqs = Vec::with_capacity(256);
+    for i in 1..=256i64 {
+        // Duplicate key id=10 at slot 128 triggers a UNIQUE constraint error mid-wave.
+        let key = if i == 128 { 10 } else { i };
+        reqs.push(SqlRequest::ExecWrite {
+            id: ins,
+            params: vec![Value::Integer(key), Value::Integer(i * 11)],
+        });
+    }
+    let answers = client.pipe().pipeline(&reqs).unwrap();
+    assert_eq!(answers.len(), 256);
+    for (idx, ans) in answers.into_iter().enumerate() {
+        let slot = i64::try_from(idx).unwrap() + 1;
+        if slot == 128 {
+            assert!(
+                matches!(ans, SqlAnswer::Refused(Refusal::Invalid { .. })),
+                "slot 128 duplicate key must fail with Invalid, got {ans:?}"
+            );
+        } else {
+            assert_eq!(table_of(ans).affected, 1, "slot {slot} must commit");
+        }
+    }
+    drop(client);
+
+    // SIGKILL + restart and verify every single acknowledged write survived intact.
+    let restarted = server.kill_and_restart().unwrap();
+    let mut verify = restarted.connect(Transport::Tcp).unwrap();
+    let rows = verify
+        .read(st("SELECT id, v FROM kw ORDER BY id", vec![]))
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 255);
+    let mut expected_rows = Vec::with_capacity(255);
+    for i in 1..=256i64 {
+        if i != 128 {
+            expected_rows.push(vec![Value::Integer(i), Value::Integer(i * 11)]);
+        }
+    }
+    assert_eq!(
+        rows, expected_rows,
+        "all 255 committed writes from P=256 homogeneous wave must survive SIGKILL"
+    );
+}
+
+/// W4-B3 (`CLAUDE.md §2`, `AC-MB.1.2`, `T-T1.3.1`): end-to-end verification of native
+/// `SqlRequest::ExecReadBatch` and `SqlRequest::ExecWriteBatch` over TCP & UDS: valid 64/256
+/// batches, empty batch, mid-batch error isolation + SIGKILL durability, schema-change
+/// invalidation, tight memory budget refusal with 0 leaked bytes, hostile huge varint count DoS
+/// refusal before allocation, backwards-compatible postcard variant discriminants + v4 refusal,
+/// and counting-budget single-read lease amortization.
+#[test]
+fn exec_read_batch_and_exec_write_batch_roundtrip_bounds_schema_sigkill_and_compat() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 1) Backwards-compatible postcard variant discriminant indices: existing 0..=7 unchanged,
+    //    new ExecReadBatch = 8, ExecWriteBatch = 9; SqlAnswer existing 0..=5 unchanged, Batch = 6.
+    let req_cases: &[(u8, SqlRequest)] = &[
+        (
+            0,
+            SqlRequest::Hello {
+                oldest: 1,
+                newest: 5,
+            },
+        ),
+        (1, SqlRequest::Write(vec![])),
+        (2, SqlRequest::Read(st("SELECT 1", vec![]))),
+        (
+            3,
+            SqlRequest::Prepare {
+                sql: "SELECT 1".into(),
+            },
+        ),
+        (
+            4,
+            SqlRequest::ExecRead {
+                id: 0,
+                params: vec![],
+            },
+        ),
+        (
+            5,
+            SqlRequest::ExecWrite {
+                id: 0,
+                params: vec![],
+            },
+        ),
+        (6, SqlRequest::ExecWriteTx { ops: vec![] }),
+        (7, SqlRequest::ClosePrepared { id: 0 }),
+        (
+            8,
+            SqlRequest::ExecReadBatch {
+                id: 0,
+                batch: vec![],
+            },
+        ),
+        (
+            9,
+            SqlRequest::ExecWriteBatch {
+                id: 0,
+                batch: vec![],
+            },
+        ),
+    ];
+    for (tag, req) in req_cases {
+        let bytes = postcard::to_allocvec(req).unwrap();
+        assert_eq!(
+            bytes[0], *tag,
+            "SqlRequest discriminant mismatch for {req:?}"
+        );
+    }
+    let ans_cases: &[(u8, SqlAnswer)] = &[
+        (0, SqlAnswer::Agreed(5)),
+        (1, SqlAnswer::Tables(vec![])),
+        (2, SqlAnswer::Refused(Refusal::Timeout)),
+        (
+            3,
+            SqlAnswer::Rows {
+                statement: 0,
+                rows: vec![],
+            },
+        ),
+        (
+            4,
+            SqlAnswer::Prepared {
+                id: 0,
+                columns: vec![],
+            },
+        ),
+        (5, SqlAnswer::Closed),
+        (6, SqlAnswer::Batch(vec![])),
+    ];
+    for (tag, ans) in ans_cases {
+        let bytes = postcard::to_allocvec(ans).unwrap();
+        assert_eq!(
+            bytes[0], *tag,
+            "SqlAnswer discriminant mismatch for {ans:?}"
+        );
+    }
+
+    // 2) Full in-process daemon with CountingLimit budget covering TCP & UDS.
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(AtomicU64::new(1 << 40));
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = amphora::memory::Budget::new(Box::new(CountingLimit {
+        limit: Arc::clone(&limit),
+        reads: Arc::clone(&reads),
+    }));
+    let daemon = Daemon::start_versioned(ServerSpec {
+        budget: Some(Arc::clone(&budget)),
+        ..spec(dir.path())
+    })
+    .unwrap();
+
+    let mut setup = tcp(&daemon);
+    setup
+        .write(vec![st(
+            "CREATE TABLE bt (id INTEGER PRIMARY KEY, v INTEGER NOT NULL CHECK (v >= 0))",
+            vec![],
+        )])
+        .unwrap();
+    drop(setup);
+
+    for use_uds in [false, true] {
+        let mut tcp_conn;
+        let mut uds_conn;
+        let pipe: &mut dyn amphora::serve::SqlPipe = if use_uds {
+            uds_conn = amphora::daemon::LocalOwnerClient::connect(
+                daemon.local_path().unwrap(),
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            &mut uds_conn
+        } else {
+            tcp_conn = tcp(&daemon);
+            &mut tcp_conn
+        };
+
+        let base = if use_uds { 1000i64 } else { 0i64 };
+        let (ins, _) = pipe
+            .prepare("INSERT INTO bt (id, v) VALUES (?1, ?2)")
+            .unwrap();
+        let (sel, _) = pipe.prepare("SELECT v FROM bt WHERE id = ?1").unwrap();
+        let (sel_star, _) = pipe.prepare("SELECT * FROM bt WHERE id = ?1").unwrap();
+        let (sel_sparse2, _) = pipe.prepare("SELECT v FROM bt WHERE id = ?2").unwrap();
+
+        // Empty batch returns empty Vec for both read & write.
+        assert!(pipe.exec_read_batch(sel, vec![]).unwrap().is_empty());
+        assert!(pipe.exec_write_batch(ins, vec![]).unwrap().is_empty());
+        // Write statement rejected by ExecReadBatch.
+        assert!(matches!(
+            pipe.ask(&SqlRequest::ExecReadBatch {
+                id: ins,
+                batch: vec![vec![Value::Integer(1), Value::Integer(1)]],
+            })
+            .unwrap(),
+            SqlAnswer::Refused(Refusal::Invalid { .. })
+        ));
+
+        // 256-item ExecWriteBatch with mid-batch CHECK violation at index 100.
+        let mut write_items = Vec::with_capacity(256);
+        for i in 1..=256i64 {
+            let v = if i == 101 { -5 } else { i * 13 };
+            write_items.push(vec![Value::Integer(base + i), Value::Integer(v)]);
+        }
+        let w_res = pipe.exec_write_batch(ins, write_items).unwrap();
+        assert_eq!(w_res.len(), 256, "uds={use_uds}");
+        for (idx, item) in w_res.into_iter().enumerate() {
+            if idx == 100 {
+                assert!(
+                    matches!(item, Err(Refusal::Invalid { .. })),
+                    "uds={use_uds}: index 100 CHECK violation must return Err(Invalid), got {item:?}"
+                );
+            } else {
+                assert_eq!(item.unwrap().affected, 1, "uds={use_uds} idx={idx}");
+            }
+        }
+
+        // 256-item ExecReadBatch (AMAC single-i64 path) covering 255 hits + 1 miss (id=base+101).
+        let read_items: Vec<Vec<Value>> = (1..=256i64)
+            .map(|i| vec![Value::Integer(base + i)])
+            .collect();
+        let r_res = pipe.exec_read_batch(sel, read_items).unwrap();
+        assert_eq!(r_res.len(), 256, "uds={use_uds}");
+        for (idx, item) in r_res.into_iter().enumerate() {
+            let i = i64::try_from(idx).unwrap() + 1;
+            let tbl = item.unwrap();
+            if idx == 100 {
+                assert!(
+                    tbl.rows.is_empty(),
+                    "uds={use_uds}: failed write id must be miss"
+                );
+            } else {
+                assert_eq!(tbl.rows, [[Value::Integer(i * 13)]], "uds={use_uds} i={i}");
+            }
+        }
+
+        // Sparse ?2 ExecReadBatch (both 1-param miss and 2-param hit) proves Param(1) guard.
+        let sparse_miss = pipe
+            .exec_read_batch(
+                sel_sparse2,
+                vec![
+                    vec![Value::Integer(base + 1)],
+                    vec![Value::Integer(base + 2)],
+                ],
+            )
+            .unwrap();
+        assert_eq!(sparse_miss.len(), 2);
+        assert!(sparse_miss[0].as_ref().unwrap().rows.is_empty());
+        assert!(sparse_miss[1].as_ref().unwrap().rows.is_empty());
+        let sparse_hit = pipe
+            .exec_read_batch(
+                sel_sparse2,
+                vec![
+                    vec![Value::Null, Value::Integer(base + 1)],
+                    vec![Value::Null, Value::Integer(base + 2)],
+                ],
+            )
+            .unwrap();
+        assert_eq!(sparse_hit[0].as_ref().unwrap().rows, [[Value::Integer(13)]]);
+        assert_eq!(sparse_hit[1].as_ref().unwrap().rows, [[Value::Integer(26)]]);
+
+        // Counting-budget check on warm 64-key ExecReadBatch: <= 1 budget read, 0 Use::Queues.
+        let warm_keys: Vec<Vec<Value>> = (1..=64i64)
+            .map(|i| vec![Value::Integer(base + i)])
+            .collect();
+        for _ in 0..4 {
+            assert_eq!(
+                pipe.exec_read_batch(sel, warm_keys.clone()).unwrap().len(),
+                64
+            );
+        }
+        assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+        reads.store(0, Ordering::SeqCst);
+        let measured = pipe.exec_read_batch(sel, warm_keys).unwrap();
+        let read_calls = reads.load(Ordering::SeqCst);
+        assert_eq!(measured.len(), 64);
+        assert!(
+            read_calls <= 1,
+            "uds={use_uds}: warm 64-key ExecReadBatch must read budget at most once, got {read_calls}"
+        );
+        assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+
+        // Tight MemoryBudget refusal on oversized ExecWriteBatch (> 16 KiB headroom) leaves 0
+        // leaked Use::Queues bytes and keeps the connection healthy.
+        let huge_batch: Vec<Vec<Value>> = (0..256)
+            .map(|_| vec![Value::Text("A".repeat(256)), Value::Integer(1)])
+            .collect();
+        limit.store(held_total(&budget) + (16 << 10), Ordering::SeqCst);
+        let refused_batch = pipe
+            .ask(&SqlRequest::ExecWriteBatch {
+                id: ins,
+                batch: huge_batch,
+            })
+            .unwrap();
+        limit.store(1 << 40, Ordering::SeqCst);
+        assert!(
+            matches!(refused_batch, SqlAnswer::Refused(Refusal::TooLarge { .. })),
+            "uds={use_uds}: oversized ExecWriteBatch under 16 KiB headroom must refuse TooLarge, got {refused_batch:?}"
+        );
+        assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+        assert_eq!(
+            pipe.exec_read(sel, vec![Value::Integer(base + 1)])
+                .unwrap()
+                .rows,
+            [[Value::Integer(13)]]
+        );
+
+        // Schema-change invalidation on SELECT * ExecReadBatch (only on first pass so column isn't
+        // added twice).
+        if !use_uds {
+            let before_ddl = pipe
+                .exec_read_batch(sel_star, vec![vec![Value::Integer(1)]])
+                .unwrap();
+            assert_eq!(before_ddl[0].as_ref().unwrap().columns, ["id", "v"]);
+            pipe.ask(&SqlRequest::Write(vec![st(
+                "ALTER TABLE bt ADD COLUMN note TEXT NOT NULL DEFAULT 'v2'",
+                vec![],
+            )]))
+            .unwrap();
+            let after_ddl = pipe
+                .exec_read_batch(sel_star, vec![vec![Value::Integer(1)]])
+                .unwrap();
+            let tbl = after_ddl[0].as_ref().unwrap();
+            assert_eq!(tbl.columns, ["id", "v", "note"]);
+            assert_eq!(
+                tbl.rows,
+                [[
+                    Value::Integer(1),
+                    Value::Integer(13),
+                    Value::Text("v2".to_owned())
+                ]]
+            );
+        }
+    }
+
+    // 3) Raw wire tests on UDS: hostile huge varint count DoS refusal before allocation AND v4
+    //    client refused v5 ExecReadBatch / ExecWriteBatch cleanly.
+    #[cfg(unix)]
+    {
+        let mut raw =
+            std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut wire_bytes = local_frames(&[SqlRequest::Hello {
+            oldest: 1,
+            newest: 5,
+        }]);
+        // Craft raw ExecReadBatch (tag 8, id=0, count=u64::MAX varint = 10 bytes) with NO items.
+        let mut hostile_read = vec![8u8, 0u8];
+        hostile_read
+            .extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        wire_bytes.extend_from_slice(&u32::try_from(hostile_read.len()).unwrap().to_le_bytes());
+        wire_bytes.extend_from_slice(&hostile_read);
+        // Craft raw ExecWriteBatch (tag 9, id=0, count=TX_MAX + 1).
+        let mut hostile_write = vec![9u8, 0u8];
+        let mut n = u64::try_from(amphora_api::TX_MAX + 1).unwrap();
+        while n >= 0x80 {
+            hostile_write.push(u8::try_from((n & 0x7f) | 0x80).unwrap());
+            n >>= 7;
+        }
+        hostile_write.push(u8::try_from(n).unwrap());
+        wire_bytes.extend_from_slice(&u32::try_from(hostile_write.len()).unwrap().to_le_bytes());
+        wire_bytes.extend_from_slice(&hostile_write);
+        // Trailing normal read proves connection stays healthy.
+        let ok_payload = postcard::to_allocvec(&SqlRequest::Read(st("SELECT 42", vec![]))).unwrap();
+        wire_bytes.extend_from_slice(&u32::try_from(ok_payload.len()).unwrap().to_le_bytes());
+        wire_bytes.extend_from_slice(&ok_payload);
+
+        raw.write_all(&wire_bytes).unwrap();
+        raw.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answers = answers_until_closed(&mut raw).into_iter();
+        assert!(matches!(answers.next(), Some(SqlAnswer::Agreed(5))));
+        assert!(matches!(
+            answers.next(),
+            Some(SqlAnswer::Refused(Refusal::Invalid { .. }))
+        ));
+        assert!(matches!(
+            answers.next(),
+            Some(SqlAnswer::Refused(Refusal::Invalid { .. }))
+        ));
+        assert_eq!(
+            table_of(answers.next().unwrap()).rows,
+            [[Value::Integer(42)]]
+        );
+        assert!(answers.next().is_none());
+        assert_eq!(budget.held(amphora::memory::Use::Queues), 0);
+
+        // v4 client sending ExecReadBatch / ExecWriteBatch MUST be refused cleanly as unagreed.
+        let mut v4 = std::os::unix::net::UnixStream::connect(daemon.local_path().unwrap()).unwrap();
+        v4.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let v4_bytes = local_frames(&[
+            SqlRequest::Hello {
+                oldest: 1,
+                newest: 4,
+            },
+            SqlRequest::ExecReadBatch {
+                id: 0,
+                batch: vec![],
+            },
+            SqlRequest::ExecWriteBatch {
+                id: 0,
+                batch: vec![],
+            },
+        ]);
+        v4.write_all(&v4_bytes).unwrap();
+        v4.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut v4_ans = answers_until_closed(&mut v4).into_iter();
+        assert!(matches!(v4_ans.next(), Some(SqlAnswer::Agreed(4))));
+        assert!(matches!(
+            v4_ans.next(),
+            Some(SqlAnswer::Refused(Refusal::Invalid { .. }))
+        ));
+        assert!(matches!(
+            v4_ans.next(),
+            Some(SqlAnswer::Refused(Refusal::Invalid { .. }))
+        ));
+        assert!(v4_ans.next().is_none());
+    }
+
+    let zero_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while budget.held(amphora::memory::Use::Sessions) != 0 {
+        assert!(
+            std::time::Instant::now() < zero_deadline,
+            "Use::Sessions leaked after batch tests: {}",
+            budget.held(amphora::memory::Use::Sessions)
+        );
+        std::thread::yield_now();
+    }
+
+    // 4) Real subprocess `amphora start`: ExecWriteBatch 128 items -> immediate SIGKILL + restart
+    //    -> every acknowledged item durable.
+    let kill_dir = tempfile::tempdir().unwrap();
+    let kill_data = kill_dir.path().join("data");
+    std::fs::create_dir_all(&kill_data).unwrap();
+    let server = Server::start(&amphora_bin(), &kill_data).unwrap();
+    let mut c = server.connect(Transport::Tcp).unwrap();
+    c.write(vec![st(
+        "CREATE TABLE kbatch (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        vec![],
+    )])
+    .unwrap();
+    let (ins, _) = c
+        .pipe()
+        .prepare("INSERT INTO kbatch (id, v) VALUES (?1, ?2)")
+        .unwrap();
+    let items: Vec<Vec<Value>> = (1..=128i64)
+        .map(|i| vec![Value::Integer(i), Value::Integer(i * 17)])
+        .collect();
+    let w_res = c.pipe().exec_write_batch(ins, items).unwrap();
+    assert_eq!(w_res.len(), 128);
+    assert!(
+        w_res
+            .iter()
+            .all(|r| r.as_ref().is_ok_and(|t| t.affected == 1))
+    );
+    drop(c);
+
+    let restarted = server.kill_and_restart().unwrap();
+    let mut verify = restarted.connect(Transport::Tcp).unwrap();
+    let (sel, _) = verify
+        .pipe()
+        .prepare("SELECT v FROM kbatch WHERE id = ?1")
+        .unwrap();
+    let read_back = verify
+        .pipe()
+        .exec_read_batch(sel, (1..=128i64).map(|i| vec![Value::Integer(i)]).collect())
+        .unwrap();
+    assert_eq!(read_back.len(), 128);
+    for (idx, item) in read_back.into_iter().enumerate() {
+        let i = i64::try_from(idx).unwrap() + 1;
+        assert_eq!(item.unwrap().rows, [[Value::Integer(i * 17)]]);
+    }
+}
