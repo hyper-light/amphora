@@ -4351,10 +4351,8 @@ mod sessions {
         use amphora_engine::storage::versioned::redo::RecoveryCut;
         use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
 
-        fn copy_versioned_dir(src_db: &std::path::Path, dst_db: &std::path::Path) {
-            let src_v = std::path::PathBuf::from(format!("{}-versioned", src_db.display()));
-            let dst_v = std::path::PathBuf::from(format!("{}-versioned", dst_db.display()));
-            let mut stack = vec![(src_v, dst_v)];
+        fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+            let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
             while let Some((from, to)) = stack.pop() {
                 std::fs::create_dir_all(&to).unwrap();
                 for entry in std::fs::read_dir(&from).unwrap() {
@@ -4370,14 +4368,45 @@ mod sessions {
             }
         }
 
+        fn versioned_dir(db: &std::path::Path) -> std::path::PathBuf {
+            std::path::PathBuf::from(format!("{}-versioned", db.display()))
+        }
+
+        fn active_gen_dir(vdir: &std::path::Path) -> std::path::PathBuf {
+            if let Ok(cur) = std::fs::read_to_string(vdir.join("CURRENT")) {
+                let name = cur.trim();
+                if !name.is_empty() {
+                    let sub = vdir.join(name);
+                    if sub.is_dir() {
+                        return sub;
+                    }
+                }
+            }
+            vdir.to_path_buf()
+        }
+
         fn recover_group_state(
-            src_db: &std::path::Path,
+            base_vdir: &std::path::Path,
+            live_src_db: &std::path::Path,
             tmp_dir: &std::path::Path,
             tag: &str,
             cut_index: u64,
         ) -> (usize, usize) {
             let restore_db = tmp_dir.join(format!("restore-{tag}.db"));
-            copy_versioned_dir(src_db, &restore_db);
+            let restore_vdir = versioned_dir(&restore_db);
+            // Restore from the pinned pre-cut base backup (`raft_index <= 1`) plus the pinned
+            // archived `redo-*` segments from the live generation so background checkpoints on
+            // the live node can never advance `File::Data` past `cut_index`.
+            copy_dir_recursive(base_vdir, &restore_vdir);
+            let live_gen = active_gen_dir(&versioned_dir(live_src_db));
+            let restore_gen = active_gen_dir(&restore_vdir);
+            for entry in std::fs::read_dir(&live_gen).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("redo-") {
+                    std::fs::copy(entry.path(), restore_gen.join(&name)).unwrap();
+                }
+            }
             {
                 let cut_storage = VersionedStorage::open_recovering_through(
                     restore_db.to_str().unwrap(),
@@ -4435,6 +4464,42 @@ mod sessions {
             let g1 = Replicas::open(dir.path(), "g1", 3);
             let l0 = g0.leader();
             let l1 = g1.leader();
+
+            // Wait for every g0 replica to apply the initial election no-op, flush & checkpoint
+            // cleanly, pin the redo floor from ts = 0 so live background checkpoints never trim
+            // redo segments needed for PITR recovery, and capture each node's base backup dir.
+            for db in &g0.dbs {
+                for _ in 0..200 {
+                    if db
+                        .replica_status(until())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.applied >= 1)
+                    {
+                        break;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
+                }
+            }
+            let mut _g0_redo_pins = Vec::new();
+            let mut g0_base_dirs = Vec::new();
+            for (idx, db) in g0.dbs.iter().enumerate() {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                db.call_internal(until(), AnswerMax::fixed(), move |inner| {
+                    let storage = inner
+                        .versioned_storage()
+                        .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+                    storage.checkpoint(amphora_engine::CheckpointMode::Full)?;
+                    let pin = storage.pin_redo_floor(0);
+                    let _ = tx.send(pin);
+                    Ok(())
+                })
+                .unwrap();
+                _g0_redo_pins.push(rx.recv().unwrap());
+                let base_vdir = dir.path().join(format!("base-{protocol:?}-g0-{idx}"));
+                copy_dir_recursive(&versioned_dir(&g0.paths[idx]), &base_vdir);
+                g0_base_dirs.push(base_vdir);
+            }
 
             // Skew participant group g1 ahead by +40s (exact analogue of prepare@1040,
             // decision@1035, cut@1037).
@@ -4504,6 +4569,7 @@ mod sessions {
                 })
                 .unwrap();
             let (rows_before, decisions_before) = recover_group_state(
+                &g0_base_dirs[l0],
                 &g0.paths[l0],
                 dir.path(),
                 &format!("{protocol:?}-before"),
@@ -4576,6 +4642,7 @@ mod sessions {
                 })
                 .unwrap();
             let (rows_after, _) = recover_group_state(
+                &g0_base_dirs[successor],
                 &g0.paths[successor],
                 dir.path(),
                 &format!("{protocol:?}-after"),

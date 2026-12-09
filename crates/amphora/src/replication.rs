@@ -75,37 +75,52 @@ pub(crate) fn image_room() -> Result<usize, Refusal> {
 
 /// Format: storage page size in bytes (`Versioned` `PAGE_SIZE`, 4,096 B).
 pub(crate) const PAGE_BYTES: usize = 4096;
-/// Format (postcard varint widths): `u64`/`usize` at most 10 bytes, `u32` at most 5.
+/// Format (postcard varint widths): `u64`/`usize` at most 10 bytes, `u32` at most 5, `u16` at most 3.
 const U64_MOST: usize = 10;
 const U32_MOST: usize = 5;
+const U16_MOST: usize = 3;
 
 /// The most bytes a declared baseline's encoding takes: its source node varint and 32-byte identity.
 const BOOTSTRAP_MOST: usize = U64_MOST.saturating_add(32);
 
 /// Worst-case envelope overhead of a `.v2` delta past [`COMMAND_BYTES`]: fixed `.v2` header,
-/// optional bootstrap declaration, optional lock `TxnId`, `orig_schema_cookie`, and optional
-/// `HeaderDelta` words.
+/// optional bootstrap declaration, optional lock `TxnId`, `orig_schema_cookie`, `ops` list length
+/// varint, optional `HeaderDelta` (`u16` mask + 6 `u64` words), empty `escrow_specs` length byte,
+/// and `read_set: None` tag byte.
 pub(crate) const COMMAND_ENVELOPE: usize = DELTA_V2_HEAD_LEN
     .saturating_add(1)
     .saturating_add(BOOTSTRAP_MOST)
     .saturating_add(1)
     .saturating_add(U64_MOST.saturating_mul(3))
     .saturating_add(U32_MOST)
+    .saturating_add(U64_MOST)
     .saturating_add(1)
-    .saturating_add(U32_MOST)
+    .saturating_add(U16_MOST)
     .saturating_add(U64_MOST.saturating_mul(6))
-    .saturating_add(U64_MOST.saturating_mul(4));
+    .saturating_add(1)
+    .saturating_add(1);
 
-/// Worst-case snapshot metadata envelope overhead wrapping `Storage::write_snapshot`:
-/// outer `amphora.snapshot.v2\0` (20 B) + 4-byte LE meta length + `SnapshotMeta` (optional
-/// bootstrap declaration + optional class durability + flags + closed micros).
-pub(crate) const fn image_envelope(_budget: usize) -> usize {
+/// Exact worst-case `amphora.snapshot.v2\0` outer metadata envelope wrapping `Storage::write_snapshot`
+/// for a group of at most `members`: outer magic (20 B) + 4-byte LE metadata length + `SnapshotMeta`
+/// (optional bootstrap declaration + optional `Durability` class + `unproven_floor` flag + optional
+/// `closed_micros`).
+pub(crate) const fn image_envelope_for(members: usize) -> usize {
     SNAPSHOT_V2_MAGIC
         .len()
-        .saturating_add(4)
+        .saturating_add(core::mem::size_of::<u32>())
         .saturating_add(1)
         .saturating_add(BOOTSTRAP_MOST)
-        .saturating_add(4096)
+        .saturating_add(1)
+        .saturating_add(class::durability_bytes(members))
+        .saturating_add(1)
+        .saturating_add(1)
+        .saturating_add(U64_MOST)
+}
+
+/// Non-member-scaled `amphora.snapshot.v2\0` outer metadata envelope (used where per-member framing
+/// is accounted separately, e.g. `transport::quic` bulk stream bounds and `bootstrap` chunking).
+pub(crate) const fn image_envelope(_budget: usize) -> usize {
+    image_envelope_for(0)
 }
 
 /// What the filesystem holding a machine's database has free for this process, in bytes.
@@ -423,6 +438,23 @@ struct ReplicaMarkerFile {
     closed_micros: Option<u64>,
 }
 
+/// Optional trailing baseline state stored inside `gen-N/__amphora_replica` so a power cut between
+/// `Storage::install_snapshot`'s atomic `CURRENT` swap and the SQL metadata flush reconciles both
+/// `declaration` and `baseline_complete` deterministically on reopen (`safe-to-rerun`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ReplicaMarkerBaseline {
+    declaration: Option<api::replication::Bootstrap>,
+    baseline_complete: bool,
+}
+
+struct RecoveredReplicaMarker {
+    point: Point,
+    configuration: ConfState,
+    closed_micros: Option<u64>,
+    declaration: Option<api::replication::Bootstrap>,
+    baseline_complete: bool,
+}
+
 /// One resolved `Versioned` speculative transaction ready to encode into `amphora.delta.v2\0`.
 #[derive(Debug)]
 pub struct Prepared {
@@ -584,7 +616,7 @@ impl Prepared {
                 escrow_specs: escrow_specs.clone(),
                 read_set,
             };
-            let mut bytes = Vec::with_capacity(DELTA_V2_HEAD_LEN.saturating_add(64));
+            let mut bytes = Vec::with_capacity(DELTA_V2_HEAD_LEN);
             bytes.extend_from_slice(DELTA_V2_MAGIC);
             bytes.extend_from_slice(&self.base_index.to_le_bytes());
             bytes.extend_from_slice(&self.base_term.to_le_bytes());
@@ -604,20 +636,35 @@ impl Prepared {
         Ok(with_reads)
     }
 
-    /// Minimum encoded byte length of a non-empty `.v2` delta at `base`, used by `BatchRoom`
-    /// pipelining admission so a chained batch never starts without room for at least one op.
+    /// Exact minimum encoded byte length of a non-empty `.v2` delta at `base`, derived from the
+    /// postcard wire format of `WireDeltaBody`:
+    /// - `DELTA_V2_HEAD_LEN` (16 B magic + 8 B `base_index` + 8 B `base_term`)
+    /// - `baseline`: `1` B tag (`None`) or `1 + varint(source_node) + source_id.len()` (`Some`)
+    /// - `lock`: `1` B (`None`)
+    /// - `orig_schema_cookie`: `1` B (min `u32` varint)
+    /// - `ops`: `1` B length (`1`) + `2` B smallest `WireOp` (`Made { tree: 1 }`: 1 B tag + 1 B varint)
+    /// - `header_delta`: `1` B (`None`)
+    /// - `escrow_specs`: `1` B length (`0`)
+    /// - `read_set`: `1` B (`None`)
     pub(crate) fn min_encoded_len(base: &SessionBase) -> usize {
-        let baseline = base.baseline.as_ref().map_or(0, |d| {
+        const MIN_NON_EMPTY_OP_BYTES: usize = 1usize.saturating_add(1);
+        const FIXED_MIN_BODY_BYTES: usize = 1usize // lock: None
+            .saturating_add(1) // orig_schema_cookie: min varint
+            .saturating_add(1) // ops: vec len 1
+            .saturating_add(MIN_NON_EMPTY_OP_BYTES)
+            .saturating_add(1) // header_delta: None
+            .saturating_add(1) // escrow_specs: vec len 0
+            .saturating_add(1); // read_set: None
+        let baseline = base.baseline.as_ref().map_or(1, |d| {
             1usize
                 .saturating_add(varint_bytes(
                     usize::try_from(d.source_node).unwrap_or(usize::MAX),
                 ))
                 .saturating_add(d.source_id.len())
         });
-        // Header + baseline + lock(None=1) + cookie(1) + 1 small Put op (~6 B) + empty options (~4 B).
         DELTA_V2_HEAD_LEN
             .saturating_add(baseline)
-            .saturating_add(12)
+            .saturating_add(FIXED_MIN_BODY_BYTES)
     }
 
     /// Decodes an `amphora.delta.v2\0` payload, strictly refusing `.v1` and untagged payloads
@@ -915,33 +962,96 @@ fn encode_replica_marker_file(
     at: Point,
     configuration: &ConfState,
     closed_micros: Option<u64>,
+    declaration: Option<api::replication::Bootstrap>,
+    baseline_complete: bool,
 ) -> Result<Vec<u8>, Refusal> {
     let mut conf_bytes = Vec::new();
     configuration.encode(&mut conf_bytes);
-    postcard::to_allocvec(&ReplicaMarkerFile {
+    let bytes = postcard::to_allocvec(&ReplicaMarkerFile {
         applied_index: at.index,
         applied_term: at.term,
         configuration: conf_bytes,
         closed_micros,
     })
+    .map_err(unavailable)?;
+    postcard::to_extend(
+        &ReplicaMarkerBaseline {
+            declaration,
+            baseline_complete,
+        },
+        bytes,
+    )
     .map_err(unavailable)
 }
 
-fn read_replica_marker_file(storage: &VersionedStorage) -> Option<(Point, ConfState, Option<u64>)> {
+fn read_replica_marker_file(storage: &VersionedStorage) -> Option<RecoveredReplicaMarker> {
     let bytes = storage
         .active_disk()
         .read_file("__amphora_replica")
         .ok()??;
-    let file: ReplicaMarkerFile = postcard::from_bytes(&bytes).ok()?;
+    let (file, rest): (ReplicaMarkerFile, &[u8]) = postcard::take_from_bytes(&bytes).ok()?;
     let conf = ConfState::decode(&file.configuration).ok()?;
-    Some((
-        Point {
+    let (declaration, baseline_complete) = if rest.is_empty() {
+        (None, true)
+    } else {
+        let (ext, trailing): (ReplicaMarkerBaseline, &[u8]) =
+            postcard::take_from_bytes(rest).ok()?;
+        if !trailing.is_empty() {
+            return None;
+        }
+        (ext.declaration, ext.baseline_complete)
+    };
+    Some(RecoveredReplicaMarker {
+        point: Point {
             index: file.applied_index,
             term: file.applied_term,
         },
-        conf,
-        file.closed_micros,
-    ))
+        configuration: conf,
+        closed_micros: file.closed_micros,
+        declaration,
+        baseline_complete,
+    })
+}
+
+struct CountingWriter(u64);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn compute_image_bytes(
+    db: &Db,
+    storage: &VersionedStorage,
+    declaration: Option<&api::replication::Bootstrap>,
+    class: Option<&api::replication::Durability>,
+    closed_micros: Option<u64>,
+) -> Result<u64, Refusal> {
+    let has_unproven_floor = unproven_floor(db).is_err();
+    let meta = SnapshotMeta {
+        declaration: declaration.cloned(),
+        class: class.cloned(),
+        unproven_floor: has_unproven_floor,
+        closed_micros,
+    };
+    let meta_bytes = postcard::to_allocvec(&meta).map_err(unavailable)?;
+    let mut counter = CountingWriter(0);
+    storage.write_snapshot(&mut counter).map_err(unavailable)?;
+    let prefix_len = SNAPSHOT_V2_MAGIC
+        .len()
+        .saturating_add(core::mem::size_of::<u32>())
+        .saturating_add(meta_bytes.len());
+    Ok(u64::try_from(prefix_len)
+        .unwrap_or(u64::MAX)
+        .saturating_add(counter.0))
 }
 
 fn open_versioned_for_owner(path: &Path, owner: &crate::database::Owned) -> Result<Db, Refusal> {
@@ -1100,20 +1210,31 @@ impl Machine {
                 ));
             }
         }
-        let baseline = bootstrap::Baseline::open(&mut db, node_id, bootstrap, marked)?;
+        let file_marker = read_replica_marker_file(&storage);
+        let recovered_baseline = file_marker
+            .as_ref()
+            .map(|marker| (marker.declaration.clone(), marker.baseline_complete));
+        let effective_marked = marked || file_marker.as_ref().is_some_and(|m| m.baseline_complete);
+        let baseline = bootstrap::Baseline::open(
+            &mut db,
+            node_id,
+            bootstrap,
+            effective_marked,
+            recovered_baseline,
+        )?;
         let mut file_closed = None;
-        let (point, configuration) = match (&state, read_replica_marker_file(&storage)) {
-            (Some((sql_pt, _sql_conf)), Some((file_pt, file_conf, f_closed)))
-                if file_pt.index > sql_pt.index
-                    || (file_pt.index == sql_pt.index && file_pt.term > sql_pt.term) =>
+        let (point, configuration) = match (&state, file_marker) {
+            (Some((sql_pt, _sql_conf)), Some(fm))
+                if fm.point.index > sql_pt.index
+                    || (fm.point.index == sql_pt.index && fm.point.term > sql_pt.term) =>
             {
-                file_closed = f_closed;
-                (file_pt, file_conf)
+                file_closed = fm.closed_micros;
+                (fm.point, fm.configuration)
             }
             (Some((sql_pt, sql_conf)), _) => (*sql_pt, sql_conf.clone()),
-            (None, Some((file_pt, file_conf, f_closed))) => {
-                file_closed = f_closed;
-                (file_pt, file_conf)
+            (None, Some(fm)) => {
+                file_closed = fm.closed_micros;
+                (fm.point, fm.configuration)
             }
             (None, None) => (Point::default(), initial),
         };
@@ -1155,6 +1276,9 @@ impl Machine {
                 marker(db, point, &configuration)?;
                 if let Some(t) = time {
                     closed::record(db, None, Some(t))?;
+                }
+                if !baseline.pending() {
+                    baseline.completed_marker(db)?;
                 }
                 Ok(())
             })
@@ -1204,7 +1328,17 @@ impl Machine {
                 storage.sync_through(outcome.ts).map_err(unavailable)?;
             }
         }
-        let opened_bytes = storage.encoded_snapshot_bytes();
+        let opened_bytes = if baseline.pending() {
+            storage.encoded_snapshot_bytes()
+        } else {
+            compute_image_bytes(
+                &db,
+                &storage,
+                baseline.declaration(),
+                recorded.as_ref(),
+                time,
+            )?
+        };
         let gen_id = storage.storage_gen();
         let initial_rp = AppliedReadPoint {
             applied_index: point.index,
@@ -2025,8 +2159,14 @@ impl StateMachine for Machine {
 
         // 1. Resumable `.v2` seed (fail-closed on `.v1` seed before mutation).
         if !data.is_empty() && (bootstrap::is_seed(data) || bootstrap::is_legacy_seed(data)) {
-            let marker_bytes =
-                encode_replica_marker_file(at, &self.configuration, next.time).map_err(failed)?;
+            let marker_bytes = encode_replica_marker_file(
+                at,
+                &self.configuration,
+                next.time,
+                self.baseline.declaration().cloned(),
+                true,
+            )
+            .map_err(failed)?;
             let next_rp = AppliedReadPoint {
                 applied_index: at.index,
                 applied_term: at.term,
@@ -2293,13 +2433,17 @@ impl StateMachine for Machine {
             .map_err(failed)?;
         let total_len = SNAPSHOT_V2_MAGIC
             .len()
-            .saturating_add(4)
+            .saturating_add(core::mem::size_of::<u32>())
             .saturating_add(meta_bytes.len())
             .saturating_add(storage_stream.len());
+        let envelope_members = self.members().max(match &self.class {
+            Some(api::replication::Durability::Replicated(fates)) => fates.of.len(),
+            _ => 0,
+        });
         api::bound(
             "snapshot",
             total_len,
-            room.saturating_add(image_envelope(room)),
+            room.saturating_add(image_envelope_for(envelope_members)),
         )
         .map_err(failed)?;
         into.reserve(total_len);
@@ -2317,12 +2461,11 @@ impl StateMachine for Machine {
 
     fn install(&mut self, image: &[u8], at: Point, configuration: &ConfState) -> Result<(), Fatal> {
         let room = self.snapshot_bytes().map_err(failed)?;
-        api::bound(
-            "snapshot",
-            image.len(),
-            room.saturating_add(image_envelope(room)),
-        )
-        .map_err(failed)?;
+        let conf_members = configuration
+            .voters
+            .len()
+            .saturating_add(configuration.learners.len());
+        let envelope_members = self.members().max(conf_members);
         // Fail closed on `.v1` and untagged snapshots BEFORE touching disk or mutating state!
         if image.starts_with(LEGACY_SNAPSHOT_V1) {
             return Err(failed(
@@ -2347,7 +2490,21 @@ impl StateMachine for Machine {
                 "inner snapshot stream lacks amphora.snapshot.v2 magic",
             ));
         }
-        let meta: SnapshotMeta = postcard::from_bytes(meta_bytes).map_err(failed)?;
+        let (meta, trailing): (SnapshotMeta, &[u8]) =
+            postcard::take_from_bytes(meta_bytes).map_err(failed)?;
+        if !trailing.is_empty() {
+            return Err(failed("trailing bytes in amphora.snapshot.v2 metadata"));
+        }
+        let envelope_members = envelope_members.max(match &meta.class {
+            Some(api::replication::Durability::Replicated(fates)) => fates.of.len(),
+            _ => 0,
+        });
+        api::bound(
+            "snapshot",
+            image.len(),
+            room.saturating_add(image_envelope_for(envelope_members)),
+        )
+        .map_err(failed)?;
         if self.baseline.declaration() != meta.declaration.as_ref() {
             return Err(failed("snapshot baseline declaration differs"));
         }
@@ -2364,8 +2521,39 @@ impl StateMachine for Machine {
             ));
         }
 
-        let marker_bytes =
-            encode_replica_marker_file(at, configuration, meta.closed_micros).map_err(failed)?;
+        // Validate candidate snapshot's real inner catalog (`unproven_floor`, `class`) inside a
+        // bounded purely in-memory staging instance BEFORE touching `self.storage` or swapping
+        // `CURRENT` on disk (Blueprint V7 §0 D1: fail closed before mutating any state).
+        {
+            let stage_budget = image_room().map_err(failed)?;
+            let mut stage_db = Db::open_versioned_memory(stage_budget).map_err(failed)?;
+            let stage_storage = stage_db
+                .versioned_storage()
+                .ok_or_else(|| failed("snapshot staging requires versioned storage"))?;
+            stage_storage
+                .install_snapshot(Cursor::new(storage_stream), None, None)
+                .map_err(failed)?;
+            stage_db.clear_statement_cache().map_err(failed)?;
+            unproven_floor(&stage_db).map_err(failed)?;
+            let staged_class = class::recorded(&stage_db).map_err(failed)?;
+            if let (Some(stated), Some(record)) = (&self.stated, &staged_class)
+                && !class::compatible(stated, record)
+            {
+                tracing::error!(target: "amphora.replication", event = "class_refused", stated = ?stated, recorded = ?record);
+                return Err(Fatal(
+                    "the group's log states another replicated class than this member's",
+                ));
+            }
+        }
+
+        let marker_bytes = encode_replica_marker_file(
+            at,
+            configuration,
+            meta.closed_micros,
+            self.baseline.declaration().cloned(),
+            true,
+        )
+        .map_err(failed)?;
         let next_gen_hint = self.storage.storage_gen().saturating_add(1);
         let install_rp = AppliedReadPoint {
             applied_index: at.index,
@@ -2639,6 +2827,184 @@ mod envelope_tests {
         }
     }
 
+    /// T-EN.1.1: the widest prepared `.v2` delta a command admits — declared baseline, `u64::MAX`
+    /// base index/term, `u32::MAX` schema cookie, full `TxnId` lock, full `HeaderDelta`, and ops
+    /// filling `COMMAND_BYTES` — encodes within `COMMAND_BYTES + COMMAND_ENVELOPE` short only by
+    /// the unused varint bytes of the op list length.
+    #[test]
+    fn envelope_a_command_at_its_widest_fits_its_bound_exactly() {
+        let key = vec![0xAAu8; 8];
+        let mut header_delta = HeaderDelta::default();
+        header_delta.mask = u16::MAX;
+        header_delta.values = amphora_engine::storage::versioned::txn_arena::HeaderMetadata {
+            schema_cookie: u32::MAX,
+            user_version: -1,
+            application_id: -1,
+            pg_next_oid: u32::MAX,
+            database_format: u32::MAX,
+            default_page_cache_size: -1,
+            largest_root_page_number: u32::MAX,
+            text_encoding: u32::MAX,
+            incremental_vacuum: u32::MAX,
+            version_valid_for: u32::MAX,
+            free_page_count: u32::MAX,
+            page_size: u32::MAX,
+        };
+        let empty_put_overhead = postcard::to_allocvec(&WireOp::Put {
+            tree: u64::MAX,
+            key: key.clone(),
+            value: Vec::new(),
+        })
+        .unwrap()
+        .len();
+        let val_len = COMMAND_BYTES
+            .saturating_sub(empty_put_overhead)
+            .saturating_sub(varint_bytes(COMMAND_BYTES).saturating_sub(1));
+        let op = Op::Put {
+            tree: u64::MAX,
+            key,
+            value: vec![0x55u8; val_len],
+        };
+        let single_op_len = postcard::to_allocvec(&WireOp::try_from(&op).unwrap())
+            .unwrap()
+            .len();
+        assert!(single_op_len <= COMMAND_BYTES);
+        let prepared = Prepared {
+            base_index: u64::MAX,
+            base_term: u64::MAX,
+            baseline: Some(widest_declaration()),
+            lock: Some(crate::xgroup::TxnId {
+                coordinator: u64::MAX,
+                epoch: u64::MAX,
+                seq: u64::MAX,
+            }),
+            orig_schema_cookie: u32::MAX,
+            ops: vec![op],
+            header_delta: Some(header_delta),
+            escrow_specs: Vec::new(),
+            read_set: None,
+            overlay: None,
+        };
+        let bytes = prepared.encode().unwrap();
+        let bound = COMMAND_BYTES.saturating_add(COMMAND_ENVELOPE);
+        assert!(
+            bytes.len() <= bound,
+            "widest command {} exceeded bound {bound}",
+            bytes.len()
+        );
+        let slack = bound.saturating_sub(bytes.len());
+        let expected_slack = COMMAND_BYTES
+            .saturating_sub(single_op_len)
+            .saturating_add(U64_MOST.saturating_sub(varint_bytes(1)));
+        assert_eq!(slack, expected_slack);
+        assert!(Prepared::decode(&bytes).is_ok());
+    }
+
+    /// W3D-1 round 8, P2 1 (replication.md, "Pipelined leader batches"; QB.1, CP-T1.13): the
+    /// fewest bytes a non-empty `.v2` delta encodes to is counted by hand from postcard's wire
+    /// format and equals `Prepared::min_encoded_len(&base)`.
+    #[test]
+    fn a_writes_fewest_encoded_bytes_are_a_one_page_writes_counted_by_hand() {
+        let min_op = || vec![Op::Made { tree: 1 }];
+        let base = |index, term, timed, baseline| SessionBase {
+            point: Point { index, term },
+            baseline,
+            timed,
+        };
+        let declaration = api::replication::Bootstrap {
+            source_node: 3,
+            source_id: [7; 32],
+        };
+        // 33 (header: 17 B magic + 8 B index + 8 B term) + 1 (baseline None) + 1 (lock None)
+        // + 1 (cookie 0) + 1 (ops len 1) + 2 (Made { tree: 1 }) + 1 (header_delta None)
+        // + 1 (escrow_specs len 0) + 1 (read_set None) = 42.
+        // With declaration (source_node=3 -> 1 B varint, source_id -> 32 B): +33 = 75.
+        let cases = [
+            (base(5, 1, false, None), 42usize),
+            (base(5, 1, true, None), 42usize),
+            (base(300, 2, false, Some(declaration)), 75usize),
+        ];
+        for (at, bytes) in cases {
+            let prepared = Prepared {
+                base_index: at.point.index,
+                base_term: at.point.term,
+                baseline: at.baseline.clone(),
+                lock: None,
+                orig_schema_cookie: 0,
+                ops: min_op(),
+                header_delta: None,
+                escrow_specs: Vec::new(),
+                read_set: None,
+                overlay: None,
+            };
+            assert_eq!(prepared.encode().unwrap().len(), bytes);
+            assert_eq!(Prepared::min_encoded_len(&at), bytes);
+        }
+        let at = base(5, 1, true, None);
+        let wider = Prepared {
+            base_index: 5,
+            base_term: 1,
+            baseline: None,
+            lock: None,
+            orig_schema_cookie: 1,
+            ops: vec![Op::Put {
+                tree: 2,
+                key: vec![0; 8],
+                value: vec![1; 16],
+            }],
+            header_delta: None,
+            escrow_specs: Vec::new(),
+            read_set: Some(readsets::LogicalReadSet {
+                read_keys: vec![(2, vec![0; 8])],
+                read_ranges: Vec::new(),
+                header_fields_read: 0,
+                schema_cookie_read: Some(1),
+            }),
+            overlay: None,
+        };
+        assert!(wider.encode().unwrap().len() > Prepared::min_encoded_len(&at));
+    }
+
+    /// T-EN.1.2: the widest `.v2` snapshot outer metadata envelope for any group size `members`
+    /// (including `members > 204` where a fixed 4096-byte constant would under-bound) fits
+    /// `image_envelope_for(members)` exactly modulo postcard's unused varint slack.
+    #[test]
+    fn envelope_an_image_at_its_widest_fits_its_bound_exactly() {
+        for members in [0usize, 3, 16, 256] {
+            let fates = api::replication::Fates {
+                of: (0..members)
+                    .map(|i| (u64::MAX.saturating_sub(i as u64), u64::MAX))
+                    .collect(),
+                spanning: u32::MAX,
+            };
+            let meta = SnapshotMeta {
+                declaration: Some(widest_declaration()),
+                class: Some(api::replication::Durability::Replicated(fates)),
+                unproven_floor: true,
+                closed_micros: Some(u64::MAX),
+            };
+            let meta_bytes = postcard::to_allocvec(&meta).unwrap();
+            let framed = SNAPSHOT_V2_MAGIC
+                .len()
+                .saturating_add(core::mem::size_of::<u32>())
+                .saturating_add(meta_bytes.len());
+            let bound = image_envelope_for(members);
+            assert!(
+                framed <= bound,
+                "members={members}: framed={framed} > bound={bound}"
+            );
+            // `Replicated` variant tag is 1 B (budgeted 5 B varint max), `of.len()` varint is
+            // `varint_bytes(members)` (budgeted 10 B max).
+            let expected_slack = (5usize.saturating_sub(1))
+                .saturating_add(U64_MOST.saturating_sub(varint_bytes(members)));
+            assert_eq!(
+                bound.saturating_sub(framed),
+                expected_slack,
+                "members={members}"
+            );
+        }
+    }
+
     #[test]
     fn envelope_varints_take_seven_bits_a_byte() {
         for (n, bytes) in [
@@ -2665,6 +3031,39 @@ mod envelope_tests {
 mod image_room_tests {
     use super::*;
     use crate::memory::tests::{Fed, budget};
+
+    /// CT.1: reopen a machine over an empty database and a populated database; the byte count
+    /// reported by `Machine::image_bytes()` equals `image().len()` verbatim.
+    #[test]
+    fn ct1_the_image_a_machine_opened_with_is_counted_as_image_writes_it() {
+        let fed = Fed::new(Some(1 << 30), Some(1 << 20));
+        let (_budget, _unset) = budget(&fed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.db");
+        for rows in [0usize, 200] {
+            {
+                let machine = Machine::open(&path, ConfState::default()).unwrap();
+                machine.db.exec("CREATE TABLE IF NOT EXISTS t(b)").unwrap();
+                machine.db.exec("BEGIN").unwrap();
+                for _ in 0..rows {
+                    machine
+                        .db
+                        .exec("INSERT INTO t VALUES(randomblob(4000))")
+                        .unwrap();
+                }
+                machine.db.exec("COMMIT").unwrap();
+                machine.db.flusher()().unwrap();
+            }
+            let mut machine = Machine::open(&path, ConfState::default()).unwrap();
+            let mut image = Vec::new();
+            machine.image(&mut image).unwrap();
+            assert_eq!(
+                machine.image_bytes(),
+                Some(image.len() as u64),
+                "{rows} rows"
+            );
+        }
+    }
 
     /// SB.1: snapshot admission uses `Storage::encoded_snapshot_bytes()` against the process memory
     /// budget's room for one image and carrier cap.
@@ -3430,11 +3829,17 @@ mod batch_tests {
             )
         };
 
-        // Measure disk ops required to apply all seed chunks on a follower.
+        // Measure disk ops required to apply all seed chunks on a follower, including the exact
+        // start op of the final chunk (which performs `Storage::install_snapshot` `CURRENT` swap
+        // + post-swap SQL metadata reconciliation).
         let probe = Arc::new(Simulated::new(1, 1).unwrap());
         let mut probe_m = open_follower("seed-probe.db", Arc::clone(&probe)).unwrap();
         let ops_before = probe.operations();
+        let mut final_chunk_start = 0u64;
         for (i, chunk) in chunks.iter().enumerate() {
+            if i + 1 == chunks.len() {
+                final_chunk_start = probe.operations().saturating_sub(ops_before);
+            }
             probe_m
                 .apply(
                     &EntryRef {
@@ -3452,18 +3857,15 @@ mod batch_tests {
         drop(probe_m);
         assert!(seed_ops > 0);
 
-        // Crash at every write across the multi-chunk seed installation, power-cut, reopen,
-        // resume remaining chunks from `reopened.applied().index + 1`, and verify exact state!
-        let step = (seed_ops / 40).max(1);
-        let mut crash_points: Vec<u64> = (0..=seed_ops)
+        // Crash across earlier seed chunks AND sweep EVERY SINGLE disk op across the entire final
+        // chunk (including every op around `CURRENT` swap and post-swap metadata flush!),
+        // power-cut, reopen, resume remaining chunks, and verify exact state!
+        let step = (final_chunk_start / 24).max(1);
+        let mut crash_points: Vec<u64> = (0..final_chunk_start)
             .step_by(usize::try_from(step).unwrap())
             .collect();
-        if crash_points.last().copied() != Some(seed_ops) {
-            crash_points.push(seed_ops);
-        }
-        // Always include the first 16 and final 16 ops around chunk boundaries & CURRENT swap.
-        for edge in (0..seed_ops.min(16)).chain(seed_ops.saturating_sub(16)..=seed_ops) {
-            crash_points.push(edge);
+        for op in final_chunk_start..=seed_ops {
+            crash_points.push(op);
         }
         crash_points.sort_unstable();
         crash_points.dedup();

@@ -227,6 +227,7 @@ impl Baseline {
         node: u64,
         declaration: Option<Bootstrap>,
         marked: bool,
+        recovered: Option<(Option<Bootstrap>, bool)>,
     ) -> Result<Self, Refusal> {
         if declaration.as_ref().is_some_and(|d| d.source_node == 0) {
             return Err(api::invalid("baseline source", "node ID must be positive"));
@@ -299,6 +300,24 @@ impl Baseline {
                 return Err(conflict("retained source image identity differs"));
             }
             return Ok(saved);
+        }
+        if let Some((marker_declaration, true)) = recovered {
+            if marker_declaration != declaration {
+                return Err(conflict(
+                    "configured source differs from durable declaration",
+                ));
+            }
+            let source = declaration
+                .as_ref()
+                .is_some_and(|declared| node == declared.source_node);
+            return Ok(Self {
+                declaration,
+                source,
+                complete: true,
+                received: 0,
+                total: 0,
+                image: Vec::new(),
+            });
         }
         if marked && declaration.is_some() {
             return Err(conflict(
@@ -446,7 +465,14 @@ impl Baseline {
             return Ok(false);
         };
         api::bound("baseline command", bytes.len(), super::COMMAND_BYTES)?;
-        let chunk: Chunk = postcard::from_bytes(payload).map_err(unavailable)?;
+        let (chunk, trailing): (Chunk, &[u8]) =
+            postcard::take_from_bytes(payload).map_err(unavailable)?;
+        if !trailing.is_empty() {
+            return Err(api::invalid(
+                "baseline seed",
+                "trailing bytes after amphora.seed.v2 payload",
+            ));
+        }
         if self.declaration.as_ref() != Some(&chunk.declaration) {
             return Err(conflict("committed seed differs from durable declaration"));
         }
@@ -650,7 +676,7 @@ mod tests {
         let declaration = inspect_source(&path, 1).unwrap();
         assert_eq!(snapshot_dir_contents(&vdir), before);
         let mut db = Db::open_versioned(&path).unwrap();
-        Baseline::open(&mut db, 1, Some(declaration), false).unwrap();
+        Baseline::open(&mut db, 1, Some(declaration), false, None).unwrap();
         drop(db);
         let before = snapshot_dir_contents(&vdir);
         assert!(is_replica(&path).unwrap());
@@ -665,19 +691,19 @@ mod tests {
         let mut db = Db::open_versioned(&path).unwrap();
         let declaration = source(&mut db);
         assert!(matches!(
-            Baseline::open(&mut db, 1, None, false),
+            Baseline::open(&mut db, 1, None, false, None),
             Err(Refusal::Fenced(_))
         ));
         assert!(matches!(
-            Baseline::open(&mut db, 2, Some(declaration.clone()), false),
+            Baseline::open(&mut db, 2, Some(declaration.clone()), false, None),
             Err(Refusal::Fenced(_))
         ));
-        let baseline = Baseline::open(&mut db, 1, Some(declaration.clone()), false).unwrap();
+        let baseline = Baseline::open(&mut db, 1, Some(declaration.clone()), false, None).unwrap();
         let proposal = baseline.proposal(4096).unwrap().unwrap();
         assert!(proposal.starts_with(PREFIX));
         drop(db);
         let mut db = Db::open_versioned(&path).unwrap();
-        let reopened = Baseline::open(&mut db, 1, Some(declaration), false).unwrap();
+        let reopened = Baseline::open(&mut db, 1, Some(declaration), false, None).unwrap();
         assert_eq!(proposal, reopened.proposal(4096).unwrap().unwrap());
         assert!(matches!(
             Baseline::open(
@@ -687,7 +713,8 @@ mod tests {
                     source_node: 1,
                     source_id: [0; 32]
                 }),
-                false
+                false,
+                None
             ),
             Err(Refusal::Fenced(_))
         ));
@@ -701,12 +728,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Db::open_versioned(&dir.path().join("source.db")).unwrap();
         let declaration = source(&mut db);
-        let mut source = Baseline::open(&mut db, 1, Some(declaration.clone()), false).unwrap();
+        let mut source =
+            Baseline::open(&mut db, 1, Some(declaration.clone()), false, None).unwrap();
         let mut followers = Vec::new();
         for node in [2, 3] {
             let path = dir.path().join(format!("{node}.db"));
             let mut db = Db::open_versioned(&path).unwrap();
-            let state = Baseline::open(&mut db, node, Some(declaration.clone()), false).unwrap();
+            let state =
+                Baseline::open(&mut db, node, Some(declaration.clone()), false, None).unwrap();
             followers.push((node, path, db, state));
         }
 
@@ -736,7 +765,7 @@ mod tests {
                 state
                     .apply_seed(db, &bytes, AppliedReadPoint::default(), b"", |_| Ok(()))
                     .unwrap();
-                *state = Baseline::open(db, *node, Some(declaration.clone()), true).unwrap();
+                *state = Baseline::open(db, *node, Some(declaration.clone()), true, None).unwrap();
                 assert_eq!(state.pending(), expected_pending);
             }
             source

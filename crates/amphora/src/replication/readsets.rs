@@ -247,10 +247,10 @@ impl Write {
                 .is_some_and(|d| (d.mask & HeaderDelta::BIT_SCHEMA_COOKIE) != 0)
     }
 
-    fn is_escrow_target(&self, tree: u64, key: &[u8]) -> bool {
+    fn is_escrow_target_col(&self, tree: u64, key: &[u8], col_idx: u16) -> bool {
         self.escrow_specs
             .iter()
-            .any(|spec| spec.tree == tree && spec.key.as_slice() == key)
+            .any(|spec| spec.tree == tree && spec.key.as_slice() == key && spec.col_idx == col_idx)
     }
 
     fn disjoint_from_delta(
@@ -324,7 +324,10 @@ impl Write {
                     }
                     // Write-write conflict on non-escrow mutations (escrow targets are validated
                     // separately by `EscrowSpec::validate_against_record` / `validate_log_rebase`).
-                    let is_escrow_op = matches!(op, Op::EscrowAdd { .. });
+                    let other_escrow_col = match op {
+                        Op::EscrowAdd { col_idx, .. } => Some(*col_idx),
+                        _ => None,
+                    };
                     for own in &self.ops {
                         match own {
                             Op::Put {
@@ -336,10 +339,24 @@ impl Write {
                                 return false;
                             }
                             Op::EscrowAdd {
-                                tree: ot, key: ok, ..
+                                tree: ot,
+                                key: ok,
+                                col_idx: ocol,
+                                ..
                             } if ot == tree
                                 && ok.as_slice() == key.as_slice()
-                                && (!is_escrow_op || !self.is_escrow_target(*tree, key)) =>
+                                && other_escrow_col != Some(*ocol) =>
+                            {
+                                return false;
+                            }
+                            Op::EscrowAdd {
+                                tree: ot,
+                                key: ok,
+                                col_idx: ocol,
+                                ..
+                            } if ot == tree
+                                && ok.as_slice() == key.as_slice()
+                                && !self.is_escrow_target_col(*tree, key, *ocol) =>
                             {
                                 return false;
                             }
@@ -379,13 +396,30 @@ where
     if writes.is_empty() {
         return false;
     }
+    // Any tree whose order or existence changed in an unapplied entry cannot be assumed to use
+    // applied storage's raw byte order.
+    let mut unapplied_order_trees: Vec<u64> = Vec::new();
+    for (_, wrote) in ctx.prior_unapplied.iter().chain(ctx.intervening.iter()) {
+        if let Wrote::Delta { ops, .. } = wrote {
+            for op in ops {
+                if let Op::Made { tree } | Op::Dropped { tree } | Op::Ordered { tree, .. } = op
+                    && !unapplied_order_trees.contains(tree)
+                {
+                    unapplied_order_trees.push(*tree);
+                }
+            }
+        }
+    }
+    let effective_byte_order =
+        |tree: u64| !unapplied_order_trees.contains(&tree) && (ctx.is_byte_order)(tree);
+
     for (_, wrote) in ctx.intervening {
         if matches!(wrote, Wrote::Opaque) {
             return false;
         }
         if writes
             .iter()
-            .any(|write| !write.untouched_by(wrote, ctx.internal_trees, &ctx.is_byte_order))
+            .any(|write| !write.untouched_by(wrote, ctx.internal_trees, &effective_byte_order))
         {
             return false;
         }
@@ -393,10 +427,14 @@ where
 
     // Validate every `EscrowSpec` in `writes` against the exact log-ordered intervening ops.
     let mut all_intervening_ops: Vec<&Op> = Vec::new();
+    let mut all_intervening_headers: Vec<HeaderDelta> = Vec::new();
     for (_, wrote) in ctx.intervening {
-        if let Wrote::Delta { ops, .. } = wrote {
+        if let Wrote::Delta { ops, header_delta } = wrote {
             for op in ops {
                 all_intervening_ops.push(op);
+            }
+            if let Some(delta) = header_delta {
+                all_intervening_headers.push(*delta);
             }
         }
     }
@@ -404,6 +442,7 @@ where
     // Track cumulative deltas emitted by earlier writes within this SAME rebased batch so two
     // chained writes targeting the same escrow column validate sequentially.
     let mut intra_batch_ops: Vec<Op> = Vec::new();
+    let mut intra_batch_headers: Vec<HeaderDelta> = Vec::new();
     for write in writes {
         if !write.escrow_specs.is_empty() {
             let mut same_write_seen: BTreeSet<(u64, Vec<u8>, u16)> = BTreeSet::new();
@@ -416,13 +455,18 @@ where
                     write.orig_schema_cookie,
                     ctx,
                     &all_intervening_ops,
+                    &all_intervening_headers,
                     &intra_batch_ops,
+                    &intra_batch_headers,
                 ) {
                     return false;
                 }
             }
         }
         intra_batch_ops.extend(write.ops.iter().cloned());
+        if let Some(delta) = write.header_delta {
+            intra_batch_headers.push(delta);
+        }
     }
     true
 }
@@ -432,16 +476,28 @@ fn validate_single_escrow_spec<FByte, FRow>(
     orig_schema_cookie: u32,
     ctx: &RebaseContext<'_, FByte, FRow>,
     all_intervening_ops: &[&Op],
+    all_intervening_headers: &[HeaderDelta],
     intra_batch_ops: &[Op],
+    intra_batch_headers: &[HeaderDelta],
 ) -> bool
 where
     FByte: Fn(u64) -> bool,
     FRow: Fn(u64, &[u8]) -> Option<Vec<u8>>,
 {
-    let Some(mut base_record) = (ctx.read_applied_row)(spec.tree, &spec.key) else {
-        return false;
-    };
+    for delta in all_intervening_headers
+        .iter()
+        .chain(intra_batch_headers.iter())
+    {
+        if (delta.mask & HeaderDelta::BIT_SCHEMA_COOKIE) != 0
+            && delta.values.schema_cookie != orig_schema_cookie
+        {
+            return false;
+        }
+    }
     if ctx.orig_base_index <= ctx.applied_index {
+        let Some(base_record) = (ctx.read_applied_row)(spec.tree, &spec.key) else {
+            return false;
+        };
         let mut unapplied_deltas: Vec<i64> = Vec::new();
         for op in all_intervening_ops {
             if !op_compatible_with_escrow(spec, orig_schema_cookie, op) {
@@ -489,21 +545,27 @@ where
         spec.validate_against_record(&base_record, &unapplied_deltas)
             .is_ok()
     } else {
+        let mut base_record = (ctx.read_applied_row)(spec.tree, &spec.key);
         for (_, wrote) in ctx.prior_unapplied {
-            let Wrote::Delta { ops, .. } = wrote else {
-                return false;
+            let ops = match wrote {
+                Wrote::Empty => continue,
+                Wrote::Opaque => return false,
+                Wrote::Delta { ops, .. } => ops,
             };
             for op in ops {
                 match op {
                     Op::Put { tree, key, value }
                         if *tree == spec.tree && key.as_slice() == spec.key.as_slice() =>
                     {
-                        base_record.clone_from(value);
+                        base_record = Some(value.clone());
                     }
                     Op::Remove { tree, key }
                         if *tree == spec.tree && key.as_slice() == spec.key.as_slice() =>
                     {
-                        return false;
+                        base_record = None;
+                    }
+                    Op::Dropped { tree } if *tree == spec.tree => {
+                        base_record = None;
                     }
                     Op::EscrowAdd {
                         tree,
@@ -511,23 +573,28 @@ where
                         col_idx,
                         delta,
                     } if *tree == spec.tree && key.as_slice() == spec.key.as_slice() => {
-                        let Some(cur) = amphora_engine::storage::versioned::escrow_bamboo::read_record_int_column(&base_record, *col_idx).ok().flatten() else {
+                        let Some(ref record) = base_record else {
+                            return false;
+                        };
+                        let Some(cur) = amphora_engine::storage::versioned::escrow_bamboo::read_record_int_column(record, *col_idx).ok().flatten() else {
                             return false;
                         };
                         let Some(next) = cur.checked_add(*delta) else {
                             return false;
                         };
-                        let Ok(patched) =
-                            patch_record_int_column(&base_record, *col_idx, |_| Ok(next))
+                        let Ok(patched) = patch_record_int_column(record, *col_idx, |_| Ok(next))
                         else {
                             return false;
                         };
-                        base_record = patched;
+                        base_record = Some(patched);
                     }
                     _ => {}
                 }
             }
         }
+        let Some(base_record) = base_record else {
+            return false;
+        };
         let mut combined: Vec<&Op> = all_intervening_ops.to_vec();
         for op in intra_batch_ops {
             combined.push(op);

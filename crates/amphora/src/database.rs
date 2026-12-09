@@ -1917,19 +1917,43 @@ impl Database {
                 db_path,
                 versioned_dir,
             } => {
-                let entry = if replica.is_some() {
-                    "Database::open_replicated"
+                let allow_replicated = if let Some((log_path, config, _, _)) = replica {
+                    if config.bootstrap.is_some() {
+                        true
+                    } else {
+                        match std::fs::symlink_metadata(log_path) {
+                            Ok(_) => true,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(err) => {
+                                return Err(Refusal::Unavailable(format!(
+                                    "checking replica log {}: {err}",
+                                    log_path.display(),
+                                )));
+                            }
+                        }
+                    }
                 } else {
-                    "Database::open"
+                    false
                 };
-                return Err(Refusal::Invalid {
-                    what: "database storage".to_owned(),
-                    why: format!(
-                        "{} uses versioned storage ({}); {entry} serves legacy Store storage only and refuses to open a versioned database",
-                        db_path.display(),
-                        versioned_dir.display(),
-                    ),
-                });
+                if !allow_replicated {
+                    let why = if replica.is_some() {
+                        format!(
+                            "{} uses standalone versioned storage ({}) without an existing Raft log or bootstrap declaration; Database::open_replicated refuses to adopt an existing versioned database without a bootstrap source",
+                            db_path.display(),
+                            versioned_dir.display(),
+                        )
+                    } else {
+                        format!(
+                            "{} uses versioned storage ({}); Database::open serves legacy Store storage only and refuses to open a versioned database",
+                            db_path.display(),
+                            versioned_dir.display(),
+                        )
+                    };
+                    return Err(Refusal::Invalid {
+                        what: "database storage".to_owned(),
+                        why,
+                    });
+                }
             }
             VersionedPathProbe::Ambiguous {
                 canonical_dir,
@@ -1951,18 +1975,22 @@ impl Database {
                 });
             }
             VersionedPathProbe::DanglingSymlink { versioned_dir } => {
-                let entry = if replica.is_some() {
-                    "Database::open_replicated"
+                let why = if replica.is_some() {
+                    format!(
+                        "{} is a dangling symlink; Database::open_replicated refuses to open {}",
+                        versioned_dir.display(),
+                        path.display(),
+                    )
                 } else {
-                    "Database::open"
+                    format!(
+                        "{} is a dangling symlink; Database::open refuses to open {} as legacy Store storage",
+                        versioned_dir.display(),
+                        path.display(),
+                    )
                 };
                 return Err(Refusal::Invalid {
                     what: "database storage".to_owned(),
-                    why: format!(
-                        "{} is a dangling symlink; {entry} refuses to open {} as legacy Store storage",
-                        versioned_dir.display(),
-                        path.display(),
-                    ),
+                    why,
                 });
             }
             VersionedPathProbe::Error { versioned_dir, err } => {

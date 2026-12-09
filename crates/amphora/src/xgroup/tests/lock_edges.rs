@@ -448,51 +448,75 @@ fn t_t1_9_r30_a_member_that_applies_its_log_again_keeps_the_vote_it_answered() {
     };
 
     let log = [(2, 21, &lock), (3, 90, &other), (4, 91, &resolve)];
-    let mut met: BTreeMap<(&str, u64), u64> = BTreeMap::new();
-    // Exercise power-cut recovery after every flush boundary (schema@1, lock@2, other@3, resolve@4)
-    // AND across mid-operation disk faults on Simulated disk!
-    for flush_at in [1u64, 2, 3, 4] {
-        for seed in 1..=3u64 {
-            let disk = Arc::new(Simulated::new(seed, 1).unwrap());
-            {
-                let mut member = open(Arc::clone(&disk), &format!("run-{flush_at}-{seed}"));
-                assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
-                if flush_at == 1 {
-                    member.flush_durable().unwrap();
-                }
-                for (index, proposed, entry) in log {
-                    assert!(land(&mut member, index, proposed, entry)[0].result.is_ok());
-                    if index == flush_at {
-                        member.flush_durable().unwrap();
-                    }
-                }
-                disk.crash_after(0);
-            }
-            disk.power_cut().unwrap();
-            let mut member = open(Arc::clone(&disk), &format!("recover-{flush_at}-{seed}"));
-            let held = member.read_db(|db| says(db, id, &key)).unwrap();
-            let state = left(&held, 50);
-            let from = member.applied().index;
-            assert!(
-                from >= flush_at,
-                "flushed entry {flush_at} lost: from={from}"
-            );
-            for (index, proposed, entry) in log {
-                if index > from {
-                    assert!(
-                        land(&mut member, index, proposed, entry)[0].result.is_ok(),
-                        "entry {index}, flush_at={flush_at}, from={from}"
-                    );
-                }
-                if index == 2 && from < 4 {
-                    let held = member.read_db(|db| says(db, id, &key)).unwrap();
-                    assert_eq!(left(&held, 50), "locked");
-                }
-            }
-            let held = member.read_db(|db| says(db, id, &key)).unwrap();
-            assert_eq!(left(&held, 50), "resolved");
-            *met.entry((state, from)).or_default() += 1;
+    // Measure exact Simulated disk operation counts from post-schema flush (`before`) through
+    // applying and flushing lock@2, other@3, and resolve@4 (`flushed`) so every single disk write
+    // across `before..=flushed` is exhaustively crash-tested.
+    let total_ops = {
+        let probe = Arc::new(Simulated::new(1, 1).unwrap());
+        let mut member = open(Arc::clone(&probe), "probe");
+        assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
+        member.flush_durable().unwrap();
+        let before = probe.operations();
+        for (index, proposed, entry) in log {
+            assert!(land(&mut member, index, proposed, entry)[0].result.is_ok());
+            member.flush_durable().unwrap();
         }
+        probe.operations().saturating_sub(before)
+    };
+    assert!(total_ops > 0);
+
+    let mut met: BTreeMap<(&str, u64), u64> = BTreeMap::new();
+    for at in 0..=total_ops {
+        let disk = Arc::new(Simulated::new(at.wrapping_mul(17).wrapping_add(1), 1).unwrap());
+        {
+            let mut member = open(Arc::clone(&disk), &format!("run-{at}"));
+            assert!(land(&mut member, 1, 49, &schema)[0].result.is_ok());
+            member.flush_durable().unwrap();
+            disk.crash_after(at);
+            for (index, proposed, entry) in log {
+                let stamped = crate::replication::closed::stamp(proposed, entry);
+                let mut answers = Vec::new();
+                if member
+                    .apply(
+                        &EntryRef {
+                            index,
+                            term: 1,
+                            kind: EntryType::EntryNormal,
+                            context: b"c",
+                            data: &stamped,
+                        },
+                        &mut answers,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                if member.flush_durable().is_err() {
+                    break;
+                }
+            }
+        }
+        disk.power_cut().unwrap();
+        let mut member = open(Arc::clone(&disk), &format!("recover-{at}"));
+        let held = member.read_db(|db| says(db, id, &key)).unwrap();
+        let state = left(&held, 50);
+        let from = member.applied().index;
+        assert!(from >= 1, "flushed schema@1 lost at op {at}: from={from}");
+        for (index, proposed, entry) in log {
+            if index > from {
+                assert!(
+                    land(&mut member, index, proposed, entry)[0].result.is_ok(),
+                    "entry {index}, cut after op {at}, from={from}"
+                );
+            }
+            if index == 2 && from < 4 {
+                let held = member.read_db(|db| says(db, id, &key)).unwrap();
+                assert_eq!(left(&held, 50), "locked", "cut after op {at}");
+            }
+        }
+        let held = member.read_db(|db| says(db, id, &key)).unwrap();
+        assert_eq!(left(&held, 50), "resolved", "cut after op {at}");
+        *met.entry((state, from)).or_default() += 1;
     }
     assert!(met.contains_key(&("nothing", 1)), "{met:?}");
     assert!(met.contains_key(&("locked", 2)), "{met:?}");

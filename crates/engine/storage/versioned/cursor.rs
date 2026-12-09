@@ -3252,7 +3252,11 @@ impl VersionedCursor {
                 None => Ok(None),
             };
         }
-        let is_index = self.order.info().is_some();
+        let is_index = match self.order.info() {
+            Some(info) if !info.has_rowid => return Ok(None),
+            Some(_) => true,
+            None => false,
+        };
         if let Some(key) = self.moved_key() {
             return key_rowid(key).map(Some);
         }

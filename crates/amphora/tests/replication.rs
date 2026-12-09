@@ -294,3 +294,61 @@ fn real_raft_log_requires_a_quorum_and_reopens_the_applied_rows() {
     assert_eq!(reopened.applied(), at);
     assert_eq!(value(reopened.machine_mut()), chosen);
 }
+
+#[test]
+fn open_replicated_reopens_its_own_versioned_storage_after_restart() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("node1.db");
+    let log_path = dir.path().join("node1.raft.log");
+    let cfg = || amphora_api::replication::ReplicaConfig {
+        node_id: 1,
+        voters: vec![1],
+        learners: Vec::new(),
+        bootstrap: None,
+    };
+    let until = || Instant::now() + Duration::from_secs(15);
+
+    {
+        let db = amphora::database::Database::open_replicated(&db_path, &log_path, cfg(), until())
+            .expect("fresh Database::open_replicated must succeed");
+        let handle = db.replica().unwrap();
+        for _ in 0..500 {
+            if handle.status().is_ok_and(|s| s.leader == 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        db.call(until(), amphora::database::AnswerMax::fixed(), |c| {
+            c.execute_batch(
+                "CREATE TABLE restarted(id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO restarted VALUES (1, 'survived-restart')",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(dir.path().join("node1.db-versioned").exists());
+    }
+
+    let reopened =
+        amphora::database::Database::open_replicated(&db_path, &log_path, cfg(), until())
+            .expect("Database::open_replicated must reopen its own versioned storage cleanly");
+    let handle = reopened.replica().unwrap();
+    for _ in 0..500 {
+        if handle.status().is_ok_and(|s| s.leader == 1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reopened
+        .query(until(), amphora::database::AnswerMax::fixed(), |c| {
+            let label: String =
+                c.query_row("SELECT label FROM restarted WHERE id = 1", [], |r| {
+                    r.get(0usize)
+                })?;
+            assert_eq!(label, "survived-restart");
+            Ok(())
+        })
+        .unwrap();
+}

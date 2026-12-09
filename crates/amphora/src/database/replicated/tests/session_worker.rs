@@ -1320,16 +1320,20 @@ fn lower_wire(
 /// member holds every row.
 #[test]
 fn c4_a_wire_lowered_under_built_appends_and_a_lagging_follower_never_fences_its_leader() {
-    let limit = crate::memory::process()
-        .room(crate::memory::Use::Queues)
-        .unwrap();
-    let fed = crate::memory::tests::Fed::new(Some(limit), None);
-    let (budget, _unset) = crate::memory::tests::budget(&fed);
     let dir = tempfile::tempdir().unwrap();
     let mut driven = Driven::new();
     let clients: Vec<Client> = (1..=3)
         .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
         .collect();
+    // Install the test's synthetic memory budget after `driven.open` so `Versioned`'s internal
+    // `StorageMemory` caches are not starved below a single 8 KiB row while `lower_wire` holds the
+    // actor's wire/queue headroom to one entry; `Actor::rebound`, `Room`, and `wire_room` read
+    // `crate::memory::process()` dynamically on every step.
+    let limit = crate::memory::process()
+        .room(crate::memory::Use::Queues)
+        .unwrap();
+    let fed = crate::memory::tests::Fed::new(Some(limit), None);
+    let (budget, _unset) = crate::memory::tests::budget(&fed);
     let mut pump = Pump::new(&clients);
     let leader = driven.elect(&mut pump, &clients, 1, 0);
     let writer = clients.get(leader).unwrap();
@@ -1384,10 +1388,36 @@ fn c4_a_wire_lowered_under_built_appends_and_a_lagging_follower_never_fences_its
         driven.owner(leader).waiting.len() == 3
     });
     go.send(()).unwrap();
-    // The held write's entry, then the batch's three.
-    rounds_until(&mut driven, &mut pump, |driven| {
-        last(driven, leader) >= base + 4
-    });
+    // Drive the cluster until the held write and the batch's three have proposed, checking
+    // `last >= base + 4` after EVERY single leader `run_step` so a trailing `run_step(None)` in
+    // the same round cannot drain the batch's 3-entry append out of `core.raft.messages()`.
+    for _ in 0..ROUNDS {
+        if last(&driven, leader) >= base + 4 {
+            break;
+        }
+        if pump.drive_until(driven.until()) == 0 {
+            std::thread::park_timeout(POLL);
+        }
+        for idx in 0..clients.len() {
+            let (owner, inputs) = driven.owners.get_mut(idx).unwrap().as_mut().unwrap();
+            while let Ok(input) = inputs.try_recv() {
+                owner.run_step(Some(input), Some(inputs)).unwrap();
+                if idx == leader
+                    && owner.replica.core().raft.log().last_index().unwrap() >= base + 4
+                {
+                    break;
+                }
+            }
+            if idx == leader && owner.replica.core().raft.log().last_index().unwrap() >= base + 4 {
+                break;
+            }
+            owner.run_step(None, Some(inputs)).unwrap();
+            if idx == leader && owner.replica.core().raft.log().last_index().unwrap() >= base + 4 {
+                break;
+            }
+        }
+    }
+    assert!(last(&driven, leader) >= base + 4, "batch did not propose");
     let carried = driven
         .owner(leader)
         .replica

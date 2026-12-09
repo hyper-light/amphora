@@ -15,13 +15,18 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS __amphora_class (id INTEGER PRIM
 /// configuration, hyper-raft refuses a change whose configuration names more than
 /// `limits.members` (raft.rs:3633) and `Fates::validate` holds to the same limit (raft.rs:431).
 /// `members` is that limit, read from the core's settings (lane constants-20), not a constant.
-const fn entry_bytes(members: usize) -> usize {
-    PREFIX
-        .len()
-        .saturating_add(5)
+/// Worst-case postcard byte width of a [`Durability`] value for a group of at most `members`:
+/// `Replicated`'s enum tag (5 B varint), fates list length (10 B varint), `spanning` u32 (5 B
+/// varint), and `members` `(u64, u64)` fate pairs (`20 * members` B).
+pub(crate) const fn durability_bytes(members: usize) -> usize {
+    5usize
         .saturating_add(10)
         .saturating_add(5)
         .saturating_add(members.saturating_mul(20))
+}
+
+const fn entry_bytes(members: usize) -> usize {
+    PREFIX.len().saturating_add(durability_bytes(members))
 }
 
 /// `durability` with its fates in member order: the same class stated in any order is one class.
