@@ -2,16 +2,29 @@
 //! per-chunk RAM + separate staging disk admission (`AC-MB.1.2`), `1×` physical write
 //! amplification, mid-stream cancellation/disconnect/corrupt-chunk/term-jump recovery, and
 //! fail-closed rejection of hostile/legacy/truncated/out-of-order/spoofed snapshot frames.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use amphora::database::{AnswerMax, Database, ReplicaHandle};
+use amphora::database::{AnswerMax, Database};
 use amphora::memory::{Charge, Use};
+use amphora::replication::ReplicaHandle;
 use amphora_api::Refusal;
 use amphora_api::replication::ReplicaConfig;
+use hyper_raft::wire::Record as _;
 use sha2::{Digest, Sha256};
 
 const SNAP_WIRE_MAGIC: &[u8] = b"amphora.snap.chunk.v2\0";
@@ -227,7 +240,7 @@ impl Cluster {
             c.nodes
                 .values()
                 .filter(|n| !c.partitioned.contains(&n.id))
-                .any(|n| n.handle().status().is_ok_and(|s| s.leader == Some(n.id)))
+                .any(|n| n.handle().status().is_ok_and(|s| s.leader == n.id))
         });
         assert!(ok, "cluster must elect a leader within {timeout:?}");
         let leader = self
@@ -235,7 +248,7 @@ impl Cluster {
             .values()
             .find(|n| {
                 !self.partitioned.contains(&n.id)
-                    && n.handle().status().is_ok_and(|s| s.leader == Some(n.id))
+                    && n.handle().status().is_ok_and(|s| s.leader == n.id)
             })
             .expect("leader present")
             .id;
@@ -244,7 +257,7 @@ impl Cluster {
             c.nodes
                 .values()
                 .filter(|n| !c.partitioned.contains(&n.id))
-                .all(|n| n.handle().status().is_ok_and(|s| s.leader == Some(leader)))
+                .all(|n| n.handle().status().is_ok_and(|s| s.leader == leader))
         });
         assert!(converged, "connected nodes must recognize leader {leader}");
         leader
@@ -252,7 +265,7 @@ impl Cluster {
 
     fn write_on_leader<F>(&mut self, leader: u64, f: F)
     where
-        F: FnOnce(&mut amphora::db::Db) -> anyhow::Result<()> + Send + 'static,
+        F: FnOnce(&mut amphora::sql::Connection<'_>) -> anyhow::Result<()> + Send + 'static,
     {
         let db = self.nodes.get(&leader).expect("leader exists").db().clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -306,15 +319,23 @@ impl Cluster {
             .handle()
             .status()
             .expect("status")
-            .applied_index
+            .applied
     }
 }
 
-fn read_current_gen(versioned_dir: &Path) -> String {
-    std::fs::read_to_string(versioned_dir.join("CURRENT"))
-        .expect("read CURRENT")
-        .trim()
-        .to_string()
+fn read_current_gen(versioned_dir: &Path) -> Option<String> {
+    match std::fs::read_to_string(versioned_dir.join("CURRENT")) {
+        Ok(text) => Some(text.trim().to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("read CURRENT: {err:?}"),
+    }
+}
+
+fn expected_gens(current: &Option<String>) -> Vec<String> {
+    match current {
+        Some(gen_name) => vec![gen_name.clone()],
+        None => Vec::new(),
+    }
 }
 
 fn list_gen_dirs(versioned_dir: &Path) -> Vec<String> {
@@ -350,11 +371,15 @@ fn has_any_snap_files(dir: &Path) -> bool {
     false
 }
 
-fn wait_for_zero_leaked_gens(versioned_dir: &Path, timeout: Duration) -> Vec<String> {
+fn wait_for_zero_leaked_gens(
+    versioned_dir: &Path,
+    expected_len: usize,
+    timeout: Duration,
+) -> Vec<String> {
     let deadline = Instant::now() + timeout;
     loop {
         let gens = list_gen_dirs(versioned_dir);
-        if gens.len() == 1 || Instant::now() >= deadline {
+        if gens.len() == expected_len || Instant::now() >= deadline {
             return gens;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -463,43 +488,43 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
                 let note = format!("note-for-{id:04}");
                 c.execute(
                     "INSERT INTO items(id, tag, body) VALUES (?1, ?2, randomblob(36864))",
-                    (id, tag.as_str()),
+                    amphora::sql::params![id, tag.as_str()],
                 )?;
                 c.execute(
                     "INSERT INTO notes(id, item_id, note) VALUES (?1, ?2, ?3)",
-                    (id, id, note.as_str()),
+                    amphora::sql::params![id, id, note.as_str()],
                 )?;
             }
             Ok(())
         });
     }
-    let target_idx = cluster.applied_index(leader);
 
-    // Record exact SHA-256 of every row on leader to verify 100% parity on follower.
-    let expected_items: Vec<(i64, String, Vec<u8>)> = cluster
-        .nodes
-        .get(&leader)
-        .expect("leader")
-        .db()
-        .query(
-            Instant::now() + Duration::from_secs(15),
-            AnswerMax::fixed(),
-            |c| {
-                let mut stmt = c.prepare("SELECT id, tag, body FROM items ORDER BY id")?;
-                let mut rows = stmt.query([])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let id: i64 = row.get(0usize)?;
-                    let tag: String = row.get(1usize)?;
-                    let body: Vec<u8> = row.get(2usize)?;
-                    let hash: Vec<u8> = Sha256::digest(&body).to_vec();
-                    out.push((id, tag, hash));
-                }
-                Ok(out)
-            },
-        )
-        .expect("read leader items");
-    assert_eq!(expected_items.len(), (TOTAL_ROWS + 1) as usize);
+    // Record exact row count and SHA-256 over every (id, tag, body) on leader to verify 100% parity.
+    let hash_items = |db: &Database| -> (i64, [u8; 32]) {
+        db.query_local(Instant::now() + Duration::from_secs(15), |c| {
+            let mut stmt = c.prepare("SELECT id, tag, body FROM items ORDER BY id")?;
+            let mut rows = stmt.query([])?;
+            let mut hasher = Sha256::new();
+            let mut count = 0i64;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0usize)?;
+                let tag: String = row.get(1usize)?;
+                let body: Vec<u8> = row.get(2usize)?;
+                hasher.update(id.to_le_bytes());
+                hasher.update((tag.len() as u64).to_le_bytes());
+                hasher.update(tag.as_bytes());
+                hasher.update((body.len() as u64).to_le_bytes());
+                hasher.update(&body);
+                count += 1;
+            }
+            let digest: [u8; 32] = hasher.finalize().into();
+            Ok((count, digest))
+        })
+        .expect("read items digest")
+    };
+    let (expected_count, expected_digest) =
+        hash_items(cluster.nodes.get(&leader).expect("leader").db());
+    assert_eq!(expected_count, TOTAL_ROWS + 1);
 
     // Tighten process memory_budget so Use::Images room is ~2 MiB — strictly SMALLER than the
     // > 3.6 MiB logical snapshot we are about to compact and stream!
@@ -512,17 +537,26 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
     );
 
     // Compact leader's Raft log under tight memory_budget (must NOT refuse with 53200 / TooLarge!).
-    let compacted = cluster
+    // Ongaro auto-compaction may already have compacted during the >3.6 MiB write loop; write one
+    // post-squeeze sentinel update so compact_log exercises compaction under the tight 2 MiB budget
+    // and a follow-up update guarantees the async compaction WAL Write { start } has settled on
+    // disk before we heal the follower.
+    cluster.write_on_leader(leader, |c| {
+        c.execute("UPDATE notes SET note = 'post-squeeze' WHERE id = 0", [])?;
+        Ok(())
+    });
+    let _compacted = cluster
         .nodes
         .get(&leader)
         .expect("leader")
         .handle()
         .compact_log(0, Instant::now() + Duration::from_secs(15))
         .expect("leader compaction must succeed when DB > memory_budget");
-    assert!(
-        compacted,
-        "leader must compact log ahead of partitioned follower"
-    );
+    cluster.write_on_leader(leader, |c| {
+        c.execute("UPDATE notes SET note = 'post-compact' WHERE id = 0", [])?;
+        Ok(())
+    });
+    let target_idx = cluster.applied_index(leader);
 
     // Reconnect lagging follower and stream the full snapshot under the tight memory budget.
     cluster.peak_images_held = 0;
@@ -625,7 +659,7 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
         !has_any_snap_files(&follower_vdir),
         "1x write amp: streaming install must NEVER write an intermediate .snap file to disk"
     );
-    let gens = wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5));
+    let gens = wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5));
     assert_eq!(
         gens.len(),
         1,
@@ -646,36 +680,17 @@ fn streaming_snapshot_larger_than_memory_budget_with_multipage_blobs_and_1x_writ
 
     // Proof 5: Exact row & multi-page BLOB parity on follower (live AND after reopen).
     let check_follower_parity = |db: &Database| {
-        let actual_items: Vec<(i64, String, Vec<u8>)> = db
-            .query(
-                Instant::now() + Duration::from_secs(15),
-                AnswerMax::fixed(),
-                |c| {
-                    let mut stmt = c.prepare("SELECT id, tag, body FROM items ORDER BY id")?;
-                    let mut rows = stmt.query([])?;
-                    let mut out = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        let id: i64 = row.get(0usize)?;
-                        let tag: String = row.get(1usize)?;
-                        let body: Vec<u8> = row.get(2usize)?;
-                        let hash: Vec<u8> = Sha256::digest(&body).to_vec();
-                        out.push((id, tag, hash));
-                    }
-                    Ok(out)
-                },
-            )
-            .expect("query follower items");
+        let (actual_count, actual_digest) = hash_items(db);
+        assert_eq!(actual_count, expected_count, "follower item count mismatch");
         assert_eq!(
-            actual_items, expected_items,
+            actual_digest, expected_digest,
             "follower multi-page BLOB parity mismatch"
         );
 
         let note_count: i64 = db
-            .query(
-                Instant::now() + Duration::from_secs(15),
-                AnswerMax::fixed(),
-                |c| Ok(c.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0usize))?),
-            )
+            .query_local(Instant::now() + Duration::from_secs(15), |c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0usize))?)
+            })
             .expect("query follower notes");
         assert_eq!(note_count, TOTAL_ROWS + 1);
     };
@@ -729,7 +744,6 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
         }
         Ok(())
     });
-    let target_idx = cluster.applied_index(leader);
 
     // Part A: Leader staging disk budget exhausted -> deterministic TooLarge refusal.
     cluster
@@ -747,7 +761,7 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
         .compact_log(0, Instant::now() + Duration::from_secs(10))
         .expect_err("compact_log must refuse when staging disk room < snapshot size");
     assert!(
-        matches!(disk_err, Refusal::TooLarge(_)),
+        matches!(disk_err, Refusal::TooLarge { .. }),
         "expected Refusal::TooLarge on staging disk exhaustion, got {disk_err:?}"
     );
     assert_eq!(amphora::memory::process().held(Use::Images), 0);
@@ -776,7 +790,7 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
             .compact_log(0, Instant::now() + Duration::from_secs(10))
             .expect_err("compact_log must refuse when chunk RAM room < MIN_CHUNK_RAM_BYTES");
         assert!(
-            matches!(ram_err, Refusal::TooLarge(_)),
+            matches!(ram_err, Refusal::TooLarge { .. }),
             "expected Refusal::TooLarge on chunk RAM exhaustion, got {ram_err:?}"
         );
     }
@@ -794,6 +808,14 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
             .compact_log(0, Instant::now() + Duration::from_secs(15))
             .expect("leader compaction must succeed")
     );
+    // Commit one small sentinel write on the connected quorum so leader's async compaction
+    // Write { start } finishes flushing and truncates the partitioned follower's missing entries
+    // before we heal the follower (event-driven settle, zero wall-clock sleep).
+    cluster.write_on_leader(leader, |c| {
+        c.execute("INSERT INTO t VALUES (99, zeroblob(64))", [])?;
+        Ok(())
+    });
+    let target_idx = cluster.applied_index(leader);
     cluster
         .nodes
         .get(&follower)
@@ -817,13 +839,18 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
         "follower must reject streaming snapshot when staging disk room is exhausted"
     );
     assert_eq!(read_current_gen(&follower_vdir), gen_before);
+    let expected_before_gens = expected_gens(&gen_before);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5)).len(),
-        1
+        wait_for_zero_leaked_gens(
+            &follower_vdir,
+            expected_before_gens.len(),
+            Duration::from_secs(5),
+        ),
+        expected_before_gens
     );
     assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
 
-    // Restore follower staging disk room and confirm retry installs cleanly.
+    // Restore follower staging disk room and confirm retry installs cleanly via streaming snapshot.
     cluster
         .nodes
         .get(&follower)
@@ -833,6 +860,20 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
         .expect("restore follower staging disk budget");
     let recovered = cluster.pump_until(Duration::from_secs(20), |c| {
         c.applied_index(follower) >= target_idx
+            && c.nodes
+                .get(&leader)
+                .expect("leader")
+                .handle()
+                .snapshot_stats()
+                .outbound_completed
+                >= 1
+            && c.nodes
+                .get(&follower)
+                .expect("follower")
+                .handle()
+                .snapshot_stats()
+                .inbound_completed
+                >= 1
     });
     assert!(
         recovered,
@@ -840,7 +881,7 @@ fn streaming_snapshot_chunk_ram_and_staging_disk_exhaustion_refuse_deterministic
     );
     assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5)).len(),
+        wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5)).len(),
         1
     );
 }
@@ -887,7 +928,7 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
         cluster.write_on_leader(leader, move |c| {
             c.execute(
                 "INSERT INTO state VALUES (?1, ?2, randomblob(32768))",
-                (id, format!("after-{id}")),
+                amphora::sql::params![id, format!("after-{id}")],
             )?;
             Ok(())
         });
@@ -912,10 +953,14 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
             baseline_gen,
             "CURRENT must stay untouched after aborted snapshot"
         );
-        let gens = wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5));
+        let expected_baseline_gens = expected_gens(&baseline_gen);
+        let gens = wait_for_zero_leaked_gens(
+            &follower_vdir,
+            expected_baseline_gens.len(),
+            Duration::from_secs(5),
+        );
         assert_eq!(
-            gens,
-            vec![baseline_gen.clone()],
+            gens, expected_baseline_gens,
             "zero leaked staging gen-* dirs"
         );
         assert_eq!(
@@ -923,40 +968,36 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
             0,
             "zero leaked Use::Images bytes"
         );
-        let label: String = cluster
+        cluster
             .nodes
             .get(&follower)
             .expect("follower")
             .db()
-            .query(
-                Instant::now() + Duration::from_secs(10),
-                AnswerMax::fixed(),
-                |c| {
-                    Ok(
-                        c.query_row("SELECT label FROM state WHERE id = 1", [], |r| {
-                            r.get(0usize)
-                        })?,
-                    )
-                },
-            )
+            .query_local(Instant::now() + Duration::from_secs(10), |c| {
+                let label: String =
+                    c.query_row("SELECT label FROM state WHERE id = 1", [], |r| {
+                        r.get(0usize)
+                    })?;
+                assert_eq!(label, "baseline-intact");
+                Ok(())
+            })
             .expect("read baseline row on follower");
-        assert_eq!(label, "baseline-intact");
     };
 
     // Subcase A: Mid-stream peer disconnect after >= 2 chunks received.
+    let follower_handle = cluster
+        .nodes
+        .get(&follower)
+        .expect("follower")
+        .handle()
+        .clone();
     cluster.heal(follower);
     let mut disconnected = false;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !disconnected {
         cluster.relay_once_with(|from, to, bytes| {
             if from == leader && to == follower && snap_wire_kind(&bytes) == Some(SNAP_KIND_DATA) {
-                let in_chunks = cluster
-                    .nodes
-                    .get(&follower)
-                    .expect("follower")
-                    .handle()
-                    .snapshot_stats()
-                    .inbound_chunks;
+                let in_chunks = follower_handle.snapshot_stats().inbound_chunks;
                 if in_chunks >= 2 {
                     disconnected = true;
                     return None;
@@ -1078,7 +1119,7 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
             .expect("healthy_peer")
             .handle()
             .status()
-            .is_ok_and(|s| s.leader == Some(healthy_peer))
+            .is_ok_and(|s| s.leader == healthy_peer)
     });
     assert!(
         transferred,
@@ -1112,9 +1153,28 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
             .compact_log(0, Instant::now() + Duration::from_secs(15))
             .expect("new leader compact_log")
     );
+    cluster.write_on_leader(healthy_peer, |c| {
+        c.execute("UPDATE state SET label = 'recovered' WHERE id = 1", [])?;
+        Ok(())
+    });
+    let target_idx = cluster.applied_index(healthy_peer);
     cluster.heal(follower);
     let recovered = cluster.pump_until(Duration::from_secs(25), |c| {
         c.applied_index(follower) >= target_idx
+            && c.nodes
+                .get(&healthy_peer)
+                .expect("new leader")
+                .handle()
+                .snapshot_stats()
+                .outbound_completed
+                >= 1
+            && c.nodes
+                .get(&follower)
+                .expect("follower")
+                .handle()
+                .snapshot_stats()
+                .inbound_completed
+                >= 1
     });
     assert!(
         recovered,
@@ -1122,7 +1182,7 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
     );
     assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5)).len(),
+        wait_for_zero_leaked_gens(&follower_vdir, 1, Duration::from_secs(5)).len(),
         1
     );
     let total_rows: i64 = cluster
@@ -1130,11 +1190,9 @@ fn streaming_snapshot_midstream_disconnect_corrupt_chunk_and_term_jump_cleanup_a
         .get(&follower)
         .expect("follower")
         .db()
-        .query(
-            Instant::now() + Duration::from_secs(10),
-            AnswerMax::fixed(),
-            |c| Ok(c.query_row("SELECT COUNT(*) FROM state", [], |r| r.get(0usize))?),
-        )
+        .query_local(Instant::now() + Duration::from_secs(10), |c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM state", [], |r| r.get(0usize))?)
+        })
         .expect("count recovered rows");
     assert_eq!(total_rows, 25);
 }
@@ -1196,7 +1254,7 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
     assert!(
         matches!(
             follower_handle.receive(leader, v1_bytes, until),
-            Err(Refusal::Invalid(_))
+            Err(Refusal::Invalid { .. })
         ),
         "legacy .v1 payload must fail closed with Refusal::Invalid"
     );
@@ -1205,7 +1263,7 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
     assert!(
         matches!(
             follower_handle.receive(leader, vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x42], until),
-            Err(Refusal::Invalid(_))
+            Err(Refusal::Invalid { .. })
         ),
         "untagged garbage bytes must fail closed with Refusal::Invalid"
     );
@@ -1230,11 +1288,11 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
         ..hyper_raft::proto::Message::default()
     };
     let mut encoded_spoof = Vec::new();
-    hyper_raft::wire::encode(&spoofed_msg, &mut encoded_spoof).expect("encode spoofed MsgSnapshot");
+    spoofed_msg.encode(&mut encoded_spoof);
     assert!(
         matches!(
             follower_handle.receive(leader, encoded_spoof, until),
-            Err(Refusal::Invalid(_))
+            Err(Refusal::Invalid { .. })
         ),
         "spoofed raw empty MsgSnapshot must fail closed with Refusal::Invalid"
     );
@@ -1251,7 +1309,7 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
         for id in 2..=8i64 {
             c.execute(
                 "INSERT INTO vault VALUES (?1, ?2)",
-                (id, format!("extra-{id}")),
+                amphora::sql::params![id, format!("extra-{id}")],
             )?;
         }
         Ok(())
@@ -1299,7 +1357,7 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
     let ooo_res =
         follower_handle.receive(s_from, ooo_chunk, Instant::now() + Duration::from_secs(10));
     assert!(
-        matches!(ooo_res, Err(Refusal::Invalid(_))),
+        matches!(ooo_res, Err(Refusal::Invalid { .. })),
         "out-of-order Data chunk (seq=5 when expected 0) must fail closed, got {ooo_res:?}"
     );
     assert!(follower_handle.snapshot_stats().inbound_rejected > rejected_before);
@@ -1342,27 +1400,27 @@ fn streaming_snapshot_hostile_v1_untagged_out_of_order_truncated_and_raw_empty_r
 
     // Verify 0 leaked gens, 0 leaked budget bytes, CURRENT untouched, and baseline row intact!
     assert_eq!(read_current_gen(&follower_vdir), gen_before);
+    let expected_before_gens = expected_gens(&gen_before);
     assert_eq!(
-        wait_for_zero_leaked_gens(&follower_vdir, Duration::from_secs(5)),
-        vec![gen_before]
+        wait_for_zero_leaked_gens(
+            &follower_vdir,
+            expected_before_gens.len(),
+            Duration::from_secs(5),
+        ),
+        expected_before_gens
     );
     assert_eq!(wait_for_zero_images_held(Duration::from_secs(5)), 0);
-    let secret: String = cluster
+    cluster
         .nodes
         .get(&follower)
         .expect("follower")
         .db()
-        .query(
-            Instant::now() + Duration::from_secs(10),
-            AnswerMax::fixed(),
-            |c| {
-                Ok(
-                    c.query_row("SELECT secret FROM vault WHERE id = 1", [], |r| {
-                        r.get(0usize)
-                    })?,
-                )
-            },
-        )
+        .query_local(Instant::now() + Duration::from_secs(10), |c| {
+            let secret: String = c.query_row("SELECT secret FROM vault WHERE id = 1", [], |r| {
+                r.get(0usize)
+            })?;
+            assert_eq!(secret, "intact-before-hostile");
+            Ok(())
+        })
         .expect("read preserved secret row");
-    assert_eq!(secret, "intact-before-hostile");
 }
