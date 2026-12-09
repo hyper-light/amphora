@@ -4895,3 +4895,139 @@ fn install_snapshot_validated_propagates_current_read_error_and_advances_attempt
         );
     }
 }
+
+#[test]
+fn install_snapshot_validated_deferred_unlink_advances_attempted_gen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO items VALUES (1, 'critical-snapshot-row')")
+        .unwrap();
+    let mut snap = Vec::new();
+    src_conn
+        .versioned_storage()
+        .unwrap()
+        .write_snapshot(&mut snap)
+        .unwrap();
+
+    // Part A: retained `Arc<Storage>` on `Ok(())` defers `gen-1/` unlink and advances the
+    // attempted generation floor so the next install stages and publishes into `gen-2/`.
+    {
+        let live_path = dir.path().join("live_retained_storage.db");
+        let versioned_root = dir.path().join("live_retained_storage.db-versioned");
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, None);
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let mut retained: Option<Arc<amphora_engine::storage::versioned::switch::Storage>> = None;
+        let res1 = storage.install_snapshot_validated(&snap[..], None, None, |staged| {
+            retained = Some(Arc::clone(staged));
+            Ok(())
+        });
+        assert!(matches!(res1, Err(LimboError::InvalidArgument(_))));
+        assert_eq!(storage.storage_gen(), 0);
+        assert!(!versioned_root.join("CURRENT").exists());
+        assert!(versioned_root.join("gen-1").exists());
+
+        let (published_gen, _) = storage
+            .install_snapshot_validated(&snap[..], None, None, |staged| {
+                assert_eq!(staged.storage_gen(), 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(published_gen, 2);
+        assert_eq!(storage.storage_gen(), 2);
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+        assert!(versioned_root.join("gen-1").exists());
+        assert!(versioned_root.join("gen-2").exists());
+
+        drop(retained);
+
+        assert!(!versioned_root.join("gen-1").exists());
+        assert!(versioned_root.join("gen-2").exists());
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+        assert_eq!(query_text(&live_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&live_conn, "SELECT v FROM items WHERE id = 1"),
+            "critical-snapshot-row"
+        );
+
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 1"),
+            "critical-snapshot-row"
+        );
+    }
+
+    // Part B: validator returning `Err` while holding `Arc<Generation>` defers `gen-1/` unlink
+    // and advances the attempted generation floor so the next install uses `gen-2/`.
+    {
+        let live_path = dir.path().join("live_retained_generation.db");
+        let versioned_root = dir.path().join("live_retained_generation.db-versioned");
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, None);
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let mut retained_gen = None;
+        let res1 = storage.install_snapshot_validated(&snap[..], None, None, |staged| {
+            retained_gen = Some(staged.current_generation());
+            Err(LimboError::Constraint("validator aborted early".into()))
+        });
+        assert!(matches!(res1, Err(LimboError::Constraint(_))));
+        assert_eq!(storage.storage_gen(), 0);
+        assert!(!versioned_root.join("CURRENT").exists());
+        assert!(versioned_root.join("gen-1").exists());
+
+        let (published_gen, _) = storage
+            .install_snapshot_validated(&snap[..], None, None, |staged| {
+                assert_eq!(staged.storage_gen(), 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(published_gen, 2);
+        assert_eq!(storage.storage_gen(), 2);
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+        assert!(versioned_root.join("gen-1").exists());
+        assert!(versioned_root.join("gen-2").exists());
+
+        drop(retained_gen);
+
+        assert!(!versioned_root.join("gen-1").exists());
+        assert!(versioned_root.join("gen-2").exists());
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+        assert_eq!(query_text(&live_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&live_conn, "SELECT v FROM items WHERE id = 1"),
+            "critical-snapshot-row"
+        );
+
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 1"),
+            "critical-snapshot-row"
+        );
+    }
+}

@@ -531,7 +531,8 @@ pub struct Storage {
     /// cache-line contention across concurrent wire/engine readers (`no-shared-writes`).
     current_gen: arc_swap::ArcSwap<Generation>,
     /// Serializes cold [`Storage::install_snapshot`] publications and tracks the highest
-    /// generation ID whose `CURRENT` rename has been attempted (never touched on hot paths).
+    /// generation ID whose `CURRENT` rename has been attempted or whose cleanup was deferred
+    /// (never touched on hot paths).
     install_lock: Mutex<u64>,
     source: Arc<dyn Source>,
     /// Column-copy rebuy policy propagated onto every newly installed [`Generation`].
@@ -1600,26 +1601,40 @@ impl Storage {
         R: std::io::Read,
         F: FnOnce(&Arc<Storage>) -> Result<()>,
     {
-        struct StagedDirGuard {
+        struct StagedDirGuard<'a> {
             root_disk: Arc<dyn Disk>,
             dir: Option<String>,
             retire_db: Option<Arc<VDatabase>>,
+            gen_id: u64,
+            attempted_gen: &'a mut u64,
         }
 
-        impl StagedDirGuard {
-            fn disarm(&mut self) {
+        impl StagedDirGuard<'_> {
+            fn mark_attempted_and_disarm(&mut self) {
+                *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
                 self.dir = None;
                 self.retire_db = None;
             }
         }
 
-        impl Drop for StagedDirGuard {
+        impl Drop for StagedDirGuard<'_> {
             fn drop(&mut self) {
                 if let Some(dir) = self.dir.take() {
                     if let Some(db) = self.retire_db.take() {
-                        db.arm_retire_unlink(Arc::clone(&self.root_disk), dir);
-                    } else {
-                        let _ = self.root_disk.remove_dir_all(&dir);
+                        match Arc::try_unwrap(db) {
+                            Ok(owned_db) => {
+                                drop(owned_db);
+                                if self.root_disk.remove_dir_all(&dir).is_err() {
+                                    *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                                }
+                            }
+                            Err(shared_db) => {
+                                *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                                shared_db.arm_retire_unlink(Arc::clone(&self.root_disk), dir);
+                            }
+                        }
+                    } else if self.root_disk.remove_dir_all(&dir).is_err() {
+                        *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
                     }
                 }
             }
@@ -1644,6 +1659,8 @@ impl Storage {
             root_disk: Arc::clone(&self.root_disk),
             dir: Some(next_dir.clone()),
             retire_db: None,
+            gen_id: next_gen_id,
+            attempted_gen: &mut *install_guard,
         };
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
         let (prev_committed_sec, prev_causal_sec) = {
@@ -1719,8 +1736,7 @@ impl Storage {
         // Record `next_gen_id` and disarm before attempting rename so a failed/ambiguous
         // rename or post-rename `sync_dir()` error never unlinks or reuses a `next_dir`
         // that `CURRENT` may already reference.
-        *install_guard = (*install_guard).max(next_gen_id);
-        dir_guard.disarm();
+        dir_guard.mark_attempted_and_disarm();
         if let Err(err) = self
             .root_disk
             .rename_file("CURRENT.tmp", "CURRENT")
