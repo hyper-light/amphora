@@ -1081,6 +1081,7 @@ impl Machine {
         closed::init_tables(&db).map_err(unavailable)?;
         class::init_table(&db).map_err(unavailable)?;
         members::init_table(&db).map_err(unavailable)?;
+        db.warm_schema_tree_orders().map_err(unavailable)?;
         let mut state = None;
         db.query(
             "SELECT applied, term, configuration FROM __amphora_replica WHERE id = 1",
@@ -1558,15 +1559,6 @@ impl Machine {
         self.db.reader()
     }
 
-    /// Lightweight unowned `Versioned` reader opener for caller-thread wait-free reads.
-    pub(crate) fn versioned_reader_opener(&self) -> crate::store::Opener<Db> {
-        let template_opener = self.db.opener();
-        Arc::new(move || {
-            let db = template_opener()?;
-            db.versioned_reader_unowned()
-        })
-    }
-
     pub(crate) fn session_base(&self) -> Result<SessionBase, Refusal> {
         self.require_baseline()?;
         Ok(SessionBase {
@@ -1849,6 +1841,7 @@ impl Machine {
         self.lifted
     }
 
+    #[cfg(test)]
     pub(crate) fn unflushed(&self) -> Option<Point> {
         if self.point.index > self.flushed.index {
             Some(self.point)
@@ -1908,42 +1901,19 @@ impl Machine {
         }
     }
 
-    pub(crate) fn keep_log(&mut self, frames: u64) {
-        self.db.keep_log(frames);
-    }
-
-    pub(crate) fn restart_log(&mut self) -> anyhow::Result<bool> {
-        self.db.switch_log()
-    }
-
-    pub(crate) fn closing_reads(&self) -> u64 {
-        0
-    }
-
-    pub(crate) fn end_closing_reads(&self) -> usize {
-        0
-    }
-
+    #[cfg(test)]
     pub(crate) fn log_flusher(&self) -> crate::store::Flush {
         let flush = self.db.flusher();
-        #[cfg(test)]
-        let flush: crate::store::Flush = {
-            let gate = Arc::clone(&self.flush_gate);
-            Box::new(move || {
-                gate.pass()?;
-                flush()
-            })
-        };
-        flush
+        let gate = Arc::clone(&self.flush_gate);
+        Box::new(move || {
+            gate.pass()?;
+            flush()
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn flush_gate(&self) -> Arc<FlushGate> {
         Arc::clone(&self.flush_gate)
-    }
-
-    pub(crate) fn log_frames(&self) -> anyhow::Result<u64> {
-        self.db.log_frames_in_use()
     }
 
     pub(crate) fn flushed_through(&mut self, at: Point) {
@@ -2007,7 +1977,8 @@ impl StateMachine for Machine {
                     class::init_table(db)?;
                     members::init_table(db)?;
                     marker(db, at, &self.configuration)?;
-                    closed::record(db, None, next.time)
+                    closed::record(db, None, next.time)?;
+                    db.warm_schema_tree_orders()
                 })
                 .map_err(failed)?;
             if applied_seed {
@@ -2115,6 +2086,22 @@ impl StateMachine for Machine {
                 self.pitr_history.push(close);
             }
             self.record_lifted(next);
+            answers.push(Applied {
+                index: entry.index,
+                time: next.time,
+                context: entry.context.to_vec(),
+                result: if accepted {
+                    Ok(())
+                } else {
+                    Err(api::invalid(
+                        "pitr close",
+                        &format!(
+                            "second {} is already closed and immutable",
+                            close.closed_sec
+                        ),
+                    ))
+                },
+            });
             return Ok(());
         }
 

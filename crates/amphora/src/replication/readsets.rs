@@ -160,11 +160,16 @@ pub(crate) struct Write {
     /// Byte offset of the 16-byte fixed little-endian `(base_index, base_term)` pair inside the
     /// raw (possibly `closed::stamp`-wrapped) entry slice.
     base_offset: usize,
+    /// True for lock-stamped deltas (no OCC read set): may advance only across [`Wrote::Empty`]
+    /// entries (e.g. pre-jump `PitrClose` or election no-ops), never across data deltas.
+    empty_only: bool,
 }
 
 impl Write {
     /// Decodes a rebasable `amphora.delta.v2\0` write (inside an optional `closed::stamp`),
-    /// returning `None` for non-deltas, lock-stamped deltas, or writes lacking a read set.
+    /// returning `None` only for non-deltas or malformed frames. Lock-stamped deltas decode with
+    /// `empty_only = true` so they may step over [`Wrote::Empty`] entries (`PitrClose`) while
+    /// still refusing any intervening [`Wrote::Delta`].
     pub(crate) fn decode(data: &[u8]) -> Option<Self> {
         let (_, inner) = super::closed::open(data).ok()?;
         if !inner.starts_with(super::DELTA_V2_MAGIC) {
@@ -176,10 +181,10 @@ impl Write {
             return None;
         }
         let prepared = super::Prepared::decode(inner).ok()?;
-        if prepared.lock.is_some() {
-            return None;
-        }
-        let read_set = prepared.read_set?;
+        let (empty_only, read_set) = match (prepared.lock.is_some(), prepared.read_set) {
+            (false, Some(read_set)) => (false, read_set),
+            _ => (true, LogicalReadSet::default()),
+        };
         Some(Self {
             base: Point {
                 index: prepared.base_index,
@@ -191,6 +196,7 @@ impl Write {
             orig_schema_cookie: prepared.orig_schema_cookie,
             read_set,
             base_offset,
+            empty_only,
         })
     }
 
@@ -221,6 +227,7 @@ impl Write {
         match wrote {
             Wrote::Empty => true,
             Wrote::Opaque => false,
+            Wrote::Delta { .. } if self.empty_only => false,
             Wrote::Delta { ops, header_delta } => {
                 self.disjoint_from_delta(ops, *header_delta, internal_trees, is_byte_order)
             }
@@ -330,10 +337,11 @@ impl Write {
                             }
                             Op::EscrowAdd {
                                 tree: ot, key: ok, ..
-                            } if ot == tree && ok.as_slice() == key.as_slice() => {
-                                if !is_escrow_op || !self.is_escrow_target(*tree, key) {
-                                    return false;
-                                }
+                            } if ot == tree
+                                && ok.as_slice() == key.as_slice()
+                                && (!is_escrow_op || !self.is_escrow_target(*tree, key)) =>
+                            {
+                                return false;
                             }
                             _ => {}
                         }
@@ -578,13 +586,15 @@ fn op_tree(op: &Op) -> Option<u64> {
 }
 
 fn op_is_ddl(op: &Op) -> bool {
-    match op {
-        Op::Made { .. } | Op::Dropped { .. } | Op::Ordered { .. } => true,
-        Op::Put { tree: 1, .. } | Op::Remove { tree: 1, .. } | Op::EscrowAdd { tree: 1, .. } => {
-            true
-        }
-        _ => false,
-    }
+    matches!(
+        op,
+        Op::Made { .. }
+            | Op::Dropped { .. }
+            | Op::Ordered { .. }
+            | Op::Put { tree: 1, .. }
+            | Op::Remove { tree: 1, .. }
+            | Op::EscrowAdd { tree: 1, .. }
+    )
 }
 
 fn collect_header_mask(ops: &[Op], header_delta: Option<HeaderDelta>) -> u16 {
@@ -707,6 +717,7 @@ mod tests {
             orig_schema_cookie: 1,
             read_set,
             base_offset: 0,
+            empty_only: false,
         }
     }
 

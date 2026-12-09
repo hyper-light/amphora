@@ -2123,20 +2123,23 @@ impl Flushing {
 
 impl Flushing {
     fn stop(&mut self) {
-        if let Self::Thread {
-            ask,
-            handle,
-            #[cfg(test)]
-            gate,
-            ..
-        } = self
-        {
-            #[cfg(test)]
-            gate.close();
-            let _ = ask.take();
-            if let Some(handle) = handle.take() {
-                let _ = handle.join();
+        match self {
+            Self::Thread {
+                ask,
+                handle,
+                #[cfg(test)]
+                gate,
+                ..
+            } => {
+                #[cfg(test)]
+                gate.close();
+                let _ = ask.take();
+                if let Some(handle) = handle.take() {
+                    let _ = handle.join();
+                }
             }
+            #[cfg(test)]
+            Self::Held => {}
         }
     }
 
@@ -6663,9 +6666,11 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// Highest PITR second already applied or proposed by this leader in its current term.
     fn effective_pitr_closed_sec(&self) -> Option<u64> {
         let applied_sec = self.replica.machine().pitr_closed_sec();
-        let proposed_sec = (self.pitr_proposed_term == self.replica.term())
-            .then_some(self.pitr_proposed_sec)
-            .flatten();
+        let proposed_sec = if self.pitr_proposed_term == self.replica.term() {
+            self.pitr_proposed_sec
+        } else {
+            None
+        };
         match (applied_sec, proposed_sec) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -21841,10 +21846,6 @@ mod tests {
             frames * (logs + 1) * each
         }
     }
-    /// The frames owner `owner`'s database log may hold, as it last learned them.
-    fn room(clients: &[Client], owner: usize) -> u64 {
-        clients[owner].handle().counters().database_log_limit_bytes / log_bound::FRAME_BYTES
-    }
 
     /// AC-T1.8.D1 (D0-migrated onto `Versioned`): passive checkpointing keeps a replica's
     /// `Versioned` redo log bounded across sustained writes, and every row survives restart.
@@ -25803,5 +25804,483 @@ mod tests {
         );
         owner_thread.join().unwrap();
         assert!(matches!(handle.flapping(), Err(Refusal::Fenced(_))));
+    }
+
+    /// S2a / §1.4 / §2 #6: wait-free caller-thread `ReadIndex` / `read_local` / `wait_closed`:
+    /// 1. Completes while another thread holds `storage.at_publish(...)` (`publish_gate.write()`),
+    ///    acquiring ZERO `publish_gate.write()` locks;
+    /// 2. Follower `wait_closed(Token::at(future_micros))` (time-only, `index == 0`) blocks until
+    ///    `closed_micros >= future_micros` and wakes immediately on apply;
+    /// 3. Post-`install_snapshot` lower replacement MVCC clock (`ts_new < ts_old`, higher `gen_id`)
+    ///    succeeds cleanly on `read_local`, `read_local_at(stale_high_point)`, and `read_linearizable`.
+    #[test]
+    fn s2a_wait_free_read_index_read_local_token_at_and_post_install_lower_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower = (leader + 1) % 3;
+
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(v INTEGER PRIMARY KEY)")?;
+                db.exec("INSERT INTO items VALUES (7)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+
+        // 1. Pre-warm the caller's thread-local wait-free reader slot, obtain a linearizable
+        //    `ReadIndex` point, then hold `storage.at_publish(...)` exclusively on a background
+        //    thread and prove BOTH `read_local` AND `read_local_at(Some(ri_point))` complete
+        //    immediately with ZERO `publish_gate.write()` acquisitions during reads.
+        let warm_val: i64 = clients[leader]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(warm_val, 7);
+
+        let ri_client = clients[leader].clone();
+        let ri_until = driven.until();
+        let (ri_tx, ri_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = ri_tx.send(ri_client.read_index(ri_until));
+        });
+        let ri_point = driven.answer(&mut pump, &ri_rx).unwrap();
+
+        let storage = Arc::clone(driven.owner(leader).replica.machine().storage());
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let hold_storage = Arc::clone(&storage);
+        let holder = std::thread::spawn(move || {
+            hold_storage.at_publish(|_ts| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        entered_rx.recv().unwrap();
+        let writes_before = storage.publish_gate_write_count();
+
+        let local_val: i64 = clients[leader]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(local_val, 7);
+
+        let ri_val: i64 = clients[leader]
+            .read_local_at(
+                Some(ri_point),
+                Instant::now() + Duration::from_secs(5),
+                |db| {
+                    let mut v = 0;
+                    db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                        v = r.get(0)?;
+                        Ok(false)
+                    })?;
+                    Ok(v)
+                },
+            )
+            .unwrap();
+        assert_eq!(ri_val, 7);
+        assert_eq!(
+            storage.publish_gate_write_count(),
+            writes_before,
+            "wait-free ReadIndex + read_local must acquire ZERO publish_gate.write() locks"
+        );
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        // Also exercise end-to-end `Client::read_linearizable` through the Raft barrier.
+        let lin_client = clients[leader].clone();
+        let lin_until = driven.until();
+        let (lin_tx, lin_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = lin_client.read_linearizable(lin_until, |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            });
+            let _ = lin_tx.send(res);
+        });
+        assert_eq!(driven.answer(&mut pump, &lin_rx).unwrap(), 7);
+
+        // 2. Time-only `Token::at(future_micros)` (`index == 0`) on a follower:
+        //    must Timeout before closed_micros reaches future_micros, then wake once applied.
+        let cur_closed = clients[follower].closed_micros().unwrap();
+        let target_micros = cur_closed + 5_000_000;
+        let token_at = Token::at(target_micros);
+        assert_eq!(token_at.index, 0);
+        assert!(matches!(
+            clients[follower].wait_closed(token_at, None, Instant::now()),
+            Err(Refusal::Timeout)
+        ));
+        let waiter_client = clients[follower].clone();
+        let (wc_tx, wc_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = wc_tx.send(waiter_client.wait_closed(
+                token_at,
+                None,
+                Instant::now() + Duration::from_secs(10),
+            ));
+        });
+        clients[leader].observe(target_micros);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (8)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let woke_micros = driven.answer(&mut pump, &wc_rx).unwrap();
+        assert!(
+            woke_micros >= target_micros,
+            "Token::at({target_micros}) woke at {woke_micros}"
+        );
+
+        // 3. Post-install lower MVCC replacement clock (`ts_new < ts_old`, bumped `storage_gen`):
+        //    drive `follower`'s local MVCC ts high, then install a fresh low-ts snapshot onto it.
+        for i in 10..60i64 {
+            driven
+                .call(&mut pump, &clients[leader], move |db| {
+                    db.exec(&format!("INSERT INTO items VALUES ({i})"))?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+        }
+        driven.quiet(&mut pump);
+        let ri_check_client = clients[leader].clone();
+        let ri_check_until = driven.until();
+        let (ric_tx, ric_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = ric_tx.send(ri_check_client.read_index(ri_check_until));
+        });
+        let high_point = driven.answer(&mut pump, &ric_rx).ok();
+        let old_published = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .published_read_point()
+            .load()
+            .0;
+        assert!(old_published.mvcc_ts >= 40, "{old_published:?}");
+        let old_gen = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .storage()
+            .storage_gen();
+
+        // Build a fresh low-ts `.v2` snapshot on a clean Machine and install it onto `follower`.
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_path = src_dir.path().join("fresh.db");
+        let conf = driven.owner(follower).replica.configuration().clone();
+        let mut fresh = crate::replication::Machine::open(&src_path, conf.clone()).unwrap();
+        let target_pt = Point {
+            index: old_published.applied_index + 5,
+            term: old_published.applied_term,
+        };
+        fresh
+            .install_configuration(
+                Point {
+                    index: target_pt.index - 1,
+                    term: target_pt.term,
+                },
+                &conf,
+            )
+            .unwrap();
+        let (delta, ()) = fresh
+            .prepare(|sql| {
+                sql.execute_batch(
+                    "CREATE TABLE items(v INTEGER PRIMARY KEY); INSERT INTO items VALUES (999)",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let entry_bytes =
+            crate::replication::closed::stamp(target_micros + 10_000, &delta.encode().unwrap());
+        let mut answers = Vec::new();
+        hyper_durable::StateMachine::apply(
+            &mut fresh,
+            &hyper_durable::EntryRef {
+                index: target_pt.index,
+                term: target_pt.term,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"fresh",
+                data: &entry_bytes,
+            },
+            &mut answers,
+        )
+        .unwrap();
+        let mut snap = Vec::new();
+        let (snap_pt, snap_conf) =
+            hyper_durable::StateMachine::image(&mut fresh, &mut snap).unwrap();
+        drop(fresh);
+
+        hyper_durable::StateMachine::install(
+            driven.owner_mut(follower).replica.machine_mut(),
+            &snap,
+            snap_pt,
+            &snap_conf,
+        )
+        .unwrap();
+        let new_published = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .published_read_point()
+            .load()
+            .0;
+        assert!(
+            new_published.gen_id > old_gen,
+            "install_snapshot must bump storage_gen: {} -> {}",
+            old_gen,
+            new_published.gen_id
+        );
+        assert!(
+            new_published.mvcc_ts < old_published.mvcc_ts,
+            "replacement snapshot must have a lower MVCC clock ({} < {}) to exercise lower-clock reads",
+            new_published.mvcc_ts,
+            old_published.mvcc_ts
+        );
+
+        // Both normal `read_local` AND `read_local_at(stale_high_point)` must succeed cleanly!
+        let seen_local: Vec<i64> = clients[follower]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut out = Vec::new();
+                db.query("SELECT v FROM items ORDER BY v", [], |r| {
+                    out.push(r.get(0)?);
+                    Ok(true)
+                })?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(seen_local, vec![999]);
+        let seen_stale_pin: Vec<i64> = clients[follower]
+            .read_local_at(
+                high_point.or(Some(old_published)),
+                Instant::now() + Duration::from_secs(5),
+                |db| {
+                    let mut out = Vec::new();
+                    db.query("SELECT v FROM items ORDER BY v", [], |r| {
+                        out.push(r.get(0)?);
+                        Ok(true)
+                    })?;
+                    Ok(out)
+                },
+            )
+            .unwrap();
+        assert_eq!(seen_stale_pin, vec![999]);
+
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// S2a / §1.2 / §2 #6: end-to-end OCC & `EscrowSpec` log-order rebase across concurrent
+    /// leader & follower writers:
+    /// 1. Blind escrow `UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50` (with
+    ///    `CHECK (bal >= 0)`) from follower + leader concurrently rebases cleanly in log order
+    ///    (`100 -> 70 -> 40`, `read_sets_moved >= 1`);
+    /// 2. A concurrent escrow decrement whose pre-image falls below `where_min` (`40 < 50`) after
+    ///    an intervening leader decrement is rejected pre-proposal (`Serialization`, never `Fenced`);
+    /// 3. A transaction that reads `bal` after updating it (later-read veto) is disqualified from
+    ///    escrow rebase and rejected under strict OCC when the leader concurrently modified `bal`.
+    #[test]
+    fn s2a_end_to_end_occ_and_escrow_log_order_rebase_across_leader_and_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower = (leader + 1) % 3;
+
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER NOT NULL CHECK (bal >= 0))")?;
+                db.exec("INSERT INTO acct VALUES (1, 100)")?;
+                db.exec("INSERT INTO acct VALUES (2, 100)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        driven.owner_mut(leader).slot_off = true;
+
+        let last = |d: &Driven| {
+            d.owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap()
+        };
+        let read_bal = |d: &mut Driven, owner: usize, id: i64| -> i64 {
+            d.owner_mut(owner)
+                .replica
+                .machine_mut()
+                .read_db(|db| {
+                    let mut v = 0;
+                    db.query_owned(&format!("SELECT bal FROM acct WHERE id = {id}"), [], |r| {
+                        v = r.get(0)?;
+                        Ok(false)
+                    })?;
+                    Ok(v)
+                })
+                .unwrap()
+        };
+
+        // 1. Disjoint key OCC log-order rebase: follower updates id=2 while leader concurrently
+        //    updates id=1 on the same table/B-tree page -> follower rebases cleanly in log order!
+        pump.begin_captures(leader, 1);
+        let f_disjoint = submit(&clients[follower], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 2 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_disjoint = submit(&clients[leader], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(last(&driven) > before);
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_disjoint), Ok(Vec::new()));
+        assert_eq!(driven.settle(&mut pump, &f_disjoint), Ok(Vec::new()));
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 70, "member {owner} id=1");
+            assert_eq!(read_bal(&mut driven, owner, 2), 70, "member {owner} id=2");
+        }
+        assert!(
+            driven.owner(leader).read_sets_moved >= 1,
+            "disjoint OCC rebase must advance follower write base in log order"
+        );
+
+        // 2. Overlapping key with where_min / CHECK conflict: follower prepares `-30` on id=1 at
+        //    bal=70; leader commits `-30` first (bal -> 40 < 50). Follower MUST refuse cleanly
+        //    (`Serialization`, never `Fenced`).
+        pump.begin_captures(leader, 1);
+        let f_where_fail = submit(&clients[follower], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_take = submit(&clients[leader], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_take), Ok(Vec::new()));
+        assert!(
+            matches!(
+                driven.settle(&mut pump, &f_where_fail),
+                Err(Refusal::Serialization { .. })
+            ),
+            "conflicting update after leader decrement must refuse cleanly without fencing"
+        );
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 40, "member {owner}");
+        }
+
+        // Reset bal = 100 for Case 3 (later-read veto).
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("UPDATE acct SET bal = 100 WHERE id = 1")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+
+        // 3. Later-read veto: follower updates `bal` AND reads `bal` in the same transaction;
+        //    leader concurrently updates `bal` -> must refuse `Serialization` (never rebase stale read!).
+        pump.begin_captures(leader, 1);
+        let f_veto = submit(&clients[follower], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 10 WHERE id = 1 AND bal >= 50")?;
+            let mut seen = 0i64;
+            db.query("SELECT bal FROM acct WHERE id = 1", [], |r| {
+                seen = r.get(0)?;
+                Ok(false)
+            })?;
+            Ok(seen.to_le_bytes().to_vec())
+        });
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_conc = submit(&clients[leader], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 10 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_conc), Ok(Vec::new()));
+        assert!(
+            matches!(
+                driven.settle(&mut pump, &f_veto),
+                Err(Refusal::Serialization { .. })
+            ),
+            "later read of escrow column in same txn must veto rebase"
+        );
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 90, "member {owner}");
+        }
+
+        driven.drain(&mut pump);
+        pump.finish();
     }
 }

@@ -305,15 +305,21 @@ pub(crate) type Pages = Vec<(u32, Vec<u8>)>;
 
 /// Page images by page number that a preparation reads in place of the committed ones
 /// (`Db::prepare_traced`): the engine's `ReadOverlay`.
+#[cfg(test)]
 pub(crate) type ReadOverlay = std::collections::HashMap<u32, Arc<[u8]>>;
 
-/// What a traced preparation read (`Db::prepare_traced`): its read set, `None` past its bound,
-/// page 1 as it stood at the session's base and the lock vote to publish at apply, if any.
+/// What a traced preparation read (`Db::prepare_traced`): page 1 as it stood at the session's base.
+#[cfg(test)]
 pub(crate) struct Traced {
-    pub(crate) lock: Option<crate::xgroup::TxnId>,
-    pub(crate) reads: Option<Vec<u32>>,
     pub(crate) page_one: Vec<u8>,
 }
+
+type SchemaTreeOrder = (
+    u64,
+    i64,
+    Arc<amphora_engine::types::IndexInfo>,
+    amphora_engine::storage::versioned::cursor::KeyOrder,
+);
 
 pub struct Db {
     io: Arc<dyn IO>,
@@ -796,40 +802,6 @@ impl VersionedDisk for ReadOnlyOverlayDisk {
 }
 
 impl Db {
-    /// Read-only source inspection. This opens no directories, creates no database, and executes
-    /// no writable connection PRAGMAs. The caller owns the product's external lease.
-    pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Self> {
-        ensure_restored(path)?;
-        let name = path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("the database path is not UTF-8"))?;
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
-        // Do not let a registry hit substitute a writable engine for this inspection handle.
-        let db = Database::do_open(
-            Arc::clone(&io),
-            name,
-            OpenOptions::new(Arc::new(SqliteDialect))
-                .flags(OpenFlags::ReadOnly)
-                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
-        )
-        .map_err(fail)?;
-        let conn = connect(&db).map_err(fail)?;
-        conn.set_statement_journals(false);
-        Ok(Self {
-            io,
-            db,
-            conn,
-            path: path.to_path_buf(),
-            statements: cache::Cache::default(),
-            owner: None,
-            fenced: Arc::new(AtomicBool::new(false)),
-            log_kept: log_kept(),
-            backup: None,
-            lock: None,
-            in_read_only_snap: false,
-        })
-    }
-
     /// Read-only source inspection on `Versioned` storage without creating or modifying any files
     /// in the source directory (all open-time recovery/trim writes stay in a bounded in-memory
     /// copy-on-write overlay).
@@ -898,6 +870,7 @@ impl Db {
     /// Opens a database directly on `Versioned` storage backed by a custom [`VersionedDisk`]
     /// (e.g. `Simulated` disk for power-cut testing), bypassing the process-wide registry so every
     /// reopen recovers cleanly from `disk`.
+    #[cfg(test)]
     pub(crate) fn open_versioned_with_disk(
         path: &Path,
         disk: Arc<dyn VersionedDisk>,
@@ -1145,6 +1118,7 @@ impl Db {
     }
 
     /// This connection's page cache as `PRAGMA cache_size` states it: pages, or KiB when negative.
+    #[cfg(test)]
     pub(crate) fn cache_pages(&self) -> anyhow::Result<i64> {
         let mut pages = None;
         self.query("PRAGMA cache_size", [], |row| {
@@ -1180,27 +1154,6 @@ impl Db {
             peer.keep_pages(keep)?;
         }
         Ok(peer)
-    }
-
-    /// Opens a lightweight `Versioned` connection on the same `Database` without cloning `owner`,
-    /// for caller-thread wait-free `ReadOnlySnap` slots whose lifetime is bounded by `Local`.
-    pub(crate) fn versioned_reader_unowned(&self) -> anyhow::Result<Self> {
-        self.ensure_unfenced()?;
-        let conn = connect_versioned(&self.db).map_err(fail)?;
-        conn.set_statement_journals(false);
-        Ok(Self {
-            io: self.io.clone(),
-            db: self.db.clone(),
-            conn,
-            path: self.path.clone(),
-            statements: cache::Cache::default(),
-            owner: None,
-            fenced: Arc::clone(&self.fenced),
-            log_kept: self.log_kept,
-            backup: None,
-            lock: None,
-            in_read_only_snap: false,
-        })
     }
 
     /// Underlying `Versioned` [`VersionedStorage`] if this `Db` runs on versioned storage.
@@ -1260,6 +1213,7 @@ impl Db {
 
     /// Queries [`Db::reader_pages`] dynamically from any thread without opening a connection or
     /// extending the database handle's lifetime. Reflects late [`Db::share_pages_in`] attachment.
+    #[cfg(test)]
     pub(crate) fn reader_pages_probe(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
         let db_file = Arc::downgrade(&self.conn.get_pager().db_file);
         Arc::new(move || {
@@ -1463,6 +1417,7 @@ impl Db {
     /// [`Db::restart_log`]'s switch alone, copying nothing: for a writer whose passes run on
     /// another thread. What the segment it closes still holds uncopied, the next pass copies
     /// ([`Db::checkpoint`]): the closing segment first (decision 45).
+    #[cfg(test)]
     pub(crate) fn switch_log(&mut self) -> anyhow::Result<bool> {
         if let Some(storage) = self.conn.versioned_storage() {
             self.ensure_unfenced()?;
@@ -1536,12 +1491,6 @@ impl Db {
     /// emptying of the log when this connection closes last ([`Db::back_up`]).
     pub(crate) fn hold_log(&self) {
         self.conn.wal_auto_actions_disable();
-    }
-
-    /// Leaves this database's log to its owner: no write on this connection starts it again by
-    /// itself, only [`Db::switch_log`] and [`Db::restart_log`] do.
-    pub(crate) fn own_restarts(&self) {
-        self.conn.wal_auto_restart_disable();
     }
 
     /// The frames of log a restart keeps the log's file for ([`Db::keep_log`]): the most a log
@@ -1777,6 +1726,7 @@ impl Db {
     }
 
     /// The reads that count on the log's closing segment, none when no segment closes.
+    #[cfg(test)]
     pub(crate) fn closing_reads(&self) -> u64 {
         self.db.closing_reads()
     }
@@ -2115,38 +2065,7 @@ impl Db {
         result
     }
 
-    /// Captures a speculative writer transaction without publishing a commit. The engine's
-    /// image includes spilled dirty pages; no random/default/trigger expression is replayed.
-    pub(crate) fn prepare_pages<R>(
-        &mut self,
-        max_bytes: usize,
-        f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
-    ) -> anyhow::Result<(R, Pages)> {
-        self.exec("BEGIN IMMEDIATE")?;
-        let result = f(self).and_then(|answer| {
-            let pages = self
-                .conn
-                .get_pager()
-                .transaction_image(max_bytes)
-                .map_err(fail)?;
-            Ok((answer, pages))
-        });
-        // A prepared transaction never leaves an engine commit marker, even when capture fails.
-        self.exec("ROLLBACK")?;
-        result
-    }
-
-    /// `prepare_pages`, answering also what the session read: its read set (`None` when it read
-    /// more than `bound` pages, as if unknown) and page 1 as it was at the session's base. The
-    /// record ends before capture: capturing reads every dirty page again, which the session itself
-    /// may not have read (replication.md, "A follower's write that read nothing written since its
-    /// base: read sets").
-    ///
-    /// With `overlay`, the transaction reads its pages in place of the committed ones: the pages
-    /// of the writes a leader prepared before this one in its batch, page 1 among them
-    /// (replication.md, "Decision (C4)"). Its pages, read set and page 1 are this write's alone,
-    /// and its failure rolls back only this write; the overlay is cleared once the transaction
-    /// ends, whatever its outcome.
+    #[cfg(test)]
     pub(crate) fn prepare_traced<R>(
         &mut self,
         max_bytes: usize,
@@ -2163,18 +2082,9 @@ impl Db {
             let page_one = self.page_one()?;
             pager.record_access(bound).map_err(fail)?;
             let answer = f(self)?;
-            let access = pager.take_access().map_err(fail)?;
+            let _access = pager.take_access().map_err(fail)?;
             let pages = pager.transaction_image(max_bytes).map_err(fail)?;
-            let reads = (!access.overflowed()).then(|| access.read().collect());
-            Ok((
-                answer,
-                pages,
-                Traced {
-                    reads,
-                    page_one,
-                    lock: self.lock,
-                },
-            ))
+            Ok((answer, pages, Traced { page_one }))
         });
         self.lock = None;
         pager.end_access();
@@ -2205,6 +2115,7 @@ impl Db {
     }
 
     /// Page 1's bytes in the transaction under way.
+    #[cfg(test)]
     fn page_one(&self) -> anyhow::Result<Vec<u8>> {
         let pager = self.conn.get_pager();
         let (page, completion) = self.io.block(|| pager.read_page(1))?;
@@ -2233,6 +2144,7 @@ impl Db {
     }
 
     /// The pages an image of this database holds now, and their bytes.
+    #[cfg(test)]
     fn image_extent(&self) -> anyhow::Result<(u32, usize)> {
         let pager = self.conn.get_pager();
         let count = self
@@ -2246,10 +2158,12 @@ impl Db {
     }
 
     /// The bytes an image of this database would hold now, as `image_pages` counts them.
+    #[cfg(test)]
     pub(crate) fn image_bytes(&mut self) -> anyhow::Result<usize> {
         self.on_snapshot(|db| db.image_extent().map(|(_, size)| size))
     }
 
+    #[cfg(test)]
     pub(crate) fn image_pages(&mut self, max_bytes: usize) -> anyhow::Result<Pages> {
         self.on_snapshot(|db| {
             let (count, size) = db.image_extent()?;
@@ -2277,6 +2191,7 @@ impl Db {
     /// Without one the connection looks a page up in the log as its last transaction left it, and
     /// that view knows no segment a switch has closed since (store.md, decision 45): its pages
     /// would be read from the file, stale or not there yet.
+    #[cfg(test)]
     fn on_snapshot<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
@@ -2291,6 +2206,7 @@ impl Db {
 
     /// Applies resolved pages and the caller's applied-index update in one WAL transaction.
     /// Raw pages have no commit marker; only the final SQL marker update publishes the batch.
+    #[cfg(test)]
     pub(crate) fn apply_pages<R>(
         &mut self,
         pages: &[(u32, Vec<u8>)],
@@ -2488,9 +2404,14 @@ impl Db {
         self.lock = None;
         let answer = f(self);
         let lock = self.lock.take();
+        let post_schema = self.conn.current_schema();
         match answer {
             Ok(value) => match self.conn.finish_speculative() {
-                Ok(resolved) => {
+                Ok(mut resolved) => {
+                    let order_result = Self::append_missing_made_tree_orders(
+                        post_schema.as_ref(),
+                        &mut resolved.ops,
+                    );
                     let rolled_back = if self.conn.get_auto_commit() {
                         Ok(())
                     } else {
@@ -2506,6 +2427,7 @@ impl Db {
                         let _ = self.statements.schema(&self.conn.current_schema());
                     }
                     rolled_back?;
+                    order_result?;
                     Ok((value, resolved, lock, orig_schema_cookie))
                 }
                 Err(err) => {
@@ -2526,6 +2448,164 @@ impl Db {
                 Err(err)
             }
         }
+    }
+
+    /// Computes `(tree_id, IndexInfo, KeyOrder)` for every `WITHOUT ROWID` table and index in
+    /// `schema`.
+    fn collect_schema_tree_orders(
+        schema: &amphora_engine::schema::Schema,
+    ) -> anyhow::Result<Vec<SchemaTreeOrder>> {
+        use amphora_engine::schema::Table;
+        use amphora_engine::storage::versioned::cursor::KeyOrder;
+        use amphora_engine::types::{IndexInfo, KeyInfo};
+
+        let mut entries = Vec::new();
+        for table in schema.tables.values() {
+            if let Table::BTree(bt) = table.as_ref()
+                && !bt.has_rowid
+                && let Ok(tree) = u64::try_from(bt.root_page)
+            {
+                let mut key_info = Vec::with_capacity(bt.primary_key_columns.len());
+                for (col_name, sort_order) in &bt.primary_key_columns {
+                    let (_, column) = bt.get_column(col_name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "WITHOUT ROWID table '{}' missing primary key column '{col_name}'",
+                            bt.name
+                        )
+                    })?;
+                    let pk_collation = bt
+                        .unique_sets
+                        .iter()
+                        .find(|us| us.is_primary_key)
+                        .and_then(|us| us.columns.iter().find(|c| c.name == *col_name))
+                        .and_then(|c| c.collation);
+                    let collation = pk_collation
+                        .or_else(|| column.collation_opt())
+                        .unwrap_or_default();
+                    key_info.push(KeyInfo {
+                        sort_order: *sort_order,
+                        collation,
+                        nulls_order: None,
+                    });
+                }
+                let info = Arc::new(
+                    IndexInfo::new(key_info, false, bt.primary_key_columns.len(), true)
+                        .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?,
+                );
+                let order = KeyOrder::index(Arc::clone(&info));
+                entries.push((tree, bt.root_page, info, order));
+            }
+        }
+        for list in schema.indexes.values() {
+            for index in list {
+                if let Ok(tree) = u64::try_from(index.root_page) {
+                    let unique_int_be8 = schema.index_is_unique_int_be8(index);
+                    let info = Arc::new(
+                        IndexInfo::new_from_index(index)
+                            .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?
+                            .with_unique_int_be8(unique_int_be8),
+                    );
+                    let order = if info.unique_int_be8 {
+                        KeyOrder::unique_int_be8(Arc::clone(&info))
+                    } else {
+                        KeyOrder::index(Arc::clone(&info))
+                    };
+                    entries.push((tree, index.root_page, info, order));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Emits [`Op::Ordered`] for every newly created `WITHOUT ROWID` table or index tree in `ops`
+    /// that did not already record its [`KeyOrder`], so `apply_resolved` and recovery construct
+    /// the B-link tree with the exact SQLite record comparator instead of raw rowid byte order.
+    fn append_missing_made_tree_orders(
+        schema: &amphora_engine::schema::Schema,
+        ops: &mut Vec<amphora_engine::storage::versioned::redo::Op>,
+    ) -> anyhow::Result<()> {
+        use amphora_engine::storage::versioned::redo::Op;
+        use amphora_engine::storage::versioned::switch::encode_order;
+
+        let mut made = Vec::new();
+        let mut ordered = Vec::new();
+        let mut dropped = Vec::new();
+        for op in ops.iter() {
+            match op {
+                Op::Made { tree } => made.push(*tree),
+                Op::Ordered { tree, .. } => ordered.push(*tree),
+                Op::Dropped { tree } => dropped.push(*tree),
+                Op::Put { .. }
+                | Op::Remove { .. }
+                | Op::EscrowAdd { .. }
+                | Op::Header(_)
+                | Op::EpochSeal { .. } => {}
+            }
+        }
+        if made.is_empty() {
+            return Ok(());
+        }
+        let schema_orders = Self::collect_schema_tree_orders(schema)?;
+        let mut extra = Vec::new();
+        for tree in made {
+            if ordered.contains(&tree) || dropped.contains(&tree) {
+                continue;
+            }
+            if let Some((_, _, _, order)) = schema_orders.iter().find(|(t, _, _, _)| *t == tree) {
+                let encoded = encode_order(order).map_err(fail)?;
+                ordered.push(tree);
+                extra.push(Op::Ordered {
+                    tree,
+                    order: encoded,
+                });
+            }
+        }
+        ops.extend(extra);
+        Ok(())
+    }
+
+    /// Initializes every `WITHOUT ROWID` table and index `OrderSlot` in live `Versioned` memory
+    /// and durably records `Op::Ordered` before `apply_resolved` runs, preventing `late(slot)`
+    /// B-link comparators from remaining uninitialized on live writes or after crash reopen.
+    pub(crate) fn warm_schema_tree_orders(&self) -> anyhow::Result<()> {
+        use amphora_engine::storage::versioned::durable::CommitDurability;
+        use amphora_engine::storage::versioned::redo::Op;
+        use amphora_engine::storage::versioned::switch::{
+            CursorIntent, Opening, Switch, encode_order,
+        };
+
+        let Some(storage) = self.conn.versioned_storage() else {
+            return Ok(());
+        };
+        let schema = self.conn.current_schema();
+        let entries = Self::collect_schema_tree_orders(schema.as_ref())?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let pager = self.conn.get_pager();
+        let mut ops = Vec::with_capacity(entries.len());
+        {
+            let switch = Switch::new(Arc::clone(&storage));
+            for (tree, root_page, info, order) in entries {
+                let _cursor = switch
+                    .cursor_with_access(
+                        root_page,
+                        Some(info),
+                        Arc::clone(&pager),
+                        CursorIntent::ReadOnly,
+                        Opening::Autocommit,
+                    )
+                    .map_err(fail)?;
+                ops.push(Op::Ordered {
+                    tree,
+                    order: encode_order(&order).map_err(fail)?,
+                });
+            }
+        }
+        storage
+            .apply_resolved(&ops, CommitDurability::GroupFlusher)
+            .map_err(fail)?;
+        Ok(())
     }
 
     /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` on `Versioned` storage (zero
@@ -2576,7 +2656,8 @@ impl Db {
             db.in_read_only_snap = previous;
             outcome
         };
-        let first = run_once(self, use_min_ts.then_some(min_ts), &mut cell);
+        let pin_ts = if use_min_ts { Some(min_ts) } else { None };
+        let first = run_once(self, pin_ts, &mut cell);
         match first {
             Ok(inner) => inner,
             Err(_) if use_min_ts && cell.is_some() && storage.storage_gen() > target_gen => {
