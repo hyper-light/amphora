@@ -3299,7 +3299,7 @@ fn crash_112_failed_pool_allocate_and_provisional_tree_checkpoint_reopen() {
                 let _ = conn.execute("BEGIN");
                 let _ = conn.execute(format!("CREATE TABLE tmp_{n} (id INTEGER PRIMARY KEY)"));
                 let _ = conn.execute("ROLLBACK");
-                if n % 4 == 0 {
+                if n.is_multiple_of(4) {
                     let _ = conn.execute(format!("CREATE TABLE kept_{n} (id INTEGER PRIMARY KEY)"));
                     let _ = conn.execute(format!("DROP TABLE kept_{n}"));
                 }
@@ -3524,7 +3524,7 @@ fn s1b_apply_resolved_initializes_existing_order_slot_in_place_for_late_comparat
         .unwrap();
     let mut batch2 = vec![Op::Ordered {
         tree: ordered_op.0,
-        order: ordered_op.1.clone(),
+        order: ordered_op.1,
     }];
     for (k, v) in &idx_puts {
         batch2.push(Op::Put {
@@ -3546,7 +3546,6 @@ fn s1b_apply_resolved_initializes_existing_order_slot_in_place_for_late_comparat
 
 #[test]
 fn orderslot_rollback_safety_and_replicated_table_byte_order() {
-    use amphora_engine::storage::versioned::blink::Descender;
     use amphora_engine::CheckpointMode;
 
     let dir = tempfile::tempdir().unwrap();
@@ -3619,7 +3618,7 @@ fn orderslot_rollback_safety_and_replicated_table_byte_order() {
             },
             Op::Ordered {
                 tree: idx_tree,
-                order: desc_order.clone(),
+                order: desc_order,
             },
         ],
         CommitDurability::SyncInline,
@@ -3703,7 +3702,6 @@ fn orderslot_rollback_safety_and_replicated_table_byte_order() {
         ),
         5
     );
-    let _ = Descender::new();
 }
 
 #[test]
@@ -3988,8 +3986,7 @@ fn install_snapshot_validated_rejects_and_cleans_up_or_commits_on_pass() {
 
     // Part B: `Simulated` disk parity.
     let sim = Arc::new(Simulated::new(0, 2).unwrap());
-    let (_sim_db, sim_conn) =
-        open_versioned_sqlite(&dir.path().join("sim.db"), None, Some(sim.clone()));
+    let (_sim_db, sim_conn) = open_versioned_sqlite(&dir.path().join("sim.db"), None, Some(sim));
     sim_conn
         .execute("CREATE TABLE sim_live (id INTEGER PRIMARY KEY)")
         .unwrap();
@@ -4021,4 +4018,150 @@ fn install_snapshot_validated_rejects_and_cleans_up_or_commits_on_pass() {
         query_text(&sim_conn, "SELECT label FROM items WHERE id = 2"),
         "beta"
     );
+}
+
+#[test]
+fn orderslot_concurrent_stager_rollback_preserves_desc_index_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("orderslot_concurrent_rollback.db");
+    let (db, c1) = open_versioned_sqlite(&db_path, None, None);
+    let c2 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+
+    // CREATE TABLE allocates the UNIQUE(a DESC, b DESC) index tree with an unrecorded OrderSlot.
+    c1.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a DESC, b DESC))",
+    )
+    .unwrap();
+    let idx_tree = query_i64(
+        &c1,
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND tbl_name = 't'",
+    ) as u64;
+    let st = c1.versioned_storage().unwrap();
+    assert!(!st.current_generation().db.has_recorded_order(idx_tree));
+
+    // Both c1 and c2 concurrently stage the same unrecorded OrderSlot.
+    c1.execute("BEGIN").unwrap();
+    c1.execute("INSERT INTO t VALUES (1, 'k99999', 'seed-from-c1')")
+        .unwrap();
+
+    c2.execute("BEGIN").unwrap();
+    let pad = "p".repeat(64);
+    for i in 1..=200i64 {
+        c2.execute(format!(
+            "INSERT INTO t VALUES ({}, 'k{i:05}', '{pad}')",
+            i + 1
+        ))
+        .unwrap();
+    }
+
+    // c1 rolls back while c2 is active; c2 commits cleanly.
+    c1.execute("ROLLBACK").unwrap();
+    c2.execute("COMMIT").unwrap();
+
+    let c3 = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert_eq!(query_text(&c3, "PRAGMA integrity_check"), "ok");
+    assert!(st.current_generation().db.has_recorded_order(idx_tree));
+    assert!(st
+        .current_generation()
+        .db
+        .v
+        .verify_tree_structure(idx_tree)
+        .is_ok());
+
+    let observed: Vec<String> = query_rows(&c3, "SELECT a FROM t ORDER BY a DESC, b DESC")
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Text(t) => t.as_str().to_owned(),
+            other => panic!("expected TEXT, got {other:?}"),
+        })
+        .collect();
+    let expected: Vec<String> = (1..=200i64).rev().map(|i| format!("k{i:05}")).collect();
+    assert_eq!(observed, expected);
+
+    // Also verify savepoint rollback on a sibling unrecorded DESC index leaves OrderSlot intact.
+    c1.execute(
+        "CREATE TABLE t2 (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a DESC, b DESC))",
+    )
+    .unwrap();
+    let idx_tree_2 = query_i64(
+        &c1,
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND tbl_name = 't2'",
+    ) as u64;
+    c1.execute("BEGIN").unwrap();
+    c1.execute("SAVEPOINT sp1").unwrap();
+    c1.execute("INSERT INTO t2 VALUES (1, 'z1', 'p')").unwrap();
+    c2.execute("BEGIN").unwrap();
+    c2.execute("INSERT INTO t2 VALUES (2, 'a1', 'p')").unwrap();
+    c2.execute("INSERT INTO t2 VALUES (3, 'm1', 'p')").unwrap();
+    c1.execute("ROLLBACK TO sp1").unwrap();
+    c1.execute("ROLLBACK").unwrap();
+    c2.execute("COMMIT").unwrap();
+
+    assert_eq!(query_text(&c3, "PRAGMA integrity_check"), "ok");
+    assert!(st
+        .current_generation()
+        .db
+        .v
+        .verify_tree_structure(idx_tree_2)
+        .is_ok());
+    let observed_2: Vec<String> = query_rows(&c3, "SELECT a FROM t2 ORDER BY a DESC, b DESC")
+        .into_iter()
+        .map(|row| match &row[0] {
+            Value::Text(t) => t.as_str().to_owned(),
+            other => panic!("expected TEXT, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(observed_2, vec!["m1".to_owned(), "a1".to_owned()]);
+}
+
+#[test]
+fn install_snapshot_validated_cleans_staged_dir_on_panic_and_retained_handle() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO items VALUES (1, 'one')")
+        .unwrap();
+    let mut snap = Vec::new();
+    src_conn
+        .versioned_storage()
+        .unwrap()
+        .write_snapshot(&mut snap)
+        .unwrap();
+
+    let live_path = dir.path().join("live.db");
+    let (_live_db, live_conn) = open_versioned_sqlite(&live_path, None, None);
+    let storage = live_conn.versioned_storage().unwrap();
+    let versioned_root = dir.path().join("live.db-versioned");
+
+    // 1. Panic inside `validate` must unlink `gen-1/` and leave CURRENT untouched.
+    let panic_res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = storage.install_snapshot_validated(&snap[..], None, None, |_staged| {
+            panic!("boom inside validator");
+        });
+    }));
+    assert!(panic_res.is_err());
+    assert_eq!(storage.storage_gen(), 0);
+    assert!(!versioned_root.join("CURRENT").exists());
+    assert!(!versioned_root.join("gen-1").exists());
+
+    // 2. Retained `Arc<Storage>` clone fails closed and defers `gen-1/` removal until clone drops.
+    let mut leaked: Option<Arc<amphora_engine::storage::versioned::switch::Storage>> = None;
+    let err = storage.install_snapshot_validated(&snap[..], None, None, |staged| {
+        leaked = Some(Arc::clone(staged));
+        Ok(())
+    });
+    assert!(matches!(err, Err(LimboError::InvalidArgument(_))));
+    assert_eq!(storage.storage_gen(), 0);
+    assert!(!versioned_root.join("CURRENT").exists());
+    drop(leaked);
+    assert!(!versioned_root.join("gen-1").exists());
 }

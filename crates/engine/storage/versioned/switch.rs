@@ -90,7 +90,7 @@ const TREES: usize = 2;
 /// wait-free committed [`OnceLock<KeyOrder>`] once its `Op::Ordered` record is durable.
 struct OrderSlot {
     committed: OnceLock<KeyOrder>,
-    staged: RwLock<Option<KeyOrder>>,
+    staged: RwLock<Option<(KeyOrder, usize)>>,
     recorded: AtomicBool,
 }
 
@@ -118,7 +118,7 @@ impl OrderSlot {
         if let Some(order) = self.committed.get() {
             return Some(order.clone());
         }
-        self.staged.read().clone()
+        self.staged.read().as_ref().map(|(order, _)| order.clone())
     }
 
     #[inline]
@@ -127,42 +127,93 @@ impl OrderSlot {
             return order.compare(a, b);
         }
         match self.staged.read().as_ref() {
-            Some(order) => order.compare(a, b),
+            Some((order, _)) => order.compare(a, b),
             None => a.cmp(b),
         }
     }
 
-    fn stage(&self, order: KeyOrder) -> KeyOrder {
+    /// Stages `order` while an uncommitted writer holds an active `Op::Ordered` on this slot.
+    /// Returns `(effective_order, incremented)` where `incremented` is `true` iff this call
+    /// incremented the active stager count and must be paired with [`Self::revert_staged`] or
+    /// [`Self::commit_recorded`].
+    fn stage(&self, order: KeyOrder) -> (KeyOrder, bool) {
         if let Some(existing) = self.committed.get() {
-            return existing.clone();
+            return (existing.clone(), false);
         }
         let mut guard = self.staged.write();
         if let Some(existing) = self.committed.get() {
-            return existing.clone();
+            return (existing.clone(), false);
         }
-        *guard = Some(order.clone());
-        order
+        match guard.as_mut() {
+            Some((existing, count)) => {
+                *count = count.saturating_add(1);
+                (existing.clone(), true)
+            }
+            None => {
+                *guard = Some((order.clone(), 1));
+                (order, true)
+            }
+        }
     }
 
     fn revert_staged(&self) {
-        if !self.is_recorded() {
-            *self.staged.write() = None;
+        if self.is_recorded() {
+            return;
+        }
+        let mut guard = self.staged.write();
+        if self.committed.get().is_some() {
+            *guard = None;
+            return;
+        }
+        if let Some((_, count)) = guard.as_mut() {
+            if *count <= 1 {
+                *guard = None;
+            } else {
+                *count = count.saturating_sub(1);
+            }
         }
     }
 
     fn commit_recorded(&self, fallback: Option<KeyOrder>) {
         if self.committed.get().is_none() {
             let mut guard = self.staged.write();
-            if let Some(order) = guard.take().or(fallback) {
+            let staged_order = guard.take().map(|(order, _)| order);
+            if let Some(order) = staged_order.or(fallback) {
                 let _ = self.committed.set(order);
             }
         }
-        self.recorded.store(true, Ordering::Release);
+        if self.committed.get().is_some() {
+            self.recorded.store(true, Ordering::Release);
+        }
     }
 
     #[inline]
     fn is_recorded(&self) -> bool {
         self.recorded.load(Ordering::Acquire)
+    }
+}
+
+/// RAII guard balancing [`OrderSlot::stage`] until the staged entry transfers to
+/// [`SwitchState::staged_recorded_orders`].
+struct StagedOrderGuard {
+    slot: Option<Arc<OrderSlot>>,
+}
+
+impl StagedOrderGuard {
+    fn arm(slot: Arc<OrderSlot>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    fn disarm(&mut self) -> Option<Arc<OrderSlot>> {
+        self.slot.take()
+    }
+}
+
+impl Drop for StagedOrderGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.revert_staged();
+        }
     }
 }
 
@@ -1532,10 +1583,11 @@ impl Storage {
     }
 
     /// Streams a logical v2 snapshot into a fresh `gen-<N+1>/` directory (`1x` write amplification,
-    /// `O(page_size)` RAM), invokes `validate` against an ephemeral read-only [`Storage`] handle
+    /// `O(page_size)` RAM), invokes `validate` against an ephemeral staged [`Storage`] handle
     /// backed directly by the staged generation BEFORE publishing `CURRENT`, and atomically commits
-    /// `CURRENT` only if `validate` returns `Ok(())`. On validation failure, drops all staged
-    /// handles, removes `gen-<N+1>/`, and leaves `CURRENT` and the live generation untouched.
+    /// `CURRENT` only if `validate` returns `Ok(())`. On validation failure, panic, or retained
+    /// staged handle, cleans up `gen-<N+1>/` (deferring via `arm_retire_unlink` if a clone keeps
+    /// file handles open) and leaves `CURRENT` and the live generation untouched.
     pub fn install_snapshot_validated<R, F>(
         &self,
         reader: R,
@@ -1547,6 +1599,31 @@ impl Storage {
         R: std::io::Read,
         F: FnOnce(&Arc<Storage>) -> Result<()>,
     {
+        struct StagedDirGuard {
+            root_disk: Arc<dyn Disk>,
+            dir: Option<String>,
+            retire_db: Option<Arc<VDatabase>>,
+        }
+
+        impl StagedDirGuard {
+            fn disarm(&mut self) {
+                self.dir = None;
+                self.retire_db = None;
+            }
+        }
+
+        impl Drop for StagedDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.dir.take() {
+                    if let Some(db) = self.retire_db.take() {
+                        db.arm_retire_unlink(Arc::clone(&self.root_disk), dir);
+                    } else {
+                        let _ = self.root_disk.remove_dir_all(&dir);
+                    }
+                }
+            }
+        }
+
         // Validate magic + header CRC BEFORE taking locks or touching disk.
         let snap_reader = SnapshotReader::open(reader)?;
         let _install_guard = self.install_lock.lock();
@@ -1557,6 +1634,11 @@ impl Storage {
         let next_dir = format!("gen-{next_gen_id}");
         let _ = self.root_disk.remove_dir_all(&next_dir);
         self.root_disk.create_dir(&next_dir)?;
+        let mut dir_guard = StagedDirGuard {
+            root_disk: Arc::clone(&self.root_disk),
+            dir: Some(next_dir.clone()),
+            retire_db: None,
+        };
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
         let (prev_committed_sec, prev_causal_sec) = {
             let cur = self.current_gen.load();
@@ -1572,34 +1654,20 @@ impl Storage {
                 .map(|ap| ap.applied_index)
                 .filter(|&idx| idx > 0),
         };
-        let meta = match snap_reader.install_to_disk_with_order_and_journal_meta(
+        let meta = snap_reader.install_to_disk_with_order_and_journal_meta(
             next_disk.as_ref(),
             replica_marker,
             install_meta,
             prev_causal_sec,
             |_tree, bytes| Ok(decode_order(bytes)?.comparator()),
-        ) {
-            Ok(meta) => meta,
-            Err(err) => {
-                drop(next_disk);
-                let _ = self.root_disk.remove_dir_all(&next_dir);
-                return Err(err);
-            }
-        };
-        let (new_db, recovered_orders) = match open_generation_db_inner(
+        )?;
+        let (new_db, recovered_orders) = open_generation_db_inner(
             Arc::clone(&next_disk),
             &self.source,
             RecoveryCut::All,
             None,
             false,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                drop(next_disk);
-                let _ = self.root_disk.remove_dir_all(&next_dir);
-                return Err(err);
-            }
-        };
+        )?;
         let rebuy = *self.copy_rebuy.lock();
         let new_gen = Arc::new(Generation::new(
             next_gen_id,
@@ -1609,6 +1677,7 @@ impl Storage {
             Arc::clone(&self.source),
             rebuy,
         ));
+        dir_guard.retire_db = Some(Arc::clone(&new_gen.db));
         let staged_storage = Self::new_ephemeral_staged(
             next_disk,
             self.lanes,
@@ -1619,7 +1688,6 @@ impl Storage {
         if let Err(err) = validate(&staged_storage) {
             drop(staged_storage);
             drop(new_gen);
-            let _ = self.root_disk.remove_dir_all(&next_dir);
             return Err(err);
         }
         match Arc::try_unwrap(staged_storage) {
@@ -1627,7 +1695,6 @@ impl Storage {
             Err(leaked_staged) => {
                 drop(leaked_staged);
                 drop(new_gen);
-                let _ = self.root_disk.remove_dir_all(&next_dir);
                 return Err(LimboError::InvalidArgument(
                     "versioned storage: snapshot validator retained staged Storage handle".into(),
                 ));
@@ -1644,6 +1711,7 @@ impl Storage {
             drop(new_gen);
             return Err(err);
         }
+        dir_guard.disarm();
         new_gen.db.enable_background_checkpoint();
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
@@ -2475,8 +2543,9 @@ struct SwitchState {
     /// to `storage.orders` on commit, discarded cleanly on rollback or savepoint unwind).
     provisional_orders: FxHashMap<u64, Arc<OrderSlot>>,
     /// Existing committed index trees whose `Op::Ordered` was staged in this transaction and
-    /// should be marked `recorded = true` once the commit succeeds.
-    staged_recorded_orders: SmallVec<[Arc<OrderSlot>; 2]>,
+    /// should be committed with their [`KeyOrder`] once the commit succeeds (or reverted on
+    /// rollback / savepoint unwind).
+    staged_recorded_orders: SmallVec<[(Arc<OrderSlot>, KeyOrder); 2]>,
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
@@ -2558,7 +2627,7 @@ impl SwitchState {
         let staged_from = mark
             .staged_recorded_orders
             .min(self.staged_recorded_orders.len());
-        for slot in self.staged_recorded_orders.drain(staged_from..) {
+        for (slot, _) in self.staged_recorded_orders.drain(staged_from..) {
             slot.revert_staged();
         }
     }
@@ -3150,7 +3219,9 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            state.staged_recorded_orders.clear();
+            for (slot, _) in state.staged_recorded_orders.drain(..) {
+                slot.revert_staged();
+            }
             state.statements.clear();
             state.named.clear();
             let pinned = std::mem::take(&mut state.general_write_trees);
@@ -3191,7 +3262,9 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            state.staged_recorded_orders.clear();
+            for (slot, _) in state.staged_recorded_orders.drain(..) {
+                slot.revert_staged();
+            }
             state.statements.clear();
             state.named.clear();
             let pinned = std::mem::take(&mut state.general_write_trees);
@@ -3249,29 +3322,6 @@ impl Switch {
     #[inline]
     fn current_gen(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
         self.gen.read()
-    }
-
-    /// Acquires `self.state.lock()` and ensures `gen` matches `self.db_gen`, reloading `*gen`
-    /// only on the cold mismatch path after a concurrent or re-entrant `refresh_slow()`.
-    #[inline]
-    fn lock_state_matching_gen<'a>(
-        &'a self,
-        gen: &mut crate::sync::RwLockReadGuard<'a, Arc<Generation>>,
-    ) -> SwitchStateGuard<'a> {
-        let state = self.state.lock();
-        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
-            self.reload_gen_under_lock(gen);
-        }
-        state
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn reload_gen_under_lock<'a>(
-        &'a self,
-        gen: &mut crate::sync::RwLockReadGuard<'a, Arc<Generation>>,
-    ) {
-        *gen = self.current_gen();
     }
 
     /// Commit timestamp assigned to this connection's most recent committed write transaction.
@@ -3670,9 +3720,9 @@ impl Switch {
             Txn(SharedTxn),
             Spec(SharedSpeculative),
         }
-        let mut gen = self.current_gen();
+        let gen = self.current_gen();
         let source = {
-            let mut state = self.lock_state_matching_gen(&mut gen);
+            let mut state = self.state.lock();
             match &state.tx {
                 ActiveTx::ReadOnlySnap { snap, .. } => PinnedHeaderSource::Snap(snap.start),
                 ActiveTx::Txn(shared) => PinnedHeaderSource::Txn(shared.clone()),
@@ -3756,8 +3806,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(delta);
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -3861,8 +3911,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(HeaderDelta::from_full(meta));
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -4103,8 +4153,8 @@ impl Switch {
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
         self.refresh_if_needed();
-        let mut gen = self.current_gen();
-        let state = self.lock_state_matching_gen(&mut gen);
+        let gen = self.current_gen();
+        let state = self.state.lock();
         self.reading_locked(&gen, state, autocommit)
     }
 
@@ -4867,11 +4917,8 @@ impl Switch {
             .map(Access::Write)
     }
 
-    fn txn_on<'a>(
-        &'a self,
-        gen: &mut crate::sync::RwLockReadGuard<'a, Arc<Generation>>,
-    ) -> Result<SharedTxn> {
-        let mut state = self.lock_state_matching_gen(gen);
+    fn txn_on(&self, gen: &Generation) -> Result<SharedTxn> {
+        let mut state = self.state.lock();
         self.txn_locked_on(gen, &mut state, true, Opening::InTransaction)
     }
 
@@ -6840,24 +6887,13 @@ impl Switch {
         self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let mut gen = self.current_gen();
+        let gen = self.current_gen();
         let for_write = intent.opens_write_txn();
         let (order, access) = {
-            let mut state = loop {
-                let prepared_gen_id = gen.gen_id;
-                if intent.mutates_tree() && !speculative {
-                    self.prepare_general_write_tree_on(&gen.db, tree)?;
-                }
-                let state = self.lock_state_matching_gen(&mut gen);
-                if gen.gen_id == prepared_gen_id
-                    || !intent.mutates_tree()
-                    || speculative
-                    || gen.db.v.escrow_table().is_none()
-                {
-                    break state;
-                }
-                drop(state);
-            };
+            if intent.mutates_tree() && !speculative {
+                self.prepare_general_write_tree_on(&gen.db, tree)?;
+            }
+            let mut state = self.state.lock();
             let catalog_epoch = gen.db.v.catalog_epoch();
             if state.local_orders_epoch != catalog_epoch {
                 state.local_orders.clear();
@@ -6874,7 +6910,7 @@ impl Switch {
                             drop(state);
                             drop(gen);
                             let info_opt = make_info()?;
-                            let mut gen = self.current_gen();
+                            let gen = self.current_gen();
                             let resolved = match info_opt {
                                 Some(info) => {
                                     let order = if info.unique_int_be8 {
@@ -6893,7 +6929,7 @@ impl Switch {
                                         })?;
                                         ov.order_tree(tree, encoded)?;
                                     } else {
-                                        let shared = self.txn_on(&mut gen)?;
+                                        let shared = self.txn_on(&gen)?;
                                         {
                                             let mut guard = shared.lock();
                                             let txn = guard.as_mut().ok_or_else(|| {
@@ -6909,11 +6945,12 @@ impl Switch {
                                             }
                                         }
                                     }
-                                    slot.stage(order)
+                                    let (staged_order, _) = slot.stage(order);
+                                    staged_order
                                 }
                                 None => {
                                     if spec_overlay.is_none() {
-                                        let shared = self.txn_on(&mut gen)?;
+                                        let shared = self.txn_on(&gen)?;
                                         let guard = shared.lock();
                                         if let Some(txn) = guard.as_ref() {
                                             gen.db.v.mark_provisional_tree_byte_order(tree, txn.id);
@@ -6922,7 +6959,7 @@ impl Switch {
                                     KeyOrder::rowid()
                                 }
                             };
-                            let mut state = self.lock_state_matching_gen(&mut gen);
+                            let mut state = self.state.lock();
                             let access =
                                 self.access_for_open_on(&gen, &mut state, for_write, opening)?;
                             return Ok(VersionedCursor::new(
@@ -6959,7 +6996,7 @@ impl Switch {
                             drop(state);
                             drop(gen);
                             let info_opt = make_info()?;
-                            let mut gen = self.current_gen();
+                            let gen = self.current_gen();
                             let mut existing_slot = existing_slot;
                             if spec_overlay.is_none() && gen.gen_id != pre_make_gen_id {
                                 existing_slot = None;
@@ -6967,8 +7004,7 @@ impl Switch {
                                     self.prepare_general_write_tree_on(&gen.db, tree)?;
                                 }
                             }
-                            let mut newly_staged_slot: Option<Arc<OrderSlot>> = None;
-                            let mut order_gen_id = gen.gen_id;
+                            let mut newly_staged_slot: Option<(StagedOrderGuard, KeyOrder)> = None;
                             let resolved = match &info_opt {
                                 Some(info) => {
                                     if let Some(overlay) = spec_overlay {
@@ -6994,7 +7030,7 @@ impl Switch {
                                         }
                                         order
                                     } else {
-                                        let mut slot = match existing_slot {
+                                        let slot = match existing_slot {
                                             Some(slot) if gen.gen_id == pre_make_gen_id => slot,
                                             _ => gen
                                                 .orders
@@ -7005,51 +7041,41 @@ impl Switch {
                                                 })
                                                 .clone(),
                                         };
-                                        let order = match slot.get_cloned() {
+                                        let base_order = match slot.get_cloned() {
                                             Some(order) => order,
                                             None => {
-                                                let order = if info.unique_int_be8 {
+                                                if info.unique_int_be8 {
                                                     KeyOrder::unique_int_be8(Arc::clone(info))
                                                 } else {
                                                     KeyOrder::index(Arc::clone(info))
-                                                };
-                                                if for_write {
-                                                    slot.stage(order)
-                                                } else {
-                                                    order
                                                 }
                                             }
                                         };
                                         if for_write && !slot.is_recorded() {
-                                            let encoded = encode_order(&order)?;
-                                            let shared = self.txn_on(&mut gen)?;
-                                            if gen.gen_id != order_gen_id {
-                                                order_gen_id = gen.gen_id;
-                                                slot = gen
-                                                    .orders
-                                                    .write()
-                                                    .entry(tree)
-                                                    .or_insert_with(|| {
-                                                        Arc::new(OrderSlot::new_unrecorded())
-                                                    })
-                                                    .clone();
-                                                let _ = slot.stage(order.clone());
+                                            let (staged_order, did_stage) = slot.stage(base_order);
+                                            if did_stage {
+                                                newly_staged_slot = Some((
+                                                    StagedOrderGuard::arm(Arc::clone(&slot)),
+                                                    staged_order.clone(),
+                                                ));
                                             }
+                                            let encoded = encode_order(&staged_order)?;
+                                            let shared = self.txn_on(&gen)?;
                                             if !slot.is_recorded() {
-                                                {
-                                                    let mut guard = shared.lock();
-                                                    let txn = guard.as_mut().ok_or_else(|| {
-                                                        LimboError::TxError(
-                                                            "versioned storage: no transaction"
-                                                                .into(),
-                                                        )
-                                                    })?;
-                                                    txn.stage_order_tree(tree, encoded);
-                                                }
-                                                newly_staged_slot = Some(slot);
+                                                let mut guard = shared.lock();
+                                                let txn = guard.as_mut().ok_or_else(|| {
+                                                    LimboError::TxError(
+                                                        "versioned storage: no transaction".into(),
+                                                    )
+                                                })?;
+                                                txn.stage_order_tree(tree, encoded);
+                                            } else {
+                                                newly_staged_slot = None;
                                             }
+                                            staged_order
+                                        } else {
+                                            base_order
                                         }
-                                        order
                                     }
                                 }
                                 None => {
@@ -7062,54 +7088,11 @@ impl Switch {
                             if !speculative && resolved.is_byte_order() {
                                 gen.db.v.mark_tree_byte_order(tree);
                             }
-                            let mut state = loop {
-                                let before_lock_gen = gen.gen_id;
-                                let state = self.lock_state_matching_gen(&mut gen);
-                                if gen.gen_id == before_lock_gen
-                                    || !intent.mutates_tree()
-                                    || speculative
-                                    || gen.db.v.escrow_table().is_none()
-                                {
-                                    break state;
+                            let mut state = self.state.lock();
+                            if let Some((mut guard, staged_order)) = newly_staged_slot {
+                                if let Some(slot) = guard.disarm() {
+                                    state.staged_recorded_orders.push((slot, staged_order));
                                 }
-                                drop(state);
-                                self.prepare_general_write_tree_on(&gen.db, tree)?;
-                            };
-                            if !speculative && gen.gen_id != order_gen_id {
-                                if resolved.is_byte_order() {
-                                    gen.db.v.mark_tree_byte_order(tree);
-                                }
-                                if info_opt.is_some() {
-                                    let slot = gen
-                                        .orders
-                                        .write()
-                                        .entry(tree)
-                                        .or_insert_with(|| Arc::new(OrderSlot::new_unrecorded()))
-                                        .clone();
-                                    if for_write && !slot.is_recorded() {
-                                        let _ = slot.stage(resolved.clone());
-                                        let encoded = encode_order(&resolved)?;
-                                        let shared = self.txn_locked_on(
-                                            &gen,
-                                            &mut state,
-                                            true,
-                                            Opening::InTransaction,
-                                        )?;
-                                        {
-                                            let mut guard = shared.lock();
-                                            let txn = guard.as_mut().ok_or_else(|| {
-                                                LimboError::TxError(
-                                                    "versioned storage: no transaction".into(),
-                                                )
-                                            })?;
-                                            txn.stage_order_tree(tree, encoded);
-                                        }
-                                        newly_staged_slot = Some(slot);
-                                    }
-                                }
-                            }
-                            if let Some(slot) = newly_staged_slot {
-                                state.staged_recorded_orders.push(slot);
                             } else if !speculative {
                                 let latest_epoch = gen.db.v.catalog_epoch();
                                 if state.local_orders_epoch != latest_epoch {
@@ -7191,8 +7174,8 @@ impl Switch {
             }
             return i64::try_from(id).map_err(|_| LimboError::IntegerOverflow);
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let db = &gen.db;
         let (id, maybe_slot) = {
             let mut guard = shared.lock();
@@ -7241,8 +7224,8 @@ impl Switch {
             self.state.lock().dropped.push(tree);
             return Ok(());
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         {
             let mut guard = shared.lock();
             let txn = guard
@@ -7349,18 +7332,13 @@ impl Switch {
         self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let mut gen = self.current_gen();
-        let access = loop {
-            let prepared_gen_id = gen.gen_id;
-            if !speculative {
-                self.prepare_general_write_tree_on(&gen.db, tree)?;
-            }
-            let mut state = self.lock_state_matching_gen(&mut gen);
-            if gen.gen_id != prepared_gen_id && !speculative && gen.db.v.escrow_table().is_some() {
-                drop(state);
-                continue;
-            }
-            break self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?;
+        let gen = self.current_gen();
+        if !speculative {
+            self.prepare_general_write_tree_on(&gen.db, tree)?;
+        }
+        let access = {
+            let mut state = self.state.lock();
+            self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?
         };
         let slot = gen.orders.read().get(&tree).cloned();
         let order = match slot.as_ref().and_then(|s| s.get_cloned()) {
@@ -7494,10 +7472,7 @@ impl Switch {
         let speculative = self.is_speculative();
         let mut gen = (!speculative).then(|| self.current_gen());
         let (non_speculative, txn_target, spec_target) = {
-            let mut state = match gen.as_mut() {
-                Some(gen) => self.lock_state_matching_gen(gen),
-                None => self.state.lock(),
-            };
+            let mut state = self.state.lock();
             if let Some(spec) = state.speculative_mut() {
                 let Some((sp, mark)) = spec.statements.pop() else {
                     return Ok(());
@@ -7581,8 +7556,8 @@ impl Switch {
     /// what it saw is durable before it returns, as a commit is, unless [`Switch::set_durable`]
     /// made it not.
     fn end(&self, rollback: bool, async_durable: bool) -> Result<Option<DurableFence>> {
-        let mut gen = self.current_gen();
-        let state = self.lock_state_matching_gen(&mut gen);
+        let gen = self.current_gen();
+        let state = self.state.lock();
         self.end_locked(&gen, state, rollback, async_durable)
     }
 
@@ -8056,7 +8031,7 @@ impl Switch {
                 }
             }
             drop(provisional_orders);
-            for slot in staged_recorded_orders {
+            for (slot, _) in staged_recorded_orders {
                 slot.revert_staged();
             }
         } else {
@@ -8067,15 +8042,19 @@ impl Switch {
                 let mut orders = gen.orders.write();
                 for (tree, slot) in provisional_orders {
                     if !dropped.contains(&tree) {
-                        if slot.get_cloned().is_some() && db.has_recorded_order(tree) {
-                            slot.commit_recorded(None);
+                        if db.has_recorded_order(tree) {
+                            if let Some(order) = slot.get_cloned() {
+                                slot.commit_recorded(Some(order));
+                            }
+                        } else {
+                            slot.revert_staged();
                         }
                         orders.insert(tree, slot);
                     }
                 }
             }
-            for slot in staged_recorded_orders {
-                slot.commit_recorded(None);
+            for (slot, order) in staged_recorded_orders {
+                slot.commit_recorded(Some(order));
             }
             self.finish_committed_drops_on(gen, &dropped);
         }

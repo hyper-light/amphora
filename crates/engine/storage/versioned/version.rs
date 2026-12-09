@@ -3267,13 +3267,15 @@ fn sorted_writes_hit_span(
 /// Sorts `(tree, key)` entries in place by `tree` and then each tree's own key order (skipping
 /// already-sorted runs in O(N)), falling back to lexicographical byte order if a tree was
 /// dropped.
-fn sort_tree_key_pairs(v: &Versioned, pairs: &mut [(u64, ReadKey)]) {
+fn sort_tree_key_pairs(v: &Versioned, owner_txn_id: Option<u64>, pairs: &mut [(u64, ReadKey)]) {
     if pairs.len() <= 1 {
         return;
     }
     if !pairs.is_sorted_by_key(|(t, _)| *t) {
         pairs.sort_unstable_by_key(|(t, _)| *t);
     }
+    let has_reordered =
+        owner_txn_id.is_some() && v.provisional.has_reordered.load(Ordering::Acquire);
     let mut start = 0usize;
     while let Some(&(tree, _)) = pairs.get(start) {
         let mut end = start.saturating_add(1);
@@ -3282,23 +3284,39 @@ fn sort_tree_key_pairs(v: &Versioned, pairs: &mut [(u64, ReadKey)]) {
         }
         if end.saturating_sub(start) > 1 {
             if let Some(run) = pairs.get_mut(start..end) {
-                let sorted_in_tree = v.with_tree_slot_unpinned(tree, |t| {
-                    if t.tree.is_byte_order() {
+                let sort_with_vtree = |vt: &VTree, run: &mut [(u64, ReadKey)]| {
+                    if vt.tree.is_byte_order() {
                         if !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice()) {
                             run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
                         }
                     } else {
-                        let cmp = t.tree.compare();
+                        let cmp = vt.tree.compare();
                         if !run.is_sorted_by(|a, b| cmp(&a.1, &b.1) != Order::Greater) {
                             run.sort_unstable_by(|a, b| cmp(&a.1, &b.1));
                         }
                     }
-                    Ok(())
-                });
-                if sorted_in_tree.is_none()
-                    && !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice())
-                {
-                    run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                };
+                let provisional_reordered = if has_reordered {
+                    owner_txn_id.and_then(|owner| v.provisional_reordered_arc(tree, owner))
+                } else {
+                    None
+                };
+                if let Some(vt) = provisional_reordered {
+                    sort_with_vtree(&vt, run);
+                } else {
+                    let sorted_in_tree = v.with_tree_slot_unpinned(tree, |t| {
+                        sort_with_vtree(t, run);
+                        Ok(())
+                    });
+                    if sorted_in_tree.is_none() {
+                        if let Some(vt) =
+                            owner_txn_id.and_then(|owner| v.provisional_tree_arc(tree, owner))
+                        {
+                            sort_with_vtree(&vt, run);
+                        } else if !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice()) {
+                            run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                        }
+                    }
                 }
             }
         }
@@ -3530,9 +3548,9 @@ impl Reads {
     }
 
     /// Prepares `points` in `(tree, tree_order)` order once off-lock prior to validation.
-    fn prepare_sorted(&mut self, v: &Versioned) {
+    fn prepare_sorted(&mut self, v: &Versioned, owner_txn_id: Option<u64>) {
         if !self.points_sorted {
-            sort_tree_key_pairs(v, &mut self.points);
+            sort_tree_key_pairs(v, owner_txn_id, &mut self.points);
             self.points_sorted = true;
         }
     }
@@ -5043,6 +5061,7 @@ impl Txn {
             header_deltas_len: self.header_deltas().len(),
             pending_ddl_len: self.pending_ddl().len(),
             provisional_made_len: self.provisional_made().len(),
+            provisional_reordered_len: self.provisional_reordered().len(),
         }
     }
 
@@ -6138,6 +6157,7 @@ pub struct Savepoint {
     header_deltas_len: usize,
     pending_ddl_len: usize,
     provisional_made_len: usize,
+    provisional_reordered_len: usize,
 }
 
 pub(super) fn no_tree(id: u64) -> LimboError {
@@ -15944,7 +15964,7 @@ impl Versioned {
                 ));
             };
             if matches!(eff_validation, Validation::Precision | Validation::Ssi) {
-                reads.prepare_sorted(self);
+                reads.prepare_sorted(self, Some(txn.id));
             }
             let needs_sorted_writes = has_changes
                 && (self.keeps_reads(txn)
@@ -16850,7 +16870,7 @@ impl Versioned {
                 }
             }
         }
-        sort_tree_key_pairs(self, &mut w);
+        sort_tree_key_pairs(self, Some(txn.id), &mut w);
         w.dedup_by(|a, b| a.0 == b.0 && a.1.as_slice() == b.1.as_slice());
         // A row with many reservations leaves the buffer longer than its rows: the kept commit is
         // charged for the rows it keeps ([`KeptWrites::heap_bytes`]), so it holds no more.
@@ -17851,6 +17871,7 @@ impl Versioned {
             || sp.header_deltas_len > txn.header_deltas().len()
             || sp.pending_ddl_len > txn.pending_ddl().len()
             || sp.provisional_made_len > txn.provisional_made().len()
+            || sp.provisional_reordered_len > txn.provisional_reordered().len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -18074,30 +18095,44 @@ impl Versioned {
         }
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
         self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
-        let discarded_provisional: Option<Vec<u64>> = if let Some(ddl) = txn.cold_ddl.as_deref_mut()
-        {
-            ddl.pending_ddl.truncate(sp.pending_ddl_len);
-            let discarded = if sp.provisional_made_len < ddl.provisional_made.len() {
-                Some(
-                    ddl.provisional_made
-                        .drain(sp.provisional_made_len..)
-                        .collect(),
-                )
+        let (discarded_provisional, discarded_reordered): (Option<Vec<u64>>, Option<Vec<u64>>) =
+            if let Some(ddl) = txn.cold_ddl.as_deref_mut() {
+                ddl.pending_ddl.truncate(sp.pending_ddl_len);
+                let discarded = if sp.provisional_made_len < ddl.provisional_made.len() {
+                    Some(
+                        ddl.provisional_made
+                            .drain(sp.provisional_made_len..)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let discarded_reordered =
+                    if sp.provisional_reordered_len < ddl.provisional_reordered.len() {
+                        Some(
+                            ddl.provisional_reordered
+                                .drain(sp.provisional_reordered_len..)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                if ddl.header_deltas.is_empty()
+                    && ddl.pending_ddl.is_empty()
+                    && ddl.provisional_made.is_empty()
+                    && ddl.provisional_reordered.is_empty()
+                {
+                    txn.cold_ddl = None;
+                }
+                (discarded, discarded_reordered)
             } else {
-                None
+                (None, None)
             };
-            if ddl.header_deltas.is_empty()
-                && ddl.pending_ddl.is_empty()
-                && ddl.provisional_made.is_empty()
-            {
-                txn.cold_ddl = None;
-            }
-            discarded
-        } else {
-            None
-        };
         if let Some(discarded) = discarded_provisional {
             self.discard_provisional_trees(txn.id, &discarded);
+        }
+        if let Some(discarded) = discarded_reordered {
+            self.discard_provisional_reordered(txn.id, &discarded);
         }
 
         let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
