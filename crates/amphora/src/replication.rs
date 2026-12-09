@@ -92,8 +92,8 @@ pub(crate) const SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES: usize = PAGE_BYTES;
 /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3 / `S2c`).
 ///
 /// Every record begins with `b"amphora.snap.chunk.v2\0"` (first byte `0x61`, disjoint from
-/// `hyper_raft::wire::VERSION = 1`), ends with a CRC-32C over the entire preceding frame, and is
-/// validated before any payload allocation (`check-your-boundaries`).
+/// `hyper_raft::wire::VERSION = 1`), ends with an 8-byte truncated SHA-256 checksum over the entire
+/// preceding frame, and is validated before any payload allocation (`check-your-boundaries`).
 pub(crate) mod snap_wire {
     use amphora_api::{self as api, Refusal};
     use hyper_durable::Point;
@@ -1375,8 +1375,23 @@ impl ChunkPipeWriter {
     }
 
     fn finish(mut self) -> std::io::Result<()> {
-        let tail = std::mem::take(&mut self.buf);
-        self.emit(tail, true)
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "snapshot export cancelled",
+                ));
+            }
+            let target = self.target_chunk_bytes();
+            if self.buf.len() > target {
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
+                self.emit(full, false)?;
+            } else {
+                let tail = std::mem::take(&mut self.buf);
+                return self.emit(tail, true);
+            }
+        }
     }
 }
 
@@ -1391,18 +1406,20 @@ impl std::io::Write for ChunkPipeWriter {
                 ));
             }
             let target = self.target_chunk_bytes();
-            let room = target.saturating_sub(self.buf.len());
-            if room == 0 {
-                let full = std::mem::take(&mut self.buf);
+            if self.buf.len() >= target {
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
                 self.emit(full, false)?;
                 continue;
             }
+            let room = target.saturating_sub(self.buf.len());
             let take = data.len().min(room);
             let head = data.get(..take).unwrap_or(&[]);
             self.buf.extend_from_slice(head);
             data = data.get(take..).unwrap_or(&[]);
             if self.buf.len() >= target {
-                let full = std::mem::take(&mut self.buf);
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
                 self.emit(full, false)?;
             }
         }
@@ -1415,8 +1432,9 @@ impl std::io::Write for ChunkPipeWriter {
 }
 
 /// Active bounded `O(page_size)` leader snapshot exporter streaming directly from a pinned MVCC
-/// `Versioned` snapshot. Dropping immediately cancels the worker, releases the MVCC pin, and joins
-/// the exporter thread.
+/// `Versioned` snapshot. Chunk production starts only once `StartAck` supplies the negotiated
+/// `max_chunk_bytes` via [`Self::start`]. Dropping immediately cancels the worker, releases the
+/// MVCC pin, and joins the exporter thread.
 pub(crate) struct SnapshotExport {
     pub(crate) point: Point,
     pub(crate) configuration: ConfState,
@@ -1424,11 +1442,23 @@ pub(crate) struct SnapshotExport {
     pub(crate) meta_envelope: Vec<u8>,
     chunk_size: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
+    start_tx: Option<mpsc::SyncSender<usize>>,
     rx: Option<mpsc::Receiver<Result<ExportChunk, String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SnapshotExport {
+    pub(crate) fn start(&mut self, negotiated_bytes: usize) {
+        let clamped = negotiated_bytes.clamp(
+            SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+            SNAPSHOT_CHUNK_TARGET_BYTES,
+        );
+        self.chunk_size.store(clamped, Ordering::Release);
+        if let Some(tx) = self.start_tx.take() {
+            let _ = tx.try_send(clamped);
+        }
+    }
+
     pub(crate) fn set_chunk_size(&self, bytes: usize) {
         self.chunk_size.store(
             bytes.clamp(
@@ -1450,6 +1480,7 @@ impl SnapshotExport {
 impl Drop for SnapshotExport {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        let _ = self.start_tx.take();
         let _ = self.rx.take();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -1457,13 +1488,17 @@ impl Drop for SnapshotExport {
     }
 }
 
+/// Maximum queued [`InstallEvent`]s under strict 1-in-flight stop-and-wait:
+/// at most 1 chunk `Consumed` plus 1 terminal (`StagedReady` or `Failed`).
+const INSTALL_EVENT_SLOTS: usize = 2;
+
 enum PipeItem {
     Chunk {
         seq: u64,
         bytes: Vec<u8>,
+        is_final: bool,
         _charge: crate::memory::Charge,
     },
-    Eof,
     Abort(&'static str),
 }
 
@@ -1471,7 +1506,7 @@ struct ChunkPipeReader {
     rx: mpsc::Receiver<PipeItem>,
     events: mpsc::SyncSender<InstallEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    current: Option<(u64, Vec<u8>, usize, crate::memory::Charge)>,
+    current: Option<(u64, Vec<u8>, usize, bool, crate::memory::Charge)>,
     eof: bool,
 }
 
@@ -1481,11 +1516,14 @@ impl std::io::Read for ChunkPipeReader {
             return Ok(0);
         }
         loop {
-            if let Some((seq, bytes, offset, charge)) = self.current.take() {
+            if let Some((seq, bytes, offset, is_final, charge)) = self.current.take() {
                 let remaining = bytes.get(offset..).unwrap_or(&[]);
                 if remaining.is_empty() {
                     drop(bytes);
                     drop(charge);
+                    if is_final {
+                        self.eof = true;
+                    }
                     let _ = self.events.send(InstallEvent::Consumed(seq));
                     (self.wake)();
                     continue;
@@ -1498,10 +1536,13 @@ impl std::io::Read for ChunkPipeReader {
                 if next_offset >= bytes.len() {
                     drop(bytes);
                     drop(charge);
+                    if is_final {
+                        self.eof = true;
+                    }
                     let _ = self.events.send(InstallEvent::Consumed(seq));
                     (self.wake)();
                 } else {
-                    self.current = Some((seq, bytes, next_offset, charge));
+                    self.current = Some((seq, bytes, next_offset, is_final, charge));
                 }
                 return Ok(take);
             }
@@ -1512,19 +1553,22 @@ impl std::io::Read for ChunkPipeReader {
                 Ok(PipeItem::Chunk {
                     seq,
                     bytes,
+                    is_final,
                     _charge,
                 }) => {
                     if bytes.is_empty() {
                         drop(_charge);
+                        if is_final {
+                            self.eof = true;
+                        }
                         let _ = self.events.send(InstallEvent::Consumed(seq));
                         (self.wake)();
+                        if self.eof {
+                            return Ok(0);
+                        }
                     } else {
-                        self.current = Some((seq, bytes, 0, _charge));
+                        self.current = Some((seq, bytes, 0, is_final, _charge));
                     }
-                }
-                Ok(PipeItem::Eof) => {
-                    self.eof = true;
-                    return Ok(0);
                 }
                 Ok(PipeItem::Abort(why)) => {
                     return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, why));
@@ -1554,7 +1598,7 @@ pub(crate) struct StagedInstall {
     point: Point,
     configuration: ConfState,
     pipe_tx: Option<mpsc::SyncSender<PipeItem>>,
-    events_rx: mpsc::Receiver<InstallEvent>,
+    events_rx: Option<mpsc::Receiver<InstallEvent>>,
     commit_gate: Option<mpsc::SyncSender<bool>>,
     done_rx: Option<mpsc::Receiver<Result<(u64, RestoredSnapshotMeta), Fatal>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1562,30 +1606,40 @@ pub(crate) struct StagedInstall {
 
 impl StagedInstall {
     pub(crate) fn push_chunk(
-        &self,
+        &mut self,
         seq: u64,
         bytes: Vec<u8>,
+        is_final: bool,
         charge: crate::memory::Charge,
     ) -> Result<(), &'static str> {
-        let Some(tx) = &self.pipe_tx else {
-            return Err("snapshot pipe closed");
+        let send_res = {
+            let Some(tx) = &self.pipe_tx else {
+                return Err("snapshot pipe closed");
+            };
+            tx.try_send(PipeItem::Chunk {
+                seq,
+                bytes,
+                is_final,
+                _charge: charge,
+            })
         };
-        tx.send(PipeItem::Chunk {
-            seq,
-            bytes,
-            _charge: charge,
-        })
-        .map_err(|_| "snapshot installer stopped")
-    }
-
-    pub(crate) fn finish_chunks(&mut self) {
-        if let Some(tx) = self.pipe_tx.take() {
-            let _ = tx.send(PipeItem::Eof);
+        match send_res {
+            Ok(()) => {
+                if is_final {
+                    let _ = self.pipe_tx.take();
+                }
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(_)) => Err("snapshot installer pipe full"),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("snapshot installer stopped"),
         }
     }
 
     pub(crate) fn poll_event(&self) -> Result<InstallEvent, mpsc::TryRecvError> {
-        self.events_rx.try_recv()
+        match &self.events_rx {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::TryRecvError::Disconnected),
+        }
     }
 
     pub(crate) fn into_armed(
@@ -1606,13 +1660,14 @@ impl StagedInstall {
         let point = self.point;
         let configuration = std::mem::take(&mut self.configuration);
         self.pipe_tx = None;
+        self.events_rx = None;
         Ok(ArmedStagedInstall {
             point,
             configuration,
             validated: Some(validated),
             installed_bytes,
             commit_gate: Some(commit_gate),
-            done_rx,
+            done_rx: Some(done_rx),
             thread,
             _stream: stream,
         })
@@ -1624,8 +1679,11 @@ impl Drop for StagedInstall {
         if let Some(tx) = self.pipe_tx.take() {
             let _ = tx.try_send(PipeItem::Abort("snapshot install cancelled"));
         }
+        // Drop receivers before joining so the worker can never block sending into a full channel.
+        let _ = self.events_rx.take();
+        let _ = self.done_rx.take();
         if let Some(gate) = self.commit_gate.take() {
-            let _ = gate.send(false);
+            let _ = gate.try_send(false);
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -1642,15 +1700,16 @@ pub(crate) struct ArmedStagedInstall {
     validated: Option<ValidatedSnapshot>,
     installed_bytes: u64,
     commit_gate: Option<mpsc::SyncSender<bool>>,
-    done_rx: mpsc::Receiver<Result<(u64, RestoredSnapshotMeta), Fatal>>,
+    done_rx: Option<mpsc::Receiver<Result<(u64, RestoredSnapshotMeta), Fatal>>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _stream: crate::memory::Stream,
 }
 
 impl Drop for ArmedStagedInstall {
     fn drop(&mut self) {
+        let _ = self.done_rx.take();
         if let Some(gate) = self.commit_gate.take() {
-            let _ = gate.send(false);
+            let _ = gate.try_send(false);
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -2604,7 +2663,8 @@ impl Machine {
 
     /// Starts a bounded `O(page_size)` streaming export pinned synchronously to the leader's
     /// current applied state `(self.point, self.configuration)` so concurrent applies never tear
-    /// the exported snapshot.
+    /// the exported snapshot. Chunk production waits until `StartAck` supplies the negotiated
+    /// `max_chunk_bytes` via [`SnapshotExport::start`].
     pub(crate) fn open_snapshot_export(
         &mut self,
         initial_chunk_bytes: usize,
@@ -2626,6 +2686,7 @@ impl Machine {
             SNAPSHOT_CHUNK_TARGET_BYTES,
         )));
         let cancel = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::sync_channel::<usize>(1);
         let (tx, rx) = mpsc::sync_channel(1);
         let worker_chunk_size = Arc::clone(&chunk_size);
         let worker_cancel = Arc::clone(&cancel);
@@ -2633,6 +2694,21 @@ impl Machine {
         let thread = std::thread::Builder::new()
             .name("amphora-snap-tx".into())
             .spawn(move || {
+                let Ok(negotiated) = start_rx.recv() else {
+                    drop(pinned);
+                    return;
+                };
+                if worker_cancel.load(Ordering::Acquire) {
+                    drop(pinned);
+                    return;
+                }
+                worker_chunk_size.store(
+                    negotiated.clamp(
+                        SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+                        SNAPSHOT_CHUNK_TARGET_BYTES,
+                    ),
+                    Ordering::Release,
+                );
                 let mut writer = ChunkPipeWriter {
                     tx: tx.clone(),
                     chunk_size: worker_chunk_size,
@@ -2673,6 +2749,7 @@ impl Machine {
             meta_envelope,
             chunk_size,
             cancel,
+            start_tx: Some(start_tx),
             rx: Some(rx),
             thread: Some(thread),
         })
@@ -2709,7 +2786,7 @@ impl Machine {
         let baseline_decl = self.baseline.declaration().cloned();
         let worker_conf = configuration.clone();
         let (pipe_tx, pipe_rx) = mpsc::sync_channel(1);
-        let (events_tx, events_rx) = mpsc::sync_channel(4);
+        let (events_tx, events_rx) = mpsc::sync_channel(INSTALL_EVENT_SLOTS);
         let (commit_tx, commit_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let reader_wake = Arc::clone(&wake);
@@ -2785,7 +2862,7 @@ impl Machine {
             point: at,
             configuration,
             pipe_tx: Some(pipe_tx),
-            events_rx,
+            events_rx: Some(events_rx),
             commit_gate: Some(commit_tx),
             done_rx: Some(done_rx),
             thread: Some(thread),
@@ -3965,8 +4042,11 @@ impl StateMachine for Machine {
         commit_gate
             .send(true)
             .map_err(|_| Fatal("staged snapshot installer stopped before commit gate"))?;
-        let outcome = armed
+        let done_rx = armed
             .done_rx
+            .take()
+            .ok_or(Fatal("armed staged snapshot missing completion receiver"))?;
+        let outcome = done_rx
             .recv()
             .map_err(|_| Fatal("staged snapshot installer dropped before completion"))?;
         if let Some(handle) = armed.thread.take() {
@@ -4547,7 +4627,7 @@ mod image_room_tests {
             assert_ne!(buf[0], hyper_raft::wire::VERSION);
             assert_eq!(snap_wire::decode(&buf).unwrap(), *frame);
 
-            // Bit flip anywhere in the frame must fail CRC-32C.
+            // Bit flip anywhere in the frame must fail the 8-byte SHA-256 frame checksum.
             let mut flipped = buf.clone();
             let mid = flipped.len() / 2;
             flipped[mid] ^= 0x01;

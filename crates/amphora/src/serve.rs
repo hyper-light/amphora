@@ -528,9 +528,12 @@ struct Shared {
     log: PathBuf,
     /// Each member's address as the config names it, for the `leader` request's answer.
     addrs: BTreeMap<u64, String>,
-    /// Each peer's connection of each kind (`RECORDS`, `CONTROL`), to close it when the peer
-    /// opens another of that kind.
-    links: Mutex<BTreeMap<(u64, u8), TcpStream>>,
+    /// Monotonic identifier assigned to each accepted peer link to avoid connection-replacement ABA
+    /// races on `peer_disconnected`.
+    next_link_id: AtomicU64,
+    /// Each peer's active connection of each kind (`RECORDS`, `CONTROL`), keyed with its monotonic
+    /// `conn_id`, to close it when the peer opens another of that kind.
+    links: Mutex<BTreeMap<(u64, u8), (u64, TcpStream)>>,
 }
 
 /// Event-driven outbound peer queue dynamically bounded by the replica's learned drain limits
@@ -670,6 +673,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             .iter()
             .map(|m| (m.node, m.addr.clone()))
             .collect(),
+        next_link_id: AtomicU64::new(1),
         links: Mutex::new(BTreeMap::new()),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
@@ -782,11 +786,12 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                 "records from {from}, not a peer"
             );
             let link = socket.try_clone()?;
-            if let Some(old) = shared
+            let conn_id = shared.next_link_id.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, old)) = shared
                 .links
                 .lock()
                 .map_err(|_| anyhow!("links poisoned"))?
-                .insert((from, kind[0]), link)
+                .insert((from, kind[0]), (conn_id, link))
             {
                 let _ = old.shutdown(std::net::Shutdown::Both);
             }
@@ -815,7 +820,18 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                     let _ = handle.receive(from, bytes, after(shared.deadline)?);
                 }
             };
-            if kind[0] == RECORDS {
+            let still_current = shared.links.lock().ok().is_some_and(|mut links| {
+                if links
+                    .get(&(from, kind[0]))
+                    .is_some_and(|(id, _)| *id == conn_id)
+                {
+                    links.remove(&(from, kind[0]));
+                    true
+                } else {
+                    false
+                }
+            });
+            if kind[0] == RECORDS && still_current {
                 let _ = handle.peer_disconnected(from);
             }
             read_res?;
@@ -3351,6 +3367,7 @@ mod tests {
             drills: true,
             log: dir.join("raft.log"),
             addrs: BTreeMap::new(),
+            next_link_id: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
         })
     }

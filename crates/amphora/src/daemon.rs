@@ -1366,6 +1366,8 @@ pub(crate) struct DaemonContext {
     node_id: u64,
     peer_ids: Vec<u64>,
     peer_addrs: BTreeMap<u64, String>,
+    peer_link_seq: AtomicU64,
+    peer_links: std::sync::Mutex<BTreeMap<(u64, u8), u64>>,
     pub(crate) deadline: Duration,
     mock_nonce: [u8; 32],
     time_zone: String,
@@ -2268,6 +2270,39 @@ async fn run_peer_records_loop(
         .storage
         .replica()
         .ok_or_else(|| anyhow!("no replica configured"))?;
+    let conn_id = ctx.peer_link_seq.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut links) = ctx.peer_links.lock() {
+        links.insert((from, kind), conn_id);
+    }
+    struct PeerLinkGuard<'a> {
+        ctx: &'a DaemonContext,
+        replica: &'a crate::replication::ReplicaHandle,
+        from: u64,
+        kind: u8,
+        conn_id: u64,
+    }
+    impl Drop for PeerLinkGuard<'_> {
+        fn drop(&mut self) {
+            let still_current = self.ctx.peer_links.lock().ok().is_some_and(|mut links| {
+                if links.get(&(self.from, self.kind)) == Some(&self.conn_id) {
+                    links.remove(&(self.from, self.kind));
+                    true
+                } else {
+                    false
+                }
+            });
+            if self.kind == RECORDS && still_current {
+                let _ = self.replica.peer_disconnected(self.from);
+            }
+        }
+    }
+    let _link_guard = PeerLinkGuard {
+        ctx,
+        replica: &replica,
+        from,
+        kind,
+        conn_id,
+    };
     let res: anyhow::Result<()> = loop {
         let wire_max = replica.wire_bytes();
         let bytes = match read_u32_frame(stream, wire_max).await {
@@ -2287,9 +2322,7 @@ async fn run_peer_records_loop(
         };
         let _ = rx.await;
     };
-    if kind == RECORDS {
-        let _ = replica.peer_disconnected(from);
-    }
+    drop(_link_guard);
     res
 }
 
@@ -2829,6 +2862,8 @@ impl<S> Daemon<S> {
             node_id,
             peer_ids,
             peer_addrs,
+            peer_link_seq: AtomicU64::new(1),
+            peer_links: std::sync::Mutex::new(BTreeMap::new()),
             deadline: spec.deadline,
             mock_nonce,
             time_zone: std::env::var("TZ").unwrap_or_else(|_| "UTC".to_owned()),

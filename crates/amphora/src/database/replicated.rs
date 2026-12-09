@@ -101,31 +101,6 @@ const FRAMING_BYTES: usize = RECORD_BYTES
 /// class (transport/quic.rs, P2 `Class::Replication`).
 pub(crate) const MESSAGE_BYTES: usize =
     crate::replication::COMMAND_BYTES.saturating_add(FRAMING_BYTES);
-/// Format (hyper-raft `wire.rs`, `Snapshot` and `ConfState`): what a wire record adds past an
-/// image's data, at the most: the record's; the snapshot's presence, data length, index and term;
-/// and its configuration's auto-leave flag, four set lengths and at most `members` ids of eight
-/// bytes in each of its four sets, `members` the group's bound (lane constants-21).
-const fn image_framing(members: usize) -> usize {
-    RECORD_BYTES
-        // The snapshot's presence byte, its data's length, and its index and term.
-        .saturating_add(1)
-        .saturating_add(4)
-        .saturating_add(16)
-        // Its configuration's auto-leave byte, four set lengths, and four sets of eight-byte ids.
-        .saturating_add(1)
-        .saturating_add(16)
-        .saturating_add(members.saturating_mul(32))
-}
-/// The wire record of an image of `image` bytes of pages, at the most: its data, the pages'
-/// encoding (`replication::image_envelope`) and the record's framing, in a group of at most
-/// `members`.
-fn image_record(image: u64, members: usize) -> u64 {
-    let pages = usize::try_from(image).unwrap_or(usize::MAX);
-    let framed = pages
-        .saturating_add(crate::replication::image_envelope_for(members))
-        .saturating_add(image_framing(members));
-    u64::try_from(framed).unwrap_or(u64::MAX)
-}
 // Ticks are the pinned core's documented tick election mode (raft.rs, Elections::Ticks). Its
 // randomized election and heartbeat, in the core's fixed tick counts, use this owner clock, never
 // host votes. The period between ticks is learned where the owner runs (`pace`): this is only
@@ -966,6 +941,16 @@ struct Queued {
     outbound: Outbound,
     kind: hyper_raft::proto::MessageType,
 }
+
+fn is_sheddable_snapshot(queued: &Queued) -> bool {
+    queued.kind == hyper_raft::proto::MessageType::MsgSnapshot
+        && queued.outbound.route == Route::Log
+        && crate::replication::snap_wire::is_snapshot_chunk_frame(&queued.outbound.bytes)
+}
+
+fn is_sheddable(queued: &Queued) -> bool {
+    resent(queued.kind) || is_sheddable_snapshot(queued)
+}
 /// Whether the core sends a record of `kind` again on its own while its member still lacks what it
 /// carries, so QB.2's shed may take it as a lossy link would (hyper-raft's `raft.rs`): appends go
 /// again from the member's progress, which the shed's unreachable report sets probing, heartbeats
@@ -1571,12 +1556,21 @@ enum Phase {
         index: u64,
     },
 }
+/// Outcome of attempting to place a streaming snapshot wire frame onto the outgoing queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotEnqueue {
+    Enqueued,
+    AlreadyQueued,
+    QueueFull,
+    OverWireBound,
+}
+
 /// Explicit phase of a leader's per-peer stop-and-wait streaming snapshot (`no-implicit-states`).
 enum OutboundSnapPhase {
     StartAck {
         frame: Vec<u8>,
         _charge: crate::memory::Charge,
-        sent_at: Instant,
+        sent_at: Option<Instant>,
     },
     NextChunk {
         next_seq: u64,
@@ -1584,16 +1578,19 @@ enum OutboundSnapPhase {
     ChunkAck {
         seq: u64,
         is_final: bool,
+        payload_len: u64,
         frame: Vec<u8>,
         _charge: crate::memory::Charge,
-        sent_at: Instant,
+        sent_at: Option<Instant>,
     },
 }
 
 struct OutboundSnapshot {
     term: u64,
     stream_id: u64,
+    negotiated_max: usize,
     export: crate::replication::SnapshotExport,
+    pending_chunk: Option<(crate::replication::ExportChunk, crate::memory::Charge)>,
     hasher: sha2::Sha256,
     last_activity: Instant,
     phase: OutboundSnapPhase,
@@ -2330,8 +2327,11 @@ fn owner_image_room(members: usize) -> Result<usize, Refusal> {
     let wire = usize::try_from(wire_room(room, members)?).unwrap_or(usize::MAX);
     let payload = crate::replication::snap_wire::chunk_payload_budget(wire)?;
     if payload == 0 {
-        return Ok(crate::replication::image_room()?
-            .min(crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES));
+        let stream_room =
+            usize::try_from(crate::memory::process().stream_room(crate::memory::Use::Images)?)
+                .unwrap_or(usize::MAX);
+        let wire_ram = wire.saturating_add(crate::replication::PAGE_BYTES);
+        return Ok(stream_room.min(wire_ram));
     }
     Ok(payload
         .saturating_add(crate::replication::snap_wire::DATA_FRAME_OVERHEAD_BYTES)
@@ -2413,24 +2413,13 @@ fn queue_bounds(
     })
 }
 
-/// A wire record's most bytes, from the memory budget's `room` for queues (QB.1): an image's and
-/// its framing for a group of `members`, no more than an equal share of the queue's room between
-/// the wire record and the application calls beside it, nor than the room less one call. Images
-/// and queues draw on one memory budget, so an image's room is about the queue's whole room: held
-/// back whole, it would leave the calls one call's room. The equal share among a queue's holders
-/// is the rule the logs and the image share the disk by (`log_bound::image_disk_room`). The
-/// command queue's bytes are the room, so the record is within them.
-fn wire_room(room: u64, members: usize) -> Result<u64, Refusal> {
+/// A wire record's most bytes, from the memory budget's `room` for queues (QB.1): bounded
+/// continuously and monotonically by both `Use::Images` room and an equal share (`room / 2`)
+/// between the wire record and the application calls beside it.
+fn wire_room(room: u64, _members: usize) -> Result<u64, Refusal> {
     let image = u64::try_from(crate::replication::image_room()?).unwrap_or(u64::MAX);
-    let request = u64::try_from(api::REQUEST_MAX).unwrap_or(u64::MAX);
-    let queue_share = if room > request {
-        room.checked_div(2)
-            .unwrap_or(0)
-            .min(room.saturating_sub(request))
-    } else {
-        room.checked_div(2).unwrap_or(0)
-    };
-    Ok(image_record(image, members).min(queue_share).min(room))
+    let queue_share = room.checked_div(2).unwrap_or(0);
+    Ok(image.min(queue_share).min(room))
 }
 
 /// The bytes of entries one append carries (the core's page, `Config::max_size_per_msg`) under a
@@ -6065,7 +6054,6 @@ impl<F: BlockFile + 'static> Actor<F> {
                     self.replica
                         .machine_mut()
                         .set_snapshot_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
-                    self.replica.machine_mut().set_image_disk(bytes);
                     answer(response, Ok(()));
                 }
             }
@@ -6403,13 +6391,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                 "sender is not a current member",
             ));
         }
-        // Never allow a remote peer to inject a raw metadata-only `MsgSnapshot` over the wire to
-        // bypass chunked streaming validation (`check-your-boundaries`).
+        // Reject ALL raw wire `MsgSnapshot` records (empty or non-empty) on streaming machines:
+        // peer-to-peer snapshots must enter via `snap_wire`, preventing both validation bypass and
+        // AB-BA deadlock on `VersionedStorage::install_lock` while a streaming install is active.
         if message.msg_type == hyper_raft::proto::MessageType::MsgSnapshot
-            && message
-                .snapshot
-                .as_ref()
-                .is_none_or(|snap| snap.data.is_empty())
+            && self.replica.machine().streams_snapshots()
         {
             self.control
                 .snapshot_meter
@@ -6417,7 +6403,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .fetch_add(1, Ordering::AcqRel);
             return Err(api::invalid(
                 "replica wire record",
-                "raw empty MsgSnapshot refused; wire-chunked streaming snapshot required",
+                "raw MsgSnapshot refused; wire-chunked streaming snapshot required",
             ));
         }
         // What the message measures of its path and its link, at the owner's clock (`pace`).
@@ -7568,10 +7554,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     if !super::drain::past(outgoing.bound, held, count) {
                         break;
                     }
-                    let at = outgoing
-                        .messages
-                        .iter()
-                        .position(|queued| resent(queued.kind));
+                    let at = outgoing.messages.iter().position(is_sheddable);
                     let Some(oldest) = at.and_then(|at| outgoing.messages.remove(at)) else {
                         break;
                     };
@@ -7582,7 +7565,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                     outgoing.shed_one(oldest.outbound.to, path_now);
                     outgoing.shed = outgoing.shed.saturating_add(1);
                     outgoing.owed = true;
-                    if !unreachable.contains(&oldest.outbound.to) {
+                    if oldest.kind != hyper_raft::proto::MessageType::MsgSnapshot
+                        && !unreachable.contains(&oldest.outbound.to)
+                    {
                         unreachable.push(oldest.outbound.to);
                     }
                 }
@@ -7675,15 +7660,27 @@ impl<F: BlockFile + 'static> Actor<F> {
         to: u64,
         route: Route,
         bytes: Vec<u8>,
-    ) -> Result<bool, Refusal> {
+        sheddable: bool,
+    ) -> Result<SnapshotEnqueue, Refusal> {
         let wire = self.control.wire.load(Ordering::Acquire);
         let bound = wire.max(self.built);
         if bytes.len() > bound {
-            return Ok(false);
+            return Ok(SnapshotEnqueue::OverWireBound);
         }
         let egress = super::drain::Egress::from_code(self.control.egress.load(Ordering::Acquire));
         let path_now = self.control.now()?;
         let mut outgoing = locked(&self.control.outgoing)?;
+        if route == Route::Log
+            && outgoing.messages.iter().any(|queued| {
+                queued.outbound.to == to
+                    && queued.outbound.route == Route::Log
+                    && crate::replication::snap_wire::is_snapshot_chunk_frame(
+                        &queued.outbound.bytes,
+                    )
+            })
+        {
+            return Ok(SnapshotEnqueue::AlreadyQueued);
+        }
         if matches!(egress, super::drain::Egress::Shed) {
             loop {
                 let held =
@@ -7694,10 +7691,15 @@ impl<F: BlockFile + 'static> Actor<F> {
                 if held <= outgoing.room && !super::drain::past(outgoing.bound, held, count) {
                     break;
                 }
-                let at = outgoing
-                    .messages
-                    .iter()
-                    .position(|queued| resent(queued.kind));
+                // Bulk `Route::Log` snapshot frames (`sheddable == true`) never evict Raft
+                // heartbeats or appends; only older sheddable snapshot frames may be evicted.
+                let at = outgoing.messages.iter().position(|queued| {
+                    if sheddable {
+                        is_sheddable_snapshot(queued)
+                    } else {
+                        is_sheddable(queued)
+                    }
+                });
                 let Some(oldest) = at.and_then(|at| outgoing.messages.remove(at)) else {
                     break;
                 };
@@ -7711,10 +7713,14 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
         }
         let Some(total) = outgoing.bytes.checked_add(bytes.len()) else {
-            return Ok(false);
+            return Ok(SnapshotEnqueue::QueueFull);
         };
-        if u64::try_from(total).unwrap_or(u64::MAX) > outgoing.room {
-            return Ok(false);
+        let total_u64 = u64::try_from(total).unwrap_or(u64::MAX);
+        let count_u64 = u64::try_from(outgoing.messages.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        if total_u64 > outgoing.room || super::drain::past(outgoing.bound, total_u64, count_u64) {
+            return Ok(SnapshotEnqueue::QueueFull);
         }
         outgoing.bytes = total;
         outgoing.enqueued(to, path_now);
@@ -7725,7 +7731,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.control.sent.notify_all();
         drop(outgoing);
         self.control.listened();
-        Ok(true)
+        Ok(SnapshotEnqueue::Enqueued)
     }
 
     fn send_snapshot_abort(
@@ -7744,7 +7750,27 @@ impl<F: BlockFile + 'static> Actor<F> {
             reason,
         };
         if crate::replication::snap_wire::encode(&frame, &mut buf).is_ok() {
-            let _ = self.enqueue_snapshot_wire_frame(to, Route::Control, buf);
+            match self.enqueue_snapshot_wire_frame(to, Route::Control, buf, true) {
+                Ok(SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued) => {}
+                Ok(outcome) => {
+                    tracing::debug!(
+                        target: "amphora.replication",
+                        event = "snapshot.abort_not_enqueued",
+                        peer = to,
+                        ?outcome,
+                        "snapshot abort control frame deferred"
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        target: "amphora.replication",
+                        event = "snapshot.abort_enqueue_error",
+                        peer = to,
+                        error = %error,
+                        "snapshot abort control frame failed to enqueue"
+                    );
+                }
+            }
         }
     }
 
@@ -7754,11 +7780,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         term: u64,
         stream_id: u64,
         acked_seq: u64,
+        max_chunk_bytes: u32,
         completed: bool,
-    ) -> Result<(), Refusal> {
-        let wire = self.control.wire.load(Ordering::Acquire);
-        let payload_budget = crate::replication::snap_wire::chunk_payload_budget(wire)?;
-        let max_chunk_bytes = u32::try_from(payload_budget).unwrap_or(u32::MAX);
+    ) -> Result<SnapshotEnqueue, Refusal> {
         let mut buf = Vec::new();
         let frame = crate::replication::snap_wire::Frame::Ack {
             from: self.replica.id(),
@@ -7770,8 +7794,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             completed,
         };
         crate::replication::snap_wire::encode(&frame, &mut buf)?;
-        let _ = self.enqueue_snapshot_wire_frame(to, Route::Control, buf)?;
-        Ok(())
+        self.enqueue_snapshot_wire_frame(to, Route::Control, buf, !completed)
     }
 
     fn start_outbound_snapshot(
@@ -7792,9 +7815,13 @@ impl<F: BlockFile + 'static> Actor<F> {
             false,
             crate::replication::snap_wire::AbortReason::Cancelled,
         );
+        // Open `mem_stream` BEFORE computing `chunk_payload_budget` so our own stream is counted
+        // in `stream_room(Use::Images)` (`AC-MB.1.2`).
+        let mem_stream = crate::memory::process().stream(crate::memory::Use::Images);
         let wire = self.control.wire.load(Ordering::Acquire);
         let initial_chunk = crate::replication::snap_wire::chunk_payload_budget(wire)?;
-        if initial_chunk == 0 {
+        if initial_chunk < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+            drop(mem_stream);
             self.control
                 .snapshot_meter
                 .outbound_cancelled
@@ -7802,7 +7829,6 @@ impl<F: BlockFile + 'static> Actor<F> {
             let _ = self.replica.report_snapshot(peer, false);
             return Ok(());
         }
-        let mem_stream = crate::memory::process().stream(crate::memory::Use::Images);
         let bell = Arc::clone(&self.control.bell);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || bell.ring());
         let export = match self
@@ -7865,7 +7891,22 @@ impl<F: BlockFile + 'static> Actor<F> {
         self.control
             .snapshot_meter
             .observe_peak_ram(frame_charge.bytes());
-        let _ = self.enqueue_snapshot_wire_frame(peer, Route::Log, frame.clone())?;
+        let sent_at =
+            match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame.clone(), true)? {
+                SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => Some(self.at),
+                SnapshotEnqueue::QueueFull => None,
+                SnapshotEnqueue::OverWireBound => {
+                    drop(frame_charge);
+                    drop(export);
+                    drop(mem_stream);
+                    self.control
+                        .snapshot_meter
+                        .outbound_cancelled
+                        .fetch_add(1, Ordering::AcqRel);
+                    let _ = self.replica.report_snapshot(peer, false);
+                    return Ok(());
+                }
+            };
         self.control
             .snapshot_meter
             .outbound_started
@@ -7875,13 +7916,15 @@ impl<F: BlockFile + 'static> Actor<F> {
             OutboundSnapshot {
                 term,
                 stream_id,
+                negotiated_max: initial_chunk,
                 export,
+                pending_chunk: None,
                 hasher: sha2::Sha256::default(),
                 last_activity: self.at,
                 phase: OutboundSnapPhase::StartAck {
                     frame,
                     _charge: frame_charge,
-                    sent_at: self.at,
+                    sent_at,
                 },
                 _stream: mem_stream,
             },
@@ -7930,7 +7973,35 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
     }
 
+    fn clear_orphaned_armed_install(&mut self) {
+        if self.replica.machine().has_armed_install()
+            && self
+                .replica
+                .core()
+                .raft
+                .log()
+                .unstable()
+                .unissued_snapshot()
+                .is_none()
+        {
+            self.replica.machine_mut().cancel_armed_install();
+            self.control
+                .snapshot_meter
+                .inbound_cancelled
+                .fetch_add(1, Ordering::AcqRel);
+            if let Some(pending) = self.snapshot_pending_ack.take() {
+                self.send_snapshot_abort(
+                    pending.to,
+                    pending.term,
+                    pending.stream_id,
+                    crate::replication::snap_wire::AbortReason::Cancelled,
+                );
+            }
+        }
+    }
+
     fn poll_inbound_snapshot(&mut self) -> Result<(), Refusal> {
+        self.clear_orphaned_armed_install();
         let Some(inbound) = self.snapshot_in.as_ref() else {
             return Ok(());
         };
@@ -7940,8 +8011,11 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.replica.core().raft.config().election_tick,
             self.pace.period(),
         );
-        let timed_out =
-            self.at.saturating_duration_since(inbound.last_activity) >= election_timeout;
+        // Once all bytes have arrived (`Finalizing`), peer-inactivity does not abort local
+        // disk sync, validation, or `checkpoint(Full)`; only term/role change, abort, or worker
+        // failure cancels it.
+        let timed_out = !matches!(inbound.phase, InboundSnapPhase::Finalizing)
+            && self.at.saturating_duration_since(inbound.last_activity) >= election_timeout;
         if stale || timed_out {
             self.cancel_inbound_snapshot(
                 true,
@@ -7953,22 +8027,115 @@ impl<F: BlockFile + 'static> Actor<F> {
             let event = inbound.staged.poll_event();
             match event {
                 Ok(crate::replication::InstallEvent::Consumed(seq)) => {
-                    let ack_target = if let Some(inbound) = self.snapshot_in.as_mut() {
+                    enum ConsumedAction {
+                        NextChunk {
+                            to: u64,
+                            term: u64,
+                            stream_id: u64,
+                        },
+                        FinalizingProgress {
+                            to: u64,
+                            term: u64,
+                            stream_id: u64,
+                            max_chunk_bytes: usize,
+                        },
+                        None,
+                    }
+                    let action = if let Some(inbound) = self.snapshot_in.as_mut() {
                         inbound.last_activity = self.at;
                         match inbound.phase {
                             InboundSnapPhase::ConsumingChunk { seq: waiting } if waiting == seq => {
-                                inbound.phase = InboundSnapPhase::AwaitingChunk;
-                                Some((inbound.from, inbound.term, inbound.stream_id))
+                                ConsumedAction::NextChunk {
+                                    to: inbound.from,
+                                    term: inbound.term,
+                                    stream_id: inbound.stream_id,
+                                }
                             }
+                            InboundSnapPhase::Finalizing => ConsumedAction::FinalizingProgress {
+                                to: inbound.from,
+                                term: inbound.term,
+                                stream_id: inbound.stream_id,
+                                max_chunk_bytes: inbound.max_chunk_bytes,
+                            },
                             InboundSnapPhase::AwaitingChunk
-                            | InboundSnapPhase::ConsumingChunk { .. }
-                            | InboundSnapPhase::Finalizing => None,
+                            | InboundSnapPhase::ConsumingChunk { .. } => ConsumedAction::None,
                         }
                     } else {
-                        None
+                        ConsumedAction::None
                     };
-                    if let Some((to, term, stream_id)) = ack_target {
-                        self.send_snapshot_ack(to, term, stream_id, seq, false)?;
+                    match action {
+                        ConsumedAction::NextChunk {
+                            to,
+                            term,
+                            stream_id,
+                        } => {
+                            let wire = self.control.wire.load(Ordering::Acquire);
+                            let payload_budget =
+                                match crate::replication::snap_wire::chunk_payload_budget(wire) {
+                                    Ok(budget) => budget,
+                                    Err(err) if matches!(err, Refusal::Fenced(_)) => {
+                                        return Err(err);
+                                    }
+                                    Err(_) => 0,
+                                };
+                            if payload_budget < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES
+                            {
+                                self.cancel_inbound_snapshot(
+                                    true,
+                                    crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                );
+                                break;
+                            }
+                            if let Some(inbound) = self.snapshot_in.as_mut() {
+                                inbound.max_chunk_bytes = payload_budget;
+                                inbound.phase = InboundSnapPhase::AwaitingChunk;
+                            }
+                            let max_chunk_u32 = u32::try_from(payload_budget).unwrap_or(u32::MAX);
+                            match self.send_snapshot_ack(
+                                to,
+                                term,
+                                stream_id,
+                                seq,
+                                max_chunk_u32,
+                                false,
+                            ) {
+                                Ok(
+                                    SnapshotEnqueue::Enqueued
+                                    | SnapshotEnqueue::AlreadyQueued
+                                    | SnapshotEnqueue::QueueFull,
+                                ) => {}
+                                Ok(SnapshotEnqueue::OverWireBound) => {
+                                    self.cancel_inbound_snapshot(
+                                        true,
+                                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                    );
+                                    break;
+                                }
+                                Err(err) if matches!(err, Refusal::Fenced(_)) => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                        ConsumedAction::FinalizingProgress {
+                            to,
+                            term,
+                            stream_id,
+                            max_chunk_bytes,
+                        } => {
+                            let max_chunk_u32 = u32::try_from(max_chunk_bytes).unwrap_or(u32::MAX);
+                            match self.send_snapshot_ack(
+                                to,
+                                term,
+                                stream_id,
+                                seq,
+                                max_chunk_u32,
+                                false,
+                            ) {
+                                Ok(_) => {}
+                                Err(err) if matches!(err, Refusal::Fenced(_)) => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
+                        ConsumedAction::None => {}
                     }
                 }
                 Ok(crate::replication::InstallEvent::Failed(reason)) => {
@@ -7994,6 +8161,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     };
                     let still_valid = self.replica.term() <= inbound.term
                         && !(self.replica.term() == inbound.term && self.replica.is_leader())
+                        && !self.replica.is_witness()
                         && !self.replica.machine().has_armed_install();
                     if !still_valid {
                         let (from, term, stream_id) =
@@ -8012,7 +8180,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         break;
                     }
                     let final_seq = inbound.expected_seq.saturating_sub(1);
-                    let mut msg = Message {
+                    let msg = Message {
                         msg_type: hyper_raft::proto::MessageType::MsgSnapshot,
                         from: inbound.from,
                         to: self.replica.id(),
@@ -8028,18 +8196,39 @@ impl<F: BlockFile + 'static> Actor<F> {
                         })),
                         ..Message::default()
                     };
-                    let _ = &mut msg;
-                    self.replica.step(msg).map_err(raft_error)?;
+                    if let Err(err) = self.replica.step(msg) {
+                        let refusal = raft_error(err);
+                        if matches!(refusal, Refusal::Fenced(_)) {
+                            return Err(refusal);
+                        }
+                        let (from, term, stream_id) =
+                            (inbound.from, inbound.term, inbound.stream_id);
+                        drop(inbound);
+                        self.control
+                            .snapshot_meter
+                            .inbound_cancelled
+                            .fetch_add(1, Ordering::AcqRel);
+                        let reason =
+                            if matches!(refusal, Refusal::TooLarge { .. } | Refusal::Full { .. }) {
+                                crate::replication::snap_wire::AbortReason::ResourceExhausted
+                            } else {
+                                crate::replication::snap_wire::AbortReason::Cancelled
+                            };
+                        self.send_snapshot_abort(from, term, stream_id, reason);
+                        break;
+                    }
                     let accepted = self
                         .replica
                         .core()
                         .raft
                         .log()
                         .unstable()
-                        .snapshot()
+                        .unissued_snapshot()
                         .is_some_and(|snap| {
                             hyper_raft::proto::snapshot_index(snap) == inbound.point.index
                                 && hyper_raft::proto::snapshot_term(snap) == inbound.point.term
+                                && snap.metadata.as_ref().and_then(|m| m.conf_state.as_ref())
+                                    == Some(&inbound.configuration)
                         });
                     if accepted {
                         let armed = inbound
@@ -8086,10 +8275,30 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
 
     fn finish_pending_snapshot_ack(&mut self) -> Result<(), Refusal> {
+        self.clear_orphaned_armed_install();
         if self.snapshot_pending_ack.is_some()
             && !self.replica.machine().has_armed_install()
             && let Some(ack) = self.snapshot_pending_ack.take()
         {
+            if self.replica.applied().index >= ack.point.index {
+                match self.send_snapshot_ack(
+                    ack.to,
+                    ack.term,
+                    ack.stream_id,
+                    ack.final_seq,
+                    0,
+                    true,
+                ) {
+                    Ok(SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued) => {}
+                    Ok(SnapshotEnqueue::QueueFull) => {
+                        self.snapshot_pending_ack = Some(ack);
+                        return Ok(());
+                    }
+                    Ok(SnapshotEnqueue::OverWireBound) => {}
+                    Err(err) if matches!(err, Refusal::Fenced(_)) => return Err(err),
+                    Err(_) => {}
+                }
+            }
             self.control
                 .snapshot_meter
                 .inbound_completed
@@ -8103,9 +8312,6 @@ impl<F: BlockFile + 'static> Actor<F> {
                     .snapshot_meter
                     .last_installed_allocated_pages
                     .store(meta.allocated_pages, Ordering::Release);
-            }
-            if self.replica.applied().index >= ack.point.index {
-                self.send_snapshot_ack(ack.to, ack.term, ack.stream_id, ack.final_seq, true)?;
             }
         }
         Ok(())
@@ -8143,106 +8349,297 @@ impl<F: BlockFile + 'static> Actor<F> {
         }
 
         let peers: Vec<u64> = self.snapshot_out.keys().copied().collect();
-        let mut to_cancel: Vec<(u64, crate::replication::snap_wire::AbortReason)> = Vec::new();
-        let mut to_send: Vec<(u64, Vec<u8>)> = Vec::new();
         for peer in peers {
-            let Some(stream) = self.snapshot_out.get_mut(&peer) else {
-                continue;
-            };
-            match &mut stream.phase {
-                OutboundSnapPhase::NextChunk { next_seq } => match stream.export.try_next() {
-                    Ok(Ok(chunk)) => {
-                        use sha2::Digest as _;
-                        let seq = *next_seq;
-                        stream.hasher.update(&chunk.bytes);
-                        let digest = crate::replication::snap_wire::stream_digest(&stream.hasher);
-                        let payload_len = u64::try_from(chunk.bytes.len()).unwrap_or(u64::MAX);
-                        let is_final = chunk.is_final;
-                        let data_frame = crate::replication::snap_wire::Frame::Data {
-                            from: self.replica.id(),
-                            to: peer,
-                            term: stream.term,
-                            stream_id: stream.stream_id,
-                            seq,
-                            is_final,
-                            stream_digest: digest,
-                            payload: chunk.bytes,
-                        };
-                        let mut encoded = Vec::new();
-                        if crate::replication::snap_wire::encode(&data_frame, &mut encoded).is_err()
-                        {
-                            to_cancel.push((
-                                peer,
-                                crate::replication::snap_wire::AbortReason::InstallFailed,
-                            ));
-                            continue;
-                        }
-                        let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
-                        let charge = match crate::memory::process()
-                            .take(crate::memory::Use::Images, encoded_len)
-                        {
-                            Ok(charge) => charge,
-                            Err(_) => {
-                                to_cancel.push((
-                                    peer,
-                                    crate::replication::snap_wire::AbortReason::ResourceExhausted,
-                                ));
-                                continue;
+            let wire = self.control.wire.load(Ordering::Acquire);
+            let local_budget = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+            enum PollAction {
+                None,
+                Cancel(crate::replication::snap_wire::AbortReason),
+                SendNewChunk {
+                    frame: Vec<u8>,
+                    payload_len: u64,
+                },
+                SendRetry {
+                    frame: Vec<u8>,
+                    first_chunk_send: Option<u64>,
+                },
+            }
+            let action = {
+                let Some(stream) = self.snapshot_out.get_mut(&peer) else {
+                    continue;
+                };
+                match &mut stream.phase {
+                    OutboundSnapPhase::NextChunk { next_seq } => {
+                        let effective_max = stream.negotiated_max.min(local_budget);
+                        if effective_max < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+                            PollAction::Cancel(
+                                crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                            )
+                        } else {
+                            stream.export.set_chunk_size(effective_max);
+                            let pulled: Result<
+                                Option<(Vec<u8>, bool)>,
+                                crate::replication::snap_wire::AbortReason,
+                            > = if let Some((mut pending, pending_charge)) =
+                                stream.pending_chunk.take()
+                            {
+                                drop(pending_charge);
+                                if pending.bytes.len() <= effective_max {
+                                    Ok(Some((pending.bytes, pending.is_final)))
+                                } else {
+                                    let remainder = pending.bytes.split_off(effective_max);
+                                    let head = pending.bytes;
+                                    let rem_len =
+                                        u64::try_from(remainder.len()).unwrap_or(u64::MAX);
+                                    match crate::memory::process()
+                                        .take(crate::memory::Use::Images, rem_len)
+                                    {
+                                        Ok(rem_charge) => {
+                                            stream.pending_chunk = Some((
+                                                crate::replication::ExportChunk {
+                                                    bytes: remainder,
+                                                    is_final: pending.is_final,
+                                                },
+                                                rem_charge,
+                                            ));
+                                            Ok(Some((head, false)))
+                                        }
+                                        Err(_) => Err(
+                                            crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                        ),
+                                    }
+                                }
+                            } else {
+                                match stream.export.try_next() {
+                                    Ok(Ok(mut chunk)) => {
+                                        if chunk.bytes.len() <= effective_max {
+                                            Ok(Some((chunk.bytes, chunk.is_final)))
+                                        } else {
+                                            let remainder = chunk.bytes.split_off(effective_max);
+                                            let head = chunk.bytes;
+                                            let rem_len =
+                                                u64::try_from(remainder.len()).unwrap_or(u64::MAX);
+                                            match crate::memory::process()
+                                                .take(crate::memory::Use::Images, rem_len)
+                                            {
+                                                Ok(rem_charge) => {
+                                                    stream.pending_chunk = Some((
+                                                        crate::replication::ExportChunk {
+                                                            bytes: remainder,
+                                                            is_final: chunk.is_final,
+                                                        },
+                                                        rem_charge,
+                                                    ));
+                                                    Ok(Some((head, false)))
+                                                }
+                                                Err(_) => Err(
+                                                    crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                                ),
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => Err(
+                                        crate::replication::snap_wire::AbortReason::InstallFailed,
+                                    ),
+                                    Err(mpsc::TryRecvError::Empty) => {
+                                        if self.at.saturating_duration_since(stream.last_activity)
+                                            >= election_timeout
+                                        {
+                                            Err(crate::replication::snap_wire::AbortReason::Cancelled)
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    }
+                                }
+                            };
+                            match pulled {
+                                Ok(Some((payload, is_final))) => {
+                                    use sha2::Digest as _;
+                                    let seq = *next_seq;
+                                    stream.hasher.update(&payload);
+                                    let digest = crate::replication::snap_wire::stream_digest(
+                                        &stream.hasher,
+                                    );
+                                    let payload_len =
+                                        u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                                    let data_frame = crate::replication::snap_wire::Frame::Data {
+                                        from: self.replica.id(),
+                                        to: peer,
+                                        term: stream.term,
+                                        stream_id: stream.stream_id,
+                                        seq,
+                                        is_final,
+                                        stream_digest: digest,
+                                        payload,
+                                    };
+                                    let mut encoded = Vec::new();
+                                    if crate::replication::snap_wire::encode(
+                                        &data_frame,
+                                        &mut encoded,
+                                    )
+                                    .is_err()
+                                    {
+                                        PollAction::Cancel(
+                                            crate::replication::snap_wire::AbortReason::InstallFailed,
+                                        )
+                                    } else {
+                                        let encoded_len =
+                                            u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+                                        match crate::memory::process()
+                                            .take(crate::memory::Use::Images, encoded_len)
+                                        {
+                                            Ok(charge) => {
+                                                self.control
+                                                    .snapshot_meter
+                                                    .observe_peak_ram(charge.bytes());
+                                                let to_send = encoded.clone();
+                                                stream.phase = OutboundSnapPhase::ChunkAck {
+                                                    seq,
+                                                    is_final,
+                                                    payload_len,
+                                                    frame: encoded,
+                                                    _charge: charge,
+                                                    sent_at: None,
+                                                };
+                                                PollAction::SendNewChunk {
+                                                    frame: to_send,
+                                                    payload_len,
+                                                }
+                                            }
+                                            Err(_) => PollAction::Cancel(
+                                                crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                                            ),
+                                        }
+                                    }
+                                }
+                                Ok(None) => PollAction::None,
+                                Err(reason) => PollAction::Cancel(reason),
                             }
-                        };
-                        self.control.snapshot_meter.observe_peak_ram(charge.bytes());
-                        self.control
-                            .snapshot_meter
-                            .outbound_chunks
-                            .fetch_add(1, Ordering::AcqRel);
-                        self.control
-                            .snapshot_meter
-                            .outbound_bytes
-                            .fetch_add(payload_len, Ordering::AcqRel);
-                        to_send.push((peer, encoded.clone()));
-                        stream.last_activity = self.at;
-                        stream.phase = OutboundSnapPhase::ChunkAck {
-                            seq,
-                            is_final,
-                            frame: encoded,
-                            _charge: charge,
-                            sent_at: self.at,
-                        };
+                        }
                     }
-                    Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                        to_cancel.push((
-                            peer,
-                            crate::replication::snap_wire::AbortReason::InstallFailed,
-                        ));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {
+                    OutboundSnapPhase::StartAck { frame, sent_at, .. } => {
                         if self.at.saturating_duration_since(stream.last_activity)
                             >= election_timeout
                         {
-                            to_cancel.push((
-                                peer,
+                            PollAction::Cancel(
                                 crate::replication::snap_wire::AbortReason::Cancelled,
-                            ));
+                            )
+                        } else if sent_at
+                            .is_none_or(|t| self.at.saturating_duration_since(t) >= heartbeat_span)
+                        {
+                            PollAction::SendRetry {
+                                frame: frame.clone(),
+                                first_chunk_send: None,
+                            }
+                        } else {
+                            PollAction::None
                         }
                     }
-                },
-                OutboundSnapPhase::StartAck { frame, sent_at, .. }
-                | OutboundSnapPhase::ChunkAck { frame, sent_at, .. } => {
-                    if self.at.saturating_duration_since(stream.last_activity) >= election_timeout {
-                        to_cancel
-                            .push((peer, crate::replication::snap_wire::AbortReason::Cancelled));
-                    } else if self.at.saturating_duration_since(*sent_at) >= heartbeat_span {
-                        to_send.push((peer, frame.clone()));
-                        *sent_at = self.at;
+                    OutboundSnapPhase::ChunkAck {
+                        frame,
+                        sent_at,
+                        payload_len,
+                        ..
+                    } => {
+                        if self.at.saturating_duration_since(stream.last_activity)
+                            >= election_timeout
+                        {
+                            PollAction::Cancel(
+                                crate::replication::snap_wire::AbortReason::Cancelled,
+                            )
+                        } else if sent_at
+                            .is_none_or(|t| self.at.saturating_duration_since(t) >= heartbeat_span)
+                        {
+                            let first_chunk_send = if sent_at.is_none() {
+                                Some(*payload_len)
+                            } else {
+                                None
+                            };
+                            PollAction::SendRetry {
+                                frame: frame.clone(),
+                                first_chunk_send,
+                            }
+                        } else {
+                            PollAction::None
+                        }
                     }
                 }
+            };
+            match action {
+                PollAction::None => {}
+                PollAction::Cancel(reason) => {
+                    self.cancel_outbound_snapshot(peer, true, true, reason);
+                }
+                PollAction::SendNewChunk { frame, payload_len } => {
+                    match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame, true)? {
+                        SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => {
+                            self.control
+                                .snapshot_meter
+                                .outbound_chunks
+                                .fetch_add(1, Ordering::AcqRel);
+                            self.control
+                                .snapshot_meter
+                                .outbound_bytes
+                                .fetch_add(payload_len, Ordering::AcqRel);
+                            if let Some(stream) = self.snapshot_out.get_mut(&peer) {
+                                stream.last_activity = self.at;
+                                if let OutboundSnapPhase::ChunkAck { sent_at, .. } =
+                                    &mut stream.phase
+                                {
+                                    *sent_at = Some(self.at);
+                                }
+                            }
+                        }
+                        SnapshotEnqueue::QueueFull => {}
+                        SnapshotEnqueue::OverWireBound => {
+                            self.cancel_outbound_snapshot(
+                                peer,
+                                true,
+                                true,
+                                crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                            );
+                        }
+                    }
+                }
+                PollAction::SendRetry {
+                    frame,
+                    first_chunk_send,
+                } => match self.enqueue_snapshot_wire_frame(peer, Route::Log, frame, true)? {
+                    SnapshotEnqueue::Enqueued | SnapshotEnqueue::AlreadyQueued => {
+                        if let Some(payload_len) = first_chunk_send {
+                            self.control
+                                .snapshot_meter
+                                .outbound_chunks
+                                .fetch_add(1, Ordering::AcqRel);
+                            self.control
+                                .snapshot_meter
+                                .outbound_bytes
+                                .fetch_add(payload_len, Ordering::AcqRel);
+                        }
+                        if let Some(stream) = self.snapshot_out.get_mut(&peer) {
+                            if first_chunk_send.is_some() {
+                                stream.last_activity = self.at;
+                            }
+                            match &mut stream.phase {
+                                OutboundSnapPhase::StartAck { sent_at, .. }
+                                | OutboundSnapPhase::ChunkAck { sent_at, .. } => {
+                                    *sent_at = Some(self.at);
+                                }
+                                OutboundSnapPhase::NextChunk { .. } => {}
+                            }
+                        }
+                    }
+                    SnapshotEnqueue::QueueFull => {}
+                    SnapshotEnqueue::OverWireBound => {
+                        self.cancel_outbound_snapshot(
+                            peer,
+                            true,
+                            true,
+                            crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                        );
+                    }
+                },
             }
-        }
-        for (peer, bytes) in to_send {
-            let _ = self.enqueue_snapshot_wire_frame(peer, Route::Log, bytes)?;
-        }
-        for (peer, reason) in to_cancel {
-            self.cancel_outbound_snapshot(peer, true, true, reason);
         }
         Ok(())
     }
@@ -8290,8 +8687,21 @@ impl<F: BlockFile + 'static> Actor<F> {
                 meta_envelope,
                 ..
             } => {
+                // Reject stale/future terms (wait for Raft's own authenticated term/leader on
+                // `Route::Control`) and non-leader senders without cancelling an active leader's
+                // streaming snapshot.
                 let cur_term = self.replica.term();
-                if term < cur_term || (term == cur_term && self.replica.is_leader()) {
+                let cur_leader = self.replica.leader();
+                let conflict_while_leader_unknown = cur_leader == 0
+                    && self
+                        .snapshot_in
+                        .as_ref()
+                        .is_some_and(|existing| existing.term == term && existing.from != from);
+                if term != cur_term
+                    || self.replica.is_leader()
+                    || (cur_leader != 0 && cur_leader != from)
+                    || conflict_while_leader_unknown
+                {
                     self.send_snapshot_abort(
                         from,
                         term,
@@ -8300,7 +8710,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                     );
                     return Ok(());
                 }
-                if self.replica.machine().has_armed_install() {
+                if self.replica.is_witness() || self.replica.machine().has_armed_install() {
                     self.send_snapshot_abort(
                         from,
                         term,
@@ -8310,7 +8720,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                     return Ok(());
                 }
                 let log = self.replica.core().raft.log();
-                let already_covered = point.index < log.committed();
+                let already_covered = point.index < log.committed()
+                    || log.match_term(point.index, point.term)
+                    || log.unstable().snapshot().is_some();
                 if already_covered {
                     self.send_snapshot_abort(
                         from,
@@ -8327,7 +8739,24 @@ impl<F: BlockFile + 'static> Actor<F> {
                     && existing.expected_seq == 0
                 {
                     existing.last_activity = self.at;
-                    return self.send_snapshot_ack(from, term, stream_id, u64::MAX, false);
+                    let max_chunk_u32 = u32::try_from(existing.max_chunk_bytes).unwrap_or(u32::MAX);
+                    if matches!(
+                        self.send_snapshot_ack(
+                            from,
+                            term,
+                            stream_id,
+                            u64::MAX,
+                            max_chunk_u32,
+                            false,
+                        )?,
+                        SnapshotEnqueue::OverWireBound
+                    ) {
+                        self.cancel_inbound_snapshot(
+                            true,
+                            crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                        );
+                    }
+                    return Ok(());
                 }
                 let configuration = ConfState::decode(&conf_bytes).map_err(|_| {
                     self.control
@@ -8375,28 +8804,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                         "trailing bytes in snapshot Start metadata envelope",
                     ));
                 }
-                // Check per-chunk RAM budget and separate staging disk headroom BEFORE creating
-                // `gen-<N+1>/` (`AC-MB.1.2`).
-                let wire = self.control.wire.load(Ordering::Acquire);
-                let max_chunk_bytes = crate::replication::snap_wire::chunk_payload_budget(wire)?;
-                if max_chunk_bytes < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
-                    self.control
-                        .snapshot_meter
-                        .inbound_rejected
-                        .fetch_add(1, Ordering::AcqRel);
-                    self.send_snapshot_abort(
-                        from,
-                        term,
-                        stream_id,
-                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
-                    );
-                    let ram_room = crate::replication::image_room()?;
-                    return api::bound(
-                        "memory for a snapshot chunk",
-                        crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES,
-                        ram_room,
-                    );
-                }
+                // Check staging disk headroom BEFORE touching any active stream or `gen-<N+1>/`.
                 let disk_room = self.replica.machine().staging_disk_room();
                 if estimated_bytes > disk_room {
                     self.control
@@ -8415,11 +8823,40 @@ impl<F: BlockFile + 'static> Actor<F> {
                         usize::try_from(disk_room).unwrap_or(usize::MAX),
                     );
                 }
+                // Cancel any superseded inbound snapshot from the same leader before opening our
+                // `mem_stream`, then evaluate `chunk_payload_budget` WITH `mem_stream` open so our
+                // stream is counted in `stream_room(Use::Images)` (`AC-MB.1.2`).
                 self.cancel_inbound_snapshot(
                     true,
                     crate::replication::snap_wire::AbortReason::Cancelled,
                 );
                 let mem_stream = crate::memory::process().stream(crate::memory::Use::Images);
+                let wire = self.control.wire.load(Ordering::Acquire);
+                let max_chunk_bytes = crate::replication::snap_wire::chunk_payload_budget(wire)?;
+                if max_chunk_bytes < crate::replication::SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+                    let stream_room = usize::try_from(
+                        crate::memory::process().stream_room(crate::memory::Use::Images)?,
+                    )
+                    .unwrap_or(usize::MAX);
+                    drop(mem_stream);
+                    self.control
+                        .snapshot_meter
+                        .inbound_rejected
+                        .fetch_add(1, Ordering::AcqRel);
+                    self.send_snapshot_abort(
+                        from,
+                        term,
+                        stream_id,
+                        crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                    );
+                    let wire_ram = wire.saturating_add(crate::replication::PAGE_BYTES);
+                    let available = stream_room.min(wire_ram);
+                    return api::bound(
+                        "memory for a snapshot chunk",
+                        crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES,
+                        available,
+                    );
+                }
                 let bell = Arc::clone(&self.control.bell);
                 let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || bell.ring());
                 let staged = self
@@ -8460,7 +8897,30 @@ impl<F: BlockFile + 'static> Actor<F> {
                     staged,
                     _stream: mem_stream,
                 });
-                self.send_snapshot_ack(from, term, stream_id, u64::MAX, false)
+                let max_chunk_u32 = u32::try_from(max_chunk_bytes).unwrap_or(u32::MAX);
+                match self.send_snapshot_ack(
+                    from,
+                    term,
+                    stream_id,
+                    u64::MAX,
+                    max_chunk_u32,
+                    false,
+                )? {
+                    SnapshotEnqueue::Enqueued
+                    | SnapshotEnqueue::AlreadyQueued
+                    | SnapshotEnqueue::QueueFull => Ok(()),
+                    SnapshotEnqueue::OverWireBound => {
+                        self.cancel_inbound_snapshot(
+                            true,
+                            crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                        );
+                        api::bound(
+                            "memory for a snapshot chunk",
+                            crate::replication::snap_wire::MIN_CHUNK_RAM_BYTES,
+                            wire.saturating_add(crate::replication::PAGE_BYTES),
+                        )
+                    }
+                }
             }
             crate::replication::snap_wire::Frame::Data {
                 seq,
@@ -8473,6 +8933,25 @@ impl<F: BlockFile + 'static> Actor<F> {
                     inbound.from == from && inbound.term == term && inbound.stream_id == stream_id
                 });
                 if !matches_stream {
+                    if let Some(pending) = &self.snapshot_pending_ack
+                        && pending.to == from
+                        && pending.term == term
+                        && pending.stream_id == stream_id
+                        && seq == pending.final_seq
+                    {
+                        if let SnapshotEnqueue::QueueFull | SnapshotEnqueue::OverWireBound =
+                            self.send_snapshot_ack(from, term, stream_id, seq, 0, false)?
+                        {
+                            tracing::debug!(
+                                target: "amphora.replication",
+                                event = "snapshot.pending_ack_deferred",
+                                peer = from,
+                                seq,
+                                "deferred progress ack for armed snapshot"
+                            );
+                        }
+                        return Ok(());
+                    }
                     self.send_snapshot_abort(
                         from,
                         term,
@@ -8481,19 +8960,23 @@ impl<F: BlockFile + 'static> Actor<F> {
                     );
                     return Ok(());
                 }
-                // Check duplicate of the immediately preceding acked chunk (idempotent Ack resend).
+                // Duplicate of the immediately preceding chunk (idempotent Ack resend or
+                // finalization progress keepalive).
                 let is_dup = self
                     .snapshot_in
                     .as_ref()
                     .is_some_and(|inbound| seq.checked_add(1) == Some(inbound.expected_seq));
                 if is_dup {
-                    let (digest_ok, resend_ack) =
-                        self.snapshot_in.as_mut().map_or((false, false), |inbound| {
+                    let (digest_ok, resend_max) =
+                        self.snapshot_in.as_mut().map_or((false, None), |inbound| {
                             inbound.last_activity = self.at;
-                            (
-                                inbound.last_digest == stream_digest,
-                                matches!(inbound.phase, InboundSnapPhase::AwaitingChunk),
-                            )
+                            let ack_max = match inbound.phase {
+                                InboundSnapPhase::AwaitingChunk | InboundSnapPhase::Finalizing => {
+                                    Some(inbound.max_chunk_bytes)
+                                }
+                                InboundSnapPhase::ConsumingChunk { .. } => None,
+                            };
+                            (inbound.last_digest == stream_digest, ack_max)
                         });
                     if !digest_ok {
                         self.control
@@ -8509,10 +8992,53 @@ impl<F: BlockFile + 'static> Actor<F> {
                             "duplicate snapshot chunk digest mismatch",
                         ));
                     }
-                    if resend_ack {
-                        self.send_snapshot_ack(from, term, stream_id, seq, false)?;
+                    if let Some(max_chunk) = resend_max {
+                        let max_chunk_u32 = u32::try_from(max_chunk).unwrap_or(u32::MAX);
+                        if matches!(
+                            self.send_snapshot_ack(
+                                from,
+                                term,
+                                stream_id,
+                                seq,
+                                max_chunk_u32,
+                                false,
+                            )?,
+                            SnapshotEnqueue::OverWireBound
+                        ) {
+                            self.cancel_inbound_snapshot(
+                                true,
+                                crate::replication::snap_wire::AbortReason::ResourceExhausted,
+                            );
+                        }
                     }
                     return Ok(());
+                }
+                // Enforce strict 1-in-flight stop-and-wait: reject unsolicited pipelined chunks
+                // during `ConsumingChunk` and stray post-EOF chunks during `Finalizing` without
+                // cancelling the valid in-progress chunk/finalization.
+                match self.snapshot_in.as_ref().map(|inbound| &inbound.phase) {
+                    Some(InboundSnapPhase::AwaitingChunk) => {}
+                    Some(InboundSnapPhase::Finalizing) => {
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        return Err(api::invalid(
+                            "replica snapshot chunk",
+                            "unexpected snapshot chunk while finalizing",
+                        ));
+                    }
+                    Some(InboundSnapPhase::ConsumingChunk { .. }) => {
+                        self.control
+                            .snapshot_meter
+                            .inbound_rejected
+                            .fetch_add(1, Ordering::AcqRel);
+                        return Err(api::invalid(
+                            "replica snapshot chunk",
+                            "pipelined snapshot chunk received before prior chunk Ack",
+                        ));
+                    }
+                    None => return Ok(()),
                 }
                 let seq_expected = self
                     .snapshot_in
@@ -8612,36 +9138,28 @@ impl<F: BlockFile + 'static> Actor<F> {
                     };
                 self.control.snapshot_meter.observe_peak_ram(charge.bytes());
                 let pushed = if let Some(inbound) = self.snapshot_in.as_mut() {
-                    inbound.hasher = check_hash;
-                    inbound.last_digest = got_digest;
-                    inbound.expected_seq = seq.saturating_add(1);
-                    inbound.bytes_received = next_total;
-                    inbound.last_activity = self.at;
-                    self.control
-                        .snapshot_meter
-                        .inbound_chunks
-                        .fetch_add(1, Ordering::AcqRel);
-                    self.control
-                        .snapshot_meter
-                        .inbound_bytes
-                        .fetch_add(payload_u64, Ordering::AcqRel);
-                    if payload.is_empty() && is_final {
-                        drop(charge);
-                        inbound.staged.finish_chunks();
-                        inbound.phase = InboundSnapPhase::Finalizing;
-                        Ok(())
-                    } else {
-                        let res = inbound.staged.push_chunk(seq, payload, charge);
-                        if res.is_ok() {
-                            if is_final {
-                                inbound.staged.finish_chunks();
-                                inbound.phase = InboundSnapPhase::Finalizing;
-                            } else {
-                                inbound.phase = InboundSnapPhase::ConsumingChunk { seq };
-                            }
-                        }
-                        res
+                    let res = inbound.staged.push_chunk(seq, payload, is_final, charge);
+                    if res.is_ok() {
+                        inbound.hasher = check_hash;
+                        inbound.last_digest = got_digest;
+                        inbound.expected_seq = seq.saturating_add(1);
+                        inbound.bytes_received = next_total;
+                        inbound.last_activity = self.at;
+                        self.control
+                            .snapshot_meter
+                            .inbound_chunks
+                            .fetch_add(1, Ordering::AcqRel);
+                        self.control
+                            .snapshot_meter
+                            .inbound_bytes
+                            .fetch_add(payload_u64, Ordering::AcqRel);
+                        inbound.phase = if is_final {
+                            InboundSnapPhase::Finalizing
+                        } else {
+                            InboundSnapPhase::ConsumingChunk { seq }
+                        };
                     }
+                    res
                 } else {
                     Ok(())
                 };
@@ -8678,12 +9196,42 @@ impl<F: BlockFile + 'static> Actor<F> {
                     return Ok(());
                 }
                 if completed {
+                    let valid_completion = self.snapshot_out.get(&from).is_some_and(|stream| {
+                        matches!(
+                            stream.phase,
+                            OutboundSnapPhase::ChunkAck {
+                                seq,
+                                is_final: true,
+                                ..
+                            } if acked_seq == seq
+                        )
+                    });
+                    if !valid_completion {
+                        return Err(api::invalid(
+                            "replica snapshot chunk",
+                            "premature or mismatched completed snapshot Ack",
+                        ));
+                    }
                     let _ = self.snapshot_out.remove(&from);
                     self.control
                         .snapshot_meter
                         .outbound_completed
                         .fetch_add(1, Ordering::AcqRel);
                     let _ = self.replica.report_snapshot(from, true);
+                    return Ok(());
+                }
+                // Progress keepalive while follower completes finalization (`finish`/`checkpoint`).
+                if let Some(stream) = self.snapshot_out.get_mut(&from)
+                    && matches!(
+                        stream.phase,
+                        OutboundSnapPhase::ChunkAck {
+                            seq,
+                            is_final: true,
+                            ..
+                        } if acked_seq == seq
+                    )
+                {
+                    stream.last_activity = self.at;
                     return Ok(());
                 }
                 let wire = self.control.wire.load(Ordering::Acquire);
@@ -8700,16 +9248,18 @@ impl<F: BlockFile + 'static> Actor<F> {
                     return Ok(());
                 }
                 if let Some(stream) = self.snapshot_out.get_mut(&from) {
-                    stream.export.set_chunk_size(negotiated);
+                    stream.negotiated_max = negotiated;
                     stream.last_activity = self.at;
                     match stream.phase {
                         OutboundSnapPhase::StartAck { .. } if acked_seq == u64::MAX => {
+                            stream.export.start(negotiated);
                             stream.phase = OutboundSnapPhase::NextChunk { next_seq: 0 };
                             self.driving = true;
                         }
                         OutboundSnapPhase::ChunkAck { seq, is_final, .. }
                             if acked_seq == seq && !is_final =>
                         {
+                            stream.export.set_chunk_size(negotiated);
                             stream.phase = OutboundSnapPhase::NextChunk {
                                 next_seq: seq.saturating_add(1),
                             };
