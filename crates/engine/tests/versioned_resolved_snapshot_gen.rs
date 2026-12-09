@@ -4563,3 +4563,335 @@ fn provisional_orderslot_survives_savepoint_and_statement_rollbacks_and_same_txn
         assert!(matches!(dup, Err(LimboError::Constraint(_))));
     }
 }
+
+#[test]
+fn speculative_write_emits_op_ordered_when_concurrent_writer_holds_staged_orderslot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("spec_concurrent_staged_orderslot.db");
+    let (db, c_norm) = open_versioned_sqlite(&db_path, None, None);
+
+    c_norm
+        .execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a DESC, b DESC))",
+        )
+        .unwrap();
+
+    // Concurrent normal writer holds an uncommitted staged `OrderSlot` (`recorded == false`).
+    c_norm.execute("BEGIN").unwrap();
+    c_norm
+        .execute("INSERT INTO t VALUES (1, 'k9', 'seed')")
+        .unwrap();
+
+    let c_spec = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    let _ = c_spec.begin_speculative(None).unwrap();
+    for i in 1..=5i64 {
+        c_spec
+            .execute(format!("INSERT INTO t VALUES ({}, 'k{i}', 'p')", i + 1))
+            .unwrap();
+    }
+    let captured = c_spec.finish_speculative().unwrap();
+    assert!(
+        captured
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Ordered { .. })),
+        "speculative ResolvedCommit must emit Op::Ordered while concurrent writer holds uncommitted staged OrderSlot"
+    );
+
+    // Normal writer rolls back, reverting its staged OrderSlot (`recorded` stays false).
+    c_norm.execute("ROLLBACK").unwrap();
+
+    let st = c_norm.versioned_storage().unwrap();
+    st.apply_resolved(&captured.ops, CommitDurability::SyncInline)
+        .unwrap();
+
+    let expected_desc: Vec<String> = ["k5", "k4", "k3", "k2", "k1"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(query_text(&c_norm, "PRAGMA integrity_check"), "ok");
+    let live_desc: Vec<String> = query_rows(&c_norm, "SELECT a FROM t ORDER BY a DESC, b DESC")
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::Text(t) => t.as_str().to_owned(),
+            other => panic!("expected TEXT, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(live_desc, expected_desc);
+    assert_eq!(
+        query_rows(&c_norm, "SELECT a FROM t WHERE a = 'k3' AND b = 'p'").len(),
+        1
+    );
+    let live_dup = c_norm.execute("INSERT INTO t VALUES (99, 'k1', 'p')");
+    assert!(
+        matches!(live_dup, Err(LimboError::Constraint(_))),
+        "live duplicate UNIQUE(a DESC, b DESC) row must be rejected, got {live_dup:?}"
+    );
+
+    drop(st);
+    drop(c_spec);
+    drop(c_norm);
+    drop(db);
+
+    let (_db2, c_reopen) = open_versioned_sqlite(&db_path, None, None);
+    assert_eq!(query_text(&c_reopen, "PRAGMA integrity_check"), "ok");
+    let reopen_desc: Vec<String> = query_rows(&c_reopen, "SELECT a FROM t ORDER BY a DESC, b DESC")
+        .into_iter()
+        .map(|r| match &r[0] {
+            Value::Text(t) => t.as_str().to_owned(),
+            other => panic!("expected TEXT, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(reopen_desc, expected_desc);
+    assert_eq!(
+        query_rows(&c_reopen, "SELECT a FROM t WHERE a = 'k3' AND b = 'p'").len(),
+        1
+    );
+    let reopen_dup = c_reopen.execute("INSERT INTO t VALUES (99, 'k1', 'p')");
+    assert!(
+        matches!(reopen_dup, Err(LimboError::Constraint(_))),
+        "reopen duplicate UNIQUE(a DESC, b DESC) row must be rejected, got {reopen_dup:?}"
+    );
+    assert_eq!(query_text(&c_reopen, "PRAGMA integrity_check"), "ok");
+}
+
+#[test]
+fn install_snapshot_validated_propagates_current_read_error_and_advances_attempted_gen() {
+    use amphora_engine::storage::versioned::disk::{File, Files};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultyRetryDisk {
+        inner: Arc<dyn Disk>,
+        renamed_current: AtomicBool,
+        failed_sync_dir: AtomicBool,
+        fail_next_current_read: AtomicBool,
+        arm_read_error_after_sync_dir: bool,
+    }
+
+    impl FaultyRetryDisk {
+        fn new(inner: Arc<dyn Disk>, arm_read_error_after_sync_dir: bool) -> Self {
+            Self {
+                inner,
+                renamed_current: AtomicBool::new(false),
+                failed_sync_dir: AtomicBool::new(false),
+                fail_next_current_read: AtomicBool::new(false),
+                arm_read_error_after_sync_dir,
+            }
+        }
+    }
+
+    impl Disk for FaultyRetryDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(
+            &self,
+            file: File,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> amphora_engine::Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+        fn sync(&self, file: File) -> amphora_engine::Result<()> {
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> amphora_engine::Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, size: u64) -> amphora_engine::Result<()> {
+            self.inner.truncate(file, size)
+        }
+        fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+            if name == "CURRENT" && self.fail_next_current_read.swap(false, Ordering::AcqRel) {
+                return Err(LimboError::InternalError(
+                    "injected transient EIO reading CURRENT".into(),
+                ));
+            }
+            self.inner.read_file(name)
+        }
+        fn write_file(&self, name: &str, bytes: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_file(name, bytes)
+        }
+        fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.sync_file(name)
+        }
+        fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+            let res = self.inner.rename_file(from, to);
+            if res.is_ok() && from == "CURRENT.tmp" && to == "CURRENT" {
+                self.renamed_current.store(true, Ordering::Release);
+            }
+            res
+        }
+        fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_file(name)
+        }
+        fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.create_dir(name)
+        }
+        fn open_subdir(&self, name: &str, lanes: usize) -> amphora_engine::Result<Arc<dyn Disk>> {
+            self.inner.open_subdir(name, lanes)
+        }
+        fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_dir_all(name)
+        }
+        fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+            self.inner.list_entries()
+        }
+        fn sync_dir(&self) -> amphora_engine::Result<()> {
+            if self.renamed_current.load(Ordering::Acquire)
+                && !self.failed_sync_dir.swap(true, Ordering::AcqRel)
+            {
+                if self.arm_read_error_after_sync_dir {
+                    self.fail_next_current_read.store(true, Ordering::Release);
+                }
+                return Err(LimboError::InternalError(
+                    "injected EIO on sync_dir after CURRENT rename".into(),
+                ));
+            }
+            self.inner.sync_dir()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO items VALUES (1, 'from-snapshot'), (2, 'second-row')")
+        .unwrap();
+    let mut snap = Vec::new();
+    src_conn
+        .versioned_storage()
+        .unwrap()
+        .write_snapshot(&mut snap)
+        .unwrap();
+
+    // Part A: post-rename `sync_dir` failure followed by transient `read_file("CURRENT")` EIO
+    // propagates the read error without deleting `gen-1/`, and the subsequent retry stages into
+    // `gen-2/` cleanly.
+    {
+        let live_path = dir.path().join("live_transient_read.db");
+        let versioned_root = dir.path().join("live_transient_read.db-versioned");
+        std::fs::create_dir_all(&versioned_root).unwrap();
+        let files: Arc<dyn Disk> = Arc::new(Files::open(&versioned_root, 2).unwrap());
+        let faulty: Arc<dyn Disk> = Arc::new(FaultyRetryDisk::new(files, true));
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, Some(faulty));
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let res1 = storage.install_snapshot_validated(&snap[..], None, None, |_| Ok(()));
+        assert!(matches!(res1, Err(LimboError::InternalError(_))));
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-1\n"
+        );
+        assert!(versioned_root.join("gen-1").exists());
+
+        let validator_called = AtomicBool::new(false);
+        let res2 = storage.install_snapshot_validated(&snap[..], None, None, |_| {
+            validator_called.store(true, Ordering::Release);
+            Err(LimboError::InvalidArgument(
+                "validator rejected retry".into(),
+            ))
+        });
+        assert!(
+            matches!(res2, Err(LimboError::InternalError(_))),
+            "transient read_file(\"CURRENT\") error must propagate, got {res2:?}"
+        );
+        assert!(
+            !validator_called.load(Ordering::Acquire),
+            "retry must fail before staging or validating when CURRENT cannot be read"
+        );
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-1\n"
+        );
+        assert!(
+            versioned_root.join("gen-1").exists(),
+            "gen-1 must remain intact after CURRENT read failure"
+        );
+
+        let (retry_gen, _) = storage
+            .install_snapshot_validated(&snap[..], None, None, |staged| {
+                assert_eq!(staged.storage_gen(), 2);
+                assert!(versioned_root.join("gen-1").exists());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(retry_gen, 2);
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 1"),
+            "from-snapshot"
+        );
+    }
+
+    // Part B: even if `CURRENT` becomes corrupt after an attempted rename of `gen-1`, the
+    // in-memory monotonic attempted generation floor prevents retrying into `gen-1/`.
+    {
+        let live_path = dir.path().join("live_corrupt_current.db");
+        let versioned_root = dir.path().join("live_corrupt_current.db-versioned");
+        std::fs::create_dir_all(&versioned_root).unwrap();
+        let files: Arc<dyn Disk> = Arc::new(Files::open(&versioned_root, 2).unwrap());
+        let faulty: Arc<dyn Disk> = Arc::new(FaultyRetryDisk::new(files, false));
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, Some(faulty));
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let res1 = storage.install_snapshot_validated(&snap[..], None, None, |_| Ok(()));
+        assert!(matches!(res1, Err(LimboError::InternalError(_))));
+        assert!(versioned_root.join("gen-1").exists());
+
+        std::fs::write(versioned_root.join("CURRENT"), b"corrupt-pointer\n").unwrap();
+
+        let res2 = storage.install_snapshot_validated(&snap[..], None, None, |staged| {
+            assert_eq!(staged.storage_gen(), 2);
+            assert!(versioned_root.join("gen-1").exists());
+            Err(LimboError::InvalidArgument(
+                "validator rejected retry".into(),
+            ))
+        });
+        assert!(matches!(res2, Err(LimboError::InvalidArgument(_))));
+        assert!(
+            versioned_root.join("gen-1").exists(),
+            "monotonic attempted-gen floor must prevent reusing or unlinking gen-1"
+        );
+
+        let (retry_gen, _) = storage
+            .install_snapshot_validated(&snap[..], None, None, |staged| {
+                assert_eq!(staged.storage_gen(), 2);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(retry_gen, 2);
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 2"),
+            "second-row"
+        );
+    }
+}

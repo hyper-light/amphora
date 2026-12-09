@@ -530,8 +530,9 @@ pub struct Storage {
     /// Active published generation; wait-free [`arc_swap::ArcSwap`] load eliminates shared-lock
     /// cache-line contention across concurrent wire/engine readers (`no-shared-writes`).
     current_gen: arc_swap::ArcSwap<Generation>,
-    /// Serializes cold [`Storage::install_snapshot`] publications (never touched on hot paths).
-    install_lock: Mutex<()>,
+    /// Serializes cold [`Storage::install_snapshot`] publications and tracks the highest
+    /// generation ID whose `CURRENT` rename has been attempted (never touched on hot paths).
+    install_lock: Mutex<u64>,
     source: Arc<dyn Source>,
     /// Column-copy rebuy policy propagated onto every newly installed [`Generation`].
     copy_rebuy: Mutex<super::columns_sql::Rebuy>,
@@ -755,7 +756,7 @@ pub fn open_recovering_through(
         stop_threads_on_drop: true,
         storage_gen: AtomicU64::new(gen_id),
         current_gen: arc_swap::ArcSwap::new(initial_gen),
-        install_lock: Mutex::new(()),
+        install_lock: Mutex::new(gen_id),
         source,
         copy_rebuy: Mutex::new(initial_rebuy),
         commit_sec_clock: Mutex::new(None),
@@ -1539,7 +1540,7 @@ impl Storage {
             stop_threads_on_drop: false,
             storage_gen: AtomicU64::new(gen_id),
             current_gen: arc_swap::ArcSwap::new(staged_gen),
-            install_lock: Mutex::new(()),
+            install_lock: Mutex::new(gen_id),
             source,
             copy_rebuy: Mutex::new(rebuy),
             commit_sec_clock: Mutex::new(None),
@@ -1626,9 +1627,9 @@ impl Storage {
 
         // Validate magic + header CRC BEFORE taking locks or touching disk.
         let snap_reader = SnapshotReader::open(reader)?;
-        let _install_guard = self.install_lock.lock();
-        let mut prev_gen_id = self.storage_gen.load(Ordering::Acquire);
-        if let Ok(Some(bytes)) = self.root_disk.read_file("CURRENT") {
+        let mut install_guard = self.install_lock.lock();
+        let mut prev_gen_id = self.storage_gen.load(Ordering::Acquire).max(*install_guard);
+        if let Some(bytes) = self.root_disk.read_file("CURRENT")? {
             if let Ok((disk_gen_id, _)) = parse_current_pointer(&bytes) {
                 prev_gen_id = prev_gen_id.max(disk_gen_id);
             }
@@ -1715,8 +1716,10 @@ impl Storage {
             drop(new_gen);
             return Err(err);
         }
-        // Disarm before attempting rename so a failed/ambiguous rename or post-rename
-        // `sync_dir()` error never unlinks a `next_dir` that `CURRENT` may already reference.
+        // Record `next_gen_id` and disarm before attempting rename so a failed/ambiguous
+        // rename or post-rename `sync_dir()` error never unlinks or reuses a `next_dir`
+        // that `CURRENT` may already reference.
+        *install_guard = (*install_guard).max(next_gen_id);
         dir_guard.disarm();
         if let Err(err) = self
             .root_disk
@@ -7031,7 +7034,7 @@ impl Switch {
                         let existing_slot = gen.orders.read().get(&tree).cloned();
                         let ready_order = existing_slot
                             .as_ref()
-                            .filter(|slot| !for_write || speculative || slot.is_recorded())
+                            .filter(|slot| !for_write || slot.is_recorded())
                             .and_then(|slot| slot.get_cloned());
                         let resolved = if let Some(order) = ready_order {
                             if !speculative && order.is_byte_order() {
