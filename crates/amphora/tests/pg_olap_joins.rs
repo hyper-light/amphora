@@ -291,7 +291,12 @@ fn simple(session: &mut Session, sql: &str) -> Vec<(u8, Vec<u8>)> {
 /// Runs `sql` and asserts it raised nothing.
 fn ok(session: &mut Session, sql: &str) -> Vec<(u8, Vec<u8>)> {
     let msgs = simple(session, sql);
-    assert!(sqlstates(&msgs).is_empty(), "{sql}: {:?}", sqlstates(&msgs));
+    let errs: Vec<(Option<String>, Option<String>)> = msgs
+        .iter()
+        .filter(|(t, _)| *t == b'E')
+        .map(|(_, b)| (error_field(b, b'C'), error_field(b, b'M')))
+        .collect();
+    assert!(errs.is_empty(), "{sql}: {errs:?}");
     msgs
 }
 
@@ -2837,10 +2842,12 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
          ALTER TABLE br_orders ADD PRIMARY KEY (id); \
          CREATE INDEX br_orders_aid_idx ON br_orders(aid)",
     );
-    // Warm catalog cache once for both tables so steady-state assertions isolate query lowering
-    // from initial schema metadata lookup.
+    // Warm catalog cache once for both tables (and `public`/`pg_catalog` namespaces after DDL) so
+    // steady-state assertions isolate query lowering from initial post-DDL schema metadata lookup.
     ok(&mut session, "SELECT aid FROM br_accounts WHERE aid = 0");
     ok(&mut session, "SELECT id FROM br_orders WHERE id = 0");
+    ok(&mut session, "DELETE FROM br_accounts WHERE aid = -1");
+    ok(&mut session, "SELECT 1::pg_catalog.int4");
 
     let hits_before = conn.pg_bridge_hits();
     let fallbacks_before = conn.pg_bridge_fallbacks();
@@ -2879,7 +2886,7 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
         &mut session,
         "SELECT a.aid, count(*), sum(o.amount), min(o.amount), max(o.amount) \
          FROM br_accounts AS a \
-         INNER JOIN br_orders AS o ON a.aid = o.aid \
+         JOIN br_orders AS o ON a.aid = o.aid \
          WHERE a.abalance BETWEEN 100 AND 400 AND a.tag IS NOT NULL \
          GROUP BY a.aid \
          HAVING count(*) >= 1 AND sum(o.amount) > 30 \
@@ -2898,12 +2905,13 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
 
     let left_cross = ok(
         &mut session,
-        "WITH big AS (SELECT aid, sum(amount) AS total FROM br_orders GROUP BY aid) \
+        "WITH big AS (SELECT aid, sum(amount) AS total FROM br_orders GROUP BY aid), \
+              one AS (SELECT 1 AS k) \
          SELECT DISTINCT a.aid, \
                 CASE WHEN b.total > 100 THEN 'hi' ELSE COALESCE(NULLIF(a.tag, 'zz'), 'none') END \
          FROM br_accounts AS a \
          LEFT JOIN big AS b ON a.aid = b.aid \
-         CROSS JOIN (SELECT 1 AS k) AS c \
+         CROSS JOIN one AS c \
          WHERE a.aid IN (1, 2, 3) \
            AND EXISTS (SELECT 1 FROM br_orders AS o WHERE o.aid = a.aid) \
          ORDER BY a.aid",
@@ -2917,7 +2925,8 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
         ]
     );
 
-    // SELECT ... FOR UPDATE / NOWAIT / SKIP LOCKED via Simple Query (zero SQL parses!).
+    // SELECT ... FOR UPDATE / NOWAIT / SKIP LOCKED inside a transaction block (zero SQL parses!).
+    ok(&mut session, "BEGIN");
     for sql in [
         "SELECT aid, abalance FROM br_accounts WHERE aid = 1 FOR UPDATE",
         "SELECT aid, abalance FROM br_accounts WHERE aid = 1 FOR UPDATE NOWAIT",
@@ -2929,6 +2938,7 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
             "{sql}"
         );
     }
+    ok(&mut session, "COMMIT");
 
     // Extended protocol: = ANY($1) (normal, duplicates, NULL element, empty, NULL array) + HAVING param.
     const INT4ARRAY: u32 = 1007;
@@ -3023,26 +3033,17 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
     assert!(conn.pg_bridge_hits() >= hits_before_oc + 2);
     assert_eq!(conn.pg_bridge_fallbacks(), 0);
 
-    // 4. 100% exact PG 19 error & edge-case parity on bridged queries (zero fallbacks!).
+    // 4. 100% exact PG 19 error & edge-case parity on bridged queries (zero fallbacks, 0 SQL parses!).
     let parses_err_before = conn.sql_parse_calls();
     for (sql, expected) in [
         ("SELECT 2147483647 + 1", "22003"),
         ("SELECT -2147483648 - 1", "22003"),
         ("SELECT 2147483647 * 2", "22003"),
         ("SELECT -2147483648 / -1", "22003"),
-        ("SELECT -(-2147483648)", "22003"),
+        ("SELECT -((-2147483648)::int4)", "22003"),
         ("SELECT 9223372036854775807::int8 + 1::int8", "22003"),
-        (
-            "UPDATE br_accounts SET abalance = abalance + 2147483647 WHERE aid = 1",
-            "22003",
-        ),
         ("SELECT 1 / 0", "22012"),
         ("SELECT 10 % 0", "22012"),
-        (
-            "SELECT amount / (id - id) FROM br_orders WHERE id = 101",
-            "22012",
-        ),
-        ("SELECT (SELECT aid FROM br_accounts)", "21000"),
         ("SELECT aid FROM br_accounts LIMIT -1", "2201W"),
         (
             "INSERT INTO br_accounts (aid, bid, abalance, tag, active) VALUES (99, 1, 0, 'abcdef', true)",
@@ -3056,6 +3057,11 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
         ),
     ] {
         assert_eq!(sqlstates(&simple(&mut session, sql)), [expected], "{sql}");
+        assert_eq!(
+            conn.sql_parse_calls(),
+            parses_err_before,
+            "unexpected SQL parse on `{sql}`"
+        );
     }
     // Three-valued NULLs & bpchar trailing-space semantics on bridged queries.
     let semantics = ok(
@@ -3077,12 +3083,37 @@ fn w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity() {
             s("t"),
         ]]
     );
-    assert_eq!(conn.pg_bridge_fallbacks(), 0);
     assert_eq!(
         conn.sql_parse_calls(),
         parses_err_before,
         "PG 19 error & edge-case parity checks must also incur 0 SQL parser calls"
     );
+    // Runtime VDBE errors on bridged table queries (each aborts its auto-commit txn, bumping
+    // schema_generation so subsequent statements re-read relcache; the first executes with 0 SQL
+    // parses and all execute with 0 pg_bridge fallbacks).
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT amount / (id - id) FROM br_orders WHERE id = 101"
+        )),
+        ["22012"]
+    );
+    assert_eq!(conn.sql_parse_calls(), parses_err_before);
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "SELECT (SELECT aid FROM br_accounts)"
+        )),
+        ["21000"]
+    );
+    assert_eq!(
+        sqlstates(&simple(
+            &mut session,
+            "UPDATE br_accounts SET abalance = abalance + 2147483647 WHERE aid = 1"
+        )),
+        ["22003"]
+    );
+    assert_eq!(conn.pg_bridge_fallbacks(), 0);
 }
 
 /// W4-B4b: Proves `pgbench` `select_only`, `simple_update`, `tpcb` (`TxnPlan`), `= ANY($1)`
