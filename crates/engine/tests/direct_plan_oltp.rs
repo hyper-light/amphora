@@ -3249,3 +3249,298 @@ fn w4_b1b_unique_int_index_contended_promotion_reresolves_moved_key() {
         );
     }
 }
+
+/// REV-W4-B1B-R3 P1 Blocker #1 (`AC-NS.2.1`): `op_open_write` must never reuse a versioned
+/// `Cursor::Dyn` across `OpenRead -> OpenWrite` without entering `CursorIntent::WriteTree`.
+/// Do: promote a PG `BIGINT PRIMARY KEY` row to auto-escrow under contention, wait for all
+/// contenders to exit (zero active reservations), then run PK-updating `UPDATE u SET k = 99,
+/// bal = 500 WHERE k = 10` (both fresh and via reused prepared statement). Expect `Ok`, exact row
+/// movement (`k = 10` absent, `k = 99` has `bal = 500`), and zero `InvalidArgument`.
+#[test]
+fn w4_b1b_r3_pg_pk_update_after_escrow_promotion_quiesces_via_write_tree_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, setup) = Dialect::Postgres.open(&dir);
+    setup
+        .execute("CREATE TABLE u (k BIGINT PRIMARY KEY, bal BIGINT NOT NULL)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO u (k, bal) VALUES (10, 1000)")
+        .unwrap();
+
+    let bar = Arc::new(Barrier::new(4));
+    let mut hs = Vec::new();
+    for _ in 0..4 {
+        let db2 = Arc::clone(&db);
+        let b = Arc::clone(&bar);
+        hs.push(std::thread::spawn(move || {
+            let c = connect(&db2);
+            let mut stmt = c
+                .prepare("UPDATE u SET bal = bal + 1 WHERE k = 10")
+                .unwrap();
+            b.wait();
+            for _ in 0..200 {
+                stmt.reset().unwrap();
+                let _ = run_dml(&mut stmt);
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert!(
+        setup.versioned_storage().unwrap().escrow_direct_hits() > 0,
+        "non-vacuity: row k=10 must have promoted to escrow"
+    );
+
+    let c1 = connect(&db);
+    let mut upd = c1
+        .prepare("UPDATE u SET k = 99, bal = 500 WHERE k = 10")
+        .unwrap();
+    let (_, res) = run_dml(&mut upd);
+    res.expect("PG PK-updating UPDATE must quiesce escrowed row via CursorIntent::WriteTree");
+    assert_eq!(c1.changes(), 1);
+    assert!(
+        setup
+            .prepare("SELECT bal FROM u WHERE k = 10")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+            .is_empty(),
+        "old key k=10 must be removed"
+    );
+    let rows = setup
+        .prepare("SELECT bal FROM u WHERE k = 99")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_int().unwrap(), 500);
+}
+
+/// REV-W4-B1B-R3 P1 Blocker #2 (`AC-NS.2.1`): `Switch::execute_direct_point_update`,
+/// `execute_direct_point_delete`, and `execute_direct_point_insert` must pin `table_tree` BEFORE
+/// checking `row_has_active_escrow` (and never surface internal `InvalidArgument` under concurrent
+/// cold-start escrow promotion or duplicate `PointInsert` onto an escrowed row).
+#[test]
+fn w4_b1b_r3_direct_point_update_delete_insert_pin_before_escrow_check_and_never_return_invalid_arg(
+) {
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, setup) = Dialect::Sqlite.open(&dir);
+    // No CHECK constraint so `PointUpdate`, `PointDelete`, and `PointInsert` all run 0-VDBE.
+    setup
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL, tag TEXT)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO t (id, bal, tag) VALUES (1, 100, 'init'), (2, 100, 'init')")
+        .unwrap();
+
+    // Non-vacuity: verify `PointUpdate` runs 0-VDBE before starting contention.
+    {
+        let c = connect(&db);
+        let mut s = c.prepare("UPDATE t SET tag = 'warm' WHERE id = 1").unwrap();
+        let (insns, res) = run_dml(&mut s);
+        res.unwrap();
+        assert_eq!(insns, 0, "PointUpdate must run 0-VDBE");
+    }
+
+    let start = Arc::new(Barrier::new(11)); // 8 delta writers + 1 PointUpdate + 1 PointDelete/Insert + 1 dup PointInsert
+    let done = Arc::new(AtomicBool::new(false));
+    let net_bal1 = Arc::new(AtomicI64::new(0));
+    let upd_ok = Arc::new(AtomicUsize::new(0));
+    let dup_constraint = Arc::new(AtomicUsize::new(0));
+    let bad: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut hs = Vec::new();
+
+    for w in 0..8usize {
+        let db_c = Arc::clone(&db);
+        let bar = Arc::clone(&start);
+        let net = Arc::clone(&net_bal1);
+        let bad_c = Arc::clone(&bad);
+        hs.push(std::thread::spawn(move || {
+            let c = connect(&db_c);
+            let mut s1 = c
+                .prepare("UPDATE t SET bal = bal + 1 WHERE id = 1")
+                .unwrap();
+            let mut s2 = c
+                .prepare("UPDATE t SET bal = bal + 1 WHERE id = 2")
+                .unwrap();
+            bar.wait();
+            for i in 0..120usize {
+                let s = if (w + i) % 4 == 0 { &mut s2 } else { &mut s1 };
+                s.reset().unwrap();
+                match run_dml(s).1 {
+                    Ok(()) => {
+                        if (w + i) % 4 != 0 {
+                            net.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure,
+                    ) => {}
+                    Err(e) => bad_c.lock().unwrap().push(format!("delta w{w} i{i}: {e}")),
+                }
+            }
+        }));
+    }
+
+    // 0-VDBE PointUpdate racing against cold-start and active escrow promotion on row id=1.
+    {
+        let db_c = Arc::clone(&db);
+        let bar = Arc::clone(&start);
+        let done_c = Arc::clone(&done);
+        let ok_c = Arc::clone(&upd_ok);
+        let bad_c = Arc::clone(&bad);
+        hs.push(std::thread::spawn(move || {
+            let c = connect(&db_c);
+            let mut stmt = c.prepare("UPDATE t SET tag = ?1 WHERE id = 1").unwrap();
+            bar.wait();
+            let mut i = 0usize;
+            while (!done_c.load(Ordering::Acquire) && i < 200)
+                || (ok_c.load(Ordering::SeqCst) == 0 && i < 400)
+            {
+                stmt.reset().unwrap();
+                stmt.bind_at(
+                    NonZeroUsize::new(1).unwrap(),
+                    Value::from_text(format!("g{i}")),
+                )
+                .unwrap();
+                i += 1;
+                match run_dml(&mut stmt).1 {
+                    Ok(()) => {
+                        ok_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure,
+                    ) => std::thread::yield_now(),
+                    Err(e) => bad_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("point_update i{i}: {e}")),
+                }
+            }
+        }));
+    }
+
+    // 0-VDBE PointDelete + PointInsert racing against escrow promotion on row id=2.
+    {
+        let db_c = Arc::clone(&db);
+        let bar = Arc::clone(&start);
+        let done_c = Arc::clone(&done);
+        let bad_c = Arc::clone(&bad);
+        hs.push(std::thread::spawn(move || {
+            let c = connect(&db_c);
+            let mut del = c.prepare("DELETE FROM t WHERE id = 2").unwrap();
+            let mut ins = c
+                .prepare("INSERT INTO t (id, bal, tag) VALUES (2, 100, 're')")
+                .unwrap();
+            bar.wait();
+            let mut i = 0usize;
+            while !done_c.load(Ordering::Acquire) && i < 120 {
+                i += 1;
+                del.reset().unwrap();
+                match run_dml(&mut del).1 {
+                    Ok(())
+                    | Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure,
+                    ) => {}
+                    Err(e) => bad_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("point_delete i{i}: {e}")),
+                }
+                ins.reset().unwrap();
+                match run_dml(&mut ins).1 {
+                    Ok(())
+                    | Err(
+                        LimboError::Constraint(_)
+                        | LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure,
+                    ) => {}
+                    Err(e) => bad_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("point_insert2 i{i}: {e}")),
+                }
+            }
+        }));
+    }
+
+    // 0-VDBE duplicate PointInsert targeting escrowed row id=1 must surface Constraint, never InvalidArgument.
+    {
+        let db_c = Arc::clone(&db);
+        let bar = Arc::clone(&start);
+        let done_c = Arc::clone(&done);
+        let dup_c = Arc::clone(&dup_constraint);
+        let bad_c = Arc::clone(&bad);
+        hs.push(std::thread::spawn(move || {
+            let c = connect(&db_c);
+            let mut ins = c
+                .prepare("INSERT INTO t (id, bal, tag) VALUES (1, 999, 'dup')")
+                .unwrap();
+            bar.wait();
+            let mut i = 0usize;
+            while !done_c.load(Ordering::Acquire) && i < 120 {
+                i += 1;
+                ins.reset().unwrap();
+                match run_dml(&mut ins).1 {
+                    Err(LimboError::Constraint(_)) => {
+                        dup_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure,
+                    ) => {}
+                    other => bad_c
+                        .lock()
+                        .unwrap()
+                        .push(format!("dup_insert i{i}: {other:?}")),
+                }
+            }
+        }));
+    }
+
+    let delta_handles = hs.drain(..8).collect::<Vec<_>>();
+    for h in delta_handles {
+        h.join().unwrap();
+    }
+    done.store(true, Ordering::Release);
+    for h in hs {
+        h.join().unwrap();
+    }
+
+    let unexpected = bad.lock().unwrap().clone();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected errors under DirectPlan vs escrow promotion race: {unexpected:?}"
+    );
+    assert!(
+        setup.versioned_storage().unwrap().escrow_direct_hits() > 0,
+        "non-vacuity: delta writers must hit auto-escrow"
+    );
+    assert!(
+        upd_ok.load(Ordering::SeqCst) > 0,
+        "non-vacuity: 0-VDBE PointUpdate must commit against contending escrow writers"
+    );
+    assert!(
+        dup_constraint.load(Ordering::SeqCst) > 0,
+        "non-vacuity: duplicate PointInsert onto escrowed row must surface Constraint"
+    );
+    let bal1 = setup
+        .prepare("SELECT bal FROM t WHERE id = 1")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()[0][0]
+        .as_int()
+        .unwrap();
+    assert_eq!(bal1, 100 + net_bal1.load(Ordering::SeqCst));
+}

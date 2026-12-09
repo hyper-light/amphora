@@ -12790,6 +12790,10 @@ struct EscrowState {
     dropped_trees: AtomicUsize,
     /// Number of active escrowed rows across all trees (lock-free fast check).
     active_rows: AtomicUsize,
+    /// Number of in-flight [`Versioned::register_escrow_column_at_if`] calls between checking
+    /// `allow()` and publishing `active_lookup` / `active_rows` (`SeqCst` Dekker pair with
+    /// `pin_general_write_tree` + `tree_has_active_escrow` / `row_has_active_escrow`).
+    registering: AtomicUsize,
     /// Number of quiesced rows retained for pre-quiesce open snapshots until `lwm >= quiesced_at`.
     quiesced_rows: AtomicUsize,
     /// Number of trees in `keys` with `quiesce_pending == true` (updated under `keys.write()`).
@@ -13029,13 +13033,25 @@ impl ActiveEscrowEntry {
     }
 
     #[inline]
-    fn set_quiescing(&self) {
-        self.state.store(ACTIVE_ENTRY_QUIESCING, Ordering::Release);
+    fn set_quiescing(&self) -> bool {
+        self.state
+            .compare_exchange(
+                ACTIVE_ENTRY_ACTIVE,
+                ACTIVE_ENTRY_QUIESCING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     #[inline]
     fn clear_quiescing(&self) {
-        self.state.store(ACTIVE_ENTRY_ACTIVE, Ordering::Release);
+        let _ = self.state.compare_exchange(
+            ACTIVE_ENTRY_QUIESCING,
+            ACTIVE_ENTRY_ACTIVE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     #[inline]
@@ -13131,11 +13147,14 @@ fn escrow_not_enabled() -> LimboError {
 }
 
 /// Outcome of [`Versioned::try_escrow_add`]: either the delta was reserved on an active escrow
-/// slot, or the target row/column is not currently registered (e.g., concurrently quiesced).
+/// slot, the target row/column is not currently registered (e.g., concurrently quiesced), or
+/// `txn.start < col.reg_at` (a newer registration superseded `txn`'s snapshot, closing the ABA
+/// TOCTOU window between registration lookup and reservation under `quiesce_gate.read()`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowAddOutcome {
     Applied,
     NotRegistered,
+    StaleSnapshot,
 }
 
 /// A database's versioned trees, their pool, their clock, and how its commits are validated.
@@ -18900,6 +18919,7 @@ impl Versioned {
             budget: Arc::clone(&self.clock.budget.inner),
             dropped_trees: AtomicUsize::new(0),
             active_rows: AtomicUsize::new(0),
+            registering: AtomicUsize::new(0),
             quiesced_rows: AtomicUsize::new(0),
             pending_quiesce_trees: AtomicUsize::new(0),
         });
@@ -18952,7 +18972,14 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return false;
         };
-        if state.active_rows.load(Ordering::SeqCst) == 0 {
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            return state
+                .keys
+                .read()
+                .get(&tree)
+                .is_some_and(|t| t.dropped_at.is_none() && !t.rows.is_empty());
+        }
+        if state.active_rows.load(Ordering::Acquire) == 0 {
             return false;
         }
         state
@@ -18970,7 +18997,14 @@ impl Versioned {
         let Some(state) = self.escrow.get() else {
             return false;
         };
-        if state.active_rows.load(Ordering::SeqCst) == 0 {
+        if state.registering.load(Ordering::SeqCst) != 0 {
+            return state
+                .keys
+                .read()
+                .get(&tree)
+                .is_some_and(|t| t.dropped_at.is_none() && t.rows.contains_key(key));
+        }
+        if state.active_rows.load(Ordering::Acquire) == 0 {
             return false;
         }
         state
@@ -19137,9 +19171,10 @@ impl Versioned {
     }
 
     /// Like [`Versioned::register_escrow_column_at`], evaluating `allow` under `state.keys.write()`
-    /// after `SeqCst`-incrementing `active_rows` and before claiming a slot or inserting into
-    /// `rows`. When `allow()` returns `false`, rolls back `active_rows` before releasing
-    /// `state.keys.write()` so no concurrent `escrow_add` can ever observe a declined registration.
+    /// while `state.registering` is `SeqCst`-incremented from before `allow()` until after
+    /// `active_lookup` and `active_rows` publish. Paired with `tree_has_active_escrow` /
+    /// `row_has_active_escrow` checking `state.registering` (`SeqCst`) after `pin_general_write_tree`,
+    /// no concurrent general writer can miss an in-flight registration or observe a declined one.
     pub(crate) fn register_escrow_column_at_if(
         &self,
         spec: EscrowColSpec<'_>,
@@ -19157,15 +19192,12 @@ impl Versioned {
         let Some(initial) = stored else {
             return Ok(None);
         };
-        struct ActiveRowRollback<'a> {
-            active_rows: &'a AtomicUsize,
-            armed: bool,
+        struct RegisteringGuard<'a> {
+            registering: &'a AtomicUsize,
         }
-        impl Drop for ActiveRowRollback<'_> {
+        impl Drop for RegisteringGuard<'_> {
             fn drop(&mut self) {
-                if self.armed {
-                    self.active_rows.fetch_sub(1, Ordering::SeqCst);
-                }
+                self.registering.fetch_sub(1, Ordering::SeqCst);
             }
         }
         let mut by_tree = state.keys.write();
@@ -19200,17 +19232,9 @@ impl Versioned {
             return Ok(Some(existing));
         }
         let adding_new_row = existing_entry.is_none();
-        let mut active_guard = if adding_new_row {
-            state.active_rows.fetch_add(1, Ordering::SeqCst);
-            ActiveRowRollback {
-                active_rows: &state.active_rows,
-                armed: true,
-            }
-        } else {
-            ActiveRowRollback {
-                active_rows: &state.active_rows,
-                armed: false,
-            }
+        state.registering.fetch_add(1, Ordering::SeqCst);
+        let _reg_guard = RegisteringGuard {
+            registering: &state.registering,
         };
         if !allow() {
             return Ok(None);
@@ -19290,7 +19314,6 @@ impl Versioned {
         });
         let new_entry = Arc::new(ActiveEscrowEntry::new(next_cols));
         rows.insert(Arc::clone(&key_arc), Arc::clone(&new_entry));
-        active_guard.armed = false;
         if let Some(lookup_rows) = new_lookup_trees.get_mut(&tree) {
             lookup_rows.insert(key_arc, new_entry);
         }
@@ -19299,6 +19322,9 @@ impl Versioned {
             .store(std::sync::Arc::new(ActiveEscrowLookup {
                 trees: new_lookup_trees,
             }));
+        if adding_new_row {
+            state.active_rows.fetch_add(1, Ordering::Release);
+        }
         state
             .lookup_charged_bytes
             .store(new_lookup_bytes, Ordering::Release);
@@ -19422,7 +19448,10 @@ impl Versioned {
             fn drop(&mut self) {
                 if self.armed {
                     let by_tree = self.state.keys.read();
-                    if let Some(active) = by_tree.get(&self.tree).and_then(|t| t.rows.get(self.key))
+                    if let Some(active) = by_tree
+                        .get(&self.tree)
+                        .filter(|t| t.dropped_at.is_none())
+                        .and_then(|t| t.rows.get(self.key))
                     {
                         active.clear_quiescing();
                     }
@@ -19446,10 +19475,9 @@ impl Versioned {
             let Some(active) = escrowed.rows.get(key) else {
                 return Ok(false);
             };
-            if active.state() != ActiveEntryState::Active {
+            if !active.set_quiescing() {
                 return Err(LimboError::WriteWriteConflict);
             }
-            active.set_quiescing();
         }
         let mut guard = QuiesceReset {
             state,
@@ -19955,9 +19983,13 @@ impl Versioned {
                 ActiveEntryState::Quiescing => return Err(LimboError::WriteWriteConflict),
                 ActiveEntryState::Retired => return Ok(EscrowAddOutcome::NotRegistered),
             }
-            let Some(slot_id) = column_slot(&entry.columns, col_idx) else {
+            let Some(col) = column_entry(&entry.columns, col_idx) else {
                 return Ok(EscrowAddOutcome::NotRegistered);
             };
+            if txn.start < col.reg_at {
+                return Ok(EscrowAddOutcome::StaleSnapshot);
+            }
+            let slot_id = col.slot_id;
             let slot = state.table.slot(slot_id)?;
             let (held, shard, prev_cap) = slot.reserve_held(delta, budget, &state.history_bytes)?;
             if let Err(e) = self.clock.writes_to(txn, tree) {
@@ -20031,6 +20063,7 @@ impl Versioned {
         match self.try_escrow_add(txn, tree, key, col_idx, delta)? {
             EscrowAddOutcome::Applied => Ok(()),
             EscrowAddOutcome::NotRegistered => Err(not_escrowed(tree, col_idx)),
+            EscrowAddOutcome::StaleSnapshot => Err(LimboError::WriteWriteConflict),
         }
     }
 

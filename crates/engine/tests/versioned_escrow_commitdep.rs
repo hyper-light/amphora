@@ -4081,3 +4081,85 @@ fn w4_b1b_escrow_state_budget_charges_quiesce_gate_and_active_lookup_cleanly() {
     reclaim_idle_credits();
     assert_eq!(tight_cap.held(), 0);
 }
+
+/// REV-W4-B1B-R3 P1 Blocker #3 (`AC-NS.2.1`): `Versioned::try_escrow_add` must atomically reject
+/// `txn.start < col.reg_at` under `quiesce_gate.read()` with `EscrowAddOutcome::StaleSnapshot`
+/// (and `escrow_add` with `WriteWriteConflict`), closing the quiesce + overwrite + re-promote ABA
+/// TOCTOU window even under `Validation::Snapshot`.
+#[test]
+fn w4_b1b_r3_try_escrow_add_rejects_stale_snapshot_across_quiesce_overwrite_repromote_aba() {
+    let sim = Arc::new(Simulated::new(77, 1).unwrap());
+    let disk: Arc<dyn Disk> = sim;
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let row_key = 1i64.to_be_bytes();
+    let make_row = |k: i64, bal: i64| -> Vec<u8> {
+        ImmutableRecord::from_values(&[Value::from_i64(k), Value::from_i64(bal)], 2)
+            .unwrap()
+            .get_payload()
+            .to_vec()
+    };
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, &row_key, &make_row(10, 1000))
+        .unwrap();
+    let t_init = db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, &row_key, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let reg_s1 = db.v.escrow_registered_at(1, &row_key, 1).unwrap();
+    assert_eq!(reg_s1, t_init);
+
+    // T2 opens under Snapshot isolation at t_init == reg_s1.
+    let mut t2 = db.begin().unwrap();
+    t2.isolate(Rules {
+        validation: Some(Validation::Snapshot),
+        waits: true,
+        follows: false,
+    });
+    assert!(t2.start >= reg_s1);
+
+    // ABA: quiesce S1, overwrite row to (k=99, bal=500) at t_move > t2.start, re-register Slot S2.
+    assert!(db.quiesce_escrow_row(&mut d, 1, &row_key).unwrap());
+    let mut t1 = db.begin().unwrap();
+    db.put(&mut d, &mut t1, 1, &row_key, &make_row(99, 500))
+        .unwrap();
+    let t_move = db.commit(t1, &mut d, db.lane(), true).unwrap();
+    assert!(t_move > t2.start);
+    db.register_escrow_column(&mut d, 1, &row_key, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let reg_s2 = db.v.escrow_registered_at(1, &row_key, 1).unwrap();
+    assert!(reg_s2 >= t_move && reg_s2 > t2.start);
+
+    // Both try_escrow_add and escrow_add must refuse stale T2 atomically under quiesce_gate.read().
+    assert_eq!(
+        db.v.try_escrow_add(&mut t2, 1, &row_key, 1, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::StaleSnapshot
+    );
+    assert!(matches!(
+        db.v.escrow_add(&mut t2, 1, &row_key, 1, plain(1)),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    db.abort(t2, &mut d).unwrap();
+
+    // Verify k=99 balance stayed 500, and a fresh transaction at start >= reg_s2 applies cleanly.
+    let mut r = db.begin().unwrap();
+    assert_eq!(db.v.escrow_value(&mut r, 1, &row_key, 1).unwrap(), 500);
+    db.abort(r, &mut d).unwrap();
+
+    let mut t3 = db.begin().unwrap();
+    assert!(t3.start >= reg_s2);
+    assert_eq!(
+        db.v.try_escrow_add(&mut t3, 1, &row_key, 1, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::Applied
+    );
+    db.commit(t3, &mut d, db.lane(), true).unwrap();
+
+    let mut r2 = db.begin().unwrap();
+    assert_eq!(db.v.escrow_value(&mut r2, 1, &row_key, 1).unwrap(), 501);
+    db.abort(r2, &mut d).unwrap();
+}

@@ -1367,10 +1367,14 @@ can ever occur. Hot registry lookups (`try_escrow_add`, `escrow_registered_at`,
 `escrow_column_for`, `refuse_escrowed_write`, `{tree,row}_has_active_escrow`) read an immutable
 `ArcSwap<ActiveEscrowLookup>` snapshot sharing `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>`
 payloads with `EscrowState::keys` (zero deep key duplication, fallible `try_reserve`, atomic
-in-place lifecycle state `Active` / `Quiescing` / `Retired` so lock-free lookups immediately ignore
-retired entries even if a shrink snapshot allocation fails) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`),
+in-place lifecycle state `Active` / `Quiescing` / CAS-enforced terminal `Retired` so lock-free lookups immediately ignore
+retired entries even if a shrink snapshot allocation fails) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`) and a `SeqCst` `EscrowState::registering` counter (linearizing `{tree,row}_has_active_escrow` against in-flight `register_escrow_column_at_if` calls after `pin_general_write_tree`),
 eliminating shared `RwLock::read()` cache-line writes across cores while `quiesce_one_escrow_key`
-and `retire_escrow_tree` drain in-flight callers via `quiesce_gate.write()`. `enable_escrow`
+and `retire_escrow_tree` drain in-flight callers via `quiesce_gate.write()`. Inside `try_escrow_add`,
+`txn.start < col.reg_at` is verified atomically under `quiesce_gate.read()` before calling
+`slot.reserve_held(...)`, returning `EscrowAddOutcome::StaleSnapshot` (`WriteWriteConflict` on
+`escrow_add`) so quiesce + overwrite + re-promotion ABA races can never attach a stale snapshot to a
+newer slot. `enable_escrow`
 charges the `EscrowTable` slot array, `quiesce_gate` shard slice, and `EscrowState` heap to
 `Clock::budget`; every claimed slot's shard array (`escrow_shards_bytes()`) and active lookup map
 bucket tables (`lookup_charged_bytes`) are charged on registration and refunded immediately via
@@ -1689,12 +1693,19 @@ instead of scraping emitted VDBE bytecode (`rowid_point_lookup.rs` retired; `AC-
   cursors inside write statements such as `INSERT INTO dst SELECT ... FROM src`, scalar subqueries,
   or `CREATE INDEX` table scans, which join the write transaction's snapshot and read through the
   escrow overlay without pinning or quiescing the read-only source tree), and
-  `CursorIntent::WriteTree` (`OpenWrite` cursors for `UPDATE`/`DELETE`/`RETURNING`/`FOR UPDATE`/
-  `WHERE id IN (...)`/`ALTER TABLE` rewrites, `Switch::clear`, or zone-map scans). Before any
-  non-commutative general write (`PointUpdate`, `PointDelete`, `CursorIntent::WriteTree`,
-  `Switch::clear`, or `Database::keep_columns` building a `COLUMNAR` copy on that tree), `Switch`
-  pins the tree against concurrent re-promotion until the transaction ends and quiesces the active
-  escrow row/tree via `Database::quiesce_escrow_{row,tree}` (§16.6). If an escrow holder still has
+  `CursorIntent::WriteTree` (`OpenWrite` cursors — always routing versioned `Cursor::Dyn` through
+  `CursorIntent::WriteTree` even when upgrading an existing same-`root_page` read cursor — for
+  `UPDATE`/`DELETE`/`RETURNING`/`FOR UPDATE`/`WHERE id IN (...)`/`ALTER TABLE` rewrites,
+  `Switch::clear`, or zone-map scans). Pre-enable VDBE general writers record a core-local shard
+  count (`Storage::unpinned_write_shards`) paired `SeqCst` with `Storage::escrow_enabled` so the
+  first-time lazy `enable_escrow` transition waits for in-flight unpinned general writers before
+  registering any slot (zero shared cache-line writes on non-escrow workloads). Once escrow is
+  enabled, before any non-commutative general write (`PointUpdate`, `PointDelete`, `PointInsert`,
+  `CursorIntent::WriteTree`, `Switch::clear`, or `Database::keep_columns` building a `COLUMNAR` copy
+  on that tree), `Switch` pins the tree in `general_write_pins` BEFORE checking
+  `{tree,row}_has_active_escrow` (unpinning cleanly on drop/early-return/commit via
+  `PinnedWriteTreeGuard` and `Switch::end`) and quiesces any active escrow row/tree via
+  `Database::quiesce_escrow_{row,tree}` (§16.6). If an escrow holder still has
   an open reservation, the general writer receives a clean retryable `WriteWriteConflict` (never
   `InvalidArgument`), and self-conflicting escrow holders mark `EscrowTree::quiesce_pending`
   directly on the tree's registry entry (bounded by `EscrowTable::capacity()` with zero separate
