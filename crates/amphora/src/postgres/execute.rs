@@ -23,12 +23,11 @@ use amphora_engine::{
     PostgresDialect, Statement, StepResult, Value,
 };
 use amphora_pg_analysis::datetime::TimeZone;
-use amphora_pg_analysis::lower::RowLock;
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::utility::{Effect, Utility};
 use amphora_pg_analysis::{
-    Column, Error, Field, Lowered, Query as Analyzed, Relations, Value as PgValue, analyze, binary,
-    fields, lower, output, utility,
+    Column, Error, Field, Query as Analyzed, Relations, Value as PgValue, analyze, binary, fields,
+    output, utility,
 };
 use amphora_pg_catalog::data::{PG_TYPE, type_oid};
 use amphora_pg_catalog::{Datum, PG_CATALOG_NAMESPACE, SearchPath, catalog_by_oid, catalog_named};
@@ -45,9 +44,9 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
-    AnyKeysScratch, Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared,
-    SelectBatchScratch, TxnControl, TxnPlanScratch, bind_lowered, collect, setting_field,
-    stored_row_bytes,
+    AnyKeysScratch, Compiled, FusedInsertPlan, Keep, LoweredStmt, PairedKind, Portal, Portals,
+    Prepared, RowLockStmt, SelectBatchScratch, StmtSource, TxnControl, TxnPlanScratch,
+    bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -1544,9 +1543,9 @@ enum Work {
 
 /// Statement source retained so `RowTaken(None)` retries on a renewed snapshot under READ COMMITTED.
 pub(super) enum ChangeSource {
-    Lowered(Lowered),
+    Lowered(LoweredStmt),
     Template {
-        sql: Box<str>,
+        source: StmtSource,
         values: Vec<Value>,
     },
     Fused {
@@ -1835,6 +1834,26 @@ impl Executor {
     #[must_use]
     pub fn amac_any_keys(&self) -> u64 {
         self.amac_any_keys.get()
+    }
+
+    /// Number of statements prepared via direct typed `pg_bridge` on this session's connection.
+    #[must_use]
+    pub fn pg_bridge_hits(&self) -> u64 {
+        self.conn.as_ref().map_or(0, |conn| conn.pg_bridge_hits())
+    }
+
+    /// Number of PG statements that fell back from `pg_bridge` to SQL-string `lower()`.
+    #[must_use]
+    pub fn pg_bridge_fallbacks(&self) -> u64 {
+        self.conn
+            .as_ref()
+            .map_or(0, |conn| conn.pg_bridge_fallbacks())
+    }
+
+    /// Number of times the engine SQL parser ran on this session's connection.
+    #[must_use]
+    pub fn sql_parse_calls(&self) -> u64 {
+        self.conn.as_ref().map_or(0, |conn| conn.sql_parse_calls())
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -2161,7 +2180,7 @@ impl Executor {
                     PgError::error(SqlState::new("42P02"), "there is no parameter $1").into(),
                 );
             }
-            let lowered = match lower(&query, &session, &[]) {
+            let lowered = match self.lower_direct(&query, &session, &[], true) {
                 Ok(lowered) => lowered,
                 // Raised as the statement runs, behind its RowDescription.
                 Err(error) if error.runs && query.command == Command::Select => {
@@ -2378,7 +2397,12 @@ impl Executor {
     }
 
     /// Runs a lowered statement and writes its answer.
-    fn run(&mut self, command: Command, lowered: Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
+    fn run(
+        &mut self,
+        command: Command,
+        lowered: LoweredStmt,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Stop> {
         match command {
             Command::Select if lowered.lock.is_some() => self.lock_rows(&lowered, out)?,
             Command::Select => {
@@ -2413,12 +2437,12 @@ impl Executor {
 
     /// Runs a SELECT that locks its rows (`ExecLockRows`, REL_19_0
     /// src/backend/executor/nodeLockRows.c) and writes its answer: each row it reads, in its order,
-    /// is taken by its [`RowLock`] and given as the version that locked, until its LIMIT. A row
+    /// is taken by its [`RowLockStmt`] and given as the version that locked, until its LIMIT. A row
     /// another open transaction holds is waited for under the clause's wait policy (the statement
     /// runs again from its start once that transaction ends: what it took before is the block's
     /// still), refused `55P03` under NOWAIT, or passed by under SKIP LOCKED. Out of a block the
     /// statement's transaction is its own, ended without its writes: the locks were all it took.
-    fn lock_rows(&mut self, lowered: &Lowered, out: &mut Vec<u8>) -> Result<(), Stop> {
+    fn lock_rows(&mut self, lowered: &LoweredStmt, out: &mut Vec<u8>) -> Result<(), Stop> {
         let lock = lowered
             .lock
             .as_deref()
@@ -2445,10 +2469,10 @@ impl Executor {
         Ok(wire::complete_count(out, b"SELECT ", count)?)
     }
 
-    /// The rows a SELECT that locks them took, each as its [`RowLock`] gave it. Steps the
+    /// The rows a SELECT that locks them took, each as its [`RowLockStmt`] gave it. Steps the
     /// candidate query one row at a time so `LIMIT` stops scanning immediately and charges every
     /// buffered row against the session's `Use::Sessions` memory budget.
-    fn locked(&self, lowered: &Lowered, lock: &RowLock) -> Result<LockedRows, Stop> {
+    fn locked(&self, lowered: &LoweredStmt, lock: &RowLockStmt) -> Result<LockedRows, Stop> {
         let limit = lock
             .limit
             .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
@@ -2518,7 +2542,7 @@ impl Executor {
     /// Takes the row `rowid` by `lock`'s UPDATE of it, in a statement of its own undone when the row
     /// is held, judged again on a later commit's version under READ COMMITTED as a change's is
     /// ([`Self::change`]).
-    fn lock_row(&self, lock: &RowLock, rowid: i64) -> Result<Took, PgError> {
+    fn lock_row(&self, lock: &RowLockStmt, rowid: i64) -> Result<Took, PgError> {
         let conn = self.conn()?;
         conn.open_statement().map_err(engine)?;
         let mut statement = match self.lock_statement(lock, rowid) {
@@ -2546,13 +2570,13 @@ impl Executor {
         }
     }
 
-    fn lock_statement(&self, lock: &RowLock, rowid: i64) -> Result<Statement, LimboError> {
+    fn lock_statement(&self, lock: &RowLockStmt, rowid: i64) -> Result<Statement, LimboError> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
                 "connection was retired after commit worker failure".to_owned(),
             )
         })?;
-        let mut statement = conn.prepare(&lock.sql)?;
+        let mut statement = lock.source.prepare(conn)?;
         let at = |n: usize| {
             n.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
                 LimboError::InternalError("a statement has too many parameters".to_owned())
@@ -2606,7 +2630,7 @@ impl Executor {
     pub(super) fn begin_change(
         &self,
         command: Command,
-        lowered: Lowered,
+        lowered: LoweredStmt,
         home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
         self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
@@ -2616,11 +2640,15 @@ impl Executor {
     pub(super) fn begin_template_change(
         &self,
         command: Command,
-        sql: Box<str>,
+        source: StmtSource,
         values: Vec<Value>,
         home: &Rc<Prepared>,
     ) -> Result<Box<Running>, PgError> {
-        self.begin_change_source(command, ChangeSource::Template { sql, values }, Some(home))
+        self.begin_change_source(
+            command,
+            ChangeSource::Template { source, values },
+            Some(home),
+        )
     }
 
     /// Wraps an already-active `Statement` that paused mid-execution (`Ran::Waits`) inside a
@@ -2628,7 +2656,7 @@ impl Executor {
     pub(super) fn suspended_template_change(
         statement: Statement,
         command: Command,
-        sql: Box<str>,
+        source: StmtSource,
         values: Vec<Value>,
         in_block: bool,
         keep: Keep,
@@ -2636,7 +2664,7 @@ impl Executor {
         Box::new(Running {
             statement,
             command,
-            source: ChangeSource::Template { sql, values },
+            source: ChangeSource::Template { source, values },
             in_block,
             keep: Some(keep),
         })
@@ -2670,15 +2698,15 @@ impl Executor {
                 .prepared(lowered)
                 .map(|statement| (statement, None))
                 .map_err(engine),
-            (ChangeSource::Template { sql, values }, Some(home)) => self
-                .compiled_template_values(home, sql, values)
+            (ChangeSource::Template { source, values }, Some(home)) => self
+                .compiled_template_values(home, source, values)
                 .map(|(statement, keep)| (statement, Some(keep))),
-            (ChangeSource::Template { sql, values }, None) => self
-                .prepared_values(sql, values)
+            (ChangeSource::Template { source, values }, None) => self
+                .prepared_values(source, values)
                 .map(|statement| (statement, None))
                 .map_err(engine),
             (ChangeSource::Fused { plan, values }, _) => self
-                .prepared_values(&plan.insert_sql, values)
+                .prepared_values(&plan.insert_source, values)
                 .map(|statement| (statement, None))
                 .map_err(engine),
         };
@@ -2699,13 +2727,17 @@ impl Executor {
         }
     }
 
-    fn prepared_values(&self, sql: &str, values: &[Value]) -> Result<Statement, LimboError> {
+    fn prepared_values(
+        &self,
+        source: &StmtSource,
+        values: &[Value],
+    ) -> Result<Statement, LimboError> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
                 "connection was retired after commit worker failure".to_owned(),
             )
         })?;
-        let mut statement = conn.prepare(sql)?;
+        let mut statement = source.prepare(conn)?;
         for (at, value) in values.iter().enumerate() {
             let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
                 LimboError::InternalError("a statement has too many parameters".to_owned())
@@ -2739,7 +2771,7 @@ impl Executor {
                     } = *running;
                     match (keep, source) {
                         (Some(keep), ChangeSource::Lowered(lowered)) => {
-                            keep.give_back(statement, lowered.sql);
+                            keep.give_back(statement, &lowered.source);
                         }
                         (Some(keep), ChangeSource::Template { .. }) => {
                             keep.give_back_template(statement);
@@ -2838,13 +2870,13 @@ impl Executor {
     }
 
     /// `lowered`'s engine statement, compiled for this run alone, its parameters bound.
-    pub(super) fn prepared(&self, lowered: &Lowered) -> Result<Statement, LimboError> {
+    pub(super) fn prepared(&self, lowered: &LoweredStmt) -> Result<Statement, LimboError> {
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
                 "connection was retired after commit worker failure".to_owned(),
             )
         })?;
-        let mut statement = conn.prepare(&lowered.sql)?;
+        let mut statement = lowered.source.prepare(conn)?;
         bind_lowered(&mut statement, lowered)?;
         Ok(statement)
     }
@@ -5679,13 +5711,14 @@ pub(super) fn engine(error: LimboError) -> PgError {
             SqlState::new("40001"),
             "could not serialize access due to concurrent update",
         ),
-        // A commit whose writes were checked against a schema another session's DDL changed
-        // before it committed: a serialization failure to retry, as 19 answers a transaction a
-        // concurrent change cannot be serialized with (REV-PG-W1B-R3 P1).
-        LimboError::SchemaConflict => PgError::error(
+        // A commit or bridged reprepare whose schema another session's or connection's DDL changed:
+        // a serialization failure to retry, as 19 answers a transaction a concurrent change cannot
+        // be serialized with (REV-PG-W1B-R3 P1).
+        LimboError::SchemaConflict | LimboError::SchemaUpdated => PgError::error(
             SqlState::new("40001"),
             "could not serialize access due to a concurrent schema change",
         ),
+        LimboError::OutOfMemory => PgError::error(SqlState::OUT_OF_MEMORY, "out of memory"),
         LimboError::CompletionError(ref failed) if device_failed(failed) => {
             PgError::error(SqlState::IO_ERROR, failed.to_string())
         }
@@ -5697,6 +5730,12 @@ pub(super) fn engine(error: LimboError) -> PgError {
             PgError::error(
                 SqlState::new("42P10"),
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            )
+        }
+        LimboError::ParseError(ref message) if message.contains("Expression tree is too large") => {
+            PgError::error(
+                SqlState::new(amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED),
+                message.clone(),
             )
         }
         error => PgError::error(SqlState::INTERNAL_ERROR, error.to_string()),
@@ -6828,6 +6867,15 @@ mod tests {
         assert_eq!(code(LockError::Deadlock.postgres_error()), "40P01");
         assert_eq!(code(LimboError::SerializationFailure), "40001");
         assert_eq!(code(LimboError::RowTaken(None)), "40001");
+        assert_eq!(code(LimboError::SchemaConflict), "40001");
+        assert_eq!(code(LimboError::SchemaUpdated), "40001");
+        assert_eq!(code(LimboError::OutOfMemory), "53200");
+        assert_eq!(
+            code(LimboError::ParseError(
+                "Expression tree is too large (maximum depth 100)".to_owned()
+            )),
+            "54000"
+        );
         assert_eq!(
             code(LockError::Poisoned.postgres_error()),
             SqlState::INTERNAL_ERROR.code()

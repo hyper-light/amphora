@@ -178,6 +178,7 @@ pub(crate) struct SearchRequest {
     pub(crate) generation: u64,
     pub(crate) pager: Arc<Pager>,
     pub(crate) sql: String,
+    pub(crate) bridged_ast: Option<Arc<crate::translate::pg_bridge::BridgedAst>>,
     pub(crate) mode: QueryMode,
     pub(crate) origin: StatementOrigin,
     pub(crate) expected_runs: Option<u64>,
@@ -215,10 +216,14 @@ impl SearchRequest {
             carried_join_orders: self.fast_orders.clone(),
             ..PrepareOptions::default()
         };
+        let source = match self.bridged_ast.as_ref() {
+            Some(bridged) => crate::translate::pg_bridge::PlanSource::Bridged(bridged),
+            None => crate::translate::pg_bridge::PlanSource::Sql(&self.sql),
+        };
         let planned = crate::statement::plan_sql_on(
             &conn,
             self.pager.clone(),
-            &self.sql,
+            source,
             self.mode,
             self.origin,
             &options,

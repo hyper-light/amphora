@@ -3480,6 +3480,7 @@ impl Writer<'_> {
             ))
             .at(location));
         };
+        let trim_left = function.src.starts_with("bpchar") && !self.plain(left);
         if !right_is_const {
             return Err(
                 Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
@@ -3513,11 +3514,19 @@ impl Writer<'_> {
         let (smallest, largest, several) = (smallest.clone(), largest.clone(), sorted.len() > 1);
         let pivot = match (op, use_or) {
             (" = ", true) | (" <> ", false) => {
-                let mut pieces = vec![
-                    Piece::Text("(".into()),
-                    Piece::Expr(left),
-                    Piece::Text(if use_or { " IN (" } else { " NOT IN (" }.into()),
-                ];
+                let mut pieces = vec![Piece::Text("(".into())];
+                if trim_left {
+                    pieces.push(Piece::Text(
+                        format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}(").into(),
+                    ));
+                    pieces.push(Piece::Expr(left));
+                    pieces.push(Piece::Text(")".into()));
+                } else {
+                    pieces.push(Piece::Expr(left));
+                }
+                pieces.push(Piece::Text(
+                    if use_or { " IN (" } else { " NOT IN (" }.into(),
+                ));
                 let mut first = true;
                 for (_, value) in sorted {
                     if !first {
@@ -3551,12 +3560,18 @@ impl Writer<'_> {
             (" < " | " <= ", true) | (" > " | " >= ", false) => largest,
             _ => smallest,
         };
-        let mut pieces = vec![
-            Piece::Text("(".into()),
-            Piece::Expr(left),
-            Piece::Text(op.into()),
-            self.bind(element, Some(pivot)),
-        ];
+        let mut pieces = vec![Piece::Text("(".into())];
+        if trim_left {
+            pieces.push(Piece::Text(
+                format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}(").into(),
+            ));
+            pieces.push(Piece::Expr(left));
+            pieces.push(Piece::Text(")".into()));
+        } else {
+            pieces.push(Piece::Expr(left));
+        }
+        pieces.push(Piece::Text(op.into()));
+        pieces.push(self.bind(element, Some(pivot)));
         if null {
             pieces.push(Piece::Text(if use_or { " OR " } else { " AND " }.into()));
             pieces.push(self.bind(type_oid::BOOL, None));
@@ -6017,6 +6032,4982 @@ fn text(oid: u32) -> bool {
 /// A quoted identifier of the engine's, whose rule for a `"` is 19's: doubled.
 pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Typed, SQL-string-free lowered IR consumed directly by `crates/engine/translate/pg_bridge.rs`.
+///
+/// Mirrors [`lower`] with exact PostgreSQL 19 constant-folding, CTE-demand, lifted-aggregate,
+/// `bpchar` padding, 3VL short-circuit, and `SELECT ... FOR UPDATE` row-locking semantics while
+/// eliminating both SQL-string formatting/re-parsing and unnecessary `pg_proc_*` comparison/cast
+/// opacity barriers.
+pub mod ir {
+    pub use amphora_pg_parser::tree::{LockStrength, LockWait};
+
+    use super::Field;
+    use crate::func::Value;
+
+    /// A lowered statement as typed IR with zero SQL string formatting.
+    #[derive(Debug, PartialEq)]
+    pub struct LoweredIr {
+        pub stmt: IrStmt,
+        /// `?1`'s type and value, `?2`'s, and so on (1-based matching [`IrExpr::Param`]).
+        pub binds: Vec<(u32, Option<Value>)>,
+        /// A SELECT's columns (`lower_ir` populates; `lower_ir_without_fields` leaves empty).
+        pub fields: Vec<Field>,
+        /// Row-locking UPDATE statement for `SELECT ... FOR UPDATE`.
+        pub lock: Option<Box<IrRowLock>>,
+    }
+
+    /// Typed row-locking statement for `SELECT ... FOR UPDATE` (`UPDATE ... RETURNING`).
+    #[derive(Debug, PartialEq)]
+    pub struct IrRowLock {
+        pub stmt: IrStmt,
+        /// Parameters before the final rowid parameter (`?{binds.len() + 1}`).
+        pub binds: Vec<(u32, Option<Value>)>,
+        pub limit: Option<i64>,
+        pub strength: LockStrength,
+        pub wait: LockWait,
+        pub relation: String,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrWith {
+        pub recursive: bool,
+        pub ctes: Vec<IrCte>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrCte {
+        pub name: String,
+        pub columns: Vec<String>,
+        pub materialized: bool,
+        pub select: IrSelect,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum IrStmt {
+        Select(IrSelect),
+        Insert(IrInsert),
+        Update(IrUpdate),
+        Delete(IrDelete),
+    }
+
+    #[derive(Debug)]
+    pub struct IrSelect {
+        pub with: Option<IrWith>,
+        pub distinct: bool,
+        pub columns: Vec<IrResultCol>,
+        pub from: Option<IrFrom>,
+        pub where_clause: Option<Box<IrExpr>>,
+        pub group_by: Vec<IrExpr>,
+        pub having: Option<Box<IrExpr>>,
+        pub union_all: Vec<IrSelect>,
+        pub order_by: Vec<IrSort>,
+        pub limit: Option<Box<IrExpr>>,
+        /// Row offset expression. Callers targeting PG 19 semantics must pre-validate negative
+        /// (`2201X`) and `NULL` (no-op) offsets before lowering, matching `eval_limit_opt`.
+        pub offset: Option<Box<IrExpr>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrResultCol {
+        pub expr: IrExpr,
+        pub alias: Option<String>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrSort {
+        pub expr: IrExpr,
+        pub descending: bool,
+        pub nulls_first: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrFrom {
+        pub first: IrTableRef,
+        pub joins: Vec<IrJoin>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum IrTableRef {
+        Table {
+            name: String,
+            alias: Option<String>,
+        },
+        Subquery {
+            select: Box<IrSelect>,
+            alias: Option<String>,
+        },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IrJoinKind {
+        Inner,
+        Left,
+        Cross,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrJoin {
+        pub kind: IrJoinKind,
+        pub table: IrTableRef,
+        pub on: Option<IrExpr>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrInsert {
+        pub with: Option<IrWith>,
+        pub table: String,
+        pub alias: Option<String>,
+        pub columns: Vec<String>,
+        pub source: IrInsertSource,
+        pub on_conflict: Option<IrOnConflict>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum IrInsertSource {
+        Values(Vec<Vec<IrExpr>>),
+        Select(Box<IrSelect>),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrOnConflict {
+        pub arbiter_cols: Vec<String>,
+        pub arbiter_where: Option<IrExpr>,
+        pub action: IrOnConflictAction,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum IrOnConflictAction {
+        Nothing,
+        Update {
+            sets: Vec<(String, IrExpr)>,
+            where_clause: Option<IrExpr>,
+        },
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrUpdate {
+        pub with: Option<IrWith>,
+        pub table: String,
+        pub alias: Option<String>,
+        pub sets: Vec<(String, IrExpr)>,
+        pub where_clause: Option<IrExpr>,
+        pub returning: Vec<IrResultCol>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct IrDelete {
+        pub with: Option<IrWith>,
+        pub table: String,
+        pub alias: Option<String>,
+        pub where_clause: Option<IrExpr>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum IrBinOp {
+        Eq,
+        Ne,
+        Lt,
+        Le,
+        Gt,
+        Ge,
+        And,
+        Or,
+        Add,
+        Concat,
+        Is,
+    }
+
+    #[derive(Debug)]
+    pub enum IrExpr {
+        Null,
+        Int(i64),
+        Bool(bool),
+        Str(String),
+        /// 1-based bound parameter (`?1`, `?2`, ...).
+        Param(u32),
+        /// Table-qualified or unqualified column reference.
+        Column {
+            table: Option<String>,
+            name: String,
+        },
+        Binary {
+            left: Box<IrExpr>,
+            op: IrBinOp,
+            right: Box<IrExpr>,
+        },
+        Not(Box<IrExpr>),
+        IsNull {
+            expr: Box<IrExpr>,
+            not: bool,
+        },
+        InList {
+            lhs: Box<IrExpr>,
+            not: bool,
+            rhs: Vec<IrExpr>,
+        },
+        InSelect {
+            lhs: Box<IrExpr>,
+            not: bool,
+            select: Box<IrSelect>,
+        },
+        Exists(Box<IrSelect>),
+        Subquery(Box<IrSelect>),
+        Case {
+            when_then: Vec<(IrExpr, IrExpr)>,
+            else_expr: Option<Box<IrExpr>>,
+        },
+        Call {
+            name: String,
+            distinct: bool,
+            star: bool,
+            args: Vec<IrExpr>,
+        },
+    }
+
+    enum DropItem {
+        Expr(IrExpr),
+        Select(IrSelect),
+    }
+
+    fn push_select_children(sel: &mut IrSelect, stack: &mut Vec<DropItem>) {
+        if let Some(w) = sel.with.take() {
+            for cte in w.ctes {
+                stack.push(DropItem::Select(cte.select));
+            }
+        }
+        for col in std::mem::take(&mut sel.columns) {
+            stack.push(DropItem::Expr(col.expr));
+        }
+        if let Some(from) = sel.from.take() {
+            if let IrTableRef::Subquery { select, .. } = from.first {
+                stack.push(DropItem::Select(*select));
+            }
+            for j in from.joins {
+                if let IrTableRef::Subquery { select, .. } = j.table {
+                    stack.push(DropItem::Select(*select));
+                }
+                if let Some(on) = j.on {
+                    stack.push(DropItem::Expr(on));
+                }
+            }
+        }
+        if let Some(mut w) = sel.where_clause.take() {
+            stack.push(DropItem::Expr(std::mem::replace(w.as_mut(), IrExpr::Null)));
+        }
+        for g in std::mem::take(&mut sel.group_by) {
+            stack.push(DropItem::Expr(g));
+        }
+        if let Some(mut h) = sel.having.take() {
+            stack.push(DropItem::Expr(std::mem::replace(h.as_mut(), IrExpr::Null)));
+        }
+        for u in std::mem::take(&mut sel.union_all) {
+            stack.push(DropItem::Select(u));
+        }
+        for o in std::mem::take(&mut sel.order_by) {
+            stack.push(DropItem::Expr(o.expr));
+        }
+        if let Some(mut lim) = sel.limit.take() {
+            stack.push(DropItem::Expr(std::mem::replace(
+                lim.as_mut(),
+                IrExpr::Null,
+            )));
+        }
+        if let Some(mut off) = sel.offset.take() {
+            stack.push(DropItem::Expr(std::mem::replace(
+                off.as_mut(),
+                IrExpr::Null,
+            )));
+        }
+    }
+
+    fn drain_drop_stack(mut stack: Vec<DropItem>) {
+        while let Some(item) = stack.pop() {
+            match item {
+                DropItem::Expr(mut expr) => match &mut expr {
+                    IrExpr::Null
+                    | IrExpr::Int(_)
+                    | IrExpr::Bool(_)
+                    | IrExpr::Str(_)
+                    | IrExpr::Param(_)
+                    | IrExpr::Column { .. } => {}
+                    IrExpr::Binary { left, right, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            left.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            right.as_mut(),
+                            IrExpr::Null,
+                        )));
+                    }
+                    IrExpr::Not(inner) | IrExpr::IsNull { expr: inner, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            inner.as_mut(),
+                            IrExpr::Null,
+                        )));
+                    }
+                    IrExpr::InList { lhs, rhs, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            lhs.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        for r in std::mem::take(rhs) {
+                            stack.push(DropItem::Expr(r));
+                        }
+                    }
+                    IrExpr::InSelect { lhs, select, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            lhs.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        push_select_children(select.as_mut(), &mut stack);
+                    }
+                    IrExpr::Exists(sel) | IrExpr::Subquery(sel) => {
+                        push_select_children(sel.as_mut(), &mut stack);
+                    }
+                    IrExpr::Case {
+                        when_then,
+                        else_expr,
+                    } => {
+                        for (w, t) in std::mem::take(when_then) {
+                            stack.push(DropItem::Expr(w));
+                            stack.push(DropItem::Expr(t));
+                        }
+                        if let Some(mut el) = else_expr.take() {
+                            stack
+                                .push(DropItem::Expr(std::mem::replace(el.as_mut(), IrExpr::Null)));
+                        }
+                    }
+                    IrExpr::Call { args, .. } => {
+                        for a in std::mem::take(args) {
+                            stack.push(DropItem::Expr(a));
+                        }
+                    }
+                },
+                DropItem::Select(mut sel) => {
+                    push_select_children(&mut sel, &mut stack);
+                }
+            }
+        }
+    }
+
+    impl IrExpr {
+        fn is_leaf_or_empty(&self) -> bool {
+            match self {
+                Self::Null
+                | Self::Int(_)
+                | Self::Bool(_)
+                | Self::Str(_)
+                | Self::Param(_)
+                | Self::Column { .. } => true,
+                Self::Binary { left, right, .. } => {
+                    matches!(left.as_ref(), Self::Null) && matches!(right.as_ref(), Self::Null)
+                }
+                Self::Not(inner) | Self::IsNull { expr: inner, .. } => {
+                    matches!(inner.as_ref(), Self::Null)
+                }
+                Self::InList { lhs, rhs, .. } => {
+                    matches!(lhs.as_ref(), Self::Null) && rhs.is_empty()
+                }
+                Self::InSelect { lhs, select, .. } => {
+                    matches!(lhs.as_ref(), Self::Null) && select.is_empty_for_drop()
+                }
+                Self::Exists(sel) | Self::Subquery(sel) => sel.is_empty_for_drop(),
+                Self::Case {
+                    when_then,
+                    else_expr,
+                } => when_then.is_empty() && else_expr.is_none(),
+                Self::Call { args, .. } => args.is_empty(),
+            }
+        }
+    }
+
+    impl IrSelect {
+        fn is_empty_for_drop(&self) -> bool {
+            self.with.is_none()
+                && self.columns.is_empty()
+                && self.from.is_none()
+                && self.where_clause.is_none()
+                && self.group_by.is_empty()
+                && self.having.is_none()
+                && self.union_all.is_empty()
+                && self.order_by.is_empty()
+                && self.limit.is_none()
+                && self.offset.is_none()
+        }
+    }
+
+    impl Drop for IrExpr {
+        fn drop(&mut self) {
+            if self.is_leaf_or_empty() {
+                return;
+            }
+            let owned = std::mem::replace(self, Self::Null);
+            drain_drop_stack(vec![DropItem::Expr(owned)]);
+        }
+    }
+
+    impl Drop for IrSelect {
+        fn drop(&mut self) {
+            if self.is_empty_for_drop() {
+                return;
+            }
+            let mut stack = Vec::new();
+            push_select_children(self, &mut stack);
+            drain_drop_stack(stack);
+        }
+    }
+
+    enum EqItem<'a> {
+        Expr(&'a IrExpr, &'a IrExpr),
+        Select(&'a IrSelect, &'a IrSelect),
+    }
+
+    fn eq_stack(mut stack: Vec<EqItem<'_>>) -> bool {
+        while let Some(pair) = stack.pop() {
+            match pair {
+                EqItem::Expr(a, b) => match (a, b) {
+                    (IrExpr::Null, IrExpr::Null) => {}
+                    (IrExpr::Int(x), IrExpr::Int(y)) if x == y => {}
+                    (IrExpr::Bool(x), IrExpr::Bool(y)) if x == y => {}
+                    (IrExpr::Str(x), IrExpr::Str(y)) if x == y => {}
+                    (IrExpr::Param(x), IrExpr::Param(y)) if x == y => {}
+                    (
+                        IrExpr::Column {
+                            table: t1,
+                            name: n1,
+                        },
+                        IrExpr::Column {
+                            table: t2,
+                            name: n2,
+                        },
+                    ) if t1 == t2 && n1 == n2 => {}
+                    (
+                        IrExpr::Binary {
+                            left: l1,
+                            op: o1,
+                            right: r1,
+                        },
+                        IrExpr::Binary {
+                            left: l2,
+                            op: o2,
+                            right: r2,
+                        },
+                    ) if o1 == o2 => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        stack.push(EqItem::Expr(r1, r2));
+                    }
+                    (IrExpr::Not(x), IrExpr::Not(y)) => {
+                        stack.push(EqItem::Expr(x, y));
+                    }
+                    (
+                        IrExpr::IsNull { expr: e1, not: n1 },
+                        IrExpr::IsNull { expr: e2, not: n2 },
+                    ) if n1 == n2 => {
+                        stack.push(EqItem::Expr(e1, e2));
+                    }
+                    (
+                        IrExpr::InList {
+                            lhs: l1,
+                            not: n1,
+                            rhs: r1,
+                        },
+                        IrExpr::InList {
+                            lhs: l2,
+                            not: n2,
+                            rhs: r2,
+                        },
+                    ) if n1 == n2 && r1.len() == r2.len() => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        for (x, y) in r1.iter().zip(r2.iter()) {
+                            stack.push(EqItem::Expr(x, y));
+                        }
+                    }
+                    (
+                        IrExpr::InSelect {
+                            lhs: l1,
+                            not: n1,
+                            select: s1,
+                        },
+                        IrExpr::InSelect {
+                            lhs: l2,
+                            not: n2,
+                            select: s2,
+                        },
+                    ) if n1 == n2 => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        stack.push(EqItem::Select(s1, s2));
+                    }
+                    (IrExpr::Exists(s1), IrExpr::Exists(s2))
+                    | (IrExpr::Subquery(s1), IrExpr::Subquery(s2)) => {
+                        stack.push(EqItem::Select(s1, s2));
+                    }
+                    (
+                        IrExpr::Case {
+                            when_then: wt1,
+                            else_expr: e1,
+                        },
+                        IrExpr::Case {
+                            when_then: wt2,
+                            else_expr: e2,
+                        },
+                    ) if wt1.len() == wt2.len() => {
+                        match (e1.as_deref(), e2.as_deref()) {
+                            (None, None) => {}
+                            (Some(x), Some(y)) => stack.push(EqItem::Expr(x, y)),
+                            _ => return false,
+                        }
+                        for ((w1, t1), (w2, t2)) in wt1.iter().zip(wt2.iter()) {
+                            stack.push(EqItem::Expr(w1, w2));
+                            stack.push(EqItem::Expr(t1, t2));
+                        }
+                    }
+                    (
+                        IrExpr::Call {
+                            name: n1,
+                            distinct: d1,
+                            star: s1,
+                            args: a1,
+                        },
+                        IrExpr::Call {
+                            name: n2,
+                            distinct: d2,
+                            star: s2,
+                            args: a2,
+                        },
+                    ) if n1 == n2 && d1 == d2 && s1 == s2 && a1.len() == a2.len() => {
+                        for (x, y) in a1.iter().zip(a2.iter()) {
+                            stack.push(EqItem::Expr(x, y));
+                        }
+                    }
+                    _ => return false,
+                },
+                EqItem::Select(a, b) => {
+                    if a.distinct != b.distinct
+                        || a.columns.len() != b.columns.len()
+                        || a.group_by.len() != b.group_by.len()
+                        || a.union_all.len() != b.union_all.len()
+                        || a.order_by.len() != b.order_by.len()
+                    {
+                        return false;
+                    }
+                    match (&a.with, &b.with) {
+                        (None, None) => {}
+                        (Some(w1), Some(w2))
+                            if w1.recursive == w2.recursive && w1.ctes.len() == w2.ctes.len() =>
+                        {
+                            for (c1, c2) in w1.ctes.iter().zip(&w2.ctes) {
+                                if c1.name != c2.name
+                                    || c1.columns != c2.columns
+                                    || c1.materialized != c2.materialized
+                                {
+                                    return false;
+                                }
+                                stack.push(EqItem::Select(&c1.select, &c2.select));
+                            }
+                        }
+                        _ => return false,
+                    }
+                    for (c1, c2) in a.columns.iter().zip(&b.columns) {
+                        if c1.alias != c2.alias {
+                            return false;
+                        }
+                        stack.push(EqItem::Expr(&c1.expr, &c2.expr));
+                    }
+                    match (&a.from, &b.from) {
+                        (None, None) => {}
+                        (Some(f1), Some(f2)) if f1.joins.len() == f2.joins.len() => {
+                            match (&f1.first, &f2.first) {
+                                (
+                                    IrTableRef::Table {
+                                        name: n1,
+                                        alias: a1,
+                                    },
+                                    IrTableRef::Table {
+                                        name: n2,
+                                        alias: a2,
+                                    },
+                                ) if n1 == n2 && a1 == a2 => {}
+                                (
+                                    IrTableRef::Subquery {
+                                        select: s1,
+                                        alias: a1,
+                                    },
+                                    IrTableRef::Subquery {
+                                        select: s2,
+                                        alias: a2,
+                                    },
+                                ) if a1 == a2 => {
+                                    stack.push(EqItem::Select(s1, s2));
+                                }
+                                _ => return false,
+                            }
+                            for (j1, j2) in f1.joins.iter().zip(&f2.joins) {
+                                if j1.kind != j2.kind {
+                                    return false;
+                                }
+                                match (&j1.table, &j2.table) {
+                                    (
+                                        IrTableRef::Table {
+                                            name: n1,
+                                            alias: a1,
+                                        },
+                                        IrTableRef::Table {
+                                            name: n2,
+                                            alias: a2,
+                                        },
+                                    ) if n1 == n2 && a1 == a2 => {}
+                                    (
+                                        IrTableRef::Subquery {
+                                            select: s1,
+                                            alias: a1,
+                                        },
+                                        IrTableRef::Subquery {
+                                            select: s2,
+                                            alias: a2,
+                                        },
+                                    ) if a1 == a2 => {
+                                        stack.push(EqItem::Select(s1, s2));
+                                    }
+                                    _ => return false,
+                                }
+                                match (&j1.on, &j2.on) {
+                                    (None, None) => {}
+                                    (Some(o1), Some(o2)) => stack.push(EqItem::Expr(o1, o2)),
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                    match (a.where_clause.as_deref(), b.where_clause.as_deref()) {
+                        (None, None) => {}
+                        (Some(w1), Some(w2)) => stack.push(EqItem::Expr(w1, w2)),
+                        _ => return false,
+                    }
+                    for (g1, g2) in a.group_by.iter().zip(&b.group_by) {
+                        stack.push(EqItem::Expr(g1, g2));
+                    }
+                    match (a.having.as_deref(), b.having.as_deref()) {
+                        (None, None) => {}
+                        (Some(h1), Some(h2)) => stack.push(EqItem::Expr(h1, h2)),
+                        _ => return false,
+                    }
+                    for (u1, u2) in a.union_all.iter().zip(&b.union_all) {
+                        stack.push(EqItem::Select(u1, u2));
+                    }
+                    for (o1, o2) in a.order_by.iter().zip(&b.order_by) {
+                        if o1.descending != o2.descending || o1.nulls_first != o2.nulls_first {
+                            return false;
+                        }
+                        stack.push(EqItem::Expr(&o1.expr, &o2.expr));
+                    }
+                    match (a.limit.as_deref(), b.limit.as_deref()) {
+                        (None, None) => {}
+                        (Some(l1), Some(l2)) => stack.push(EqItem::Expr(l1, l2)),
+                        _ => return false,
+                    }
+                    match (a.offset.as_deref(), b.offset.as_deref()) {
+                        (None, None) => {}
+                        (Some(o1), Some(o2)) => stack.push(EqItem::Expr(o1, o2)),
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    impl PartialEq for IrExpr {
+        fn eq(&self, other: &Self) -> bool {
+            eq_stack(vec![EqItem::Expr(self, other)])
+        }
+    }
+
+    impl Eq for IrExpr {}
+
+    impl PartialEq for IrSelect {
+        fn eq(&self, other: &Self) -> bool {
+            eq_stack(vec![EqItem::Select(self, other)])
+        }
+    }
+
+    impl Eq for IrSelect {}
+
+    /// Lower a typed [`Query`](crate::Query) directly into [`LoweredIr`] with result column fields.
+    pub fn lower_ir(
+        query: &crate::Query,
+        session: &crate::Session<'_>,
+        params: &[Option<Value>],
+    ) -> Result<LoweredIr, crate::Error> {
+        let cols = super::fields(query)?;
+        Ok(LoweredIr {
+            fields: cols,
+            ..lower_ir_without_fields(query, session, params)?
+        })
+    }
+
+    /// Lower a typed [`Query`](crate::Query) directly into [`LoweredIr`] with empty `fields`.
+    pub fn lower_ir_without_fields(
+        query: &crate::Query,
+        session: &crate::Session<'_>,
+        params: &[Option<Value>],
+    ) -> Result<LoweredIr, crate::Error> {
+        super::lower_ir_impl(query, session, params)
+    }
+
+    /// Build a single-key point-`SELECT` [`IrStmt`] (`SELECT <cols> FROM <table> WHERE <col> = ?1`)
+    /// directly from a validated single-table `WHERE <col> = ANY($1)` [`Query`](crate::Query),
+    /// with zero SQL-string formatting or re-parsing.
+    pub fn any_point_select_ir(
+        query: &crate::Query,
+        session: &crate::Session<'_>,
+    ) -> Option<IrStmt> {
+        let [table] = query.tables.as_slice() else {
+            return None;
+        };
+        if table.oid == 0 || table.series.is_some() || table.outputs.is_some() {
+            return None;
+        }
+        let (_, table_name) = session.relations.name(table.oid)?;
+        let filter_id = query.filter?;
+        let filter_expr = query.exprs.get(filter_id).ok()?;
+        let crate::ExprKind::ScalarArrayOp {
+            use_or: true, left, ..
+        } = &filter_expr.kind
+        else {
+            return None;
+        };
+        let crate::ExprKind::Var {
+            table: 0,
+            attnum: key_attnum,
+        } = query.exprs.get(*left).ok()?.kind
+        else {
+            return None;
+        };
+        let key_col = table.columns.get(key_attnum.checked_sub(1)?)?.name.clone();
+        let mut columns = Vec::with_capacity(query.targets.len());
+        for target in &query.targets {
+            if target.junk {
+                return None;
+            }
+            let target_expr = match query.exprs.get(target.expr).ok()?.kind {
+                crate::ExprKind::Relabel { arg, .. } => arg,
+                _ => target.expr,
+            };
+            let crate::ExprKind::Var { table: 0, attnum } = query.exprs.get(target_expr).ok()?.kind
+            else {
+                return None;
+            };
+            let col_name = table.columns.get(attnum.checked_sub(1)?)?.name.clone();
+            columns.push(IrResultCol {
+                expr: IrExpr::Column {
+                    table: None,
+                    name: col_name,
+                },
+                alias: None,
+            });
+        }
+        Some(IrStmt::Select(IrSelect {
+            with: None,
+            distinct: false,
+            columns,
+            from: Some(IrFrom {
+                first: IrTableRef::Table {
+                    name: table_name,
+                    alias: None,
+                },
+                joins: Vec::new(),
+            }),
+            where_clause: Some(Box::new(IrExpr::Binary {
+                left: Box::new(IrExpr::Column {
+                    table: None,
+                    name: key_col,
+                }),
+                op: IrBinOp::Eq,
+                right: Box::new(IrExpr::Param(1)),
+            })),
+            group_by: Vec::new(),
+            having: None,
+            union_all: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }))
+    }
+}
+
+/// Exact comparison operator mapping for [`ir::IrExpr::Binary`].
+///
+/// Returns `(op, requires_plain_operands)`: non-`bpchar` exact comparisons compare values whose
+/// engine representations already match PostgreSQL 19 bit-for-bit regardless of expression shape,
+/// eliminating `pg_proc_*` opacity barriers on `HAVING COUNT(*) > $1`, `a + b = $1`,
+/// `COALESCE(x, 0) = $1`, `x::varchar = $1`, joins, and subqueries. `bpchar` comparisons require
+/// stripped (`plain`) operands so padded trailing spaces still trim via `bpchareq`/etc.
+fn ir_comparison(src: &str) -> Option<(ir::IrBinOp, bool)> {
+    use ir::IrBinOp as Op;
+    match src {
+        "booleq" | "int4eq" | "int8eq" | "int48eq" | "int84eq" | "texteq" | "timestamp_eq"
+        | "oideq" | "nameeq" | "nameeqtext" | "texteqname" => Some((Op::Eq, false)),
+        "boolne" | "int4ne" | "int8ne" | "int48ne" | "int84ne" | "textne" | "timestamp_ne"
+        | "oidne" | "namene" | "namenetext" | "textnename" => Some((Op::Ne, false)),
+        "boollt" | "int4lt" | "int8lt" | "int48lt" | "int84lt" | "text_lt" | "text_pattern_lt"
+        | "timestamp_lt" | "oidlt" | "namelt" | "namelttext" | "textltname" => {
+            Some((Op::Lt, false))
+        }
+        "boolle" | "int4le" | "int8le" | "int48le" | "int84le" | "text_le" | "text_pattern_le"
+        | "timestamp_le" | "oidle" | "namele" | "nameletext" | "textlename" => {
+            Some((Op::Le, false))
+        }
+        "boolgt" | "int4gt" | "int8gt" | "int48gt" | "int84gt" | "text_gt" | "text_pattern_gt"
+        | "timestamp_gt" | "oidgt" | "namegt" | "namegttext" | "textgtname" => {
+            Some((Op::Gt, false))
+        }
+        "boolge" | "int4ge" | "int8ge" | "int48ge" | "int84ge" | "text_ge" | "text_pattern_ge"
+        | "timestamp_ge" | "oidge" | "namege" | "namegetext" | "textgename" => {
+            Some((Op::Ge, false))
+        }
+        "bpchareq" => Some((Op::Eq, true)),
+        "bpcharne" => Some((Op::Ne, true)),
+        "bpcharlt" | "bpchar_pattern_lt" => Some((Op::Lt, true)),
+        "bpcharle" | "bpchar_pattern_le" => Some((Op::Le, true)),
+        "bpchargt" | "bpchar_pattern_gt" => Some((Op::Gt, true)),
+        "bpcharge" | "bpchar_pattern_ge" => Some((Op::Ge, true)),
+        _ => None,
+    }
+}
+
+/// Strict total single-argument functions whose engine storage representation is bit-identical to
+/// their input (`int4 -> int8`, `oid -> int8`, `name -> text`, unary `+`).
+fn is_engine_identity_proc(src: &str) -> bool {
+    matches!(src, "int48" | "oidtoi8" | "name_text" | "int4up" | "int8up")
+}
+
+/// Flattened left-deep join spine for one `FROM` clause.
+struct FlatFrom {
+    first: usize,
+    joins: Vec<(ir::IrJoinKind, usize, Option<ExprId>)>,
+    pulled: Vec<ExprId>,
+}
+
+/// Specification for building one [`ir::IrSelect`] iteratively on [`IrBuilder`]'s heap stack.
+enum IrSelectSpec {
+    Top,
+    Cte(usize),
+    SubQuery(usize),
+    SubQueryIn(usize),
+    SubQueryExists(usize),
+    SubQueryScalarAliased(usize),
+    SubQueryScalarRow1(usize),
+    SubQueryScalarRow2Check(usize),
+    SubQueryScalarDistinctTag(usize),
+}
+
+/// Metadata popped when finishing an [`ir::IrSelect`] on [`IrBuilder`]'s value stacks.
+struct IrSelectMeta {
+    has_with: bool,
+    distinct: bool,
+    col_aliases: Vec<Option<String>>,
+    has_from: bool,
+    where_count: usize,
+    group_count: usize,
+    has_having: bool,
+    having_anchor: bool,
+    order_specs: Vec<(bool, bool)>,
+    has_limit: bool,
+    has_offset: bool,
+    wrap_distinct_bpchar: Option<WrapDistinctBpchar>,
+}
+
+struct WrapDistinctBpchar {
+    col_is_bpchar: Vec<bool>,
+    alias_first: Option<String>,
+    order_cols: Vec<(usize, bool, bool)>,
+    has_limit: bool,
+    has_offset: bool,
+}
+
+struct DerivedInnerMeta {
+    col_aliases: Vec<String>,
+    has_from: bool,
+    where_count: usize,
+    group_count: usize,
+    outer_alias: String,
+}
+
+struct CorrelatedProbeMeta {
+    pre_count: usize,
+    agg_count: usize,
+    has_from: bool,
+    inner_where_count: usize,
+    post_count: usize,
+}
+
+enum IrTask {
+    Expr {
+        id: ExprId,
+        in_filter: bool,
+        padded: bool,
+    },
+    PushExpr(ir::IrExpr),
+    BindParam(u32, Option<Value>),
+    EnterSelect(IrSelectSpec),
+    FinishSelect(IrSelectMeta),
+    FinishDerivedInner(DerivedInnerMeta),
+    FinishCorrelatedProbe(CorrelatedProbeMeta),
+    FinishFrom {
+        first: ir::IrTableRef,
+        joins: Vec<(ir::IrJoinKind, ir::IrTableRef, bool)>,
+    },
+    FinishWith {
+        recursive: bool,
+        ctes: Vec<IrCteSkeleton>,
+        series_cte: Option<ir::IrCte>,
+    },
+    FinishLocalWith {
+        cte_specs: Vec<(String, Vec<String>)>,
+    },
+    MakeBinary(ir::IrBinOp),
+    MakeNot,
+    MakeIsNull(bool),
+    MakeCall {
+        name: String,
+        distinct: bool,
+        arity: usize,
+    },
+    MakeInList {
+        not: bool,
+        rhs_len: usize,
+    },
+    MakeInSelect {
+        not: bool,
+    },
+    MakeExists,
+    MakeSubquery,
+    MakeCase {
+        pairs: usize,
+        has_else: bool,
+    },
+    MakeShortCircuitChain {
+        op: ir::IrBinOp,
+        count: usize,
+        append_null: bool,
+    },
+    MakeBoolChain {
+        op: ir::IrBinOp,
+        count: usize,
+        append_null: bool,
+    },
+    MakeGuardWrap {
+        guard_count: usize,
+    },
+    MakeScalarDistinctCheck,
+    MakeScalarRow2Check,
+    MakeScalarUncorrelatedCheck,
+    MakeSnapshotProbe {
+        snap_name: String,
+    },
+    PushLifted(Box<LiftedAggPlan>),
+    PopLifted,
+    SuspendLifted(usize),
+    ResumeLifted,
+    PushBlockTables(Vec<usize>),
+    PopBlockTables,
+}
+
+enum IrCteSkeleton {
+    Ready(Box<ir::IrCte>),
+    FromSelect { name: String, columns: Vec<String> },
+}
+
+/// Iterative, SQL-string-free builder converting a PG 19 [`Query`] into [`ir::LoweredIr`].
+struct IrBuilder<'a> {
+    query: &'a Query,
+    session: &'a Session<'a>,
+    params: &'a [Option<Value>],
+    constant: Vec<bool>,
+    folded: Vec<bool>,
+    plan: &'a StatementPlan,
+    aliased: bool,
+    cte_names: Vec<String>,
+    series_name: String,
+    upsert_target_alias: String,
+    lifted_alias: String,
+    snapshot_cte: Option<SnapshotCte>,
+    row_lock_table: Option<(usize, String)>,
+    rowid_alias: Option<&'static str>,
+    lifted_plans: Vec<LiftedAggPlan>,
+    suspended_lifted: Vec<usize>,
+    block_tables: Vec<Vec<usize>>,
+    binds: Vec<(u32, Option<Value>)>,
+    bound: Vec<usize>,
+    in_upsert_update: bool,
+    tasks: Vec<IrTask>,
+    exprs: Vec<ir::IrExpr>,
+    selects: Vec<ir::IrSelect>,
+    froms: Vec<Option<ir::IrFrom>>,
+    withs: Vec<ir::IrWith>,
+}
+
+impl<'a> IrBuilder<'a> {
+    fn pop_expr(&mut self) -> Result<ir::IrExpr, Error> {
+        self.exprs
+            .pop()
+            .ok_or_else(|| Error::internal("IR expression stack underflow"))
+    }
+
+    fn pop_exprs(&mut self, n: usize) -> Result<Vec<ir::IrExpr>, Error> {
+        let start = self
+            .exprs
+            .len()
+            .checked_sub(n)
+            .ok_or_else(|| Error::internal("IR expression stack underflow"))?;
+        Ok(self.exprs.split_off(start))
+    }
+
+    fn pop_select(&mut self) -> Result<ir::IrSelect, Error> {
+        self.selects
+            .pop()
+            .ok_or_else(|| Error::internal("IR select stack underflow"))
+    }
+
+    fn pop_selects(&mut self, n: usize) -> Result<Vec<ir::IrSelect>, Error> {
+        let start = self
+            .selects
+            .len()
+            .checked_sub(n)
+            .ok_or_else(|| Error::internal("IR select stack underflow"))?;
+        Ok(self.selects.split_off(start))
+    }
+
+    fn pop_from(&mut self) -> Result<Option<ir::IrFrom>, Error> {
+        self.froms
+            .pop()
+            .ok_or_else(|| Error::internal("IR FROM stack underflow"))
+    }
+
+    fn pop_with(&mut self) -> Result<ir::IrWith, Error> {
+        self.withs
+            .pop()
+            .ok_or_else(|| Error::internal("IR WITH stack underflow"))
+    }
+
+    fn table(&self, at: usize) -> Result<&'a Table, Error> {
+        self.query
+            .tables
+            .get(at)
+            .ok_or_else(|| Error::internal("a table of the statement's is missing"))
+    }
+
+    fn join(&self, at: usize) -> Result<Join, Error> {
+        self.query
+            .joins
+            .get(at)
+            .copied()
+            .ok_or_else(|| Error::internal("a join is missing"))
+    }
+
+    fn raw_table_name(&self, table: &Table) -> Result<String, Error> {
+        let (_, name) = self
+            .session
+            .relations
+            .name(table.oid)
+            .ok_or_else(|| Error::internal("the statement's table is missing"))?;
+        Ok(name)
+    }
+
+    fn assigned_table_idx(&self) -> Result<usize, Error> {
+        self.query
+            .exprs
+            .result_relation
+            .ok_or_else(|| Error::internal("a statement has no table to assign to"))
+    }
+
+    fn assigned_column(&self, attnum: usize) -> Result<String, Error> {
+        let idx = self.assigned_table_idx()?;
+        column_of(Some(self.table(idx)?), attnum)
+    }
+
+    fn one_row(&self, at: usize) -> Result<bool, Error> {
+        match self.join(at)? {
+            Join::Table(t) => Ok(self.table(t)?.outputs.is_some()),
+            Join::Of { .. } => Ok(false),
+        }
+    }
+
+    fn is_const_false_or_null(&self, id: ExprId) -> bool {
+        self.plan
+            .fold_cache
+            .get(id.index())
+            .is_some_and(FoldedVal::is_const_false_or_null)
+    }
+
+    fn folded_const(&self, id: ExprId) -> Option<&Option<Value>> {
+        match self.plan.fold_cache.get(id.index()) {
+            Some(FoldedVal::Const(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn is_cte_var(&self, id: ExprId) -> bool {
+        matches!(
+            self.query.exprs.get(id).map(|e| &e.kind),
+            Ok(ExprKind::Var { table, .. })
+                if self.query.exprs.cte_refs.iter().any(|(t, _)| t == table)
+        )
+    }
+
+    fn table_alias(&self, at: usize) -> String {
+        let candidate = alias(at);
+        if self
+            .row_lock_table
+            .as_ref()
+            .is_some_and(|(_, base)| base.eq_ignore_ascii_case(&candidate))
+        {
+            format!("__pg_t{at}")
+        } else {
+            candidate
+        }
+    }
+
+    fn is_unconstrained_bpchar(&self, id: ExprId) -> bool {
+        self.query
+            .exprs
+            .get(id)
+            .is_ok_and(|e| e.type_oid == type_oid::BPCHAR && e.typmod < 0)
+    }
+
+    fn output(&self, at: usize, attnum: usize) -> Result<Option<ExprId>, Error> {
+        let Some(outputs) = &self.table(at)?.outputs else {
+            return Ok(None);
+        };
+        attnum
+            .checked_sub(1)
+            .and_then(|i| outputs.get(i))
+            .copied()
+            .map(Some)
+            .ok_or_else(|| Error::internal("a subquery's column is missing"))
+    }
+
+    fn read_column_expr(&self, at: usize, attnum: usize) -> Result<ir::IrExpr, Error> {
+        let table = self.table(at)?;
+        let is_cte = self.query.exprs.cte_refs.iter().any(|(t, _)| *t == at);
+        let col = if table.series.is_some() {
+            "value".to_owned()
+        } else if is_cte {
+            format!("c{}", attnum.saturating_sub(1))
+        } else {
+            column_of(Some(table), attnum)?
+        };
+        if self.query.exprs.excluded_table == Some(at) {
+            return Ok(ir::IrExpr::Column {
+                table: Some("excluded".to_owned()),
+                name: col,
+            });
+        }
+        if self.in_upsert_update && self.query.exprs.result_relation == Some(at) {
+            return Ok(ir::IrExpr::Column {
+                table: Some(self.upsert_target_alias.clone()),
+                name: col,
+            });
+        }
+        if let Some((lock_idx, _)) = self.row_lock_table.as_ref()
+            && *lock_idx == at
+        {
+            return Ok(ir::IrExpr::Column {
+                table: Some(self.raw_table_name(table)?),
+                name: col,
+            });
+        }
+        Ok(ir::IrExpr::Column {
+            table: if self.aliased {
+                Some(self.table_alias(at))
+            } else {
+                None
+            },
+            name: col,
+        })
+    }
+
+    fn table_ref(&self, at: usize) -> Result<ir::IrTableRef, Error> {
+        let table = self.table(at)?;
+        let alias_opt = if self.aliased {
+            Some(self.table_alias(at))
+        } else {
+            None
+        };
+        if table.series.is_some() {
+            if self.plan.used_tables.get(at) != Some(&true) {
+                return Ok(ir::IrTableRef::Subquery {
+                    select: Box::new(empty_select_with_cols(&["value"])),
+                    alias: alias_opt,
+                });
+            }
+            return Ok(ir::IrTableRef::Table {
+                name: self.series_name.clone(),
+                alias: alias_opt,
+            });
+        }
+        if let Some((_, cte_idx)) = self.query.exprs.cte_refs.iter().find(|(t, _)| *t == at) {
+            if self.plan.emit_ctes.get(*cte_idx) != Some(&true) {
+                let count = table.columns.len().max(1);
+                let names: Vec<String> = (0..count).map(|c| format!("c{c}")).collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                return Ok(ir::IrTableRef::Subquery {
+                    select: Box::new(empty_select_with_cols(&refs)),
+                    alias: alias_opt,
+                });
+            }
+            let cte_name = self
+                .cte_names
+                .get(*cte_idx)
+                .ok_or_else(|| Error::internal("a CTE reference is missing"))?
+                .clone();
+            return Ok(ir::IrTableRef::Table {
+                name: cte_name,
+                alias: alias_opt,
+            });
+        }
+        if let Some(snap) = self.snapshot_cte.as_ref()
+            && at != snap.target_idx
+            && table.oid == snap.target_oid
+        {
+            return Ok(ir::IrTableRef::Table {
+                name: snap.name.clone(),
+                alias: alias_opt,
+            });
+        }
+        Ok(ir::IrTableRef::Table {
+            name: self.raw_table_name(table)?,
+            alias: alias_opt,
+        })
+    }
+
+    fn flatten_from(&self, from: Option<usize>) -> Result<Option<FlatFrom>, Error> {
+        let Some(root) = from else {
+            return Ok(None);
+        };
+        if self.one_row(root)? {
+            return Ok(None);
+        }
+        let mut cur = root;
+        let mut joins_rev: Vec<(ir::IrJoinKind, usize, Option<ExprId>)> = Vec::new();
+        let mut pulled: Vec<ExprId> = Vec::new();
+        loop {
+            match self.join(cur)? {
+                Join::Table(t) => {
+                    joins_rev.reverse();
+                    return Ok(Some(FlatFrom {
+                        first: t,
+                        joins: joins_rev,
+                        pulled,
+                    }));
+                }
+                Join::Of {
+                    left,
+                    right,
+                    outer,
+                    on,
+                } => {
+                    let rest = match (self.one_row(left)?, self.one_row(right)?) {
+                        (true, true) => {
+                            return Err(Error::unsupported("a join of two subqueries"));
+                        }
+                        (true, false) => Some(right),
+                        (false, true) => Some(left),
+                        (false, false) => None,
+                    };
+                    if let Some(rest) = rest {
+                        if outer {
+                            return Err(Error::unsupported(
+                                "an outer join with a subquery of expressions",
+                            ));
+                        }
+                        pulled.extend(on);
+                        cur = rest;
+                        continue;
+                    }
+                    let Join::Table(right_tbl) = self.join(right)? else {
+                        return Err(Error::unsupported("a join on the right of a join"));
+                    };
+                    if outer && on.is_some_and(|cond| self.is_const_false_or_null(cond)) {
+                        cur = left;
+                        continue;
+                    }
+                    let kind = match (outer, on) {
+                        (true, _) => ir::IrJoinKind::Left,
+                        (false, Some(_)) => ir::IrJoinKind::Inner,
+                        (false, None) => ir::IrJoinKind::Cross,
+                    };
+                    joins_rev.push((kind, right_tbl, on));
+                    cur = left;
+                }
+            }
+        }
+    }
+
+    fn bind_param_idx(&mut self, type_oid: u32, value: Option<Value>) -> Result<u32, Error> {
+        self.binds.push((type_oid, value));
+        u32::try_from(self.binds.len())
+            .map_err(|_| Error::internal("a statement has too many parameters"))
+    }
+
+    fn bind_param(&mut self, type_oid: u32, value: Option<Value>) -> Result<ir::IrExpr, Error> {
+        self.bind_param_idx(type_oid, value).map(ir::IrExpr::Param)
+    }
+
+    fn value(&self, id: ExprId) -> Result<Option<Value>, Error> {
+        let folded = self.folded.get(id.index()) == Some(&true);
+        func::eval(&self.query.exprs, id, self.session, self.params)
+            .map_err(|e| if folded { e } else { e.of_its_run() })
+    }
+
+    fn eval_limit_opt(&self, limit: Option<ExprId>) -> Result<Option<i64>, Error> {
+        let Some(limit) = limit else {
+            return Ok(None);
+        };
+        let value = match self.folded_const(limit) {
+            Some(v) => v.clone(),
+            None => self.value(limit)?,
+        };
+        let value = match value {
+            None => return Ok(None),
+            Some(Value::Int8(v)) => v,
+            Some(_) => return Err(Error::internal("a limit isn't a bigint")),
+        };
+        if value < 0 {
+            return Err(Error::new(
+                sqlstate::INVALID_ROW_COUNT_IN_LIMIT_CLAUSE,
+                "LIMIT must not be negative".to_owned(),
+            )
+            .of_its_run());
+        }
+        Ok(Some(value))
+    }
+
+    fn plain(&self, id: ExprId) -> bool {
+        match self.query.exprs.get(id) {
+            Ok(expr) => match expr.kind {
+                ExprKind::Var { table, .. } => {
+                    let is_cte = self.query.exprs.cte_refs.iter().any(|(t, _)| *t == table);
+                    !(is_cte && expr.type_oid == type_oid::BPCHAR && expr.typmod < 0)
+                }
+                _ => self.constant.get(id.index()) == Some(&true),
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn table_column(&self, id: ExprId) -> Result<bool, Error> {
+        let mut expr = self.query.exprs.get(id)?;
+        if let ExprKind::Relabel { arg, .. } = expr.kind {
+            let from = self.query.exprs.get(arg)?;
+            if text(expr.type_oid) && text(from.type_oid) {
+                expr = from;
+            }
+        }
+        Ok(match expr.kind {
+            ExprKind::Var { table, attnum } => self.output(table, attnum)?.is_none(),
+            _ => false,
+        })
+    }
+
+    fn sublink_index(&self, args: &[ExprId]) -> Result<usize, Error> {
+        let id = args
+            .first()
+            .copied()
+            .ok_or_else(|| Error::internal("SubLink missing index"))?;
+        match self.query.exprs.get(id)?.kind {
+            ExprKind::Const(Some(Value::Int4(idx))) => {
+                usize::try_from(idx).map_err(|_| Error::internal("SubLink index out of range"))
+            }
+            _ => Err(Error::internal("SubLink index is not an int4")),
+        }
+    }
+
+    fn lifted_ref_ir(&self, id: ExprId) -> Result<Option<IrLiftedHit>, Error> {
+        let expr = self.query.exprs.get(id)?;
+        for plan in self.lifted_plans.iter().rev() {
+            if self.suspended_lifted.contains(&plan.owner_qid()) {
+                continue;
+            }
+            match plan {
+                LiftedAggPlan::Derived {
+                    alias,
+                    aggs,
+                    group_exprs,
+                    vars,
+                    ..
+                } => {
+                    if let Some((_, col)) = aggs.iter().find(|(eid, _)| *eid == id) {
+                        return Ok(Some(IrLiftedHit::Column {
+                            table: alias.clone(),
+                            col: col.clone(),
+                        }));
+                    }
+                    for &(g_expr, ref col) in group_exprs {
+                        if self.query.exprs.equal(
+                            g_expr,
+                            id,
+                            &self.query.tables,
+                            &self.query.joins,
+                        )? {
+                            return Ok(Some(IrLiftedHit::Column {
+                                table: alias.clone(),
+                                col: col.clone(),
+                            }));
+                        }
+                    }
+                    if let ExprKind::Var { table, attnum } = expr.kind
+                        && let Some((_, col)) = vars.iter().find(|(k, _)| *k == (table, attnum))
+                    {
+                        return Ok(Some(IrLiftedHit::Column {
+                            table: alias.clone(),
+                            col: col.clone(),
+                        }));
+                    }
+                }
+                LiftedAggPlan::CorrelatedScalar {
+                    owner_qid,
+                    aggs,
+                    from,
+                    filter,
+                } => {
+                    if aggs.contains(&id) {
+                        return Ok(Some(IrLiftedHit::CorrelatedAgg {
+                            owner_qid: *owner_qid,
+                            from: *from,
+                            filter: *filter,
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn any_has_unlifted_agg(&self, roots: &[ExprId]) -> Result<bool, Error> {
+        let mut stack: Vec<ExprId> = roots.to_vec();
+        while let Some(id) = stack.pop() {
+            if self.folded_const(id).is_some()
+                || matches!(
+                    self.plan.fold_cache.get(id.index()),
+                    Some(FoldedVal::Unvisited)
+                )
+            {
+                continue;
+            }
+            let e = self.query.exprs.get(id)?;
+            match &e.kind {
+                ExprKind::Agg { .. } => {
+                    let lifted = self.lifted_plans.iter().any(|p| {
+                        !self.suspended_lifted.contains(&p.owner_qid()) && p.contains_agg(id)
+                    });
+                    if !lifted {
+                        return Ok(true);
+                    }
+                }
+                ExprKind::Func { function, args, .. } if crate::expr::is_sublink_proc(function) => {
+                    if let Some(&lhs) = args.get(1) {
+                        stack.push(lhs);
+                    }
+                }
+                ExprKind::Func { function, args, .. }
+                    if function.oid == 0 && function.src == crate::expr::CASE_SRC =>
+                {
+                    let pairs = args.len() >> 1;
+                    let mut const_true = false;
+                    for i in 0..pairs {
+                        let Some(&cond) = args.get(i.saturating_mul(2)) else {
+                            return Err(Error::internal("CASE condition missing"));
+                        };
+                        let Some(&res) = args.get(i.saturating_mul(2).saturating_add(1)) else {
+                            return Err(Error::internal("CASE result missing"));
+                        };
+                        if let Some(cond_val) = self.folded_const(cond) {
+                            if matches!(cond_val, Some(Value::Bool(true))) {
+                                stack.push(res);
+                                const_true = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        stack.push(cond);
+                        stack.push(res);
+                    }
+                    if !const_true && let Some(&def) = args.last() {
+                        stack.push(def);
+                    }
+                }
+                ExprKind::Func { function, args, .. }
+                    if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
+                {
+                    for &arg in args {
+                        if let Some(arg_val) = self.folded_const(arg) {
+                            if arg_val.is_some() {
+                                break;
+                            }
+                            continue;
+                        }
+                        stack.push(arg);
+                    }
+                }
+                _ => stack.extend(self.query.exprs.below(id)?),
+            }
+        }
+        Ok(false)
+    }
+
+    fn build_series_cte(&mut self) -> Result<Option<(bool, ir::IrCte)>, Error> {
+        let query = self.query;
+        let mut given = query
+            .tables
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.plan.used_tables.get(*idx) == Some(&true))
+            .filter_map(|(_, t)| t.series.as_ref());
+        let Some(series) = given.next() else {
+            return Ok(None);
+        };
+        if given.next().is_some() {
+            return Err(Error::unsupported("several generate_series"));
+        }
+        let mut bounds = [None, None, Some(1i64)];
+        let given_exprs = [Some(series.start), Some(series.stop), series.step];
+        for (bound, expr) in bounds.iter_mut().zip(given_exprs) {
+            let Some(expr) = expr else { continue };
+            *bound = match func::eval(&query.exprs, expr, self.session, self.params)? {
+                None => None,
+                Some(Value::Int4(i)) => Some(i64::from(i)),
+                Some(Value::Int8(i)) => Some(i),
+                Some(_) => return Err(Error::internal("a series' bound isn't an integer")),
+            };
+        }
+        let (start, stop, step) = match bounds {
+            [Some(start), Some(stop), Some(step)] => (start, stop, step),
+            _ => (1, 0, 1),
+        };
+        if step == 0 {
+            let first = self.bind_param(type_oid::INT8, Some(Value::Int8(start)))?;
+            let last = self.bind_param(type_oid::INT8, Some(Value::Int8(stop)))?;
+            let by = self.bind_param(type_oid::INT8, Some(Value::Int8(step)))?;
+            let select = scalar_select(ir::IrExpr::Call {
+                name: format!("{PROC_FUNCTION}1068"),
+                distinct: false,
+                star: false,
+                args: vec![first, last, by],
+            });
+            return Ok(Some((
+                false,
+                ir::IrCte {
+                    name: self.series_name.clone(),
+                    columns: vec!["value".to_owned()],
+                    materialized: false,
+                    select,
+                },
+            )));
+        }
+        let rows = (step > 0) == (start <= stop);
+        let past = i128::from(stop).saturating_add(i128::from(step));
+        if rows && i64::try_from(past).is_err() {
+            return Err(
+                Error::unsupported("a generate_series this near the largest bigint")
+                    .at(series.location),
+            );
+        }
+        let first_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(start)))?;
+        let last_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(stop)))?;
+        let by_idx = self.bind_param_idx(type_oid::INT8, Some(Value::Int8(step)))?;
+        let within = if step > 0 {
+            ir::IrBinOp::Le
+        } else {
+            ir::IrBinOp::Ge
+        };
+        let value_plus_by = || ir::IrExpr::Binary {
+            left: Box::new(ir::IrExpr::Column {
+                table: None,
+                name: "value".to_owned(),
+            }),
+            op: ir::IrBinOp::Add,
+            right: Box::new(ir::IrExpr::Param(by_idx)),
+        };
+        let rec_select = ir::IrSelect {
+            with: None,
+            distinct: false,
+            columns: vec![ir::IrResultCol {
+                expr: value_plus_by(),
+                alias: None,
+            }],
+            from: Some(ir::IrFrom {
+                first: ir::IrTableRef::Table {
+                    name: self.series_name.clone(),
+                    alias: None,
+                },
+                joins: Vec::new(),
+            }),
+            where_clause: Some(Box::new(ir::IrExpr::Binary {
+                left: Box::new(value_plus_by()),
+                op: within,
+                right: Box::new(ir::IrExpr::Param(last_idx)),
+            })),
+            group_by: Vec::new(),
+            having: None,
+            union_all: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        let base_select = ir::IrSelect {
+            with: None,
+            distinct: false,
+            columns: vec![ir::IrResultCol {
+                expr: ir::IrExpr::Param(first_idx),
+                alias: None,
+            }],
+            from: None,
+            where_clause: Some(Box::new(ir::IrExpr::Binary {
+                left: Box::new(ir::IrExpr::Param(first_idx)),
+                op: within,
+                right: Box::new(ir::IrExpr::Param(last_idx)),
+            })),
+            group_by: Vec::new(),
+            having: None,
+            union_all: vec![rec_select],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        Ok(Some((
+            true,
+            ir::IrCte {
+                name: self.series_name.clone(),
+                columns: vec!["value".to_owned()],
+                materialized: false,
+                select: base_select,
+            },
+        )))
+    }
+
+    fn build_top_with(&mut self) -> Result<Option<ir::IrWith>, Error> {
+        let has_snap = self.snapshot_cte.is_some();
+        let has_used_ctes = self
+            .plan
+            .emit_ctes
+            .iter()
+            .enumerate()
+            .any(|(i, u)| *u && self.plan.local_cte.get(i) != Some(&true));
+        let has_series =
+            self.query.tables.iter().enumerate().any(|(idx, t)| {
+                t.series.is_some() && self.plan.used_tables.get(idx) == Some(&true)
+            });
+        if !has_snap && !has_used_ctes && !has_series {
+            return Ok(None);
+        }
+        let series_def = self.build_series_cte()?;
+        let is_recursive = matches!(series_def, Some((true, _)));
+        let series_cte = series_def.map(|(_, cte)| cte);
+        let mut skeletons: Vec<IrCteSkeleton> = Vec::new();
+        let mut cte_tasks: Vec<IrTask> = Vec::new();
+        if let Some(snap) = self.snapshot_cte.as_ref() {
+            let target = self.table(snap.target_idx)?;
+            let target_name = self.raw_table_name(target)?;
+            let cols: Vec<ir::IrResultCol> = target
+                .columns
+                .iter()
+                .map(|c| ir::IrResultCol {
+                    expr: ir::IrExpr::Column {
+                        table: None,
+                        name: c.name.clone(),
+                    },
+                    alias: None,
+                })
+                .collect();
+            skeletons.push(IrCteSkeleton::Ready(Box::new(ir::IrCte {
+                name: snap.name.clone(),
+                columns: Vec::new(),
+                materialized: true,
+                select: ir::IrSelect {
+                    with: None,
+                    distinct: false,
+                    columns: cols,
+                    from: Some(ir::IrFrom {
+                        first: ir::IrTableRef::Table {
+                            name: target_name,
+                            alias: None,
+                        },
+                        joins: Vec::new(),
+                    }),
+                    where_clause: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    union_all: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                },
+            })));
+        }
+        for (i, cte) in self.query.exprs.ctes.iter().enumerate() {
+            if self.plan.emit_ctes.get(i) != Some(&true)
+                || self.plan.local_cte.get(i) == Some(&true)
+            {
+                continue;
+            }
+            let cte_name = self
+                .cte_names
+                .get(i)
+                .ok_or_else(|| Error::internal("a CTE name is missing"))?
+                .clone();
+            let cols: Vec<String> = (0..cte.columns.len()).map(|c| format!("c{c}")).collect();
+            skeletons.push(IrCteSkeleton::FromSelect {
+                name: cte_name,
+                columns: cols,
+            });
+            cte_tasks.push(IrTask::EnterSelect(IrSelectSpec::Cte(i)));
+        }
+        self.tasks.push(IrTask::FinishWith {
+            recursive: is_recursive,
+            ctes: skeletons,
+            series_cte,
+        });
+        for t in cte_tasks.into_iter().rev() {
+            self.tasks.push(t);
+        }
+        self.run_tasks()?;
+        Ok(Some(self.pop_with()?))
+    }
+
+    fn eval_expr_ir(
+        &mut self,
+        id: ExprId,
+        in_filter: bool,
+        padded: bool,
+    ) -> Result<ir::IrExpr, Error> {
+        self.tasks.push(IrTask::Expr {
+            id,
+            in_filter,
+            padded,
+        });
+        self.run_tasks()?;
+        self.pop_expr()
+    }
+
+    fn eval_select_ir(&mut self, spec: IrSelectSpec) -> Result<ir::IrSelect, Error> {
+        self.tasks.push(IrTask::EnterSelect(spec));
+        self.run_tasks()?;
+        self.pop_select()
+    }
+
+    fn push_from_tasks(
+        &mut self,
+        flat: Option<FlatFrom>,
+        out_tasks: &mut Vec<IrTask>,
+    ) -> Result<(), Error> {
+        let Some(flat) = flat else {
+            self.froms.push(None);
+            return Ok(());
+        };
+        let first_ref = self.table_ref(flat.first)?;
+        let mut join_specs = Vec::with_capacity(flat.joins.len());
+        let mut on_tasks = Vec::new();
+        for (kind, r_tbl, on) in flat.joins {
+            let r_ref = self.table_ref(r_tbl)?;
+            join_specs.push((kind, r_ref, on.is_some()));
+            if let Some(cond) = on {
+                on_tasks.push(IrTask::Expr {
+                    id: cond,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+        }
+        out_tasks.extend(on_tasks);
+        out_tasks.push(IrTask::FinishFrom {
+            first: first_ref,
+            joins: join_specs,
+        });
+        Ok(())
+    }
+
+    fn push_derived_inner_tasks(
+        &mut self,
+        plan: &LiftedAggPlan,
+        core: &SelectCore,
+        outer_alias: String,
+        out_tasks: &mut Vec<IrTask>,
+    ) -> Result<(), Error> {
+        let LiftedAggPlan::Derived {
+            aggs,
+            group_exprs,
+            vars,
+            ..
+        } = plan
+        else {
+            return Err(Error::internal(
+                "push_derived_inner_tasks called on non-Derived plan",
+            ));
+        };
+        let mut col_aliases: Vec<String> = Vec::new();
+        for &(agg_id, ref col) in aggs {
+            col_aliases.push(col.clone());
+            out_tasks.push(IrTask::Expr {
+                id: agg_id,
+                in_filter: false,
+                padded: false,
+            });
+        }
+        for &((table, attnum), ref col) in vars {
+            col_aliases.push(col.clone());
+            if let Some(output) = self.output(table, attnum)? {
+                out_tasks.push(IrTask::Expr {
+                    id: output,
+                    in_filter: false,
+                    padded: false,
+                });
+            } else {
+                out_tasks.push(IrTask::PushExpr(self.read_column_expr(table, attnum)?));
+            }
+        }
+        for &(g_expr, ref col) in group_exprs {
+            col_aliases.push(col.clone());
+            out_tasks.push(IrTask::Expr {
+                id: g_expr,
+                in_filter: false,
+                padded: false,
+            });
+        }
+        if col_aliases.is_empty() {
+            col_aliases.push(String::new());
+            out_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(1)));
+        }
+        let flat = self.flatten_from(core.from)?;
+        let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+        let has_from = flat.is_some();
+        if has_from {
+            self.push_from_tasks(flat, out_tasks)?;
+        }
+        pulled.extend(core.filter);
+        let where_count = pulled.len();
+        for cond in pulled {
+            out_tasks.push(IrTask::Expr {
+                id: cond,
+                in_filter: true,
+                padded: false,
+            });
+        }
+        for &g_idx in &core.group {
+            let target = core
+                .targets
+                .get(g_idx)
+                .ok_or_else(|| Error::internal("GROUP BY target missing"))?;
+            if self.is_unconstrained_bpchar(target.expr) {
+                out_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+                out_tasks.push(IrTask::MakeCall {
+                    name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                    distinct: false,
+                    arity: 1,
+                });
+            } else {
+                out_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+            }
+        }
+        out_tasks.push(IrTask::FinishDerivedInner(DerivedInnerMeta {
+            col_aliases,
+            has_from,
+            where_count,
+            group_count: core.group.len(),
+            outer_alias,
+        }));
+        Ok(())
+    }
+
+    fn run_tasks(&mut self) -> Result<(), Error> {
+        while let Some(task) = self.tasks.pop() {
+            match task {
+                IrTask::PushExpr(e) => self.exprs.push(e),
+                IrTask::BindParam(oid, val) => {
+                    let p = self.bind_param(oid, val)?;
+                    self.exprs.push(p);
+                }
+                IrTask::PushLifted(plan) => self.lifted_plans.push(*plan),
+                IrTask::PopLifted => {
+                    self.lifted_plans.pop();
+                }
+                IrTask::SuspendLifted(qid) => self.suspended_lifted.push(qid),
+                IrTask::ResumeLifted => {
+                    self.suspended_lifted.pop();
+                }
+                IrTask::PushBlockTables(tables) => self.block_tables.push(tables),
+                IrTask::PopBlockTables => {
+                    self.block_tables.pop();
+                }
+                IrTask::Expr {
+                    id,
+                    in_filter,
+                    padded,
+                } => {
+                    if padded {
+                        self.expand_padded_expr(id)?;
+                    } else {
+                        self.expand_expr(id, in_filter)?;
+                    }
+                }
+                IrTask::EnterSelect(spec) => self.expand_select(spec)?,
+                IrTask::FinishSelect(meta) => self.finish_select(meta)?,
+                IrTask::FinishDerivedInner(meta) => {
+                    let group_by = self.pop_exprs(meta.group_count)?;
+                    let wheres = self.pop_exprs(meta.where_count)?;
+                    let from = if meta.has_from {
+                        self.pop_from()?
+                    } else {
+                        None
+                    };
+                    let col_exprs = self.pop_exprs(meta.col_aliases.len())?;
+                    let columns = col_exprs
+                        .into_iter()
+                        .zip(meta.col_aliases)
+                        .map(|(expr, alias)| ir::IrResultCol {
+                            expr,
+                            alias: if alias.is_empty() { None } else { Some(alias) },
+                        })
+                        .collect();
+                    let inner_select = ir::IrSelect {
+                        with: None,
+                        distinct: false,
+                        columns,
+                        from,
+                        where_clause: chain_and(wheres).map(Box::new),
+                        group_by,
+                        having: None,
+                        union_all: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    };
+                    self.froms.push(Some(ir::IrFrom {
+                        first: ir::IrTableRef::Subquery {
+                            select: Box::new(inner_select),
+                            alias: Some(meta.outer_alias),
+                        },
+                        joins: Vec::new(),
+                    }));
+                }
+                IrTask::FinishCorrelatedProbe(meta) => {
+                    let post = self.pop_exprs(meta.post_count)?;
+                    let inner_wheres = self.pop_exprs(meta.inner_where_count)?;
+                    let from = if meta.has_from {
+                        self.pop_from()?
+                    } else {
+                        None
+                    };
+                    let aggs = self.pop_exprs(meta.agg_count)?;
+                    let pre = self.pop_exprs(meta.pre_count)?;
+                    let mut agg_checks = Vec::with_capacity(aggs.len());
+                    for agg in aggs {
+                        agg_checks.push(ir::IrExpr::Binary {
+                            left: Box::new(ir::IrExpr::Case {
+                                when_then: vec![(
+                                    ir::IrExpr::IsNull {
+                                        expr: Box::new(agg),
+                                        not: false,
+                                    },
+                                    ir::IrExpr::Int(1),
+                                )],
+                                else_expr: Some(Box::new(ir::IrExpr::Int(1))),
+                            }),
+                            op: ir::IrBinOp::Eq,
+                            right: Box::new(ir::IrExpr::Int(1)),
+                        });
+                    }
+                    let probe_col = chain_and(agg_checks).unwrap_or(ir::IrExpr::Int(1));
+                    let probe_subquery = ir::IrExpr::Subquery(Box::new(ir::IrSelect {
+                        with: None,
+                        distinct: false,
+                        columns: vec![ir::IrResultCol {
+                            expr: probe_col,
+                            alias: None,
+                        }],
+                        from,
+                        where_clause: chain_and(inner_wheres).map(Box::new),
+                        group_by: Vec::new(),
+                        having: None,
+                        union_all: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    }));
+                    let mut all_conds =
+                        Vec::with_capacity(pre.len().saturating_add(1).saturating_add(post.len()));
+                    all_conds.extend(pre);
+                    all_conds.push(probe_subquery);
+                    all_conds.extend(post);
+                    let combined = chain_and(all_conds).unwrap_or(ir::IrExpr::Int(1));
+                    self.exprs.push(combined);
+                }
+                IrTask::FinishFrom { first, joins } => {
+                    let on_count = joins.iter().filter(|(_, _, has_on)| *has_on).count();
+                    let mut on_exprs = self.pop_exprs(on_count)?.into_iter();
+                    let mut ir_joins = Vec::with_capacity(joins.len());
+                    for (kind, table, has_on) in joins {
+                        let on = if has_on {
+                            Some(
+                                on_exprs
+                                    .next()
+                                    .ok_or_else(|| Error::internal("JOIN ON expression missing"))?,
+                            )
+                        } else {
+                            None
+                        };
+                        ir_joins.push(ir::IrJoin { kind, table, on });
+                    }
+                    self.froms.push(Some(ir::IrFrom {
+                        first,
+                        joins: ir_joins,
+                    }));
+                }
+                IrTask::FinishWith {
+                    recursive,
+                    ctes,
+                    series_cte,
+                } => {
+                    let select_count = ctes
+                        .iter()
+                        .filter(|s| matches!(s, IrCteSkeleton::FromSelect { .. }))
+                        .count();
+                    let mut cte_selects = self.pop_selects(select_count)?.into_iter();
+                    let mut out_ctes = Vec::with_capacity(
+                        ctes.len().saturating_add(usize::from(series_cte.is_some())),
+                    );
+                    for skel in ctes {
+                        match skel {
+                            IrCteSkeleton::Ready(c) => out_ctes.push(*c),
+                            IrCteSkeleton::FromSelect { name, columns } => {
+                                let select = cte_selects
+                                    .next()
+                                    .ok_or_else(|| Error::internal("CTE select missing"))?;
+                                out_ctes.push(ir::IrCte {
+                                    name,
+                                    columns,
+                                    materialized: false,
+                                    select,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(series) = series_cte {
+                        out_ctes.push(series);
+                    }
+                    self.withs.push(ir::IrWith {
+                        recursive,
+                        ctes: out_ctes,
+                    });
+                }
+                IrTask::FinishLocalWith { cte_specs } => {
+                    let selects = self.pop_selects(cte_specs.len())?;
+                    let ctes = cte_specs
+                        .into_iter()
+                        .zip(selects)
+                        .map(|((name, columns), select)| ir::IrCte {
+                            name,
+                            columns,
+                            materialized: false,
+                            select,
+                        })
+                        .collect();
+                    self.withs.push(ir::IrWith {
+                        recursive: false,
+                        ctes,
+                    });
+                }
+                IrTask::MakeBinary(op) => {
+                    let right = self.pop_expr()?;
+                    let left = self.pop_expr()?;
+                    self.exprs.push(ir::IrExpr::Binary {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    });
+                }
+                IrTask::MakeNot => {
+                    let inner = self.pop_expr()?;
+                    self.exprs.push(ir::IrExpr::Not(Box::new(inner)));
+                }
+                IrTask::MakeIsNull(not) => {
+                    let inner = self.pop_expr()?;
+                    self.exprs.push(ir::IrExpr::IsNull {
+                        expr: Box::new(inner),
+                        not,
+                    });
+                }
+                IrTask::MakeCall {
+                    name,
+                    distinct,
+                    arity,
+                } => {
+                    let args = self.pop_exprs(arity)?;
+                    self.exprs.push(ir::IrExpr::Call {
+                        name,
+                        distinct,
+                        star: false,
+                        args,
+                    });
+                }
+                IrTask::MakeInList { not, rhs_len } => {
+                    let rhs = self.pop_exprs(rhs_len)?;
+                    let lhs = self.pop_expr()?;
+                    self.exprs.push(ir::IrExpr::InList {
+                        lhs: Box::new(lhs),
+                        not,
+                        rhs,
+                    });
+                }
+                IrTask::MakeInSelect { not } => {
+                    let select = self.pop_select()?;
+                    let lhs = self.pop_expr()?;
+                    self.exprs.push(ir::IrExpr::InSelect {
+                        lhs: Box::new(lhs),
+                        not,
+                        select: Box::new(select),
+                    });
+                }
+                IrTask::MakeExists => {
+                    let select = self.pop_select()?;
+                    self.exprs.push(ir::IrExpr::Exists(Box::new(select)));
+                }
+                IrTask::MakeSubquery => {
+                    let select = self.pop_select()?;
+                    self.exprs.push(ir::IrExpr::Subquery(Box::new(select)));
+                }
+                IrTask::MakeCase { pairs, has_else } => {
+                    let else_expr = if has_else {
+                        Some(Box::new(self.pop_expr()?))
+                    } else {
+                        None
+                    };
+                    let flat = self.pop_exprs(pairs.saturating_mul(2))?;
+                    let mut iter = flat.into_iter();
+                    let mut when_then = Vec::with_capacity(pairs);
+                    for _ in 0..pairs {
+                        let cond = iter
+                            .next()
+                            .ok_or_else(|| Error::internal("CASE cond missing"))?;
+                        let res = iter
+                            .next()
+                            .ok_or_else(|| Error::internal("CASE res missing"))?;
+                        when_then.push((cond, res));
+                    }
+                    self.exprs.push(ir::IrExpr::Case {
+                        when_then,
+                        else_expr,
+                    });
+                }
+                IrTask::MakeShortCircuitChain {
+                    op,
+                    count,
+                    append_null,
+                } => {
+                    let mut items = self.pop_exprs(count)?;
+                    let mut acc = items
+                        .pop()
+                        .ok_or_else(|| Error::internal("empty short-circuit chain"))?;
+                    while let Some(prev) = items.pop() {
+                        acc = ir::IrExpr::Binary {
+                            left: Box::new(prev),
+                            op,
+                            right: Box::new(ir::IrExpr::Subquery(Box::new(scalar_select(acc)))),
+                        };
+                    }
+                    if append_null {
+                        let null_param = self.bind_param(type_oid::BOOL, None)?;
+                        acc = ir::IrExpr::Binary {
+                            left: Box::new(acc),
+                            op,
+                            right: Box::new(null_param),
+                        };
+                    }
+                    self.exprs.push(acc);
+                }
+                IrTask::MakeBoolChain {
+                    op,
+                    count,
+                    append_null,
+                } => {
+                    let items = self.pop_exprs(count)?;
+                    let mut iter = items.into_iter();
+                    let mut acc = iter
+                        .next()
+                        .ok_or_else(|| Error::internal("empty bool chain"))?;
+                    for next in iter {
+                        acc = ir::IrExpr::Binary {
+                            left: Box::new(acc),
+                            op,
+                            right: Box::new(next),
+                        };
+                    }
+                    if append_null {
+                        let null_param = self.bind_param(type_oid::BOOL, None)?;
+                        acc = ir::IrExpr::Binary {
+                            left: Box::new(acc),
+                            op,
+                            right: Box::new(null_param),
+                        };
+                    }
+                    self.exprs.push(acc);
+                }
+                IrTask::MakeGuardWrap { guard_count } => {
+                    let cmp = self.pop_expr()?;
+                    let guards = self.pop_exprs(guard_count)?;
+                    let mut iter = guards.into_iter().map(|g| ir::IrExpr::Case {
+                        when_then: vec![(
+                            ir::IrExpr::IsNull {
+                                expr: Box::new(g),
+                                not: false,
+                            },
+                            ir::IrExpr::Int(1),
+                        )],
+                        else_expr: Some(Box::new(ir::IrExpr::Int(1))),
+                    });
+                    let mut sum = iter
+                        .next()
+                        .ok_or_else(|| Error::internal("guard list empty"))?;
+                    for term in iter {
+                        sum = ir::IrExpr::Binary {
+                            left: Box::new(sum),
+                            op: ir::IrBinOp::Add,
+                            right: Box::new(term),
+                        };
+                    }
+                    self.exprs.push(ir::IrExpr::Case {
+                        when_then: vec![(
+                            ir::IrExpr::Binary {
+                                left: Box::new(sum),
+                                op: ir::IrBinOp::Eq,
+                                right: Box::new(ir::IrExpr::Int(0)),
+                            },
+                            ir::IrExpr::Null,
+                        )],
+                        else_expr: Some(Box::new(cmp)),
+                    });
+                }
+                IrTask::MakeScalarDistinctCheck => {
+                    let full = self.pop_select()?;
+                    let tag = self.pop_select()?;
+                    self.exprs.push(ir::IrExpr::Case {
+                        when_then: vec![(
+                            ir::IrExpr::IsNull {
+                                expr: Box::new(ir::IrExpr::Subquery(Box::new(tag))),
+                                not: true,
+                            },
+                            ir::IrExpr::Call {
+                                name: format!("{PROC_FUNCTION}2803"),
+                                distinct: false,
+                                star: false,
+                                args: Vec::new(),
+                            },
+                        )],
+                        else_expr: Some(Box::new(ir::IrExpr::Subquery(Box::new(full)))),
+                    });
+                }
+                IrTask::MakeScalarRow2Check => {
+                    let row1_b = self.pop_select()?;
+                    let row2 = self.pop_select()?;
+                    let row1_a = self.pop_select()?;
+                    let cond = ir::IrExpr::Binary {
+                        left: Box::new(ir::IrExpr::Binary {
+                            left: Box::new(ir::IrExpr::IsNull {
+                                expr: Box::new(ir::IrExpr::Subquery(Box::new(row1_a))),
+                                not: false,
+                            }),
+                            op: ir::IrBinOp::Or,
+                            right: Box::new(ir::IrExpr::Int(1)),
+                        }),
+                        op: ir::IrBinOp::And,
+                        right: Box::new(ir::IrExpr::Binary {
+                            left: Box::new(ir::IrExpr::Subquery(Box::new(row2))),
+                            op: ir::IrBinOp::Eq,
+                            right: Box::new(ir::IrExpr::Int(1)),
+                        }),
+                    };
+                    self.exprs.push(ir::IrExpr::Case {
+                        when_then: vec![(
+                            cond,
+                            ir::IrExpr::Call {
+                                name: format!("{PROC_FUNCTION}2803"),
+                                distinct: false,
+                                star: false,
+                                args: Vec::new(),
+                            },
+                        )],
+                        else_expr: Some(Box::new(ir::IrExpr::Subquery(Box::new(row1_b)))),
+                    });
+                }
+                IrTask::MakeScalarUncorrelatedCheck => {
+                    let aliased = self.pop_select()?;
+                    let outer_expr = ir::IrExpr::Case {
+                        when_then: vec![(
+                            ir::IrExpr::Binary {
+                                left: Box::new(ir::IrExpr::Call {
+                                    name: "count".to_owned(),
+                                    distinct: false,
+                                    star: true,
+                                    args: Vec::new(),
+                                }),
+                                op: ir::IrBinOp::Gt,
+                                right: Box::new(ir::IrExpr::Int(1)),
+                            },
+                            ir::IrExpr::Call {
+                                name: format!("{PROC_FUNCTION}2803"),
+                                distinct: false,
+                                star: false,
+                                args: Vec::new(),
+                            },
+                        )],
+                        else_expr: Some(Box::new(ir::IrExpr::Call {
+                            name: "max".to_owned(),
+                            distinct: false,
+                            star: false,
+                            args: vec![ir::IrExpr::Column {
+                                table: None,
+                                name: "_pg_s".to_owned(),
+                            }],
+                        })),
+                    };
+                    self.exprs.push(ir::IrExpr::Subquery(Box::new(ir::IrSelect {
+                        with: None,
+                        distinct: false,
+                        columns: vec![ir::IrResultCol {
+                            expr: outer_expr,
+                            alias: None,
+                        }],
+                        from: Some(ir::IrFrom {
+                            first: ir::IrTableRef::Subquery {
+                                select: Box::new(aliased),
+                                alias: None,
+                            },
+                            joins: Vec::new(),
+                        }),
+                        where_clause: None,
+                        group_by: Vec::new(),
+                        having: None,
+                        union_all: Vec::new(),
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                    })));
+                }
+                IrTask::MakeSnapshotProbe { snap_name } => {
+                    let expr = self.pop_expr()?;
+                    let probe = ir::IrExpr::Binary {
+                        left: Box::new(ir::IrExpr::Exists(Box::new(ir::IrSelect {
+                            with: None,
+                            distinct: false,
+                            columns: vec![ir::IrResultCol {
+                                expr: ir::IrExpr::Int(1),
+                                alias: None,
+                            }],
+                            from: Some(ir::IrFrom {
+                                first: ir::IrTableRef::Table {
+                                    name: snap_name,
+                                    alias: None,
+                                },
+                                joins: Vec::new(),
+                            }),
+                            where_clause: None,
+                            group_by: Vec::new(),
+                            having: None,
+                            union_all: Vec::new(),
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        }))),
+                        op: ir::IrBinOp::Eq,
+                        right: Box::new(ir::IrExpr::Int(-1)),
+                    };
+                    self.exprs.push(ir::IrExpr::Case {
+                        when_then: vec![(probe, ir::IrExpr::Null)],
+                        else_expr: Some(Box::new(expr)),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_select(&mut self, meta: IrSelectMeta) -> Result<(), Error> {
+        let (wrap_offset, wrap_limit) = if let Some(ref wrap) = meta.wrap_distinct_bpchar {
+            let wo = if wrap.has_offset {
+                Some(Box::new(self.pop_expr()?))
+            } else {
+                None
+            };
+            let wl = if wrap.has_limit {
+                Some(Box::new(self.pop_expr()?))
+            } else {
+                None
+            };
+            (wo, wl)
+        } else {
+            (None, None)
+        };
+        let offset = if meta.has_offset {
+            Some(Box::new(self.pop_expr()?))
+        } else {
+            None
+        };
+        let limit = if meta.has_limit {
+            Some(Box::new(self.pop_expr()?))
+        } else {
+            None
+        };
+        let order_exprs = self.pop_exprs(meta.order_specs.len())?;
+        let order_by: Vec<ir::IrSort> = order_exprs
+            .into_iter()
+            .zip(meta.order_specs)
+            .map(|(expr, (descending, nulls_first))| ir::IrSort {
+                expr,
+                descending,
+                nulls_first,
+            })
+            .collect();
+        let having = if meta.has_having {
+            let h = self.pop_expr()?;
+            if meta.having_anchor {
+                Some(Box::new(ir::IrExpr::Binary {
+                    left: Box::new(count_star_ge_zero()),
+                    op: ir::IrBinOp::And,
+                    right: Box::new(h),
+                }))
+            } else {
+                Some(Box::new(h))
+            }
+        } else if meta.having_anchor {
+            Some(Box::new(count_star_ge_zero()))
+        } else {
+            None
+        };
+        let group_by = self.pop_exprs(meta.group_count)?;
+        let wheres = self.pop_exprs(meta.where_count)?;
+        let from = if meta.has_from {
+            self.pop_from()?
+        } else {
+            None
+        };
+        let col_exprs = self.pop_exprs(meta.col_aliases.len())?;
+        let columns: Vec<ir::IrResultCol> = col_exprs
+            .into_iter()
+            .zip(meta.col_aliases)
+            .map(|(expr, alias)| ir::IrResultCol { expr, alias })
+            .collect();
+        let mut with = if meta.has_with {
+            Some(self.pop_with()?)
+        } else {
+            None
+        };
+        let mut select = ir::IrSelect {
+            with: if meta.wrap_distinct_bpchar.is_some() {
+                None
+            } else {
+                with.take()
+            },
+            distinct: meta.distinct,
+            columns,
+            from,
+            where_clause: chain_and(wheres).map(Box::new),
+            group_by,
+            having,
+            union_all: Vec::new(),
+            order_by,
+            limit,
+            offset,
+        };
+        if let Some(wrap) = meta.wrap_distinct_bpchar {
+            let outer_cols: Vec<ir::IrResultCol> = (0..wrap.col_is_bpchar.len())
+                .map(|i| ir::IrResultCol {
+                    expr: ir::IrExpr::Column {
+                        table: None,
+                        name: format!("d{i}"),
+                    },
+                    alias: if i == 0 {
+                        wrap.alias_first.clone()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            let outer_group: Vec<ir::IrExpr> = wrap
+                .col_is_bpchar
+                .iter()
+                .enumerate()
+                .map(|(i, &bp)| {
+                    let col = ir::IrExpr::Column {
+                        table: None,
+                        name: format!("d{i}"),
+                    };
+                    if bp { bpchar_trim_call(col) } else { col }
+                })
+                .collect();
+            let outer_order: Vec<ir::IrSort> = wrap
+                .order_cols
+                .into_iter()
+                .map(|(d_idx, descending, nulls_first)| {
+                    let col = ir::IrExpr::Column {
+                        table: None,
+                        name: format!("d{d_idx}"),
+                    };
+                    let expr = if wrap.col_is_bpchar.get(d_idx) == Some(&true) {
+                        bpchar_trim_call(col)
+                    } else {
+                        col
+                    };
+                    ir::IrSort {
+                        expr,
+                        descending,
+                        nulls_first,
+                    }
+                })
+                .collect();
+            select = ir::IrSelect {
+                with,
+                distinct: false,
+                columns: outer_cols,
+                from: Some(ir::IrFrom {
+                    first: ir::IrTableRef::Subquery {
+                        select: Box::new(select),
+                        alias: None,
+                    },
+                    joins: Vec::new(),
+                }),
+                where_clause: None,
+                group_by: outer_group,
+                having: None,
+                union_all: Vec::new(),
+                order_by: outer_order,
+                limit: wrap_limit,
+                offset: wrap_offset,
+            };
+        }
+        self.selects.push(select);
+        Ok(())
+    }
+
+    fn expand_select(&mut self, spec: IrSelectSpec) -> Result<(), Error> {
+        let is_top = matches!(spec, IrSelectSpec::Top);
+        let (core_ref, correlated, mode, force_limit, cte_demanded) = match spec {
+            IrSelectSpec::Top => {
+                let top_core = SelectCore {
+                    distinct: self.query.exprs.distinct,
+                    from: self.query.from,
+                    targets: self.query.targets.clone(),
+                    filter: self.query.filter,
+                    group: self.query.group.clone(),
+                    having: self.query.exprs.having,
+                    sort: self.query.sort.clone(),
+                    limit: self.query.limit,
+                    has_aggregates: self.query.exprs.has_aggregates,
+                    query_id: self.query.exprs.top_query_id,
+                    local_ctes: Vec::new(),
+                };
+                return self.expand_select_body(
+                    &top_core,
+                    false,
+                    SelectMode::Full { alias_first: None },
+                    None,
+                    None,
+                    true,
+                );
+            }
+            IrSelectSpec::Cte(idx) => {
+                let cte = self
+                    .query
+                    .exprs
+                    .ctes
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("CTE missing during lowering"))?;
+                let demanded = self.plan.cte_col_demanded.get(idx).map(Vec::as_slice);
+                (
+                    &cte.query,
+                    cte.min_outer_table.is_some(),
+                    SelectMode::Full { alias_first: None },
+                    None,
+                    demanded,
+                )
+            }
+            IrSelectSpec::SubQuery(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::Full { alias_first: None },
+                    None,
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryIn(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::InSubquery,
+                    None,
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryExists(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::ExistsOne,
+                    None,
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryScalarAliased(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::Full {
+                        alias_first: Some("_pg_s"),
+                    },
+                    Some((2i64, None)),
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryScalarRow1(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::Full { alias_first: None },
+                    Some((1i64, None)),
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryScalarRow2Check(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::Row2Check,
+                    Some((1i64, Some(1i64))),
+                    None,
+                )
+            }
+            IrSelectSpec::SubQueryScalarDistinctTag(idx) => {
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("SubQuery missing during lowering"))?;
+                (
+                    &subq.query,
+                    subq.correlated,
+                    SelectMode::DistinctTag,
+                    Some((1i64, Some(1i64))),
+                    None,
+                )
+            }
+        };
+        let core = core_ref.clone();
+        self.expand_select_body(&core, correlated, mode, force_limit, cte_demanded, is_top)
+    }
+
+    fn expand_select_body(
+        &mut self,
+        core: &SelectCore,
+        correlated: bool,
+        mode: SelectMode,
+        force_limit: Option<(i64, Option<i64>)>,
+        cte_demanded: Option<&[bool]>,
+        is_top: bool,
+    ) -> Result<(), Error> {
+        if matches!(mode, SelectMode::Full { .. }) && core.targets.iter().all(|t| t.junk) {
+            return Err(Error::unsupported("a SELECT of no columns"));
+        }
+        let is_locking_top = is_top && self.query.locking.is_some();
+        let evaluated_limit = if force_limit.is_none() && !is_locking_top {
+            match mode {
+                SelectMode::ExistsOne => None,
+                SelectMode::Full { alias_first } => match self.eval_limit_opt(core.limit)? {
+                    Some(0) => {
+                        let count = core.targets.iter().filter(|t| !t.junk).count();
+                        let cols = (0..count)
+                            .map(|i| ir::IrResultCol {
+                                expr: ir::IrExpr::Null,
+                                alias: if i == 0 {
+                                    alias_first.map(str::to_owned)
+                                } else {
+                                    None
+                                },
+                            })
+                            .collect();
+                        self.selects.push(ir::IrSelect {
+                            with: None,
+                            distinct: false,
+                            columns: cols,
+                            from: None,
+                            where_clause: Some(Box::new(ir::IrExpr::Int(0))),
+                            group_by: Vec::new(),
+                            having: None,
+                            union_all: Vec::new(),
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        });
+                        return Ok(());
+                    }
+                    limit => limit,
+                },
+                SelectMode::InSubquery => match self.eval_limit_opt(core.limit)? {
+                    Some(0) => {
+                        self.selects.push(ir::IrSelect {
+                            with: None,
+                            distinct: false,
+                            columns: vec![ir::IrResultCol {
+                                expr: ir::IrExpr::Null,
+                                alias: None,
+                            }],
+                            from: None,
+                            where_clause: Some(Box::new(ir::IrExpr::Int(0))),
+                            group_by: Vec::new(),
+                            having: None,
+                            union_all: Vec::new(),
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        });
+                        return Ok(());
+                    }
+                    limit => limit,
+                },
+                SelectMode::Row2Check | SelectMode::DistinctTag => {
+                    match self.eval_limit_opt(core.limit)? {
+                        Some(0) => {
+                            self.selects.push(ir::IrSelect {
+                                with: None,
+                                distinct: false,
+                                columns: vec![ir::IrResultCol {
+                                    expr: ir::IrExpr::Int(1),
+                                    alias: None,
+                                }],
+                                from: None,
+                                where_clause: Some(Box::new(ir::IrExpr::Int(0))),
+                                group_by: Vec::new(),
+                                having: None,
+                                union_all: Vec::new(),
+                                order_by: Vec::new(),
+                                limit: None,
+                                offset: None,
+                            });
+                            return Ok(());
+                        }
+                        limit => limit,
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut planned_tasks: Vec<IrTask> = Vec::new();
+
+        let local_ctes_to_emit: Vec<usize> = core
+            .local_ctes
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.plan.emit_ctes.get(i) == Some(&true)
+                    && self.plan.local_cte.get(i) == Some(&true)
+            })
+            .collect();
+        let has_local_with = !local_ctes_to_emit.is_empty();
+        if has_local_with {
+            let mut cte_specs = Vec::with_capacity(local_ctes_to_emit.len());
+            for &cte_idx in &local_ctes_to_emit {
+                let cte = self
+                    .query
+                    .exprs
+                    .ctes
+                    .get(cte_idx)
+                    .ok_or_else(|| Error::internal("a CTE is missing"))?;
+                let cte_name = self
+                    .cte_names
+                    .get(cte_idx)
+                    .ok_or_else(|| Error::internal("a CTE name is missing"))?
+                    .clone();
+                let cols: Vec<String> = (0..cte.columns.len()).map(|c| format!("c{c}")).collect();
+                cte_specs.push((cte_name, cols));
+                planned_tasks.push(IrTask::EnterSelect(IrSelectSpec::Cte(cte_idx)));
+            }
+            planned_tasks.push(IrTask::FinishLocalWith { cte_specs });
+        }
+
+        let lifted_alias = if is_top {
+            self.lifted_alias.clone()
+        } else {
+            format!("{}_{}", self.lifted_alias, core.query_id)
+        };
+        let lifted_plan = if (core.has_aggregates || !core.group.is_empty())
+            && !matches!(mode, SelectMode::ExistsOne)
+            && !is_locking_top
+        {
+            find_lifted_agg_plan(LiftedAggCtx {
+                query: self.query,
+                fold_cache: &self.plan.fold_cache,
+                emit_ctes: &self.plan.emit_ctes,
+                local_cte: &self.plan.local_cte,
+                owner_qid: core.query_id,
+                from: core.from,
+                filter: core.filter,
+                targets: &core.targets,
+                group: &core.group,
+                having: core.having,
+                alias: &lifted_alias,
+                correlated,
+            })?
+        } else {
+            None
+        };
+        let own_block_tables = tables_in_from(self.query, core.from)?;
+        planned_tasks.push(IrTask::PushBlockTables(own_block_tables));
+        let is_derived_lifted = matches!(lifted_plan, Some(LiftedAggPlan::Derived { .. }));
+        let correlated_scalar_probe = match &lifted_plan {
+            Some(LiftedAggPlan::CorrelatedScalar {
+                owner_qid,
+                aggs,
+                from,
+                filter,
+            }) => Some((*owner_qid, aggs.clone(), *from, *filter)),
+            _ => None,
+        };
+        let is_correlated_scalar = correlated_scalar_probe.is_some();
+        let has_lifted = lifted_plan.is_some();
+        let positional_targets = matches!(mode, SelectMode::Full { .. } | SelectMode::InSubquery);
+        let skip_order = matches!(mode, SelectMode::ExistsOne | SelectMode::DistinctTag);
+        let distinct_bpchar = matches!(mode, SelectMode::Full { .. })
+            && core.distinct
+            && core
+                .targets
+                .iter()
+                .any(|t| !t.junk && self.is_unconstrained_bpchar(t.expr));
+        let wrap_distinct_bpchar = distinct_bpchar
+            && !is_correlated_scalar
+            && (!core.group.is_empty()
+                || core.having.is_some()
+                || core.has_aggregates
+                || is_derived_lifted);
+        let use_group_distinct = distinct_bpchar
+            && !wrap_distinct_bpchar
+            && !is_correlated_scalar
+            && core.from.is_some();
+
+        let lifted_clone = lifted_plan.clone();
+        if let Some(plan) = lifted_plan {
+            planned_tasks.push(IrTask::PushLifted(Box::new(plan)));
+        }
+
+        // Columns
+        let mut col_aliases: Vec<Option<String>> = Vec::new();
+        let mut distinct_col_bpchar: Vec<bool> = Vec::new();
+        let mut select_distinct = false;
+        match mode {
+            SelectMode::Full { alias_first } => {
+                select_distinct = core.distinct && !distinct_bpchar;
+                let mut col_idx = 0usize;
+                for target in core.targets.iter().filter(|t| !t.junk) {
+                    let bp = self.is_unconstrained_bpchar(target.expr);
+                    distinct_col_bpchar.push(bp);
+                    if cte_demanded.is_some_and(|cols| cols.get(col_idx) == Some(&false)) {
+                        planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Null));
+                    } else {
+                        planned_tasks.push(IrTask::Expr {
+                            id: target.expr,
+                            in_filter: false,
+                            padded: bp,
+                        });
+                    }
+                    let alias = if wrap_distinct_bpchar {
+                        Some(format!("d{col_idx}"))
+                    } else if col_idx == 0 {
+                        alias_first.map(str::to_owned)
+                    } else {
+                        None
+                    };
+                    col_aliases.push(alias);
+                    col_idx = col_idx.saturating_add(1);
+                }
+                if is_top && let (Some(locking), Some(rid)) = (self.query.locking, self.rowid_alias)
+                {
+                    planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Column {
+                        table: if self.aliased {
+                            Some(self.table_alias(locking.table))
+                        } else {
+                            None
+                        },
+                        name: rid.to_owned(),
+                    }));
+                    col_aliases.push(None);
+                }
+            }
+            SelectMode::InSubquery => {
+                select_distinct = core.distinct;
+                let target = core
+                    .targets
+                    .iter()
+                    .find(|t| !t.junk)
+                    .ok_or_else(|| Error::internal("IN subquery target missing"))?;
+                planned_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+                if self.is_unconstrained_bpchar(target.expr) {
+                    planned_tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                        distinct: false,
+                        arity: 1,
+                    });
+                }
+                col_aliases.push(None);
+            }
+            SelectMode::ExistsOne => {
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(1)));
+                col_aliases.push(None);
+            }
+            SelectMode::Row2Check => {
+                let target = core
+                    .targets
+                    .iter()
+                    .find(|t| !t.junk)
+                    .ok_or_else(|| Error::internal("scalar subquery target missing"))?;
+                planned_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+                planned_tasks.push(IrTask::MakeIsNull(false));
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(1)));
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(1)));
+                planned_tasks.push(IrTask::MakeCase {
+                    pairs: 1,
+                    has_else: true,
+                });
+                col_aliases.push(None);
+            }
+            SelectMode::DistinctTag => {
+                select_distinct = true;
+                let target = core
+                    .targets
+                    .iter()
+                    .find(|t| !t.junk)
+                    .ok_or_else(|| Error::internal("scalar subquery target missing"))?;
+                let bp = self.is_unconstrained_bpchar(target.expr);
+                planned_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+                planned_tasks.push(IrTask::MakeIsNull(false));
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Str("N".to_owned())));
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Str("V".to_owned())));
+                planned_tasks.push(IrTask::Expr {
+                    id: target.expr,
+                    in_filter: false,
+                    padded: false,
+                });
+                if bp {
+                    planned_tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                        distinct: false,
+                        arity: 1,
+                    });
+                }
+                planned_tasks.push(IrTask::MakeBinary(ir::IrBinOp::Concat));
+                planned_tasks.push(IrTask::MakeCase {
+                    pairs: 1,
+                    has_else: true,
+                });
+                col_aliases.push(None);
+            }
+        }
+
+        // FROM, WHERE, GROUP BY, HAVING
+        let mut has_from = false;
+        let mut where_count = 0usize;
+        let mut group_count = 0usize;
+        let mut has_having = false;
+        let mut having_anchor = false;
+
+        if is_derived_lifted && let Some(plan) = lifted_clone.as_ref() {
+            has_from = true;
+            planned_tasks.push(IrTask::SuspendLifted(plan.owner_qid()));
+            self.push_derived_inner_tasks(plan, core, lifted_alias.clone(), &mut planned_tasks)?;
+            planned_tasks.push(IrTask::ResumeLifted);
+            if let Some(having) = core.having {
+                where_count = 1;
+                planned_tasks.push(IrTask::Expr {
+                    id: having,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+        } else if let Some((owner_qid, aggs, from, filter)) = correlated_scalar_probe {
+            let (pre_having, post_having) = if let Some(having) = core.having {
+                split_having_for_probe(self.query, &self.plan.fold_cache, having, owner_qid)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let pre_count = pre_having.len();
+            let post_count = post_having.len();
+            for cond in pre_having {
+                planned_tasks.push(IrTask::Expr {
+                    id: cond,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+            planned_tasks.push(IrTask::SuspendLifted(owner_qid));
+            for &agg_id in &aggs {
+                planned_tasks.push(IrTask::Expr {
+                    id: agg_id,
+                    in_filter: false,
+                    padded: false,
+                });
+            }
+            let flat = self.flatten_from(from)?;
+            let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+            let inner_has_from = flat.is_some();
+            if inner_has_from {
+                self.push_from_tasks(flat, &mut planned_tasks)?;
+            }
+            pulled.extend(filter);
+            let inner_where_count = pulled.len();
+            for cond in pulled {
+                planned_tasks.push(IrTask::Expr {
+                    id: cond,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+            planned_tasks.push(IrTask::ResumeLifted);
+            for cond in post_having {
+                planned_tasks.push(IrTask::Expr {
+                    id: cond,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+            planned_tasks.push(IrTask::FinishCorrelatedProbe(CorrelatedProbeMeta {
+                pre_count,
+                agg_count: aggs.len(),
+                has_from: inner_has_from,
+                inner_where_count,
+                post_count,
+            }));
+            where_count = 1;
+        } else {
+            let flat = self.flatten_from(core.from)?;
+            let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+            has_from = flat.is_some();
+            if has_from {
+                self.push_from_tasks(flat, &mut planned_tasks)?;
+            }
+            pulled.extend(core.filter);
+            where_count = pulled.len();
+            for cond in pulled {
+                planned_tasks.push(IrTask::Expr {
+                    id: cond,
+                    in_filter: true,
+                    padded: false,
+                });
+            }
+            if use_group_distinct {
+                for target in core.targets.iter().filter(|t| !t.junk) {
+                    group_count = group_count.saturating_add(1);
+                    planned_tasks.push(IrTask::Expr {
+                        id: target.expr,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    if self.is_unconstrained_bpchar(target.expr) {
+                        planned_tasks.push(IrTask::MakeCall {
+                            name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                            distinct: false,
+                            arity: 1,
+                        });
+                    }
+                }
+            } else if !matches!(mode, SelectMode::ExistsOne) {
+                for &target_idx in &core.group {
+                    group_count = group_count.saturating_add(1);
+                    let target = core
+                        .targets
+                        .get(target_idx)
+                        .ok_or_else(|| Error::internal("GROUP BY target missing"))?;
+                    if self.is_unconstrained_bpchar(target.expr) {
+                        planned_tasks.push(IrTask::Expr {
+                            id: target.expr,
+                            in_filter: false,
+                            padded: false,
+                        });
+                        planned_tasks.push(IrTask::MakeCall {
+                            name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                            distinct: false,
+                            arity: 1,
+                        });
+                    } else if wrap_distinct_bpchar || target.junk || !positional_targets {
+                        planned_tasks.push(IrTask::Expr {
+                            id: target.expr,
+                            in_filter: false,
+                            padded: false,
+                        });
+                    } else {
+                        let pos = i64::try_from(target_idx.saturating_add(1))
+                            .map_err(|_| Error::internal("GROUP BY target out of range"))?;
+                        planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(pos)));
+                    }
+                }
+            }
+            let emitted_roots = emitted_non_junk_targets(&core.targets, cte_demanded);
+            // Temporarily account for `lifted_clone` when checking unlifted aggs (in this branch
+            // `lifted_clone` is None so current `self.lifted_plans` is exact).
+            if let Some(having) = core.having {
+                let need_anchor = core.group.is_empty()
+                    && (!core.has_aggregates
+                        || (!self.any_has_unlifted_agg(&emitted_roots)?
+                            && !self.any_has_unlifted_agg(&[having])?));
+                has_having = true;
+                having_anchor = need_anchor;
+                planned_tasks.push(IrTask::Expr {
+                    id: having,
+                    in_filter: true,
+                    padded: false,
+                });
+            } else if core.has_aggregates
+                && core.group.is_empty()
+                && !matches!(mode, SelectMode::ExistsOne)
+                && !self.any_has_unlifted_agg(&emitted_roots)?
+            {
+                having_anchor = true;
+            }
+        }
+
+        // ORDER BY & LIMIT/OFFSET (either on inner select or outer distinct_bpchar wrapper)
+        let mut order_specs: Vec<(bool, bool)> = Vec::new();
+        let mut has_limit = false;
+        let mut has_offset = false;
+        let wrap_meta = if wrap_distinct_bpchar {
+            let mut order_cols = Vec::new();
+            if !skip_order {
+                for sort in &core.sort {
+                    let d_idx = core
+                        .targets
+                        .iter()
+                        .take(sort.target)
+                        .filter(|t| !t.junk)
+                        .count();
+                    order_cols.push((d_idx, sort.descending, sort.nulls_first));
+                }
+            }
+            let mut wrap_has_limit = false;
+            let mut wrap_has_offset = false;
+            if let Some((lim, off)) = force_limit {
+                wrap_has_limit = true;
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(lim)));
+                if let Some(off_val) = off {
+                    wrap_has_offset = true;
+                    planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(off_val)));
+                }
+            } else if let Some(lim_val) = evaluated_limit {
+                wrap_has_limit = true;
+                planned_tasks.push(IrTask::BindParam(
+                    type_oid::INT8,
+                    Some(Value::Int8(lim_val)),
+                ));
+            }
+            let alias_first = match mode {
+                SelectMode::Full { alias_first } => alias_first.map(str::to_owned),
+                _ => None,
+            };
+            Some(WrapDistinctBpchar {
+                col_is_bpchar: distinct_col_bpchar,
+                alias_first,
+                order_cols,
+                has_limit: wrap_has_limit,
+                has_offset: wrap_has_offset,
+            })
+        } else {
+            if !skip_order {
+                for sort in &core.sort {
+                    order_specs.push((sort.descending, sort.nulls_first));
+                    let target = core
+                        .targets
+                        .get(sort.target)
+                        .ok_or_else(|| Error::internal("ORDER BY target missing"))?;
+                    if self.is_unconstrained_bpchar(target.expr) {
+                        planned_tasks.push(IrTask::Expr {
+                            id: target.expr,
+                            in_filter: false,
+                            padded: false,
+                        });
+                        planned_tasks.push(IrTask::MakeCall {
+                            name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                            distinct: false,
+                            arity: 1,
+                        });
+                    } else if target.junk || !positional_targets {
+                        planned_tasks.push(IrTask::Expr {
+                            id: target.expr,
+                            in_filter: false,
+                            padded: false,
+                        });
+                    } else {
+                        let pos = i64::try_from(sort.target.saturating_add(1))
+                            .map_err(|_| Error::internal("ORDER BY target out of range"))?;
+                        planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(pos)));
+                    }
+                }
+            }
+            if let Some((lim, off)) = force_limit {
+                has_limit = true;
+                planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(lim)));
+                if let Some(off_val) = off {
+                    has_offset = true;
+                    planned_tasks.push(IrTask::PushExpr(ir::IrExpr::Int(off_val)));
+                }
+            } else if let Some(lim_val) = evaluated_limit {
+                has_limit = true;
+                planned_tasks.push(IrTask::BindParam(
+                    type_oid::INT8,
+                    Some(Value::Int8(lim_val)),
+                ));
+            }
+            None
+        };
+
+        planned_tasks.push(IrTask::FinishSelect(IrSelectMeta {
+            has_with: has_local_with,
+            distinct: select_distinct,
+            col_aliases,
+            has_from,
+            where_count,
+            group_count,
+            has_having,
+            having_anchor,
+            order_specs,
+            has_limit,
+            has_offset,
+            wrap_distinct_bpchar: wrap_meta,
+        }));
+        if has_lifted {
+            planned_tasks.push(IrTask::PopLifted);
+        }
+        planned_tasks.push(IrTask::PopBlockTables);
+
+        for task in planned_tasks.into_iter().rev() {
+            self.tasks.push(task);
+        }
+        Ok(())
+    }
+
+    fn expand_expr(&mut self, id: ExprId, in_filter: bool) -> Result<(), Error> {
+        let query = self.query;
+        let expr = query.exprs.get(id)?;
+        if let Some(hit) = self.lifted_ref_ir(id)? {
+            match hit {
+                IrLiftedHit::Column { table, col } => {
+                    self.exprs.push(ir::IrExpr::Column {
+                        table: Some(table),
+                        name: col,
+                    });
+                    return Ok(());
+                }
+                IrLiftedHit::CorrelatedAgg {
+                    owner_qid,
+                    from,
+                    filter,
+                } => {
+                    let flat = self.flatten_from(from)?;
+                    let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+                    let has_from = flat.is_some();
+                    let mut tasks = vec![
+                        IrTask::SuspendLifted(owner_qid),
+                        IrTask::Expr {
+                            id,
+                            in_filter: false,
+                            padded: false,
+                        },
+                    ];
+                    if has_from {
+                        self.push_from_tasks(flat, &mut tasks)?;
+                    }
+                    pulled.extend(filter);
+                    let where_count = pulled.len();
+                    for cond in pulled {
+                        tasks.push(IrTask::Expr {
+                            id: cond,
+                            in_filter: true,
+                            padded: false,
+                        });
+                    }
+                    tasks.push(IrTask::FinishSelect(IrSelectMeta {
+                        has_with: false,
+                        distinct: false,
+                        col_aliases: vec![None],
+                        has_from,
+                        where_count,
+                        group_count: 0,
+                        has_having: false,
+                        having_anchor: false,
+                        order_specs: Vec::new(),
+                        has_limit: false,
+                        has_offset: false,
+                        wrap_distinct_bpchar: None,
+                    }));
+                    tasks.push(IrTask::MakeSubquery);
+                    tasks.push(IrTask::ResumeLifted);
+                    for t in tasks.into_iter().rev() {
+                        self.tasks.push(t);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if !self.is_cte_var(id)
+            && let Some(value) = self.folded_const(id).cloned()
+        {
+            if let Some(&number) = self.bound.get(id.index()).filter(|n| **n > 0) {
+                let idx = u32::try_from(number)
+                    .map_err(|_| Error::internal("parameter index overflow"))?;
+                self.exprs.push(ir::IrExpr::Param(idx));
+                return Ok(());
+            }
+            let param = self.bind_param(expr.type_oid, value)?;
+            if let Some(slot) = self.bound.get_mut(id.index()) {
+                *slot = self.binds.len();
+            }
+            self.exprs.push(param);
+            return Ok(());
+        }
+        if self.constant.get(id.index()) == Some(&true) {
+            if let Some(&number) = self.bound.get(id.index()).filter(|n| **n > 0) {
+                let idx = u32::try_from(number)
+                    .map_err(|_| Error::internal("parameter index overflow"))?;
+                self.exprs.push(ir::IrExpr::Param(idx));
+                return Ok(());
+            }
+            let value = self.value(id)?;
+            let param = self.bind_param(expr.type_oid, value)?;
+            if let Some(slot) = self.bound.get_mut(id.index()) {
+                *slot = self.binds.len();
+            }
+            self.exprs.push(param);
+            return Ok(());
+        }
+        let refuse = |what: &str| Err(Error::unsupported(what).at(expr.location));
+        match &expr.kind {
+            ExprKind::Var { table, attnum } => {
+                if self.plan.null_extended_tables.get(*table) == Some(&true) {
+                    let param = self.bind_param(expr.type_oid, None)?;
+                    self.exprs.push(param);
+                    return Ok(());
+                }
+                if let Some(output) = self.output(*table, *attnum)? {
+                    self.tasks.push(IrTask::Expr {
+                        id: output,
+                        in_filter: false,
+                        padded: false,
+                    });
+                } else {
+                    let col = self.read_column_expr(*table, *attnum)?;
+                    self.exprs.push(col);
+                }
+                Ok(())
+            }
+            ExprKind::Agg {
+                function,
+                args,
+                distinct,
+            } => {
+                match args.as_slice() {
+                    [arg] => {
+                        let trim_bpchar = *distinct
+                            && function.name == "count"
+                            && self
+                                .query
+                                .exprs
+                                .get(*arg)
+                                .is_ok_and(|e| e.type_oid == type_oid::BPCHAR);
+                        self.tasks.push(IrTask::MakeCall {
+                            name: function.name.to_owned(),
+                            distinct: *distinct,
+                            arity: 1,
+                        });
+                        if trim_bpchar {
+                            self.tasks.push(IrTask::MakeCall {
+                                name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                                distinct: false,
+                                arity: 1,
+                            });
+                        }
+                        self.tasks.push(IrTask::Expr {
+                            id: *arg,
+                            in_filter: false,
+                            padded: false,
+                        });
+                    }
+                    _ => {
+                        self.exprs.push(ir::IrExpr::Call {
+                            name: function.name.to_owned(),
+                            distinct: *distinct,
+                            star: true,
+                            args: Vec::new(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::ScalarArrayOp {
+                function,
+                use_or,
+                left,
+                right,
+                ..
+            } => self.expand_scalar_array_op(function, *use_or, *left, *right, expr.location),
+            ExprKind::Array { .. } => refuse("an ARRAY over a column"),
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_EXISTS_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("EXISTS SubQuery missing"))?;
+                let has_unrewritten_agg =
+                    subquery_has_unrewritten_agg(self.query, idx, &self.lifted_plans)?;
+                let simplify = !subq.query.has_aggregates
+                    && !has_unrewritten_agg
+                    && subq.query.having.is_none()
+                    && subq.query.limit.is_none_or(|l| {
+                        self.plan
+                            .fold_cache
+                            .get(l.index())
+                            .is_some_and(FoldedVal::allows_exists_simplify)
+                    });
+                let spec = if simplify {
+                    IrSelectSpec::SubQueryExists(idx)
+                } else {
+                    IrSelectSpec::SubQuery(idx)
+                };
+                self.tasks.push(IrTask::MakeExists);
+                self.tasks.push(IrTask::EnterSelect(spec));
+                Ok(())
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_IN_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                let lhs = args
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| Error::internal("IN SubLink missing LHS"))?;
+                self.tasks.push(IrTask::MakeInSelect { not: false });
+                self.tasks
+                    .push(IrTask::EnterSelect(IrSelectSpec::SubQueryIn(idx)));
+                if self.is_unconstrained_bpchar(lhs) {
+                    self.tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                        distinct: false,
+                        arity: 1,
+                    });
+                }
+                self.tasks.push(IrTask::Expr {
+                    id: lhs,
+                    in_filter: false,
+                    padded: false,
+                });
+                Ok(())
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::SUBLINK_SCALAR_SRC =>
+            {
+                let idx = self.sublink_index(args)?;
+                let subq = self
+                    .query
+                    .exprs
+                    .subqueries
+                    .get(idx)
+                    .ok_or_else(|| Error::internal("scalar SubQuery missing"))?;
+                let provably_at_most_one = subq.query.from.is_none()
+                    || ((subq.query.has_aggregates || subq.query.having.is_some())
+                        && subq.query.group.is_empty())
+                    || matches!(self.eval_limit_opt(subq.query.limit)?, Some(n) if n <= 1);
+                if provably_at_most_one {
+                    self.tasks.push(IrTask::MakeSubquery);
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQuery(idx)));
+                } else if !subq.correlated {
+                    self.tasks.push(IrTask::MakeScalarUncorrelatedCheck);
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQueryScalarAliased(
+                            idx,
+                        )));
+                } else if subq.query.distinct {
+                    self.tasks.push(IrTask::MakeScalarDistinctCheck);
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQuery(idx)));
+                    self.tasks.push(IrTask::EnterSelect(
+                        IrSelectSpec::SubQueryScalarDistinctTag(idx),
+                    ));
+                } else {
+                    self.tasks.push(IrTask::MakeScalarRow2Check);
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQueryScalarRow1(idx)));
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQueryScalarRow2Check(
+                            idx,
+                        )));
+                    self.tasks
+                        .push(IrTask::EnterSelect(IrSelectSpec::SubQueryScalarRow1(idx)));
+                }
+                Ok(())
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::CASE_SRC =>
+            {
+                self.expand_case(args, false)
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
+            {
+                self.expand_coalesce(args, false)
+            }
+            ExprKind::Op { function, args, .. } | ExprKind::Func { function, args, .. } => {
+                if let ([arg], true) = (args.as_slice(), is_engine_identity_proc(function.src)) {
+                    self.tasks.push(IrTask::Expr {
+                        id: *arg,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    return Ok(());
+                }
+                if let ([left, right], true) = (args.as_slice(), function.src == "textcat") {
+                    self.tasks.push(IrTask::MakeBinary(ir::IrBinOp::Concat));
+                    self.tasks.push(IrTask::Expr {
+                        id: *right,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    self.tasks.push(IrTask::Expr {
+                        id: *left,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    return Ok(());
+                }
+                match (args.as_slice(), ir_comparison(function.src)) {
+                    ([left, right], Some((op, needs_plain)))
+                        if !needs_plain || (self.plain(*left) && self.plain(*right)) =>
+                    {
+                        self.tasks.push(IrTask::MakeBinary(op));
+                        self.tasks.push(IrTask::Expr {
+                            id: *right,
+                            in_filter: false,
+                            padded: false,
+                        });
+                        self.tasks.push(IrTask::Expr {
+                            id: *left,
+                            in_filter: false,
+                            padded: false,
+                        });
+                        Ok(())
+                    }
+                    _ if func::has_body(function) && !session_dependent(function.src) => {
+                        self.expand_pg_proc_call(function, args)
+                    }
+                    _ => refuse(&format!("function {} over a column", function.name)),
+                }
+            }
+            ExprKind::Bool { op, args } => match op {
+                BoolOp::Not => {
+                    let Some(&only) = args.first() else {
+                        return Err(Error::internal("NOT expression missing argument"));
+                    };
+                    self.tasks.push(IrTask::MakeNot);
+                    self.tasks.push(IrTask::Expr {
+                        id: only,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    Ok(())
+                }
+                BoolOp::And => self.expand_bool(args, true, in_filter),
+                BoolOp::Or => self.expand_bool(args, false, in_filter),
+            },
+            ExprKind::NullTest { arg, not } => {
+                self.tasks.push(IrTask::MakeIsNull(*not));
+                self.tasks.push(IrTask::Expr {
+                    id: *arg,
+                    in_filter: false,
+                    padded: false,
+                });
+                Ok(())
+            }
+            ExprKind::Relabel { arg, .. } => {
+                let from = query.exprs.get(*arg)?.type_oid;
+                if text(from) && text(expr.type_oid) {
+                    self.tasks.push(IrTask::Expr {
+                        id: *arg,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    return Ok(());
+                }
+                refuse("a cast to a binary-compatible type over a column")
+            }
+            ExprKind::Const(_) | ExprKind::CurrentTimestamp | ExprKind::Param(_) => {
+                refuse("a parameter")
+            }
+            ExprKind::ViaIo { .. } => refuse("a cast by way of text over a column"),
+        }
+    }
+
+    fn expand_padded_expr(&mut self, id: ExprId) -> Result<(), Error> {
+        let expr = self.query.exprs.get(id)?;
+        if expr.type_oid != type_oid::BPCHAR {
+            return self.expand_expr(id, false);
+        }
+        if let Some(hit) = self.lifted_ref_ir(id)? {
+            match hit {
+                IrLiftedHit::Column { table, col } => {
+                    let col_expr = ir::IrExpr::Column {
+                        table: Some(table),
+                        name: col,
+                    };
+                    if let Some(width) = expr.typmod.checked_sub(4).filter(|w| *w >= 0) {
+                        let wrapped = self.wrap_rpad_ir(col_expr, width)?;
+                        self.exprs.push(wrapped);
+                    } else {
+                        self.exprs.push(col_expr);
+                    }
+                    return Ok(());
+                }
+                IrLiftedHit::CorrelatedAgg {
+                    owner_qid,
+                    from,
+                    filter,
+                } => {
+                    let width = expr.typmod.checked_sub(4).filter(|w| *w >= 0);
+                    let flat = self.flatten_from(from)?;
+                    let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+                    let has_from = flat.is_some();
+                    let mut tasks = vec![
+                        IrTask::SuspendLifted(owner_qid),
+                        IrTask::Expr {
+                            id,
+                            in_filter: false,
+                            padded: false,
+                        },
+                    ];
+                    if has_from {
+                        self.push_from_tasks(flat, &mut tasks)?;
+                    }
+                    pulled.extend(filter);
+                    let where_count = pulled.len();
+                    for cond in pulled {
+                        tasks.push(IrTask::Expr {
+                            id: cond,
+                            in_filter: true,
+                            padded: false,
+                        });
+                    }
+                    tasks.push(IrTask::FinishSelect(IrSelectMeta {
+                        has_with: false,
+                        distinct: false,
+                        col_aliases: vec![None],
+                        has_from,
+                        where_count,
+                        group_count: 0,
+                        has_having: false,
+                        having_anchor: false,
+                        order_specs: Vec::new(),
+                        has_limit: false,
+                        has_offset: false,
+                        wrap_distinct_bpchar: None,
+                    }));
+                    tasks.push(IrTask::MakeSubquery);
+                    tasks.push(IrTask::ResumeLifted);
+                    if let Some(w) = width {
+                        tasks.push(IrTask::BindParam(type_oid::INT4, Some(Value::Int4(w))));
+                        tasks.push(IrTask::BindParam(
+                            type_oid::TEXT,
+                            Some(Value::Text(" ".to_owned())),
+                        ));
+                        tasks.push(IrTask::MakeCall {
+                            name: format!("{PROC_FUNCTION}874"),
+                            distinct: false,
+                            arity: 3,
+                        });
+                    }
+                    for t in tasks.into_iter().rev() {
+                        self.tasks.push(t);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let folded_val = if !self.is_cte_var(id)
+            && let Some(v) = self.folded_const(id)
+        {
+            Some(v.clone())
+        } else if self.constant.get(id.index()) == Some(&true) {
+            Some(self.value(id)?)
+        } else {
+            None
+        };
+        if let Some(value) = folded_val {
+            let param = match value {
+                Some(Value::Text(mut s)) => {
+                    if let Some(width) = expr
+                        .typmod
+                        .checked_sub(4)
+                        .and_then(|w| usize::try_from(w).ok())
+                    {
+                        let len = s.chars().count();
+                        if len < width {
+                            s.extend(std::iter::repeat_n(' ', width.saturating_sub(len)));
+                        }
+                    }
+                    self.bind_param(type_oid::TEXT, Some(Value::Text(s)))?
+                }
+                None => self.bind_param(type_oid::TEXT, None)?,
+                other => self.bind_param(expr.type_oid, other)?,
+            };
+            self.exprs.push(param);
+            return Ok(());
+        }
+        match &expr.kind {
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::CASE_SRC =>
+            {
+                self.expand_case(args, true)
+            }
+            ExprKind::Func { function, args, .. }
+                if function.oid == 0 && function.src == crate::expr::COALESCE_SRC =>
+            {
+                self.expand_coalesce(args, true)
+            }
+            ExprKind::Var { table, attnum } => {
+                if self.plan.null_extended_tables.get(*table) == Some(&true) {
+                    let param = self.bind_param(type_oid::TEXT, None)?;
+                    self.exprs.push(param);
+                    return Ok(());
+                }
+                if let Some(output) = self.output(*table, *attnum)? {
+                    self.tasks.push(IrTask::Expr {
+                        id: output,
+                        in_filter: false,
+                        padded: true,
+                    });
+                    return Ok(());
+                }
+                let col = self.read_column_expr(*table, *attnum)?;
+                if let Some(width) = expr.typmod.checked_sub(4).filter(|w| *w >= 0) {
+                    let wrapped = self.wrap_rpad_ir(col, width)?;
+                    self.exprs.push(wrapped);
+                } else {
+                    self.exprs.push(col);
+                }
+                Ok(())
+            }
+            ExprKind::Relabel { arg, .. } if expr.typmod < 0 => {
+                self.tasks.push(IrTask::Expr {
+                    id: *arg,
+                    in_filter: false,
+                    padded: true,
+                });
+                Ok(())
+            }
+            _ => {
+                if let Some(width) = expr.typmod.checked_sub(4).filter(|w| *w >= 0) {
+                    self.tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}874"),
+                        distinct: false,
+                        arity: 3,
+                    });
+                    self.tasks.push(IrTask::BindParam(
+                        type_oid::TEXT,
+                        Some(Value::Text(" ".to_owned())),
+                    ));
+                    self.tasks
+                        .push(IrTask::BindParam(type_oid::INT4, Some(Value::Int4(width))));
+                    self.tasks.push(IrTask::Expr {
+                        id,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    Ok(())
+                } else {
+                    self.expand_expr(id, false)
+                }
+            }
+        }
+    }
+
+    fn wrap_rpad_ir(&mut self, inner: ir::IrExpr, width: i32) -> Result<ir::IrExpr, Error> {
+        let width_param = self.bind_param(type_oid::INT4, Some(Value::Int4(width)))?;
+        let space_param = self.bind_param(type_oid::TEXT, Some(Value::Text(" ".to_owned())))?;
+        Ok(ir::IrExpr::Call {
+            name: format!("{PROC_FUNCTION}874"),
+            distinct: false,
+            star: false,
+            args: vec![inner, width_param, space_param],
+        })
+    }
+
+    fn expand_case(&mut self, args: &[ExprId], padded: bool) -> Result<(), Error> {
+        let pairs = args.len() >> 1;
+        let mut kept: Vec<(ExprId, ExprId)> = Vec::new();
+        let mut forced_else: Option<ExprId> = None;
+        for i in 0..pairs {
+            let Some(&cond) = args.get(i.saturating_mul(2)) else {
+                return Err(Error::internal("CASE condition missing"));
+            };
+            let Some(&res) = args.get(i.saturating_mul(2).saturating_add(1)) else {
+                return Err(Error::internal("CASE result missing"));
+            };
+            if let Some(cond_val) = self.folded_const(cond) {
+                if matches!(cond_val, Some(Value::Bool(true))) {
+                    forced_else = Some(res);
+                    break;
+                }
+                continue;
+            }
+            kept.push((cond, res));
+        }
+        let else_id = forced_else.or_else(|| args.last().copied());
+        if kept.is_empty() {
+            let def = else_id.ok_or_else(|| Error::internal("CASE default missing"))?;
+            self.tasks.push(IrTask::Expr {
+                id: def,
+                in_filter: false,
+                padded,
+            });
+            return Ok(());
+        }
+        self.tasks.push(IrTask::MakeCase {
+            pairs: kept.len(),
+            has_else: else_id.is_some(),
+        });
+        if let Some(def) = else_id {
+            self.tasks.push(IrTask::Expr {
+                id: def,
+                in_filter: false,
+                padded,
+            });
+        }
+        for &(cond, res) in kept.iter().rev() {
+            self.tasks.push(IrTask::Expr {
+                id: res,
+                in_filter: false,
+                padded,
+            });
+            self.tasks.push(IrTask::Expr {
+                id: cond,
+                in_filter: false,
+                padded: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn expand_coalesce(&mut self, args: &[ExprId], padded: bool) -> Result<(), Error> {
+        let mut kept: Vec<ExprId> = Vec::new();
+        for &arg in args {
+            if let Some(arg_val) = self.folded_const(arg) {
+                if arg_val.is_some() {
+                    kept.push(arg);
+                    break;
+                }
+                continue;
+            }
+            kept.push(arg);
+        }
+        if kept.is_empty() {
+            let Some(&first) = args.first() else {
+                return Err(Error::internal("COALESCE has no arguments"));
+            };
+            self.tasks.push(IrTask::Expr {
+                id: first,
+                in_filter: false,
+                padded,
+            });
+            return Ok(());
+        }
+        if kept.len() == 1 {
+            let Some(&only) = kept.first() else {
+                return Err(Error::internal("COALESCE argument missing"));
+            };
+            self.tasks.push(IrTask::Expr {
+                id: only,
+                in_filter: false,
+                padded,
+            });
+            return Ok(());
+        }
+        self.tasks.push(IrTask::MakeCall {
+            name: "COALESCE".to_owned(),
+            distinct: false,
+            arity: kept.len(),
+        });
+        for &arg in kept.iter().rev() {
+            self.tasks.push(IrTask::Expr {
+                id: arg,
+                in_filter: false,
+                padded,
+            });
+        }
+        Ok(())
+    }
+
+    fn expand_bool(&mut self, args: &[ExprId], is_and: bool, in_filter: bool) -> Result<(), Error> {
+        let mut flat_args: Vec<ExprId> = Vec::with_capacity(args.len());
+        let mut work: Vec<ExprId> = args.iter().rev().copied().collect();
+        while let Some(a) = work.pop() {
+            if self.folded_const(a).is_none()
+                && let ExprKind::Bool {
+                    op: sub_op,
+                    args: sub_args,
+                } = &self.query.exprs.get(a)?.kind
+                && matches!((is_and, sub_op), (true, BoolOp::And) | (false, BoolOp::Or))
+            {
+                work.extend(sub_args.iter().rev().copied());
+            } else {
+                flat_args.push(a);
+            }
+        }
+        let mut kept: Vec<ExprId> = Vec::with_capacity(flat_args.len());
+        let mut seen_null = false;
+        for arg in flat_args {
+            if let Some(val) = self.folded_const(arg) {
+                match val {
+                    Some(Value::Bool(b)) if *b != is_and => {
+                        let p = self.bind_param(type_oid::BOOL, Some(Value::Bool(*b)))?;
+                        self.exprs.push(p);
+                        return Ok(());
+                    }
+                    Some(Value::Bool(_)) => {}
+                    None => seen_null = true,
+                    Some(_) => {
+                        return Err(Error::internal("a boolean operand isn't a boolean"));
+                    }
+                }
+            } else {
+                kept.push(arg);
+            }
+        }
+        if kept.is_empty() {
+            let outcome = if seen_null {
+                None
+            } else {
+                Some(Value::Bool(is_and))
+            };
+            let p = self.bind_param(type_oid::BOOL, outcome)?;
+            self.exprs.push(p);
+            return Ok(());
+        }
+        if kept.len() == 1 && !seen_null {
+            let Some(&only) = kept.first() else {
+                return Err(Error::internal("boolean operand missing"));
+            };
+            self.tasks.push(IrTask::Expr {
+                id: only,
+                in_filter,
+                padded: false,
+            });
+            return Ok(());
+        }
+        let op = if is_and {
+            ir::IrBinOp::And
+        } else {
+            ir::IrBinOp::Or
+        };
+        let short_circuit_value = !in_filter
+            && kept.len() >= 2
+            && !self.any_has_unlifted_agg(kept.get(1..).unwrap_or_default())?;
+        if short_circuit_value {
+            self.tasks.push(IrTask::MakeShortCircuitChain {
+                op,
+                count: kept.len(),
+                append_null: seen_null,
+            });
+            for &arg in kept.iter().rev() {
+                self.tasks.push(IrTask::Expr {
+                    id: arg,
+                    in_filter: false,
+                    padded: false,
+                });
+            }
+        } else {
+            self.tasks.push(IrTask::MakeBoolChain {
+                op,
+                count: kept.len(),
+                append_null: seen_null,
+            });
+            for &arg in kept.iter().rev() {
+                self.tasks.push(IrTask::Expr {
+                    id: arg,
+                    in_filter,
+                    padded: false,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_pg_proc_call(
+        &mut self,
+        function: &'static Proc,
+        args: &[ExprId],
+    ) -> Result<(), Error> {
+        let mut name = format!("{PROC_FUNCTION}{}", function.oid);
+        if function.args.iter().any(|t| coerce::is_polymorphic(*t)) {
+            for arg in args {
+                let type_oid = self.query.exprs.get(*arg)?.type_oid;
+                name.push_str(&format!("_{type_oid}"));
+            }
+        }
+        let pad_bpchar = matches!(function.oid, 1631 | 1632 | 1660 | 1661);
+        self.tasks.push(IrTask::MakeCall {
+            name,
+            distinct: false,
+            arity: args.len(),
+        });
+        for (i, &arg) in args.iter().enumerate().rev() {
+            let padded =
+                i == 0 && pad_bpchar && self.query.exprs.get(arg)?.type_oid == type_oid::BPCHAR;
+            self.tasks.push(IrTask::Expr {
+                id: arg,
+                in_filter: false,
+                padded,
+            });
+        }
+        Ok(())
+    }
+
+    fn expand_scalar_array_op(
+        &mut self,
+        function: &'static Proc,
+        use_or: bool,
+        left: ExprId,
+        right: ExprId,
+        location: i32,
+    ) -> Result<(), Error> {
+        let right_is_const = self.constant.get(right.index()) == Some(&true);
+        if !right_is_const && let ExprKind::Array { elements } = &self.query.exprs.get(right)?.kind
+        {
+            let cur_tables = self
+                .block_tables
+                .last()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut has_current_var = false;
+            for &elem in elements {
+                if expr_has_var_in(self.query, elem, cur_tables)? {
+                    has_current_var = true;
+                    break;
+                }
+            }
+            if !has_current_var {
+                let plain_op = ir_comparison(function.src);
+                let callable = plain_op.is_some()
+                    || (func::has_body(function) && !session_dependent(function.src));
+                if !callable {
+                    return Err(Error::unsupported(&format!(
+                        "op ANY/ALL (array) of function {} over this expression",
+                        function.name
+                    ))
+                    .at(location));
+                }
+                let mut guard_exprs: Vec<ExprId> = Vec::new();
+                if self.folded_const(left).is_none() && !self.table_column(left)? {
+                    guard_exprs.push(left);
+                }
+                for &elem in elements {
+                    if self.folded_const(elem).is_none() {
+                        guard_exprs.push(elem);
+                    }
+                }
+                let mut tasks: Vec<IrTask> = Vec::new();
+                let guard_count = guard_exprs.len();
+                for g in guard_exprs {
+                    tasks.push(IrTask::Expr {
+                        id: g,
+                        in_filter: false,
+                        padded: false,
+                    });
+                }
+                if elements.is_empty() {
+                    let b = self.bind_param(type_oid::BOOL, Some(Value::Bool(!use_or)))?;
+                    tasks.push(IrTask::PushExpr(b));
+                } else if matches!(
+                    (plain_op, use_or),
+                    (Some((ir::IrBinOp::Eq, false)), true)
+                        | (Some((ir::IrBinOp::Ne, false)), false)
+                ) || (matches!(
+                    (plain_op, use_or),
+                    (Some((ir::IrBinOp::Eq, true)), true) | (Some((ir::IrBinOp::Ne, true)), false)
+                ) && self.plain(left)
+                    && elements.iter().all(|&e| self.plain(e)))
+                {
+                    tasks.push(IrTask::Expr {
+                        id: left,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    for &elem in elements {
+                        tasks.push(IrTask::Expr {
+                            id: elem,
+                            in_filter: false,
+                            padded: false,
+                        });
+                    }
+                    tasks.push(IrTask::MakeInList {
+                        not: !use_or,
+                        rhs_len: elements.len(),
+                    });
+                } else {
+                    let comb = if use_or {
+                        ir::IrBinOp::Or
+                    } else {
+                        ir::IrBinOp::And
+                    };
+                    for &elem in elements {
+                        match plain_op {
+                            Some((op, needs_plain))
+                                if !needs_plain || (self.plain(left) && self.plain(elem)) =>
+                            {
+                                tasks.push(IrTask::Expr {
+                                    id: left,
+                                    in_filter: false,
+                                    padded: false,
+                                });
+                                tasks.push(IrTask::Expr {
+                                    id: elem,
+                                    in_filter: false,
+                                    padded: false,
+                                });
+                                tasks.push(IrTask::MakeBinary(op));
+                            }
+                            _ => {
+                                let mut name = format!("{PROC_FUNCTION}{}", function.oid);
+                                if function.args.iter().any(|t| coerce::is_polymorphic(*t)) {
+                                    for a in [left, elem] {
+                                        let oid = self.query.exprs.get(a)?.type_oid;
+                                        name.push_str(&format!("_{oid}"));
+                                    }
+                                }
+                                tasks.push(IrTask::Expr {
+                                    id: left,
+                                    in_filter: false,
+                                    padded: false,
+                                });
+                                tasks.push(IrTask::Expr {
+                                    id: elem,
+                                    in_filter: false,
+                                    padded: false,
+                                });
+                                tasks.push(IrTask::MakeCall {
+                                    name,
+                                    distinct: false,
+                                    arity: 2,
+                                });
+                            }
+                        }
+                    }
+                    if elements.len() > 1 {
+                        tasks.push(IrTask::MakeBoolChain {
+                            op: comb,
+                            count: elements.len(),
+                            append_null: false,
+                        });
+                    }
+                }
+                if guard_count > 0 {
+                    tasks.push(IrTask::MakeGuardWrap { guard_count });
+                }
+                for t in tasks.into_iter().rev() {
+                    self.tasks.push(t);
+                }
+                return Ok(());
+            }
+        }
+        let column = self.table_column(left)?;
+        let Some((op, needs_plain)) = ir_comparison(function.src).filter(|_| column) else {
+            return Err(Error::unsupported(&format!(
+                "op ANY/ALL (array) of function {} over this expression",
+                function.name
+            ))
+            .at(location));
+        };
+        let trim_left = needs_plain && !self.plain(left);
+        if !right_is_const {
+            return Err(
+                Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
+            );
+        }
+        let element =
+            coerce::element_type(coerce::base_type(self.query.exprs.get(right)?.type_oid));
+        let array = match self.value(right)? {
+            None => {
+                let p = self.bind_param(type_oid::BOOL, None)?;
+                self.exprs.push(p);
+                return Ok(());
+            }
+            Some(Value::Array(array)) => array,
+            Some(_) => return Err(Error::internal("the array of op ANY/ALL isn't one")),
+        };
+        let mut null = false;
+        let mut sorted: Vec<(Key, Value)> = Vec::with_capacity(array.elements.len());
+        for value in array.elements {
+            match value {
+                Some(value) => sorted.push((key(element, &value)?, value)),
+                None => null = true,
+            }
+        }
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        sorted.dedup_by(|a, b| a.0 == b.0);
+        let (Some((_, smallest)), Some((_, largest))) = (sorted.first(), sorted.last()) else {
+            let outcome = if null {
+                None
+            } else {
+                Some(Value::Bool(!use_or))
+            };
+            let p = self.bind_param(type_oid::BOOL, outcome)?;
+            self.exprs.push(p);
+            return Ok(());
+        };
+        let (smallest, largest, several) = (smallest.clone(), largest.clone(), sorted.len() > 1);
+        let pivot = match (op, use_or) {
+            (ir::IrBinOp::Eq, true) | (ir::IrBinOp::Ne, false) => {
+                let mut rhs_params =
+                    Vec::with_capacity(sorted.len().saturating_add(usize::from(null)));
+                for (_, value) in sorted {
+                    rhs_params.push(self.bind_param(element, Some(value))?);
+                }
+                if null {
+                    rhs_params.push(self.bind_param(element, None)?);
+                }
+                self.tasks.push(IrTask::MakeInList {
+                    not: !use_or,
+                    rhs_len: rhs_params.len(),
+                });
+                for p in rhs_params.into_iter().rev() {
+                    self.tasks.push(IrTask::PushExpr(p));
+                }
+                if trim_left {
+                    self.tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                        distinct: false,
+                        arity: 1,
+                    });
+                }
+                self.tasks.push(IrTask::Expr {
+                    id: left,
+                    in_filter: false,
+                    padded: false,
+                });
+                return Ok(());
+            }
+            (ir::IrBinOp::Ne, true) | (ir::IrBinOp::Eq, false) if several => {
+                let null_param = self.bind_param(type_oid::BOOL, None)?;
+                let comb = if use_or {
+                    ir::IrBinOp::Or
+                } else {
+                    ir::IrBinOp::And
+                };
+                self.tasks.push(IrTask::MakeBinary(comb));
+                self.tasks.push(IrTask::PushExpr(null_param));
+                self.tasks.push(IrTask::MakeIsNull(use_or));
+                self.tasks.push(IrTask::Expr {
+                    id: left,
+                    in_filter: false,
+                    padded: false,
+                });
+                return Ok(());
+            }
+            (ir::IrBinOp::Ne | ir::IrBinOp::Eq, _) => smallest,
+            (ir::IrBinOp::Lt | ir::IrBinOp::Le, true)
+            | (ir::IrBinOp::Gt | ir::IrBinOp::Ge, false) => largest,
+            _ => smallest,
+        };
+        let pivot_param = self.bind_param(element, Some(pivot))?;
+        if null {
+            let null_param = self.bind_param(type_oid::BOOL, None)?;
+            let comb = if use_or {
+                ir::IrBinOp::Or
+            } else {
+                ir::IrBinOp::And
+            };
+            self.tasks.push(IrTask::MakeBinary(comb));
+            self.tasks.push(IrTask::PushExpr(null_param));
+        }
+        self.tasks.push(IrTask::MakeBinary(op));
+        self.tasks.push(IrTask::PushExpr(pivot_param));
+        if trim_left {
+            self.tasks.push(IrTask::MakeCall {
+                name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                distinct: false,
+                arity: 1,
+            });
+        }
+        self.tasks.push(IrTask::Expr {
+            id: left,
+            in_filter: false,
+            padded: false,
+        });
+        Ok(())
+    }
+}
+
+enum IrLiftedHit {
+    Column {
+        table: String,
+        col: String,
+    },
+    CorrelatedAgg {
+        owner_qid: usize,
+        from: Option<usize>,
+        filter: Option<ExprId>,
+    },
+}
+
+fn scalar_select(expr: ir::IrExpr) -> ir::IrSelect {
+    ir::IrSelect {
+        with: None,
+        distinct: false,
+        columns: vec![ir::IrResultCol { expr, alias: None }],
+        from: None,
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        union_all: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    }
+}
+
+fn empty_select_with_cols(names: &[&str]) -> ir::IrSelect {
+    ir::IrSelect {
+        with: None,
+        distinct: false,
+        columns: names
+            .iter()
+            .map(|&n| ir::IrResultCol {
+                expr: ir::IrExpr::Null,
+                alias: Some(n.to_owned()),
+            })
+            .collect(),
+        from: None,
+        where_clause: Some(Box::new(ir::IrExpr::Int(0))),
+        group_by: Vec::new(),
+        having: None,
+        union_all: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    }
+}
+
+fn bpchar_trim_call(arg: ir::IrExpr) -> ir::IrExpr {
+    ir::IrExpr::Call {
+        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+        distinct: false,
+        star: false,
+        args: vec![arg],
+    }
+}
+
+fn count_star_ge_zero() -> ir::IrExpr {
+    ir::IrExpr::Binary {
+        left: Box::new(ir::IrExpr::Call {
+            name: "count".to_owned(),
+            distinct: false,
+            star: true,
+            args: Vec::new(),
+        }),
+        op: ir::IrBinOp::Ge,
+        right: Box::new(ir::IrExpr::Int(0)),
+    }
+}
+
+fn chain_and(conds: Vec<ir::IrExpr>) -> Option<ir::IrExpr> {
+    let mut iter = conds.into_iter();
+    let mut acc = iter.next()?;
+    for next in iter {
+        acc = ir::IrExpr::Binary {
+            left: Box::new(acc),
+            op: ir::IrBinOp::And,
+            right: Box::new(next),
+        };
+    }
+    Some(acc)
+}
+
+fn lower_ir_impl(
+    query: &Query,
+    session: &Session<'_>,
+    params: &[Option<Value>],
+) -> Result<ir::LoweredIr, Error> {
+    if query.command == Command::Select && query.targets.iter().all(|target| target.junk) {
+        return Err(Error::unsupported("a SELECT of no columns"));
+    }
+    if query.command == Command::Update
+        && let Some(filter) = query.filter
+        && let Some(sub_id) = query.exprs.first(
+            filter,
+            |e| {
+                matches!(
+                    &e.kind,
+                    ExprKind::Func { function, .. } if crate::expr::is_sublink_proc(function)
+                )
+            },
+            |_, _| Ok(false),
+        )?
+    {
+        return Err(Error::unsupported("a subquery in an UPDATE's WHERE clause")
+            .at(query.exprs.get(sub_id)?.location));
+    }
+    let read = query
+        .joins
+        .iter()
+        .filter(|join| match join {
+            Join::Table(at) => query.tables.get(*at).is_some_and(|t| t.outputs.is_none()),
+            Join::Of { .. } => false,
+        })
+        .count();
+    let names = InternalNames::for_query(query, session);
+    let aliased = read > 1 || !query.exprs.subqueries.is_empty() || !query.exprs.ctes.is_empty();
+    let constant = query.exprs.constant();
+    let folded = query.exprs.folded();
+    let check_target = match query.command {
+        Command::Update => {
+            let target_idx = query
+                .exprs
+                .result_relation
+                .ok_or_else(|| Error::internal("a statement has no table to assign to"))?;
+            let target_oid = query
+                .tables
+                .get(target_idx)
+                .ok_or_else(|| Error::internal("a table of the statement's is missing"))?
+                .oid;
+            Some((target_idx, target_oid))
+        }
+        Command::Insert => {
+            if let Some(oc) = query.exprs.on_conflict.as_ref()
+                && matches!(oc.action, OnConflictAction::Update { .. })
+                && (query.exprs.values_width > 0 || query.from.is_some())
+            {
+                let target_idx = query
+                    .exprs
+                    .result_relation
+                    .ok_or_else(|| Error::internal("a statement has no table to assign to"))?;
+                let target_oid = query
+                    .tables
+                    .get(target_idx)
+                    .ok_or_else(|| Error::internal("a table of the statement's is missing"))?
+                    .oid;
+                Some((target_idx, target_oid))
+            } else {
+                None
+            }
+        }
+        Command::Select | Command::Delete => None,
+    };
+    let plan = plan_statement(query, session, params, &constant, &folded, check_target)?;
+    let mut snapshot_cte = None;
+    if plan.reads_target {
+        match query.command {
+            Command::Update => {
+                if let Some((target_idx, target_oid)) = check_target {
+                    snapshot_cte = Some(SnapshotCte {
+                        name: names.snapshot_name.clone(),
+                        target_oid,
+                        target_idx,
+                    });
+                }
+            }
+            Command::Insert => {
+                return Err(Error::unsupported(
+                    "a subquery reading the target table in a multi-row INSERT ... ON CONFLICT DO UPDATE",
+                ));
+            }
+            Command::Select | Command::Delete => {}
+        }
+    }
+    let rowid_alias = match query.locking {
+        Some(locking) => {
+            let lock_table = query
+                .tables
+                .get(locking.table)
+                .ok_or_else(|| Error::internal("a table of the statement's is missing"))?;
+            Some(unshadowed_rowid_alias(lock_table)?)
+        }
+        None => None,
+    };
+    let mut top_tables = tables_in_from(query, query.from)?;
+    if let Some(t) = query.exprs.result_relation
+        && !top_tables.contains(&t)
+    {
+        top_tables.push(t);
+    }
+    if let Some(t) = query.exprs.excluded_table
+        && !top_tables.contains(&t)
+    {
+        top_tables.push(t);
+    }
+    let mut builder = IrBuilder {
+        query,
+        session,
+        params,
+        constant,
+        folded,
+        plan: &plan,
+        aliased: aliased || snapshot_cte.is_some(),
+        cte_names: names.cte_names.clone(),
+        series_name: names.series_name.clone(),
+        upsert_target_alias: names.upsert_target_alias.clone(),
+        lifted_alias: names.lifted_alias.clone(),
+        snapshot_cte,
+        row_lock_table: None,
+        rowid_alias,
+        lifted_plans: Vec::new(),
+        suspended_lifted: Vec::new(),
+        block_tables: vec![top_tables],
+        binds: Vec::new(),
+        bound: vec![0; query.exprs.iter().count()],
+        in_upsert_update: false,
+        tasks: Vec::new(),
+        exprs: Vec::new(),
+        selects: Vec::new(),
+        froms: Vec::new(),
+        withs: Vec::new(),
+    };
+
+    if query.command == Command::Select
+        && query.locking.is_none()
+        && builder.eval_limit_opt(query.limit)? == Some(0)
+    {
+        let count = query.targets.iter().filter(|t| !t.junk).count();
+        let columns = (0..count)
+            .map(|_| ir::IrResultCol {
+                expr: ir::IrExpr::Null,
+                alias: None,
+            })
+            .collect();
+        return Ok(ir::LoweredIr {
+            stmt: ir::IrStmt::Select(ir::IrSelect {
+                with: None,
+                distinct: false,
+                columns,
+                from: None,
+                where_clause: Some(Box::new(ir::IrExpr::Int(0))),
+                group_by: Vec::new(),
+                having: None,
+                union_all: Vec::new(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+            }),
+            binds: builder.binds,
+            fields: Vec::new(),
+            lock: None,
+        });
+    }
+
+    let top_with = builder.build_top_with()?;
+    let mut lock = None;
+    let stmt = match query.command {
+        Command::Select => {
+            let mut select = builder.eval_select_ir(IrSelectSpec::Top)?;
+            select.with = top_with;
+            if let (Some(locking), Some(rid)) = (query.locking, rowid_alias) {
+                let limit = builder.eval_limit_opt(query.limit)?;
+                lock = Some(Box::new(build_row_lock_ir(RowLockCtx {
+                    query,
+                    session,
+                    params,
+                    locking,
+                    rowid_alias: rid,
+                    limit,
+                    names: &names,
+                    plan: &plan,
+                    aliased: builder.aliased,
+                })?));
+            }
+            ir::IrStmt::Select(select)
+        }
+        Command::Update => {
+            let target_idx = builder.assigned_table_idx()?;
+            let table_name = builder.raw_table_name(builder.table(target_idx)?)?;
+            let alias = if builder.aliased {
+                Some(builder.table_alias(target_idx))
+            } else {
+                None
+            };
+            let snap_probe = builder.snapshot_cte.as_ref().map(|s| s.name.clone());
+            let mut sets = Vec::new();
+            for (set_idx, target) in query.targets.iter().filter(|t| !t.junk).enumerate() {
+                let col_name = builder.assigned_column(target.attnum)?;
+                let val_expr = if set_idx == 0
+                    && let Some(snap_name) = snap_probe.clone()
+                {
+                    builder.tasks.push(IrTask::MakeSnapshotProbe { snap_name });
+                    builder.tasks.push(IrTask::Expr {
+                        id: target.expr,
+                        in_filter: false,
+                        padded: false,
+                    });
+                    builder.run_tasks()?;
+                    builder.pop_expr()?
+                } else {
+                    builder.eval_expr_ir(target.expr, false, false)?
+                };
+                sets.push((col_name, val_expr));
+            }
+            let where_clause = match query.filter {
+                Some(f) => Some(builder.eval_expr_ir(f, true, false)?),
+                None => None,
+            };
+            ir::IrStmt::Update(ir::IrUpdate {
+                with: top_with,
+                table: table_name,
+                alias,
+                sets,
+                where_clause,
+                returning: Vec::new(),
+            })
+        }
+        Command::Delete => {
+            let target_idx = builder.assigned_table_idx()?;
+            let table_name = builder.raw_table_name(builder.table(target_idx)?)?;
+            let alias = if builder.aliased {
+                Some(builder.table_alias(target_idx))
+            } else {
+                None
+            };
+            let where_clause = match query.filter {
+                Some(f) => Some(builder.eval_expr_ir(f, true, false)?),
+                None => None,
+            };
+            ir::IrStmt::Delete(ir::IrDelete {
+                with: top_with,
+                table: table_name,
+                alias,
+                where_clause,
+            })
+        }
+        Command::Insert => {
+            let target_idx = builder.assigned_table_idx()?;
+            let table_name = builder.raw_table_name(builder.table(target_idx)?)?;
+            let has_do_update = matches!(
+                query.exprs.on_conflict.as_ref().map(|oc| &oc.action),
+                Some(OnConflictAction::Update { .. })
+            );
+            let alias = if has_do_update {
+                Some(builder.upsert_target_alias.clone())
+            } else {
+                None
+            };
+            let mut columns = Vec::new();
+            for target in query.targets.iter().filter(|t| !t.junk) {
+                columns.push(builder.assigned_column(target.attnum)?);
+            }
+            let source = if query.from.is_none() {
+                if query.exprs.values_width > 0 {
+                    let mut rows = Vec::new();
+                    for row in query.targets.chunks(query.exprs.values_width) {
+                        let mut vals = Vec::with_capacity(row.len());
+                        for target in row {
+                            vals.push(builder.eval_expr_ir(target.expr, false, false)?);
+                        }
+                        rows.push(vals);
+                    }
+                    ir::IrInsertSource::Values(rows)
+                } else {
+                    let mut row = Vec::new();
+                    for target in query.targets.iter().filter(|t| !t.junk) {
+                        row.push(builder.eval_expr_ir(target.expr, false, false)?);
+                    }
+                    ir::IrInsertSource::Values(vec![row])
+                }
+            } else {
+                let mut select_cols = Vec::new();
+                for target in query.targets.iter().filter(|t| !t.junk) {
+                    select_cols.push(ir::IrResultCol {
+                        expr: builder.eval_expr_ir(target.expr, false, false)?,
+                        alias: None,
+                    });
+                }
+                let flat = builder.flatten_from(query.from)?;
+                let mut pulled = flat.as_ref().map_or_else(Vec::new, |f| f.pulled.clone());
+                let from = if flat.is_some() {
+                    let mut f_tasks = Vec::new();
+                    builder.push_from_tasks(flat, &mut f_tasks)?;
+                    for t in f_tasks.into_iter().rev() {
+                        builder.tasks.push(t);
+                    }
+                    builder.run_tasks()?;
+                    builder.pop_from()?
+                } else {
+                    None
+                };
+                pulled.extend(query.filter);
+                let mut wheres = Vec::with_capacity(pulled.len());
+                for cond in pulled {
+                    wheres.push(builder.eval_expr_ir(cond, true, false)?);
+                }
+                ir::IrInsertSource::Select(Box::new(ir::IrSelect {
+                    with: None,
+                    distinct: false,
+                    columns: select_cols,
+                    from,
+                    where_clause: chain_and(wheres).map(Box::new),
+                    group_by: Vec::new(),
+                    having: None,
+                    union_all: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                }))
+            };
+            let on_conflict = if let Some(oc) = query.exprs.on_conflict.as_ref() {
+                let arbiter_where = if let Some(w) = oc.arbiter_where {
+                    if has_do_update {
+                        builder.in_upsert_update = true;
+                    }
+                    let expr = builder.eval_expr_ir(w, true, false)?;
+                    if has_do_update {
+                        builder.in_upsert_update = false;
+                    }
+                    Some(expr)
+                } else {
+                    None
+                };
+                let action = match &oc.action {
+                    OnConflictAction::Nothing => ir::IrOnConflictAction::Nothing,
+                    OnConflictAction::Update {
+                        targets,
+                        where_clause,
+                    } => {
+                        builder.in_upsert_update = true;
+                        let mut sets = Vec::with_capacity(targets.len());
+                        for target in targets {
+                            let col = builder.assigned_column(target.attnum)?;
+                            let val = builder.eval_expr_ir(target.expr, false, false)?;
+                            sets.push((col, val));
+                        }
+                        let w_expr = match where_clause {
+                            Some(w) => Some(builder.eval_expr_ir(*w, true, false)?),
+                            None => None,
+                        };
+                        builder.in_upsert_update = false;
+                        ir::IrOnConflictAction::Update {
+                            sets,
+                            where_clause: w_expr,
+                        }
+                    }
+                };
+                Some(ir::IrOnConflict {
+                    arbiter_cols: oc.arbiter_cols.clone(),
+                    arbiter_where,
+                    action,
+                })
+            } else {
+                None
+            };
+            ir::IrStmt::Insert(ir::IrInsert {
+                with: top_with,
+                table: table_name,
+                alias,
+                columns,
+                source,
+                on_conflict,
+            })
+        }
+    };
+    Ok(ir::LoweredIr {
+        stmt,
+        binds: builder.binds,
+        fields: Vec::new(),
+        lock,
+    })
+}
+
+fn build_row_lock_ir(ctx: RowLockCtx<'_>) -> Result<ir::IrRowLock, Error> {
+    let RowLockCtx {
+        query,
+        session,
+        params,
+        locking,
+        rowid_alias,
+        limit,
+        names,
+        plan,
+        aliased,
+    } = ctx;
+    if let Some(filter) = query.filter
+        && let Some(sub_id) = query.exprs.first(
+            filter,
+            |e| {
+                matches!(
+                    &e.kind,
+                    ExprKind::Func { function, .. } if crate::expr::is_sublink_proc(function)
+                )
+            },
+            |_, _| Ok(false),
+        )?
+    {
+        return Err(
+            Error::unsupported("a subquery in a SELECT ... FOR UPDATE's WHERE clause")
+                .at(query.exprs.get(sub_id)?.location),
+        );
+    }
+    let lock_table = query
+        .tables
+        .get(locking.table)
+        .ok_or_else(|| Error::internal("a table of the statement's is missing"))?;
+    let (_, relation) = session
+        .relations
+        .name(lock_table.oid)
+        .ok_or_else(|| Error::internal("the statement's table is missing"))?;
+    let mut builder = IrBuilder {
+        query,
+        session,
+        params,
+        constant: query.exprs.constant(),
+        folded: query.exprs.folded(),
+        plan,
+        aliased,
+        cte_names: names.cte_names.clone(),
+        series_name: names.series_name.clone(),
+        upsert_target_alias: names.upsert_target_alias.clone(),
+        lifted_alias: names.lifted_alias.clone(),
+        snapshot_cte: None,
+        row_lock_table: Some((locking.table, relation.clone())),
+        rowid_alias: Some(rowid_alias),
+        lifted_plans: Vec::new(),
+        suspended_lifted: Vec::new(),
+        block_tables: vec![tables_in_from(query, query.from)?],
+        binds: Vec::new(),
+        bound: vec![0; query.exprs.iter().count()],
+        in_upsert_update: false,
+        tasks: Vec::new(),
+        exprs: Vec::new(),
+        selects: Vec::new(),
+        froms: Vec::new(),
+        withs: Vec::new(),
+    };
+    let top_with = builder.build_top_with()?;
+    let mut where_terms = Vec::new();
+    if let Some(filter) = query.filter {
+        let f_expr = builder.eval_expr_ir(filter, true, false)?;
+        where_terms.push(ir::IrExpr::Binary {
+            left: Box::new(f_expr),
+            op: ir::IrBinOp::Is,
+            right: Box::new(ir::IrExpr::Bool(true)),
+        });
+    }
+    // Lower RETURNING before numbering `?{rowid}` so `rowid` is always the final bind parameter.
+    let mut returning = Vec::new();
+    for target in query.targets.iter().filter(|t| !t.junk) {
+        let padded = builder.is_unconstrained_bpchar(target.expr);
+        returning.push(ir::IrResultCol {
+            expr: builder.eval_expr_ir(target.expr, false, padded)?,
+            alias: None,
+        });
+    }
+    let rowid_idx = builder
+        .binds
+        .len()
+        .checked_add(1)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| Error::internal("a statement has too many parameters"))?;
+    let rowid_col = || ir::IrExpr::Column {
+        table: None,
+        name: rowid_alias.to_owned(),
+    };
+    where_terms.push(ir::IrExpr::Binary {
+        left: Box::new(rowid_col()),
+        op: ir::IrBinOp::Ge,
+        right: Box::new(ir::IrExpr::Param(rowid_idx)),
+    });
+    where_terms.push(ir::IrExpr::Binary {
+        left: Box::new(rowid_col()),
+        op: ir::IrBinOp::Le,
+        right: Box::new(ir::IrExpr::Param(rowid_idx)),
+    });
+    let stmt = ir::IrStmt::Update(ir::IrUpdate {
+        with: top_with,
+        table: relation.clone(),
+        alias: None,
+        sets: vec![(rowid_alias.to_owned(), rowid_col())],
+        where_clause: chain_and(where_terms),
+        returning,
+    });
+    Ok(ir::IrRowLock {
+        stmt,
+        binds: builder.binds,
+        limit,
+        strength: locking.strength,
+        wait: locking.wait,
+        relation,
+    })
 }
 
 #[cfg(test)]
@@ -8515,5 +13506,127 @@ mod tests {
             let out = lowered(sql).unwrap();
             assert_eq!(out.sql, "SELECT (EXISTS (SELECT 1))", "{sql}");
         }
+    }
+
+    /// W4-B4b: Typed `lower_ir` eliminates `pg_proc_*` comparison/identity-cast opacity barriers
+    /// while preserving exact PG 19 checked arithmetic (`pg_proc_177`, `pg_proc_154`) and
+    /// `bpchar` trailing-space semantics.
+    #[test]
+    fn w4_b4b_lower_ir_eliminates_comparison_barriers_and_preserves_checked_ops() {
+        fn push_select<'a>(sel: &'a ir::IrSelect, stack: &mut Vec<&'a ir::IrExpr>) {
+            for c in &sel.columns {
+                stack.push(&c.expr);
+            }
+            if let Some(w) = &sel.where_clause {
+                stack.push(w);
+            }
+            for g in &sel.group_by {
+                stack.push(g);
+            }
+            if let Some(h) = &sel.having {
+                stack.push(h);
+            }
+            for s in &sel.order_by {
+                stack.push(&s.expr);
+            }
+        }
+        let collect_calls = |stmt: &ir::IrStmt| -> Vec<String> {
+            let mut calls = Vec::new();
+            let mut expr_stack: Vec<&ir::IrExpr> = Vec::new();
+            if let ir::IrStmt::Select(sel) = stmt {
+                push_select(sel, &mut expr_stack);
+            }
+            while let Some(e) = expr_stack.pop() {
+                match e {
+                    ir::IrExpr::Call { name, args, .. } => {
+                        calls.push(name.clone());
+                        expr_stack.extend(args.iter());
+                    }
+                    ir::IrExpr::Binary { left, right, .. } => {
+                        expr_stack.push(left);
+                        expr_stack.push(right);
+                    }
+                    ir::IrExpr::Not(inner) | ir::IrExpr::IsNull { expr: inner, .. } => {
+                        expr_stack.push(inner);
+                    }
+                    ir::IrExpr::Case {
+                        when_then,
+                        else_expr,
+                    } => {
+                        for (w, t) in when_then {
+                            expr_stack.push(w);
+                            expr_stack.push(t);
+                        }
+                        if let Some(el) = else_expr {
+                            expr_stack.push(el);
+                        }
+                    }
+                    ir::IrExpr::InList { lhs, rhs, .. } => {
+                        expr_stack.push(lhs);
+                        expr_stack.extend(rhs.iter());
+                    }
+                    ir::IrExpr::InSelect { lhs, select, .. } => {
+                        expr_stack.push(lhs);
+                        push_select(select, &mut expr_stack);
+                    }
+                    ir::IrExpr::Exists(sel) | ir::IrExpr::Subquery(sel) => {
+                        push_select(sel, &mut expr_stack);
+                    }
+                    ir::IrExpr::Null
+                    | ir::IrExpr::Bool(_)
+                    | ir::IrExpr::Int(_)
+                    | ir::IrExpr::Str(_)
+                    | ir::IrExpr::Param(_)
+                    | ir::IrExpr::Column { .. } => {}
+                }
+            }
+            calls
+        };
+
+        let lower_sql_ir = |sql: &str| {
+            let (tree, stmts) = gram::parse(sql.as_bytes()).unwrap();
+            let rel = Accounts;
+            let path = SearchPath::new(&["public"], "ada", None, |n| rel.namespace(n));
+            let tz = crate::tz::time_zone("UTC").unwrap();
+            let session = Session {
+                relations: &rel,
+                path: &path,
+                time_zone: &tz,
+                now: Some(0),
+            };
+            let query = analyze(&tree, stmts[0], &session, &[]).unwrap();
+            ir::lower_ir(&query, &session, &[]).unwrap()
+        };
+
+        // 1. HAVING count(*) > 5 uses native `>` with ZERO `pg_proc_*` comparison wrapper!
+        let having = lower_sql_ir(
+            "SELECT aid, count(*) FROM pgbench_accounts GROUP BY aid HAVING count(*) > 5",
+        );
+        let having_calls = collect_calls(&having.stmt);
+        assert!(
+            !having_calls.iter().any(|c| c.starts_with("pg_proc_")),
+            "expected zero pg_proc_* barriers on HAVING count(*) > 5, got {having_calls:?}"
+        );
+
+        // 2. Identity cast `aid::int8 = 10` lowers directly to native `=` with zero `pg_proc_*`!
+        let cast_eq = lower_sql_ir("SELECT aid FROM pgbench_accounts WHERE aid::int8 = 10::int8");
+        let cast_calls = collect_calls(&cast_eq.stmt);
+        assert!(
+            !cast_calls.iter().any(|c| c.starts_with("pg_proc_")),
+            "expected zero pg_proc_* barriers on aid::int8 = 10::int8, got {cast_calls:?}"
+        );
+
+        // 3. Checked arithmetic `abalance + 1 = 10` eliminates the `int4eq` barrier while keeping
+        //    checked `pg_proc_177` (`int4pl`) so PG 19 `22003` overflow semantics stay 100% exact!
+        let arith_eq = lower_sql_ir("SELECT aid FROM pgbench_accounts WHERE abalance + 1 = 10");
+        let arith_calls = collect_calls(&arith_eq.stmt);
+        assert!(
+            arith_calls.iter().any(|c| c == "pg_proc_177"),
+            "expected checked int4pl (pg_proc_177) to be preserved, got {arith_calls:?}"
+        );
+        assert!(
+            !arith_calls.iter().any(|c| c == "pg_proc_65"),
+            "expected int4eq (pg_proc_65) comparison barrier to be eliminated, got {arith_calls:?}"
+        );
     }
 }

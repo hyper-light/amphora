@@ -11,24 +11,30 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::num::NonZero;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use amphora_engine::dialect::postgres::to_engine;
 use amphora_engine::storage::versioned::switch::Level;
-use amphora_engine::{LimboError, Numeric, Statement, StepResult, Value as Stored, ValueRef};
+use amphora_engine::{
+    Connection, LimboError, Numeric, Statement, StepResult, Value as Stored, ValueRef,
+};
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
-use amphora_pg_analysis::array::Dimension;
 use amphora_pg_analysis::datetime::{self, TimeZone};
 use amphora_pg_analysis::expr::{ExprId, Exprs, Series, Table};
+use amphora_pg_analysis::lower::ir::{
+    self, IrExpr, IrInsert, IrInsertSource, IrStmt, any_point_select_ir, lower_ir,
+    lower_ir_without_fields,
+};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
-    Array, Column, Expr, ExprKind, Field, Lowered, Query, Target, Value, analyze, binary, fields,
-    input, lower_without_fields,
+    Array, Column, Expr, ExprKind, Field, Query, Target, Value, analyze, binary, fields, input,
+    lower, lower_without_fields,
 };
 use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
-use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
+use amphora_pg_parser::tree::{LockWait, Node, NodeId, TransactionStmtKind, Tree};
 
 use super::execute::{
     Block, ChangeSource, Executor, LeasedCharge, Ran, ScratchCharge, Stop, Undone, aborted,
@@ -58,13 +64,79 @@ pub(super) enum FusedCell {
     Const(Stored),
 }
 
+/// Engine statement representation produced by direct typed `pg_bridge` (zero SQL-string
+/// round-trip) or the SQL-string `lower()` fallback.
+#[derive(Clone)]
+pub(super) enum StmtSource {
+    Bridged {
+        stmt: Arc<engine_ast::Stmt>,
+        heap_bytes: usize,
+    },
+    Sql(Arc<str>),
+}
+
+impl StmtSource {
+    pub(super) fn bridged(stmt: engine_ast::Stmt) -> Self {
+        let heap_bytes = Connection::pg_stmt_heap_bytes(&stmt);
+        Self::Bridged {
+            stmt: Arc::new(stmt),
+            heap_bytes,
+        }
+    }
+
+    pub(super) fn held_bytes(&self) -> usize {
+        match self {
+            Self::Bridged { heap_bytes, .. } => std::mem::size_of::<usize>()
+                .saturating_mul(2)
+                .saturating_add(*heap_bytes),
+            Self::Sql(sql) => std::mem::size_of::<usize>()
+                .saturating_mul(2)
+                .saturating_add(sql.len()),
+        }
+    }
+
+    pub(super) fn prepare(&self, conn: &Arc<Connection>) -> Result<Statement, LimboError> {
+        match self {
+            Self::Bridged { stmt, .. } => conn.prepare_pg_ast_shared(Arc::clone(stmt)),
+            Self::Sql(sql) => conn.prepare(sql),
+        }
+    }
+
+    fn key(&self) -> CompiledKey {
+        match self {
+            Self::Bridged { stmt, .. } => CompiledKey::Bridged(Arc::clone(stmt)),
+            Self::Sql(sql) => CompiledKey::Sql(Arc::clone(sql)),
+        }
+    }
+}
+
+/// A `SELECT ... FOR UPDATE` row-locking sub-statement lowered either directly into typed AST or
+/// via SQL fallback.
+#[derive(Clone)]
+pub(super) struct RowLockStmt {
+    pub(super) source: StmtSource,
+    pub(super) binds: Vec<(u32, Option<Value>)>,
+    pub(super) relation: String,
+    pub(super) wait: LockWait,
+    pub(super) limit: Option<i64>,
+}
+
+/// A lowered PG statement ready to compile and bind on an engine [`Connection`].
+#[derive(Clone)]
+pub(super) struct LoweredStmt {
+    pub(super) source: StmtSource,
+    pub(super) binds: Vec<(u32, Option<Value>)>,
+    pub(super) fields: Vec<Field>,
+    pub(super) lock: Option<Box<RowLockStmt>>,
+}
+
 /// Pre-analyzed metadata for a plain single-row `INSERT INTO <table> (<cols>) VALUES (...)`
 /// eligible for PG v3 pipeline fusion onto `Connection::bulk_insert_rows`.
 pub(super) struct FusedInsertPlan {
     pub(super) table: String,
     pub(super) columns: Vec<String>,
     pub(super) cells: Vec<(u32, FusedCell)>,
-    pub(super) insert_sql: String,
+    pub(super) insert_source: StmtSource,
     pub(super) schema_version: u32,
     pub(super) table_col_count: usize,
     pub(super) index_count: usize,
@@ -134,7 +206,7 @@ impl FusedInsertPlan {
             .fold(0, usize::saturating_add);
         std::mem::size_of::<Self>()
             .saturating_add(self.table.len())
-            .saturating_add(self.insert_sql.len())
+            .saturating_add(self.insert_source.held_bytes())
             .saturating_add(cols_bytes)
             .saturating_add(cells_bytes)
     }
@@ -230,14 +302,14 @@ enum ParamBinding {
     CurrentTimestampLocal,
 }
 
-/// Pre-lowered engine SQL and bind-slot mapping compiled once per schema generation on
-/// [`Analyzed`]. Eliminates per-`Bind` `lower_without_fields` calls and SQL string construction
-/// across steady-state prepared `SELECT`, `UPDATE`, `INSERT`, and `DELETE`.
+/// Pre-lowered engine statement source and bind-slot mapping compiled once per schema generation on
+/// [`Analyzed`]. Eliminates per-`Bind` lowering calls and SQL-string round-trips across steady-state
+/// prepared `SELECT`, `UPDATE`, `INSERT`, and `DELETE`.
 struct WireTemplatePlan {
-    sql: Box<str>,
+    source: StmtSource,
     bindings: Box<[ParamBinding]>,
     /// True when `NULL` wire values preserve exact PostgreSQL strict-NULL evaluation semantics
-    /// without needing plan-time `lower_without_fields` folding.
+    /// without needing plan-time lowering folding.
     null_safe: bool,
     /// True when every wire parameter can decode straight from PG wire bytes into engine `Stored`
     /// with zero intermediate `PgValue` / `Vec<Option<Value>>` allocation.
@@ -261,7 +333,7 @@ impl WireTemplatePlan {
         std::mem::size_of::<usize>()
             .saturating_mul(2)
             .saturating_add(std::mem::size_of::<Self>())
-            .saturating_add(self.sql.len())
+            .saturating_add(self.source.held_bytes())
             .saturating_add(std::mem::size_of_val(self.bindings.as_ref()))
             .saturating_add(bindings_extra)
     }
@@ -631,11 +703,11 @@ impl AnyKeysScratch {
 
 /// Pre-lowered point-`SELECT` template for `SELECT <cols> FROM <t> WHERE <pk> = ANY($1)`.
 ///
-/// Compiles once per schema generation to `SELECT <cols> FROM <t> WHERE (<pk> = ?1)`; runtime
-/// binds decode the array parameter into deduplicated sorted `i64` keys and execute ONE AMAC
-/// batch via `Statement::try_stream_point_batch_fast[_in_burst]` with zero per-bind `lower()`.
+/// Compiles once per schema generation directly via typed `pg_bridge` AST (`WHERE (<pk> = ?1)`);
+/// runtime binds decode the array parameter into deduplicated sorted `i64` keys and execute ONE
+/// AMAC batch via `Statement::try_stream_point_batch_fast[_in_burst]` with zero per-bind `lower()`.
 pub(super) struct AnyPointPlan {
-    point_sql: Box<str>,
+    point_source: StmtSource,
     array_oid: u32,
     elem_oid: u32,
     /// Cached `Statement::is_point_select_batch_eligible()` verdict for this schema generation.
@@ -647,7 +719,7 @@ impl AnyPointPlan {
         std::mem::size_of::<usize>()
             .saturating_mul(2)
             .saturating_add(std::mem::size_of::<Self>())
-            .saturating_add(self.point_sql.len())
+            .saturating_add(self.point_source.held_bytes())
     }
 }
 
@@ -777,14 +849,21 @@ struct Analyzed {
     _held: Option<LeasedCharge>,
 }
 
-/// An engine program, ready to run, and what it was compiled from: the lowered text (or `None`
-/// when compiled from `Analyzed::template` for `generation`) and the schema generation. A Bind
-/// lowering to the same text (or matching the same template) at the same generation runs it rather
-/// than compiling its own; the engine recompiles a program whose connection settings changed
-/// (its `PrepareContext`).
+/// Cache identity of a compiled [`Prepared`] program.
+#[derive(PartialEq)]
+enum CompiledKey {
+    Template,
+    Bridged(Arc<engine_ast::Stmt>),
+    Sql(Arc<str>),
+}
+
+/// An engine program, ready to run, and what it was compiled from: its typed bridged AST, lowered
+/// SQL fallback, or `CompiledKey::Template` for `Analyzed::template` at `generation`. A Bind
+/// matching the same key at the same generation runs it rather than compiling its own; the engine
+/// recompiles a program whose connection settings changed (its `PrepareContext`).
 pub(super) struct Compiled {
     statement: Statement,
-    sql: Option<String>,
+    key: CompiledKey,
     generation: u64,
     held: Option<Charge>,
 }
@@ -811,9 +890,9 @@ impl Keep {
         self.home
     }
 
-    /// Gives `statement`, compiled from `sql`, back to the statement it came from, in place of any
-    /// program kept there; a program that can't be made ready again is let go.
-    pub(super) fn give_back(self, mut statement: Statement, sql: String) {
+    /// Gives `statement`, compiled from `source`, back to the statement it came from, in place of
+    /// any program kept there; a program that can't be made ready again is let go.
+    pub(super) fn give_back(self, mut statement: Statement, source: &StmtSource) {
         if statement.reset().is_err() {
             return;
         }
@@ -821,7 +900,7 @@ impl Keep {
         if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
             *kept = Some(Compiled {
                 statement,
-                sql: Some(sql),
+                key: source.key(),
                 generation: self.generation,
                 held: self.held,
             });
@@ -838,7 +917,7 @@ impl Keep {
         if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
             *kept = Some(Compiled {
                 statement,
-                sql: None,
+                key: CompiledKey::Template,
                 generation: self.generation,
                 held: self.held,
             });
@@ -847,12 +926,24 @@ impl Keep {
 }
 
 impl Prepared {
-    /// Its kept program, taken to run, where it was compiled from `sql` at `generation`. A kept
+    /// Its kept program, taken to run, where it was compiled from `source` at `generation`. A kept
     /// program that wasn't is let go: the generation it was compiled at never comes back, and the
     /// program this run compiles takes its place.
-    fn take_compiled(&self, sql: &str, generation: u64) -> Option<(Statement, Option<Charge>)> {
+    fn take_compiled(
+        &self,
+        source: &StmtSource,
+        generation: u64,
+    ) -> Option<(Statement, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
-        if kept.generation == generation && kept.sql.as_deref() == Some(sql) {
+        let matches = kept.generation == generation
+            && match (&kept.key, source) {
+                (CompiledKey::Bridged(a), StmtSource::Bridged { stmt: b, .. }) => {
+                    Arc::ptr_eq(a, b) || a == b
+                }
+                (CompiledKey::Sql(a), StmtSource::Sql(b)) => a.as_ref() == b.as_ref(),
+                _ => false,
+            };
+        if matches {
             Some((kept.statement, kept.held))
         } else {
             None
@@ -863,7 +954,7 @@ impl Prepared {
     /// [`WireTemplatePlan`] at `generation` (zero SQL string comparison).
     fn take_template_compiled(&self, generation: u64) -> Option<(Statement, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
-        if kept.generation == generation && kept.sql.is_none() {
+        if kept.generation == generation && kept.key == CompiledKey::Template {
             Some((kept.statement, kept.held))
         } else {
             None
@@ -894,19 +985,32 @@ impl Prepared {
 }
 
 /// What a compiled program is charged with: what the engine counts the statement holding
-/// (`Statement::memory_footprint_bytes`: itself, its program, registers, bound parameters and
-/// cursors, at their allocated capacity), and the lowered text it was compiled from, which
-/// [`Compiled`] keeps beside it. A program the engine shares between statements is charged to each.
-fn compiled_bytes(statement: &Statement, lowered: &Lowered) -> usize {
+/// (`Statement::memory_footprint_bytes`: itself, its program, registers, bound parameters,
+/// cursors, and any owned `BridgedAst`), plus the SQL key buffer when `StmtSource::Sql` keeps a
+/// separate `Arc<str>`. `StmtSource::Bridged` shares the exact same `Arc<ast::Stmt>` already
+/// counted inside `PreparedProgram::bridged_ast`, so it is not charged twice.
+fn compiled_bytes(statement: &Statement, lowered: &LoweredStmt) -> usize {
+    let extra_key_bytes = match &lowered.source {
+        StmtSource::Bridged { .. } => 0,
+        StmtSource::Sql(_) => lowered.source.held_bytes(),
+    };
     statement
         .memory_footprint_bytes()
-        .saturating_add(lowered.sql.capacity())
+        .saturating_add(extra_key_bytes)
 }
 
-/// Charge for a compiled [`WireTemplatePlan`] program (whose SQL text is already charged inside
-/// [`Analyzed`], so [`Compiled`] holds no duplicate SQL `String`).
-fn compiled_template_bytes(statement: &Statement) -> usize {
-    statement.memory_footprint_bytes()
+/// Charge for a compiled template program (`WireTemplatePlan` / `AnyPointPlan` /
+/// `FusedInsertPlan`) whose `StmtSource` is already charged inside [`Analyzed`]. For
+/// `StmtSource::Bridged`, `PreparedProgram::bridged_ast` shares the same `Arc<ast::Stmt>` via
+/// `Arc::clone`, so its `heap_bytes` are deducted to avoid double-charging `Use::Sessions`.
+fn compiled_template_bytes(statement: &Statement, source: &StmtSource) -> usize {
+    let shared_ast_bytes = match source {
+        StmtSource::Bridged { heap_bytes, .. } => *heap_bytes,
+        StmtSource::Sql(_) => 0,
+    };
+    statement
+        .memory_footprint_bytes()
+        .saturating_sub(shared_ast_bytes)
 }
 
 /// The bytes `items`' buffer holds, used or not.
@@ -977,11 +1081,11 @@ enum Run {
     },
     Show(String),
     /// A statement that changes rows, lowered dynamically, and its prepared statement.
-    Change(Command, Lowered, Rc<Prepared>),
+    Change(Command, LoweredStmt, Rc<Prepared>),
     /// A pre-bound `WireTemplatePlan` DML statement ready to execute without lowering.
     ChangeTemplate {
         command: Command,
-        sql: Box<str>,
+        source: StmtSource,
         values: Vec<Stored>,
         prepared: Rc<Prepared>,
     },
@@ -1010,8 +1114,8 @@ enum Planned {
     /// What the planner leaves to the run refuses it there.
     Refused(PgError),
     /// A SELECT, whose program [`Executor::compiled`] gives.
-    Select(Lowered),
-    Change(Command, Lowered),
+    Select(LoweredStmt),
+    Change(Command, LoweredStmt),
 }
 
 /// A Bind's result formats, which name none, one for every column, or one each.
@@ -1779,7 +1883,8 @@ fn build_wire_template(
         probe_b.push(Some(b));
     }
 
-    let base = lower_without_fields(query, session_a, &probe_a).ok()?;
+    let base = lower_ir_without_fields(query, session_a, &probe_a).ok()?;
+    let ast = Connection::pg_ir_to_ast(&base.stmt).ok()?;
     let mut slots: Vec<Option<ParamBinding>> = std::iter::repeat_with(|| None)
         .take(base.binds.len())
         .collect();
@@ -1791,11 +1896,11 @@ fn build_wire_template(
         if let Some(slot) = perturbed.get_mut(j) {
             *slot = b_val.clone();
         }
-        let next = lower_without_fields(query, session_a, &perturbed).ok()?;
+        let next = lower_ir_without_fields(query, session_a, &perturbed).ok()?;
         if let Some(slot) = perturbed.get_mut(j) {
             *slot = a_val.clone();
         }
-        if next.sql != base.sql || next.binds.len() != base.binds.len() {
+        if next.stmt != base.stmt || next.binds.len() != base.binds.len() {
             return None;
         }
         let mut matched_any = false;
@@ -1825,8 +1930,8 @@ fn build_wire_template(
     }
 
     if has_current_timestamp {
-        let ts_next = lower_without_fields(query, session_b, &probe_a).ok()?;
-        if ts_next.sql != base.sql || ts_next.binds.len() != base.binds.len() {
+        let ts_next = lower_ir_without_fields(query, session_b, &probe_a).ok()?;
+        if ts_next.stmt != base.stmt || ts_next.binds.len() != base.binds.len() {
             return None;
         }
         let now_a = session_a.now?;
@@ -1883,7 +1988,7 @@ fn build_wire_template(
         .iter()
         .all(|oid| is_direct_wire_decode_type(*oid));
     Some(WireTemplatePlan {
-        sql: base.sql.into_boxed_str(),
+        source: StmtSource::bridged(ast),
         bindings: bindings.into_boxed_slice(),
         null_safe,
         direct_wire_decode,
@@ -1891,10 +1996,10 @@ fn build_wire_template(
 }
 
 /// Builds a fail-closed [`AnyPointPlan`] for single-table `SELECT <cols> FROM <t> WHERE <pk> = ANY($1)`
-/// over `int4[]` or `int8[]`, rewriting the single-element lowered SQL `WHERE (<pk> IN (?1))`
-/// into `WHERE (<pk> = ?1)` so the engine's existing `DirectPlan::PointSelect` and
+/// over `int4[]` or `int8[]`, lowering directly via `any_point_select_ir` into a `WHERE <pk> = ?1`
+/// bridged AST so the engine's existing `DirectPlan::PointSelect` and
 /// `Statement::try_stream_point_batch_fast[_in_burst]` execute an array of `K` keys in ONE AMAC
-/// batch with zero per-bind `lower()` calls.
+/// batch with zero per-bind `lower()` calls or SQL string rewriting.
 fn build_any_point_plan(
     query: &Query,
     node: &Node,
@@ -1936,9 +2041,9 @@ fn build_any_point_plan(
     let [array_oid] = query.params.as_slice() else {
         return None;
     };
-    let (elem_oid, expected_op, probe_elem) = match *array_oid {
-        INT4ARRAY_OID => (type_oid::INT4, "int4eq", Value::Int4(101)),
-        INT8ARRAY_OID => (type_oid::INT8, "int8eq", Value::Int8(1001)),
+    let (elem_oid, expected_op) = match *array_oid {
+        INT4ARRAY_OID => (type_oid::INT4, "int4eq"),
+        INT8ARRAY_OID => (type_oid::INT8, "int8eq"),
         _ => return None,
     };
     let filter_id = query.filter?;
@@ -1999,24 +2104,10 @@ fn build_any_point_plan(
     if param_count != 1 {
         return None;
     }
-    let probe_array = Value::Array(Array {
-        element: elem_oid,
-        dimensions: vec![Dimension {
-            lower: 1,
-            length: 1,
-        }],
-        elements: vec![Some(probe_elem.clone())],
-    });
-    let base = lower_without_fields(query, session_a, &[Some(probe_array)]).ok()?;
-    if base.binds.len() != 1 || base.binds.first() != Some(&(elem_oid, Some(probe_elem))) {
-        return None;
-    }
-    let prefix = base.sql.strip_suffix(" IN (?1))")?;
-    let mut point_sql = String::with_capacity(prefix.len().saturating_add(6));
-    point_sql.push_str(prefix);
-    point_sql.push_str(" = ?1)");
+    let point_ir = any_point_select_ir(query, session_a)?;
+    let point_ast = Connection::pg_ir_to_ast(&point_ir).ok()?;
     Some(AnyPointPlan {
-        point_sql: point_sql.into_boxed_str(),
+        point_source: StmtSource::bridged(point_ast),
         array_oid: *array_oid,
         elem_oid,
         eligible: Cell::new(None),
@@ -2124,7 +2215,10 @@ fn same_row_type(given: Option<&[Field]>, now: Option<&[Field]>) -> bool {
 }
 
 /// Binds `lowered`'s parameters' values to `statement`, `?1` first.
-pub(super) fn bind_lowered(statement: &mut Statement, lowered: &Lowered) -> Result<(), LimboError> {
+pub(super) fn bind_lowered(
+    statement: &mut Statement,
+    lowered: &LoweredStmt,
+) -> Result<(), LimboError> {
     for (at, (type_oid, value)) in lowered.binds.iter().enumerate() {
         let value = match value {
             None => Stored::Null,
@@ -2139,7 +2233,7 @@ pub(super) fn bind_lowered(statement: &mut Statement, lowered: &Lowered) -> Resu
 }
 
 /// A lowered INSERT's or UPDATE's bytes as they are held.
-fn change_bytes(lowered: &Lowered) -> usize {
+fn change_bytes(lowered: &LoweredStmt) -> usize {
     lowered
         .binds
         .iter()
@@ -2150,7 +2244,7 @@ fn change_bytes(lowered: &Lowered) -> usize {
             };
             std::mem::size_of::<(u32, Option<Value>)>().saturating_add(text)
         })
-        .fold(lowered.sql.len(), usize::saturating_add)
+        .fold(lowered.source.held_bytes(), usize::saturating_add)
 }
 
 /// A row's bytes as they are held.
@@ -2549,20 +2643,25 @@ impl Executor {
             .map(default_payload_bytes)
             .fold(0usize, usize::saturating_add);
 
-        let quote = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
-        let col_list: Vec<String> = columns.iter().map(|c| quote(c)).collect();
-        let binds: Vec<String> = (1..=columns.len()).map(|n| format!("?{n}")).collect();
-        let insert_sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
-            quote(&relname),
-            col_list.join(", "),
-            binds.join(", ")
-        );
+        let mut row_params = Vec::with_capacity(columns.len());
+        for idx in 0..columns.len() {
+            let num = u32::try_from(idx.checked_add(1)?).ok()?;
+            row_params.push(IrExpr::Param(num));
+        }
+        let insert_ir = IrStmt::Insert(IrInsert {
+            with: None,
+            table: relname.clone(),
+            alias: None,
+            columns: columns.clone(),
+            source: IrInsertSource::Values(vec![row_params]),
+            on_conflict: None,
+        });
+        let insert_ast = Connection::pg_ir_to_ast(&insert_ir).ok()?;
         Some(FusedInsertPlan {
             table: relname,
             columns,
             cells,
-            insert_sql,
+            insert_source: StmtSource::bridged(insert_ast),
             schema_version,
             table_col_count,
             index_count,
@@ -2815,7 +2914,7 @@ impl Executor {
 
         enum SelectProgram {
             Template(Statement, Keep),
-            Lowered(Statement, Keep, String),
+            Lowered(Statement, Keep, StmtSource),
             Refused(PgError),
         }
 
@@ -2848,12 +2947,12 @@ impl Executor {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
                     let sql = prepared.sql.as_str();
                     let session = self.analysis(Some(self.began));
-                    match lower_without_fields(&query, &session, &params) {
+                    match self.lower_direct(&query, &session, &params, false) {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                         Err(error) => return Err(refusal(error, sql)),
                         Ok(lowered) => {
                             let (statement, keep) = self.compiled(prepared, &lowered)?;
-                            SelectProgram::Lowered(statement, keep, lowered.sql)
+                            SelectProgram::Lowered(statement, keep, lowered.source)
                         }
                     }
                 };
@@ -2901,13 +3000,13 @@ impl Executor {
                 }
                 sent
             }
-            SelectProgram::Lowered(mut statement, keep, sql) => {
+            SelectProgram::Lowered(mut statement, keep, source) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back(statement, sql);
+                    keep.give_back(statement, &source);
                 } else {
                     drop(statement);
-                    drop(sql);
+                    drop(source);
                     drop(keep);
                 }
                 sent
@@ -3035,7 +3134,7 @@ impl Executor {
                         let running = Self::suspended_template_change(
                             statement,
                             command,
-                            Box::from(tpl.sql.as_ref()),
+                            tpl.source.clone(),
                             values,
                             in_block,
                             keep,
@@ -3063,7 +3162,7 @@ impl Executor {
                                 self.insert_retry_template_portal(
                                     "",
                                     command,
-                                    Box::from(tpl.sql.as_ref()),
+                                    tpl.source.clone(),
                                     values,
                                     prepared,
                                 )?;
@@ -3080,10 +3179,10 @@ impl Executor {
                         };
                         if let Some(values) = retry_values {
                             conn.renew_snapshot().map_err(engine)?;
-                            let sql: Box<str> = Box::from(tpl.sql.as_ref());
+                            let source = tpl.source.clone();
                             let running = self.begin_template_change(
                                 command,
-                                sql.clone(),
+                                source.clone(),
                                 values.clone(),
                                 prepared,
                             )?;
@@ -3092,7 +3191,7 @@ impl Executor {
                                 Err(Stop::Wait { running: None, .. }) => {
                                     drop(portal_charge);
                                     self.insert_retry_template_portal(
-                                        "", command, sql, values, prepared,
+                                        "", command, source, values, prepared,
                                     )?;
                                 }
                                 Err(Stop::Wait {
@@ -3137,7 +3236,7 @@ impl Executor {
             .as_ref()
             .filter(|t| t.null_safe || params.iter().all(Option::is_some))
         {
-            let sql: Box<str> = Box::from(tpl.sql.as_ref());
+            let source = tpl.source.clone();
             let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
             out.extend_from_slice(&wire::BIND_COMPLETE);
             if unit.describe {
@@ -3148,12 +3247,12 @@ impl Executor {
             self.ensure_transaction()?;
             self.take_snapshot()?;
             let running =
-                self.begin_template_change(command, sql.clone(), values.clone(), prepared)?;
+                self.begin_template_change(command, source.clone(), values.clone(), prepared)?;
             let ran = self.change(running, out);
             match &ran {
                 Err(Stop::Wait { running: None, .. }) => {
                     drop(portal_charge);
-                    self.insert_retry_template_portal("", command, sql, values, prepared)?;
+                    self.insert_retry_template_portal("", command, source, values, prepared)?;
                 }
                 Err(Stop::Wait {
                     running: Some(_), ..
@@ -3182,7 +3281,7 @@ impl Executor {
         let sql_str = prepared.sql.as_str();
         let lowered = {
             let session = self.analysis(Some(self.began));
-            match lower_without_fields(&query, &session, &params) {
+            match self.lower_direct(&query, &session, &params, false) {
                 Err(error) if error.runs => {
                     out.extend_from_slice(&wire::BIND_COMPLETE);
                     if unit.describe {
@@ -3261,13 +3360,13 @@ impl Executor {
         &mut self,
         name: &str,
         command: Command,
-        sql: Box<str>,
+        source: StmtSource,
         values: Vec<Stored>,
         prepared: &Rc<Prepared>,
     ) -> Result<(), PgError> {
         let bytes = std::mem::size_of::<Portal>()
             .saturating_add(name.len())
-            .saturating_add(sql.len())
+            .saturating_add(source.held_bytes())
             .saturating_add(stored_row_bytes(&values));
         let held = self.lease_charge(bytes)?.into_iter().collect();
         self.portals.insert(
@@ -3277,7 +3376,7 @@ impl Executor {
                 formats: FormatSpec::default(),
                 run: Run::ChangeTemplate {
                     command,
-                    sql,
+                    source,
                     values,
                     prepared: Rc::clone(prepared),
                 },
@@ -3301,14 +3400,14 @@ impl Executor {
             home,
         } = undone;
         match source {
-            ChangeSource::Template { sql, values } => {
+            ChangeSource::Template { source, values } => {
                 let prepared = home.ok_or_else(|| {
                     PgError::error(
                         SqlState::INTERNAL_ERROR,
                         "missing prepared statement for template retry",
                     )
                 })?;
-                self.insert_retry_template_portal(name, command, sql, values, &prepared)
+                self.insert_retry_template_portal(name, command, source, values, &prepared)
             }
             ChangeSource::Lowered(lowered) => {
                 let prepared = home.ok_or_else(|| {
@@ -3801,22 +3900,113 @@ impl Executor {
         })
     }
 
+    /// Lowers `query` directly into a typed [`LoweredStmt`] via `pg_bridge` (zero SQL-string
+    /// round-trip), falling back cleanly to SQL-string `lower()` only if AST conversion declines.
+    pub(super) fn lower_direct(
+        &self,
+        query: &Query,
+        session: &amphora_pg_analysis::Session<'_>,
+        params: &[Option<Value>],
+        include_fields: bool,
+    ) -> Result<LoweredStmt, amphora_pg_analysis::Error> {
+        let ir_lowered = if include_fields {
+            lower_ir(query, session, params)?
+        } else {
+            lower_ir_without_fields(query, session, params)?
+        };
+        if u32::try_from(ir_lowered.binds.len()).is_ok() {
+            match Connection::pg_ir_to_ast(&ir_lowered.stmt) {
+                Ok(ast) => {
+                    let lock = match ir_lowered.lock {
+                        None => Ok(None),
+                        Some(lock) => {
+                            let ir::IrRowLock {
+                                stmt,
+                                binds,
+                                relation,
+                                wait,
+                                limit,
+                                ..
+                            } = *lock;
+                            Connection::pg_ir_to_ast(&stmt).map(|lock_ast| {
+                                Some(Box::new(RowLockStmt {
+                                    source: StmtSource::bridged(lock_ast),
+                                    binds,
+                                    relation,
+                                    wait,
+                                    limit,
+                                }))
+                            })
+                        }
+                    };
+                    match lock {
+                        Ok(lock) => {
+                            return Ok(LoweredStmt {
+                                source: StmtSource::bridged(ast),
+                                binds: ir_lowered.binds,
+                                fields: ir_lowered.fields,
+                                lock,
+                            });
+                        }
+                        Err(LimboError::ParseError(msg)) => {
+                            return Err(amphora_pg_analysis::Error::new(
+                                amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                                msg,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(LimboError::ParseError(msg)) => {
+                    return Err(amphora_pg_analysis::Error::new(
+                        amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        msg,
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(conn) = self.conn_opt() {
+            conn.record_pg_bridge_fallback();
+        }
+        let lowered = if include_fields {
+            lower(query, session, params)?
+        } else {
+            lower_without_fields(query, session, params)?
+        };
+        let lock = lowered.lock.map(|lock| {
+            Box::new(RowLockStmt {
+                source: StmtSource::Sql(Arc::from(lock.sql)),
+                binds: lock.binds,
+                relation: lock.relation,
+                wait: lock.wait,
+                limit: lock.limit,
+            })
+        });
+        Ok(LoweredStmt {
+            source: StmtSource::Sql(Arc::from(lowered.sql)),
+            binds: lowered.binds,
+            fields: lowered.fields,
+            lock,
+        })
+    }
+
     /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program
-    /// where it was compiled from the same text at the schema's generation now, else one compiled
+    /// where it was compiled from the same source at the schema's generation now, else one compiled
     /// now and charged, refused `53200` where the budget has no room for it. The [`Keep`] gives it
     /// back to `home` once its run ended.
     pub(super) fn compiled(
         &self,
         home: &Rc<Prepared>,
-        lowered: &Lowered,
+        lowered: &LoweredStmt,
     ) -> Result<(Statement, Keep), PgError> {
         let now = self.schema_generation_now()?;
-        let (mut statement, held, generation) = match home.take_compiled(&lowered.sql, now) {
+        let (mut statement, held, generation) = match home.take_compiled(&lowered.source, now) {
             Some((statement, held)) => (statement, held, now),
             None => {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
-                let statement = conn.prepare(&lowered.sql).map_err(engine)?;
+                let statement = lowered.source.prepare(conn).map_err(engine)?;
                 let held = self.charge(compiled_bytes(&statement, lowered))?;
                 // The schema the program was compiled against: `prepare` takes up one another
                 // connection committed since `now`.
@@ -3840,16 +4030,16 @@ impl Executor {
     fn take_or_prepare_template(
         &self,
         home: &Rc<Prepared>,
-        sql: &str,
+        source: &StmtSource,
     ) -> Result<(Statement, Option<Charge>, u64), PgError> {
         let now = self.schema_generation_now()?;
-        self.take_or_prepare_template_at_gen(home, sql, now)
+        self.take_or_prepare_template_at_gen(home, source, now)
     }
 
     fn take_or_prepare_template_at_gen(
         &self,
         home: &Rc<Prepared>,
-        sql: &str,
+        source: &StmtSource,
         now: u64,
     ) -> Result<(Statement, Option<Charge>, u64), PgError> {
         match home.take_template_compiled(now) {
@@ -3857,8 +4047,8 @@ impl Executor {
             None => {
                 self.compiles.set(self.compiles.get().saturating_add(1));
                 let conn = self.conn()?;
-                let statement = conn.prepare(sql).map_err(engine)?;
-                let held = self.charge(compiled_template_bytes(&statement))?;
+                let statement = source.prepare(conn).map_err(engine)?;
+                let held = self.charge(compiled_template_bytes(&statement, source))?;
                 Ok((statement, held, conn.schema_generation()))
             }
         }
@@ -3871,7 +4061,7 @@ impl Executor {
         now: u64,
     ) -> Result<(Statement, Keep), PgError> {
         let (mut statement, held, generation) =
-            self.take_or_prepare_template_at_gen(home, &tpl.sql, now)?;
+            self.take_or_prepare_template_at_gen(home, &tpl.source, now)?;
         let bound = {
             let scratch = self.stored_scratch.try_borrow().map_err(|_| {
                 PgError::error(
@@ -3901,7 +4091,7 @@ impl Executor {
         home: &Rc<Prepared>,
         tpl: &WireTemplatePlan,
     ) -> Result<(Statement, Keep), PgError> {
-        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.sql)?;
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.source)?;
         let bound = {
             let scratch = self.stored_scratch.try_borrow().map_err(|_| {
                 PgError::error(
@@ -3932,7 +4122,7 @@ impl Executor {
         tpl: &WireTemplatePlan,
         params: &[Option<Value>],
     ) -> Result<(Statement, Keep), PgError> {
-        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.sql)?;
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.source)?;
         if let Err(error) =
             tpl.bind_from_values(&mut statement, params, self.began, &self.time_zone)
         {
@@ -3955,10 +4145,10 @@ impl Executor {
     pub(super) fn compiled_template_values(
         &self,
         home: &Rc<Prepared>,
-        sql: &str,
+        source: &StmtSource,
         values: &[Stored],
     ) -> Result<(Statement, Keep), PgError> {
-        let (mut statement, held, generation) = self.take_or_prepare_template(home, sql)?;
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, source)?;
         if let Err(error) = bind_stored_slice(&mut statement, values) {
             drop(statement);
             drop(held);
@@ -3993,7 +4183,7 @@ impl Executor {
             ));
         }
         self.lowerings.set(self.lowerings.get().saturating_add(1));
-        let planned = match lower_without_fields(&query, &session, params) {
+        let planned = match self.lower_direct(&query, &session, params, false) {
             Err(error) if error.runs => Planned::Refused(refusal(error, sql)),
             Err(error) => return Err(refusal(error, sql)),
             Ok(lowered) if query.command == Command::Select => Planned::Select(lowered),
@@ -4072,13 +4262,15 @@ impl Executor {
                             tag: Tag::Select,
                         }
                     } else {
-                        let sql: Box<str> = Box::from(tpl.sql.as_ref());
+                        let source = tpl.source.clone();
                         let values =
                             tpl.materialize_from_values(params, self.began, &self.time_zone)?;
-                        held = sql.len().saturating_add(stored_row_bytes(&values));
+                        held = source
+                            .held_bytes()
+                            .saturating_add(stored_row_bytes(&values));
                         Run::ChangeTemplate {
                             command: query.command,
-                            sql,
+                            source,
                             values,
                             prepared: Rc::clone(prepared),
                         }
@@ -4091,7 +4283,7 @@ impl Executor {
                             let (mut statement, keep) = self.compiled(prepared, &lowered)?;
                             let (rows, refused) = collect(&mut statement);
                             if refused.is_none() {
-                                keep.give_back(statement, lowered.sql);
+                                keep.give_back(statement, &lowered.source);
                             } else {
                                 drop(statement);
                                 drop(lowered);
@@ -4300,19 +4492,19 @@ impl Executor {
             }
             Run::ChangeTemplate {
                 command,
-                sql,
+                source,
                 values,
                 prepared,
             } => {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
                 let running =
-                    self.begin_template_change(command, sql.clone(), values.clone(), &prepared)?;
+                    self.begin_template_change(command, source.clone(), values.clone(), &prepared)?;
                 let ran = self.change(running, out);
                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                     portal.run = Run::ChangeTemplate {
                         command,
-                        sql,
+                        source,
                         values,
                         prepared,
                     };
@@ -4753,10 +4945,12 @@ impl Executor {
             return Ok(false);
         }
         let (mut statement, held, generation) = match ctx.schema_gen {
-            Some(schema_gen) => {
-                self.take_or_prepare_template_at_gen(ctx.prepared, &ctx.any.point_sql, schema_gen)?
-            }
-            None => self.take_or_prepare_template(ctx.prepared, &ctx.any.point_sql)?,
+            Some(schema_gen) => self.take_or_prepare_template_at_gen(
+                ctx.prepared,
+                &ctx.any.point_source,
+                schema_gen,
+            )?,
+            None => self.take_or_prepare_template(ctx.prepared, &ctx.any.point_source)?,
         };
         let keep = Keep {
             home: Rc::clone(ctx.prepared),
@@ -4900,7 +5094,7 @@ impl Executor {
             return Ok(None);
         }
         let (mut statement, held, generation) =
-            self.take_or_prepare_template(prepared, &any.point_sql)?;
+            self.take_or_prepare_template(prepared, &any.point_source)?;
         let keep = Keep {
             home: Rc::clone(prepared),
             generation,
@@ -5253,7 +5447,7 @@ impl Executor {
         };
 
         let Ok((mut statement, held, compiled_gen)) =
-            self.take_or_prepare_template_at_gen(prepared, &tpl.sql, generation)
+            self.take_or_prepare_template_at_gen(prepared, &tpl.source, generation)
         else {
             return Ok(None);
         };
@@ -5825,7 +6019,7 @@ impl Executor {
 
         enum SelectProgram {
             Template(Statement, Keep),
-            Lowered(Statement, Keep, String),
+            Lowered(Statement, Keep, StmtSource),
             Refused(PgError),
         }
 
@@ -5859,12 +6053,12 @@ impl Executor {
                     self.lowerings.set(self.lowerings.get().saturating_add(1));
                     let sql = prepared.sql.as_str();
                     let session = self.analysis(Some(self.began));
-                    match lower_without_fields(&query, &session, &params) {
+                    match self.lower_direct(&query, &session, &params, false) {
                         Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
                         Err(error) => return Err(refusal(error, sql)),
                         Ok(lowered) => {
                             let (statement, keep) = self.compiled(prepared, &lowered)?;
-                            SelectProgram::Lowered(statement, keep, lowered.sql)
+                            SelectProgram::Lowered(statement, keep, lowered.source)
                         }
                     }
                 };
@@ -5893,13 +6087,13 @@ impl Executor {
                 }
                 sent
             }
-            SelectProgram::Lowered(mut statement, keep, sql) => {
+            SelectProgram::Lowered(mut statement, keep, source) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back(statement, sql);
+                    keep.give_back(statement, &source);
                 } else {
                     drop(statement);
-                    drop(sql);
+                    drop(source);
                     drop(keep);
                 }
                 sent
@@ -5982,7 +6176,7 @@ impl Executor {
                         let running = Self::suspended_template_change(
                             statement,
                             command,
-                            Box::from(tpl.sql.as_ref()),
+                            tpl.source.clone(),
                             values,
                             in_block,
                             keep,
@@ -6005,7 +6199,7 @@ impl Executor {
                                 self.insert_retry_template_portal(
                                     "",
                                     command,
-                                    Box::from(tpl.sql.as_ref()),
+                                    tpl.source.clone(),
                                     values,
                                     prepared,
                                 )?;
@@ -6018,17 +6212,17 @@ impl Executor {
                             LimboError::RowTaken(None) if self.needs_epq() => {
                                 let values = self.materialize_template_from_scratch(tpl)?;
                                 conn.renew_snapshot().map_err(engine)?;
-                                let sql: Box<str> = Box::from(tpl.sql.as_ref());
+                                let source = tpl.source.clone();
                                 let running = self.begin_template_change(
                                     command,
-                                    sql.clone(),
+                                    source.clone(),
                                     values.clone(),
                                     prepared,
                                 )?;
                                 let ran = self.change(running, out);
                                 if let Err(Stop::Wait { running: None, .. }) = &ran {
                                     self.insert_retry_template_portal(
-                                        "", command, sql, values, prepared,
+                                        "", command, source, values, prepared,
                                     )?;
                                 }
                                 return ran;
@@ -6050,17 +6244,17 @@ impl Executor {
             .as_ref()
             .filter(|t| t.null_safe || params.iter().all(Option::is_some))
         {
-            let sql: Box<str> = Box::from(tpl.sql.as_ref());
+            let source = tpl.source.clone();
             let values = tpl.materialize_from_values(&params, self.began, &self.time_zone)?;
             out.extend_from_slice(&wire::BIND_COMPLETE);
             if unit.describe {
                 out.extend_from_slice(&wire::NO_DATA);
             }
             let running =
-                self.begin_template_change(command, sql.clone(), values.clone(), prepared)?;
+                self.begin_template_change(command, source.clone(), values.clone(), prepared)?;
             let ran = self.change(running, out);
             if let Err(Stop::Wait { running: None, .. }) = &ran {
-                self.insert_retry_template_portal("", command, sql, values, prepared)?;
+                self.insert_retry_template_portal("", command, source, values, prepared)?;
             }
             return ran;
         }
@@ -6069,7 +6263,7 @@ impl Executor {
         let sql_str = prepared.sql.as_str();
         let lowered = {
             let session = self.analysis(Some(self.began));
-            match lower_without_fields(&query, &session, &params) {
+            match self.lower_direct(&query, &session, &params, false) {
                 Err(error) if error.runs => {
                     out.extend_from_slice(&wire::BIND_COMPLETE);
                     if unit.describe {

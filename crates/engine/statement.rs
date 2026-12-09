@@ -291,38 +291,49 @@ fn combine_arithmetic_primitive(
     }
 }
 
-/// A statement's SQL parsed and planned on `conn` with `prepare_options`, on the connection's
-/// schema as it is now: a plan made again (`Statement::plan_again`).
+/// A statement's SQL or bridged PostgreSQL AST planned on `conn` with `prepare_options`, on the
+/// connection's schema as it is now: a plan made again (`Statement::plan_again`).
 pub(crate) fn plan_sql(
     conn: &Arc<Connection>,
     pager: Arc<Pager>,
-    sql: &str,
+    source: crate::translate::pg_bridge::PlanSource<'_>,
     mode: QueryMode,
     origin: StatementOrigin,
     prepare_options: &PrepareOptions,
 ) -> Result<vdbe::Program> {
     let schema = conn.schema.read().clone();
-    plan_sql_on(conn, pager, sql, mode, origin, prepare_options, schema)
+    plan_sql_on(conn, pager, source, mode, origin, prepare_options, schema)
 }
 
-/// A statement's SQL parsed and planned on `conn` with `prepare_options`, on `schema` (its
-/// statistics with it, `Schema::analyze_stats`): the exact search that follows a fast plan plans
-/// on the schema the fast plan was made on, taken as the request was handed off and never changed
-/// after (`background_search::SearchRequest::run`, lanes pl8-17 and pl8-18).
+/// A statement's SQL or bridged PostgreSQL AST planned on `conn` with `prepare_options`, on
+/// `schema` (its statistics with it, `Schema::analyze_stats`): the exact search that follows a
+/// fast plan plans on the schema the fast plan was made on, taken as the request was handed off
+/// and never changed after (`background_search::SearchRequest::run`, lanes pl8-17 and pl8-18).
 pub(crate) fn plan_sql_on(
     conn: &Arc<Connection>,
     pager: Arc<Pager>,
-    sql: &str,
+    source: crate::translate::pg_bridge::PlanSource<'_>,
     mode: QueryMode,
     origin: StatementOrigin,
     prepare_options: &PrepareOptions,
     schema: Arc<crate::schema::Schema>,
 ) -> Result<vdbe::Program> {
-    let (cmd, _) = conn.parse_sql(sql)?;
-    let Some(cmd) = cmd else {
-        return Err(LimboError::InternalError(
-            "a prepared statement's SQL no longer parses to a statement".to_string(),
-        ));
+    let cmd = match source {
+        crate::translate::pg_bridge::PlanSource::Sql(sql) => {
+            let (cmd, _) = conn.parse_sql(sql)?;
+            let Some(cmd) = cmd else {
+                return Err(LimboError::InternalError(
+                    "a prepared statement's SQL no longer parses to a statement".to_string(),
+                ));
+            };
+            cmd
+        }
+        crate::translate::pg_bridge::PlanSource::Bridged(bridged) => {
+            if !bridged.matches_schema(&schema, conn.non_main_ddl_fingerprint()) {
+                return Err(LimboError::SchemaUpdated);
+            }
+            Cmd::Stmt((*bridged.stmt).clone())
+        }
     };
     let syms = conn.syms.read();
     #[cfg(debug_assertions)]
@@ -335,7 +346,7 @@ pub(crate) fn plan_sql_on(
         conn.clone(),
         &syms,
         mode,
-        sql,
+        source,
         origin,
         prepare_options,
     )
@@ -587,6 +598,7 @@ impl Statement {
             generation: conn.prepare_context_generation(),
             pager: self.pager.clone(),
             sql: self.program.sql.clone(),
+            bridged_ast: self.program.bridged_ast.clone(),
             mode: self.query_mode,
             origin: self.origin,
             expected_runs: Some(self.runs_since_planned.max(1)),
@@ -2834,10 +2846,14 @@ impl Statement {
     /// The statement's SQL parsed and planned again with `prepare_options`: the generic plan
     /// without values, a custom one with a run's (PL.12).
     fn plan_again(&self, prepare_options: &PrepareOptions) -> Result<vdbe::Program> {
+        let source = match self.program.bridged_ast.as_ref() {
+            Some(bridged) => crate::translate::pg_bridge::PlanSource::Bridged(bridged),
+            None => crate::translate::pg_bridge::PlanSource::Sql(&self.program.sql),
+        };
         plan_sql(
             &self.program.connection,
             self.pager.clone(),
-            &self.program.sql,
+            source,
             self.query_mode,
             self.origin,
             prepare_options,
@@ -3946,7 +3962,7 @@ mod tests {
             let exact = plan_sql(
                 &conn,
                 stmt.pager.clone(),
-                &stmt.program.sql,
+                crate::translate::pg_bridge::PlanSource::Sql(&stmt.program.sql),
                 stmt.query_mode,
                 stmt.origin,
                 &PrepareOptions::default(),
