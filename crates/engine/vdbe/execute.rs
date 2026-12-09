@@ -16903,10 +16903,19 @@ pub fn op_open_write(
         _ => None,
     };
 
-    // Reuse the existing cursor if the root_page matches (same table/index)
+    // Reuse the existing cursor if the root_page matches (same table/index).
+    // Versioned `Cursor::Dyn` must always enter `CursorIntent::WriteTree` so opening or upgrading
+    // a cursor for writes pins/quiesces active escrow on `root_page`.
     let can_reuse_cursor = match cursors.get(*cursor_id) {
         Some(Some(Cursor::BTree(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        Some(Some(Cursor::Dyn(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
+        Some(Some(Cursor::Dyn(btree_cursor, ..))) => {
+            let is_versioned = if *db == crate::MAIN_DB_ID {
+                program.connection.main_versioned().is_some()
+            } else {
+                program.connection.versioned_for(*db).is_some()
+            };
+            !is_versioned && btree_cursor.root_page() == root_page
+        }
         _ => false,
     };
 

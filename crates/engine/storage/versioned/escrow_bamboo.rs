@@ -1,62 +1,111 @@
 //! Hot-row contention without row-lock stalls (`docs/CONCURRENCY_DESIGN.md`, Phase 2 Item 2.3).
 //!
-//! [`EscrowSlot`] keeps a hot numeric column as three atomics (O'Neil, "The Escrow Transactional
-//! Method", ACM TODS 11(4), 1986): the committed value, its floor (the committed value plus every
-//! pending negative reservation) and its ceiling (plus every pending positive one). Whichever
-//! pending reservations commit or abort, the value lands in `[floor, ceil]`, so a reservation is
-//! admitted by testing those edges, with one compare-exchange and no row lock.
+//! [`EscrowSlot`] partitions a hot numeric column's withdrawal/deposit headroom across
+//! cache-line-isolated per-lane shards (`no-shared-writes`, `no-picked-constants`, O'Neil, "The
+//! Escrow Transactional Method", ACM TODS 11(4), 1986). Steady-state reservations and aborts touch
+//! only the calling thread's own 128-byte shard cache line; cross-shard borrowing and envelope
+//! adjustments rebalance exact global headroom lazily without ever permitting a temporary bound or
+//! domain violation.
 //!
 //! [`BambooCoordinator`] keeps the commit dependencies an early-retired write lock creates (Guo,
 //! Wu, Yu & Tan, "Releasing Locks As Early As You Can", SIGMOD 2021): a dependent's commit reply
-//! waits on the event of every predecessor becoming durable, and a predecessor's abort dooms every
+//! tracks a monotonic transitive `max_dep_ts` watermark settled in one flush wave via
+//! [`BambooCoordinator::advance_durable_watermark`], and a predecessor's abort dooms every
 //! transitive dependent at once.
 
 use super::credit_lease::HierarchicalBudget;
 use super::memory::Source;
+use super::version::{contention_shard_count, thread_stripe_index, CachePadded};
 use crate::error::{BudgetFull, LimboError};
-use crate::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use amphora_engine_parser::ast::{Expr, Literal, Name, Operator, UnaryOperator};
+use arc_swap::ArcSwapOption;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Instant;
 
-/// One hot commutative column (a counter, balance or quota), isolated on its own 128-byte line:
-/// both 64-byte `x86_64` adjacent-line prefetch pairs (Intel Optimization Reference Manual) and
-/// 128-byte Apple Silicon lines.
+/// Per-lane headroom, pending reservation, and history-slot quota held inside one isolated
+/// 128-byte cache line (`no-shared-writes`, `no-picked-constants`).
+#[derive(Debug, Default)]
+struct ShardState {
+    neg_quota: u128,
+    pos_quota: u128,
+    pending_neg: u128,
+    pending_pos: u128,
+    held: usize,
+    cap_quota: usize,
+}
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct EscrowShard {
+    state: parking_lot::Mutex<ShardState>,
+}
+
+/// Slow-path quota rebalance and exact-envelope state for one [`EscrowSlot`].
 ///
-/// Invariant: `floor <= committed <= ceil`, and every pending reservation is counted in exactly
-/// one edge: a negative one in `floor`, a positive one in `ceil`.
+/// Global conservation invariants (exact under `rebalance` + all `shards[0..S]`):
+/// - `env_min + central_neg_pool + sum(neg_quota) == committed - sum(pending_neg) == floor`
+/// - `env_max - central_pos_pool - sum(pos_quota) == committed + sum(pending_pos) == ceil`
+#[derive(Debug)]
+struct RebalanceState {
+    env_min: i64,
+    env_max: i64,
+    central_neg_pool: u128,
+    central_pos_pool: u128,
+}
+
+/// Exact heap bytes of one claimed [`EscrowSlot`]'s per-core shard array, derived strictly from
+/// hardware concurrency (`contention_shard_count() * size_of::<EscrowShard>()`).
+pub(crate) fn escrow_shards_bytes() -> Result<u64, LimboError> {
+    contention_shard_count()
+        .checked_mul(size_of::<EscrowShard>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or(LimboError::IntegerOverflow)
+}
+
+/// One hot commutative column (a counter, balance or quota), with read-mostly envelope metadata
+/// separated from its linearizable committed balance and per-lane 128-byte padded headroom shards.
+///
+/// Lock hierarchy (deadlock-free by construction): `rebalance -> history -> shards[0..S]`.
 #[repr(align(128))]
 #[derive(Debug)]
 pub struct EscrowSlot {
-    committed: AtomicI64,
-    floor: AtomicI64,
-    ceil: AtomicI64,
-    /// The least and greatest value of the slot's [`IntDomain`]: written when the slot is made
-    /// or claimed ([`EscrowTable::claim`]), before its id is handed out.
+    /// Domain limits and active fast-path envelope (`env_min <= floor <= committed <= ceil <=
+    /// env_max`), kept on a read-mostly cache line so concurrent writers hold it in Shared state.
     least: AtomicI64,
     greatest: AtomicI64,
-    /// `committed` moves only under this lock, so a reader of [`EscrowSlot::value_at`] sees the
-    /// value and the deltas that made it at one commit.
-    history: parking_lot::Mutex<History>,
+    env_min: AtomicI64,
+    env_max: AtomicI64,
+    newest_commit_ts: AtomicU64,
+    retired: AtomicBool,
+    shards: ArcSwapOption<Box<[EscrowShard]>>,
+    /// Linearizable committed value on its own isolated 128-byte cache line.
+    committed: CachePadded<AtomicI64>,
+    /// Slow-path quota rebalance and exact-bound coordinator on its own isolated 128-byte line.
+    rebalance: CachePadded<parking_lot::Mutex<RebalanceState>>,
+    /// Snapshot history and capacity accounting on its own isolated 128-byte line.
+    history: CachePadded<parking_lot::Mutex<History>>,
 }
 
 /// The deltas committed after the oldest open snapshot, oldest first, as `(commit_ts, delta)`;
 /// `floor`: the newest commit timestamp forgotten ([`EscrowSlot::forget_through`]), below which
-/// no snapshot can be answered; `held`: the reservations held by transactions
-/// ([`EscrowSlot::reserve_held`]), each with room kept in `deltas` so its commit never allocates;
-/// `charged_cap`: the exact `deltas.capacity()` charged to the store's budget; `retired`: the
-/// slot's row left the registry with its tree's drop ([`EscrowSlot::retire`]), so no reservation
-/// is taken or committed on it again.
+/// no snapshot can be answered; `reserved_slots`: total reservations currently held across all
+/// shards PLUS unconsumed per-shard `cap_quota` grants; `charged_cap`: the exact
+/// `deltas.capacity()` charged to the store's budget; `retired`: the slot's row left the registry
+/// with its tree's drop or quiesce ([`EscrowSlot::retire`]), so no reservation is taken or
+/// committed on it again.
 ///
-/// Invariants: `deltas.capacity() >= deltas.len() + held` and `charged_cap == deltas.capacity()`.
+/// Invariants: `deltas.capacity() >= deltas.len() + reserved_slots` and
+/// `charged_cap == deltas.capacity()`.
 #[derive(Debug, Default)]
 struct History {
     deltas: VecDeque<(u64, i64)>,
     floor: u64,
-    held: usize,
+    reserved_slots: usize,
     charged_cap: usize,
     retired: bool,
 }
@@ -75,6 +124,54 @@ fn history_entry_bytes(entries: usize) -> Result<u64, LimboError> {
         .ok_or(LimboError::IntegerOverflow)
 }
 
+/// Splits non-negative headroom `total` evenly across `shard_count` shards plus a central
+/// remainder pool (`central + shard_count * per_shard == total`).
+#[inline]
+fn split_quota(total: u128, shard_count: usize) -> (u128, u128) {
+    let denom = u128::try_from(shard_count.max(1)).unwrap_or(1);
+    let per_shard = total.checked_div(denom).unwrap_or(0);
+    let rem = total.checked_rem(denom).unwrap_or(0);
+    (per_shard, rem)
+}
+
+/// Non-negative difference `hi - lo` in `u128` (`0` if `hi <= lo`).
+#[inline]
+fn headroom_u128(hi: i128, lo: i128) -> Result<u128, LimboError> {
+    let diff = hi.checked_sub(lo).ok_or(LimboError::IntegerOverflow)?;
+    if diff <= 0 {
+        Ok(0)
+    } else {
+        u128::try_from(diff).map_err(|_| LimboError::IntegerOverflow)
+    }
+}
+
+/// Allocates a fresh hardware-derived slice of 128-byte-isolated shards seeded with `initial`
+/// inside `[least, greatest]`, returning `(shards, central_neg_pool, central_pos_pool)`.
+fn make_seeded_shards(
+    initial: i64,
+    least: i64,
+    greatest: i64,
+) -> Result<(Box<[EscrowShard]>, u128, u128), LimboError> {
+    let count = contention_shard_count().max(1);
+    let neg_total = headroom_u128(i128::from(initial), i128::from(least))?;
+    let pos_total = headroom_u128(i128::from(greatest), i128::from(initial))?;
+    let (neg_per, neg_rem) = split_quota(neg_total, count);
+    let (pos_per, pos_rem) = split_quota(pos_total, count);
+    let shards: Box<[EscrowShard]> = (0..count)
+        .map(|_| EscrowShard {
+            state: parking_lot::Mutex::new(ShardState {
+                neg_quota: neg_per,
+                pos_quota: pos_per,
+                pending_neg: 0,
+                pending_pos: 0,
+                held: 0,
+                cap_quota: 0,
+            }),
+        })
+        .collect();
+    Ok((shards, neg_rem, pos_rem))
+}
+
 impl History {
     /// The newest commit timestamp the slot's value holds.
     fn newest(&self) -> u64 {
@@ -86,7 +183,7 @@ impl History {
     /// to nothing when none are left. Updates `charged_cap` and `history_bytes` to match the new
     /// capacity and returns the exact bytes to give back to the budget after dropping the lock.
     fn contract_and_refund(&mut self, history_bytes: &AtomicU64) -> Result<u64, LimboError> {
-        let live = self.deltas.len().saturating_add(self.held);
+        let live = self.deltas.len().saturating_add(self.reserved_slots);
         if live == 0 {
             self.deltas = VecDeque::new();
         } else if live.saturating_mul(4) <= self.deltas.capacity() {
@@ -107,6 +204,88 @@ impl History {
         } else {
             Ok(0)
         }
+    }
+
+    /// Grows `deltas` to at least `needed` entries using CLRS §17.4 geometric doubling with
+    /// exact-fit fallback on tight budgets, charging exact capacity to `budget` before allocation.
+    fn ensure_capacity(
+        &mut self,
+        needed: usize,
+        budget: &HierarchicalBudget,
+        history_bytes: &AtomicU64,
+    ) -> Result<(), LimboError> {
+        let old_cap = self.deltas.capacity();
+        if needed <= old_cap {
+            return Ok(());
+        }
+        let preferred_cap = needed.max(old_cap.saturating_mul(2));
+        let preferred_delta = history_entry_bytes(
+            preferred_cap
+                .checked_sub(self.charged_cap)
+                .ok_or(LimboError::IntegerOverflow)?,
+        )?;
+        let exact_delta = history_entry_bytes(
+            needed
+                .checked_sub(self.charged_cap)
+                .ok_or(LimboError::IntegerOverflow)?,
+        )?;
+        let (target_cap, reserved_bytes) =
+            match budget.take("escrow delta history", preferred_delta) {
+                Ok(()) => (preferred_cap, preferred_delta),
+                Err(LimboError::MemoryBudget(_)) if preferred_delta > exact_delta => {
+                    budget.take("escrow delta history", exact_delta)?;
+                    (needed, exact_delta)
+                }
+                Err(e) => return Err(e),
+            };
+        let additional = target_cap
+            .checked_sub(self.deltas.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        if self.deltas.try_reserve_exact(additional).is_err() {
+            budget.give(reserved_bytes);
+            return Err(LimboError::OutOfMemory);
+        }
+        let actual_cap = self.deltas.capacity();
+        let actual_total = history_entry_bytes(actual_cap)?;
+        let prev_total = history_entry_bytes(self.charged_cap)?;
+        let already_charged = prev_total
+            .checked_add(reserved_bytes)
+            .ok_or(LimboError::IntegerOverflow)?;
+        if actual_total > already_charged {
+            let extra = actual_total.saturating_sub(already_charged);
+            if let Err(e) = budget.take("escrow delta history", extra) {
+                if old_cap == 0 {
+                    self.deltas = VecDeque::new();
+                } else {
+                    self.deltas.shrink_to(old_cap);
+                }
+                let after_cap = self.deltas.capacity();
+                let after_total = history_entry_bytes(after_cap)?;
+                if already_charged > after_total {
+                    budget.give(already_charged.saturating_sub(after_total));
+                }
+                if after_total > prev_total {
+                    history_bytes
+                        .fetch_add(after_total.saturating_sub(prev_total), Ordering::AcqRel);
+                } else if prev_total > after_total {
+                    history_bytes
+                        .fetch_sub(prev_total.saturating_sub(after_total), Ordering::AcqRel);
+                }
+                self.charged_cap = after_cap;
+                return Err(e);
+            }
+            history_bytes.fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
+        } else {
+            let refund = already_charged.saturating_sub(actual_total);
+            if refund > 0 {
+                budget.give(refund);
+            }
+            if actual_total > prev_total {
+                history_bytes.fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
+            }
+        }
+        self.charged_cap = actual_cap;
+        Ok(())
     }
 }
 
@@ -139,20 +318,123 @@ impl IntDomain {
     }
 }
 
+/// Validates a reservation's directional `WHERE` bounds and non-empty `[min, max]` interval.
+fn validate_delta_bounds(d: EscrowDelta) -> Result<(Option<i64>, Option<i64>), LimboError> {
+    let delta = d.delta;
+    if (d.where_min.is_some() && delta >= 0) || (d.where_max.is_some() && delta <= 0) {
+        return Err(LimboError::InvalidArgument(format!(
+            "escrow delta {delta} has a WHERE bound against its direction"
+        )));
+    }
+    let min = d.min_bound.into_iter().chain(d.where_min).max();
+    let max = d.max_bound.into_iter().chain(d.where_max).min();
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if lo > hi {
+            return Err(LimboError::InvalidArgument(format!(
+                "escrow bounds are empty: minimum {lo} is above maximum {hi}"
+            )));
+        }
+    }
+    Ok((min, max))
+}
+
+/// Evaluates exact global `lowest`/`highest` outcomes against `WHERE`, `IntDomain`, and `CHECK`
+/// bounds in SQL evaluation precedence (`WHERE` before overflow before `CHECK`).
+fn check_global_bounds(
+    d: EscrowDelta,
+    floor: i128,
+    ceil: i128,
+    least: i64,
+    greatest: i64,
+) -> Result<(i128, i128), LimboError> {
+    let shift = i128::from(d.delta);
+    let withdrawal = d.delta < 0;
+    let lowest = floor
+        .checked_add(shift)
+        .ok_or(LimboError::IntegerOverflow)?;
+    let highest = ceil.checked_add(shift).ok_or(LimboError::IntegerOverflow)?;
+    if let Some(min) = d.where_min.filter(|&m| lowest < i128::from(m)) {
+        return Err(LimboError::Constraint(format!(
+            "escrow delta {} could leave {lowest}, below its minimum {min}",
+            d.delta
+        )));
+    }
+    if let Some(max) = d.where_max.filter(|&m| highest > i128::from(m)) {
+        return Err(LimboError::Constraint(format!(
+            "escrow delta {} could leave {highest}, above its maximum {max}",
+            d.delta
+        )));
+    }
+    if lowest < i128::from(least) || highest > i128::from(greatest) {
+        return Err(LimboError::IntegerOverflow);
+    }
+    if let Some(min) = d.min_bound.filter(|&m| lowest < i128::from(m)) {
+        return Err(LimboError::Constraint(format!(
+            "escrow delta {} could leave {lowest}, below its minimum {min}",
+            d.delta
+        )));
+    }
+    if let Some(max) = d.max_bound.filter(|&m| highest > i128::from(m)) {
+        return Err(LimboError::Constraint(format!(
+            "escrow delta {} could leave {highest}, above its maximum {max}",
+            d.delta
+        )));
+    }
+    let _ = i64::try_from(if withdrawal { lowest } else { highest })
+        .map_err(|_| LimboError::IntegerOverflow)?;
+    Ok((lowest, highest))
+}
+
 impl EscrowSlot {
     pub fn new(committed: i64) -> Self {
         Self::holding(committed, IntDomain::Int8)
     }
 
-    fn holding(committed: i64, domain: IntDomain) -> Self {
-        let (least, greatest) = domain.range();
+    /// An unclaimed slot inside [`EscrowTable`] holding zero shard allocations until claimed.
+    fn unclaimed() -> Self {
+        let (least, greatest) = IntDomain::Int8.range();
         Self {
-            committed: AtomicI64::new(committed),
-            floor: AtomicI64::new(committed),
-            ceil: AtomicI64::new(committed),
             least: AtomicI64::new(least),
             greatest: AtomicI64::new(greatest),
-            history: parking_lot::Mutex::new(History::default()),
+            env_min: AtomicI64::new(least),
+            env_max: AtomicI64::new(greatest),
+            newest_commit_ts: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+            shards: ArcSwapOption::empty(),
+            committed: CachePadded(AtomicI64::new(0)),
+            rebalance: CachePadded(parking_lot::Mutex::new(RebalanceState {
+                env_min: least,
+                env_max: greatest,
+                central_neg_pool: 0,
+                central_pos_pool: 0,
+            })),
+            history: CachePadded(parking_lot::Mutex::new(History::default())),
+        }
+    }
+
+    fn holding(committed: i64, domain: IntDomain) -> Self {
+        let (least, greatest) = domain.range();
+        let (shards, central_neg_pool, central_pos_pool) =
+            make_seeded_shards(committed, least, greatest).unwrap_or_else(|_| {
+                let fallback: Box<[EscrowShard]> = vec![EscrowShard::default()].into_boxed_slice();
+                (fallback, 0, 0)
+            });
+        Self {
+            least: AtomicI64::new(least),
+            greatest: AtomicI64::new(greatest),
+            env_min: AtomicI64::new(least),
+            env_max: AtomicI64::new(greatest),
+            newest_commit_ts: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+            shards: ArcSwapOption::from(Some(Arc::new(shards))),
+            committed: CachePadded(AtomicI64::new(committed)),
+            rebalance: CachePadded(parking_lot::Mutex::new(RebalanceState {
+                env_min: least,
+                env_max: greatest,
+                central_neg_pool,
+                central_pos_pool,
+            })),
+            history: CachePadded(parking_lot::Mutex::new(History::default())),
         }
     }
 
@@ -171,33 +453,58 @@ impl EscrowSlot {
         Ok(Some(Self::holding(committed, domain)))
     }
 
+    /// Number of cache-line-isolated per-lane shards currently allocated for this slot.
+    pub fn shard_count(&self) -> usize {
+        self.shards.load().as_ref().map_or(0, |s| s.len())
+    }
+
     /// The value every committed delta has been applied to.
+    #[inline]
     pub fn committed(&self) -> i64 {
-        self.committed.load(Ordering::Acquire)
+        self.committed.0.load(Ordering::Acquire)
     }
 
     /// The lowest value any combination of pending commits and aborts can leave.
     pub fn floor(&self) -> i64 {
-        self.floor.load(Ordering::Acquire)
+        let reb = self.rebalance.0.lock();
+        let shards_guard = self.shards.load();
+        let Some(shards) = shards_guard.as_ref() else {
+            return self.committed();
+        };
+        let mut guards = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            guards.push(shard.state.lock());
+        }
+        let mut neg_sum = reb.central_neg_pool;
+        for g in &guards {
+            neg_sum = neg_sum.saturating_add(g.neg_quota);
+        }
+        let floor = i128::from(reb.env_min).saturating_add(i128::try_from(neg_sum).unwrap_or(0));
+        i64::try_from(floor).unwrap_or_else(|_| self.committed())
     }
 
     /// The highest value any combination of pending commits and aborts can leave.
     pub fn ceil(&self) -> i64 {
-        self.ceil.load(Ordering::Acquire)
+        let reb = self.rebalance.0.lock();
+        let shards_guard = self.shards.load();
+        let Some(shards) = shards_guard.as_ref() else {
+            return self.committed();
+        };
+        let mut guards = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            guards.push(shard.state.lock());
+        }
+        let mut pos_sum = reb.central_pos_pool;
+        for g in &guards {
+            pos_sum = pos_sum.saturating_add(g.pos_quota);
+        }
+        let ceil = i128::from(reb.env_max).saturating_sub(i128::try_from(pos_sum).unwrap_or(0));
+        i64::try_from(ceil).unwrap_or_else(|_| self.committed())
     }
 
     /// Reserves `delta`, admitted only when every outcome in which it commits stays inside
     /// `[min_bound, max_bound]` and inside the slot's [`IntDomain`]: bounds tested once the new
     /// value is computed, as a column `CHECK` is.
-    ///
-    /// The edge the delta moves (the floor for a withdrawal, the ceiling for a deposit) is tested
-    /// and moved by one compare-exchange, so no later combination of commits and aborts can carry
-    /// the value past that bound. The opposite edge is tested as it stands: when every reservation
-    /// on the slot carries the same bounds (a column `CHECK`), the opposite edge never crosses
-    /// them, so neither bound can be broken.
-    ///
-    /// Refusals: [`LimboError::Constraint`] for a bound, [`LimboError::IntegerOverflow`] for an
-    /// outcome outside the domain, [`LimboError::InvalidArgument`] for `min_bound > max_bound`.
     pub fn try_reserve(
         &self,
         delta: i64,
@@ -213,232 +520,468 @@ impl EscrowSlot {
         })
     }
 
-    /// Reserves a classified update's delta: its `WHERE` bounds on the column as read before the
-    /// update are tested first, exactly, since the statement evaluates them before it computes
-    /// the new value (a row they rule out is unmatched, a [`LimboError::Constraint`], even where
-    /// the new value would overflow); then the domain and the bounds tested after, as
-    /// [`EscrowSlot::try_reserve`] tests them.
+    /// Reserves a classified update's delta on the calling thread's isolated shard cache line when
+    /// local quota and the active envelope satisfy all bounds, rebalancing across shards lazily
+    /// only when local quota is exhausted or bounds tighten.
     pub fn reserve(&self, d: EscrowDelta) -> Result<EscrowReservation<'_>, LimboError> {
+        let (min, max) = validate_delta_bounds(d)?;
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let idx = thread_stripe_index(shards.len());
         let delta = d.delta;
-        // A `WHERE` bound is tested on the edge the delta moves, so a minimum holds only for a
-        // withdrawal and a maximum only for a deposit: one against the delta, or on a zero
-        // delta, lets opposite predicates both pass (G2 write skew).
-        if (d.where_min.is_some() && delta >= 0) || (d.where_max.is_some() && delta <= 0) {
-            return Err(LimboError::InvalidArgument(format!(
-                "escrow delta {delta} has a WHERE bound against its direction"
-            )));
-        }
-        let min = d.min_bound.into_iter().chain(d.where_min).max();
-        let max = d.max_bound.into_iter().chain(d.where_max).min();
-        if let (Some(min), Some(max)) = (min, max) {
-            if min > max {
-                return Err(LimboError::InvalidArgument(format!(
-                    "escrow bounds are empty: minimum {min} is above maximum {max}"
-                )));
+        let need = u128::from(delta.unsigned_abs());
+
+        // Fast core-local path: touches only `shards[idx]`'s 128-byte cache line.
+        if let Some(shard) = shards.get(idx) {
+            let mut s = shard.state.lock();
+            let least = self.least.load(Ordering::Acquire);
+            let greatest = self.greatest.load(Ordering::Acquire);
+            let env_min = self.env_min.load(Ordering::Acquire);
+            let env_max = self.env_max.load(Ordering::Acquire);
+            let min_ok = min.is_none_or(|m| m <= env_min) && least <= env_min;
+            let max_ok = max.is_none_or(|m| m >= env_max) && greatest >= env_max;
+            if min_ok && max_ok {
+                if delta < 0 && s.neg_quota >= need {
+                    s.neg_quota = s.neg_quota.saturating_sub(need);
+                    s.pending_neg = s
+                        .pending_neg
+                        .checked_add(need)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(EscrowReservation {
+                        slot: self,
+                        delta,
+                        shard: u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?,
+                    });
+                }
+                if delta > 0 && s.pos_quota >= need {
+                    s.pos_quota = s.pos_quota.saturating_sub(need);
+                    s.pending_pos = s
+                        .pending_pos
+                        .checked_add(need)
+                        .ok_or(LimboError::IntegerOverflow)?;
+                    return Ok(EscrowReservation {
+                        slot: self,
+                        delta,
+                        shard: u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?,
+                    });
+                }
+                if delta == 0 {
+                    return Ok(EscrowReservation {
+                        slot: self,
+                        delta: 0,
+                        shard: u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?,
+                    });
+                }
             }
         }
-        let withdrawal = delta < 0;
-        let (moving, opposite) = if withdrawal {
-            (&self.floor, &self.ceil)
-        } else {
-            (&self.ceil, &self.floor)
-        };
-        let shift = i128::from(delta);
-        let mut edge = moving.load(Ordering::Acquire);
-        loop {
-            // Outcomes in `i128`, where no `i64` sum overflows: a `WHERE` bound is compared with
-            // the true outcome before the domain refuses it.
-            let moved = i128::from(edge)
-                .checked_add(shift)
-                .ok_or(LimboError::IntegerOverflow)?;
-            let other = i128::from(opposite.load(Ordering::Acquire))
-                .checked_add(shift)
-                .ok_or(LimboError::IntegerOverflow)?;
-            let (lowest, highest) = if withdrawal {
-                (moved, other)
-            } else {
-                (other, moved)
-            };
-            let below = |bound: Option<i64>| bound.filter(|&min| lowest < i128::from(min));
-            let above = |bound: Option<i64>| bound.filter(|&max| highest > i128::from(max));
-            if let Some(min) = below(d.where_min) {
-                return Err(LimboError::Constraint(format!(
-                    "escrow delta {delta} could leave {lowest}, below its minimum {min}"
-                )));
-            }
-            if let Some(max) = above(d.where_max) {
-                return Err(LimboError::Constraint(format!(
-                    "escrow delta {delta} could leave {highest}, above its maximum {max}"
-                )));
-            }
-            let (least, greatest) = (
-                self.least.load(Ordering::Acquire),
-                self.greatest.load(Ordering::Acquire),
-            );
-            if lowest < i128::from(least) || highest > i128::from(greatest) {
-                return Err(LimboError::IntegerOverflow);
-            }
-            if let Some(min) = below(d.min_bound) {
-                return Err(LimboError::Constraint(format!(
-                    "escrow delta {delta} could leave {lowest}, below its minimum {min}"
-                )));
-            }
-            if let Some(max) = above(d.max_bound) {
-                return Err(LimboError::Constraint(format!(
-                    "escrow delta {delta} could leave {highest}, above its maximum {max}"
-                )));
-            }
-            let moved = i64::try_from(moved).map_err(|_| LimboError::IntegerOverflow)?;
-            match moving.compare_exchange_weak(edge, moved, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(EscrowReservation { slot: self, delta }),
-                Err(current) => edge = current,
-            }
-        }
+
+        self.reserve_slow(d, min, max, idx)
     }
 
-    /// Folds a committed reservation in: `committed` moves first, then the edge that did not
-    /// hold it, so `floor <= committed <= ceil` holds between the two steps. The caller holds
-    /// `history`.
-    fn settle_commit(&self, delta: i64) -> Result<i64, LimboError> {
-        let after = add_to(&self.committed, delta)?;
-        add_to(if delta < 0 { &self.ceil } else { &self.floor }, delta)?;
+    #[cold]
+    fn reserve_slow(
+        &self,
+        d: EscrowDelta,
+        min: Option<i64>,
+        max: Option<i64>,
+        idx: usize,
+    ) -> Result<EscrowReservation<'_>, LimboError> {
+        let mut reb = self.rebalance.0.lock();
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let mut guards = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            guards.push(shard.state.lock());
+        }
+        let target_idx = if idx < guards.len() { idx } else { 0 };
+        let least = self.least.load(Ordering::Acquire);
+        let greatest = self.greatest.load(Ordering::Acquire);
+        let committed = i128::from(self.committed());
+        let (mut total_pending_neg, mut total_pending_pos) = (0u128, 0u128);
+        for g in &guards {
+            total_pending_neg = total_pending_neg
+                .checked_add(g.pending_neg)
+                .ok_or(LimboError::IntegerOverflow)?;
+            total_pending_pos = total_pending_pos
+                .checked_add(g.pending_pos)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let floor_before = committed
+            .checked_sub(
+                i128::try_from(total_pending_neg).map_err(|_| LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let ceil_before = committed
+            .checked_add(
+                i128::try_from(total_pending_pos).map_err(|_| LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let _ = check_global_bounds(d, floor_before, ceil_before, least, greatest)?;
+
+        let delta = d.delta;
+        let need = u128::from(delta.unsigned_abs());
+        let (floor_after, ceil_after) = if delta < 0 {
+            let target = guards.get_mut(target_idx).ok_or_else(retired_slot)?;
+            target.pending_neg = target
+                .pending_neg
+                .checked_add(need)
+                .ok_or(LimboError::IntegerOverflow)?;
+            (
+                floor_before
+                    .checked_add(i128::from(delta))
+                    .ok_or(LimboError::IntegerOverflow)?,
+                ceil_before,
+            )
+        } else if delta > 0 {
+            let target = guards.get_mut(target_idx).ok_or_else(retired_slot)?;
+            target.pending_pos = target
+                .pending_pos
+                .checked_add(need)
+                .ok_or(LimboError::IntegerOverflow)?;
+            (
+                floor_before,
+                ceil_before
+                    .checked_add(i128::from(delta))
+                    .ok_or(LimboError::IntegerOverflow)?,
+            )
+        } else {
+            (floor_before, ceil_before)
+        };
+
+        self.rebalance_quotas_locked(
+            &mut reb,
+            &mut guards,
+            (least, greatest),
+            (min, max),
+            (floor_after, ceil_after),
+        )?;
+        Ok(EscrowReservation {
+            slot: self,
+            delta,
+            shard: u32::try_from(target_idx).map_err(|_| LimboError::IntegerOverflow)?,
+        })
+    }
+
+    /// Re-derives `[env_min, env_max]` for the new global `(floor_after, ceil_after)` and
+    /// redistributes remaining headroom evenly across all shards and the central remainder pools.
+    fn rebalance_quotas_locked(
+        &self,
+        reb: &mut RebalanceState,
+        guards: &mut [parking_lot::MutexGuard<'_, ShardState>],
+        (least, greatest): (i64, i64),
+        (min, max): (Option<i64>, Option<i64>),
+        (floor_after, ceil_after): (i128, i128),
+    ) -> Result<(), LimboError> {
+        let desired_min = min.map_or(least, |m| m.max(least));
+        let new_env_min = if i128::from(desired_min) <= floor_after {
+            desired_min
+        } else {
+            least
+        };
+        let desired_max = max.map_or(greatest, |m| m.min(greatest));
+        let new_env_max = if i128::from(desired_max) >= ceil_after {
+            desired_max
+        } else {
+            greatest
+        };
+        let neg_total = headroom_u128(floor_after, i128::from(new_env_min))?;
+        let pos_total = headroom_u128(i128::from(new_env_max), ceil_after)?;
+        let (neg_per, neg_rem) = split_quota(neg_total, guards.len());
+        let (pos_per, pos_rem) = split_quota(pos_total, guards.len());
+        for g in guards.iter_mut() {
+            g.neg_quota = neg_per;
+            g.pos_quota = pos_per;
+        }
+        reb.env_min = new_env_min;
+        reb.env_max = new_env_max;
+        reb.central_neg_pool = neg_rem;
+        reb.central_pos_pool = pos_rem;
+        self.env_min.store(new_env_min, Ordering::Release);
+        self.env_max.store(new_env_max, Ordering::Release);
+        Ok(())
+    }
+
+    /// Folds a committed reservation in on `shard`: updates `committed`, clears `pending_*` on
+    /// `shard`, and replenishes the opposite headroom quota on `shard` so alternating `+`/`-`
+    /// traffic (e.g. `tpcb`) stays 100% cache-local. Caller holds `shard`'s lock (or `history`
+    /// then `shard`).
+    fn settle_commit_on_shard(
+        &self,
+        delta: i64,
+        shard_state: &mut ShardState,
+        release_held: bool,
+    ) -> Result<i64, LimboError> {
+        let next_held = if release_held {
+            Some(shard_state.held.checked_sub(1).ok_or_else(|| {
+                LimboError::InternalError("escrow commit of a reservation not held".into())
+            })?)
+        } else {
+            None
+        };
+        let need = u128::from(delta.unsigned_abs());
+        let next_quota = if delta < 0 {
+            let pending_neg = shard_state.pending_neg.checked_sub(need).ok_or_else(|| {
+                LimboError::InternalError("escrow negative pending underflow on commit".into())
+            })?;
+            let pos_quota = shard_state
+                .pos_quota
+                .checked_add(need)
+                .ok_or(LimboError::IntegerOverflow)?;
+            Some((true, pending_neg, pos_quota))
+        } else if delta > 0 {
+            let pending_pos = shard_state.pending_pos.checked_sub(need).ok_or_else(|| {
+                LimboError::InternalError("escrow positive pending underflow on commit".into())
+            })?;
+            let neg_quota = shard_state
+                .neg_quota
+                .checked_add(need)
+                .ok_or(LimboError::IntegerOverflow)?;
+            Some((false, pending_pos, neg_quota))
+        } else {
+            None
+        };
+        let after = add_to(&self.committed.0, delta)?;
+        if let Some(held) = next_held {
+            shard_state.held = held;
+        }
+        if let Some((is_neg, pending, quota)) = next_quota {
+            if is_neg {
+                shard_state.pending_neg = pending;
+                shard_state.pos_quota = quota;
+            } else {
+                shard_state.pending_pos = pending;
+                shard_state.neg_quota = quota;
+            }
+        }
         Ok(after)
     }
 
-    /// Reserves `d` as [`EscrowSlot::reserve`] does and holds it for a transaction, keeping room
-    /// for its commit's history entry with exact capacity pre-charging to `budget`: refused with
-    /// [`LimboError::MemoryBudget`] before allocating when the budget lacks room, or
-    /// [`LimboError::OutOfMemory`] on allocator failure (the reservation given back in both
-    /// cases). Returns `(delta, prev_cap)`, which the transaction settles with
-    /// [`EscrowSlot::commit_held`], [`EscrowSlot::abort_held`], or
-    /// [`EscrowSlot::rollback_reserve_held`].
+    /// Reserves `d` and holds it for a transaction, keeping room for its commit's history entry
+    /// with exact capacity pre-charging to `budget`. In steady state, touches only the calling
+    /// thread's own 128-byte shard cache line with zero `history.lock()` acquisition.
+    /// Returns `(delta, shard, prev_cap)` (`prev_cap == usize::MAX` when no history growth ran).
     pub(crate) fn reserve_held(
         &self,
         d: EscrowDelta,
         budget: &HierarchicalBudget,
         history_bytes: &AtomicU64,
-    ) -> Result<(i64, usize), LimboError> {
-        let reservation = self.reserve(d)?;
-        let mut history = self.history.lock();
+    ) -> Result<(i64, u32, usize), LimboError> {
+        let (min, max) = validate_delta_bounds(d)?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(retired_slot());
+        }
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let idx = thread_stripe_index(shards.len());
+        let delta = d.delta;
+        let need = u128::from(delta.unsigned_abs());
+
+        // Fast core-local path: single local shard lock, zero `history.lock()`, zero shared writes.
+        if let Some(shard) = shards.get(idx) {
+            let mut s = shard.state.lock();
+            if self.retired.load(Ordering::Acquire) {
+                return Err(retired_slot());
+            }
+            if s.cap_quota >= 1 {
+                let least = self.least.load(Ordering::Acquire);
+                let greatest = self.greatest.load(Ordering::Acquire);
+                let env_min = self.env_min.load(Ordering::Acquire);
+                let env_max = self.env_max.load(Ordering::Acquire);
+                let min_ok = min.is_none_or(|m| m <= env_min) && least <= env_min;
+                let max_ok = max.is_none_or(|m| m >= env_max) && greatest >= env_max;
+                if min_ok && max_ok {
+                    let quota_ok = if delta < 0 {
+                        s.neg_quota >= need
+                    } else if delta > 0 {
+                        s.pos_quota >= need
+                    } else {
+                        true
+                    };
+                    if quota_ok {
+                        let new_held = s.held.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        if delta < 0 {
+                            s.neg_quota = s.neg_quota.saturating_sub(need);
+                            s.pending_neg = s
+                                .pending_neg
+                                .checked_add(need)
+                                .ok_or(LimboError::IntegerOverflow)?;
+                        } else if delta > 0 {
+                            s.pos_quota = s.pos_quota.saturating_sub(need);
+                            s.pending_pos = s
+                                .pending_pos
+                                .checked_add(need)
+                                .ok_or(LimboError::IntegerOverflow)?;
+                        }
+                        s.cap_quota = s.cap_quota.saturating_sub(1);
+                        s.held = new_held;
+                        let shard_u32 =
+                            u32::try_from(idx).map_err(|_| LimboError::IntegerOverflow)?;
+                        return Ok((delta, shard_u32, usize::MAX));
+                    }
+                }
+            }
+        }
+
+        // Slow path: rebalance headroom and/or refill or grow history capacity under strict order
+        // `rebalance -> history -> shards[0..S]`.
+        let mut reb = self.rebalance.0.lock();
+        let mut history = self.history.0.lock();
         if history.retired {
             return Err(retired_slot());
         }
-        let new_held = history
-            .held
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let mut guards = Vec::with_capacity(shards.len());
+        for shard in shards.iter() {
+            guards.push(shard.state.lock());
+        }
+        let target_idx = if idx < guards.len() { idx } else { 0 };
+        let least = self.least.load(Ordering::Acquire);
+        let greatest = self.greatest.load(Ordering::Acquire);
+        let committed = i128::from(self.committed());
+        let (mut total_pending_neg, mut total_pending_pos, mut total_held) = (0u128, 0u128, 0usize);
+        for g in &guards {
+            total_pending_neg = total_pending_neg
+                .checked_add(g.pending_neg)
+                .ok_or(LimboError::IntegerOverflow)?;
+            total_pending_pos = total_pending_pos
+                .checked_add(g.pending_pos)
+                .ok_or(LimboError::IntegerOverflow)?;
+            total_held = total_held
+                .checked_add(g.held)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let floor_before = committed
+            .checked_sub(
+                i128::try_from(total_pending_neg).map_err(|_| LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let ceil_before = committed
+            .checked_add(
+                i128::try_from(total_pending_pos).map_err(|_| LimboError::IntegerOverflow)?,
+            )
+            .ok_or(LimboError::IntegerOverflow)?;
+        let _ = check_global_bounds(d, floor_before, ceil_before, least, greatest)?;
+
+        let new_total_held = total_held
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
         let needed = history
             .deltas
             .len()
-            .checked_add(new_held)
+            .checked_add(new_total_held)
             .ok_or(LimboError::IntegerOverflow)?;
         let old_cap = history.deltas.capacity();
-        if needed > old_cap {
-            // CLRS §17.4 geometric doubling with exact-fit fallback on tight budgets.
-            let preferred_cap = needed.max(old_cap.saturating_mul(2));
-            let preferred_delta = history_entry_bytes(
-                preferred_cap
-                    .checked_sub(history.charged_cap)
-                    .ok_or(LimboError::IntegerOverflow)?,
-            )?;
-            let exact_delta = history_entry_bytes(
-                needed
-                    .checked_sub(history.charged_cap)
-                    .ok_or(LimboError::IntegerOverflow)?,
-            )?;
-            let (target_cap, reserved_bytes) =
-                match budget.take("escrow delta history", preferred_delta) {
-                    Ok(()) => (preferred_cap, preferred_delta),
-                    Err(LimboError::MemoryBudget(_)) if preferred_delta > exact_delta => {
-                        budget.take("escrow delta history", exact_delta)?;
-                        (needed, exact_delta)
-                    }
-                    Err(e) => return Err(e),
-                };
-            let additional = target_cap
-                .checked_sub(history.deltas.len())
-                .ok_or(LimboError::IntegerOverflow)?;
-            if history.deltas.try_reserve_exact(additional).is_err() {
-                budget.give(reserved_bytes);
-                return Err(LimboError::OutOfMemory);
-            }
-            let actual_cap = history.deltas.capacity();
-            let actual_total = history_entry_bytes(actual_cap)?;
-            let prev_total = history_entry_bytes(history.charged_cap)?;
-            let already_charged = prev_total
-                .checked_add(reserved_bytes)
-                .ok_or(LimboError::IntegerOverflow)?;
-            if actual_total > already_charged {
-                let extra = actual_total.saturating_sub(already_charged);
-                if let Err(e) = budget.take("escrow delta history", extra) {
-                    if old_cap == 0 {
-                        history.deltas = VecDeque::new();
-                    } else {
-                        history.deltas.shrink_to(old_cap);
-                    }
-                    let after_cap = history.deltas.capacity();
-                    let after_total = history_entry_bytes(after_cap)?;
-                    if already_charged > after_total {
-                        budget.give(already_charged.saturating_sub(after_total));
-                    }
-                    if after_total > prev_total {
-                        history_bytes
-                            .fetch_add(after_total.saturating_sub(prev_total), Ordering::AcqRel);
-                    } else if prev_total > after_total {
-                        history_bytes
-                            .fetch_sub(prev_total.saturating_sub(after_total), Ordering::AcqRel);
-                    }
-                    history.charged_cap = after_cap;
-                    return Err(e);
-                }
-                history_bytes.fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
-            } else {
-                let refund = already_charged.saturating_sub(actual_total);
-                if refund > 0 {
-                    budget.give(refund);
-                }
-                if actual_total > prev_total {
-                    history_bytes
-                        .fetch_add(actual_total.saturating_sub(prev_total), Ordering::AcqRel);
-                }
-            }
-            history.charged_cap = actual_cap;
+        history.ensure_capacity(needed, budget, history_bytes)?;
+
+        // Reclaim all unconsumed shard capacity quotas and re-distribute available slack evenly
+        // across shards so subsequent calls stay on the core-local fast path.
+        for g in guards.iter_mut() {
+            g.cap_quota = 0;
         }
-        history.held = new_held;
-        Ok((reservation.hold(), old_cap))
+        let free_slots = history
+            .deltas
+            .capacity()
+            .saturating_sub(history.deltas.len())
+            .saturating_sub(new_total_held);
+        let shard_count = guards.len().max(1);
+        let per_shard_cap = free_slots.checked_div(shard_count).unwrap_or(0);
+        let rem_cap = free_slots.checked_rem(shard_count).unwrap_or(0);
+        let mut granted_cap = 0usize;
+        for (i, g) in guards.iter_mut().enumerate() {
+            let give = if i == target_idx {
+                per_shard_cap.saturating_add(rem_cap)
+            } else {
+                per_shard_cap
+            };
+            g.cap_quota = give;
+            granted_cap = granted_cap.saturating_add(give);
+        }
+        history.reserved_slots = new_total_held
+            .checked_add(granted_cap)
+            .ok_or(LimboError::IntegerOverflow)?;
+
+        let (floor_after, ceil_after) = {
+            let target = guards.get_mut(target_idx).ok_or_else(retired_slot)?;
+            target.held = target
+                .held
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+            if delta < 0 {
+                target.pending_neg = target
+                    .pending_neg
+                    .checked_add(need)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                (
+                    floor_before
+                        .checked_add(i128::from(delta))
+                        .ok_or(LimboError::IntegerOverflow)?,
+                    ceil_before,
+                )
+            } else if delta > 0 {
+                target.pending_pos = target
+                    .pending_pos
+                    .checked_add(need)
+                    .ok_or(LimboError::IntegerOverflow)?;
+                (
+                    floor_before,
+                    ceil_before
+                        .checked_add(i128::from(delta))
+                        .ok_or(LimboError::IntegerOverflow)?,
+                )
+            } else {
+                (floor_before, ceil_before)
+            }
+        };
+
+        self.rebalance_quotas_locked(
+            &mut reb,
+            &mut guards,
+            (least, greatest),
+            (min, max),
+            (floor_after, ceil_after),
+        )?;
+        let shard_u32 = u32::try_from(target_idx).map_err(|_| LimboError::IntegerOverflow)?;
+        Ok((delta, shard_u32, old_cap))
     }
 
     /// Commits a held reservation's `delta` ([`EscrowSlot::reserve_held`]) at commit timestamp
     /// `ts`, kept for the snapshots older than `ts` until [`EscrowSlot::forget_through`] passes
-    /// it, in the room its reservation kept. `ts` never falls (commits take it under the clock's
-    /// publish lock); one below the last, a slot holding no reservation, or an outcome outside
-    /// `i64` is a broken invariant, refused with [`LimboError::InternalError`] or
-    /// [`LimboError::IntegerOverflow`]. Returns the committed value it leaves.
-    pub(crate) fn commit_held(&self, delta: i64, ts: u64) -> Result<i64, LimboError> {
-        let mut history = self.history.lock();
+    /// it, in the room its reservation kept.
+    pub(crate) fn commit_held(&self, delta: i64, shard: u32, ts: u64) -> Result<i64, LimboError> {
+        let mut history = self.history.0.lock();
         let newest = history.newest();
         if ts < newest {
             return Err(LimboError::InternalError(format!(
                 "escrow commit at {ts} is before the last, at {newest}"
             )));
         }
-        let held = history.held.checked_sub(1).ok_or_else(|| {
+        let next_reserved = history.reserved_slots.checked_sub(1).ok_or_else(|| {
             LimboError::InternalError("escrow commit of a reservation not held".into())
         })?;
-        let after = self.settle_commit(delta)?;
-        history.held = held;
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let shard_idx = usize::try_from(shard).map_err(|_| LimboError::IntegerOverflow)?;
+        let target = shards.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError(format!("escrow commit shard {shard} out of range"))
+        })?;
+        let mut s = target.state.lock();
+        let after = self.settle_commit_on_shard(delta, &mut s, true)?;
+        history.reserved_slots = next_reserved;
         history.deltas.push_back((ts, delta));
+        self.newest_commit_ts.store(ts, Ordering::Release);
+        drop(s);
         Ok(after)
     }
 
-    /// Whether `count` reservations held on the slot can commit at a timestamp after `last`, the
-    /// newest one published: refused with [`LimboError::InternalError`], a broken invariant, when
-    /// the slot holds fewer or already holds a commit after `last`. Asked under the clock's
-    /// publish lock before the commit is logged, so [`EscrowSlot::commit_held`] then holds. A
-    /// retired slot ([`EscrowSlot::retire`]) is refused with [`LimboError::SchemaConflict`]: its
-    /// tree's drop is logged before this commit, which recovery could not replay after it.
-    pub(crate) fn check_commit_held(&self, count: usize, last: u64) -> Result<(), LimboError> {
-        let history = self.history.lock();
+    /// Whether `count` reservations held on the slot can commit at a timestamp after `last`.
+    pub(crate) fn check_commit_held(
+        &self,
+        shard_counts: &[(u32, usize)],
+        total_count: usize,
+        last: u64,
+    ) -> Result<(), LimboError> {
+        let history = self.history.0.lock();
         if history.retired {
             return Err(retired_slot());
         }
@@ -448,31 +991,78 @@ impl EscrowSlot {
                 "escrow commit after {last} is before the last, at {newest}"
             )));
         }
-        if history.held < count {
+        if history.reserved_slots < total_count {
             return Err(LimboError::InternalError(format!(
-                "escrow commit of {count} reservations where {} are held",
-                history.held
+                "escrow commit of {total_count} reservations where {} are reserved",
+                history.reserved_slots
             )));
+        }
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        for &(shard, count) in shard_counts {
+            let shard_idx = usize::try_from(shard).map_err(|_| LimboError::IntegerOverflow)?;
+            let target = shards.get(shard_idx).ok_or_else(|| {
+                LimboError::InternalError(format!("escrow check shard {shard} out of range"))
+            })?;
+            let held = target.state.lock().held;
+            if held < count {
+                return Err(LimboError::InternalError(format!(
+                    "escrow commit of {count} reservations on shard {shard} where {held} are held"
+                )));
+            }
         }
         Ok(())
     }
 
-    /// The newest commit timestamp the slot's value holds: its last delta's, or, with none kept,
-    /// the newest forgotten or the one it was registered at.
+    /// The newest commit timestamp the slot's value holds (wait-free `Acquire` load): its last
+    /// delta's, or, with none kept, the newest forgotten or the one it was registered at.
+    #[inline]
     pub(crate) fn newest_commit(&self) -> u64 {
-        self.history.lock().newest()
+        self.newest_commit_ts.load(Ordering::Acquire)
     }
 
-    /// Whether a transaction holds a reservation on the slot ([`EscrowSlot::reserve_held`]).
+    /// Whether any transaction holds a reservation on the slot ([`EscrowSlot::reserve_held`]).
     pub(crate) fn holds_reservations(&self) -> bool {
-        self.history.lock().held > 0
+        let shards_guard = self.shards.load();
+        let Some(shards) = shards_guard.as_ref() else {
+            return false;
+        };
+        shards.iter().any(|shard| shard.state.lock().held > 0)
     }
 
-    /// Retires the slot as its tree's drop takes its row out of the registry: every later
-    /// [`EscrowSlot::reserve_held`] and [`EscrowSlot::check_commit_held`] is refused, while a
-    /// reservation still held is given back as usual. A retired slot is never claimed again.
+    /// Retires the slot as its tree's drop or quiesce takes its row out of the active registry.
     pub(crate) fn retire(&self) {
-        self.history.lock().retired = true;
+        let mut history = self.history.0.lock();
+        history.retired = true;
+        self.retired.store(true, Ordering::Release);
+    }
+
+    /// Drops the per-core shard array of a permanently retired slot with zero held reservations,
+    /// returning the exact shard-array heap bytes freed (`0` if already released or still held).
+    pub(crate) fn release_shards(&self) -> u64 {
+        let _reb = self.rebalance.0.lock();
+        let history = self.history.0.lock();
+        if !history.retired {
+            return 0;
+        }
+        {
+            let shards_guard = self.shards.load();
+            if let Some(shards) = shards_guard.as_ref() {
+                if shards.iter().any(|shard| shard.state.lock().held > 0) {
+                    return 0;
+                }
+            } else {
+                return 0;
+            }
+        }
+        match self.shards.swap(None) {
+            Some(shards) => shards
+                .len()
+                .checked_mul(size_of::<EscrowShard>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .unwrap_or(0),
+            None => 0,
+        }
     }
 
     /// The [`IntDomain`] this slot was registered with.
@@ -497,25 +1087,22 @@ impl EscrowSlot {
         i64::try_from(value).map_err(|_| LimboError::IntegerOverflow)
     }
 
-    /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]), contracting the
-    /// history buffer and refunding freed capacity to `budget`.
-    pub(crate) fn abort_held(
-        &self,
-        delta: i64,
-        budget: &HierarchicalBudget,
-        history_bytes: &AtomicU64,
-    ) -> Result<(), LimboError> {
-        let freed_bytes = {
-            let mut history = self.history.lock();
-            history.held = history.held.checked_sub(1).ok_or_else(|| {
-                LimboError::InternalError("escrow abort of a reservation not held".into())
-            })?;
-            history.contract_and_refund(history_bytes)?
-        };
-        if freed_bytes > 0 {
-            budget.give(freed_bytes);
-        }
-        self.settle_abort(delta)
+    /// Gives a held reservation's headroom back ([`EscrowSlot::reserve_held`]) on its owning
+    /// shard cache line with zero `history.lock()` acquisition in steady state; collection
+    /// ([`EscrowSlot::forget_through`]) reclaims idle capacity quotas and contracts `deltas`.
+    pub(crate) fn abort_held(&self, delta: i64, shard: u32) -> Result<(), LimboError> {
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let shard_idx = usize::try_from(shard).map_err(|_| LimboError::IntegerOverflow)?;
+        let target = shards.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError(format!("escrow abort shard {shard} out of range"))
+        })?;
+        let mut s = target.state.lock();
+        s.held = s.held.checked_sub(1).ok_or_else(|| {
+            LimboError::InternalError("escrow abort of a reservation not held".into())
+        })?;
+        s.cap_quota = s.cap_quota.saturating_add(1);
+        self.settle_abort_on_shard(delta, &mut s)
     }
 
     /// Undoes a just-taken [`EscrowSlot::reserve_held`] when the transaction could not record the
@@ -524,35 +1111,58 @@ impl EscrowSlot {
     pub(crate) fn rollback_reserve_held(
         &self,
         delta: i64,
+        shard: u32,
         prev_cap: usize,
         budget: &HierarchicalBudget,
         history_bytes: &AtomicU64,
     ) -> Result<(), LimboError> {
         let freed_bytes = {
-            let mut history = self.history.lock();
-            history.held = history.held.checked_sub(1).ok_or_else(|| {
-                LimboError::InternalError("escrow rollback of a reservation not held".into())
-            })?;
-            let live = history.deltas.len().saturating_add(history.held);
-            let target = live.max(prev_cap);
-            if target == 0 {
-                history.deltas = VecDeque::new();
-            } else if target < history.deltas.capacity() {
-                history.deltas.shrink_to(target);
+            let _reb = self.rebalance.0.lock();
+            let mut history = self.history.0.lock();
+            let shards_guard = self.shards.load();
+            let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+            let mut guards = Vec::with_capacity(shards.len());
+            for sh in shards.iter() {
+                guards.push(sh.state.lock());
+            }
+            let shard_idx = usize::try_from(shard).map_err(|_| LimboError::IntegerOverflow)?;
+            {
+                let target = guards.get_mut(shard_idx).ok_or_else(|| {
+                    LimboError::InternalError(format!("escrow rollback shard {shard} out of range"))
+                })?;
+                target.held = target.held.checked_sub(1).ok_or_else(|| {
+                    LimboError::InternalError("escrow rollback of a reservation not held".into())
+                })?;
+                self.settle_abort_on_shard(delta, target)?;
+            }
+            let mut total_held = 0usize;
+            for g in guards.iter_mut() {
+                g.cap_quota = 0;
+                total_held = total_held.saturating_add(g.held);
+            }
+            history.reserved_slots = total_held;
+            if prev_cap != usize::MAX {
+                let live = history.deltas.len().saturating_add(total_held);
+                let target_cap = live.max(prev_cap);
+                if target_cap == 0 {
+                    history.deltas = VecDeque::new();
+                } else if target_cap < history.deltas.capacity() {
+                    history.deltas.shrink_to(target_cap);
+                }
             }
             history.reconcile_shrink(history_bytes)?
         };
         if freed_bytes > 0 {
             budget.give(freed_bytes);
         }
-        self.settle_abort(delta)
+        Ok(())
     }
 
     /// The committed value a snapshot taken at `start` sees: every delta committed at or before
     /// `start` and none after. A `start` older than the deltas forgotten is refused with
     /// [`LimboError::InvalidArgument`]: its value is no longer known.
     pub fn value_at(&self, start: u64) -> Result<i64, LimboError> {
-        let history = self.history.lock();
+        let history = self.history.0.lock();
         if start < history.floor {
             return Err(LimboError::InvalidArgument(format!(
                 "escrow snapshot at {start} is older than its kept history, from {}",
@@ -572,8 +1182,8 @@ impl EscrowSlot {
     }
 
     /// Forgets the deltas committed at or before `floor`, the oldest snapshot still open, which
-    /// no snapshot reads behind, contracting the history buffer and refunding freed capacity to
-    /// `budget`. Returns how many deltas it forgot.
+    /// no snapshot reads behind, reclaiming idle per-shard capacity quotas, contracting the
+    /// history buffer and refunding freed capacity to `budget`. Returns how many deltas it forgot.
     pub(crate) fn forget_through(
         &self,
         floor: u64,
@@ -581,7 +1191,18 @@ impl EscrowSlot {
         history_bytes: &AtomicU64,
     ) -> Result<usize, LimboError> {
         let (forgot, freed_bytes) = {
-            let mut history = self.history.lock();
+            let _reb = self.rebalance.0.lock();
+            let mut history = self.history.0.lock();
+            let shards_guard = self.shards.load();
+            let mut total_held = 0usize;
+            if let Some(shards) = shards_guard.as_ref() {
+                for shard in shards.iter() {
+                    let mut s = shard.state.lock();
+                    s.cap_quota = 0;
+                    total_held = total_held.saturating_add(s.held);
+                }
+            }
+            history.reserved_slots = total_held;
             let mut forgot = 0usize;
             while let Some(&(ts, _)) = history.deltas.front() {
                 if ts > floor {
@@ -591,6 +1212,8 @@ impl EscrowSlot {
                 forgot = forgot.saturating_add(1);
             }
             history.floor = history.floor.max(floor);
+            let newest = history.newest();
+            self.newest_commit_ts.fetch_max(newest, Ordering::Release);
             let freed_bytes = history.contract_and_refund(history_bytes)?;
             (forgot, freed_bytes)
         };
@@ -602,28 +1225,54 @@ impl EscrowSlot {
 
     /// The committed deltas still kept for open snapshots.
     pub fn kept_deltas(&self) -> usize {
-        self.history.lock().deltas.len()
+        self.history.0.lock().deltas.len()
     }
 
     /// The `(commit_ts, delta)` entries the slot's history buffer has room for: its kept deltas,
     /// the room held for its reservations' commits, and the slack contraction leaves.
     pub fn history_capacity(&self) -> usize {
-        self.history.lock().deltas.capacity()
+        self.history.0.lock().deltas.capacity()
     }
 
-    /// Gives an aborted reservation's headroom back to the edge that held it.
-    fn settle_abort(&self, delta: i64) -> Result<(), LimboError> {
-        let edge = if delta < 0 { &self.floor } else { &self.ceil };
-        let mut current = edge.load(Ordering::Acquire);
-        loop {
-            let next = current
-                .checked_sub(delta)
+    /// Gives an aborted reservation's headroom back to `shard_state`.
+    fn settle_abort_on_shard(
+        &self,
+        delta: i64,
+        shard_state: &mut ShardState,
+    ) -> Result<(), LimboError> {
+        let need = u128::from(delta.unsigned_abs());
+        if delta < 0 {
+            shard_state.pending_neg =
+                shard_state.pending_neg.checked_sub(need).ok_or_else(|| {
+                    LimboError::InternalError("escrow negative pending underflow on abort".into())
+                })?;
+            shard_state.neg_quota = shard_state
+                .neg_quota
+                .checked_add(need)
                 .ok_or(LimboError::IntegerOverflow)?;
-            match edge.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
-            }
+        } else if delta > 0 {
+            shard_state.pending_pos =
+                shard_state.pending_pos.checked_sub(need).ok_or_else(|| {
+                    LimboError::InternalError("escrow positive pending underflow on abort".into())
+                })?;
+            shard_state.pos_quota = shard_state
+                .pos_quota
+                .checked_add(need)
+                .ok_or(LimboError::IntegerOverflow)?;
         }
+        Ok(())
+    }
+
+    /// Gives a standalone [`EscrowReservation`]'s headroom back on its owning shard cache line.
+    fn settle_abort(&self, delta: i64, shard: u32) -> Result<(), LimboError> {
+        let shards_guard = self.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let shard_idx = usize::try_from(shard).map_err(|_| LimboError::IntegerOverflow)?;
+        let target = shards.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError(format!("escrow abort shard {shard} out of range"))
+        })?;
+        let mut s = target.state.lock();
+        self.settle_abort_on_shard(delta, &mut s)
     }
 }
 
@@ -648,6 +1297,7 @@ fn add_to(cell: &AtomicI64, delta: i64) -> Result<i64, LimboError> {
 pub struct EscrowReservation<'s> {
     slot: &'s EscrowSlot,
     delta: i64,
+    shard: u32,
 }
 
 impl EscrowReservation<'_> {
@@ -658,26 +1308,31 @@ impl EscrowReservation<'_> {
     /// Applies the delta to the committed value and returns the value it leaves.
     pub fn commit(self) -> Result<i64, LimboError> {
         let settled = ManuallyDrop::new(self);
-        let _history = settled.slot.history.lock();
-        settled.slot.settle_commit(settled.delta)
-    }
-
-    /// Hands the reservation's headroom to its holder, who settles the delta it returns.
-    fn hold(self) -> i64 {
-        ManuallyDrop::new(self).delta
+        let shards_guard = settled.slot.shards.load();
+        let shards = shards_guard.as_ref().ok_or_else(retired_slot)?;
+        let shard_idx = usize::try_from(settled.shard).map_err(|_| LimboError::IntegerOverflow)?;
+        let target = shards.get(shard_idx).ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "escrow commit shard {} out of range",
+                settled.shard
+            ))
+        })?;
+        let mut s = target.state.lock();
+        settled
+            .slot
+            .settle_commit_on_shard(settled.delta, &mut s, false)
     }
 
     /// Releases the delta's headroom at once, for the next reservation to use.
     pub fn abort(self) -> Result<(), LimboError> {
         let settled = ManuallyDrop::new(self);
-        settled.slot.settle_abort(settled.delta)
+        settled.slot.settle_abort(settled.delta, settled.shard)
     }
 }
 
 impl Drop for EscrowReservation<'_> {
     fn drop(&mut self) {
-        // The slot invariant puts every abort inside `i64`; an error here means it was broken.
-        if let Err(error) = self.slot.settle_abort(self.delta) {
+        if let Err(error) = self.slot.settle_abort(self.delta, self.shard) {
             tracing::error!(
                 target: "amphora.escrow",
                 event = "escrow.abort_on_drop_failed",
@@ -691,7 +1346,7 @@ impl Drop for EscrowReservation<'_> {
 
 /// Names one slot of an [`EscrowTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct EscrowSlotId(usize);
+pub struct EscrowSlotId(u32);
 
 /// A fixed number of [`EscrowSlot`]s, sized by its owner (who charges `capacity` slots to its
 /// memory budget); a claim past the last slot is refused.
@@ -708,7 +1363,7 @@ pub struct EscrowTable {
 impl EscrowTable {
     pub fn new(capacity: usize) -> Self {
         Self {
-            slots: (0..capacity).map(|_| EscrowSlot::new(0)).collect(),
+            slots: (0..capacity).map(|_| EscrowSlot::unclaimed()).collect(),
             claimed: AtomicUsize::new(0),
             claiming: parking_lot::Mutex::new(()),
         }
@@ -738,6 +1393,7 @@ impl EscrowTable {
         let _claiming = self.claiming.lock();
         let limit = self.slots.len();
         let index = self.claimed.load(Ordering::Acquire);
+        let id_u32 = u32::try_from(index).map_err(|_| LimboError::IntegerOverflow)?;
         let next = index
             .checked_add(1)
             .filter(|next| *next <= limit)
@@ -745,23 +1401,35 @@ impl EscrowTable {
         let slot = self.slots.get(index).ok_or_else(|| {
             LimboError::InternalError(format!("escrow slot {index} claimed past {limit}"))
         })?;
+        let (shards, central_neg_pool, central_pos_pool) =
+            make_seeded_shards(initial, least, greatest)?;
         {
-            let mut history = slot.history.lock();
+            let mut reb = slot.rebalance.0.lock();
+            let mut history = slot.history.0.lock();
             slot.least.store(least, Ordering::Release);
             slot.greatest.store(greatest, Ordering::Release);
-            slot.committed.store(initial, Ordering::Release);
-            slot.floor.store(initial, Ordering::Release);
-            slot.ceil.store(initial, Ordering::Release);
+            slot.env_min.store(least, Ordering::Release);
+            slot.env_max.store(greatest, Ordering::Release);
+            slot.newest_commit_ts.store(committed_at, Ordering::Release);
+            slot.retired.store(false, Ordering::Release);
+            slot.committed.0.store(initial, Ordering::Release);
+            slot.shards.store(Some(Arc::new(shards)));
+            *reb = RebalanceState {
+                env_min: least,
+                env_max: greatest,
+                central_neg_pool,
+                central_pos_pool,
+            };
             *history = History {
                 deltas: VecDeque::new(),
                 floor: committed_at,
-                held: 0,
+                reserved_slots: 0,
                 charged_cap: 0,
                 retired: false,
             };
         }
         self.claimed.store(next, Ordering::Release);
-        Ok(EscrowSlotId(index))
+        Ok(EscrowSlotId(id_u32))
     }
 
     /// Every slot claimed so far.
@@ -770,21 +1438,23 @@ impl EscrowTable {
         self.slots.get(..claimed).unwrap_or(&[])
     }
 
-    /// Drops every slot's history buffer before its owner refunds `history_bytes` on drop.
+    /// Drops every slot's history buffer and shard array before its owner refunds charges on drop.
     pub(crate) fn clear_histories(&mut self) {
         for slot in self.slots.iter_mut() {
-            let history = slot.history.get_mut();
+            let history = slot.history.0.get_mut();
             history.deltas = VecDeque::new();
             history.charged_cap = 0;
+            slot.shards.store(None);
         }
     }
 
     /// The claimed slot `id` names; an id past the claimed slots is refused.
     pub fn slot(&self, id: EscrowSlotId) -> Result<&EscrowSlot, LimboError> {
         let claimed = self.claimed.load(Ordering::Acquire);
+        let idx = usize::try_from(id.0).map_err(|_| LimboError::IntegerOverflow)?;
         self.slots
-            .get(id.0)
-            .filter(|_| id.0 < claimed)
+            .get(idx)
+            .filter(|_| idx < claimed)
             .ok_or_else(|| {
                 LimboError::InvalidArgument(format!(
                     "escrow slot {} is not one of the {claimed} claimed",
@@ -1900,6 +2570,9 @@ pub enum DepOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Running,
+    /// Settled as durable by a watermark wave and detached from all dependents; retained until its
+    /// owner retires the registration via [`BambooCoordinator::mark_durable`].
+    Durable,
     /// A predecessor's abort reached this transaction; it ends when its owner observes it.
     Doomed {
         aborted: TxnId,
@@ -1915,12 +2588,21 @@ struct Node {
     /// Predecessors not yet durable: the commit gate opens when this is empty.
     predecessors: Vec<TxnId>,
     dependents: Vec<TxnId>,
+    /// Redo commit timestamp once logged (`None` while still executing).
+    commit_ts: Option<u64>,
+    /// Monotonic upper bound across all transitive committed predecessors' timestamps and self,
+    /// allowing one redo flush wave (`durable_published() >= max_dep_ts`) to settle the whole
+    /// chain instead of daisy-chaining serial waits.
+    max_dep_ts: u64,
+    /// Active callers inside [`BambooCoordinator::await_predecessors_durable`].
+    waiters: usize,
 }
 
 #[derive(Debug)]
 struct Graph {
     nodes: HashMap<TxnId, Node>,
     capacity: usize,
+    durable_watermark: u64,
 }
 
 impl Graph {
@@ -1945,6 +2627,23 @@ impl Graph {
         Ok(node)
     }
 
+    /// Detaches `txn` from its dependents without removing `txn` itself (used when a waiter is
+    /// still blocked on `txn` inside `await_predecessors_durable`), returning its former dependents.
+    fn detach_dependents(&mut self, txn: TxnId) -> Vec<TxnId> {
+        let dependents = match self.nodes.get_mut(&txn) {
+            Some(node) => std::mem::take(&mut node.dependents),
+            None => return Vec::new(),
+        };
+        for dependent in &dependents {
+            if let Some(waiting) = self.nodes.get_mut(dependent) {
+                waiting
+                    .predecessors
+                    .retain(|predecessor| *predecessor != txn);
+            }
+        }
+        dependents
+    }
+
     fn running(&self, txn: TxnId) -> Result<&Node, LimboError> {
         let node = self
             .nodes
@@ -1952,6 +2651,9 @@ impl Graph {
             .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
         match node.phase {
             Phase::Running => Ok(node),
+            Phase::Durable => Err(LimboError::TxError(format!(
+                "transaction {txn} is already durable"
+            ))),
             Phase::Doomed { .. } => Err(LimboError::CommitDependencyAborted),
         }
     }
@@ -1974,13 +2676,88 @@ impl Graph {
         }
         false
     }
+
+    /// Iteratively raises `max_dep_ts` on `start` and all transitive dependents (zero recursion).
+    fn propagate_dep_ts(&mut self, start: TxnId, ts: u64) {
+        if ts == 0 {
+            return;
+        }
+        let mut queue: VecDeque<TxnId> = VecDeque::from([start]);
+        while let Some(id) = queue.pop_front() {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            if node.max_dep_ts >= ts {
+                continue;
+            }
+            node.max_dep_ts = ts;
+            queue.extend(node.dependents.iter().copied());
+        }
+    }
+
+    /// Settles every committed non-doomed transaction whose transitive predecessor chain is
+    /// covered by `self.durable_watermark` in one iterative topological wave.
+    ///
+    /// Settled transactions transition to `Phase::Durable` and detach from all dependents without
+    /// deleting their node, so owners calling [`BambooCoordinator::await_predecessors_durable`]
+    /// and [`BambooCoordinator::mark_durable`] observe a single race-free lifecycle with zero
+    /// spurious `NoSuchTransactionID` and zero slot leaks.
+    fn settle_covered_wave(&mut self) -> Result<usize, LimboError> {
+        let watermark = self.durable_watermark;
+        if watermark == 0 {
+            return Ok(0);
+        }
+        let mut ready: VecDeque<TxnId> = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, node)| {
+                let covered = node.phase == Phase::Running
+                    && node.predecessors.is_empty()
+                    && node.commit_ts.is_some_and(|ts| ts <= watermark);
+                if covered {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut settled = 0usize;
+        while let Some(id) = ready.pop_front() {
+            let is_ready = matches!(
+                self.nodes.get(&id),
+                Some(node)
+                    if node.phase == Phase::Running
+                        && node.predecessors.is_empty()
+                        && node.commit_ts.is_some_and(|ts| ts <= watermark)
+            );
+            if !is_ready {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.phase = Phase::Durable;
+            }
+            let dependents = self.detach_dependents(id);
+            settled = settled.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            for dep in dependents {
+                if let Some(dep_node) = self.nodes.get(&dep) {
+                    if dep_node.phase == Phase::Running
+                        && dep_node.predecessors.is_empty()
+                        && dep_node.commit_ts.is_some_and(|ts| ts <= watermark)
+                    {
+                        ready.push_back(dep);
+                    }
+                }
+            }
+        }
+        Ok(settled)
+    }
 }
 
 /// The commit dependencies of early-retired hot-row write locks, for at most `capacity`
 /// transactions at once.
 ///
-/// Its state sits under one mutex: an abort's cascade and a durable predecessor's release change
-/// several transactions together. Waits are event-driven on one condition variable, rung by each
+/// Its state sits under one mutex: an abort's cascade and a durable flush wave settle several
+/// transactions together. Waits are event-driven on one condition variable, rung by each
 /// transition that can end one.
 #[derive(Debug)]
 pub struct BambooCoordinator {
@@ -1994,6 +2771,7 @@ impl BambooCoordinator {
             graph: parking_lot::Mutex::new(Graph {
                 nodes: HashMap::new(),
                 capacity,
+                durable_watermark: 0,
             }),
             changed: parking_lot::Condvar::new(),
         }
@@ -2020,6 +2798,9 @@ impl BambooCoordinator {
                 phase: Phase::Running,
                 predecessors: Vec::new(),
                 dependents: Vec::new(),
+                commit_ts: None,
+                max_dep_ts: 0,
+                waiters: 0,
             },
         );
         Ok(())
@@ -2046,10 +2827,16 @@ impl BambooCoordinator {
             predecessor: holder,
             dependent: waiter,
         };
-        if graph.running(holder)?.dependents.contains(&waiter) {
-            graph.running(waiter)?;
-            return Ok(Retirement::Retired(dep));
-        }
+        let holder_dep_ts = {
+            let holder_node = graph.running(holder)?;
+            if holder_node.dependents.contains(&waiter) {
+                graph.running(waiter)?;
+                return Ok(Retirement::Retired(dep));
+            }
+            holder_node
+                .max_dep_ts
+                .max(holder_node.commit_ts.unwrap_or(0))
+        };
         graph.running(waiter)?;
         if graph.reaches(waiter, holder) {
             return Ok(Retirement::WouldCycle);
@@ -2066,23 +2853,118 @@ impl BambooCoordinator {
             .ok_or_else(|| LimboError::NoSuchTransactionID(holder.to_string()))?
             .dependents
             .push(waiter);
+        if holder_dep_ts > 0 {
+            graph.propagate_dep_ts(waiter, holder_dep_ts);
+        }
         Ok(Retirement::Retired(dep))
     }
 
-    /// Records that `txn`'s commit is durable and forgets it, releasing its dependents.
+    /// Records `txn`'s positive redo commit timestamp `commit_ts` once, propagating the monotonic
+    /// transitive watermark `max_dep_ts` to every dependent so one redo flush wave settles the
+    /// entire chain. Refuses `commit_ts == 0` and duplicate calls with
+    /// [`LimboError::InvalidArgument`]. Returns `txn`'s effective transitive `max_dep_ts`.
+    pub fn record_committed(&self, txn: TxnId, commit_ts: u64) -> Result<u64, LimboError> {
+        if commit_ts == 0 {
+            return Err(LimboError::InvalidArgument(
+                "bamboo commit timestamp must be positive".into(),
+            ));
+        }
+        let mut graph = self.graph.lock();
+        let effective_ts = {
+            let node = graph
+                .nodes
+                .get(&txn)
+                .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+            match node.phase {
+                Phase::Doomed { .. } => return Err(LimboError::CommitDependencyAborted),
+                Phase::Durable => {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "transaction {txn} is already durable"
+                    )));
+                }
+                Phase::Running => {
+                    if node.commit_ts.is_some() {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "transaction {txn} already recorded a commit timestamp"
+                        )));
+                    }
+                    node.max_dep_ts.max(commit_ts)
+                }
+            }
+        };
+        if let Some(node) = graph.nodes.get_mut(&txn) {
+            node.commit_ts = Some(commit_ts);
+        }
+        graph.propagate_dep_ts(txn, effective_ts);
+        let settled = graph.settle_covered_wave()?;
+        drop(graph);
+        if settled > 0 {
+            self.changed.notify_all();
+        }
+        Ok(effective_ts)
+    }
+
+    /// The highest transitive commit timestamp across `txn` and its predecessors (`0` if none
+    /// have logged a commit timestamp yet).
+    pub fn max_dep_ts(&self, txn: TxnId) -> Result<u64, LimboError> {
+        let graph = self.graph.lock();
+        let node = graph
+            .nodes
+            .get(&txn)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+        match node.phase {
+            Phase::Running | Phase::Durable => Ok(node.max_dep_ts),
+            Phase::Doomed { .. } => Err(LimboError::CommitDependencyAborted),
+        }
+    }
+
+    /// Advances the durable redo watermark to `durable_ts` and settles every committed,
+    /// non-doomed transaction whose transitive predecessors are covered by `durable_ts` in a
+    /// single topological wave, waking every unblocked waiter at once. Returns how many
+    /// transactions settled.
+    pub fn advance_durable_watermark(&self, durable_ts: u64) -> Result<usize, LimboError> {
+        let mut graph = self.graph.lock();
+        if durable_ts > graph.durable_watermark {
+            graph.durable_watermark = durable_ts;
+        }
+        let settled = graph.settle_covered_wave()?;
+        drop(graph);
+        if settled > 0 {
+            self.changed.notify_all();
+        }
+        Ok(settled)
+    }
+
+    /// Records that `txn`'s commit is durable and forgets it, releasing its slot (and detaching
+    /// any remaining dependents if not already settled by a watermark wave).
     ///
     /// Refused while a predecessor of `txn` is not yet durable (a dependent's commit may not be
     /// made durable before its predecessors'), and with [`LimboError::CommitDependencyAborted`]
     /// once a predecessor's abort has doomed it.
     pub fn mark_durable(&self, txn: TxnId) -> Result<(), LimboError> {
         let mut graph = self.graph.lock();
-        let pending = graph.running(txn)?.predecessors.len();
-        if pending > 0 {
-            return Err(LimboError::TxError(format!(
-                "transaction {txn} cannot be durable before its {pending} predecessors"
-            )));
+        let (phase, pending) = {
+            let node = graph
+                .nodes
+                .get(&txn)
+                .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
+            (node.phase, node.predecessors.len())
+        };
+        match phase {
+            Phase::Doomed { .. } => return Err(LimboError::CommitDependencyAborted),
+            Phase::Durable => {
+                graph.forget(txn)?;
+            }
+            Phase::Running => {
+                if pending > 0 {
+                    return Err(LimboError::TxError(format!(
+                        "transaction {txn} cannot be durable before its {pending} predecessors"
+                    )));
+                }
+                graph.forget(txn)?;
+                let _ = graph.settle_covered_wave()?;
+            }
         }
-        graph.forget(txn)?;
         drop(graph);
         self.changed.notify_all();
         Ok(())
@@ -2090,11 +2972,21 @@ impl BambooCoordinator {
 
     /// Records that `txn` aborted and forgets it, dooming every transitive dependent still
     /// running (breadth-first, each once) and waking their waits. Returns how many it doomed.
+    /// Refused if `txn` has already been settled as durable by a watermark wave.
     pub fn notify_abort(&self, txn: TxnId) -> Result<usize, LimboError> {
         let mut graph = self.graph.lock();
+        match graph.nodes.get(&txn) {
+            None => return Err(LimboError::NoSuchTransactionID(txn.to_string())),
+            Some(node) if node.phase == Phase::Durable => {
+                return Err(LimboError::TxError(format!(
+                    "transaction {txn} is already durable and cannot abort"
+                )));
+            }
+            Some(_) => {}
+        }
         let node = graph.forget(txn)?;
         let aborted = match node.phase {
-            Phase::Running => txn,
+            Phase::Running | Phase::Durable => txn,
             Phase::Doomed { aborted } => aborted,
         };
         let mut doomed = 0usize;
@@ -2117,30 +3009,53 @@ impl BambooCoordinator {
 
     /// Waits until every predecessor of `txn` is durable or one has aborted, or refuses with
     /// [`LimboError::Busy`] once `deadline` passes with neither (the attempt stays registered).
+    ///
+    /// On [`DepOutcome::PredecessorsDurable`], `txn` stays registered (whether still `Running` or
+    /// already settled to `Phase::Durable` by a flush wave) so the caller always retires its slot
+    /// uniformly via [`BambooCoordinator::mark_durable`]. On [`DepOutcome::PredecessorAborted`],
+    /// the coordinator forgets the doomed attempt once its last waiter exits.
     pub fn await_predecessors_durable(
         &self,
         txn: TxnId,
         deadline: Instant,
     ) -> Result<DepOutcome, LimboError> {
         let mut graph = self.graph.lock();
-        let mut timed_out = false;
-        loop {
+        {
             let node = graph
                 .nodes
-                .get(&txn)
+                .get_mut(&txn)
                 .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
-            match node.phase {
-                Phase::Doomed { aborted } => {
-                    graph.forget(txn)?;
-                    return Ok(DepOutcome::PredecessorAborted { aborted });
+            node.waiters = node
+                .waiters
+                .checked_add(1)
+                .ok_or(LimboError::IntegerOverflow)?;
+        }
+        let mut timed_out = false;
+        let outcome = loop {
+            let state = match graph.nodes.get(&txn) {
+                Some(node) => (node.phase, node.predecessors.is_empty()),
+                None => break Err(LimboError::NoSuchTransactionID(txn.to_string())),
+            };
+            match state {
+                (Phase::Doomed { aborted }, _) => {
+                    break Ok(DepOutcome::PredecessorAborted { aborted });
                 }
-                Phase::Running if node.predecessors.is_empty() => {
-                    return Ok(DepOutcome::PredecessorsDurable);
+                (Phase::Durable, _) | (Phase::Running, true) => {
+                    break Ok(DepOutcome::PredecessorsDurable);
                 }
-                Phase::Running if timed_out => return Err(LimboError::Busy),
-                Phase::Running => {}
+                (Phase::Running, false) if timed_out => {
+                    break Err(LimboError::Busy);
+                }
+                (Phase::Running, false) => {}
             }
             timed_out = self.changed.wait_until(&mut graph, deadline).timed_out();
+        };
+        if let Some(node) = graph.nodes.get_mut(&txn) {
+            node.waiters = node.waiters.saturating_sub(1);
+            if node.waiters == 0 && matches!(node.phase, Phase::Doomed { .. }) {
+                let _ = graph.forget(txn);
+            }
         }
+        outcome
     }
 }

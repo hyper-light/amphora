@@ -3201,3 +3201,965 @@ mod read_ref_in_write_stmt {
         }
     }
 }
+
+/// W4-B1b Part 2: 32 contending threads on 1 hot row with sharded `EscrowSlot` quota
+/// (`CHECK (bal >= 0)` + `IntDomain::Int4` overflow guard), concurrent linearizable readers,
+/// concurrent general non-escrow `UPDATE` + `ALTER TABLE ADD COLUMN` DDL, and simulated
+/// `power_cut()` reopen proving exact balance conservation, zero bound/overflow violations,
+/// and zero deadlocks/unexpected errors.
+#[test]
+fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
+    use amphora_engine::storage::versioned::escrow_bamboo::{EscrowDelta, EscrowSlot, IntDomain};
+    use amphora_engine::types::Value;
+    use amphora_engine::{
+        ConnectOpts, Database as SqlDatabase, OpenOptions, PlatformIO, SqliteDialect, StepResult,
+    };
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use std::sync::Barrier;
+
+    // 1. Hardware-derived power-of-two sharding + Int4 overflow bound under 32 threads.
+    let int4_slot = EscrowSlot::seeded(Some(i64::from(i32::MAX) - 10), IntDomain::Int4)
+        .unwrap()
+        .unwrap();
+    let shards = int4_slot.shard_count();
+    assert!(
+        shards >= 1 && shards.is_power_of_two(),
+        "EscrowSlot::shard_count() must be a hardware-derived power of two, got {shards}"
+    );
+    let barrier = Arc::new(Barrier::new(32));
+    let admitted = Arc::new(AtomicI64::new(0));
+    std::thread::scope(|scope| {
+        for t in 0..32usize {
+            let slot = &int4_slot;
+            let bar = Arc::clone(&barrier);
+            let ok = Arc::clone(&admitted);
+            scope.spawn(move || {
+                bar.wait();
+                // Each thread tries +3 (so at most 3 threads can commit without overflowing i32::MAX).
+                let d = EscrowDelta {
+                    delta: if t % 4 == 0 { 11 } else { 3 },
+                    min_bound: Some(0),
+                    max_bound: None,
+                    where_min: None,
+                    where_max: None,
+                };
+                match slot.reserve(d) {
+                    Ok(res) => {
+                        let after = res.commit().unwrap();
+                        assert!(
+                            after <= i64::from(i32::MAX) && after >= 0,
+                            "Int4/CHECK bound violated under sharded quota: after={after}"
+                        );
+                        ok.fetch_add(d.delta, Ordering::SeqCst);
+                    }
+                    Err(LimboError::IntegerOverflow | LimboError::Constraint(_)) => {}
+                    Err(other) => panic!("unexpected Int4 escrow error: {other:?}"),
+                }
+            });
+        }
+    });
+    let expected_int4 = i64::from(i32::MAX) - 10 + admitted.load(Ordering::SeqCst);
+    assert_eq!(
+        (int4_slot.floor(), int4_slot.committed(), int4_slot.ceil()),
+        (expected_int4, expected_int4, expected_int4)
+    );
+    assert!(expected_int4 <= i64::from(i32::MAX));
+
+    // 2. Full durable SQL engine stress: 32 contending writers on 1 hot row (`CHECK (bal >= 0)`)
+    //    + concurrent linearizable readers + concurrent general UPDATE / ALTER TABLE DDL + reopen.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("w4_b1b_sharded_escrow.db");
+    let path_str = db_path.to_string_lossy().to_string();
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = SqlDatabase::open(
+        io.clone(),
+        &path_str,
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert!(
+        conn.versioned_storage().is_some(),
+        "Part 2 must run on versioned storage"
+    );
+    conn.execute(
+        "CREATE TABLE hot (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL CHECK (bal >= 0), tag TEXT)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO hot (id, bal, tag) VALUES (1, 10, 'init')")
+        .unwrap();
+
+    let exec_sql = |c: &Arc<amphora_engine::Connection>, sql: &str| -> Result<(), LimboError> {
+        let mut stmt = c.prepare(sql)?;
+        loop {
+            match stmt.step()? {
+                StepResult::Row | StepResult::IO => {}
+                StepResult::Yield | StepResult::Sleep { .. } => std::thread::yield_now(),
+                StepResult::Done => return Ok(()),
+                StepResult::Interrupt | StepResult::Busy => return Err(LimboError::Busy),
+            }
+        }
+    };
+    let read_bal = |c: &Arc<amphora_engine::Connection>| -> Result<i64, LimboError> {
+        let rows = c
+            .prepare("SELECT bal FROM hot WHERE id = 1")?
+            .run_collect_rows()?;
+        match rows.first().and_then(|r| r.first()) {
+            Some(Value::Numeric(amphora_engine::Numeric::Integer(v))) => Ok(*v),
+            other => Err(LimboError::InternalError(format!(
+                "unexpected bal value: {other:?}"
+            ))),
+        }
+    };
+
+    let start = Arc::new(Barrier::new(36)); // 32 delta writers + 2 readers + 1 general writer + 1 DDL
+    let net_delta = Arc::new(AtomicI64::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let check_refusals = Arc::new(AtomicUsize::new(0));
+    let general_commits = Arc::new(AtomicUsize::new(0));
+    let ddl_done = Arc::new(AtomicBool::new(false));
+    let writers_done = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let mut handles = Vec::new();
+    // 32 contending writers on row id=1: deterministic large underflowing withdrawals (-10_000,
+    // larger than the maximum possible balance 10 + 512 * 5 = 2_570) alongside the contending
+    // -7/+5 mix guarantee schedule-independent CHECK (bal >= 0) refusals AND quota borrowing.
+    for t in 0..32usize {
+        let db_c = db.clone();
+        let bar = Arc::clone(&start);
+        let net = Arc::clone(&net_delta);
+        let ok = Arc::clone(&commits);
+        let checks = Arc::clone(&check_refusals);
+        let bad_c = Arc::clone(&bad);
+        handles.push(std::thread::spawn(move || {
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            bar.wait();
+            for i in 0..16usize {
+                let delta = if i % 5 == 4 {
+                    -10_000i64
+                } else if (t + i) % 2 == 0 {
+                    -7i64
+                } else {
+                    5i64
+                };
+                let sql = if delta < 0 {
+                    format!("UPDATE hot SET bal = bal - {} WHERE id = 1", -delta)
+                } else {
+                    format!("UPDATE hot SET bal = bal + {delta} WHERE id = 1")
+                };
+                match exec_sql(&c, &sql) {
+                    Ok(()) => {
+                        net.fetch_add(delta, Ordering::SeqCst);
+                        ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(LimboError::Constraint(_)) => {
+                        checks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure
+                        | LimboError::SchemaUpdated
+                        | LimboError::SchemaConflict,
+                    ) => {}
+                    Err(e) => {
+                        bad_c
+                            .lock()
+                            .unwrap()
+                            .push(format!("writer t{t} i{i} `{sql}`: {e}"));
+                    }
+                }
+            }
+        }));
+    }
+
+    // 2 concurrent linearizable readers verifying `bal >= 0` at every observation.
+    for r in 0..2usize {
+        let db_c = db.clone();
+        let bar = Arc::clone(&start);
+        let stop_c = Arc::clone(&stop);
+        let bad_c = Arc::clone(&bad);
+        handles.push(std::thread::spawn(move || {
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            bar.wait();
+            while !stop_c.load(Ordering::Acquire) {
+                match read_bal(&c) {
+                    Ok(v) if v < 0 => {
+                        bad_c.lock().unwrap().push(format!(
+                            "reader r{r} saw negative bal={v} (CHECK violated!)"
+                        ));
+                    }
+                    Ok(_)
+                    | Err(
+                        LimboError::Busy
+                        | LimboError::SchemaUpdated
+                        | LimboError::SchemaConflict
+                        | LimboError::WriteWriteConflict,
+                    ) => {}
+                    Err(e) => {
+                        bad_c.lock().unwrap().push(format!("reader r{r}: {e}"));
+                    }
+                }
+            }
+        }));
+    }
+
+    // 1 concurrent non-escrow general writer updating `tag` on the same hot row (exercises quiesce
+    // + re-promotion under live 32-thread contention).
+    {
+        let db_c = db.clone();
+        let bar = Arc::clone(&start);
+        let gen_ok = Arc::clone(&general_commits);
+        let done_c = Arc::clone(&writers_done);
+        let bad_c = Arc::clone(&bad);
+        handles.push(std::thread::spawn(move || {
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            bar.wait();
+            let mut i = 0usize;
+            while (!done_c.load(Ordering::Acquire) && i < 256)
+                || (gen_ok.load(Ordering::SeqCst) == 0 && i < 512)
+            {
+                let sql = format!("UPDATE hot SET tag = 'g{i}' WHERE id = 1");
+                i += 1;
+                match exec_sql(&c, &sql) {
+                    Ok(()) => {
+                        gen_ok.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure
+                        | LimboError::SchemaUpdated
+                        | LimboError::SchemaConflict,
+                    ) => std::thread::yield_now(),
+                    Err(e) => {
+                        bad_c
+                            .lock()
+                            .unwrap()
+                            .push(format!("general writer i{i}: {e}"));
+                    }
+                }
+            }
+        }));
+    }
+
+    // 1 concurrent DDL (`ALTER TABLE hot ADD COLUMN extra INTEGER DEFAULT 0`).
+    {
+        let db_c = db.clone();
+        let bar = Arc::clone(&start);
+        let ddl_ok = Arc::clone(&ddl_done);
+        let done_c = Arc::clone(&writers_done);
+        let bad_c = Arc::clone(&bad);
+        handles.push(std::thread::spawn(move || {
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            bar.wait();
+            for attempt in 0..512usize {
+                match exec_sql(&c, "ALTER TABLE hot ADD COLUMN extra INTEGER DEFAULT 0") {
+                    Ok(()) => {
+                        ddl_ok.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(
+                        LimboError::WriteWriteConflict
+                        | LimboError::Busy
+                        | LimboError::SerializationFailure
+                        | LimboError::SchemaUpdated
+                        | LimboError::SchemaConflict,
+                    ) => {
+                        if !done_c.load(Ordering::Acquire) || attempt + 1 < 512 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(e) => {
+                        bad_c.lock().unwrap().push(format!("ddl: {e}"));
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
+    // Wait for writers, signal writers_done so general writer + DDL finish cleanly, then stop readers.
+    let writer_handles = handles.drain(..32).collect::<Vec<_>>();
+    let reader_handles = handles.drain(..2).collect::<Vec<_>>();
+    for h in writer_handles {
+        h.join().unwrap();
+    }
+    writers_done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    for h in reader_handles {
+        h.join().unwrap();
+    }
+
+    let unexpected = bad.lock().unwrap().clone();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected errors under 32-thread sharded escrow stress: {unexpected:?}"
+    );
+    assert!(
+        commits.load(Ordering::SeqCst) > 0,
+        "non-vacuity: 32-thread sharded escrow stress must commit deltas"
+    );
+    assert!(
+        conn.versioned_storage().unwrap().escrow_direct_hits() > 0,
+        "non-vacuity: 32-thread SQL stress must execute sharded versioned escrow direct hits"
+    );
+    assert!(
+        check_refusals.load(Ordering::SeqCst) > 0,
+        "non-vacuity: CHECK (bal >= 0) must reject underflowing withdrawals"
+    );
+    assert!(
+        general_commits.load(Ordering::SeqCst) > 0 || ddl_done.load(Ordering::Acquire),
+        "non-vacuity: concurrent general writer or DDL must make progress against escrow storm"
+    );
+    let expected_bal = 10 + net_delta.load(Ordering::SeqCst);
+    assert!(expected_bal >= 0);
+    assert_eq!(read_bal(&conn).unwrap(), expected_bal);
+
+    // 3. Reopen SQL database and verify exact balance conservation.
+    drop(conn);
+    drop(db);
+    let reopened =
+        SqlDatabase::open(io, &path_str, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
+    let conn2 = reopened
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert_eq!(
+        read_bal(&conn2).unwrap(),
+        expected_bal,
+        "reopened balance must match exact committed sum of sharded escrow deltas"
+    );
+    drop(conn2);
+    drop(reopened);
+
+    // 4. Simulated `power_cut()` crash-recovery test under 32-thread sharded escrow contention.
+    let sim = Arc::new(Simulated::new(912, 4).unwrap());
+    let disk: Arc<dyn Disk> = sim.clone();
+    let vdb = Arc::new(Database::open(disk.clone(), 64, 2, cmp).unwrap());
+    {
+        let mut d = Descender::new();
+        let mut init = vdb.begin().unwrap();
+        vdb.put(&mut d, &mut init, 1, BRANCH, &branch_row(10))
+            .unwrap();
+        vdb.commit(init, &mut d, vdb.lane(), true).unwrap();
+        vdb.v.enable_escrow(4).unwrap();
+        vdb.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+            .unwrap()
+            .unwrap();
+    }
+    let sim_bar = Arc::new(Barrier::new(32));
+    let sim_net = Arc::new(AtomicI64::new(0));
+    let sim_commits = Arc::new(AtomicUsize::new(0));
+    let sim_refusals = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for t in 0..32usize {
+            let db_c = Arc::clone(&vdb);
+            let bar = Arc::clone(&sim_bar);
+            let net = Arc::clone(&sim_net);
+            let ok = Arc::clone(&sim_commits);
+            let refusals = Arc::clone(&sim_refusals);
+            scope.spawn(move || {
+                let mut d = Descender::new();
+                bar.wait();
+                for i in 0..8usize {
+                    let delta = if i == 7 {
+                        -10_000i64
+                    } else if (t + i) % 2 == 0 {
+                        -7i64
+                    } else {
+                        5i64
+                    };
+                    let mut txn = db_c.begin().unwrap();
+                    let ed = EscrowDelta {
+                        delta,
+                        min_bound: Some(0),
+                        max_bound: None,
+                        where_min: None,
+                        where_max: None,
+                    };
+                    match db_c.v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, ed) {
+                        Ok(()) => {
+                            db_c.commit(txn, &mut d, db_c.lane(), true).unwrap();
+                            net.fetch_add(delta, Ordering::SeqCst);
+                            ok.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(LimboError::Constraint(_)) => {
+                            db_c.abort(txn, &mut d).unwrap();
+                            refusals.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(other) => panic!("unexpected simulated escrow error: {other:?}"),
+                    }
+                }
+            });
+        }
+    });
+    assert!(sim_commits.load(Ordering::SeqCst) > 0);
+    assert!(sim_refusals.load(Ordering::SeqCst) > 0);
+    let expected_sim_bal = 10 + sim_net.load(Ordering::SeqCst);
+    assert!(expected_sim_bal >= 0);
+    drop(vdb);
+    sim.power_cut().unwrap();
+    let recovered = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let snap = recovered.v.clock.snapshot().unwrap();
+    let row = recovered.get(&mut d, &snap, 1, BRANCH).unwrap().unwrap();
+    recovered.v.clock.close(snap.start);
+    assert_eq!(
+        row,
+        branch_row(expected_sim_bal),
+        "balance after Simulated::power_cut() must equal exact committed sum"
+    );
+}
+
+/// W4-B1b Part 2: Bamboo single-wave `max_dep_ts` watermark settlement (32-deep dependency chain
+/// settles in ONE `advance_durable_watermark` call with zero daisy-chain stalls, mid-chain abort
+/// cascades cleanly without settling doomed dependents) AND independent commuting escrow deltas on
+/// the same hot row settle in one flush wave without waiting on each other's durability.
+#[test]
+fn w4_b1b_bamboo_single_wave_watermark_settlement_no_daisy_chain_and_commuting_escrow() {
+    use amphora_engine::storage::versioned::escrow_bamboo::{
+        BambooCoordinator, DepOutcome, Retirement, TxnId,
+    };
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    // 1a. 32-deep pipelined Bamboo chain: every txn logs its redo commit_ts and receives its
+    //     monotonic transitive `max_dep_ts`; ONE `advance_durable_watermark(320)` settles all 32
+    //     nodes in a single topological wave, and each owner observes `PredecessorsDurable` and
+    //     retires its slot via `mark_durable`, returning 100% of capacity.
+    const DEPTH: u64 = 32;
+    let coord = Arc::new(BambooCoordinator::new(usize::try_from(DEPTH).unwrap()));
+    for i in 1..=DEPTH {
+        coord.register(TxnId(i)).unwrap();
+    }
+    for i in 1..DEPTH {
+        assert!(matches!(
+            coord.retire_early(TxnId(i), Some(TxnId(i + 1))).unwrap(),
+            Retirement::Retired(_)
+        ));
+    }
+    for i in 1..=DEPTH {
+        let max_ts = coord.record_committed(TxnId(i), i * 10).unwrap();
+        assert_eq!(max_ts, i * 10);
+    }
+    assert_eq!(coord.max_dep_ts(TxnId(DEPTH)).unwrap(), DEPTH * 10);
+    let settled = coord.advance_durable_watermark(DEPTH * 10).unwrap();
+    assert_eq!(
+        settled,
+        usize::try_from(DEPTH).unwrap(),
+        "one flush wave must settle the entire 32-deep chain at once"
+    );
+    for i in 1..=DEPTH {
+        assert_eq!(
+            coord
+                .await_predecessors_durable(TxnId(i), Instant::now() + Duration::from_secs(5))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        coord.mark_durable(TxnId(i)).unwrap();
+    }
+
+    // 1b. Concurrent waiter on a 31-deep committed predecessor chain (`T101..T131` -> `T132`
+    //     running): ONE `advance_durable_watermark` wakes `T132` immediately with zero daisy-chain.
+    for i in 1..=DEPTH {
+        coord.register(TxnId(100 + i)).unwrap();
+    }
+    for i in 1..DEPTH {
+        assert!(matches!(
+            coord
+                .retire_early(TxnId(100 + i), Some(TxnId(100 + i + 1)))
+                .unwrap(),
+            Retirement::Retired(_)
+        ));
+    }
+    for i in 1..DEPTH {
+        let max_ts = coord
+            .record_committed(TxnId(100 + i), 1000 + i * 10)
+            .unwrap();
+        assert_eq!(max_ts, 1000 + i * 10);
+    }
+    assert_eq!(
+        coord.max_dep_ts(TxnId(100 + DEPTH)).unwrap(),
+        1000 + (DEPTH - 1) * 10
+    );
+    let ready = Arc::new(Barrier::new(2));
+    let waiter = {
+        let c = Arc::clone(&coord);
+        let b = Arc::clone(&ready);
+        std::thread::spawn(move || {
+            b.wait();
+            c.await_predecessors_durable(
+                TxnId(100 + DEPTH),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+        })
+    };
+    ready.wait();
+    let wave_settled = coord
+        .advance_durable_watermark(1000 + (DEPTH - 1) * 10)
+        .unwrap();
+    assert_eq!(wave_settled, usize::try_from(DEPTH - 1).unwrap());
+    assert_eq!(waiter.join().unwrap(), DepOutcome::PredecessorsDurable);
+    for i in 1..=DEPTH {
+        coord.mark_durable(TxnId(100 + i)).unwrap();
+    }
+
+    // 2. Mid-chain abort cascade: `T1 -> ... -> T16`, abort `T4` dooms `T5..T16` (12 txns), and
+    //    `advance_durable_watermark(1000)` settles `T1..T3` ONLY (never doomed nodes).
+    let coord2 = BambooCoordinator::new(16);
+    for i in 1..=16u64 {
+        coord2.register(TxnId(i)).unwrap();
+    }
+    for i in 1..16u64 {
+        assert!(matches!(
+            coord2.retire_early(TxnId(i), Some(TxnId(i + 1))).unwrap(),
+            Retirement::Retired(_)
+        ));
+    }
+    for i in 1..=16u64 {
+        coord2.record_committed(TxnId(i), i).unwrap();
+    }
+    assert_eq!(coord2.notify_abort(TxnId(4)).unwrap(), 12);
+    assert_eq!(coord2.advance_durable_watermark(1000).unwrap(), 3);
+    for i in 1..=3u64 {
+        coord2.mark_durable(TxnId(i)).unwrap();
+    }
+    for i in 5..=16u64 {
+        assert_eq!(
+            coord2
+                .await_predecessors_durable(TxnId(i), Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorAborted { aborted: TxnId(4) }
+        );
+    }
+
+    // 3. Independent commuting escrow deltas on the SAME hot row (`Database` with simulated
+    //    crashable `Disk`): multiple concurrent escrow commits enqueue into the redo log without
+    //    waiting on each other's durability and settle together in ONE flush wave (`wait_durable`),
+    //    surviving `power_cut()` with exact balance conservation!
+    let sim = Arc::new(Simulated::new(911, 1).unwrap());
+    let disk: Arc<dyn Disk> = sim.clone();
+    let db = Arc::new(Database::open(disk.clone(), 64, 2, cmp).unwrap());
+    let mut d = Descender::new();
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, BRANCH, &branch_row(1000))
+        .unwrap();
+    db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, BRANCH, BBALANCE, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+
+    // Commit 16 independent commuting escrow deltas with `durable = false` (simulating concurrent
+    // writers pipelining into the same redo flush wave before fsync completes — zero wait on
+    // earlier delta durability!).
+    let mut last_ts = 0u64;
+    for _ in 0..16 {
+        let mut txn = db.begin().unwrap();
+        db.v.escrow_add(&mut txn, 1, BRANCH, BBALANCE, plain(10))
+            .unwrap();
+        last_ts = db.commit(txn, &mut d, db.lane(), false).unwrap();
+    }
+    assert!(
+        db.durable_published() < last_ts,
+        "commuting deltas pipelined ahead of fsync without waiting on each other"
+    );
+    // One single flush wave settles all 16 commits durably at once!
+    db.wait_durable(last_ts).unwrap();
+    assert!(db.durable_published() >= last_ts);
+    drop(db);
+
+    // Simulated power cut & reopen recovers exact 1000 + 16 * 10 = 1160.
+    sim.power_cut().unwrap();
+    let reopened = Database::open(disk, 64, 2, cmp).unwrap();
+    let snap = reopened.v.clock.snapshot().unwrap();
+    let row = reopened.get(&mut d, &snap, 1, BRANCH).unwrap().unwrap();
+    reopened.v.clock.close(snap.start);
+    assert_eq!(row, branch_row(1160));
+}
+
+/// W4-B1b regression (`AC-T1.12.1`): `BambooCoordinator` rejects `commit_ts == 0` and duplicate
+/// `record_committed` calls (`InvalidArgument`), refuses `notify_abort` on a durable node
+/// (`TxError`), and keeps settled `Phase::Durable` nodes registered until their owners call
+/// `mark_durable` so `await_predecessors_durable` never hits spurious `NoSuchTransactionID` and
+/// callers retire 100% of slots with zero leaks.
+#[test]
+fn w4_b1b_bamboo_watermark_rejects_zero_and_duplicate_ts_and_preserves_owner_lifecycle() {
+    use amphora_engine::storage::versioned::escrow_bamboo::{
+        BambooCoordinator, DepOutcome, Retirement, TxnId,
+    };
+    use std::time::{Duration, Instant};
+
+    // 1. Duplicate `record_committed` cannot lower `commit_ts` and settle prematurely.
+    {
+        let coord = BambooCoordinator::new(4);
+        let (t1, t2) = (TxnId(1), TxnId(2));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        assert_eq!(coord.record_committed(t1, 100).unwrap(), 100);
+        assert!(matches!(
+            coord.record_committed(t1, 5),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert_eq!(coord.advance_durable_watermark(5).unwrap(), 0);
+        assert!(matches!(
+            coord.await_predecessors_durable(t2, Instant::now()),
+            Err(LimboError::Busy)
+        ));
+        assert_eq!(coord.advance_durable_watermark(100).unwrap(), 1);
+        assert!(matches!(
+            coord.record_committed(t1, 100),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            coord.notify_abort(t1),
+            Err(LimboError::TxError(_))
+        ));
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now())
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        coord.mark_durable(t1).unwrap();
+        coord.mark_durable(t2).unwrap();
+    }
+
+    // 2. Sentinel `commit_ts == 0` is refused even when durable_watermark >= 1.
+    {
+        let coord = BambooCoordinator::new(4);
+        coord.advance_durable_watermark(10).unwrap();
+        let (t1, t2) = (TxnId(1), TxnId(2));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        assert!(matches!(
+            coord.record_committed(t1, 0),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            coord.await_predecessors_durable(t2, Instant::now()),
+            Err(LimboError::Busy)
+        ));
+    }
+
+    // 3. Watermark settling both `T1` and `T2` BEFORE `T2` calls `await_predecessors_durable`:
+    //    `await_predecessors_durable` returns `Ok(PredecessorsDurable)` (never `NoSuchTransactionID`)
+    //    and `mark_durable` retires both slots cleanly, reclaiming 100% of capacity.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2) = (TxnId(1), TxnId(2));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        coord.record_committed(t1, 10).unwrap();
+        coord.record_committed(t2, 12).unwrap();
+        assert_eq!(coord.advance_durable_watermark(12).unwrap(), 2);
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        coord.mark_durable(t1).unwrap();
+        coord.mark_durable(t2).unwrap();
+        // Capacity 2 is 100% reclaimed.
+        coord.register(TxnId(3)).unwrap();
+        coord.register(TxnId(4)).unwrap();
+    }
+
+    // 4. REV-W4-B1B-R2 P2 Case A (pre-await saturation): `register` refuses with `MemoryBudget`
+    //    at capacity rather than evicting live `Phase::Durable` owners, so `await` and
+    //    `mark_durable` never suffer spurious `NoSuchTransactionID`.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3, t4) = (TxnId(1), TxnId(2), TxnId(3), TxnId(4));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        coord.record_committed(t1, 10).unwrap();
+        coord.record_committed(t2, 12).unwrap();
+        assert_eq!(coord.advance_durable_watermark(12).unwrap(), 2);
+
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(matches!(
+            coord.register(t4),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        coord.mark_durable(t1).unwrap();
+        coord.mark_durable(t2).unwrap();
+        coord.register(t3).unwrap();
+        coord.register(t4).unwrap();
+    }
+
+    // 5. REV-W4-B1B-R2 P2 Case B (post-await saturation before `mark_durable`): after
+    //    `await_predecessors_durable` returns (waiters == 0), concurrent `register` at capacity
+    //    is refused with `MemoryBudget` so the caller's follow-up `mark_durable` succeeds.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3, t4) = (TxnId(10), TxnId(11), TxnId(12), TxnId(13));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        coord.record_committed(t1, 10).unwrap();
+        coord.record_committed(t2, 12).unwrap();
+        assert_eq!(coord.advance_durable_watermark(12).unwrap(), 2);
+
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(matches!(
+            coord.register(t4),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        coord.mark_durable(t2).unwrap();
+        coord.mark_durable(t1).unwrap();
+    }
+
+    // 6. REV-W4-B1B-R2 P2 Case C (ABA `TxnId` reuse prevention) + P4 `retire_early` on
+    //    `Phase::Durable` returns `Err(TxError)` consistently with `notify_abort`.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3) = (TxnId(1), TxnId(2), TxnId(3));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        coord.record_committed(t1, 10).unwrap();
+        assert_eq!(coord.advance_durable_watermark(10).unwrap(), 1);
+
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)),
+            Err(LimboError::TxError(_))
+        ));
+        assert!(matches!(
+            coord.retire_early(t2, Some(t1)),
+            Err(LimboError::TxError(_))
+        ));
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        coord.mark_durable(t2).unwrap();
+        // `t1` is still owned by its live owner (`Phase::Durable`), so reusing `TxnId(1)` fails
+        // with `InvalidArgument` rather than allowing ABA premature durability on a new attempt.
+        assert!(matches!(
+            coord.register(t1),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        coord.mark_durable(t1).unwrap();
+        coord.register(t1).unwrap();
+        coord.register(t3).unwrap();
+    }
+}
+
+/// W4-B1b regression (`AC-MB.1.2`, `CLAUDE.md §2`): `enable_escrow` charges `quiesce_gate` +
+/// `EscrowState` alongside `EscrowTable`, `register_escrow_column` shares `Arc<[u8]>` keys with
+/// `ActiveEscrowLookup` and charges its exact bucket-table footprint, tight-budget registration
+/// refusal refunds 100% of charges, and quiesce/drop drains `Capped::held()` back to `0`.
+#[test]
+fn w4_b1b_escrow_state_budget_charges_quiesce_gate_and_active_lookup_cleanly() {
+    use amphora_engine::storage::versioned::escrow_bamboo::{EscrowSlot, IntDomain};
+    use amphora_engine::storage::versioned::memory::{reclaim_idle_credits, Capped, Source};
+    use amphora_engine::storage::versioned::pool::Pool;
+
+    let shards = EscrowSlot::new(0).shard_count();
+    let table_only = 16 * std::mem::size_of::<EscrowSlot>() as u64;
+    let gate_bytes = (shards * 128) as u64;
+
+    let capped = Arc::new(Capped::new(64 * 1024 * 1024));
+    let src: Arc<dyn Source> = capped.clone();
+    let v = Versioned::new_in(Pool::shared(src), 1, |_| cmp()).unwrap();
+    let held_before = capped.held();
+    v.enable_escrow(16).unwrap();
+    let enable_charged = capped.held().saturating_sub(held_before);
+    assert!(
+        enable_charged >= table_only + gate_bytes,
+        "enable_escrow must charge table ({table_only}B) + quiesce_gate ({gate_bytes}B) + EscrowState; got {enable_charged}B"
+    );
+
+    let held_before_regs = capped.held();
+    let mut key = vec![0u8; 4096];
+    for i in 0..16u64 {
+        key[..8].copy_from_slice(&i.to_be_bytes());
+        v.register_escrow_column(0, &key, 0, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+    }
+    let regs_charged = capped.held().saturating_sub(held_before_regs);
+    let min_expected = 16 * ((shards * 128) as u64 + 4096);
+    assert!(
+        regs_charged > min_expected,
+        "16 x 4KiB registrations must charge shards + shared Arc<[u8]> keys + active_lookup map bytes; got {regs_charged}B <= {min_expected}B"
+    );
+
+    drop(v);
+    reclaim_idle_credits();
+    assert_eq!(
+        capped.held(),
+        0,
+        "dropping Versioned must refund 100% of EscrowState, quiesce_gate, shards, and active_lookup"
+    );
+
+    // Tight budget: allow enable_escrow(2) + 1st row, refuse 2nd row with MemoryBudget and 0B leak.
+    let probe_cap = Arc::new(Capped::new(64 * 1024 * 1024));
+    let v_probe = Versioned::new_in(Pool::shared(probe_cap.clone()), 1, |_| cmp()).unwrap();
+    v_probe.enable_escrow(2).unwrap();
+    v_probe
+        .register_escrow_column(0, b"k0", 0, IntDomain::Int8, Some(10))
+        .unwrap()
+        .unwrap();
+    let one_row_held = probe_cap.held();
+    drop(v_probe);
+    reclaim_idle_credits();
+
+    let tight_cap = Arc::new(Capped::new(one_row_held + 128));
+    let v_tight = Versioned::new_in(Pool::shared(tight_cap.clone()), 1, |_| cmp()).unwrap();
+    v_tight.enable_escrow(2).unwrap();
+    v_tight
+        .register_escrow_column(0, b"k0", 0, IntDomain::Int8, Some(10))
+        .unwrap()
+        .unwrap();
+    let held_after_k0 = tight_cap.held();
+    let err = v_tight.register_escrow_column(0, b"k1", 0, IntDomain::Int8, Some(10));
+    assert!(
+        matches!(err, Err(LimboError::MemoryBudget(_))),
+        "expected MemoryBudget refusal on 2nd row under tight limit, got {err:?}"
+    );
+    assert_eq!(
+        tight_cap.held(),
+        held_after_k0,
+        "refused registration must refund 100% of row, shard, and lookup charges"
+    );
+    drop(v_tight);
+    reclaim_idle_credits();
+    assert_eq!(tight_cap.held(), 0);
+}
+
+/// REV-W4-B1B-R3 P1 Blocker #3 (`AC-NS.2.1`): `Versioned::try_escrow_add` must atomically reject
+/// `txn.start < col.reg_at` under `quiesce_gate.read()` with `EscrowAddOutcome::StaleSnapshot`
+/// (and `escrow_add` with `WriteWriteConflict`), closing the quiesce + overwrite + re-promote ABA
+/// TOCTOU window even under `Validation::Snapshot`.
+#[test]
+fn w4_b1b_r3_try_escrow_add_rejects_stale_snapshot_across_quiesce_overwrite_repromote_aba() {
+    let sim = Arc::new(Simulated::new(77, 1).unwrap());
+    let disk: Arc<dyn Disk> = sim;
+    let db = Database::open(disk, 64, 2, cmp).unwrap();
+    let mut d = Descender::new();
+    let row_key = 1i64.to_be_bytes();
+    let make_row = |k: i64, bal: i64| -> Vec<u8> {
+        ImmutableRecord::from_values(&[Value::from_i64(k), Value::from_i64(bal)], 2)
+            .unwrap()
+            .get_payload()
+            .to_vec()
+    };
+
+    let mut init = db.begin().unwrap();
+    db.put(&mut d, &mut init, 1, &row_key, &make_row(10, 1000))
+        .unwrap();
+    let t_init = db.commit(init, &mut d, db.lane(), true).unwrap();
+    db.v.enable_escrow(4).unwrap();
+    db.register_escrow_column(&mut d, 1, &row_key, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let reg_s1 = db.v.escrow_registered_at(1, &row_key, 1).unwrap();
+    assert_eq!(reg_s1, t_init);
+
+    // T2 opens under Snapshot isolation at t_init == reg_s1.
+    let mut t2 = db.begin().unwrap();
+    t2.isolate(Rules {
+        validation: Some(Validation::Snapshot),
+        waits: true,
+        follows: false,
+    });
+    assert!(t2.start >= reg_s1);
+
+    // ABA: quiesce S1, overwrite row to (k=99, bal=500) at t_move > t2.start, re-register Slot S2.
+    assert!(db.quiesce_escrow_row(&mut d, 1, &row_key).unwrap());
+    let mut t1 = db.begin().unwrap();
+    db.put(&mut d, &mut t1, 1, &row_key, &make_row(99, 500))
+        .unwrap();
+    let t_move = db.commit(t1, &mut d, db.lane(), true).unwrap();
+    assert!(t_move > t2.start);
+    db.register_escrow_column(&mut d, 1, &row_key, 1, IntDomain::Int8)
+        .unwrap()
+        .unwrap();
+    let reg_s2 = db.v.escrow_registered_at(1, &row_key, 1).unwrap();
+    assert!(reg_s2 >= t_move && reg_s2 > t2.start);
+
+    // Both try_escrow_add and escrow_add must refuse stale T2 atomically under quiesce_gate.read().
+    assert_eq!(
+        db.v.try_escrow_add(&mut t2, 1, &row_key, 1, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::StaleSnapshot
+    );
+    assert!(matches!(
+        db.v.escrow_add(&mut t2, 1, &row_key, 1, plain(1)),
+        Err(LimboError::WriteWriteConflict)
+    ));
+    db.abort(t2, &mut d).unwrap();
+
+    // Verify k=99 balance stayed 500, and a fresh transaction at start >= reg_s2 applies cleanly.
+    let mut r = db.begin().unwrap();
+    assert_eq!(db.v.escrow_value(&mut r, 1, &row_key, 1).unwrap(), 500);
+    db.abort(r, &mut d).unwrap();
+
+    let mut t3 = db.begin().unwrap();
+    assert!(t3.start >= reg_s2);
+    assert_eq!(
+        db.v.try_escrow_add(&mut t3, 1, &row_key, 1, plain(1))
+            .unwrap(),
+        EscrowAddOutcome::Applied
+    );
+    db.commit(t3, &mut d, db.lane(), true).unwrap();
+
+    let mut r2 = db.begin().unwrap();
+    assert_eq!(db.v.escrow_value(&mut r2, 1, &row_key, 1).unwrap(), 501);
+    db.abort(r2, &mut d).unwrap();
+}
