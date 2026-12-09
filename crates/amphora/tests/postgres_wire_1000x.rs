@@ -7001,8 +7001,9 @@ fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
 ///    `schema_generation_now()` before every inner step so concurrent `DROP TABLE` produces PG 19
 ///    `42P01` matching serial execution rather than `XX000` (`Parse error: no such table`), while
 ///    concurrent unrelated `CREATE TABLE` still commits cleanly via `TxnPlan`.
-/// 2. `Catalog::rows` under `SyncMode::Off` beside concurrent DDL never triggers an unintended
-///    synchronous durability fence or fails with `XX000`, and respects `conn.is_interrupted()`.
+/// 2. `Catalog::rows` under `SyncMode::Off` beside concurrent DDL and an unflushed
+///    `SyncMode::Off` `CREATE TABLE` followed by an uncached catalog lookup never triggers an
+///    unintended synchronous durability fence or fails with `XX000`.
 /// 3. Explicit-transaction `Sync` (`finish_sync`) does not churn `Budget::lease` when none of the
 ///    `ScratchCharge`-backed buffers (`SelectBatchScratch` / `TxnPlanScratch` / `AnyKeysScratch`)
 ///    hold an allocation.
@@ -7183,7 +7184,7 @@ fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
             let b_drop_t = Arc::clone(&b_drop);
             let dropper = std::thread::spawn(move || {
                 b_drop_t.wait();
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::yield_now();
                 dropper_conn.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
             });
             b_drop.wait();
@@ -7218,7 +7219,7 @@ fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
         );
     }
 
-    // --- Part 2: Catalog::rows under SyncMode::Off beside DDL & conn.is_interrupted() ---
+    // --- Part 2: Catalog::rows under SyncMode::Off beside DDL & unflushed CREATE TABLE ---
     let (db_off, conn_off_setup) = open_pg_engine(&dir.path().join("w4_b2b_r2_off_catalog.db"));
     conn_off_setup
         .execute("CREATE TABLE off_t (a int4 primary key)")
@@ -7281,32 +7282,53 @@ fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
     }
     churn_thr.join().unwrap();
 
-    // Unflushed SyncMode::Off DML followed by a SyncMode::Off catalog lookup does not force a
-    // synchronous durable_fence advancement.
-    let conn_off_dml = db_off
+    // Unflushed SyncMode::Off DDL (`CREATE TABLE off_t2`) while `ex_off` holds an open
+    // READ COMMITTED snapshot forces an uncached `Catalog::rows` lookup (and `SchemaUpdated` ->
+    // `conn.renew_snapshot()` retry path) without advancing `durable_fence`.
+    let conn_off_ddl = db_off
         .connect(
             ConnectOpts::new()
                 .with_versioned_storage()
                 .with_memory(amphora_engine::storage::versioned::memory::machine()),
         )
         .unwrap();
-    conn_off_dml.set_sync_mode(amphora_engine::SyncMode::Off);
+    conn_off_ddl.set_sync_mode(amphora_engine::SyncMode::Off);
     let storage_off = conn_off_reader.versioned_storage().unwrap();
-    conn_off_dml
-        .execute("INSERT INTO off_t VALUES (2)")
-        .unwrap();
-    let dml_ts = conn_off_dml.last_versioned_commit_ts();
     let mut out_off = Vec::new();
+    ex_off.simple_query("BEGIN", &mut out_off).unwrap();
+    assert!(sqlstates(&out_off).is_empty());
+    out_off.clear();
     ex_off
-        .simple_query("SELECT a FROM off_t WHERE a = 2", &mut out_off)
+        .simple_query("SELECT a FROM off_t WHERE a = 1", &mut out_off)
         .unwrap();
     assert!(sqlstates(&out_off).is_empty());
-    assert_eq!(data_rows(&out_off), vec![vec![Some(b"2".to_vec())]]);
+    out_off.clear();
+
+    conn_off_ddl
+        .execute("CREATE TABLE off_t2 (a INT PRIMARY KEY)")
+        .unwrap();
+    conn_off_ddl
+        .execute("INSERT INTO off_t2 VALUES (42)")
+        .unwrap();
+    let ddl_ts = conn_off_ddl.last_versioned_commit_ts();
+
+    ex_off
+        .simple_query("SELECT a FROM off_t2 WHERE a = 42", &mut out_off)
+        .unwrap();
     assert!(
-        storage_off.durable_fence().ts < dml_ts,
-        "SyncMode::Off read must not synchronously flush durable_fence past unflushed DML ({} vs {dml_ts})",
+        sqlstates(&out_off).is_empty(),
+        "uncached SyncMode::Off catalog lookup after CREATE TABLE off_t2 failed: {:?}",
+        sqlstates(&out_off)
+    );
+    assert_eq!(data_rows(&out_off), vec![vec![Some(b"42".to_vec())]]);
+    assert!(
+        storage_off.durable_fence().ts < ddl_ts,
+        "SyncMode::Off uncached catalog lookup must not synchronously flush durable_fence past unflushed DDL ({} vs {ddl_ts})",
         storage_off.durable_fence().ts
     );
+    out_off.clear();
+    ex_off.simple_query("COMMIT", &mut out_off).unwrap();
+    assert!(sqlstates(&out_off).is_empty());
 
     // --- Part 3: Explicit-txn Sync with unused AMAC/TxnPlan/ANY scratch has zero lease churn ---
     let (_db_sync, conn_sync) = open_pg_engine(&dir.path().join("w4_b2b_r2_sync_noop.db"));

@@ -1960,6 +1960,12 @@ impl Executor {
     /// empty scratch allocations back to zero before releasing their charges.
     pub(super) fn release_idle_lease(&self) {
         let _ = self.shrink_empty_scratch();
+        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.capacity() > 0
+        {
+            scratch.shrink_to_fit();
+        }
         if let Some(lease) = &self.lease {
             lease.release();
         }
@@ -6337,6 +6343,16 @@ mod tests {
         assert_eq!(sqlstates(&out), vec!["53200".to_owned()]);
         executor.sync(&mut out).unwrap();
         assert_eq!(budget.held(Use::Sessions), before);
+
+        // AC-MB.1.2: `shrink_empty_scratch()` covers only `ScratchCharge`-backed buffers
+        // (preserving zero lease churn on `Block::Explicit` `Sync`), while idle `park()`
+        // reclaims empty `stored_scratch` capacity.
+        executor.stored_scratch.borrow_mut().reserve_exact(64);
+        assert!(executor.stored_scratch.borrow().capacity() >= 64);
+        assert!(!executor.shrink_empty_scratch());
+        assert!(executor.stored_scratch.borrow().capacity() >= 64);
+        executor.park();
+        assert_eq!(executor.stored_scratch.borrow().capacity(), 0);
     }
 
     /// CLAUDE.md section 2 (every cache has a bound) and AC-MB.1.2: what a session keeps of the
