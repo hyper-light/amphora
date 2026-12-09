@@ -2793,6 +2793,10 @@ pub struct PreparedProgram {
     /// Amphora (PL.9): the table an INSERT or DELETE folds its change count into.
     pub write_target: Option<crate::row_changes::WriteTarget>,
     pub sql: String,
+    /// Direct typed PostgreSQL AST attached to bridged programs for zero-parse reprepare,
+    /// `choose_plan`, and adaptive `BackgroundSearch` with deterministic drop cleanup and
+    /// `Use::Sessions` budget accounting.
+    pub(crate) bridged_ast: Option<Arc<crate::translate::pg_bridge::BridgedAst>>,
     /// The statement is ANALYZE, so its completion refreshes the in-memory
     /// planner statistics. Decided once here instead of by scanning the SQL
     /// text on every completion.
@@ -3022,6 +3026,10 @@ impl PreparedProgram {
             array_bytes::<row_counts::RowCountSite>(self.row_count_sites.capacity()),
             array_bytes::<crate::skipping::SkipHint>(self.skip_hints.capacity()),
             self.sql.capacity(),
+            self.bridged_ast.as_ref().map_or(0, |bridged| {
+                size_of::<crate::translate::pg_bridge::BridgedAst>()
+                    .saturating_add(bridged.heap_bytes)
+            }),
         ]
         .into_iter()
         .fold(0, usize::saturating_add)

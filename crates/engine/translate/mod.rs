@@ -73,17 +73,23 @@ use transaction::{translate_tx_begin, translate_tx_commit};
 #[instrument(skip_all, level = Level::DEBUG)]
 #[allow(clippy::too_many_arguments)]
 #[amphora_engine_macros::trace_stack]
-pub fn translate(
+pub(crate) fn translate(
     schema: &Schema,
     stmt: ast::Stmt,
     pager: Arc<Pager>,
     connection: Arc<Connection>,
     syms: &SymbolTable,
     query_mode: QueryMode,
-    input: &str,
+    source: pg_bridge::PlanSource<'_>,
     origin: crate::statement::StatementOrigin,
     prepare_options: &PrepareOptions,
 ) -> Result<Program> {
+    let (input, bridged_ast) = match source {
+        pg_bridge::PlanSource::Sql(sql) => (sql, None),
+        pg_bridge::PlanSource::Bridged(bridged) => {
+            ("", Some(bridged.with_schema_version(schema.schema_version)))
+        }
+    };
     tracing::trace!("querying {}", input);
     let change_cnt_on = matches!(
         stmt,
@@ -343,10 +349,10 @@ pub fn translate(
             built.set_direct_plan(Some(plan));
         }
     }
-    if let Some(bridge_id) = pg_bridge::parse_bridge_sql_id(input) {
-        built
-            .connection
-            .attach_pg_bridge_program(bridge_id, Arc::downgrade(&built.prepared));
+    if let Some(bridged) = bridged_ast {
+        if let Some(prepared) = Arc::get_mut(&mut built.prepared) {
+            prepared.bridged_ast = Some(bridged);
+        }
     }
     Ok(built)
 }
@@ -899,7 +905,7 @@ mod tests {
             conn,
             &empty_syms,
             QueryMode::Normal,
-            "",
+            pg_bridge::PlanSource::Sql(""),
             crate::statement::StatementOrigin::Root,
             &crate::connection::PrepareOptions::default(),
         );
@@ -1121,7 +1127,7 @@ mod tests {
             conn,
             &syms,
             QueryMode::Normal,
-            "",
+            pg_bridge::PlanSource::Sql(""),
             crate::statement::StatementOrigin::Root,
             &crate::connection::PrepareOptions::default(),
         )
@@ -1166,7 +1172,7 @@ mod tests {
             conn,
             &syms,
             QueryMode::Normal,
-            "",
+            pg_bridge::PlanSource::Sql(""),
             crate::statement::StatementOrigin::Root,
             &crate::connection::PrepareOptions::default(),
         )

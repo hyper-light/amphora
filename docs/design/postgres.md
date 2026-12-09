@@ -1661,10 +1661,10 @@ formatting SQL text or invoking `amphora_engine_parser::Parser`.
 ```mermaid
 flowchart LR
   PG["PG 19 Query (amphora-pg-analysis)"] --> IR["lower::ir::lower_ir[_without_fields] / any_point_select_ir (iterative IrBuilder)"]
-  IR --> AST["pg_bridge::ir_stmt_to_ast (iterative AstConverter)"]
-  AST --> PREP["Connection::prepare_pg_ast (AST registry + compile_cmd)"]
+  IR --> AST["pg_bridge::ir_stmt_to_ast (iterative AstConverter + MAX_EXPR_DEPTH)"]
+  AST --> PREP["Connection::prepare_pg_ast[_shared] (PreparedProgram::bridged_ast + compile_cmd)"]
   PREP --> EXEC["DirectPlan / WireTemplate / AnyPointPlan / TxnPlan / VDBE"]
-  PREP -. "Statement::reprepare / choose_plan" .-> AST
+  PREP -. "PlanSource::Bridged (reprepare / choose_plan / BackgroundSearch)" .-> AST
 ```
 
 1. **Typed lowering IR (`crates/pg-analysis/src/lower.rs`, `pub mod ir`) and iterative AST bridge
@@ -1673,19 +1673,32 @@ flowchart LR
      (`plan_statement`, lifted aggregate rewrite, CTE pull-up/materialization, `SELECT ... FOR
      UPDATE` row-lock lowering, strict left-to-right `?1..=?N` bind ordering) through flat heap
      stacks (`IrBuilder`, zero runtime recursion) to emit typed `IrStmt` / `IrExpr` trees directly.
+     `IrExpr` and `IrSelect` implement iterative `Drop` and `PartialEq` (`CLAUDE.md §11`) so deep
+     trees never recurse on the call stack when dropped or template-probed.
    - `pg_bridge::ir_stmt_to_ast` (`AstConverter`, zero runtime recursion) lowers `IrStmt` directly
      into `ast::Stmt` using exact unquoted `Name::exact(...)` identifiers (preserving `excluded` in
      `ON CONFLICT` and avoiding double-quoted string fallback), escaped string literals matching
-     `sanitize_string`, and `Unary(Negative, Numeric)` matching `DirectPlan` recognition.
+     `sanitize_string`, `Unary(Negative, Numeric)` matching `DirectPlan` recognition, and
+     `LIMIT -1 OFFSET N` whenever `IrSelect::offset` is present without `IrSelect::limit`.
+   - **Bounded expression depth (`MAX_EXPR_DEPTH = 100`):** Both `pg_bridge::ir_stmt_to_ast` and
+     `Connection::prepare_pg_ast_shared` (`check_ast_expr_depth`) enforce
+     `amphora_engine_parser::MAX_EXPR_DEPTH` iteratively before entering recursive engine
+     translation or AST cloning, returning `LimboError::ParseError` (and SQLSTATE `54000`
+     `program_limit_exceeded` on PG wire without falling back to SQL formatting).
    - **Eliminated `pg_proc_*` opacity barriers with 100% PG 19 semantic fidelity:**
      - Native Engine comparison operators (`=`, `<>`, `<`, `<=`, `>`, `>=`) emit directly for all
        non-`bpchar` exact-order PG types (`int4`, `int8`, `bool`, `text`, `varchar`, `oid`,
-       `regclass`, `name`, `char`, `timestamp`, `timestamptz`) regardless of operand shape
-       (including `HAVING count(*) > $1`, `sum(x) >= 10`, `a + b = 10`, `COALESCE(...) = ...`,
-       and subquery comparisons), exposing clean predicates to the optimizer, index seek,
-       `DirectPlan`, `copy_patch`, and columnar pushdown. `bpchar` comparisons emit native
-       operators only when both operands are stripped (`plain`), retaining `pg_proc_*` (`bpchar*`)
-       whenever unstripped padding could affect equality or ordering.
+       `regclass`, `name`, `timestamp`, `timestamptz`; `"char"` OID 18 stays `pg_proc_*`)
+       regardless of operand shape (including `HAVING count(*) > $1`, `sum(x) >= 10`, `a + b = 10`,
+       `COALESCE(...) = ...`, and subquery comparisons), exposing clean predicates to the
+       optimizer, index seek, `DirectPlan`, `copy_patch`, and columnar pushdown.
+       `crates/engine/translate/expr/binary.rs` gates SQLite's `operands_beside_subquery`
+       NULL short-circuit on `resolver.dialect.name() != "postgres"`, preserving PG 19 strict
+       left-to-right evaluation (`21000` / `22012`) on comparisons and `||` beside `NULL`.
+     - `bpchar` comparisons emit native operators only when both operands are stripped (`plain`),
+       retaining `pg_proc_*` (`bpchar*`) whenever unstripped padding could affect equality or
+       ordering; `expand_scalar_array_op` / `scalar_array_op` wrap unconstrained `bpchar` CTE
+       columns in `pg_proc_401` (`rtrim1`) when `needs_plain && !plain(left)`.
      - Zero-cost storage-identity casts (`int48`, `oidtoi8`, `name_text`, `int4up`, `int8up`)
        unwrap directly and `textcat` lowers to native `||`.
      - Checked PG 19 arithmetic (`int4pl`/`int4mi`/`int4mul`/`int4div`/`int4mod`/`int4um`,
@@ -1694,46 +1707,64 @@ flowchart LR
        `copy_patch` JIT stencils), preserving bit-identical `22003` overflow, `22012`
        division-by-zero, `22001` truncation, and `21000` cardinality errors.
 
-2. **Connection-local `reprepare` AST registry & observability (`crates/engine/connection.rs`,
-   `crates/engine/translate/mod.rs`).**
-   - `Connection::prepare_pg_ast` and `Connection::prepare_pg_query` compile directly via
-     `compile_cmd` with identical `PrepareOptions::fast_search` and `hand_off_exact_search()`
-     semantics as `prepare_with_parser`, recording `pg_bridge_hits()` (and `pg_bridge_fallbacks()`
-     if any statement declines to `lower()`).
-   - Each bridged program registers its `ast::Cmd` under an internal `"\0pg_bridge:<id>"` key in
-     `TempDbContext::pg_bridge_asts` tracked by `Weak<PreparedProgram>` handles attached in
-     `translate()` strictly after `Arc::get_mut(&mut built.prepared)`. `Statement::reprepare()`
-     (post-`ANALYZE`, `SchemaUpdated`, statistics drift), `Statement::choose_plan()`, and adaptive
-     `hand_off()` resolve `parse_sql` straight from that AST entry with `0` SQL parser calls,
-     prune dead weak handles automatically, bound registry memory by
-     `pager.statement_memory_budget()`, and clear on `Connection::close()`.
+2. **Program-owned `BridgedAst`, DDL validation, and budget accounting (`crates/engine/vdbe/mod.rs`,
+   `crates/engine/connection.rs`, `crates/engine/statement.rs`, `crates/engine/background_search.rs`).**
+   - `Connection::prepare_pg_ast`, `Connection::prepare_pg_ast_shared`, and
+     `Connection::prepare_pg_query` compile directly via `compile_cmd` with identical
+     `PrepareOptions::fast_search` and `hand_off_exact_search()` semantics as `prepare_with_parser`,
+     recording `pg_bridge_hits()` (and `pg_bridge_fallbacks()` if any statement falls back to
+     `lower()`).
+   - Each bridged `PreparedProgram` directly owns `bridged_ast: Option<Arc<BridgedAst>>` (holding
+     the shared `Arc<ast::Stmt>`, iterative `stmt_heap_bytes` including `Vec::capacity()` backing
+     buffers, `compiled_schema_version`, and `compiled_schema_fingerprint`). There is no
+     connection-global AST map and no synthetic SQL key in `parse_sql`: raw SQL with leading NUL
+     bytes goes strictly through `Dialect::parse` and fails with `ParseError`.
+   - `PreparedProgram::heap_bytes()` includes `bridged_ast.heap_bytes` directly into
+     `Statement::memory_footprint_bytes()` -> `Use::Sessions` `Budget` (`AC-MB.1.2`), and dropping
+     the `Statement` / `PreparedProgram` frees the `Arc<BridgedAst>` deterministically with zero
+     residual entries. `execute.rs::engine()` maps `LimboError::OutOfMemory` to SQLSTATE `53200`.
+   - `Statement::reprepare()`, `Statement::choose_plan()`, `compile_cmd` schema retry, and
+     `BackgroundSearch` pass a typed `PlanSource::{Sql, Bridged}`. Zero-parse recompile is allowed
+     when `schema.schema_version == compiled_schema_version` or when only internal `ANALYZE` stats
+     tables (`sqlite_stat1` / `__turso_internal_column_stats`) were added (`schema_ddl_fingerprint`
+     unchanged). Any user/catalog DDL (`DROP`/`CREATE`/`ALTER`) fails closed with
+     `LimboError::SchemaUpdated` so PG callers re-analyze against `pg_catalog`.
 
 3. **Zero-SQL-round-trip wire execution (`crates/amphora/src/postgres/{execute.rs,portal.rs}`).**
    - Simple Query (`Executor::statement`, `SELECT ... FOR UPDATE`), `WireTemplatePlan` (probing
-     typed `IrStmt` equality directly), `AnyPointPlan` (`any_point_select_ir` without string suffix
-     editing), `FusedInsertPlan`, non-templated `Bind`, and `TxnPlan` all carry `StmtSource::Bridged`
-     (`Rc<ast::Stmt>` with iterative `Connection::pg_stmt_heap_bytes` `Budget::lease` accounting)
-     and fall back cleanly to `StmtSource::Sql` only on `FallbackToLower`.
+     typed `IrStmt` equality directly after verifying `pg_ir_to_ast`), `AnyPointPlan`
+     (`any_point_select_ir` without string suffix editing), `FusedInsertPlan`, non-templated
+     `Bind`, and `TxnPlan` all carry `StmtSource::Bridged` (`Arc<ast::Stmt>` shared directly with
+     `PreparedProgram::bridged_ast` via `prepare_pg_ast_shared`, with exact `Budget::lease`
+     accounting via `Connection::pg_stmt_heap_bytes`). `Executor::lower_direct` propagates
+     `MAX_EXPR_DEPTH` `ParseError` directly as `54000` and falls back to `StmtSource::Sql` only on
+     unsupported bridge conversions or `u32` bind-count overflow.
 
 **Evidence.**
 - `crates/pg-analysis/src/lower.rs`:
   `w4_b4b_lower_ir_eliminates_comparison_barriers_and_preserves_checked_ops` (plus all existing
   `amphora-pg-analysis` tests).
 - `crates/amphora/tests/pg_olap_joins.rs`:
-  `w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity` and
-  `w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare` (proving `pg_bridge_hits > 0`,
-  `pg_bridge_fallbacks == 0`, `sql_parse_calls` delta `== 0` across Simple Query, Extended Protocol,
-  `pgbench` `select_only`/`simple_update`/`tpcb` `TxnPlan`, `= ANY($1)`, `DirectPlan` eligibility,
-  and post-`ANALYZE` `Statement::reprepare()`, plus exact PG 19 error parity).
+  `w4_b4b_pg_bridge_zero_sql_roundtrip_and_pg19_parity`,
+  `w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare` (with non-vacuous assertions
+  on `lowerings() == 0`, `txn_plan_commits() > 0`, `amac_any_batches() > 0`,
+  `amac_select_batches() > 0`, and `stmt_status(Reprepare) > 0`), and
+  `w4_b4b_pg_bridge_hardening_regressions` (covering `MAX_EXPR_DEPTH` rejection without stack
+  overflow, subquery-beside-`NULL` `21000`/`22012`, unconstrained `bpchar` CTE `ANY`/`ALL`,
+  `OFFSET` without `LIMIT`, `"\0pg_bridge:1"` non-spoofing, reader `cache_size=200` 3,000-row
+  `INSERT` + `Close` zero leak + `Use::Sessions` budget refund, and DDL `SchemaUpdated`
+  invalidation on `Statement::reprepare`).
 - Full regression suites: `pg_olap_joins`, `postgres_wire_1000x`, `amphora --lib postgres::`,
   `amphora-engine --test direct_plan_oltp`, and `sqlite_wire_versioned`.
 
 **What would falsify it.** Any bridged OLTP, OLAP, Join, `WireTemplate`, `AnyPointPlan`, `TxnPlan`,
 or post-`ANALYZE` `reprepare()` statement incrementing `sql_parse_calls()` or `pg_bridge_fallbacks()`;
 any `DirectPlan` regression on bridged `WHERE aid = $1` or `UPDATE ... SET abalance = abalance + $1
-WHERE aid = $2`; any silent overflow (`22003`), division-by-zero (`22012`), 3VL `NULL`, `bpchar`
-padding, or `ON CONFLICT` divergence from PostgreSQL 19; or any leaked AST entry in
-`pg_bridge_asts` after `Statement` drop.
+WHERE aid = $2`; any deep expression tree (`> MAX_EXPR_DEPTH`) overflowing the call stack; any
+silent overflow (`22003`), division-by-zero (`22012`), cardinality (`21000`), 3VL `NULL`, `bpchar`
+padding, `OFFSET`-without-`LIMIT`, or `ON CONFLICT` divergence from PostgreSQL 19; any synthetic
+NUL-prefixed SQL string bypassing `Dialect::parse`; or any bridged statement recompiling a stale
+catalog-baked AST across DDL instead of returning `LimboError::SchemaUpdated`.
 
 ## Choices for Ada
 

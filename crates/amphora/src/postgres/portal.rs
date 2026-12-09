@@ -88,7 +88,6 @@ impl StmtSource {
         match self {
             Self::Bridged { heap_bytes, .. } => std::mem::size_of::<usize>()
                 .saturating_mul(2)
-                .saturating_add(std::mem::size_of::<engine_ast::Stmt>())
                 .saturating_add(*heap_bytes),
             Self::Sql(sql) => std::mem::size_of::<usize>()
                 .saturating_mul(2)
@@ -98,7 +97,7 @@ impl StmtSource {
 
     pub(super) fn prepare(&self, conn: &Arc<Connection>) -> Result<Statement, LimboError> {
         match self {
-            Self::Bridged { stmt, .. } => conn.prepare_pg_ast((**stmt).clone()),
+            Self::Bridged { stmt, .. } => conn.prepare_pg_ast_shared(Arc::clone(stmt)),
             Self::Sql(sql) => conn.prepare(sql),
         }
     }
@@ -1871,6 +1870,7 @@ fn build_wire_template(
     }
 
     let base = lower_ir_without_fields(query, session_a, &probe_a).ok()?;
+    let ast = Connection::pg_ir_to_ast(&base.stmt).ok()?;
     let mut slots: Vec<Option<ParamBinding>> = std::iter::repeat_with(|| None)
         .take(base.binds.len())
         .collect();
@@ -1969,7 +1969,6 @@ fn build_wire_template(
         }
     }
 
-    let ast = Connection::pg_ir_to_ast(&base.stmt).ok()?;
     let direct_wire_decode = query
         .params
         .iter()
@@ -3901,36 +3900,56 @@ impl Executor {
         } else {
             lower_ir_without_fields(query, session, params)?
         };
-        if let Ok(ast) = Connection::pg_ir_to_ast(&ir_lowered.stmt) {
-            let lock = match ir_lowered.lock {
-                None => Ok(None),
-                Some(lock) => {
-                    let ir::IrRowLock {
-                        stmt,
-                        binds,
-                        relation,
-                        wait,
-                        limit,
-                        ..
-                    } = *lock;
-                    Connection::pg_ir_to_ast(&stmt).map(|lock_ast| {
-                        Some(Box::new(RowLockStmt {
-                            source: StmtSource::bridged(lock_ast),
-                            binds,
-                            relation,
-                            wait,
-                            limit,
-                        }))
-                    })
+        if u32::try_from(ir_lowered.binds.len()).is_ok() {
+            match Connection::pg_ir_to_ast(&ir_lowered.stmt) {
+                Ok(ast) => {
+                    let lock = match ir_lowered.lock {
+                        None => Ok(None),
+                        Some(lock) => {
+                            let ir::IrRowLock {
+                                stmt,
+                                binds,
+                                relation,
+                                wait,
+                                limit,
+                                ..
+                            } = *lock;
+                            Connection::pg_ir_to_ast(&stmt).map(|lock_ast| {
+                                Some(Box::new(RowLockStmt {
+                                    source: StmtSource::bridged(lock_ast),
+                                    binds,
+                                    relation,
+                                    wait,
+                                    limit,
+                                }))
+                            })
+                        }
+                    };
+                    match lock {
+                        Ok(lock) => {
+                            return Ok(LoweredStmt {
+                                source: StmtSource::bridged(ast),
+                                binds: ir_lowered.binds,
+                                fields: ir_lowered.fields,
+                                lock,
+                            });
+                        }
+                        Err(LimboError::ParseError(msg)) => {
+                            return Err(amphora_pg_analysis::Error::new(
+                                amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                                msg,
+                            ));
+                        }
+                        Err(_) => {}
+                    }
                 }
-            };
-            if let Ok(lock) = lock {
-                return Ok(LoweredStmt {
-                    source: StmtSource::bridged(ast),
-                    binds: ir_lowered.binds,
-                    fields: ir_lowered.fields,
-                    lock,
-                });
+                Err(LimboError::ParseError(msg)) => {
+                    return Err(amphora_pg_analysis::Error::new(
+                        amphora_pg_analysis::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        msg,
+                    ));
+                }
+                Err(_) => {}
             }
         }
         if let Some(conn) = self.conn_opt() {

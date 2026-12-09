@@ -5718,6 +5718,7 @@ pub(super) fn engine(error: LimboError) -> PgError {
             SqlState::new("40001"),
             "could not serialize access due to a concurrent schema change",
         ),
+        LimboError::OutOfMemory => PgError::error(SqlState::OUT_OF_MEMORY, "out of memory"),
         LimboError::CompletionError(ref failed) if device_failed(failed) => {
             PgError::error(SqlState::IO_ERROR, failed.to_string())
         }
@@ -6860,6 +6861,7 @@ mod tests {
         assert_eq!(code(LockError::Deadlock.postgres_error()), "40P01");
         assert_eq!(code(LimboError::SerializationFailure), "40001");
         assert_eq!(code(LimboError::RowTaken(None)), "40001");
+        assert_eq!(code(LimboError::OutOfMemory), "53200");
         assert_eq!(
             code(LockError::Poisoned.postgres_error()),
             SqlState::INTERNAL_ERROR.code()

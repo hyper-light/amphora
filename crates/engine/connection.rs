@@ -106,105 +106,7 @@ pub type PreparedPgTuple = (
     Option<Box<amphora_pg_analysis::lower::ir::IrRowLock>>,
 );
 
-struct PgBridgeAstEntry {
-    cmd: Cmd,
-    weaks: smallvec::SmallVec<[crate::sync::Weak<crate::vdbe::PreparedProgram>; 2]>,
-    bytes: usize,
-    compiling: bool,
-}
-
-pub(crate) struct PgBridgeAstCache {
-    next_id: u64,
-    entries: HashMap<u64, PgBridgeAstEntry>,
-    live_bytes: usize,
-}
-
-impl PgBridgeAstCache {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            entries: HashMap::default(),
-            live_bytes: 0,
-        }
-    }
-
-    fn prune_dead(&mut self) {
-        let mut freed = 0usize;
-        self.entries.retain(|_, entry| {
-            if entry.compiling {
-                return true;
-            }
-            entry.weaks.retain(|w| w.strong_count() > 0);
-            if entry.weaks.is_empty() {
-                freed = freed.saturating_add(entry.bytes);
-                false
-            } else {
-                true
-            }
-        });
-        self.live_bytes = self.live_bytes.saturating_sub(freed);
-    }
-
-    fn register(&mut self, cmd: Cmd, bytes: usize, budget: Option<usize>) -> Result<u64> {
-        self.prune_dead();
-        if let Some(limit) = budget {
-            if self.live_bytes.saturating_add(bytes) > limit {
-                return Err(LimboError::OutOfMemory);
-            }
-        }
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| LimboError::InternalError("pg_bridge AST id overflow".to_owned()))?;
-        self.entries.insert(
-            id,
-            PgBridgeAstEntry {
-                cmd,
-                weaks: smallvec::SmallVec::new(),
-                bytes,
-                compiling: true,
-            },
-        );
-        self.live_bytes = self.live_bytes.saturating_add(bytes);
-        Ok(id)
-    }
-
-    fn attach_program(&mut self, id: u64, weak: crate::sync::Weak<crate::vdbe::PreparedProgram>) {
-        if let Some(entry) = self.entries.get_mut(&id) {
-            entry.weaks.retain(|w| w.strong_count() > 0);
-            entry.weaks.push(weak);
-        }
-    }
-
-    fn finish_compile(&mut self, id: u64, ok: bool) {
-        let drop_entry = if !ok {
-            true
-        } else if let Some(entry) = self.entries.get_mut(&id) {
-            entry.compiling = false;
-            entry.weaks.retain(|w| w.strong_count() > 0);
-            entry.weaks.is_empty()
-        } else {
-            false
-        };
-        if drop_entry {
-            if let Some(removed) = self.entries.remove(&id) {
-                self.live_bytes = self.live_bytes.saturating_sub(removed.bytes);
-            }
-        }
-    }
-
-    fn lookup(&self, id: u64) -> Option<Cmd> {
-        self.entries.get(&id).map(|e| e.cmd.clone())
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.live_bytes = 0;
-    }
-}
-
-/// Per-connection state for the `TEMP` schema and `pg_bridge` AST reprepare cache.
+/// Per-connection state for the `TEMP` schema and direct `pg_bridge` counters.
 pub(crate) struct TempDbContext {
     /// Per-connection temp database (`TEMP_DB_ID`/schema `temp`).
     /// Lazily initialized on first temp DDL.
@@ -226,9 +128,6 @@ pub(crate) struct TempDbContext {
     pub(crate) main_schema_generation: AtomicU64,
     /// Active main-schema mutation count; prevents readers from caching torn state.
     pub(crate) main_schema_mutations_in_flight: AtomicU64,
-    /// Connection-local AST registry for `pg_bridge` statements so `Statement::reprepare`,
-    /// `choose_plan`, and adaptive `hand_off` recompile directly from AST with zero SQL parsing.
-    pub(crate) pg_bridge_asts: RwLock<PgBridgeAstCache>,
     /// Statements compiled via direct typed `pg_bridge` (zero SQL-string round-trip).
     pub(crate) pg_bridge_hits: AtomicU64,
     /// PG statements that fell back from `pg_bridge` to SQL-string `lower()`.
@@ -251,7 +150,6 @@ impl TempDbContext {
             schema_did_change: AtomicBool::new(false),
             main_schema_generation: AtomicU64::new(0),
             main_schema_mutations_in_flight: AtomicU64::new(0),
-            pg_bridge_asts: RwLock::new(PgBridgeAstCache::new()),
             pg_bridge_hits: AtomicU64::new(0),
             pg_bridge_fallbacks: AtomicU64::new(0),
             sql_parse_calls: AtomicU64::new(0),
@@ -3605,7 +3503,7 @@ impl Connection {
     fn compile_cmd(
         self: &Arc<Connection>,
         cmd: Cmd,
-        input: &str,
+        source: crate::translate::pg_bridge::PlanSource<'_>,
         origin: StatementOrigin,
         prepare_options: &PrepareOptions,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
@@ -3617,6 +3515,11 @@ impl Connection {
         let mode = QueryMode::new(&cmd);
         let (Cmd::Stmt(stmt) | Cmd::Explain(stmt) | Cmd::ExplainQueryPlan { stmt, .. }) = cmd;
         let schema = self.schema.read().clone();
+        if let crate::translate::pg_bridge::PlanSource::Bridged(bridged) = source {
+            if !bridged.matches_schema(&schema) {
+                return Err(LimboError::SchemaUpdated);
+            }
+        }
         match translate::translate(
             &schema,
             stmt,
@@ -3624,7 +3527,7 @@ impl Connection {
             self.clone(),
             &syms,
             mode,
-            input,
+            source,
             origin,
             prepare_options,
         ) {
@@ -3634,22 +3537,30 @@ impl Connection {
                 // than cloning the original AST, which can overflow the stack
                 // on deeply nested expression trees.
                 drop(syms);
-                let cmd = {
-                    crate::stack::trace_stack!("schema_retry_parse");
-                    let (cmd, _) = self.parse_sql(input)?;
-                    let Some(cmd) = cmd else {
-                        return Err(err);
-                    };
-                    cmd
-                };
                 self.sync_versioned_schema_if_idle()?;
                 self.maybe_update_schema();
+                let schema = self.schema.read().clone();
+                let cmd = match source {
+                    crate::translate::pg_bridge::PlanSource::Sql(input) => {
+                        crate::stack::trace_stack!("schema_retry_parse");
+                        let (cmd, _) = self.parse_sql(input)?;
+                        let Some(cmd) = cmd else {
+                            return Err(err);
+                        };
+                        cmd
+                    }
+                    crate::translate::pg_bridge::PlanSource::Bridged(bridged) => {
+                        if !bridged.matches_schema(&schema) {
+                            return Err(LimboError::SchemaUpdated);
+                        }
+                        Cmd::Stmt((*bridged.stmt).clone())
+                    }
+                };
                 let syms = self.syms.read();
                 let pager = self.pager.load().clone();
                 let mode = QueryMode::new(&cmd);
                 let (Cmd::Stmt(stmt) | Cmd::Explain(stmt) | Cmd::ExplainQueryPlan { stmt, .. }) =
                     cmd;
-                let schema = self.schema.read().clone();
                 translate::translate(
                     &schema,
                     stmt,
@@ -3657,7 +3568,7 @@ impl Connection {
                     self.clone(),
                     &syms,
                     mode,
-                    input,
+                    source,
                     origin,
                     prepare_options,
                 )
@@ -3742,7 +3653,12 @@ impl Connection {
                     && self.background_search() != BackgroundSearch::Off,
                 ..PrepareOptions::default()
             };
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, &prepare_options)?;
+            let (program, pager, mode) = self.compile_cmd(
+                cmd,
+                crate::translate::pg_bridge::PlanSource::Sql(input),
+                origin,
+                &prepare_options,
+            )?;
 
             let mut statement = Statement::new_with_origin(
                 program,
@@ -3836,59 +3752,54 @@ impl Connection {
         crate::translate::pg_bridge::stmt_heap_bytes(stmt)
     }
 
-    /// Attaches a compiled `PreparedProgram` weak handle to its connection-local `pg_bridge` AST
-    /// entry so `Statement::reprepare`, `choose_plan`, and adaptive `hand_off` keep it alive
-    /// without leaking after `Statement` drop.
-    pub(crate) fn attach_pg_bridge_program(
-        &self,
-        id: u64,
-        weak: crate::sync::Weak<crate::vdbe::PreparedProgram>,
-    ) {
-        self.temp.pg_bridge_asts.write().attach_program(id, weak);
-    }
-
     /// Prepares a PostgreSQL [`ast::Stmt`] directly into an Engine [`Statement`] without SQL-string
     /// formatting or invoking `amphora_engine_parser::Parser`.
     pub fn prepare_pg_ast(self: &Arc<Connection>, stmt: ast::Stmt) -> Result<Statement> {
+        self.prepare_pg_ast_shared(Arc::new(stmt))
+    }
+
+    /// Prepares a shared PostgreSQL [`ast::Stmt`] directly into an Engine [`Statement`], attaching
+    /// the [`Arc`] directly to [`crate::vdbe::PreparedProgram`] so `Statement::reprepare`,
+    /// `choose_plan`, and adaptive `BackgroundSearch` recompile with zero SQL parsing, zero AST
+    /// duplication on the heap, deterministic drop cleanup, and exact `Use::Sessions` budget
+    /// accounting.
+    pub fn prepare_pg_ast_shared(
+        self: &Arc<Connection>,
+        stmt: Arc<ast::Stmt>,
+    ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        let cmd = ast::Cmd::Stmt(stmt);
-        let ast_bytes = match &cmd {
-            ast::Cmd::Stmt(s) => crate::translate::pg_bridge::stmt_heap_bytes(s),
-            _ => 0,
+        crate::translate::pg_bridge::check_ast_expr_depth(&stmt)?;
+        let heap_bytes = crate::translate::pg_bridge::stmt_heap_bytes(&stmt);
+        self.sync_versioned_schema_if_idle()?;
+        self.maybe_update_schema();
+        let (compiled_schema_version, compiled_schema_fingerprint) = {
+            let schema = self.schema.read();
+            (
+                schema.schema_version,
+                crate::translate::pg_bridge::schema_ddl_fingerprint(&schema),
+            )
         };
-        let budget_bytes = self.get_pager().statement_memory_budget();
-        let budget = if budget_bytes > 0 {
-            Some(budget_bytes)
-        } else {
-            None
-        };
-        let id = self
-            .temp
-            .pg_bridge_asts
-            .write()
-            .register(cmd.clone(), ast_bytes, budget)?;
-        let key = crate::translate::pg_bridge::format_bridge_sql_key(id);
+        let bridged = Arc::new(crate::translate::pg_bridge::BridgedAst::new(
+            stmt,
+            heap_bytes,
+            compiled_schema_version,
+            compiled_schema_fingerprint,
+        ));
         let prepare_options = PrepareOptions {
             fast_search: self.background_search() != BackgroundSearch::Off,
             ..PrepareOptions::default()
         };
-        let mut prepared = self.prepare_cmd_with_input_and_origin(
-            cmd,
-            &key,
+        let mut prepared = self.prepare_cmd_with_source_and_origin(
+            ast::Cmd::Stmt((*bridged.stmt).clone()),
+            crate::translate::pg_bridge::PlanSource::Bridged(&bridged),
             StatementOrigin::Root,
             &prepare_options,
-        );
-        self.temp
-            .pg_bridge_asts
-            .write()
-            .finish_compile(id, prepared.is_ok());
-        if let Ok(stmt) = prepared.as_mut() {
-            stmt.hand_off_exact_search();
-            self.temp.pg_bridge_hits.fetch_add(1, Ordering::Relaxed);
-        }
-        prepared
+        )?;
+        prepared.hand_off_exact_search();
+        self.temp.pg_bridge_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(prepared)
     }
 
     /// Prepares a typed PostgreSQL lowered IR statement directly without SQL-string round-trip.
@@ -3918,7 +3829,7 @@ impl Connection {
                 Ok(None)
             }
             crate::translate::pg_bridge::BridgeOutcome::Bridged(bridged) => {
-                let mut stmt = self.prepare_pg_ast(bridged.stmt)?;
+                let mut stmt = self.prepare_pg_ast_shared(bridged.stmt)?;
                 for (at, value) in bridged.binds.into_iter().enumerate() {
                     let index = at
                         .checked_add(1)
@@ -3943,6 +3854,22 @@ impl Connection {
         origin: StatementOrigin,
         prepare_options: &PrepareOptions,
     ) -> Result<Statement> {
+        self.prepare_cmd_with_source_and_origin(
+            cmd,
+            crate::translate::pg_bridge::PlanSource::Sql(input),
+            origin,
+            prepare_options,
+        )
+    }
+
+    #[amphora_engine_macros::trace_stack]
+    fn prepare_cmd_with_source_and_origin(
+        self: &Arc<Connection>,
+        cmd: ast::Cmd,
+        source: crate::translate::pg_bridge::PlanSource<'_>,
+        origin: StatementOrigin,
+        prepare_options: &PrepareOptions,
+    ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
@@ -3951,7 +3878,7 @@ impl Connection {
             self.start_nested();
         }
         let result = (|| {
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, prepare_options)?;
+            let (program, pager, mode) = self.compile_cmd(cmd, source, origin, prepare_options)?;
             Ok(Statement::new_with_origin(
                 program,
                 pager,
@@ -5375,8 +5302,12 @@ impl Connection {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) =
-                self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+            let (program, pager, mode) = self.compile_cmd(
+                cmd,
+                crate::translate::pg_bridge::PlanSource::Sql(input),
+                StatementOrigin::Root,
+                &prepare_options,
+            )?;
             Statement::new(program, pager, mode, 0).run_ignore_rows()?;
             remaining = &remaining[byte_offset_end..];
         }
@@ -5411,8 +5342,12 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let prepare_options = PrepareOptions::default();
-        let (program, pager, mode) =
-            self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+        let (program, pager, mode) = self.compile_cmd(
+            cmd,
+            crate::translate::pg_bridge::PlanSource::Sql(input),
+            StatementOrigin::Root,
+            &prepare_options,
+        )?;
         let stmt = Statement::new(program, pager, mode, 0);
         Ok(Some(stmt))
     }
@@ -5436,8 +5371,12 @@ impl Connection {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) =
-                self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+            let (program, pager, mode) = self.compile_cmd(
+                cmd,
+                crate::translate::pg_bridge::PlanSource::Sql(input),
+                StatementOrigin::Root,
+                &prepare_options,
+            )?;
             {
                 crate::stack::trace_stack!("run");
                 Statement::new(program, pager.clone(), mode, 0).run_ignore_rows()?;
@@ -6254,6 +6193,7 @@ impl Connection {
             }
             // Prevent Statement::reprepare from silently recompiling without bound parameters.
             new_prepared.sql.clear();
+            new_prepared.bridged_ast = None;
         }
 
         let mut releases_before_make_record = opt.releases_before_make_record;
@@ -6301,21 +6241,17 @@ impl Connection {
             .unwrap()
             .trim();
         let prepare_options = PrepareOptions::default();
-        let (program, pager, mode) =
-            self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+        let (program, pager, mode) = self.compile_cmd(
+            cmd,
+            crate::translate::pg_bridge::PlanSource::Sql(input),
+            StatementOrigin::Root,
+            &prepare_options,
+        )?;
         let stmt = Statement::new(program, pager, mode, 0);
         Ok(Some((stmt, byte_offset_end)))
     }
 
     pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        if let Some(id) = crate::translate::pg_bridge::parse_bridge_sql_id(sql) {
-            if let Some(cmd) = self.temp.pg_bridge_asts.read().lookup(id) {
-                return Ok((Some(cmd), sql.len()));
-            }
-            return Err(LimboError::InternalError(
-                "pg_bridge AST entry missing during reprepare".to_owned(),
-            ));
-        }
         self.temp.sql_parse_calls.fetch_add(1, Ordering::Relaxed);
         self.db.dialect().parse(sql)
     }
@@ -7099,7 +7035,6 @@ impl Connection {
         }
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
-        self.temp.pg_bridge_asts.write().clear();
 
         let is_memory_db = is_memory_like(&self.db.path);
         let should_checkpoint_on_close = pager

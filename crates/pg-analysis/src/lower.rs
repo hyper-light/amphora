@@ -3480,6 +3480,7 @@ impl Writer<'_> {
             ))
             .at(location));
         };
+        let trim_left = function.src.starts_with("bpchar") && !self.plain(left);
         if !right_is_const {
             return Err(
                 Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
@@ -3513,11 +3514,19 @@ impl Writer<'_> {
         let (smallest, largest, several) = (smallest.clone(), largest.clone(), sorted.len() > 1);
         let pivot = match (op, use_or) {
             (" = ", true) | (" <> ", false) => {
-                let mut pieces = vec![
-                    Piece::Text("(".into()),
-                    Piece::Expr(left),
-                    Piece::Text(if use_or { " IN (" } else { " NOT IN (" }.into()),
-                ];
+                let mut pieces = vec![Piece::Text("(".into())];
+                if trim_left {
+                    pieces.push(Piece::Text(
+                        format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}(").into(),
+                    ));
+                    pieces.push(Piece::Expr(left));
+                    pieces.push(Piece::Text(")".into()));
+                } else {
+                    pieces.push(Piece::Expr(left));
+                }
+                pieces.push(Piece::Text(
+                    if use_or { " IN (" } else { " NOT IN (" }.into(),
+                ));
                 let mut first = true;
                 for (_, value) in sorted {
                     if !first {
@@ -3551,12 +3560,18 @@ impl Writer<'_> {
             (" < " | " <= ", true) | (" > " | " >= ", false) => largest,
             _ => smallest,
         };
-        let mut pieces = vec![
-            Piece::Text("(".into()),
-            Piece::Expr(left),
-            Piece::Text(op.into()),
-            self.bind(element, Some(pivot)),
-        ];
+        let mut pieces = vec![Piece::Text("(".into())];
+        if trim_left {
+            pieces.push(Piece::Text(
+                format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}(").into(),
+            ));
+            pieces.push(Piece::Expr(left));
+            pieces.push(Piece::Text(")".into()));
+        } else {
+            pieces.push(Piece::Expr(left));
+        }
+        pieces.push(Piece::Text(op.into()));
+        pieces.push(self.bind(element, Some(pivot)));
         if null {
             pieces.push(Piece::Text(if use_or { " OR " } else { " AND " }.into()));
             pieces.push(self.bind(type_oid::BOOL, None));
@@ -6077,7 +6092,7 @@ pub mod ir {
         Delete(IrDelete),
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone)]
     pub struct IrSelect {
         pub with: Option<IrWith>,
         pub distinct: bool,
@@ -6202,7 +6217,7 @@ pub mod ir {
         Is,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone)]
     pub enum IrExpr {
         Null,
         Int(i64),
@@ -6248,6 +6263,476 @@ pub mod ir {
             args: Vec<IrExpr>,
         },
     }
+
+    enum DropItem {
+        Expr(IrExpr),
+        Select(IrSelect),
+    }
+
+    fn push_select_children(sel: &mut IrSelect, stack: &mut Vec<DropItem>) {
+        if let Some(w) = sel.with.take() {
+            for cte in w.ctes {
+                stack.push(DropItem::Select(cte.select));
+            }
+        }
+        for col in std::mem::take(&mut sel.columns) {
+            stack.push(DropItem::Expr(col.expr));
+        }
+        if let Some(from) = sel.from.take() {
+            if let IrTableRef::Subquery { mut select, .. } = from.first {
+                push_select_children(select.as_mut(), stack);
+            }
+            for j in from.joins {
+                if let IrTableRef::Subquery { mut select, .. } = j.table {
+                    push_select_children(select.as_mut(), stack);
+                }
+                if let Some(on) = j.on {
+                    stack.push(DropItem::Expr(on));
+                }
+            }
+        }
+        if let Some(mut w) = sel.where_clause.take() {
+            stack.push(DropItem::Expr(std::mem::replace(w.as_mut(), IrExpr::Null)));
+        }
+        for g in std::mem::take(&mut sel.group_by) {
+            stack.push(DropItem::Expr(g));
+        }
+        if let Some(mut h) = sel.having.take() {
+            stack.push(DropItem::Expr(std::mem::replace(h.as_mut(), IrExpr::Null)));
+        }
+        for u in std::mem::take(&mut sel.union_all) {
+            stack.push(DropItem::Select(u));
+        }
+        for o in std::mem::take(&mut sel.order_by) {
+            stack.push(DropItem::Expr(o.expr));
+        }
+        if let Some(mut lim) = sel.limit.take() {
+            stack.push(DropItem::Expr(std::mem::replace(
+                lim.as_mut(),
+                IrExpr::Null,
+            )));
+        }
+        if let Some(mut off) = sel.offset.take() {
+            stack.push(DropItem::Expr(std::mem::replace(
+                off.as_mut(),
+                IrExpr::Null,
+            )));
+        }
+    }
+
+    fn drain_drop_stack(mut stack: Vec<DropItem>) {
+        while let Some(item) = stack.pop() {
+            match item {
+                DropItem::Expr(mut expr) => match &mut expr {
+                    IrExpr::Null
+                    | IrExpr::Int(_)
+                    | IrExpr::Bool(_)
+                    | IrExpr::Str(_)
+                    | IrExpr::Param(_)
+                    | IrExpr::Column { .. } => {}
+                    IrExpr::Binary { left, right, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            left.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            right.as_mut(),
+                            IrExpr::Null,
+                        )));
+                    }
+                    IrExpr::Not(inner) | IrExpr::IsNull { expr: inner, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            inner.as_mut(),
+                            IrExpr::Null,
+                        )));
+                    }
+                    IrExpr::InList { lhs, rhs, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            lhs.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        for r in std::mem::take(rhs) {
+                            stack.push(DropItem::Expr(r));
+                        }
+                    }
+                    IrExpr::InSelect { lhs, select, .. } => {
+                        stack.push(DropItem::Expr(std::mem::replace(
+                            lhs.as_mut(),
+                            IrExpr::Null,
+                        )));
+                        push_select_children(select.as_mut(), &mut stack);
+                    }
+                    IrExpr::Exists(sel) | IrExpr::Subquery(sel) => {
+                        push_select_children(sel.as_mut(), &mut stack);
+                    }
+                    IrExpr::Case {
+                        when_then,
+                        else_expr,
+                    } => {
+                        for (w, t) in std::mem::take(when_then) {
+                            stack.push(DropItem::Expr(w));
+                            stack.push(DropItem::Expr(t));
+                        }
+                        if let Some(mut el) = else_expr.take() {
+                            stack
+                                .push(DropItem::Expr(std::mem::replace(el.as_mut(), IrExpr::Null)));
+                        }
+                    }
+                    IrExpr::Call { args, .. } => {
+                        for a in std::mem::take(args) {
+                            stack.push(DropItem::Expr(a));
+                        }
+                    }
+                },
+                DropItem::Select(mut sel) => {
+                    push_select_children(&mut sel, &mut stack);
+                }
+            }
+        }
+    }
+
+    impl IrExpr {
+        fn is_leaf_or_empty(&self) -> bool {
+            match self {
+                Self::Null
+                | Self::Int(_)
+                | Self::Bool(_)
+                | Self::Str(_)
+                | Self::Param(_)
+                | Self::Column { .. } => true,
+                Self::Binary { left, right, .. } => {
+                    matches!(left.as_ref(), Self::Null) && matches!(right.as_ref(), Self::Null)
+                }
+                Self::Not(inner) | Self::IsNull { expr: inner, .. } => {
+                    matches!(inner.as_ref(), Self::Null)
+                }
+                Self::InList { lhs, rhs, .. } => {
+                    matches!(lhs.as_ref(), Self::Null) && rhs.is_empty()
+                }
+                Self::InSelect { lhs, select, .. } => {
+                    matches!(lhs.as_ref(), Self::Null) && select.is_empty_for_drop()
+                }
+                Self::Exists(sel) | Self::Subquery(sel) => sel.is_empty_for_drop(),
+                Self::Case {
+                    when_then,
+                    else_expr,
+                } => when_then.is_empty() && else_expr.is_none(),
+                Self::Call { args, .. } => args.is_empty(),
+            }
+        }
+    }
+
+    impl IrSelect {
+        fn is_empty_for_drop(&self) -> bool {
+            self.with.is_none()
+                && self.columns.is_empty()
+                && self.from.is_none()
+                && self.where_clause.is_none()
+                && self.group_by.is_empty()
+                && self.having.is_none()
+                && self.union_all.is_empty()
+                && self.order_by.is_empty()
+                && self.limit.is_none()
+                && self.offset.is_none()
+        }
+    }
+
+    impl Drop for IrExpr {
+        fn drop(&mut self) {
+            if self.is_leaf_or_empty() {
+                return;
+            }
+            let owned = std::mem::replace(self, Self::Null);
+            drain_drop_stack(vec![DropItem::Expr(owned)]);
+        }
+    }
+
+    impl Drop for IrSelect {
+        fn drop(&mut self) {
+            if self.is_empty_for_drop() {
+                return;
+            }
+            let mut stack = Vec::new();
+            push_select_children(self, &mut stack);
+            drain_drop_stack(stack);
+        }
+    }
+
+    enum EqItem<'a> {
+        Expr(&'a IrExpr, &'a IrExpr),
+        Select(&'a IrSelect, &'a IrSelect),
+    }
+
+    fn eq_stack(mut stack: Vec<EqItem<'_>>) -> bool {
+        while let Some(pair) = stack.pop() {
+            match pair {
+                EqItem::Expr(a, b) => match (a, b) {
+                    (IrExpr::Null, IrExpr::Null) => {}
+                    (IrExpr::Int(x), IrExpr::Int(y)) if x == y => {}
+                    (IrExpr::Bool(x), IrExpr::Bool(y)) if x == y => {}
+                    (IrExpr::Str(x), IrExpr::Str(y)) if x == y => {}
+                    (IrExpr::Param(x), IrExpr::Param(y)) if x == y => {}
+                    (
+                        IrExpr::Column {
+                            table: t1,
+                            name: n1,
+                        },
+                        IrExpr::Column {
+                            table: t2,
+                            name: n2,
+                        },
+                    ) if t1 == t2 && n1 == n2 => {}
+                    (
+                        IrExpr::Binary {
+                            left: l1,
+                            op: o1,
+                            right: r1,
+                        },
+                        IrExpr::Binary {
+                            left: l2,
+                            op: o2,
+                            right: r2,
+                        },
+                    ) if o1 == o2 => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        stack.push(EqItem::Expr(r1, r2));
+                    }
+                    (IrExpr::Not(x), IrExpr::Not(y)) => {
+                        stack.push(EqItem::Expr(x, y));
+                    }
+                    (
+                        IrExpr::IsNull { expr: e1, not: n1 },
+                        IrExpr::IsNull { expr: e2, not: n2 },
+                    ) if n1 == n2 => {
+                        stack.push(EqItem::Expr(e1, e2));
+                    }
+                    (
+                        IrExpr::InList {
+                            lhs: l1,
+                            not: n1,
+                            rhs: r1,
+                        },
+                        IrExpr::InList {
+                            lhs: l2,
+                            not: n2,
+                            rhs: r2,
+                        },
+                    ) if n1 == n2 && r1.len() == r2.len() => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        for (x, y) in r1.iter().zip(r2.iter()) {
+                            stack.push(EqItem::Expr(x, y));
+                        }
+                    }
+                    (
+                        IrExpr::InSelect {
+                            lhs: l1,
+                            not: n1,
+                            select: s1,
+                        },
+                        IrExpr::InSelect {
+                            lhs: l2,
+                            not: n2,
+                            select: s2,
+                        },
+                    ) if n1 == n2 => {
+                        stack.push(EqItem::Expr(l1, l2));
+                        stack.push(EqItem::Select(s1, s2));
+                    }
+                    (IrExpr::Exists(s1), IrExpr::Exists(s2))
+                    | (IrExpr::Subquery(s1), IrExpr::Subquery(s2)) => {
+                        stack.push(EqItem::Select(s1, s2));
+                    }
+                    (
+                        IrExpr::Case {
+                            when_then: wt1,
+                            else_expr: e1,
+                        },
+                        IrExpr::Case {
+                            when_then: wt2,
+                            else_expr: e2,
+                        },
+                    ) if wt1.len() == wt2.len() => {
+                        match (e1.as_deref(), e2.as_deref()) {
+                            (None, None) => {}
+                            (Some(x), Some(y)) => stack.push(EqItem::Expr(x, y)),
+                            _ => return false,
+                        }
+                        for ((w1, t1), (w2, t2)) in wt1.iter().zip(wt2.iter()) {
+                            stack.push(EqItem::Expr(w1, w2));
+                            stack.push(EqItem::Expr(t1, t2));
+                        }
+                    }
+                    (
+                        IrExpr::Call {
+                            name: n1,
+                            distinct: d1,
+                            star: s1,
+                            args: a1,
+                        },
+                        IrExpr::Call {
+                            name: n2,
+                            distinct: d2,
+                            star: s2,
+                            args: a2,
+                        },
+                    ) if n1 == n2 && d1 == d2 && s1 == s2 && a1.len() == a2.len() => {
+                        for (x, y) in a1.iter().zip(a2.iter()) {
+                            stack.push(EqItem::Expr(x, y));
+                        }
+                    }
+                    _ => return false,
+                },
+                EqItem::Select(a, b) => {
+                    if a.distinct != b.distinct
+                        || a.columns.len() != b.columns.len()
+                        || a.group_by.len() != b.group_by.len()
+                        || a.union_all.len() != b.union_all.len()
+                        || a.order_by.len() != b.order_by.len()
+                    {
+                        return false;
+                    }
+                    match (&a.with, &b.with) {
+                        (None, None) => {}
+                        (Some(w1), Some(w2))
+                            if w1.recursive == w2.recursive && w1.ctes.len() == w2.ctes.len() =>
+                        {
+                            for (c1, c2) in w1.ctes.iter().zip(&w2.ctes) {
+                                if c1.name != c2.name
+                                    || c1.columns != c2.columns
+                                    || c1.materialized != c2.materialized
+                                {
+                                    return false;
+                                }
+                                stack.push(EqItem::Select(&c1.select, &c2.select));
+                            }
+                        }
+                        _ => return false,
+                    }
+                    for (c1, c2) in a.columns.iter().zip(&b.columns) {
+                        if c1.alias != c2.alias {
+                            return false;
+                        }
+                        stack.push(EqItem::Expr(&c1.expr, &c2.expr));
+                    }
+                    match (&a.from, &b.from) {
+                        (None, None) => {}
+                        (Some(f1), Some(f2)) if f1.joins.len() == f2.joins.len() => {
+                            match (&f1.first, &f2.first) {
+                                (
+                                    IrTableRef::Table {
+                                        name: n1,
+                                        alias: a1,
+                                    },
+                                    IrTableRef::Table {
+                                        name: n2,
+                                        alias: a2,
+                                    },
+                                ) if n1 == n2 && a1 == a2 => {}
+                                (
+                                    IrTableRef::Subquery {
+                                        select: s1,
+                                        alias: a1,
+                                    },
+                                    IrTableRef::Subquery {
+                                        select: s2,
+                                        alias: a2,
+                                    },
+                                ) if a1 == a2 => {
+                                    stack.push(EqItem::Select(s1, s2));
+                                }
+                                _ => return false,
+                            }
+                            for (j1, j2) in f1.joins.iter().zip(&f2.joins) {
+                                if j1.kind != j2.kind {
+                                    return false;
+                                }
+                                match (&j1.table, &j2.table) {
+                                    (
+                                        IrTableRef::Table {
+                                            name: n1,
+                                            alias: a1,
+                                        },
+                                        IrTableRef::Table {
+                                            name: n2,
+                                            alias: a2,
+                                        },
+                                    ) if n1 == n2 && a1 == a2 => {}
+                                    (
+                                        IrTableRef::Subquery {
+                                            select: s1,
+                                            alias: a1,
+                                        },
+                                        IrTableRef::Subquery {
+                                            select: s2,
+                                            alias: a2,
+                                        },
+                                    ) if a1 == a2 => {
+                                        stack.push(EqItem::Select(s1, s2));
+                                    }
+                                    _ => return false,
+                                }
+                                match (&j1.on, &j2.on) {
+                                    (None, None) => {}
+                                    (Some(o1), Some(o2)) => stack.push(EqItem::Expr(o1, o2)),
+                                    _ => return false,
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                    match (a.where_clause.as_deref(), b.where_clause.as_deref()) {
+                        (None, None) => {}
+                        (Some(w1), Some(w2)) => stack.push(EqItem::Expr(w1, w2)),
+                        _ => return false,
+                    }
+                    for (g1, g2) in a.group_by.iter().zip(&b.group_by) {
+                        stack.push(EqItem::Expr(g1, g2));
+                    }
+                    match (a.having.as_deref(), b.having.as_deref()) {
+                        (None, None) => {}
+                        (Some(h1), Some(h2)) => stack.push(EqItem::Expr(h1, h2)),
+                        _ => return false,
+                    }
+                    for (u1, u2) in a.union_all.iter().zip(&b.union_all) {
+                        stack.push(EqItem::Select(u1, u2));
+                    }
+                    for (o1, o2) in a.order_by.iter().zip(&b.order_by) {
+                        if o1.descending != o2.descending || o1.nulls_first != o2.nulls_first {
+                            return false;
+                        }
+                        stack.push(EqItem::Expr(&o1.expr, &o2.expr));
+                    }
+                    match (a.limit.as_deref(), b.limit.as_deref()) {
+                        (None, None) => {}
+                        (Some(l1), Some(l2)) => stack.push(EqItem::Expr(l1, l2)),
+                        _ => return false,
+                    }
+                    match (a.offset.as_deref(), b.offset.as_deref()) {
+                        (None, None) => {}
+                        (Some(o1), Some(o2)) => stack.push(EqItem::Expr(o1, o2)),
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    impl PartialEq for IrExpr {
+        fn eq(&self, other: &Self) -> bool {
+            eq_stack(vec![EqItem::Expr(self, other)])
+        }
+    }
+
+    impl Eq for IrExpr {}
+
+    impl PartialEq for IrSelect {
+        fn eq(&self, other: &Self) -> bool {
+            eq_stack(vec![EqItem::Select(self, other)])
+        }
+    }
+
+    impl Eq for IrSelect {}
 
     /// Lower a typed [`Query`](crate::Query) directly into [`LoweredIr`] with result column fields.
     pub fn lower_ir(
@@ -9797,13 +10282,14 @@ impl<'a> IrBuilder<'a> {
             }
         }
         let column = self.table_column(left)?;
-        let Some((op, _)) = ir_comparison(function.src).filter(|_| column) else {
+        let Some((op, needs_plain)) = ir_comparison(function.src).filter(|_| column) else {
             return Err(Error::unsupported(&format!(
                 "op ANY/ALL (array) of function {} over this expression",
                 function.name
             ))
             .at(location));
         };
+        let trim_left = needs_plain && !self.plain(left);
         if !right_is_const {
             return Err(
                 Error::unsupported("op ANY/ALL (array) of an array over a column").at(location),
@@ -9858,6 +10344,13 @@ impl<'a> IrBuilder<'a> {
                 for p in rhs_params.into_iter().rev() {
                     self.tasks.push(IrTask::PushExpr(p));
                 }
+                if trim_left {
+                    self.tasks.push(IrTask::MakeCall {
+                        name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                        distinct: false,
+                        arity: 1,
+                    });
+                }
                 self.tasks.push(IrTask::Expr {
                     id: left,
                     in_filter: false,
@@ -9900,6 +10393,13 @@ impl<'a> IrBuilder<'a> {
         }
         self.tasks.push(IrTask::MakeBinary(op));
         self.tasks.push(IrTask::PushExpr(pivot_param));
+        if trim_left {
+            self.tasks.push(IrTask::MakeCall {
+                name: format!("{PROC_FUNCTION}{BPCHAR_TRIM_OID}"),
+                distinct: false,
+                arity: 1,
+            });
+        }
         self.tasks.push(IrTask::Expr {
             id: left,
             in_filter: false,

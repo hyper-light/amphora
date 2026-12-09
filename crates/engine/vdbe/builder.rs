@@ -2816,6 +2816,7 @@ impl ProgramBuilder {
             planned_subqueries: self.planned_subqueries,
             write_target: self.write_target,
             sql: sql.to_string(),
+            bridged_ast: None,
             refreshes_analyze_stats,
             needs_stmt_subtransactions: crate::Arc::new(crate::AtomicBool::new(
                 needs_stmt_subtransactions,

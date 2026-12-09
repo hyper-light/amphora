@@ -3138,12 +3138,115 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         )
         .unwrap();
     let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
-    let exec_direct = Executor::new(
+    let exec_rc = std::rc::Rc::new(std::cell::RefCell::new(Executor::new(
         Arc::clone(&conn),
         "ada",
         zone.clone(),
         Box::new(system_clock),
-    );
+    )));
+    struct SpyExec(std::rc::Rc<std::cell::RefCell<Executor>>);
+    impl amphora::postgres::session::Statements for SpyExec {
+        fn status(&self) -> amphora::postgres::session::TxStatus {
+            self.0.borrow().status()
+        }
+        fn simple_query(
+            &mut self,
+            sql: &str,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().simple_query(sql, out)
+        }
+        fn poll_wait(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            self.0.borrow_mut().poll_wait(cx)
+        }
+        fn wait_limits(&self) -> amphora::postgres::session::WaitLimits {
+            self.0.borrow().wait_limits()
+        }
+        fn check_deadlock(&mut self) -> bool {
+            self.0.borrow_mut().check_deadlock()
+        }
+        fn lock_timed_out(&mut self) {
+            self.0.borrow_mut().lock_timed_out();
+        }
+        fn resume(
+            &mut self,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().resume(out)
+        }
+        fn poll_commit(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            self.0.borrow_mut().poll_commit(cx)
+        }
+        fn finish_commit(
+            &mut self,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().finish_commit(out)
+        }
+        fn extended(
+            &mut self,
+            message: amphora::postgres::extended::Message<'_>,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().extended(message, out)
+        }
+        fn bind_execute(
+            &mut self,
+            unit: amphora::postgres::extended::Paired<'_>,
+            out: &mut Vec<u8>,
+        ) -> Result<Option<amphora::postgres::session::Flow>, wire::PgError> {
+            self.0.borrow_mut().bind_execute(unit, out)
+        }
+        fn copy(
+            &mut self,
+            message: amphora::postgres::session::Copy<'_>,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().copy(message, out)
+        }
+        fn flush(
+            &mut self,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().flush(out)
+        }
+        fn sync(
+            &mut self,
+            out: &mut Vec<u8>,
+        ) -> Result<amphora::postgres::session::Flow, wire::PgError> {
+            self.0.borrow_mut().sync(out)
+        }
+        fn refuse(
+            &mut self,
+            error: &wire::PgError,
+            out: &mut Vec<u8>,
+        ) -> Result<(), wire::PgError> {
+            self.0.borrow_mut().refuse(error, out)
+        }
+        fn mark(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
+            self.0.borrow().mark()
+        }
+        fn fence(
+            &self,
+            mark: amphora_engine::storage::versioned::switch::DurableFence,
+        ) -> Option<amphora_engine::storage::versioned::switch::DurableFence> {
+            self.0.borrow().fence(mark)
+        }
+        fn durable(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
+            self.0.borrow().durable()
+        }
+        fn poll_durable(
+            &mut self,
+            fence: amphora_engine::storage::versioned::switch::DurableFence,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), wire::PgError>> {
+            self.0.borrow_mut().poll_durable(fence, cx)
+        }
+        fn park(&mut self) {
+            self.0.borrow_mut().park();
+        }
+    }
+    let exec_for_sess = std::rc::Rc::clone(&exec_rc);
     let mut session = Session::new(
         Config {
             tls: None,
@@ -3156,7 +3259,9 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
             scram_nonce: [6; scram::RAW_NONCE_LEN],
         },
     )
-    .with_database(Box::new(move |_| Ok(Box::new(exec_direct))));
+    .with_database(Box::new(move |_| {
+        Ok(Box::new(SpyExec(std::rc::Rc::clone(&exec_for_sess))))
+    }));
     scram_login(&mut session);
 
     ok(
@@ -3233,8 +3338,41 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         sqlstates(&parsed_msgs)
     );
 
-    // Run select_only, simple_update, buffered TPC-B transaction (`TxnPlan`), and `= ANY($1)`.
+    let drive_burst = |session: &mut Session, input: &[u8]| -> Vec<(u8, Vec<u8>)> {
+        let mut held = input.to_vec();
+        let mut out = Vec::new();
+        loop {
+            let step = session.step(&held, roles(), &mut out).unwrap();
+            held.drain(..step.consumed);
+            match step.next {
+                Next::Continue | Next::Flush => {}
+                Next::Need(_) => return messages(&out),
+                other => panic!("unexpected Next: {other:?}"),
+            }
+        }
+    };
+
+    let low_before = exec_rc.borrow().lowerings();
+    // Run pipelined select_only (AMAC), simple_update, buffered TPC-B transaction (`TxnPlan`),
+    // and `= ANY($1)` (`AnyPointPlan`).
     let b_i32 = |v: i32| Param::Binary(Some(v.to_be_bytes().to_vec()));
+    let mut pipe_sel = Vec::new();
+    for k in [1i32, 2, 3, 1] {
+        pipe_sel.extend(bind_exec_msg("sel_acct", &[b_i32(k)], 0, false));
+    }
+    pipe_sel.extend(frontend(b'S', b""));
+    let pipe_msgs = drive_burst(&mut session, &pipe_sel);
+    assert!(sqlstates(&pipe_msgs).is_empty());
+    assert_eq!(
+        text_rows(&pipe_msgs),
+        [
+            vec![Some("1000".to_owned())],
+            vec![Some("2000".to_owned())],
+            vec![Some("3000".to_owned())],
+            vec![Some("1000".to_owned())],
+        ]
+    );
+
     let sel_msgs = drive(
         &mut session,
         &bind_exec_msg("sel_acct", &[b_i32(1)], 0, true),
@@ -3263,7 +3401,7 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         false,
     ));
     tpcb.extend(bind_exec_msg("commit_s", &[], 0, true));
-    let tpcb_msgs = drive(&mut session, &tpcb);
+    let tpcb_msgs = drive_burst(&mut session, &tpcb);
     assert!(
         sqlstates(&tpcb_msgs).is_empty(),
         "{:?}",
@@ -3294,6 +3432,23 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
         ]
     );
 
+    assert_eq!(
+        exec_rc.borrow().lowerings() - low_before,
+        0,
+        "WireTemplatePlan must serve warm binds with 0 lowerings"
+    );
+    assert!(
+        exec_rc.borrow().amac_select_batches() > 0,
+        "pipelined select_only must trigger AMAC select batching"
+    );
+    assert!(
+        exec_rc.borrow().txn_plan_commits() > 0,
+        "buffered TPC-B transaction must trigger TxnPlan fusion"
+    );
+    assert!(
+        exec_rc.borrow().amac_any_batches() > 0,
+        "= ANY($1) must trigger AnyPointPlan AMAC batching"
+    );
     assert!(conn.pg_bridge_hits() > hits_before);
     assert_eq!(conn.pg_bridge_fallbacks(), 0);
     assert_eq!(
@@ -3444,15 +3599,510 @@ fn w4_b4b_pg_bridge_direct_plan_wire_template_txn_plan_and_reprepare() {
     assert_eq!(conn.sql_parse_calls(), parses_q_before);
 
     // Trigger engine `Statement::reprepare()` directly on `bridged_stmt` via `ANALYZE` and prove
-    // it recompiles straight from `pg_bridge_asts` with 0 SQL parser calls!
+    // it recompiles straight from `PreparedProgram::bridged_ast` with 0 SQL parser calls!
+    let reprep_before = bridged_stmt.stmt_status(amphora_engine::StatementStatusCounter::Reprepare);
     conn.execute("ANALYZE pgbench_accounts").unwrap();
     let parses_before_reprepare = conn.sql_parse_calls();
     bridged_stmt.reset().unwrap();
     let rows_after = bridged_stmt.run_collect_rows().unwrap();
     assert_eq!(rows_after, vec![vec![Value::from_i64(1055)]]);
+    assert!(
+        bridged_stmt.stmt_status(amphora_engine::StatementStatusCounter::Reprepare) > reprep_before,
+        "ANALYZE must non-vacuously trigger Statement::reprepare() on bridged_stmt"
+    );
     assert_eq!(
         conn.sql_parse_calls(),
         parses_before_reprepare,
-        "Statement::reprepare() after ANALYZE must recompile from pg_bridge AST with 0 SQL parses"
+        "Statement::reprepare() after ANALYZE must recompile from PreparedProgram::bridged_ast with 0 SQL parses"
     );
+}
+
+/// Permanent regression suite closing all 7 proven V1+V2 adversarial review blockers on `W4-B4b`:
+/// 1. `[P0]` `MAX_EXPR_DEPTH` enforced iteratively (no stack overflow on deep `+`/`NOT`/`CASE`).
+/// 2. `[P1]` Subquery-beside-`NULL` strict PG 19 evaluation (`21000`/`22012` on `=`/`<`/`textcat`).
+/// 3. `[P2]` Unconstrained `bpchar` CTE columns trimmed in `= ANY` / `<> ALL` / `~<=~ ANY`.
+/// 4. `[P2]` `IrSelect::offset` preserved when `IrSelect::limit` is `None`.
+/// 5. `[P1]` `"\0pg_bridge:<id>"` cannot spoof `execute` / `consume_stmt` / `query_runner`.
+/// 6. `[P1]` Reader `cache_size = 200` 3,000-row `INSERT` + 250 prepared statements + `Use::Sessions`
+///    `Budget` charging & deterministic zero-leak refund on `Close`.
+/// 7. `[P2]` DDL `SchemaUpdated` invalidation on `Statement::reprepare()` while first-ever
+///    `ANALYZE` still reprepares with 0 SQL parses.
+#[test]
+fn w4_b4b_pg_bridge_hardening_regressions() {
+    use amphora::memory::{Budget, Reading, Readings, Use};
+    use amphora::postgres::extended::Message;
+    use amphora_pg_analysis::lower::ir::{
+        IrExpr, IrFrom, IrResultCol, IrSelect, IrSort, IrStmt, IrTableRef,
+    };
+
+    struct FixedReadings(u64);
+    impl Readings for FixedReadings {
+        fn read(&self) -> Reading {
+            Reading {
+                limit: Some(self.0),
+                resident: Some(0),
+            }
+        }
+    }
+
+    let open_pg = |dir: &tempfile::TempDir| -> (Arc<Connection>, Executor) {
+        let path = dir.path().join("hardening.db");
+        let db = amphora_engine::Database::open(
+            Arc::new(PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            OpenOptions::new(Arc::new(PostgresDialect::new()))
+                .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+        )
+        .unwrap();
+        let conn = db
+            .connect(
+                ConnectOpts::new()
+                    .with_versioned_storage()
+                    .with_memory(amphora_engine::storage::versioned::memory::machine()),
+            )
+            .unwrap();
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let exec = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+        (conn, exec)
+    };
+
+    let run_simple = |exec: &mut Executor, sql: &str| -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        exec.simple_query(sql, &mut out).unwrap();
+        messages(&out)
+    };
+
+    // 1. [P0] Deep expression trees (> MAX_EXPR_DEPTH) reject cleanly on a 2 MiB thread stack.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("depth.db");
+            let db = amphora_engine::Database::open(
+                Arc::new(PlatformIO::new().unwrap()),
+                path.to_str().unwrap(),
+                OpenOptions::new(Arc::new(PostgresDialect::new()))
+                    .db_opts(DatabaseOpts::new().with_generated_columns(true)),
+            )
+            .unwrap();
+            let conn = db
+                .connect(
+                    ConnectOpts::new()
+                        .with_versioned_storage()
+                        .with_memory(amphora_engine::storage::versioned::memory::machine()),
+                )
+                .unwrap();
+            let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+            let mut exec = Executor::new(Arc::clone(&conn), "ada", zone, Box::new(system_clock));
+            let mut out = Vec::new();
+            exec.simple_query(
+                "CREATE TABLE dt (a int, b bool); INSERT INTO dt VALUES (1, true)",
+                &mut out,
+            )
+            .unwrap();
+            assert!(sqlstates(&messages(&out)).is_empty());
+
+            let deep_add = format!("SELECT a{} FROM dt", " + 0".repeat(500));
+            let deep_not = format!("SELECT {}b FROM dt", "NOT ".repeat(1500));
+            let deep_case = format!(
+                "SELECT {}a{} FROM dt",
+                "CASE WHEN b THEN ".repeat(1500),
+                " ELSE 0 END".repeat(1500)
+            );
+            for sql in [&deep_add, &deep_not, &deep_case] {
+                out.clear();
+                exec.simple_query(sql, &mut out).unwrap();
+                assert_eq!(sqlstates(&messages(&out)), vec!["54000"]);
+            }
+            assert_eq!(conn.pg_bridge_fallbacks(), 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    // 2. [P1] Subquery-beside-NULL strict PG 19 evaluation (`21000` / `22012`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (_conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE t (id int NOT NULL, a int, s text); \
+             ALTER TABLE t ADD PRIMARY KEY (id); \
+             INSERT INTO t VALUES (1, 10, 'alpha'), (2, NULL, NULL); \
+             CREATE TABLE t2 (k int NOT NULL, s text); \
+             ALTER TABLE t2 ADD PRIMARY KEY (k); \
+             INSERT INTO t2 VALUES (1, 'x'), (2, 'y');",
+        );
+        assert!(sqlstates(&setup).is_empty());
+        for (sql, expected) in [
+            ("SELECT a = (SELECT k FROM t2) FROM t WHERE id = 2", "21000"),
+            ("SELECT (SELECT k FROM t2) = a FROM t WHERE id = 2", "21000"),
+            ("SELECT a < (SELECT k FROM t2) FROM t WHERE id = 2", "21000"),
+            (
+                "SELECT a = (SELECT 1 / (k - k) FROM t2 WHERE k = 1) FROM t WHERE id = 2",
+                "22012",
+            ),
+            (
+                "SELECT (SELECT k FROM t2) = (1 / (id - id)) FROM t WHERE id = 1",
+                "21000",
+            ),
+            (
+                "SELECT textcat(s, (SELECT s FROM t2)) FROM t WHERE id = 2",
+                "21000",
+            ),
+            (
+                "SELECT textcat((SELECT s FROM t2), s) FROM t WHERE id = 2",
+                "21000",
+            ),
+        ] {
+            let msgs = run_simple(&mut exec, sql);
+            assert_eq!(sqlstates(&msgs), vec![expected], "query: {sql}");
+        }
+    }
+
+    // 3. [P2] Unconstrained `bpchar` CTE columns trimmed in `ANY` / `ALL`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (_conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE t (id int NOT NULL); ALTER TABLE t ADD PRIMARY KEY (id); INSERT INTO t VALUES (1), (2);",
+        );
+        assert!(sqlstates(&setup).is_empty());
+        for (sql, expected) in [
+            (
+                "WITH u AS (SELECT id, CASE WHEN id = 1 THEN 'ab'::char(4) ELSE 'cd'::char(2) END AS x FROM t) \
+                 SELECT id FROM u WHERE x ~<=~ ANY(ARRAY['ab'::bpchar]) ORDER BY id",
+                vec![vec![Some("1".to_owned())]],
+            ),
+            (
+                "WITH u AS (SELECT id, CASE WHEN id = 1 THEN 'ab'::char(4) ELSE 'cd'::char(2) END AS x FROM t) \
+                 SELECT id FROM u WHERE x = ANY(ARRAY['ab'::bpchar, 'zz'::bpchar]) ORDER BY id",
+                vec![vec![Some("1".to_owned())]],
+            ),
+            (
+                "WITH u AS (SELECT id, CASE WHEN id = 1 THEN 'ab'::char(4) ELSE 'cd'::char(2) END AS x FROM t) \
+                 SELECT id FROM u WHERE x <> ALL(ARRAY['ab'::bpchar]) ORDER BY id",
+                vec![vec![Some("2".to_owned())]],
+            ),
+        ] {
+            let msgs = run_simple(&mut exec, sql);
+            assert!(sqlstates(&msgs).is_empty(), "query: {sql}");
+            assert_eq!(text_rows(&msgs), expected, "query: {sql}");
+        }
+    }
+
+    // 4. [P2] `IrSelect::offset` preserved when `IrSelect::limit` is `None`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE ot (id int); INSERT INTO ot VALUES (1), (2), (3), (4);",
+        );
+        assert!(sqlstates(&setup).is_empty());
+        let ir = IrStmt::Select(IrSelect {
+            with: None,
+            distinct: false,
+            columns: vec![IrResultCol {
+                expr: IrExpr::Column {
+                    table: None,
+                    name: "id".to_owned(),
+                },
+                alias: None,
+            }],
+            from: Some(IrFrom {
+                first: IrTableRef::Table {
+                    name: "ot".to_owned(),
+                    alias: None,
+                },
+                joins: Vec::new(),
+            }),
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            union_all: Vec::new(),
+            order_by: vec![IrSort {
+                expr: IrExpr::Column {
+                    table: None,
+                    name: "id".to_owned(),
+                },
+                descending: false,
+                nulls_first: false,
+            }],
+            limit: None,
+            offset: Some(Box::new(IrExpr::Int(2))),
+        });
+        let mut stmt = conn.prepare_pg_ir(&ir).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![Value::from_i64(3)], vec![Value::from_i64(4)]]
+        );
+    }
+
+    // 5. [P1] Synthetic `"\0pg_bridge:<id>"` cannot spoof `execute`/`consume_stmt`/`query_runner`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE victims (id int NOT NULL, v int); ALTER TABLE victims ADD PRIMARY KEY (id); \
+             INSERT INTO victims VALUES (1, 100); UPDATE victims SET v = v + 1;",
+        );
+        assert!(sqlstates(&setup).is_empty());
+        let spoof = format!("\0pg_bridge:{}", conn.pg_bridge_hits());
+        assert!(matches!(
+            conn.execute(&spoof),
+            Err(amphora_engine::LimboError::LexerError(_))
+        ));
+        assert!(conn.consume_stmt(&spoof).is_err());
+        for item in conn.query_runner(spoof.as_bytes()) {
+            assert!(item.is_err());
+        }
+        assert!(matches!(
+            conn.execute("\0pg_bridge:999999"),
+            Err(amphora_engine::LimboError::LexerError(_))
+        ));
+        let mut check = conn.prepare("SELECT v FROM victims WHERE id = 1").unwrap();
+        assert_eq!(
+            check.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(101)]]
+        );
+    }
+
+    // 6. [P1] Reader `cache_size = 200` 3,000-row INSERT, 250 prepared statements, `Use::Sessions`
+    //    `Budget` charging of bridged ASTs, and zero-leak refund on `Close`.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, exec_raw) = open_pg(&dir);
+        let budget = Budget::new(Box::new(FixedReadings(16 * 1024 * 1024)));
+        let mut exec = exec_raw.charged_to(Arc::clone(&budget));
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE items (id int NOT NULL, a int, b int, c text); ALTER TABLE items ADD PRIMARY KEY (id);",
+        );
+        assert!(sqlstates(&setup).is_empty());
+        conn.execute("PRAGMA cache_size = 200").unwrap();
+
+        let mut ins = String::from("INSERT INTO items (id, a, b, c) VALUES ");
+        for i in 1..=3000 {
+            if i > 1 {
+                ins.push(',');
+            }
+            ins.push_str(&format!("({i},{i},{i},'v{i}')"));
+        }
+        assert!(sqlstates(&run_simple(&mut exec, &ins)).is_empty());
+
+        let encode_parse = |name: &str, sql: &str, types: &[u32]| {
+            let mut b = name.as_bytes().to_vec();
+            b.push(0);
+            b.extend_from_slice(sql.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&i16::try_from(types.len()).unwrap().to_be_bytes());
+            for t in types {
+                b.extend_from_slice(&t.to_be_bytes());
+            }
+            b
+        };
+        let encode_bind = |stmt: &str, param: i32| {
+            let mut b = vec![0u8];
+            b.extend_from_slice(stmt.as_bytes());
+            b.push(0);
+            b.extend_from_slice(&1i16.to_be_bytes());
+            b.extend_from_slice(&1i16.to_be_bytes());
+            b.extend_from_slice(&1i16.to_be_bytes());
+            b.extend_from_slice(&4i32.to_be_bytes());
+            b.extend_from_slice(&param.to_be_bytes());
+            b.extend_from_slice(&1i16.to_be_bytes());
+            b.extend_from_slice(&0i16.to_be_bytes());
+            b
+        };
+        let encode_exec = || {
+            let mut b = vec![0u8];
+            b.extend_from_slice(&0i32.to_be_bytes());
+            b
+        };
+
+        for i in 0..250 {
+            let name = format!("ps_{i}");
+            let q = format!(
+                "SELECT id, a FROM items WHERE id = $1 AND a >= {i} AND b <= {}",
+                i + 100
+            );
+            let mut out = Vec::new();
+            exec.extended(
+                Message::read(b'P', &encode_parse(&name, &q, &[INT4])).unwrap(),
+                &mut out,
+            )
+            .unwrap();
+            exec.extended(
+                Message::read(b'B', &encode_bind(&name, 1)).unwrap(),
+                &mut out,
+            )
+            .unwrap();
+            exec.extended(Message::read(b'E', &encode_exec()).unwrap(), &mut out)
+                .unwrap();
+            exec.sync(&mut out).unwrap();
+            assert!(sqlstates(&messages(&out)).is_empty(), "stmt {i} failed");
+        }
+        assert!(budget.held(Use::Sessions) > 0);
+        for i in 0..250 {
+            let name = format!("ps_{i}");
+            let mut close_b = vec![b'S'];
+            close_b.extend_from_slice(name.as_bytes());
+            close_b.push(0);
+            let mut out = Vec::new();
+            exec.extended(Message::read(b'C', &close_b).unwrap(), &mut out)
+                .unwrap();
+            exec.sync(&mut out).unwrap();
+            assert!(sqlstates(&messages(&out)).is_empty());
+        }
+        assert_eq!(
+            budget.held(Use::Sessions),
+            0,
+            "closing all prepared statements must refund 100% of Use::Sessions bridged AST bytes"
+        );
+    }
+
+    // 7. [P2] DDL invalidates bridged `Statement::reprepare()` with `SchemaUpdated`, while
+    //    first-ever `ANALYZE` still reprepares with 0 SQL parses.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, mut exec) = open_pg(&dir);
+        let setup = run_simple(
+            &mut exec,
+            "CREATE TABLE ddl_t (id int NOT NULL, v int); ALTER TABLE ddl_t ADD PRIMARY KEY (id); \
+             INSERT INTO ddl_t VALUES (1, 100);",
+        );
+        assert!(sqlstates(&setup).is_empty());
+
+        struct DdlRel;
+        impl amphora_pg_analysis::Relations for DdlRel {
+            fn namespace(&self, name: &str) -> Option<u32> {
+                if name == "public" { Some(2200) } else { None }
+            }
+            fn relation(&self, ns: u32, name: &str) -> Option<u32> {
+                if ns == 2200 && name == "ddl_t" {
+                    Some(16384)
+                } else {
+                    None
+                }
+            }
+            fn name(&self, oid: u32) -> Option<(u32, String)> {
+                (oid == 16384).then(|| (2200, "ddl_t".to_owned()))
+            }
+            fn namespace_name(&self, oid: u32) -> Option<String> {
+                (oid == 2200).then(|| "public".to_owned())
+            }
+            fn columns(&self, oid: u32) -> Vec<amphora_pg_analysis::Column> {
+                if oid != 16384 {
+                    return Vec::new();
+                }
+                vec![
+                    amphora_pg_analysis::Column {
+                        name: "id".to_owned(),
+                        type_oid: INT4,
+                        typmod: -1,
+                        not_null: true,
+                    },
+                    amphora_pg_analysis::Column {
+                        name: "v".to_owned(),
+                        type_oid: INT4,
+                        typmod: -1,
+                        not_null: false,
+                    },
+                ]
+            }
+            fn primary_key(&self, oid: u32) -> Vec<usize> {
+                if oid == 16384 { vec![1] } else { Vec::new() }
+            }
+            fn index(&self, _: u32, _: &str) -> bool {
+                false
+            }
+            fn index_in_namespace(&self, _: u32, _: &str) -> bool {
+                false
+            }
+        }
+        let rels = DdlRel;
+        let sp = amphora_pg_catalog::SearchPath::new(&["public"], "ada", None, |n| {
+            amphora_pg_analysis::Relations::namespace(&rels, n)
+        });
+        let tz = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        let pg_sess = amphora_pg_analysis::Session {
+            relations: &rels,
+            path: &sp,
+            time_zone: &tz,
+            now: Some(0),
+        };
+        let (t1, s1) =
+            amphora_pg_parser::gram::parse(b"SELECT v FROM ddl_t WHERE id = $1").unwrap();
+        let q1 = amphora_pg_analysis::analyze(&t1, s1[0], &pg_sess, &[INT4]).unwrap();
+        let (mut sel_stmt, _, _) = conn
+            .prepare_pg_query(
+                &q1,
+                &pg_sess,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        let (t2, s2) =
+            amphora_pg_parser::gram::parse(b"SELECT v + 1 FROM ddl_t WHERE id = $1").unwrap();
+        let q2 = amphora_pg_analysis::analyze(&t2, s2[0], &pg_sess, &[INT4]).unwrap();
+        let (mut add_stmt, _, _) = conn
+            .prepare_pg_query(
+                &q2,
+                &pg_sess,
+                &[Some(amphora_pg_analysis::Value::Int4(1))],
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sel_stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(100)]]
+        );
+        assert_eq!(
+            add_stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(101)]]
+        );
+
+        // First-ever ANALYZE (creates sqlite_stat1) still reprepares with 0 SQL parses.
+        conn.execute("ANALYZE ddl_t").unwrap();
+        let parses_before = conn.sql_parse_calls();
+        sel_stmt.reset().unwrap();
+        assert_eq!(
+            sel_stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(100)]]
+        );
+        assert_eq!(
+            sel_stmt.stmt_status(amphora_engine::StatementStatusCounter::Reprepare),
+            1
+        );
+        assert_eq!(conn.sql_parse_calls(), parses_before);
+
+        // DROP + recreate with changed column types MUST fail closed with SchemaUpdated.
+        conn.execute("DROP TABLE ddl_t").unwrap();
+        conn.execute("CREATE TABLE ddl_t (id INT PRIMARY KEY, v BIGINT)")
+            .unwrap();
+        conn.execute("INSERT INTO ddl_t VALUES (1, 3000000000)")
+            .unwrap();
+        add_stmt.reset().unwrap();
+        assert!(matches!(
+            add_stmt.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+
+        conn.execute("DROP TABLE ddl_t").unwrap();
+        conn.execute("CREATE TABLE ddl_t (id INT PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute("INSERT INTO ddl_t VALUES (1, 'not_an_int')")
+            .unwrap();
+        sel_stmt.reset().unwrap();
+        assert!(matches!(
+            sel_stmt.run_collect_rows(),
+            Err(amphora_engine::LimboError::SchemaUpdated)
+        ));
+    }
 }

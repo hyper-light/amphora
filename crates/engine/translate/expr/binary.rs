@@ -142,8 +142,14 @@ pub(super) fn emit_binary_expr_scalar(
 
         // Beside a subquery, an operand that is NULL settles the result, and the subquery's side
         // is never computed (SQLite 3.54's exprComputeOperands): a NULL goes where the condition
-        // sends it, or is the value.
-        let (rhs_first, lhs_null_check) = operands_beside_subquery(op, e1, e2);
+        // sends it, or is the value. PostgreSQL 19 evaluates both operands of strict binary
+        // operators left-to-right before checking NULLness, so a subquery raising 21000/22012
+        // must still execute beside NULL.
+        let (rhs_first, lhs_null_check) = if resolver.dialect.name() == "postgres" {
+            (false, false)
+        } else {
+            operands_beside_subquery(op, e1, e2)
+        };
         let null_target = match emit_mode {
             _ if !rhs_first && !lhs_null_check => None,
             BinaryEmitMode::Condition(metadata) => Some(metadata.jump_target_when_null),
