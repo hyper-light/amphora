@@ -86,17 +86,19 @@ pub fn pager_only(why: &str) -> bool {
 /// every tree made later takes the next id, which is its root page.
 const TREES: usize = 2;
 
-/// Shared per-index-tree order slot holding the resolved [`KeyOrder`] and whether its
-/// `Op::Ordered` record has already been committed durably to [`VDatabase`].
+/// Shared per-index-tree order slot holding a rollbackable staged [`KeyOrder`] until commit and a
+/// wait-free committed [`OnceLock<KeyOrder>`] once its `Op::Ordered` record is durable.
 struct OrderSlot {
-    order: OnceLock<KeyOrder>,
+    committed: OnceLock<KeyOrder>,
+    staged: RwLock<Option<(KeyOrder, usize)>>,
     recorded: AtomicBool,
 }
 
 impl OrderSlot {
     fn new_unrecorded() -> Self {
         Self {
-            order: OnceLock::new(),
+            committed: OnceLock::new(),
+            staged: RwLock::new(None),
             recorded: AtomicBool::new(false),
         }
     }
@@ -105,29 +107,113 @@ impl OrderSlot {
         let cell = OnceLock::new();
         let _ = cell.set(order);
         Self {
-            order: cell,
+            committed: cell,
+            staged: RwLock::new(None),
             recorded: AtomicBool::new(true),
         }
     }
 
     #[inline]
-    fn get(&self) -> Option<&KeyOrder> {
-        self.order.get()
+    fn get_cloned(&self) -> Option<KeyOrder> {
+        if let Some(order) = self.committed.get() {
+            return Some(order.clone());
+        }
+        self.staged.read().as_ref().map(|(order, _)| order.clone())
     }
 
     #[inline]
-    fn get_or_init(&self, f: impl FnOnce() -> KeyOrder) -> &KeyOrder {
-        self.order.get_or_init(f)
+    fn compare(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        if let Some(order) = self.committed.get() {
+            return order.compare(a, b);
+        }
+        match self.staged.read().as_ref() {
+            Some((order, _)) => order.compare(a, b),
+            None => a.cmp(b),
+        }
+    }
+
+    /// Stages `order` while an uncommitted writer holds an active `Op::Ordered` on this slot.
+    /// Returns `(effective_order, incremented)` where `incremented` is `true` iff this call
+    /// incremented the active stager count and must be paired with [`Self::revert_staged`] or
+    /// [`Self::commit_recorded`].
+    fn stage(&self, order: KeyOrder) -> (KeyOrder, bool) {
+        if let Some(existing) = self.committed.get() {
+            return (existing.clone(), false);
+        }
+        let mut guard = self.staged.write();
+        if let Some(existing) = self.committed.get() {
+            return (existing.clone(), false);
+        }
+        match guard.as_mut() {
+            Some((existing, count)) => {
+                *count = count.saturating_add(1);
+                (existing.clone(), true)
+            }
+            None => {
+                *guard = Some((order.clone(), 1));
+                (order, true)
+            }
+        }
+    }
+
+    fn revert_staged(&self) {
+        if self.is_recorded() {
+            return;
+        }
+        let mut guard = self.staged.write();
+        if self.committed.get().is_some() {
+            *guard = None;
+            return;
+        }
+        if let Some((_, count)) = guard.as_mut() {
+            if *count <= 1 {
+                *guard = None;
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    fn commit_recorded(&self, fallback: Option<KeyOrder>) {
+        if self.committed.get().is_none() {
+            let mut guard = self.staged.write();
+            let staged_order = guard.take().map(|(order, _)| order);
+            if let Some(order) = staged_order.or(fallback) {
+                let _ = self.committed.set(order);
+            }
+        }
+        if self.committed.get().is_some() {
+            self.recorded.store(true, Ordering::Release);
+        }
     }
 
     #[inline]
     fn is_recorded(&self) -> bool {
         self.recorded.load(Ordering::Acquire)
     }
+}
 
-    #[inline]
-    fn mark_recorded(&self) {
-        self.recorded.store(true, Ordering::Release);
+/// RAII guard balancing [`OrderSlot::stage`] until the staged entry transfers to
+/// [`SwitchState::staged_recorded_orders`].
+struct StagedOrderGuard {
+    slot: Option<Arc<OrderSlot>>,
+}
+
+impl StagedOrderGuard {
+    fn arm(slot: Arc<OrderSlot>) -> Self {
+        Self { slot: Some(slot) }
+    }
+
+    fn disarm(&mut self) -> Option<Arc<OrderSlot>> {
+        self.slot.take()
+    }
+}
+
+impl Drop for StagedOrderGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.revert_staged();
+        }
     }
 }
 
@@ -279,10 +365,24 @@ impl Drop for Generation {
     }
 }
 
-/// Wait-free guard giving zero-lock, zero-`Arc::clone` access to a [`VDatabase`] handle.
+/// Wait-free guard giving zero-lock, zero-`Arc::clone` access to a [`VDatabase`] handle from
+/// [`Storage`].
 pub(crate) struct GenDbGuard(arc_swap::Guard<Arc<Generation>>);
 
 impl std::ops::Deref for GenDbGuard {
+    type Target = Arc<VDatabase>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0.db
+    }
+}
+
+/// Per-connection guard borrowing a [`VDatabase`] handle directly from [`Switch`]'s cached
+/// generation without TLS debt traffic or `Arc<Generation>` refcount bouncing.
+pub(crate) struct SwitchDbGuard<'a>(crate::sync::RwLockReadGuard<'a, Arc<Generation>>);
+
+impl std::ops::Deref for SwitchDbGuard<'_> {
     type Target = Arc<VDatabase>;
 
     #[inline]
@@ -367,20 +467,23 @@ fn resolve_active_generation_disk(
 /// Opened [`VDatabase`] and its recovered index [`OrderSlot`] map for one storage generation.
 type OpenedGeneration = (Arc<VDatabase>, FxHashMap<u64, Arc<OrderSlot>>);
 
-/// Opens a [`VDatabase`] and its recovered index [`OrderSlot`] map on `active_disk`.
-fn open_generation_db(
-    active_disk: Arc<dyn Disk>,
-    source: &Arc<dyn Source>,
-) -> Result<OpenedGeneration> {
-    open_generation_db_recovering_through(active_disk, source, RecoveryCut::All, None)
-}
-
-/// Seal-aware exact-cut variant of [`open_generation_db`] (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
+/// Seal-aware exact-cut opener for one generation's [`VDatabase`] and index [`OrderSlot`] map
+/// (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
 fn open_generation_db_recovering_through(
     active_disk: Arc<dyn Disk>,
     source: &Arc<dyn Source>,
     cut: RecoveryCut,
     pace_hook: Option<RecoveryPaceHook>,
+) -> Result<OpenedGeneration> {
+    open_generation_db_inner(active_disk, source, cut, pace_hook, true)
+}
+
+fn open_generation_db_inner(
+    active_disk: Arc<dyn Disk>,
+    source: &Arc<dyn Source>,
+    cut: RecoveryCut,
+    pace_hook: Option<RecoveryPaceHook>,
+    enable_bg_checkpoint: bool,
 ) -> Result<OpenedGeneration> {
     let recovered: Mutex<FxHashMap<u64, Arc<OrderSlot>>> = Mutex::new(FxHashMap::default());
     let db = Arc::new(VDatabase::open_recovering_through(
@@ -399,14 +502,16 @@ fn open_generation_db_recovering_through(
     )?);
     let recovered = recovered.into_inner();
     for (tree, slot) in &recovered {
-        if slot.get().is_some_and(KeyOrder::is_byte_order) {
+        if slot.get_cloned().is_some_and(|o| o.is_byte_order()) {
             db.v.mark_tree_byte_order(*tree);
         }
     }
     db.v.keep_catalog(1);
     db.enable_commit_sec_clock();
     db.enable_adaptive_lanes();
-    db.enable_background_checkpoint();
+    if enable_bg_checkpoint {
+        db.enable_background_checkpoint();
+    }
     Ok((db, recovered))
 }
 
@@ -416,13 +521,19 @@ pub struct Storage {
     /// Root disk holding flat gen-0 files or `<path>-versioned/CURRENT` + `gen-<u64>/` subdirs.
     root_disk: Arc<dyn Disk>,
     lanes: usize,
+    /// When `false`, this `Storage` is an ephemeral staged validator handle whose `Generation`
+    /// ownership transfers to the parent `Storage` on success (on error, `Generation::drop`
+    /// itself stops any background threads).
+    stop_threads_on_drop: bool,
     /// Monotonic generation ID bumped on every durable [`Storage::install_snapshot`] publication.
     storage_gen: AtomicU64,
     /// Active published generation; wait-free [`arc_swap::ArcSwap`] load eliminates shared-lock
     /// cache-line contention across concurrent wire/engine readers (`no-shared-writes`).
     current_gen: arc_swap::ArcSwap<Generation>,
-    /// Serializes cold [`Storage::install_snapshot`] publications (never touched on hot paths).
-    install_lock: Mutex<()>,
+    /// Serializes cold [`Storage::install_snapshot`] publications and tracks the highest
+    /// generation ID whose `CURRENT` rename has been attempted or whose cleanup was deferred
+    /// (never touched on hot paths).
+    install_lock: Mutex<u64>,
     source: Arc<dyn Source>,
     /// Column-copy rebuy policy propagated onto every newly installed [`Generation`].
     copy_rebuy: Mutex<super::columns_sql::Rebuy>,
@@ -556,9 +667,11 @@ impl Drop for SchemaHeaderWriteGuard<'_> {
 
 impl Drop for Storage {
     fn drop(&mut self) {
-        let gen = self.current_gen.load();
-        gen.db.stop_durable_flusher();
-        gen.db.stop_background_checkpoint();
+        if self.stop_threads_on_drop {
+            let gen = self.current_gen.load();
+            gen.db.stop_durable_flusher();
+            gen.db.stop_background_checkpoint();
+        }
     }
 }
 
@@ -641,9 +754,10 @@ pub fn open_recovering_through(
     Ok(Arc::new(Storage {
         root_disk,
         lanes: effective_lanes,
+        stop_threads_on_drop: true,
         storage_gen: AtomicU64::new(gen_id),
         current_gen: arc_swap::ArcSwap::new(initial_gen),
-        install_lock: Mutex::new(()),
+        install_lock: Mutex::new(gen_id),
         source,
         copy_rebuy: Mutex::new(initial_rebuy),
         commit_sec_clock: Mutex::new(None),
@@ -772,6 +886,13 @@ impl Storage {
     #[inline]
     pub(crate) fn schema_cookie_matches(&self, expected: u32) -> bool {
         self.cached_schema_cookie() == Some(expected)
+    }
+
+    /// Advisory `Relaxed` pre-pin check paired with a post-pin `Acquire` [`Self::schema_cookie_matches`].
+    #[inline]
+    pub(crate) fn schema_cookie_matches_relaxed(&self, expected: u32) -> bool {
+        let packed = self.schema_cookie_packed.load(Ordering::Relaxed);
+        ((packed >> 32) & 1) == 0 && (packed & 0xffff_ffff) == u64::from(expected)
     }
 
     /// The verified committed schema cookie when no schema write is in flight, or `None` while
@@ -1405,6 +1526,50 @@ impl Storage {
         }))
     }
 
+    fn new_ephemeral_staged(
+        staged_disk: Arc<dyn Disk>,
+        lanes: usize,
+        staged_gen: Arc<Generation>,
+        source: Arc<dyn Source>,
+        rebuy: super::columns_sql::Rebuy,
+    ) -> Arc<Self> {
+        let gen_id = staged_gen.gen_id;
+        let initial_cookie = staged_gen.db.schema_cookie();
+        Arc::new(Self {
+            root_disk: staged_disk,
+            lanes,
+            stop_threads_on_drop: false,
+            storage_gen: AtomicU64::new(gen_id),
+            current_gen: arc_swap::ArcSwap::new(staged_gen),
+            install_lock: Mutex::new(gen_id),
+            source,
+            copy_rebuy: Mutex::new(rebuy),
+            commit_sec_clock: Mutex::new(None),
+            skipping_epoch: Arc::new(VersionedSkipEpoch::new(gen_id)),
+            schema_cookie_packed: AtomicU64::new(u64::from(initial_cookie)),
+            header_writes: RwLock::new(()),
+            #[cfg(test)]
+            build_pause: Mutex::new(None),
+            #[cfg(test)]
+            commit_pause: Mutex::new(None),
+            #[cfg(test)]
+            fast_read_pause: Mutex::new(None),
+            #[cfg(test)]
+            direct_write_before_mutate_pause: Mutex::new(None),
+            #[cfg(test)]
+            direct_write_after_commit_pause: Mutex::new(None),
+            #[cfg(test)]
+            sim: None,
+            escrow_hits: AtomicU64::new(0),
+            escrow_transition: Mutex::new(()),
+            general_write_pins: RwLock::new(FxHashMap::default()),
+            pending_escrow_flag: AtomicBool::new(false),
+            pending_escrow: Mutex::new(Vec::new()),
+            escrow_capacity: AtomicUsize::new(0),
+            escrow_registered_at: AtomicU64::new(0),
+        })
+    }
+
     /// Validates and streams a logical v2 snapshot directly into a fresh `gen-<N+1>/` directory,
     /// durably publishes `CURRENT` via write + fsync + atomic rename + parent `sync_dir()`, swaps
     /// the active [`Generation`] lock-free, invalidates cached schemas/copies, arms deferred unlink
@@ -1416,16 +1581,87 @@ impl Storage {
         applied_point: Option<AppliedReadPoint>,
         replica_marker: Option<&[u8]>,
     ) -> Result<(u64, RestoredSnapshotMeta)> {
+        self.install_snapshot_validated(reader, applied_point, replica_marker, |_| Ok(()))
+    }
+
+    /// Streams a logical v2 snapshot into a fresh `gen-<N+1>/` directory (`1x` write amplification,
+    /// `O(page_size)` RAM), invokes `validate` against an ephemeral staged [`Storage`] handle
+    /// backed directly by the staged generation BEFORE publishing `CURRENT`, and atomically commits
+    /// `CURRENT` only if `validate` returns `Ok(())`. On validation failure, panic, or retained
+    /// staged handle, cleans up `gen-<N+1>/` (deferring via `arm_retire_unlink` if a clone keeps
+    /// file handles open) and leaves `CURRENT` and the live generation untouched.
+    pub fn install_snapshot_validated<R, F>(
+        &self,
+        reader: R,
+        applied_point: Option<AppliedReadPoint>,
+        replica_marker: Option<&[u8]>,
+        validate: F,
+    ) -> Result<(u64, RestoredSnapshotMeta)>
+    where
+        R: std::io::Read,
+        F: FnOnce(&Arc<Storage>) -> Result<()>,
+    {
+        struct StagedDirGuard<'a> {
+            root_disk: Arc<dyn Disk>,
+            dir: Option<String>,
+            retire_db: Option<Arc<VDatabase>>,
+            gen_id: u64,
+            attempted_gen: &'a mut u64,
+        }
+
+        impl StagedDirGuard<'_> {
+            fn mark_attempted_and_disarm(&mut self) {
+                *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                self.dir = None;
+                self.retire_db = None;
+            }
+        }
+
+        impl Drop for StagedDirGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(dir) = self.dir.take() {
+                    if let Some(db) = self.retire_db.take() {
+                        match Arc::try_unwrap(db) {
+                            Ok(owned_db) => {
+                                drop(owned_db);
+                                if self.root_disk.remove_dir_all(&dir).is_err() {
+                                    *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                                }
+                            }
+                            Err(shared_db) => {
+                                *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                                shared_db.arm_retire_unlink(Arc::clone(&self.root_disk), dir);
+                            }
+                        }
+                    } else if self.root_disk.remove_dir_all(&dir).is_err() {
+                        *self.attempted_gen = (*self.attempted_gen).max(self.gen_id);
+                    }
+                }
+            }
+        }
+
         // Validate magic + header CRC BEFORE taking locks or touching disk.
         let snap_reader = SnapshotReader::open(reader)?;
-        let _install_guard = self.install_lock.lock();
-        let prev_gen_id = self.storage_gen.load(Ordering::Acquire);
+        let mut install_guard = self.install_lock.lock();
+        let mut prev_gen_id = self.storage_gen.load(Ordering::Acquire).max(*install_guard);
+        if let Some(bytes) = self.root_disk.read_file("CURRENT")? {
+            if let Ok((disk_gen_id, _)) = parse_current_pointer(&bytes) {
+                prev_gen_id = prev_gen_id.max(disk_gen_id);
+            }
+        }
         let next_gen_id = prev_gen_id
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
         let next_dir = format!("gen-{next_gen_id}");
         let _ = self.root_disk.remove_dir_all(&next_dir);
         self.root_disk.create_dir(&next_dir)?;
+        let mut dir_guard = StagedDirGuard {
+            root_disk: Arc::clone(&self.root_disk),
+            dir: Some(next_dir.clone()),
+            retire_db: None,
+            gen_id: next_gen_id,
+            attempted_gen: &mut install_guard,
+        };
         let next_disk = self.root_disk.open_subdir(&next_dir, self.lanes)?;
         let (prev_committed_sec, prev_causal_sec) = {
             let cur = self.current_gen.load();
@@ -1441,38 +1677,20 @@ impl Storage {
                 .map(|ap| ap.applied_index)
                 .filter(|&idx| idx > 0),
         };
-        let meta = match snap_reader.install_to_disk_with_order_and_journal_meta(
+        let meta = snap_reader.install_to_disk_with_order_and_journal_meta(
             next_disk.as_ref(),
             replica_marker,
             install_meta,
             prev_causal_sec,
             |_tree, bytes| Ok(decode_order(bytes)?.comparator()),
-        ) {
-            Ok(meta) => meta,
-            Err(err) => {
-                drop(next_disk);
-                let _ = self.root_disk.remove_dir_all(&next_dir);
-                return Err(err);
-            }
-        };
-        let (new_db, recovered_orders) = match open_generation_db(next_disk, &self.source) {
-            Ok(pair) => pair,
-            Err(err) => {
-                let _ = self.root_disk.remove_dir_all(&next_dir);
-                return Err(err);
-            }
-        };
-        let pointer_payload = format!("{next_dir}\n");
-        if let Err(err) = self
-            .root_disk
-            .write_file("CURRENT.tmp", pointer_payload.as_bytes())
-            .and_then(|()| self.root_disk.sync_file("CURRENT.tmp"))
-            .and_then(|()| self.root_disk.rename_file("CURRENT.tmp", "CURRENT"))
-            .and_then(|()| self.root_disk.sync_dir())
-        {
-            drop(new_db);
-            return Err(err);
-        }
+        )?;
+        let (new_db, recovered_orders) = open_generation_db_inner(
+            Arc::clone(&next_disk),
+            &self.source,
+            RecoveryCut::All,
+            None,
+            false,
+        )?;
         let rebuy = *self.copy_rebuy.lock();
         let new_gen = Arc::new(Generation::new(
             next_gen_id,
@@ -1482,6 +1700,52 @@ impl Storage {
             Arc::clone(&self.source),
             rebuy,
         ));
+        dir_guard.retire_db = Some(Arc::clone(&new_gen.db));
+        let staged_storage = Self::new_ephemeral_staged(
+            next_disk,
+            self.lanes,
+            Arc::clone(&new_gen),
+            Arc::clone(&self.source),
+            rebuy,
+        );
+        if let Err(err) = validate(&staged_storage) {
+            drop(staged_storage);
+            drop(new_gen);
+            return Err(err);
+        }
+        match Arc::try_unwrap(staged_storage) {
+            Ok(owned_staged) => drop(owned_staged),
+            Err(leaked_staged) => {
+                drop(leaked_staged);
+                drop(new_gen);
+                return Err(LimboError::InvalidArgument(
+                    "versioned storage: snapshot validator retained staged Storage handle".into(),
+                ));
+            }
+        }
+        let pointer_payload = format!("{next_dir}\n");
+        if let Err(err) = self
+            .root_disk
+            .write_file("CURRENT.tmp", pointer_payload.as_bytes())
+            .and_then(|()| self.root_disk.sync_file("CURRENT.tmp"))
+        {
+            let _ = self.root_disk.remove_file("CURRENT.tmp");
+            drop(new_gen);
+            return Err(err);
+        }
+        // Record `next_gen_id` and disarm before attempting rename so a failed/ambiguous
+        // rename or post-rename `sync_dir()` error never unlinks or reuses a `next_dir`
+        // that `CURRENT` may already reference.
+        dir_guard.mark_attempted_and_disarm();
+        if let Err(err) = self
+            .root_disk
+            .rename_file("CURRENT.tmp", "CURRENT")
+            .and_then(|()| self.root_disk.sync_dir())
+        {
+            drop(new_gen);
+            return Err(err);
+        }
+        new_gen.db.enable_background_checkpoint();
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
             if let Some(clock) = clock_guard.as_ref() {
@@ -1549,12 +1813,12 @@ impl Storage {
     ) -> Result<ApplyResolvedOutcome> {
         let gen = self.current_gen.load();
         let mut d = Descender::new();
-        let outcome = gen.db.apply_resolved(
+        let outcome = gen.db.apply_resolved_for_trees(
             &mut d,
             ops,
             durability,
             raft_index,
-            || (KeyOrder::rowid().comparator(), true),
+            |_tree| (KeyOrder::rowid().comparator(), true),
             |_tree, bytes| {
                 let order = decode_order(bytes)?;
                 let byte_order = order.is_byte_order();
@@ -1567,6 +1831,9 @@ impl Storage {
                 let order = decode_order(encoded)?;
                 if order.is_byte_order() {
                     gen.db.v.mark_tree_byte_order(*tree);
+                }
+                if let Some(existing) = orders.get(tree) {
+                    existing.commit_recorded(Some(order.clone()));
                 }
                 orders.insert(*tree, Arc::new(OrderSlot::new_recorded(order)));
             }
@@ -1848,10 +2115,7 @@ pub fn decode_order(bytes: &[u8]) -> Result<KeyOrder> {
 /// A comparison that orders as `slot`'s order once it is known, and by bytes before (when the tree
 /// holds nothing to compare).
 fn late(slot: Arc<OrderSlot>) -> Comparator {
-    Box::new(move |a: &[u8], b: &[u8]| match slot.get() {
-        Some(order) => order.compare(a, b),
-        None => a.cmp(b),
-    })
+    Box::new(move |a: &[u8], b: &[u8]| slot.compare(a, b))
 }
 
 #[inline]
@@ -2000,7 +2264,7 @@ impl Drop for FastRowidCache {
 #[must_use = "call finish() to validate SSI and obtain the durable dependency before sending burst answers"]
 pub struct ReadBurstGuard<'a> {
     switch: &'a Switch,
-    gen: arc_swap::Guard<Arc<Generation>>,
+    gen: crate::sync::RwLockReadGuard<'a, Arc<Generation>>,
     slot: usize,
     snap: Snapshot,
     schema_cookie_at_pin: u32,
@@ -2311,9 +2575,10 @@ struct SwitchState {
     /// Index order slots for uncommitted provisional trees created in this transaction (promoted
     /// to `storage.orders` on commit, discarded cleanly on rollback or savepoint unwind).
     provisional_orders: FxHashMap<u64, Arc<OrderSlot>>,
-    /// Existing committed index trees whose `Op::Ordered` was staged in this transaction and
-    /// should be marked `recorded = true` once the commit succeeds.
-    staged_recorded_orders: SmallVec<[Arc<OrderSlot>; 2]>,
+    /// Index trees (existing committed or provisional) whose `Op::Ordered` was staged in this
+    /// transaction and should be committed with their [`KeyOrder`] once the commit succeeds (or
+    /// reverted on rollback, savepoint unwind, or same-transaction drop).
+    staged_recorded_orders: Vec<(u64, Arc<OrderSlot>, KeyOrder)>,
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
@@ -2392,8 +2657,12 @@ impl SwitchState {
             self.local_orders.remove(&tree);
         }
         self.dropped.truncate(mark.dropped);
-        self.staged_recorded_orders
-            .truncate(mark.staged_recorded_orders);
+        let staged_from = mark
+            .staged_recorded_orders
+            .min(self.staged_recorded_orders.len());
+        for (_, slot, _) in self.staged_recorded_orders.drain(staged_from..) {
+            slot.revert_staged();
+        }
     }
 }
 
@@ -2540,9 +2809,10 @@ pub struct Switch {
     schema_gen_synced: AtomicU64,
     /// Active [`ReadBurstGuard`] count pinning `self.gen` (prevents mid-burst generation swaps).
     active_bursts: AtomicUsize,
-    /// Per-connection cached [`Generation`] behind a wait-free [`arc_swap::ArcSwap`] (ZERO locks
-    /// and ZERO `Arc::clone` refcount RMWs on steady-state hot reads/writes; `no-shared-writes`).
-    gen: arc_swap::ArcSwap<Generation>,
+    /// Per-connection cached [`Generation`] swapped via non-blocking `try_write()` in
+    /// [`Switch::refresh_slow`] (zero TLS debt traffic, zero `Arc::clone` refcount bouncing, and
+    /// zero idle-statement generation pinning; `no-shared-writes`).
+    gen: RwLock<Arc<Generation>>,
     state: SwitchStateCell,
     d: Mutex<Descender>,
     /// Warmed per-connection transaction scratch bundle (`TxnArena` + `CreditLease`) recycled
@@ -2654,7 +2924,7 @@ impl Switch {
             db_gen: AtomicU64::new(initial_gen_id),
             schema_gen_synced: AtomicU64::new(schema_gen),
             active_bursts: AtomicUsize::new(0),
-            gen: arc_swap::ArcSwap::new(initial_gen),
+            gen: RwLock::new(initial_gen),
             storage,
             state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
@@ -2687,7 +2957,7 @@ impl Switch {
             db_gen: AtomicU64::new(gen_id),
             schema_gen_synced: AtomicU64::new(u64::MAX),
             active_bursts: AtomicUsize::new(0),
-            gen: arc_swap::ArcSwap::new(gen),
+            gen: RwLock::new(gen),
             storage,
             state: SwitchStateCell::new(default_ssi),
             d: Mutex::new(Descender::new()),
@@ -2721,7 +2991,7 @@ impl Switch {
             ActiveTx::ReadOnlySnap { snap, pin } if pin.is_pinned_closure() => snap,
             _ => return None,
         };
-        Some((self.gen.load_full(), snap))
+        Some((Arc::clone(&self.gen.read()), snap))
     }
 
     /// Generation ID currently cached by this connection.
@@ -2734,7 +3004,7 @@ impl Switch {
     /// Returns a cloned strong handle to this connection's currently pinned [`Generation`].
     #[inline]
     pub(crate) fn pinned_generation(&self) -> Arc<Generation> {
-        self.gen.load_full()
+        Arc::clone(&self.gen.read())
     }
 
     /// Whether `tree` has active or quiesced escrow entries on this connection's pinned generation.
@@ -2761,38 +3031,50 @@ impl Switch {
         if !self.is_idle_clean() || self.active_bursts.load(Ordering::Acquire) != 0 {
             return false;
         }
-        let mut state = self.state.lock();
-        if !matches!(state.tx, ActiveTx::None) || self.active_bursts.load(Ordering::Acquire) != 0 {
-            return false;
-        }
-        let new_gen = self.storage.current_generation();
-        let new_gen_id = new_gen.gen_id;
-        if new_gen_id == self.db_gen.load(Ordering::Acquire) {
-            return false;
-        }
-        let mode = self.sync_mode();
-        let new_db_deferred = (mode == SyncMode::Deferred).then(|| Arc::clone(&new_gen.db));
-        let old_gen = self.gen.swap(new_gen);
-        if let Some(new_db) = new_db_deferred {
-            old_gen.db.v.clock.leave_deferred_writer();
-            old_gen.db.wake_background_collect_if_due();
-            new_db.v.clock.enter_deferred_writer();
-        }
-        state.spare_txn = None;
-        state.local_orders.clear();
-        state.local_orders_epoch = 0;
-        *self.scratch.lock() = None;
-        *self.d.lock() = Descender::new();
-        self.last_snap_slot.store(usize::MAX, Ordering::Relaxed);
-        self.last_pager_cookie_gen
-            .store(u64::MAX, Ordering::Relaxed);
-        self.header_at.store(u64::MAX, Ordering::Relaxed);
-        self.owes.store(0, Ordering::Release);
-        self.reparse_at.store(0, Ordering::Release);
-        self.last_commit_ts.store(0, Ordering::Release);
-        self.last_read_snapshot_ts.store(0, Ordering::Release);
-        self.last_dependency_ts.store(0, Ordering::Release);
-        self.db_gen.store(new_gen_id, Ordering::Release);
+        let old_gen = {
+            let mut state = self.state.lock();
+            if !matches!(state.tx, ActiveTx::None)
+                || self.active_bursts.load(Ordering::Acquire) != 0
+            {
+                return false;
+            }
+            let Some(mut gen_slot) = self.gen.try_write() else {
+                return false;
+            };
+            let new_gen = self.storage.current_generation();
+            let new_gen_id = new_gen.gen_id;
+            if new_gen_id == self.db_gen.load(Ordering::Acquire) {
+                return false;
+            }
+            let mode = self.sync_mode();
+            let new_db_deferred = (mode == SyncMode::Deferred).then(|| Arc::clone(&new_gen.db));
+            let old_gen = std::mem::replace(&mut *gen_slot, new_gen);
+            if let Some(new_db) = new_db_deferred {
+                old_gen.db.v.clock.leave_deferred_writer();
+                old_gen.db.wake_background_collect_if_due();
+                new_db.v.clock.enter_deferred_writer();
+            }
+            state.spare_txn = None;
+            state.local_orders.clear();
+            state.local_orders_epoch = 0;
+            *self.scratch.lock() = None;
+            *self.d.lock() = Descender::new();
+            self.last_snap_slot.store(usize::MAX, Ordering::Relaxed);
+            self.last_pager_cookie_gen
+                .store(u64::MAX, Ordering::Relaxed);
+            self.header_at.store(u64::MAX, Ordering::Relaxed);
+            self.owes.store(0, Ordering::Release);
+            self.reparse_at.store(0, Ordering::Release);
+            self.last_commit_ts.store(0, Ordering::Release);
+            self.last_read_snapshot_ts.store(0, Ordering::Release);
+            self.last_dependency_ts.store(0, Ordering::Release);
+            self.db_gen.store(new_gen_id, Ordering::Release);
+            drop(gen_slot);
+            old_gen
+        };
+        // Drop the retired generation strictly outside `self.gen` and `self.state` locks so
+        // `Generation::drop` / `RetiredGenCleanup` never executes while holding a connection lock.
+        drop(old_gen);
         true
     }
 
@@ -2809,6 +3091,16 @@ impl Switch {
     #[inline]
     fn schema_cookie_matches_pinned(&self, expected: u32) -> bool {
         if self.schema_gen_stale() {
+            return false;
+        }
+        self.storage.schema_cookie_matches(expected)
+    }
+
+    /// [`Self::schema_cookie_matches_pinned`] against an already-borrowed `gen.gen_id` (avoids
+    /// re-loading `self.db_gen` while the caller holds `self.gen.read()`).
+    #[inline]
+    fn schema_cookie_matches_on_gen(&self, gen_id: u64, expected: u32) -> bool {
+        if self.schema_gen_synced.load(Ordering::Acquire) != gen_id {
             return false;
         }
         self.storage.schema_cookie_matches(expected)
@@ -2970,7 +3262,9 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            state.staged_recorded_orders.clear();
+            for (_, slot, _) in state.staged_recorded_orders.drain(..) {
+                slot.revert_staged();
+            }
             state.statements.clear();
             state.named.clear();
             let pinned = std::mem::take(&mut state.general_write_trees);
@@ -3011,7 +3305,9 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            state.staged_recorded_orders.clear();
+            for (_, slot, _) in state.staged_recorded_orders.drain(..) {
+                slot.revert_staged();
+            }
             state.statements.clear();
             state.named.clear();
             let pinned = std::mem::take(&mut state.general_write_trees);
@@ -3064,31 +3360,31 @@ impl Switch {
         overlay.put_escrow_or_demote(spec, resolved_record, eligibility)
     }
 
-    /// Wait-free guard giving zero-lock, zero-`Arc::clone` access to this switch's cached
-    /// [`Generation`].
+    /// Guard borrowing this switch's cached [`Generation`] with zero TLS debt and zero
+    /// `Arc::clone` refcount bouncing.
     #[inline]
-    fn current_gen(&self) -> arc_swap::Guard<Arc<Generation>> {
-        self.gen.load()
+    fn current_gen(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        self.gen.read()
     }
 
-    /// Acquires `self.state.lock()` and ensures `gen` matches `self.db_gen`, reloading `*gen`
-    /// only on the cold mismatch path after a concurrent or re-entrant `refresh_slow()`.
+    /// Borrows this switch's cached [`Generation`] after checking whether [`Storage::storage_gen`]
+    /// has advanced in one `Acquire` load against `gen.gen_id`, avoiding the redundant `db_gen`
+    /// check of [`Self::refresh_if_needed`] followed by [`Self::current_gen`].
     #[inline]
-    fn lock_state_matching_gen(
-        &self,
-        gen: &mut arc_swap::Guard<Arc<Generation>>,
-    ) -> SwitchStateGuard<'_> {
-        let state = self.state.lock();
-        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
-            self.reload_gen_under_lock(gen);
+    fn current_gen_fresh(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        let gen = self.gen.read();
+        if self.storage.storage_gen.load(Ordering::Acquire) == gen.gen_id {
+            return gen;
         }
-        state
+        drop(gen);
+        self.refresh_and_current_gen_slow()
     }
 
     #[cold]
     #[inline(never)]
-    fn reload_gen_under_lock(&self, gen: &mut arc_swap::Guard<Arc<Generation>>) {
-        *gen = self.current_gen();
+    fn refresh_and_current_gen_slow(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        self.refresh_slow();
+        self.gen.read()
     }
 
     /// Commit timestamp assigned to this connection's most recent committed write transaction.
@@ -3145,7 +3441,7 @@ impl Switch {
     /// depends on `start` while that is past `durable_published`.
     #[inline]
     pub(crate) fn read_at(&self, start: Ts) {
-        let gen = self.gen.load();
+        let gen = self.gen.read();
         self.read_at_on(&gen.db, start);
     }
 
@@ -3212,14 +3508,14 @@ impl Switch {
 
     #[inline]
     pub(crate) fn refused(&self) {
-        let gen = self.gen.load();
+        let gen = self.gen.read();
         self.refused_on(&gen.db);
     }
 
     /// Underlying versioned durable database shared by this connection's cached generation.
     #[inline]
-    pub(crate) fn db(&self) -> GenDbGuard {
-        GenDbGuard(self.gen.load())
+    pub(crate) fn db(&self) -> SwitchDbGuard<'_> {
+        SwitchDbGuard(self.gen.read())
     }
 
     #[inline]
@@ -3487,9 +3783,9 @@ impl Switch {
             Txn(SharedTxn),
             Spec(SharedSpeculative),
         }
-        let mut gen = self.current_gen();
+        let gen = self.current_gen();
         let source = {
-            let mut state = self.lock_state_matching_gen(&mut gen);
+            let mut state = self.state.lock();
             match &state.tx {
                 ActiveTx::ReadOnlySnap { snap, .. } => PinnedHeaderSource::Snap(snap.start),
                 ActiveTx::Txn(shared) => PinnedHeaderSource::Txn(shared.clone()),
@@ -3573,8 +3869,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(delta);
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -3678,8 +3974,8 @@ impl Switch {
             })?;
             return ov.set_header_delta(HeaderDelta::from_full(meta));
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let mut guard = shared.lock();
         let txn = guard
             .as_mut()
@@ -3919,9 +4215,8 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
-        self.refresh_if_needed();
-        let mut gen = self.current_gen();
-        let state = self.lock_state_matching_gen(&mut gen);
+        let gen = self.current_gen_fresh();
+        let state = self.state.lock();
         self.reading_locked(&gen, state, autocommit)
     }
 
@@ -4045,7 +4340,7 @@ impl Switch {
     /// or with none open the newest commit where the connection's next read begins.
     pub(crate) fn skipping_positions(&self) -> (u64, super::version::Ts, super::version::Ts) {
         self.refresh_if_needed();
-        let gen = self.gen.load();
+        let gen = self.gen.read();
         let newest = gen.db.newest();
         let start = match &self.state.lock().tx {
             ActiveTx::None => None,
@@ -4064,7 +4359,7 @@ impl Switch {
     /// commit is published, so one that ended between is seen by its commit.
     pub(crate) fn skipping_build_missed(&self, root_page: i64) -> Result<Option<&'static str>> {
         let tree = tree_of(root_page)?;
-        let gen = self.gen.load();
+        let gen = self.gen.read();
         if gen.gen_id != self.storage.storage_gen() {
             return Ok(Some("storage generation changed during build"));
         }
@@ -4684,8 +4979,8 @@ impl Switch {
             .map(Access::Write)
     }
 
-    fn txn_on(&self, gen: &mut arc_swap::Guard<Arc<Generation>>) -> Result<SharedTxn> {
-        let mut state = self.lock_state_matching_gen(gen);
+    fn txn_on(&self, gen: &Generation) -> Result<SharedTxn> {
+        let mut state = self.state.lock();
         self.txn_locked_on(gen, &mut state, true, Opening::InTransaction)
     }
 
@@ -4700,9 +4995,8 @@ impl Switch {
         intent: CursorIntent,
         opening: Opening,
     ) -> Result<bool> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let catalog_epoch = gen.db.v.catalog_epoch();
         if !cursor.can_reuse_for(&gen.db, gen.gen_id, tree, catalog_epoch) {
             return Ok(false);
@@ -4732,6 +5026,52 @@ impl Switch {
     /// match before and after the snapshot is pinned, a `FULL` read that must wait on durability,
     /// unsafe SSI snapshot, overflow row, or missing tree) so the caller runs standard VDBE with
     /// zero semantic divergence.
+    #[cold]
+    #[inline(never)]
+    fn refresh_fast_gen_slow(
+        &self,
+        schema_cookie: u32,
+    ) -> Option<crate::sync::RwLockReadGuard<'_, Arc<Generation>>> {
+        let target = self.storage.storage_gen.load(Ordering::Acquire);
+        let mut cur = self.db_gen.load(Ordering::Relaxed);
+        if target != cur {
+            if self.refresh_slow() {
+                cur = self.db_gen.load(Ordering::Acquire);
+            } else {
+                return None;
+            }
+        }
+        if self.schema_gen_synced.load(Ordering::Acquire) != cur
+            || !self.storage.schema_cookie_matches(schema_cookie)
+        {
+            return None;
+        }
+        let gen = self.gen.read();
+        if gen.gen_id != cur {
+            return None;
+        }
+        Some(gen)
+    }
+
+    #[inline]
+    fn read_rowid_point_fast_gen(
+        &self,
+        schema_cookie: u32,
+    ) -> Option<crate::sync::RwLockReadGuard<'_, Arc<Generation>>> {
+        let gen = self.gen.read();
+        let gen_id = gen.gen_id;
+        if self.storage.storage_gen.load(Ordering::Relaxed) != gen_id
+            || self.schema_gen_synced.load(Ordering::Relaxed) != gen_id
+        {
+            drop(gen);
+            return self.refresh_fast_gen_slow(schema_cookie);
+        }
+        if !self.storage.schema_cookie_matches_relaxed(schema_cookie) {
+            return None;
+        }
+        Some(gen)
+    }
+
     #[inline]
     pub(crate) fn read_rowid_point_fast(
         &self,
@@ -4747,19 +5087,20 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
-            || !self.schema_cookie_matches(schema_cookie)
-        {
+        if durable_read && self.owes.load(Ordering::Acquire) != 0 {
             return Ok(FastRowidOutcome::Fallback);
         }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(FastRowidOutcome::Fallback);
         }
-        // Load the pinned `Generation` ONCE (wait-free `ArcSwap::load`, zero locks, zero
-        // `Arc::clone`), and execute pinning, validation, lookup, and unpinning strictly against
-        // this single pinned generation (never calling `refresh_if_needed()` mid-operation).
-        let pinned_gen = self.gen.load();
+        // Borrow this connection's cached `Arc<Generation>` once from `self.gen` (zero
+        // `ArcSwap::load()` TLS debt, zero `Arc::clone`, zero idle-statement generation pinning)
+        // and execute pinning, validation, lookup, and unpinning strictly against this single
+        // pinned generation.
+        let Some(pinned_gen) = self.read_rowid_point_fast_gen(schema_cookie) else {
+            return Ok(FastRowidOutcome::Fallback);
+        };
         let pinned_db = &pinned_gen.db;
         let pinned_gen_id = pinned_gen.gen_id;
         cache.invalidate_if_gen_changed(pinned_gen_id);
@@ -4900,25 +5241,26 @@ impl Switch {
         db: &VDatabase,
         cache: &mut FastRowidCache,
     ) -> Option<usize> {
-        let workers = db.v.clock.snap_workers();
-        match cache.leased_slot.as_ref() {
-            Some((held_workers, slot)) if Arc::ptr_eq(held_workers, workers) => Some(*slot),
-            _ => {
-                if let Some((old_workers, old_slot)) = cache.leased_slot.take() {
-                    old_workers.release_read_snapshot_slot(old_slot);
-                }
-                let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
-                let hint = if raw_hint == usize::MAX {
-                    None
-                } else {
-                    Some(raw_hint)
-                };
-                let acquired = db.v.clock.acquire_leased_read_slot(hint).ok()?;
-                self.last_snap_slot.store(acquired, Ordering::Relaxed);
-                cache.leased_slot = Some((Arc::clone(workers), acquired));
-                Some(acquired)
-            }
+        if let Some((_, slot)) = cache.leased_slot.as_ref() {
+            return Some(*slot);
         }
+        self.acquire_fast_slot_slow(db, cache)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn acquire_fast_slot_slow(&self, db: &VDatabase, cache: &mut FastRowidCache) -> Option<usize> {
+        let workers = db.v.clock.snap_workers();
+        let raw_hint = self.last_snap_slot.load(Ordering::Relaxed);
+        let hint = if raw_hint == usize::MAX {
+            None
+        } else {
+            Some(raw_hint)
+        };
+        let acquired = db.v.clock.acquire_leased_read_slot(hint).ok()?;
+        self.last_snap_slot.store(acquired, Ordering::Relaxed);
+        cache.leased_slot = Some((Arc::clone(workers), acquired));
+        Some(acquired)
     }
 
     /// Cheap pre-check before opening a pager read transaction for statement #1 inside an explicit
@@ -5127,12 +5469,11 @@ impl Switch {
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, bool)> {
-        self.refresh_if_needed();
-        let pinned_gen = self.current_gen();
+        let pinned_gen = self.current_gen_fresh();
+        cache.invalidate_if_gen_changed(pinned_gen.gen_id);
         let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
             return Ok((FastRowidOutcome::Fallback, false));
         };
-        cache.invalidate_if_gen_changed(pinned_gen.gen_id);
         let table_tree = match route {
             PointLookupRoute::Rowid { table_root }
             | PointLookupRoute::UniqueIntIndex { table_root, .. } => match tree_of(table_root) {
@@ -5358,16 +5699,16 @@ impl Switch {
             SyncMode::Full => true,
             SyncMode::Off | SyncMode::Deferred => false,
         };
-        if (durable_read && self.owes.load(Ordering::Acquire) != 0)
-            || !self.schema_cookie_matches_pinned(schema_cookie)
-        {
+        if durable_read && self.owes.load(Ordering::Acquire) != 0 {
             return Ok(BatchPointOutcome::Fallback);
         }
         let (idle_clean, is_ssi) = self.state.fast_flags();
         if !idle_clean {
             return Ok(BatchPointOutcome::Fallback);
         }
-        let pinned_gen = self.gen.load();
+        let Some(pinned_gen) = self.read_rowid_point_fast_gen(schema_cookie) else {
+            return Ok(BatchPointOutcome::Fallback);
+        };
         let pinned_db = &pinned_gen.db;
         if pinned_db.v.tree_has_escrow(table_tree) {
             return Ok(BatchPointOutcome::Fallback);
@@ -5528,7 +5869,7 @@ impl Switch {
                 .orders
                 .read()
                 .get(&index_tree)
-                .and_then(|slot| slot.get())
+                .and_then(|slot| slot.get_cloned())
                 .is_some_and(|order| matches!(order, KeyOrder::UniqueIntBe8(_)));
             if !is_unique_int {
                 return false;
@@ -6603,27 +6944,15 @@ impl Switch {
         intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let mut gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let for_write = intent.opens_write_txn();
         let (order, access) = {
-            let mut state = loop {
-                let prepared_gen_id = gen.gen_id;
-                if intent.mutates_tree() && !speculative {
-                    self.prepare_general_write_tree_on(&gen.db, tree)?;
-                }
-                let state = self.lock_state_matching_gen(&mut gen);
-                if gen.gen_id == prepared_gen_id
-                    || !intent.mutates_tree()
-                    || speculative
-                    || gen.db.v.escrow_table().is_none()
-                {
-                    break state;
-                }
-                drop(state);
-            };
+            if intent.mutates_tree() && !speculative {
+                self.prepare_general_write_tree_on(&gen.db, tree)?;
+            }
+            let mut state = self.state.lock();
             let catalog_epoch = gen.db.v.catalog_epoch();
             if state.local_orders_epoch != catalog_epoch {
                 state.local_orders.clear();
@@ -6633,19 +6962,30 @@ impl Switch {
                 Some(make_info) => {
                     let provisional_slot = state.provisional_orders.get(&tree).cloned();
                     if let Some(slot) = provisional_slot {
-                        if let Some(order) = slot.get() {
-                            order.clone()
+                        if let Some(order) = slot.get_cloned() {
+                            order
                         } else {
                             let spec_overlay = state.speculative().map(|s| Arc::clone(&s.overlay));
                             drop(state);
-                            let resolved = match make_info()? {
+                            drop(gen);
+                            let info_opt = make_info()?;
+                            let gen = self.current_gen();
+                            let mut newly_staged_slot: Option<(StagedOrderGuard, KeyOrder)> = None;
+                            let resolved = match info_opt {
                                 Some(info) => {
                                     let order = if info.unique_int_be8 {
                                         KeyOrder::unique_int_be8(info)
                                     } else {
                                         KeyOrder::index(info)
                                     };
-                                    let encoded = encode_order(&order)?;
+                                    let (staged_order, did_stage) = slot.stage(order);
+                                    if did_stage {
+                                        newly_staged_slot = Some((
+                                            StagedOrderGuard::arm(Arc::clone(&slot)),
+                                            staged_order.clone(),
+                                        ));
+                                    }
+                                    let encoded = encode_order(&staged_order)?;
                                     if let Some(overlay) = spec_overlay {
                                         let mut guard = overlay.lock();
                                         let ov = guard.as_mut().ok_or_else(|| {
@@ -6656,7 +6996,7 @@ impl Switch {
                                         })?;
                                         ov.order_tree(tree, encoded)?;
                                     } else {
-                                        let shared = self.txn_on(&mut gen)?;
+                                        let shared = self.txn_on(&gen)?;
                                         {
                                             let mut guard = shared.lock();
                                             let txn = guard.as_mut().ok_or_else(|| {
@@ -6665,18 +7005,18 @@ impl Switch {
                                                 )
                                             })?;
                                             txn.stage_order_tree(tree, encoded);
-                                            if order.is_byte_order() {
+                                            if staged_order.is_byte_order() {
                                                 gen.db
                                                     .v
                                                     .mark_provisional_tree_byte_order(tree, txn.id);
                                             }
                                         }
                                     }
-                                    slot.get_or_init(|| order).clone()
+                                    staged_order
                                 }
                                 None => {
                                     if spec_overlay.is_none() {
-                                        let shared = self.txn_on(&mut gen)?;
+                                        let shared = self.txn_on(&gen)?;
                                         let guard = shared.lock();
                                         if let Some(txn) = guard.as_ref() {
                                             gen.db.v.mark_provisional_tree_byte_order(tree, txn.id);
@@ -6685,7 +7025,14 @@ impl Switch {
                                     KeyOrder::rowid()
                                 }
                             };
-                            let mut state = self.lock_state_matching_gen(&mut gen);
+                            let mut state = self.state.lock();
+                            if let Some((mut guard, staged_order)) = newly_staged_slot {
+                                if let Some(slot) = guard.disarm() {
+                                    state
+                                        .staged_recorded_orders
+                                        .push((tree, slot, staged_order));
+                                }
+                            }
                             let access =
                                 self.access_for_open_on(&gen, &mut state, for_write, opening)?;
                             return Ok(VersionedCursor::new(
@@ -6703,8 +7050,8 @@ impl Switch {
                         let existing_slot = gen.orders.read().get(&tree).cloned();
                         let ready_order = existing_slot
                             .as_ref()
-                            .filter(|slot| !for_write || speculative || slot.is_recorded())
-                            .and_then(|slot| slot.get().cloned());
+                            .filter(|slot| !for_write || slot.is_recorded())
+                            .and_then(|slot| slot.get_cloned());
                         let resolved = if let Some(order) = ready_order {
                             if !speculative && order.is_byte_order() {
                                 gen.db.v.mark_tree_byte_order(tree);
@@ -6720,19 +7067,17 @@ impl Switch {
                             let spec_overlay = state.speculative().map(|s| Arc::clone(&s.overlay));
                             let pre_make_gen_id = gen.gen_id;
                             drop(state);
+                            drop(gen);
                             let info_opt = make_info()?;
+                            let gen = self.current_gen();
                             let mut existing_slot = existing_slot;
-                            if spec_overlay.is_none()
-                                && self.db_gen.load(Ordering::Acquire) != gen.gen_id
-                            {
-                                gen = self.current_gen();
+                            if spec_overlay.is_none() && gen.gen_id != pre_make_gen_id {
                                 existing_slot = None;
                                 if intent.mutates_tree() && !speculative {
                                     self.prepare_general_write_tree_on(&gen.db, tree)?;
                                 }
                             }
-                            let mut newly_staged_slot: Option<Arc<OrderSlot>> = None;
-                            let mut order_gen_id = gen.gen_id;
+                            let mut newly_staged_slot: Option<(StagedOrderGuard, KeyOrder)> = None;
                             let resolved = match &info_opt {
                                 Some(info) => {
                                     if let Some(overlay) = spec_overlay {
@@ -6758,7 +7103,7 @@ impl Switch {
                                         }
                                         order
                                     } else {
-                                        let mut slot = match existing_slot {
+                                        let slot = match existing_slot {
                                             Some(slot) if gen.gen_id == pre_make_gen_id => slot,
                                             _ => gen
                                                 .orders
@@ -6769,47 +7114,41 @@ impl Switch {
                                                 })
                                                 .clone(),
                                         };
-                                        let order = match slot.get() {
-                                            Some(order) => order.clone(),
+                                        let base_order = match slot.get_cloned() {
+                                            Some(order) => order,
                                             None => {
-                                                let order = if info.unique_int_be8 {
+                                                if info.unique_int_be8 {
                                                     KeyOrder::unique_int_be8(Arc::clone(info))
                                                 } else {
                                                     KeyOrder::index(Arc::clone(info))
-                                                };
-                                                slot.get_or_init(|| order).clone()
+                                                }
                                             }
                                         };
                                         if for_write && !slot.is_recorded() {
-                                            let encoded = encode_order(&order)?;
-                                            let shared = self.txn_on(&mut gen)?;
-                                            if gen.gen_id != order_gen_id {
-                                                order_gen_id = gen.gen_id;
-                                                slot = gen
-                                                    .orders
-                                                    .write()
-                                                    .entry(tree)
-                                                    .or_insert_with(|| {
-                                                        Arc::new(OrderSlot::new_unrecorded())
-                                                    })
-                                                    .clone();
-                                                let _ = slot.get_or_init(|| order.clone());
+                                            let (staged_order, did_stage) = slot.stage(base_order);
+                                            if did_stage {
+                                                newly_staged_slot = Some((
+                                                    StagedOrderGuard::arm(Arc::clone(&slot)),
+                                                    staged_order.clone(),
+                                                ));
                                             }
+                                            let encoded = encode_order(&staged_order)?;
+                                            let shared = self.txn_on(&gen)?;
                                             if !slot.is_recorded() {
-                                                {
-                                                    let mut guard = shared.lock();
-                                                    let txn = guard.as_mut().ok_or_else(|| {
-                                                        LimboError::TxError(
-                                                            "versioned storage: no transaction"
-                                                                .into(),
-                                                        )
-                                                    })?;
-                                                    txn.stage_order_tree(tree, encoded);
-                                                }
-                                                newly_staged_slot = Some(slot);
+                                                let mut guard = shared.lock();
+                                                let txn = guard.as_mut().ok_or_else(|| {
+                                                    LimboError::TxError(
+                                                        "versioned storage: no transaction".into(),
+                                                    )
+                                                })?;
+                                                txn.stage_order_tree(tree, encoded);
+                                            } else {
+                                                newly_staged_slot = None;
                                             }
+                                            staged_order
+                                        } else {
+                                            base_order
                                         }
-                                        order
                                     }
                                 }
                                 None => {
@@ -6822,54 +7161,13 @@ impl Switch {
                             if !speculative && resolved.is_byte_order() {
                                 gen.db.v.mark_tree_byte_order(tree);
                             }
-                            let mut state = loop {
-                                let before_lock_gen = gen.gen_id;
-                                let state = self.lock_state_matching_gen(&mut gen);
-                                if gen.gen_id == before_lock_gen
-                                    || !intent.mutates_tree()
-                                    || speculative
-                                    || gen.db.v.escrow_table().is_none()
-                                {
-                                    break state;
+                            let mut state = self.state.lock();
+                            if let Some((mut guard, staged_order)) = newly_staged_slot {
+                                if let Some(slot) = guard.disarm() {
+                                    state
+                                        .staged_recorded_orders
+                                        .push((tree, slot, staged_order));
                                 }
-                                drop(state);
-                                self.prepare_general_write_tree_on(&gen.db, tree)?;
-                            };
-                            if !speculative && gen.gen_id != order_gen_id {
-                                if resolved.is_byte_order() {
-                                    gen.db.v.mark_tree_byte_order(tree);
-                                }
-                                if info_opt.is_some() {
-                                    let slot = gen
-                                        .orders
-                                        .write()
-                                        .entry(tree)
-                                        .or_insert_with(|| Arc::new(OrderSlot::new_unrecorded()))
-                                        .clone();
-                                    let _ = slot.get_or_init(|| resolved.clone());
-                                    if for_write && !slot.is_recorded() {
-                                        let encoded = encode_order(&resolved)?;
-                                        let shared = self.txn_locked_on(
-                                            &gen,
-                                            &mut state,
-                                            true,
-                                            Opening::InTransaction,
-                                        )?;
-                                        {
-                                            let mut guard = shared.lock();
-                                            let txn = guard.as_mut().ok_or_else(|| {
-                                                LimboError::TxError(
-                                                    "versioned storage: no transaction".into(),
-                                                )
-                                            })?;
-                                            txn.stage_order_tree(tree, encoded);
-                                        }
-                                        newly_staged_slot = Some(slot);
-                                    }
-                                }
-                            }
-                            if let Some(slot) = newly_staged_slot {
-                                state.staged_recorded_orders.push(slot);
                             } else if !speculative {
                                 let latest_epoch = gen.db.v.catalog_epoch();
                                 if state.local_orders_epoch != latest_epoch {
@@ -6951,8 +7249,8 @@ impl Switch {
             }
             return i64::try_from(id).map_err(|_| LimboError::IntegerOverflow);
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         let db = &gen.db;
         let (id, maybe_slot) = {
             let mut guard = shared.lock();
@@ -6960,7 +7258,7 @@ impl Switch {
                 .as_mut()
                 .ok_or_else(|| LimboError::TxError("versioned storage: no transaction".into()))?;
             if table {
-                let id = db.v.make_provisional_tree(
+                let id = db.make_provisional_tree(
                     txn,
                     KeyOrder::rowid().comparator(),
                     HEADER_ROOT_SLOTS,
@@ -6969,8 +7267,7 @@ impl Switch {
                 (id, None)
             } else {
                 let slot = Arc::new(OrderSlot::new_unrecorded());
-                let id =
-                    db.v.make_provisional_tree(txn, late(slot.clone()), HEADER_ROOT_SLOTS)?;
+                let id = db.make_provisional_tree(txn, late(slot.clone()), HEADER_ROOT_SLOTS)?;
                 (id, Some(slot))
             }
         };
@@ -7002,8 +7299,8 @@ impl Switch {
             self.state.lock().dropped.push(tree);
             return Ok(());
         }
-        let mut gen = self.current_gen();
-        let shared = self.txn_on(&mut gen)?;
+        let gen = self.current_gen();
+        let shared = self.txn_on(&gen)?;
         {
             let mut guard = shared.lock();
             let txn = guard
@@ -7059,8 +7356,8 @@ impl Switch {
             self.settle_external_read_on(&gen, start)?;
             for &(root, tree) in &trees {
                 let slot = gen.orders.read().get(&tree).cloned();
-                let order = match slot.as_ref().and_then(|s| s.get()) {
-                    Some(order) => order.clone(),
+                let order = match slot.as_ref().and_then(|s| s.get_cloned()) {
+                    Some(order) => order,
                     None => KeyOrder::rowid(),
                 };
                 let mut last: Option<Vec<u8>> = None;
@@ -7107,25 +7404,19 @@ impl Switch {
 
     /// Removes every row of the tree at `root_page` in the connection's transaction: how many.
     pub fn clear(&self, root_page: i64, pager: Arc<Pager>) -> Result<u64> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let mut gen = self.current_gen();
-        let access = loop {
-            let prepared_gen_id = gen.gen_id;
-            if !speculative {
-                self.prepare_general_write_tree_on(&gen.db, tree)?;
-            }
-            let mut state = self.lock_state_matching_gen(&mut gen);
-            if gen.gen_id != prepared_gen_id && !speculative && gen.db.v.escrow_table().is_some() {
-                drop(state);
-                continue;
-            }
-            break self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?;
+        let gen = self.current_gen_fresh();
+        if !speculative {
+            self.prepare_general_write_tree_on(&gen.db, tree)?;
+        }
+        let access = {
+            let mut state = self.state.lock();
+            self.access_for_open_on(&gen, &mut state, true, Opening::InTransaction)?
         };
         let slot = gen.orders.read().get(&tree).cloned();
-        let order = match slot.as_ref().and_then(|s| s.get()) {
-            Some(order) => order.clone(),
+        let order = match slot.as_ref().and_then(|s| s.get_cloned()) {
+            Some(order) => order,
             // A table's tree, or an index's no cursor has opened: empty.
             None => KeyOrder::rowid(),
         };
@@ -7255,10 +7546,7 @@ impl Switch {
         let speculative = self.is_speculative();
         let mut gen = (!speculative).then(|| self.current_gen());
         let (non_speculative, txn_target, spec_target) = {
-            let mut state = match gen.as_mut() {
-                Some(gen) => self.lock_state_matching_gen(gen),
-                None => self.state.lock(),
-            };
+            let mut state = self.state.lock();
             if let Some(spec) = state.speculative_mut() {
                 let Some((sp, mark)) = spec.statements.pop() else {
                     return Ok(());
@@ -7342,11 +7630,12 @@ impl Switch {
     /// what it saw is durable before it returns, as a commit is, unless [`Switch::set_durable`]
     /// made it not.
     fn end(&self, rollback: bool, async_durable: bool) -> Result<Option<DurableFence>> {
-        let mut gen = self.current_gen();
-        let state = self.lock_state_matching_gen(&mut gen);
+        let gen = self.current_gen();
+        let state = self.state.lock();
         self.end_locked(&gen, state, rollback, async_durable)
     }
 
+    #[inline]
     fn end_with_gen(
         &self,
         gen: &Generation,
@@ -7354,7 +7643,7 @@ impl Switch {
         async_durable: bool,
     ) -> Result<Option<DurableFence>> {
         let state = self.state.lock();
-        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+        if self.db_gen.load(Ordering::Relaxed) != gen.gen_id {
             return self.end_with_reloaded_gen(state, rollback, async_durable);
         }
         self.end_locked(gen, state, rollback, async_durable)
@@ -7372,7 +7661,228 @@ impl Switch {
         self.end_locked(&gen, state, rollback, async_durable)
     }
 
+    #[inline]
+    fn finish_committed_tail(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        pending_durable_ts: Option<Ts>,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        if db.v.has_pending_escrow_quiesces() {
+            self.drain_pending_escrow_quiesces_cold(db);
+        }
+        if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
+            self.drain_pending_escrow_promotions_on(db);
+        }
+        if let Some(ts) = pending_durable_ts {
+            return self.wait_or_return_durable_fence(db, gen_id, ts, async_durable);
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_escrow_quiesces_cold(&self, db: &VDatabase) {
+        if let Err(error) = self.drain_pending_escrow_quiesces_on(db) {
+            tracing::warn!(
+                target: "amphora.versioned",
+                event = "escrow_quiesce_drain_failed",
+                %error,
+                "deferred escrow tree quiesce failed"
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_in_place_error_cold(
+        &self,
+        db: &VDatabase,
+        err: LimboError,
+    ) -> Result<Option<DurableFence>> {
+        self.refused_on(db);
+        if db.v.has_pending_escrow_quiesces() {
+            self.drain_pending_escrow_quiesces_cold(db);
+        }
+        Err(err)
+    }
+
+    #[inline]
+    fn wait_or_return_durable_fence(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        ts: Ts,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        if db.durable_published() >= ts {
+            if self.db_gen.load(Ordering::Acquire) == gen_id {
+                self.clear_owed_through(ts);
+                if !async_durable {
+                    db.owe_after_durable(&mut self.d.lock());
+                }
+            }
+            return Ok(None);
+        }
+        if async_durable {
+            return Ok(Some(DurableFence::new(gen_id, ts)));
+        }
+        self.wait_durable_fence_cold(db, gen_id, ts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_durable_fence_cold(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        ts: Ts,
+    ) -> Result<Option<DurableFence>> {
+        let fence = DurableFence::new(gen_id, ts);
+        self.storage.wait_durable_fence(fence)?;
+        if self.db_gen.load(Ordering::Acquire) == gen_id {
+            self.clear_owed_through(ts);
+            db.owe_after_durable(&mut self.d.lock());
+        }
+        Ok(None)
+    }
+
     fn end_locked(
+        &self,
+        gen: &Generation,
+        mut state: SwitchStateGuard<'_>,
+        rollback: bool,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        let clean_meta = state.made.is_empty()
+            && state.dropped.is_empty()
+            && state.undone.is_empty()
+            && state.provisional_orders.is_empty()
+            && state.staged_recorded_orders.is_empty()
+            && state.statements.is_empty()
+            && state.named.is_empty()
+            && state.general_write_trees.is_empty();
+        if clean_meta {
+            if !rollback {
+                if let ActiveTx::Txn(s) = &mut state.tx {
+                    if let Some(slot_opt) = Arc::get_mut(s).map(Mutex::get_mut) {
+                        if let Some(txn) = slot_opt.as_mut() {
+                            if txn.wrote() && txn.can_recycle_in_place() {
+                                let db = &gen.db;
+                                let gen_id = gen.gen_id;
+                                let mode = self.sync_mode();
+                                let escrow_deltas = txn.escrow_reservation_count();
+                                let durability = match mode {
+                                    SyncMode::Full => {
+                                        super::durable::CommitDurability::GroupFlusher
+                                    }
+                                    SyncMode::Deferred => {
+                                        super::durable::CommitDurability::Deferred
+                                    }
+                                    SyncMode::Off => super::durable::CommitDurability::Unflushed,
+                                };
+                                let res = {
+                                    let mut d = self.d.lock();
+                                    db.commit_opt_with_routed_in_place(
+                                        txn,
+                                        &mut d,
+                                        durability,
+                                        None::<fn() -> Result<()>>,
+                                    )
+                                };
+                                match res {
+                                    Ok((ts, _)) => {
+                                        if escrow_deltas > 0 {
+                                            self.storage.escrow_hits.fetch_add(
+                                                u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        self.committed(ts);
+                                        self.owes.fetch_max(ts, Ordering::Release);
+                                        let pending_durable_ts =
+                                            (mode == SyncMode::Full).then_some(ts);
+                                        let dropped_txn = if let ActiveTx::Txn(owned) =
+                                            std::mem::replace(&mut state.tx, ActiveTx::None)
+                                        {
+                                            if state.spare_txn.is_none() {
+                                                state.spare_txn = Some(SpareTxn::Warm(owned));
+                                                None
+                                            } else {
+                                                Some(owned)
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        drop(state);
+                                        drop(dropped_txn);
+                                        return self.finish_committed_tail(
+                                            db,
+                                            gen_id,
+                                            pending_durable_ts,
+                                            async_durable,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        *slot_opt = None;
+                                        let dropped_txn = if let ActiveTx::Txn(owned) =
+                                            std::mem::replace(&mut state.tx, ActiveTx::None)
+                                        {
+                                            if state.spare_txn.is_none() {
+                                                state.spare_txn = Some(SpareTxn::Empty(owned));
+                                                None
+                                            } else {
+                                                Some(owned)
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        drop(state);
+                                        drop(dropped_txn);
+                                        return self.finish_in_place_error_cold(db, e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let ActiveTx::ReadOnlySnap {
+                pin:
+                    ReadOnlySnapPin::Autocommit {
+                        slot,
+                        ssi_seq_before,
+                    },
+                ..
+            } = state.tx
+            {
+                state.tx = ActiveTx::None;
+                drop(state);
+                let db = &gen.db;
+                db.v.clock.close_snapshot_slot(slot);
+                // A durable snapshot closed by a rollback answers nothing: the refusal that
+                // rolled it back, if any, is recorded where it is returned (`Program::abort`).
+                if !rollback {
+                    if let Some(seq_before) = ssi_seq_before {
+                        if db.v.clock.out_first_seq() != seq_before {
+                            self.refused_on(db);
+                            return Err(LimboError::SerializationFailure);
+                        }
+                    }
+                    if self.sync_mode() == SyncMode::Full && self.owes.load(Ordering::Acquire) != 0
+                    {
+                        self.clear_owed_through(db.durable());
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        self.end_locked_slow(gen, state, rollback, async_durable)
+    }
+
+    #[inline(never)]
+    fn end_locked_slow(
         &self,
         gen: &Generation,
         state: SwitchStateGuard<'_>,
@@ -7458,8 +7968,6 @@ impl Switch {
                     drop(state);
                     self.storage.unpin_general_write_trees(&pinned_write_trees);
                     db.v.clock.close_snapshot_slot(slot);
-                    // A durable snapshot closed by a rollback answers nothing: the refusal that
-                    // rolled it back, if any, is recorded where it is returned (`Program::abort`).
                     if !rollback {
                         if let Some(seq_before) = ssi_seq_before {
                             if db.v.clock.out_first_seq() != seq_before {
@@ -7473,114 +7981,15 @@ impl Switch {
                     }
                     return Ok(None);
                 }
-                if !rollback && matches!(state.tx, ActiveTx::Txn(_)) {
-                    let prev_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    if let ActiveTx::Txn(mut s) = prev_tx {
-                        let ran_in_place =
-                            if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
-                                if let Some(txn) = slot_opt.as_mut() {
-                                    if txn.wrote() && txn.can_recycle_in_place() {
-                                        let escrow_deltas = txn.escrow_reservation_count();
-                                        let durability = match mode {
-                                            SyncMode::Full => {
-                                                super::durable::CommitDurability::GroupFlusher
-                                            }
-                                            SyncMode::Deferred => {
-                                                super::durable::CommitDurability::Deferred
-                                            }
-                                            SyncMode::Off => {
-                                                super::durable::CommitDurability::Unflushed
-                                            }
-                                        };
-                                        let res = {
-                                            let mut d = self.d.lock();
-                                            db.commit_opt_with_routed_in_place(
-                                                txn,
-                                                &mut d,
-                                                durability,
-                                                None::<fn() -> Result<()>>,
-                                            )
-                                        };
-                                        match res {
-                                            Ok((ts, _)) => {
-                                                if escrow_deltas > 0 {
-                                                    self.storage.escrow_hits.fetch_add(
-                                                        u64::try_from(escrow_deltas)
-                                                            .unwrap_or(u64::MAX),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                }
-                                                self.committed(ts);
-                                                self.owes.fetch_max(ts, Ordering::Release);
-                                                if mode == SyncMode::Full {
-                                                    pending_durable_ts = Some(ts);
-                                                }
-                                                in_place_done = Some(Ok(()));
-                                                true
-                                            }
-                                            Err(e) => {
-                                                *slot_opt = None;
-                                                in_place_done = Some(Err(e));
-                                                true
-                                            }
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                        if ran_in_place {
-                            if state.spare_txn.is_none() {
-                                state.spare_txn =
-                                    Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
-                                        SpareTxn::Warm(s)
-                                    } else {
-                                        SpareTxn::Empty(s)
-                                    });
-                            }
-                            (
-                                Vec::new(),
-                                Vec::new(),
-                                FxHashMap::default(),
-                                SmallVec::new(),
-                                ActiveTx::None,
-                                pinned_write_trees,
-                            )
-                        } else {
-                            (
-                                Vec::new(),
-                                Vec::new(),
-                                FxHashMap::default(),
-                                SmallVec::new(),
-                                ActiveTx::Txn(s),
-                                pinned_write_trees,
-                            )
-                        }
-                    } else {
-                        (
-                            Vec::new(),
-                            Vec::new(),
-                            FxHashMap::default(),
-                            SmallVec::new(),
-                            prev_tx,
-                            pinned_write_trees,
-                        )
-                    }
-                } else {
-                    let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    (
-                        Vec::new(),
-                        Vec::new(),
-                        FxHashMap::default(),
-                        SmallVec::new(),
-                        active_tx,
-                        pinned_write_trees,
-                    )
-                }
+                let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    FxHashMap::default(),
+                    Vec::new(),
+                    active_tx,
+                    pinned_write_trees,
+                )
             } else {
                 state.statements.clear();
                 state.named.clear();
@@ -7817,61 +8226,49 @@ impl Switch {
                 }
             }
             drop(provisional_orders);
-            drop(staged_recorded_orders);
+            for (_, slot, _) in staged_recorded_orders {
+                slot.revert_staged();
+            }
         } else {
             if committed_header_delta {
                 self.storage.sync_schema_cookie_from_db();
+            }
+            for (tree, slot, order) in staged_recorded_orders {
+                if dropped.contains(&tree) {
+                    slot.revert_staged();
+                } else {
+                    slot.commit_recorded(Some(order));
+                }
             }
             if !provisional_orders.is_empty() {
                 let mut orders = gen.orders.write();
                 for (tree, slot) in provisional_orders {
                     if !dropped.contains(&tree) {
-                        if slot.get().is_some() && db.has_recorded_order(tree) {
-                            slot.mark_recorded();
+                        if db.has_recorded_order(tree) {
+                            if let Some(order) = slot.get_cloned() {
+                                slot.commit_recorded(Some(order));
+                            }
+                        } else if !slot.is_recorded() {
+                            slot.revert_staged();
                         }
-                        orders.insert(tree, slot);
+                        if !db.v.tree_retired(tree) {
+                            orders.insert(tree, slot);
+                        }
                     }
                 }
-            }
-            for slot in staged_recorded_orders {
-                slot.mark_recorded();
             }
             self.finish_committed_drops_on(gen, &dropped);
         }
         self.storage.unpin_general_write_trees(&pinned_write_trees);
         if db.v.has_pending_escrow_quiesces() {
-            if let Err(error) = self.drain_pending_escrow_quiesces_on(db) {
-                tracing::warn!(
-                    target: "amphora.versioned",
-                    event = "escrow_quiesce_drain_failed",
-                    %error,
-                    "deferred escrow tree quiesce failed"
-                );
-            }
+            self.drain_pending_escrow_quiesces_cold(db);
         }
         ended?;
         if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
             self.drain_pending_escrow_promotions_on(db);
         }
         if let Some(ts) = pending_durable_ts {
-            if db.durable_published() >= ts {
-                if self.db_gen.load(Ordering::Acquire) == gen_id {
-                    self.clear_owed_through(ts);
-                    if !async_durable {
-                        db.owe_after_durable(&mut self.d.lock());
-                    }
-                }
-                return Ok(None);
-            }
-            if async_durable {
-                return Ok(Some(DurableFence::new(gen_id, ts)));
-            }
-            let fence = DurableFence::new(gen_id, ts);
-            self.storage.wait_durable_fence(fence)?;
-            if self.db_gen.load(Ordering::Acquire) == gen_id {
-                self.clear_owed_through(ts);
-                db.owe_after_durable(&mut self.d.lock());
-            }
+            return self.wait_or_return_durable_fence(db, gen_id, ts, async_durable);
         }
         Ok(None)
     }
@@ -8245,7 +8642,7 @@ impl Switch {
         };
         Ok(slot.is_recorded()
             && slot
-                .get()
+                .get_cloned()
                 .is_some_and(|existing| matches!(existing, KeyOrder::UniqueIntBe8(_))))
     }
 
@@ -8261,12 +8658,12 @@ impl Switch {
         // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
         // this point is still caught at commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
         let autocommit_header_at = (!in_txn).then(|| gen.db.v.clock.published());
-        if self.is_speculative() || !self.schema_cookie_matches_pinned(schema_cookie) {
+        if self.is_speculative() || !self.schema_cookie_matches_on_gen(gen.gen_id, schema_cookie) {
             return Ok(None);
         }
         let (shared, opened_txn, is_read_committed) = {
             let mut state = self.state.lock();
-            if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            if self.db_gen.load(Ordering::Relaxed) != gen.gen_id {
                 return Ok(None);
             }
             if in_txn {
@@ -8334,7 +8731,7 @@ impl Switch {
                 None
             }
         };
-        if !self.schema_cookie_matches_pinned(schema_cookie) {
+        if !self.schema_cookie_matches_on_gen(gen.gen_id, schema_cookie) {
             self.rollback_opened_for_fallback_on(gen, opened_txn)?;
             return Ok(None);
         }
@@ -8354,8 +8751,7 @@ impl Switch {
         schema_cookie: u32,
         opening: Opening,
     ) -> Result<Option<PreparedDirectWrite>> {
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         self.begin_direct_write_txn_on(&gen, schema_cookie, opening)
     }
 
@@ -8646,8 +9042,7 @@ impl Switch {
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         let in_txn = opts.in_txn;
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -8939,8 +9334,7 @@ impl Switch {
                             "execute_direct_delta_update_promote_autocommit",
                         );
                         drop(gen);
-                        self.refresh_if_needed();
-                        let retry_gen = self.current_gen();
+                        let retry_gen = self.current_gen_fresh();
                         let Some(fresh) = self.begin_direct_write_txn_on(
                             &retry_gen,
                             plan.schema_cookie,
@@ -9062,8 +9456,7 @@ impl Switch {
         get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -9352,8 +9745,7 @@ impl Switch {
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         let in_txn = opts.in_txn;
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -9562,8 +9954,8 @@ impl Switch {
                 }
             }
         };
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
+        cache.invalidate_if_gen_changed(gen.gen_id);
         let db = &gen.db;
         let unique_pk = match &plan.unique_int_pk {
             None => None,
@@ -9872,7 +10264,6 @@ impl Switch {
         row: DirectInsertRow<'_>,
         cache: &mut FastRowidCache,
     ) -> Result<bool> {
-        cache.invalidate_if_gen_changed(gen.gen_id);
         let db = &gen.db;
         if txn.has_buffered_writes()
             || !self.ensure_table_tree(db, row.tree, &txn.snapshot(), cache)
@@ -10307,7 +10698,7 @@ mod tests {
             .orders
             .read()
             .get(&tree)
-            .and_then(|slot| slot.get().cloned())
+            .and_then(|slot| slot.get_cloned())
             .expect("the tree's order recovered");
         assert!(matches!(recovered, KeyOrder::UniqueIntBe8(_)));
         let mut r = VersionedCursor::new(

@@ -169,6 +169,17 @@ impl Slots {
     }
 }
 
+enum InstallSource<'a> {
+    Loaded {
+        bytes: &'a [u8; PAGE_SIZE],
+        referenced: bool,
+    },
+    FreshZero {
+        needs_zero: bool,
+        written_epoch: u32,
+    },
+}
+
 /// The first frame of run `k`: `2^k - 1` (saturating past the address space).
 fn run_start(k: u32) -> usize {
     1usize
@@ -1394,7 +1405,15 @@ impl Pool {
                 page
             };
             if let Some(page) = popped {
-                let slot = self.slots.make(page)?;
+                let slot = match self.slots.make(page) {
+                    Ok(slot) => slot,
+                    Err(err) => {
+                        let mut free = self.free_pages.lock();
+                        free.push(page);
+                        self.free_page_count.store(free.len(), Ordering::Release);
+                        return Err(err);
+                    }
+                };
                 if let Err(err) = self.bring(page, slot, true) {
                     let mut free = self.free_pages.lock();
                     free.push(page);
@@ -1426,10 +1445,17 @@ impl Pool {
                 }
             }
         };
-        // A page handed out whose frame can't be had (every frame latched) is never named by
-        // anything and never read: its number is skipped.
-        let slot = self.slots.make(page)?;
-        self.bring(page, slot, true)?;
+        let slot = match self.slots.make(page) {
+            Ok(slot) => slot,
+            Err(err) => {
+                self.discard_uncommitted_pages(&[page]);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.bring(page, slot, true) {
+            self.discard_uncommitted_pages(&[page]);
+            return Err(err);
+        }
         Ok(page)
     }
 
@@ -2312,9 +2338,18 @@ impl Pool {
         }
         if zero {
             fr.dirty.store(true, Ordering::Release);
-            record_dirty_epoch(&self.dirty_epoch, self.epoch.load(Ordering::Acquire));
+            let epoch = self.epoch.load(Ordering::Acquire);
+            record_dirty_epoch(&self.dirty_epoch, epoch);
             let needs_zero = was_resident || self.slab_recycled.load(Ordering::Acquire);
-            return self.install_bytes(page, slot, (i, fr, g), None, true, needs_zero);
+            return self.install_bytes(
+                page,
+                slot,
+                (i, fr, g),
+                InstallSource::FreshZero {
+                    needs_zero,
+                    written_epoch: low(epoch),
+                },
+            );
         }
         if self.sequential(page) {
             return self.read_run(page, slot, held, i, g);
@@ -2336,7 +2371,15 @@ impl Pool {
         self.misses.fetch_add(1, Ordering::Relaxed);
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.longest.fetch_max(1, Ordering::Relaxed);
-        self.install_bytes(page, slot, (i, fr, g), Some(&buf), true, false)
+        self.install_bytes(
+            page,
+            slot,
+            (i, fr, g),
+            InstallSource::Loaded {
+                bytes: &buf,
+                referenced: true,
+            },
+        )
     }
 
     /// Writes `fr`'s dirty page to `File::Spill` under its exclusive latch (`held`) and marks it
@@ -2436,17 +2479,14 @@ impl Pool {
         u32::try_from(self.frames_made()).map_or(true, |frames| since < frames)
     }
 
-    /// Writes `bytes` (or zeroes if `None`) into frame `i`'s [`OptimisticFrame`], bumps its
-    /// generation past [`Pool::evicted_version`], admits `page` into `EvictionRing`, and
-    /// publishes `slot`.
+    /// Writes `source` into frame `i`'s [`OptimisticFrame`], bumps its generation past
+    /// [`Pool::evicted_version`], admits `page` into `EvictionRing`, and publishes `slot`.
     fn install_bytes(
         &self,
         page: u64,
         slot: &Slot,
         target: (usize, &Frame, RwLockWriteGuard<'_, Option<FrameId>>),
-        bytes: Option<&[u8; PAGE_SIZE]>,
-        referenced: bool,
-        needs_zero: bool,
+        source: InstallSource<'_>,
     ) -> Result<()> {
         let (i, fr, g) = target;
         let Some(fid) = *g else {
@@ -2472,11 +2512,21 @@ impl Pool {
                 fid.index()
             ))
         })?;
-        match bytes {
-            Some(buf) => wl.write_bytes(buf),
-            None if needs_zero => wl.fill_zero(),
-            None => {}
-        }
+        let (referenced, written_epoch) = match source {
+            InstallSource::Loaded { bytes, referenced } => {
+                wl.write_bytes(bytes);
+                (referenced, None)
+            }
+            InstallSource::FreshZero {
+                needs_zero,
+                written_epoch,
+            } => {
+                if needs_zero {
+                    wl.fill_zero();
+                }
+                (true, Some(written_epoch))
+            }
+        };
         wl.advance_to_even(target_seq);
         wl.retag_page(Some(pid));
         {
@@ -2502,6 +2552,9 @@ impl Pool {
         fr.tag.store(page, Ordering::Release);
         fr.referenced.store(referenced, Ordering::Relaxed);
         drop(wl);
+        if let Some(w) = written_epoch {
+            slot.written.store(w, Ordering::Release);
+        }
         slot.frame.store(at, Ordering::Release);
         drop(g);
         Ok(())
@@ -2652,7 +2705,15 @@ impl Pool {
             let _ = self
                 .reusable_skip
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-            if let Err(err) = self.install_bytes(q, s, (j, fj, gj), Some(chunk), k == 0, false) {
+            if let Err(err) = self.install_bytes(
+                q,
+                s,
+                (j, fj, gj),
+                InstallSource::Loaded {
+                    bytes: chunk,
+                    referenced: k == 0,
+                },
+            ) {
                 if k == 0 {
                     first_err = Some(err);
                 }

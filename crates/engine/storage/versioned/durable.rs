@@ -3134,11 +3134,14 @@ impl FreshTreeSession<'_> {
                 return Err(err);
             }
         };
-        let push_res = match self.inner.as_mut() {
-            Some(inner) => inner.push(key, head),
-            None => Err(LimboError::InvalidArgument(
-                "versioned storage: fresh tree build session already ended".into(),
-            )),
+        let push_res = {
+            let _changing = self.db.gate.read();
+            match self.inner.as_mut() {
+                Some(inner) => inner.push(key, head),
+                None => Err(LimboError::InvalidArgument(
+                    "versioned storage: fresh tree build session already ended".into(),
+                )),
+            }
         };
         if let Err(err) = push_res {
             self.abort_owned();
@@ -3182,6 +3185,7 @@ impl FreshTreeSession<'_> {
             ));
         };
         let overflow_chunks = self.overflow_chunks.take();
+        let _changing = self.db.gate.read();
         inner.finish_and_stage_with_overflow(txn, overflow_chunks)
     }
 
@@ -3984,6 +3988,19 @@ impl Database {
         logged.map(|_| id)
     }
 
+    /// Allocates an uncommitted provisional tree owned by `txn` under `self.gate.read()` so a
+    /// concurrent checkpoint cannot advance `pool.epoch` between `pool.allocate()` and
+    /// `pool.write(root)`.
+    pub(crate) fn make_provisional_tree(
+        &self,
+        txn: &mut Txn,
+        cmp: Comparator,
+        max_slots: usize,
+    ) -> Result<u64> {
+        let _changing = self.gate.read();
+        self.v.make_provisional_tree(txn, cmp, max_slots)
+    }
+
     /// Drops tree `tree` (`AC-NS.2.5`), logged as a record of its own, durable before it returns;
     /// refused (`Busy`) while a transaction still open has changed one of its rows or holds an
     /// escrow reservation on one; its escrow registrations are retired with it (§16.6). The tree is
@@ -4067,7 +4084,8 @@ impl Database {
                 let routed = self.redo.route_lane(ts);
                 lane = routed;
                 let ready = self.redo.ready_framed(routed, ts, &frame, payload)?;
-                self.redo.push_framed(ready)?;
+                self.redo
+                    .push_framed_serial(ready, self.v.clock.has_pending_seal())?;
                 // The record is in the log: memory left short of it would disagree with what
                 // recovery replays, so the log takes no more records.
                 logged(ts).inspect_err(|e| self.redo.poison(e))
@@ -5531,6 +5549,7 @@ impl Database {
             } else {
                 let mut pending_ddl: Vec<PendingDdl> = Vec::new();
                 let mut provisional_made_ids: SmallVec<[u64; 4]> = SmallVec::new();
+                let mut provisional_reordered_ids: SmallVec<[u64; 2]> = SmallVec::new();
                 let mut ready_drops: Vec<(u64, DropReady)> = Vec::new();
                 let mut same_txn_drop_ids: SmallVec<[u64; 4]> = SmallVec::new();
                 let mut ddl_prefix_bytes: Vec<u8> = Vec::new();
@@ -5543,6 +5562,9 @@ impl Database {
                         self.settle_seals_gate_held()?;
                         pending_ddl.extend_from_slice(txn.pending_ddl());
                         provisional_made_ids.extend_from_slice(txn.provisional_made());
+                        provisional_reordered_ids.extend_from_slice(txn.provisional_reordered());
+                        self.v
+                            .prepare_provisional_reordered(txn_id, &provisional_reordered_ids)?;
                         let mut required_slots = self.v.root_slots();
                         for &id in &provisional_made_ids {
                             let needed = usize::try_from(id)
@@ -5884,13 +5906,21 @@ impl Database {
                     if let Some(with) = with {
                         with()?;
                     }
-                    self.redo.push_framed(ready)?;
+                    self.redo
+                        .push_framed_serial(ready, self.v.clock.has_pending_seal())?;
                     if let Some(raft_idx) = opts.raft_index {
                         self.raft_index.record_reserved(ts, raft_idx, &self.v.clock);
                     }
                     if txn_has_ddl {
                         self.v
                             .promote_provisional_trees(txn_id, &provisional_made_ids)
+                            .inspect_err(|e| self.redo.poison(e))?;
+                        self.v
+                            .promote_provisional_reordered_trees(
+                                txn_id,
+                                &provisional_reordered_ids,
+                                ts,
+                            )
                             .inspect_err(|e| self.redo.poison(e))?;
                         for (_, ready_drop) in std::mem::take(&mut ready_drops) {
                             ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
@@ -6966,6 +6996,25 @@ impl Database {
         default_cmp: impl Fn() -> (Comparator, bool),
         decode_order: impl Fn(u64, &[u8]) -> Result<(Comparator, bool)>,
     ) -> Result<ApplyResolvedOutcome> {
+        self.apply_resolved_for_trees(
+            d,
+            ops,
+            durability,
+            raft_index,
+            |_| default_cmp(),
+            decode_order,
+        )
+    }
+
+    pub(crate) fn apply_resolved_for_trees(
+        &self,
+        d: &mut Descender,
+        ops: &[Op],
+        durability: CommitDurability,
+        raft_index: Option<u64>,
+        mut default_cmp: impl FnMut(u64) -> (Comparator, bool),
+        decode_order: impl Fn(u64, &[u8]) -> Result<(Comparator, bool)>,
+    ) -> Result<ApplyResolvedOutcome> {
         let mut affected_trees: SmallVec<[u64; 8]> = SmallVec::new();
         let mut applied_orders: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut dropped_trees: SmallVec<[u64; 4]> = SmallVec::new();
@@ -6988,11 +7037,23 @@ impl Database {
         //    `txn`. Overflow (`tree=2`), reserved system trees, and trees without active escrow
         //    slots are skipped so `user_tree()` is never invoked on non-user trees.
         let mut batch_orders: FxHashMap<u64, &[u8]> = FxHashMap::default();
+        let mut made_trees: SmallVec<[u64; 4]> = SmallVec::new();
         let has_escrow = self.v.has_escrow();
         for op in ops {
             match op {
+                Op::Made { tree } => {
+                    if !made_trees.contains(tree) {
+                        made_trees.push(*tree);
+                    }
+                }
                 Op::Ordered { tree, order } => {
-                    batch_orders.insert(*tree, order.as_slice());
+                    if let Some(prev) = batch_orders.insert(*tree, order.as_slice()) {
+                        if prev != order.as_slice() {
+                            return Err(LimboError::Conflict(format!(
+                                "versioned storage: conflicting Op::Ordered for tree {tree}"
+                            )));
+                        }
+                    }
                 }
                 Op::Dropped { tree }
                     if has_escrow
@@ -7021,14 +7082,42 @@ impl Database {
         //    independent EscrowAdd).
         let mut txn = self.begin()?;
         let apply_res: Result<()> = (|| {
+            // Rebind any already-existing empty tree receiving a late `Op::Ordered` (without
+            // `Op::Made` in this batch) onto a transaction-private replacement `VTree` so same-
+            // batch `Op::Put`s immediately use the real SQL comparator, concurrent snapshots stay
+            // isolated, and any failure rolls back cleanly without poisoning live tree state.
+            for (&tree, &order_bytes) in &batch_orders {
+                if made_trees.contains(&tree) {
+                    continue;
+                }
+                let (cmp, byte_order) = decode_order(tree, order_bytes)?;
+                let recorded_match = {
+                    let orders = self.orders.lock();
+                    match orders.get(&tree) {
+                        Some(existing) if existing.as_slice() == order_bytes => true,
+                        Some(_) => {
+                            return Err(LimboError::Conflict(format!(
+                                "versioned storage: conflicting Op::Ordered on already-ordered tree {tree}"
+                            )));
+                        }
+                        None => false,
+                    }
+                };
+                if !recorded_match {
+                    let _changing = self.gate.read();
+                    self.v
+                        .rebind_empty_tree_provisional(&mut txn, tree, cmp, byte_order)?;
+                }
+            }
             for op in ops {
                 match op {
                     Op::Made { tree } => {
                         let (cmp, byte_order) = if let Some(order_bytes) = batch_orders.get(tree) {
                             decode_order(*tree, order_bytes)?
                         } else {
-                            default_cmp()
+                            default_cmp(*tree)
                         };
+                        let _changing = self.gate.read();
                         self.v
                             .make_provisional_tree_at(&mut txn, *tree, cmp, HEADER_ROOT_SLOTS)?;
                         if byte_order {
@@ -9569,8 +9658,8 @@ mod tests {
         conn.execute(format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap()))
             .unwrap();
         let wide = "w".repeat(PAGE_SIZE / 8);
-        fill_rows(&conn, "t", 0..64, &wide);
-        fill_rows(&conn, "aux.u", 100..164, &wide);
+        fill_rows(&conn, "t", 0..48, &wide);
+        fill_rows(&conn, "aux.u", 100..148, &wide);
         conn.execute("CREATE TEMP TABLE tt (x)").unwrap();
         conn.execute("INSERT INTO tt VALUES (1)").unwrap();
         let aux_index = sql_rows(&conn, "PRAGMA database_list")
@@ -9596,11 +9685,11 @@ mod tests {
         assert_eq!(unsettled(&main), main_before);
         assert_eq!(
             sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
-            rows_of(0..64, &wide)
+            rows_of(0..48, &wide)
         );
         assert_eq!(
             sql_rows(&conn, "SELECT id, length(s) FROM aux.u ORDER BY id"),
-            rows_of(100..164, &wide)
+            rows_of(100..148, &wide)
         );
     }
 

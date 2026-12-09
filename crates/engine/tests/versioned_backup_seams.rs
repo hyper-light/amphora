@@ -3227,3 +3227,111 @@ fn s1c_perf_fix_wall_rollover_never_stamps_stale_commit_sec_or_leaks_pitr() {
         "must complete 3 real wall-second rollover PITR verification rounds"
     );
 }
+
+/// Regression test for `REV-S4A-R3-V2` `R3-B1b`: while an active `RedoFloorPin` holds `floor_ts`,
+/// 2+ consecutive checkpoint turn rotations under concurrent multi-thread SQLite writes MUST retain
+/// all redo history past `after_ts` and NEVER cause `read_committed_redo_records` to return
+/// `Err(LimboError::InvalidArgument(_))`.
+#[test]
+fn s1c_redo_floor_pin_survives_multi_checkpoint_rotations_under_concurrent_writers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("r3_b1b_pin_rotations.db");
+    let io: Arc<dyn IO> = Arc::new(PlatformIO::new().unwrap());
+    let db = Database::open(
+        Arc::clone(&io),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).with_versioned_storage(),
+    )
+    .unwrap();
+    let setup = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    exec_sql_retry(&setup, "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)");
+    let storage = setup.versioned_storage().unwrap();
+    let mut base_buf = Vec::new();
+    let base = storage.export_consistent_base(&mut base_buf).unwrap();
+    let _pin = storage
+        .pin_redo_floor_on_gen(base.gen_id, base.snap_ts.saturating_add(1))
+        .expect("pin on active generation");
+    let after_ts = base.snap_ts;
+
+    let barrier = Arc::new(Barrier::new(9));
+    let mut handles = Vec::new();
+    for tid in 0..8u64 {
+        let db_ref = Arc::clone(&db);
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let c = db_ref
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
+            let pad = "p".repeat(120);
+            b.wait();
+            for j in 0..50u64 {
+                let id = tid * 1000 + j + 1;
+                exec_sql_retry(&c, &format!("INSERT INTO t VALUES ({id}, '{pad}')"));
+            }
+        }));
+    }
+    barrier.wait();
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    // Force an extra explicit checkpoint rotation on top of any background auto-checkpoints.
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    let durable = storage.durable_published();
+    let recs = storage
+        .read_committed_redo_records(after_ts, Some(durable))
+        .expect(
+            "read_committed_redo_records must never return spurious InvalidArgument under an active RedoFloorPin across 2+ checkpoint rotations",
+        );
+    assert_eq!(
+        recs.len(),
+        400,
+        "expected all 400 committed insert records after_ts={after_ts}, got {}",
+        recs.len()
+    );
+
+    // Part 2: advance pin past turn 0's max_ts, force another checkpoint rotation so turn 0 is
+    // legally truncated, and verify `read_committed_redo_records(turn0_max, Some(durable))` still
+    // succeeds across a cross-turn checkpoint-split `Op::EpochSeal` without lowering into truncated
+    // turn 0.
+    let segs_before_adv = storage.inspect_redo_segments().unwrap();
+    let turn0_max = segs_before_adv
+        .iter()
+        .filter(|s| s.turn == 0)
+        .filter_map(|s| s.max_ts)
+        .max()
+        .expect("turn 0 must be populated before advance");
+    let turn0_count: usize = segs_before_adv
+        .iter()
+        .filter(|s| s.turn == 0)
+        .map(|s| s.record_count)
+        .sum();
+    let mut pin = _pin;
+    pin.advance(turn0_max.saturating_add(1));
+    exec_sql_retry(
+        &setup,
+        &format!("INSERT INTO t VALUES (99999, '{}')", "q".repeat(120)),
+    );
+    storage
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    let durable2 = storage.durable_published();
+    let recs_after_turn0 = storage
+        .read_committed_redo_records(turn0_max, Some(durable2))
+        .expect(
+            "advancing RedoFloorPin past turn 0 must still allow reading turn 1 cleanly across split EpochSeal",
+        );
+    assert_eq!(
+        recs_after_turn0.len(),
+        401usize.saturating_sub(turn0_count).saturating_add(1),
+        "expected exact remaining post-turn0 records plus final insert"
+    );
+}

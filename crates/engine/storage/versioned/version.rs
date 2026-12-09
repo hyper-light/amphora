@@ -2934,6 +2934,7 @@ struct TxnDdlState {
     header_deltas: SmallVec<[(HeaderDelta, Ts); 2]>,
     pending_ddl: Vec<PendingDdl>,
     provisional_made: Vec<u64>,
+    provisional_reordered: SmallVec<[u64; 2]>,
     provisional_owner: Option<Weak<ProvisionalTrees>>,
 }
 
@@ -2950,6 +2951,11 @@ pub enum PendingDdl {
 pub(super) struct ProvisionalTrees {
     trees: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
     has_any: AtomicBool,
+    /// Transaction-private replacement [`VTree`]s for existing empty trees receiving a late
+    /// `Op::Ordered` (`apply_resolved`), kept invisible to concurrent snapshots until atomic
+    /// commit and discarded cleanly on abort.
+    reordered: RwLock<FxHashMap<u64, (u64, Arc<VTree>)>>,
+    has_reordered: AtomicBool,
     /// Provisional trees discarded from `Txn::drop` (without `&Pool`), drained to reclaim their
     /// pool pages on the next DDL, collect, or checkpoint pass.
     orphaned: Mutex<Vec<Arc<VTree>>>,
@@ -2961,6 +2967,8 @@ impl ProvisionalTrees {
         Self {
             trees: RwLock::new(FxHashMap::default()),
             has_any: AtomicBool::new(false),
+            reordered: RwLock::new(FxHashMap::default()),
+            has_reordered: AtomicBool::new(false),
             orphaned: Mutex::new(Vec::new()),
             has_orphaned: AtomicBool::new(false),
         }
@@ -2986,8 +2994,37 @@ impl ProvisionalTrees {
         removed
     }
 
+    fn take_reordered(&self, owner_txn_id: u64, ids: &[u64]) -> Vec<Arc<VTree>> {
+        if ids.is_empty() || !self.has_reordered.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut map = self.reordered.write();
+        for &id in ids {
+            if map
+                .get(&id)
+                .is_some_and(|(owner, _)| *owner == owner_txn_id)
+            {
+                if let Some((_, vt)) = map.remove(&id) {
+                    removed.push(vt);
+                }
+            }
+        }
+        self.has_reordered.store(!map.is_empty(), Ordering::Release);
+        removed
+    }
+
     fn discard(&self, owner_txn_id: u64, ids: &[u64]) {
         let removed = self.take(owner_txn_id, ids);
+        if !removed.is_empty() {
+            let mut orphaned = self.orphaned.lock();
+            orphaned.extend(removed);
+            self.has_orphaned.store(true, Ordering::Release);
+        }
+    }
+
+    fn discard_reordered(&self, owner_txn_id: u64, ids: &[u64]) {
+        let removed = self.take_reordered(owner_txn_id, ids);
         if !removed.is_empty() {
             let mut orphaned = self.orphaned.lock();
             orphaned.extend(removed);
@@ -3230,13 +3267,15 @@ fn sorted_writes_hit_span(
 /// Sorts `(tree, key)` entries in place by `tree` and then each tree's own key order (skipping
 /// already-sorted runs in O(N)), falling back to lexicographical byte order if a tree was
 /// dropped.
-fn sort_tree_key_pairs(v: &Versioned, pairs: &mut [(u64, ReadKey)]) {
+fn sort_tree_key_pairs(v: &Versioned, owner_txn_id: Option<u64>, pairs: &mut [(u64, ReadKey)]) {
     if pairs.len() <= 1 {
         return;
     }
     if !pairs.is_sorted_by_key(|(t, _)| *t) {
         pairs.sort_unstable_by_key(|(t, _)| *t);
     }
+    let has_reordered =
+        owner_txn_id.is_some() && v.provisional.has_reordered.load(Ordering::Acquire);
     let mut start = 0usize;
     while let Some(&(tree, _)) = pairs.get(start) {
         let mut end = start.saturating_add(1);
@@ -3245,23 +3284,39 @@ fn sort_tree_key_pairs(v: &Versioned, pairs: &mut [(u64, ReadKey)]) {
         }
         if end.saturating_sub(start) > 1 {
             if let Some(run) = pairs.get_mut(start..end) {
-                let sorted_in_tree = v.with_tree_slot_unpinned(tree, |t| {
-                    if t.tree.is_byte_order() {
+                let sort_with_vtree = |vt: &VTree, run: &mut [(u64, ReadKey)]| {
+                    if vt.tree.is_byte_order() {
                         if !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice()) {
                             run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
                         }
                     } else {
-                        let cmp = t.tree.compare();
+                        let cmp = vt.tree.compare();
                         if !run.is_sorted_by(|a, b| cmp(&a.1, &b.1) != Order::Greater) {
                             run.sort_unstable_by(|a, b| cmp(&a.1, &b.1));
                         }
                     }
-                    Ok(())
-                });
-                if sorted_in_tree.is_none()
-                    && !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice())
-                {
-                    run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                };
+                let provisional_reordered = if has_reordered {
+                    owner_txn_id.and_then(|owner| v.provisional_reordered_arc(tree, owner))
+                } else {
+                    None
+                };
+                if let Some(vt) = provisional_reordered {
+                    sort_with_vtree(&vt, run);
+                } else {
+                    let sorted_in_tree = v.with_tree_slot_unpinned(tree, |t| {
+                        sort_with_vtree(t, run);
+                        Ok(())
+                    });
+                    if sorted_in_tree.is_none() {
+                        if let Some(vt) =
+                            owner_txn_id.and_then(|owner| v.provisional_tree_arc(tree, owner))
+                        {
+                            sort_with_vtree(&vt, run);
+                        } else if !run.is_sorted_by(|a, b| a.1.as_slice() <= b.1.as_slice()) {
+                            run.sort_unstable_by(|a, b| a.1.as_slice().cmp(b.1.as_slice()));
+                        }
+                    }
                 }
             }
         }
@@ -3493,9 +3548,9 @@ impl Reads {
     }
 
     /// Prepares `points` in `(tree, tree_order)` order once off-lock prior to validation.
-    fn prepare_sorted(&mut self, v: &Versioned) {
+    fn prepare_sorted(&mut self, v: &Versioned, owner_txn_id: Option<u64>) {
         if !self.points_sorted {
-            sort_tree_key_pairs(v, &mut self.points);
+            sort_tree_key_pairs(v, owner_txn_id, &mut self.points);
             self.points_sorted = true;
         }
     }
@@ -4339,10 +4394,9 @@ impl Txn {
     pub(super) fn has_uncommitted_mutations(&self) -> bool {
         self.wrote()
             || !self.escrow.is_empty()
-            || self
-                .cold_ddl
-                .as_deref()
-                .is_some_and(|d| !d.provisional_made.is_empty())
+            || self.cold_ddl.as_deref().is_some_and(|d| {
+                !d.provisional_made.is_empty() || !d.provisional_reordered.is_empty()
+            })
     }
 
     #[inline]
@@ -4786,6 +4840,16 @@ impl Txn {
             .map_or(&[], |d| d.provisional_made.as_slice())
     }
 
+    /// Existing empty tree IDs temporarily rebound to a transaction-private replacement [`VTree`]
+    /// for a late `Op::Ordered` until atomic commit.
+    #[inline]
+    #[must_use]
+    pub fn provisional_reordered(&self) -> &[u64] {
+        self.cold_ddl
+            .as_deref()
+            .map_or(&[], |d| d.provisional_reordered.as_slice())
+    }
+
     /// Records this transaction as an active writer once on its L1-exclusive `WorkerSlot` so
     /// blocking checkpoints and `DurableFlusher` observe active writers with zero RMWs.
     #[inline]
@@ -4997,6 +5061,7 @@ impl Txn {
             header_deltas_len: self.header_deltas().len(),
             pending_ddl_len: self.pending_ddl().len(),
             provisional_made_len: self.provisional_made().len(),
+            provisional_reordered_len: self.provisional_reordered().len(),
         }
     }
 
@@ -5425,6 +5490,7 @@ impl Txn {
                 d.header_deltas.is_empty()
                     && d.pending_ddl.is_empty()
                     && d.provisional_made.is_empty()
+                    && d.provisional_reordered.is_empty()
             })
     }
 
@@ -5961,12 +6027,16 @@ impl Txn {
 impl Drop for Txn {
     fn drop(&mut self) {
         if let Some(mut ddl) = self.cold_ddl.take() {
-            if !ddl.provisional_made.is_empty() {
-                if let Some(owner) = ddl.provisional_owner.as_ref().and_then(Weak::upgrade) {
+            if let Some(owner) = ddl.provisional_owner.as_ref().and_then(Weak::upgrade) {
+                if !ddl.provisional_made.is_empty() {
                     owner.discard(self.id, &ddl.provisional_made);
                 }
-                ddl.provisional_made.clear();
+                if !ddl.provisional_reordered.is_empty() {
+                    owner.discard_reordered(self.id, &ddl.provisional_reordered);
+                }
             }
+            ddl.provisional_made.clear();
+            ddl.provisional_reordered.clear();
         }
         self.discard_staged_fresh_from(0);
         if let Err(error) = self.release_escrow_from(0) {
@@ -6087,6 +6157,7 @@ pub struct Savepoint {
     header_deltas_len: usize,
     pending_ddl_len: usize,
     provisional_made_len: usize,
+    provisional_reordered_len: usize,
 }
 
 pub(super) fn no_tree(id: u64) -> LimboError {
@@ -13204,6 +13275,11 @@ impl Versioned {
         owner_txn_id: u64,
         f: impl FnOnce(&VTree) -> Result<R>,
     ) -> Result<R> {
+        if self.provisional.has_reordered.load(Ordering::Acquire) {
+            if let Some(vt) = self.provisional_reordered_arc(id, owner_txn_id) {
+                return f(&vt);
+            }
+        }
         let guard = self.clock.op_workers.enter_reclaim_epoch()?;
         let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
         if let Some(entry) = self.trees.get(slot_id, &guard).filter(|e| e.seen_at(None)) {
@@ -13216,6 +13292,14 @@ impl Versioned {
             return f(&vt);
         }
         Err(no_tree(id))
+    }
+
+    #[inline]
+    fn provisional_reordered_arc(&self, id: u64, owner_txn_id: u64) -> Option<Arc<VTree>> {
+        let map = self.provisional.reordered.read();
+        map.get(&id)
+            .filter(|(owner, _)| *owner == owner_txn_id)
+            .map(|(_, vt)| Arc::clone(vt))
     }
 
     #[inline]
@@ -13367,8 +13451,18 @@ impl Versioned {
         if target_usize >= max_slots {
             return Err(LimboError::TooBig);
         }
+        let slot_id = target.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
         self.drain_orphaned_provisional_trees();
         let _ddl = self.tree_ddl.lock();
+        if self
+            .trees
+            .state(slot_id)
+            .is_some_and(|st| st != super::epoch_slots::TreeSlotState::Empty)
+        {
+            return Err(LimboError::Conflict(format!(
+                "tree slot {slot_id} is already occupied"
+            )));
+        }
         let mut map = self.provisional.trees.write();
         if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(target) {
             let vt = Arc::new(VTree::new(target, Tree::create(&self.pool, cmp)?));
@@ -13384,6 +13478,153 @@ impl Versioned {
         } else {
             Err(LimboError::SchemaConflict)
         }
+    }
+
+    /// Creates a transaction-private replacement [`VTree`] with comparator `cmp` and `byte_order`
+    /// for existing empty live tree `target`, kept completely invisible to concurrent snapshots
+    /// until atomic commit (`promote_provisional_reordered_trees`) and reclaimed cleanly on abort.
+    pub(crate) fn rebind_empty_tree_provisional(
+        &self,
+        txn: &mut Txn,
+        target: u64,
+        cmp: super::blink::Comparator,
+        byte_order: bool,
+    ) -> Result<()> {
+        let slot_id = target.checked_add(1).ok_or_else(|| no_tree(target))?;
+        self.drain_orphaned_provisional_trees();
+        let _ddl = self.tree_ddl.lock();
+        let entry = self
+            .trees
+            .get_live_unpinned(slot_id)
+            .filter(|e| e.seen_at(None))
+            .ok_or_else(|| no_tree(target))?;
+        entry
+            .with_ref(|old| old.verify_empty_for_fresh_publish(&self.pool, true))
+            .ok_or_else(|| no_tree(target))??;
+        let mut map = self.provisional.reordered.write();
+        if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(target) {
+            let new_tree = Tree::create(&self.pool, cmp)?;
+            if byte_order {
+                new_tree.mark_byte_order();
+            }
+            let vt = Arc::new(VTree::new(target, new_tree));
+            slot.insert((txn.id, vt));
+            self.provisional
+                .has_reordered
+                .store(true, Ordering::Release);
+            let ddl = txn.cold_ddl_mut();
+            ddl.provisional_reordered.push(target);
+            ddl.provisional_owner = Some(Arc::downgrade(&self.provisional));
+            txn.mutation_seq = txn.mutation_seq.wrapping_add(1);
+            txn.mark_writing();
+            Ok(())
+        } else {
+            Err(LimboError::SchemaConflict)
+        }
+    }
+
+    /// Reclaims uncommitted provisional reordered replacement trees owned by `owner_txn_id`.
+    pub(crate) fn discard_provisional_reordered(&self, owner_txn_id: u64, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let removed = {
+            let _ddl = self.tree_ddl.lock();
+            self.provisional.take_reordered(owner_txn_id, ids)
+        };
+        self.reclaim_provisional_vtrees(removed);
+    }
+
+    /// Pre-validates and reserves replacement-list capacity before redo logging so
+    /// [`Versioned::promote_provisional_reordered_trees`] cannot fail after the redo append.
+    pub(crate) fn prepare_provisional_reordered(
+        &self,
+        owner_txn_id: u64,
+        ids: &[u64],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _ddl = self.tree_ddl.lock();
+        {
+            let mut repls = self.pending_replacements.lock();
+            repls
+                .try_reserve(ids.len())
+                .map_err(|_| LimboError::OutOfMemory)?;
+        }
+        let map = self.provisional.reordered.read();
+        for &id in ids {
+            let Some((owner, _)) = map.get(&id) else {
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: missing provisional reordered tree {id} at commit"
+                )));
+            };
+            if *owner != owner_txn_id {
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: provisional reordered tree {id} owned by another transaction"
+                )));
+            }
+            let slot_id = id.checked_add(1).ok_or_else(|| no_tree(id))?;
+            let entry = self
+                .trees
+                .get_live_unpinned(slot_id)
+                .filter(|e| e.seen_at(None))
+                .ok_or_else(|| no_tree(id))?;
+            entry.reserve_replaced()?;
+            entry
+                .with_ref(|old| old.verify_empty_for_fresh_publish(&self.pool, true))
+                .ok_or_else(|| no_tree(id))??;
+        }
+        Ok(())
+    }
+
+    /// Atomically installs uncommitted provisional reordered [`VTree`]s into their live
+    /// [`TreeTable`] slots at commit timestamp `ts` under `Clock::publish`, preserving the prior
+    /// empty [`VTree`]s for snapshots with `start < ts`.
+    pub(crate) fn promote_provisional_reordered_trees(
+        &self,
+        owner_txn_id: u64,
+        ids: &[u64],
+        ts: Ts,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _ddl = self.tree_ddl.lock();
+        let mut map = self.provisional.reordered.write();
+        let mut repls = self.pending_replacements.lock();
+        for &id in ids {
+            let Some((owner, vt)) = map.remove(&id) else {
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: missing provisional reordered tree {id} at commit"
+                )));
+            };
+            if owner != owner_txn_id {
+                map.insert(id, (owner, vt));
+                return Err(LimboError::InternalError(format!(
+                    "versioned storage: provisional reordered tree {id} owned by another transaction"
+                )));
+            }
+            let slot_id = id.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+            let Some(entry) = self
+                .trees
+                .get_live_unpinned(slot_id)
+                .filter(|e| e.seen_at(None))
+            else {
+                return Err(no_tree(id));
+            };
+            if entry.install_replaced(vt, ts).is_some() {
+                repls.push((slot_id, ts));
+            }
+        }
+        self.pending_replace_count
+            .store(repls.len(), Ordering::Release);
+        drop(repls);
+        self.provisional
+            .has_reordered
+            .store(!map.is_empty(), Ordering::Release);
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     /// Marks provisional tree `id` owned by `owner_txn_id` as strictly byte-ordered.
@@ -15723,7 +15964,7 @@ impl Versioned {
                 ));
             };
             if matches!(eff_validation, Validation::Precision | Validation::Ssi) {
-                reads.prepare_sorted(self);
+                reads.prepare_sorted(self, Some(txn.id));
             }
             let needs_sorted_writes = has_changes
                 && (self.keeps_reads(txn)
@@ -16071,7 +16312,7 @@ impl Versioned {
                                         slice,
                                         Some(meta),
                                     )?;
-                                    redo.push_framed(ready)?;
+                                    redo.push_framed_serial(ready, self.clock.has_pending_seal())?;
                                     if let (Some(idx), Some(hist)) = (raft_index, raft_history) {
                                         hist.record_reserved(ts, idx, &self.clock);
                                     }
@@ -16629,7 +16870,7 @@ impl Versioned {
                 }
             }
         }
-        sort_tree_key_pairs(self, &mut w);
+        sort_tree_key_pairs(self, Some(txn.id), &mut w);
         w.dedup_by(|a, b| a.0 == b.0 && a.1.as_slice() == b.1.as_slice());
         // A row with many reservations leaves the buffer longer than its rows: the kept commit is
         // charged for the rows it keeps ([`KeptWrites::heap_bytes`]), so it holds no more.
@@ -17530,6 +17771,9 @@ impl Versioned {
             if inline_loc.is_some() {
                 iw_rem = iw_rem.saturating_sub(1);
             }
+            if txn.provisional_reordered().contains(tree) {
+                continue;
+            }
             // Unpinned slot lookup keeps abort immune to `op_workers` exhaustion; a tree already
             // dropped and reclaimed has no heads left to restore.
             if let Some(Err(e)) = self.with_tree_slot_unpinned(*tree, |t| match inline_loc {
@@ -17554,6 +17798,9 @@ impl Versioned {
         if left {
             for loc in &txn.inline_writes {
                 if let Some((tree, key)) = txn.changed.get(loc.changed_idx) {
+                    if txn.provisional_reordered().contains(tree) {
+                        continue;
+                    }
                     if let Some(entry) = tree
                         .checked_add(1)
                         .and_then(|slot_id| self.trees.get_initialized_unpinned(slot_id))
@@ -17578,6 +17825,10 @@ impl Versioned {
             if !ddl.provisional_made.is_empty() {
                 let discarded = std::mem::take(&mut ddl.provisional_made);
                 self.discard_provisional_trees(txn.id, &discarded);
+            }
+            if !ddl.provisional_reordered.is_empty() {
+                let discarded = std::mem::take(&mut ddl.provisional_reordered);
+                self.discard_provisional_reordered(txn.id, &discarded);
             }
         }
         let mut scratch = None;
@@ -17620,6 +17871,7 @@ impl Versioned {
             || sp.header_deltas_len > txn.header_deltas().len()
             || sp.pending_ddl_len > txn.pending_ddl().len()
             || sp.provisional_made_len > txn.provisional_made().len()
+            || sp.provisional_reordered_len > txn.provisional_reordered().len()
             || rowid_mark_invalid
         {
             return Err(LimboError::InternalError(
@@ -17843,30 +18095,44 @@ impl Versioned {
         }
         txn.fww_subsumed_end = txn.fww_subsumed_end.min(sp.changed);
         self.rollback_rowid_trees_to(&mut txn.rowid_trees, sp.rowid_trees_len, &sp.rowid_marks)?;
-        let discarded_provisional: Option<Vec<u64>> = if let Some(ddl) = txn.cold_ddl.as_deref_mut()
-        {
-            ddl.pending_ddl.truncate(sp.pending_ddl_len);
-            let discarded = if sp.provisional_made_len < ddl.provisional_made.len() {
-                Some(
-                    ddl.provisional_made
-                        .drain(sp.provisional_made_len..)
-                        .collect(),
-                )
+        let (discarded_provisional, discarded_reordered): (Option<Vec<u64>>, Option<Vec<u64>>) =
+            if let Some(ddl) = txn.cold_ddl.as_deref_mut() {
+                ddl.pending_ddl.truncate(sp.pending_ddl_len);
+                let discarded = if sp.provisional_made_len < ddl.provisional_made.len() {
+                    Some(
+                        ddl.provisional_made
+                            .drain(sp.provisional_made_len..)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let discarded_reordered =
+                    if sp.provisional_reordered_len < ddl.provisional_reordered.len() {
+                        Some(
+                            ddl.provisional_reordered
+                                .drain(sp.provisional_reordered_len..)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                if ddl.header_deltas.is_empty()
+                    && ddl.pending_ddl.is_empty()
+                    && ddl.provisional_made.is_empty()
+                    && ddl.provisional_reordered.is_empty()
+                {
+                    txn.cold_ddl = None;
+                }
+                (discarded, discarded_reordered)
             } else {
-                None
+                (None, None)
             };
-            if ddl.header_deltas.is_empty()
-                && ddl.pending_ddl.is_empty()
-                && ddl.provisional_made.is_empty()
-            {
-                txn.cold_ddl = None;
-            }
-            discarded
-        } else {
-            None
-        };
         if let Some(discarded) = discarded_provisional {
             self.discard_provisional_trees(txn.id, &discarded);
+        }
+        if let Some(discarded) = discarded_reordered {
+            self.discard_provisional_reordered(txn.id, &discarded);
         }
 
         let after_keys = txn.charged.checked_sub(removed_keys).ok_or_else(|| {
@@ -17931,7 +18197,10 @@ impl Versioned {
             .unwrap_or(1)
             .max(1);
         let _steam_guard = self.clock.snap_workers.enter_steam_window();
-        self.drain_orphaned_provisional_trees();
+        {
+            let _changing = gate.map(ShardedGate::read);
+            self.drain_orphaned_provisional_trees();
+        }
         let (open, visible) = self.clock.open_starts();
         let lwm = open.first().map_or(visible, |&oldest| oldest.min(visible));
         self.clock.advance_gc_floor(lwm);
