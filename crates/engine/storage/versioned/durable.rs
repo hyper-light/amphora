@@ -276,12 +276,14 @@ struct Journal {
 pub(super) struct DurableCheckpointState {
     pub(super) checkpoint_ts: u64,
     pub(super) cut_pending: bool,
+    pub(super) commit_sec: Option<u64>,
+    pub(super) raft_index: Option<u64>,
 }
 
-/// Returns the durable checkpoint timestamp and `cut_pending` status recorded in `File::Data` /
-/// `File::Journal*` on `disk`. Used by [`super::redo::read_committed_records`] so raw-disk seal
-/// validation starts from the true durable checkpoint floor and never leaks stale post-cut redo
-/// records after an interrupted exact-cut recovery (`safe-to-rerun`).
+/// Returns the durable checkpoint timestamp, `cut_pending` status, and committed `commit_sec` /
+/// `raft_index` metadata recorded in `File::Data` / `File::Journal*` on `disk`. Used by
+/// [`super::redo::read_committed_records`] and cold base export (`S4a`) so raw-disk seal
+/// validation and checkpoint metadata lookups stay strictly off read/write hot paths.
 pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpointState> {
     let mut first = vec![0u8; PAGE_SIZE];
     let n = disk.read_at(File::Data, 0, &mut first)?;
@@ -308,6 +310,8 @@ pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpo
         return Ok(DurableCheckpointState {
             checkpoint_ts: 0,
             cut_pending: false,
+            commit_sec: None,
+            raft_index: None,
         });
     };
     let finished = header
@@ -321,6 +325,8 @@ pub(super) fn durable_checkpoint_state(disk: &dyn Disk) -> Result<DurableCheckpo
     Ok(DurableCheckpointState {
         checkpoint_ts: journal.stamp.ts,
         cut_pending,
+        commit_sec: journal.list_meta.commit_sec,
+        raft_index: journal.list_meta.raft_index,
     })
 }
 
@@ -7183,9 +7189,11 @@ impl Database {
         })
     }
 
-    /// Exports a 100% tear-free logical MVCC backup base (`amphora.snapshot.v2\0`) at a wait-free
-    /// pinned `snap_ts` with ZERO `publish_gate.write()` acquisitions, returning exact redo
-    /// boundary metadata (`snap_ts`, `snap_raft_index`, `gen_id`, `header`, `summary`;
+    /// Exports a 100% tear-free logical MVCC backup base (`amphora.snapshot.v2\0`) at a
+    /// settled durable `snap_ts` pinned directly on `&self.durable_visible` (strictly clamped by
+    /// `seal_fence()` so `snap_ts` can never land inside an unsealed parallel epoch, with ZERO
+    /// `publish_gate.write()` acquisitions when durable), returning exact redo boundary metadata
+    /// (`snap_ts`, `snap_raft_index`, `gen_id`, `header`, `summary`;
     /// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.5).
     pub fn export_consistent_base<W: std::io::Write>(
         &self,
@@ -7197,7 +7205,24 @@ impl Database {
                 self.0.close_snapshot_slot(self.1);
             }
         }
-        let (slot, snap) = self.v.clock.pin_sealed_read_snapshot_at(0, None)?;
+        // Flush any already-settled serial commits not yet synced to disk (e.g., `Deferred`
+        // `apply_resolved_with_raft_index`) without touching `publish_gate.write()`, then pin
+        // strictly on `&self.durable_visible`.
+        let published = self.v.clock.published();
+        if published > self.v.clock.durable_published() && !self.v.clock.has_unsettled_seal() {
+            let _ = self.flush_durable_through(published)?;
+        }
+        let max_attempts = self.v.clock.snap_workers().capacity().max(2);
+        let (slot, snap) = 'pin: {
+            for _ in 0..max_attempts {
+                if let Some(pinned) = self.v.clock.pin_durable_read_snapshot_slot(None)? {
+                    break 'pin pinned;
+                }
+                let want = self.v.clock.published();
+                let _ = self.flush_durable_through(want)?;
+            }
+            return Err(LimboError::BusySnapshot);
+        };
         let _guard = ReadSlotGuard(&self.v.clock, slot);
         let header = self.header_at(snap.start);
         let snap_raft_index = self.raft_index_at(snap.start);
