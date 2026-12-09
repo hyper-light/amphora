@@ -10,9 +10,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::num::NonZero;
 use std::rc::{Rc, Weak as RcWeak};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use amphora_engine::dialect::postgres::{from_engine, to_engine};
 use amphora_engine::storage::versioned::memory::Source;
@@ -51,7 +53,82 @@ use super::portal::{
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
+use crate::database::replicated::ReplicaWaiter;
 use crate::memory::{Budget, Charge, Lease, Use};
+use crate::replication::{
+    AppliedReadPoint, Prepared as ReplicatedPrepared, PublishedReadPoint, ReplicaHandle,
+};
+use hyper_durable::Point;
+
+/// Shared Raft replica context attached to a replicated PostgreSQL 19 [`Database`] / [`Executor`].
+#[derive(Clone)]
+pub(crate) struct PgReplica {
+    handle: ReplicaHandle,
+    catalog_epoch: Arc<AtomicU64>,
+    published: Arc<PublishedReadPoint>,
+    deadline: Duration,
+}
+
+/// Active speculative Raft write capture pinned on a PG [`Executor`] session.
+struct ReplicatedSpec {
+    base: Point,
+    orig_schema_cookie: u32,
+    initial_pg_next_oid: u32,
+}
+
+/// Owned Extended Query message held across a single non-blocking Raft `ReadIndex` round-trip.
+enum OwnedExtendedMessage {
+    Parse {
+        statement: String,
+        sql: String,
+        types: Vec<u32>,
+    },
+    Bind {
+        portal: String,
+        statement: String,
+        raw_values: Vec<u8>,
+    },
+    Describe(OwnedObject),
+    Execute {
+        portal: String,
+        max_rows: i32,
+    },
+    Close(OwnedObject),
+}
+
+fn refusal_to_pg_error(refusal: amphora_api::Refusal) -> PgError {
+    use amphora_api::Refusal;
+    match refusal {
+        Refusal::Serialization { why, .. } => PgError::error(SqlState::new("40001"), why),
+        Refusal::Conflict { .. } => PgError::error(SqlState::new("40001"), "replicated conflict"),
+        Refusal::Timeout => {
+            PgError::error(SqlState::new("57014"), "replicated operation timed out")
+        }
+        Refusal::TooLarge { what, .. } => PgError::error(
+            SqlState::new("54000"),
+            format!("{what} exceeds replicated entry size limit"),
+        ),
+        Refusal::Full { limit, .. } => PgError::error(
+            SqlState::new("53000"),
+            format!("replicated queue full for {limit}"),
+        ),
+        Refusal::Invalid { what, why } => {
+            PgError::error(SqlState::new("0A000"), format!("{what}: {why}"))
+        }
+        Refusal::NotLeader { .. } => {
+            PgError::error(SqlState::new("25006"), "replica is not leader")
+        }
+        Refusal::Unavailable(why) => PgError::error(SqlState::new("57P03"), why),
+        Refusal::Fenced(why) => PgError::error(SqlState::new("57P01"), why),
+        Refusal::UnknownOutcome => PgError::error(
+            SqlState::new("40000"),
+            "replicated transaction outcome unknown across leadership change",
+        ),
+        Refusal::Compacted { .. } | Refusal::Ahead { .. } => {
+            PgError::error(SqlState::new("40001"), "replicated state advanced")
+        }
+    }
+}
 
 /// Microseconds from PostgreSQL's epoch, 2000-01-01 UTC, to Unix's (`src/include/datatype/timestamp.h`,
 /// `POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE` days).
@@ -63,6 +140,7 @@ pub struct Database {
     engine: Arc<amphora_engine::Database>,
     memory: Arc<dyn Source>,
     waiting: Arc<Waiting>,
+    replica: Option<PgReplica>,
 }
 
 /// The sessions that wait for a row, each by the transaction that waits: what a deadlock's report names
@@ -115,8 +193,33 @@ impl Database {
             engine,
             memory,
             waiting: Arc::default(),
+            replica: None,
         };
         // The connection that makes the storage: one it refuses is refused here, not at a login.
+        database.connect()?;
+        Ok(database)
+    }
+
+    /// Wraps a Raft-replicated PostgreSQL 19 [`ReplicaHandle`]'s shared `Versioned` engine
+    /// database so every PG wire session runs on the unified Raft `Machine` storage and catalog.
+    pub(crate) fn from_replicated(
+        handle: ReplicaHandle,
+        deadline: Duration,
+        memory: Arc<dyn Source>,
+    ) -> Result<Self, LimboError> {
+        let engine = handle.engine_database();
+        let replica = PgReplica {
+            catalog_epoch: handle.catalog_epoch(),
+            published: handle.published_read_point(),
+            handle,
+            deadline,
+        };
+        let database = Self {
+            engine,
+            memory,
+            waiting: Arc::default(),
+            replica: Some(replica),
+        };
         database.connect()?;
         Ok(database)
     }
@@ -129,11 +232,17 @@ impl Database {
     }
 
     pub(super) fn connect(&self) -> Result<Arc<Connection>, LimboError> {
-        self.engine.connect(
+        let conn = self.engine.connect(
             ConnectOpts::new()
                 .with_versioned_storage()
                 .with_memory(Arc::clone(&self.memory)),
-        )
+        )?;
+        if self.replica.is_some() {
+            // Replicated PG commits are made durable by Raft quorum, never local Versioned redo
+            // fsyncs; keep session readers non-blocking against `Machine`'s `Deferred` applies.
+            conn.set_versioned_deferred_sync(true);
+        }
+        Ok(conn)
     }
 
     /// A session of `role`, `process_id` its backend's: an executor on a connection of its own. A
@@ -155,6 +264,14 @@ impl Database {
         executor.process_id = process_id;
         executor.waiting = Arc::clone(&self.waiting);
         executor.superuser = role.superuser;
+        if let Some(replica) = &self.replica {
+            executor.replicated_catalog_epoch = replica.catalog_epoch.load(AtomicOrdering::Acquire);
+            executor.replicated_storage_gen = executor
+                .storage
+                .as_ref()
+                .map_or(0, |storage| storage.storage_gen());
+            executor.replica = Some(replica.clone());
+        }
         Ok(executor)
     }
 }
@@ -233,6 +350,12 @@ impl Drop for Kept {
 const MAX_SCHEMA_RETRY: usize = 50;
 
 impl Catalog {
+    fn invalidate(&self) {
+        if let Ok(mut answers) = self.answers.try_borrow_mut() {
+            *answers = Answers::default();
+        }
+    }
+
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
         let conn = self.conn.as_ref()?;
         let mut waited_fence = None;
@@ -1253,6 +1376,21 @@ enum CommitState {
     InFlight(PendingCommit),
     /// Queued or running inside the shared autocommit `INSERT` coalescer (zero `Arc` per request).
     Coalesced(CoalesceTicket),
+    /// Waiting on an async Raft `ReadIndex` barrier before executing a replicated PG operation.
+    RaftReadIndex {
+        waiter: ReplicaWaiter<AppliedReadPoint>,
+        settled: Option<Result<AppliedReadPoint, amphora_api::Refusal>>,
+    },
+    /// Waiting on Raft quorum commit of a resolved PG `.v2` delta (from leader OR follower).
+    RaftCommit {
+        waiter: ReplicaWaiter<AppliedReadPoint>,
+        settled: Option<Result<AppliedReadPoint, amphora_api::Refusal>>,
+    },
+    /// Waiting on Raft quorum commit of an aborted-DDL `spent_pg_next_oid` floor advance.
+    RaftOidFloor {
+        waiter: ReplicaWaiter<()>,
+        settled: Option<Result<(), amphora_api::Refusal>>,
+    },
 }
 
 enum AfterCommit {
@@ -1279,6 +1417,19 @@ enum AfterCommit {
         batch: Box<FusedBatch>,
         row_portal: Option<(String, Option<LeasedCharge>)>,
     },
+    /// Simple Query waiting for Raft `ReadIndex` before execution.
+    ReplicatedSimpleQuery { sql: String },
+    /// Extended Query message waiting for Raft `ReadIndex` before execution.
+    ReplicatedExtended(Box<OwnedExtendedMessage>),
+    /// Explicit `ROLLBACK` waiting for aborted-DDL `spent_pg_next_oid` Raft quorum durability.
+    ReplicatedRollback {
+        query: Option<Query>,
+        from_execute: bool,
+        tag: &'static str,
+    },
+    /// Error refusal waiting for aborted-DDL `spent_pg_next_oid` Raft quorum durability before
+    /// emitting `ErrorResponse`.
+    ReplicatedRefused { error: PgError, flow_on_done: Flow },
 }
 
 struct Committing {
@@ -1515,6 +1666,19 @@ pub struct Executor {
     pub(super) amac_any_batches: Cell<u64>,
     /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
     pub(super) amac_any_keys: Cell<u64>,
+    /// Replicated PG 19 Raft handle (`None` in standalone mode — zero overhead on standalone hot paths).
+    replica: Option<PgReplica>,
+    /// Active speculative Raft write capture (`Some` while writing inside Raft mode).
+    replicated_spec: Option<ReplicatedSpec>,
+    /// Latest linearizable `ReadIndex` point acquired for the current replicated query/transaction.
+    replicated_rp: Option<AppliedReadPoint>,
+    /// Last observed `catalog_epoch` for lock-free catalog/prepared/portal invalidation.
+    replicated_catalog_epoch: u64,
+    /// Last observed `Storage::storage_gen()` for snapshot-install invalidation.
+    replicated_storage_gen: u64,
+    /// Deferred wire output (`CommandComplete` / `RETURNING` rows / `COPY N`) held until Raft
+    /// quorum commit settles in implicit single-query / extended cycles.
+    replicated_deferred_out: Vec<u8>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1592,6 +1756,12 @@ pub(super) enum Stop {
     },
     /// The implicit block at the end of a Simple Query is queued to commit off the event loop.
     CommitEnd,
+    /// Aborted replicated DDL consumed `pg_next_oid`: replicate `spent` to Raft quorum BEFORE
+    /// acknowledging `tag` (`ROLLBACK`) to the client.
+    ReplicatedOidFloor {
+        spent: u32,
+        tag: &'static str,
+    },
 }
 
 /// How far a statement's step got: to its end, with how many rows it changed, or to a row of the open
@@ -1686,6 +1856,12 @@ impl Executor {
             txn_plan_commits: Cell::new(0),
             amac_any_batches: Cell::new(0),
             amac_any_keys: Cell::new(0),
+            replica: None,
+            replicated_spec: None,
+            replicated_rp: None,
+            replicated_catalog_epoch: 0,
+            replicated_storage_gen: 0,
+            replicated_deferred_out: Vec::new(),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -1990,9 +2166,227 @@ impl Executor {
         }
     }
 
+    #[inline]
+    pub(super) fn is_replicated(&self) -> bool {
+        self.replica.is_some()
+    }
+
+    #[inline]
+    fn has_async_commit(&self) -> bool {
+        self.committer.is_some() || self.replica.is_some()
+    }
+
+    #[inline]
+    fn in_active_txn(&self) -> bool {
+        if self.replica.is_some() {
+            self.replicated_spec.is_some()
+        } else {
+            self.conn.as_ref().is_some_and(|c| !c.get_auto_commit())
+        }
+    }
+
+    fn replicated_deadline(&self) -> Instant {
+        let base = self
+            .replica
+            .as_ref()
+            .map_or(Duration::ZERO, |rep| rep.deadline);
+        Instant::now()
+            .checked_add(base)
+            .unwrap_or_else(Instant::now)
+    }
+
+    /// Synchronizes connection schema, `PgCatalog` answers, prepared `WireTemplate`/`BridgedAst`
+    /// caches, and idle portals whenever replicated DDL, snapshot `install()`, or leader failover
+    /// advances `catalog_epoch` or `storage_gen`. No-op in standalone mode.
+    pub(super) fn sync_replicated_catalog(&mut self) {
+        let Some(rep) = &self.replica else {
+            return;
+        };
+        let epoch = rep.catalog_epoch.load(AtomicOrdering::Acquire);
+        let gen_id = self.storage.as_ref().map_or(0, |s| s.storage_gen());
+        if epoch == self.replicated_catalog_epoch && gen_id == self.replicated_storage_gen {
+            return;
+        }
+        let gen_changed = gen_id != self.replicated_storage_gen;
+        self.replicated_catalog_epoch = epoch;
+        self.replicated_storage_gen = gen_id;
+        if let Some(conn) = &self.conn
+            && self.replicated_spec.is_none()
+        {
+            if gen_changed {
+                let _ = conn.force_reparse_schema();
+            } else {
+                let _ = conn.maybe_reparse_schema();
+            }
+            conn.maybe_update_schema();
+        }
+        self.catalog.invalidate();
+        if let Some(unnamed) = &self.unnamed {
+            unnamed.invalidate_cached();
+        }
+        for prepared in self.named.values() {
+            prepared.invalidate_cached();
+        }
+        self.coalesce_cache = CoalesceSessionCache::default();
+        if self.block == Block::None {
+            self.portals.clear();
+        }
+    }
+
+    /// Runs a `SELECT` row collection; in replicated mode without an open write overlay, pins a
+    /// wait-free `ReadOnlySnap` at `ReadIndex`'s linearizable `mvcc_ts` (handling concurrent
+    /// snapshot generation swaps safely). Zero overhead in standalone mode.
+    pub(super) fn collect_select(
+        &self,
+        statement: &mut Statement,
+    ) -> (Vec<Vec<Value>>, Option<LimboError>) {
+        let Some(rep) = self.replica.as_ref() else {
+            return collect(statement);
+        };
+        if self.replicated_spec.is_some() {
+            return collect(statement);
+        }
+        let Some(conn) = self.conn.as_ref().map(Arc::clone) else {
+            return (
+                Vec::new(),
+                Some(LimboError::InternalError(
+                    "connection was retired".to_owned(),
+                )),
+            );
+        };
+        let cur_gen = self.storage.as_ref().map_or(0, |s| s.storage_gen());
+        let rp = match self.replicated_rp {
+            Some(rp) if rp.gen_id == cur_gen => rp,
+            _ => rep.published.load().0,
+        };
+        let mut collected: Option<(Vec<Vec<Value>>, Option<LimboError>)> = None;
+        match conn.with_read_only_snap_at(rp.mvcc_ts, |_| {
+            collected = Some(collect(statement));
+            Ok(())
+        }) {
+            Ok(()) => collected.unwrap_or_else(|| (Vec::new(), None)),
+            Err(err) => (Vec::new(), Some(err)),
+        }
+    }
+
+    /// Opens an engine `ActiveTx::Speculative` overlay aligned atomically with the replica's
+    /// published `(applied_index, applied_term, gen_id, mvcc_ts)` point.
+    fn ensure_replicated_speculative(&mut self) -> Result<(), PgError> {
+        if self.replicated_spec.is_some() {
+            return Ok(());
+        }
+        let Some(rep) = self.replica.clone() else {
+            return Ok(());
+        };
+        let storage = self
+            .storage
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| internal("replicated postgres requires versioned storage"))?;
+        let conn = Arc::clone(self.conn()?);
+        for _ in 0..MAX_SCHEMA_RETRY {
+            self.sync_replicated_catalog();
+            let (rp_before, _) = rep.published.load();
+            let orig_schema_cookie = storage.schema_cookie();
+            let initial_pg_next_oid = conn.dialect().current_next_oid();
+            let ov = conn.begin_speculative(None).map_err(engine)?;
+            let (rp_after, _) = rep.published.load();
+            let aligned = rp_before == rp_after
+                && ov.lock().as_ref().is_some_and(|overlay| {
+                    overlay.base_gen() == rp_before.gen_id && overlay.base_ts() == rp_before.mvcc_ts
+                });
+            if aligned {
+                self.replicated_spec = Some(ReplicatedSpec {
+                    base: Point {
+                        index: rp_before.applied_index,
+                        term: rp_before.applied_term,
+                    },
+                    orig_schema_cookie,
+                    initial_pg_next_oid,
+                });
+                return Ok(());
+            }
+            let _ = conn.abort_speculative();
+        }
+        Err(PgError::error(
+            SqlState::new("40001"),
+            "concurrent replicated updates prevented starting speculative transaction",
+        ))
+    }
+
+    /// Validates commit verdict and extracts a proposable [`ReplicatedPrepared`] `.v2` delta plus
+    /// any spent `pg_next_oid` from the active speculative capture. Returns `Ok(None)` if the
+    /// transaction performed zero mutations (pure read-only or 0-op write).
+    fn finish_replicated_speculative(
+        &mut self,
+    ) -> Result<Option<(ReplicatedPrepared, u32)>, PgError> {
+        let Some(spec) = self.replicated_spec.take() else {
+            return Ok(None);
+        };
+        let conn = Arc::clone(self.conn()?);
+        // Capture speculative schema BEFORE `finish_speculative()` restores `speculative_base_schema`
+        // so any newly created index / WITHOUT ROWID tree receives its `Op::Ordered`.
+        let speculative_schema = conn.current_schema();
+        let mut resolved = match conn.finish_speculative() {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let _ = conn.abort_speculative();
+                return Err(engine(err));
+            }
+        };
+        crate::db::Db::append_missing_made_tree_orders(&speculative_schema, &mut resolved.ops)
+            .map_err(|e| {
+                internal(&format!(
+                    "failed encoding tree order for replicated PG DDL: {e}"
+                ))
+            })?;
+        let committed_oid = self
+            .storage
+            .as_ref()
+            .map_or(0, |s| s.header_metadata().pg_next_oid);
+        let dialect_oid = conn.dialect().current_next_oid();
+        let spent_oid = if dialect_oid > spec.initial_pg_next_oid && dialect_oid > committed_oid {
+            dialect_oid
+        } else {
+            0
+        };
+        if resolved.ops.is_empty() && spent_oid == 0 {
+            return Ok(None);
+        }
+        let prepared =
+            ReplicatedPrepared::from_resolved_pg(spec.base, spec.orig_schema_cookie, resolved);
+        Ok(Some((prepared, spent_oid)))
+    }
+
+    /// Aborts any active speculative capture and returns `Some(spent_pg_next_oid)` iff this
+    /// aborted transaction consumed a PostgreSQL OID above both its starting OID and the
+    /// storage's committed `pg_next_oid` floor.
+    fn abort_replicated_speculative(&mut self) -> Option<u32> {
+        let spec = self.replicated_spec.take()?;
+        let conn = self.conn.as_ref()?;
+        let spent = match conn.abort_speculative() {
+            Ok(spent) => spent,
+            Err(error) => {
+                tracing::warn!(target: "amphora.postgres.execute", event = "abort_speculative_failed", %error);
+                conn.dialect().current_next_oid()
+            }
+        };
+        let committed = self
+            .storage
+            .as_ref()
+            .map_or(0, |s| s.header_metadata().pg_next_oid);
+        (spent > spec.initial_pg_next_oid && spent > committed).then_some(spent)
+    }
+
     /// Runs `BEGIN`, `COMMIT`, or `ROLLBACK` directly on the session's engine connection with
     /// zero SQL parses and zero per-connection cached statement memory.
     pub(super) fn run_txn_control(&self, op: TxnOp) -> Result<(), LimboError> {
+        if self.replica.is_some() {
+            return Err(LimboError::InternalError(
+                "local engine transaction control is forbidden in replicated PostgreSQL mode"
+                    .to_owned(),
+            ));
+        }
         let conn = self.conn.as_ref().ok_or_else(|| {
             LimboError::InternalError(
                 "connection was retired after commit worker failure".to_owned(),
@@ -2022,7 +2416,9 @@ impl Executor {
                 self.began = (self.clock)();
             }
             Block::Started if self.pipelining => {
-                self.ensure_transaction()?;
+                if self.replica.is_none() {
+                    self.ensure_transaction()?;
+                }
                 self.block = Block::Implicit;
             }
             Block::Started | Block::Implicit | Block::Explicit | Block::Failed => {}
@@ -2032,7 +2428,17 @@ impl Executor {
 
     /// The engine's transaction of the messages since the last Sync, begun before the first of them
     /// that changes anything: what they change is kept at Sync or not at all.
-    pub(super) fn ensure_transaction(&self) -> Result<(), PgError> {
+    pub(super) fn ensure_transaction(&mut self) -> Result<(), PgError> {
+        if self.replica.is_some() {
+            if matches!(
+                self.block,
+                Block::Started | Block::Implicit | Block::Explicit
+            ) && self.replicated_spec.is_none()
+            {
+                self.ensure_replicated_speculative()?;
+            }
+            return Ok(());
+        }
         let conn = self.conn()?;
         if matches!(self.block, Block::Started | Block::Implicit) && conn.get_auto_commit() {
             self.run_txn_control(TxnOp::Begin).map_err(engine)?;
@@ -2043,6 +2449,9 @@ impl Executor {
     /// `GetTransactionSnapshot` (src/backend/utils/time/snapmgr.c): the statement's, under READ COMMITTED.
     pub(super) fn take_snapshot(&mut self) -> Result<(), PgError> {
         self.queried = true;
+        if self.replica.is_some() {
+            return Ok(());
+        }
         self.conn()?.renew_snapshot().map_err(engine)
     }
 
@@ -2139,16 +2548,17 @@ impl Executor {
             }
             if self.block != Block::None {
                 self.take_snapshot()?;
-            } else if self.committer.is_some() {
+            } else if self.has_async_commit() {
                 // Run single-statement COPY inside `Block::Started` so its final commit runs off
-                // the event loop at the end of the Query after `CopyIn` (and its `Statement`) drops.
+                // the event loop (or through Raft quorum) at the end of the Query after `CopyIn`
+                // (and its `Statement`) drops.
                 self.began = (self.clock)();
                 self.queried = false;
                 self.block = Block::Started;
             }
             return Err(Stop::copy(self.copy_begin(sql, tree, id, out)?));
         }
-        if self.block != Block::None || !self.conn()?.get_auto_commit() {
+        if self.block != Block::None || self.in_active_txn() {
             self.take_snapshot()?;
         }
         let now = if self.block == Block::None {
@@ -2283,10 +2693,10 @@ impl Executor {
         for notice in &utility.notices {
             wire::notice_response(out, "NOTICE", notice.sqlstate, &notice.message)?;
         }
-        // Outside a block, multi-part utilities (and single-part DDL when committing off-thread)
-        // wrap their work in one transaction.
+        // Outside a block, multi-part utilities (and single-part DDL when committing off-thread or
+        // through Raft quorum) wrap their work in one transaction.
         let own = self.block == Block::None
-            && (utility.sql.len() > 1 || (self.committer.is_some() && !utility.sql.is_empty()));
+            && (utility.sql.len() > 1 || (self.has_async_commit() && !utility.sql.is_empty()));
         let tables = self.tables_of(utility)?;
         // Checked before BEGIN: `maybe_update_schema` takes up other sessions' DDL only outside
         // a transaction, and a refusal then opens none to roll back.
@@ -2296,7 +2706,11 @@ impl Executor {
             self.refuse_outside_keys(utility, &tables)
         };
         if own && ran.is_ok() {
-            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+            if self.replica.is_some() {
+                self.ensure_replicated_speculative()?;
+            } else {
+                self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+            }
         }
         // Every key referencing a table of the list is then the list's own, so the rows go as 19's
         // TRUNCATE and DROP TABLE take them: no key of theirs is checked or acted on
@@ -2323,17 +2737,19 @@ impl Executor {
             Effect::None | Effect::Created(_) | Effect::Emptied(_) => None,
         };
         if own && ran.is_ok() {
-            let conn = self.conn()?;
-            if self.committer.is_some() && !conn.get_auto_commit() {
+            if self.has_async_commit() && self.in_active_txn() {
                 return Err(Stop::Commit {
                     tag: utility.tag.to_owned(),
                     keyed_index,
                 });
             }
-            ran = self.run_txn_control(TxnOp::Commit).map_err(engine);
+            if self.replica.is_none() {
+                ran = self.run_txn_control(TxnOp::Commit).map_err(engine);
+            }
         }
         if let Err(error) = ran {
             if own
+                && self.replica.is_none()
                 && let Some(conn) = &self.conn
                 && !conn.get_auto_commit()
             {
@@ -2410,7 +2826,7 @@ impl Executor {
                 let mut statement = self.prepared(lowered).map_err(engine)?;
                 let text = FormatSpec::default();
                 self.write_row_description(out, &lowered.fields, &text)?;
-                let (rows, refused) = collect(&mut statement);
+                let (rows, refused) = self.collect_select(&mut statement);
                 for row in &rows {
                     self.data_row(&lowered.fields, &text, row, out)?;
                 }
@@ -2424,9 +2840,21 @@ impl Executor {
                 )?;
             }
             Command::Update | Command::Insert | Command::Delete => {
-                let conn = self.conn()?;
-                if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
-                    self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+                if self.replica.is_some() {
+                    if self.block == Block::None {
+                        self.began = (self.clock)();
+                        self.queried = false;
+                        self.block = Block::Started;
+                    }
+                    self.ensure_replicated_speculative()?;
+                } else {
+                    let conn = self.conn()?;
+                    if self.block == Block::None
+                        && self.committer.is_some()
+                        && conn.get_auto_commit()
+                    {
+                        self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+                    }
                 }
                 let running = self.begin_change(command, lowered, None)?;
                 self.change(running, out)?;
@@ -2447,16 +2875,26 @@ impl Executor {
             .lock
             .as_deref()
             .ok_or_else(|| internal("a SELECT that locks has no lock"))?;
-        let conn = self.conn()?;
-        if conn.get_auto_commit() {
-            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+        if self.replica.is_some() {
+            if self.replicated_spec.is_none() {
+                self.ensure_replicated_speculative()?;
+            }
+        } else {
+            let conn = self.conn()?;
+            if conn.get_auto_commit() {
+                self.run_txn_control(TxnOp::Begin).map_err(engine)?;
+            }
         }
         let locked = self.locked(lowered, lock)?;
         if self.block == Block::None {
             // Its snapshot ends with the statement's own transaction: the next BEGIN names modes
             // as before any query.
             self.queried = false;
-            self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
+            if self.replica.is_some() {
+                let _ = self.abort_replicated_speculative();
+            } else {
+                self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
+            }
         }
         let text = FormatSpec::default();
         self.write_row_description(out, &lowered.fields, &text)?;
@@ -2686,7 +3124,7 @@ impl Executor {
         home: Option<&Rc<Prepared>>,
     ) -> Result<Box<Running>, PgError> {
         let conn = self.conn()?;
-        let in_block = !conn.get_auto_commit();
+        let in_block = self.in_active_txn();
         if in_block {
             conn.open_statement().map_err(engine)?;
         }
@@ -3130,12 +3568,22 @@ impl Executor {
             }
             (TransactionStmtKind::Rollback, Block::None | Block::Started | Block::Implicit) => {
                 no_transaction(out)?;
-                self.end();
+                if let Some(spent) = self.end_returning_oid() {
+                    return Err(Stop::ReplicatedOidFloor {
+                        spent,
+                        tag: "ROLLBACK",
+                    });
+                }
                 Ok(complete(out, "ROLLBACK")?)
             }
             (TransactionStmtKind::Commit, Block::Failed)
             | (TransactionStmtKind::Rollback, Block::Explicit | Block::Failed) => {
-                self.end();
+                if let Some(spent) = self.end_returning_oid() {
+                    return Err(Stop::ReplicatedOidFloor {
+                        spent,
+                        tag: "ROLLBACK",
+                    });
+                }
                 Ok(complete(out, "ROLLBACK")?)
             }
         }
@@ -3143,7 +3591,7 @@ impl Executor {
 
     /// Commits the block's transaction: one the engine refuses ends without its writes.
     fn commit(&mut self, out: &mut Vec<u8>) -> Result<(), Stop> {
-        if !self.conn()?.get_auto_commit() && self.committer.is_some() {
+        if self.in_active_txn() && self.has_async_commit() {
             return Err(Stop::Commit {
                 tag: "COMMIT".to_owned(),
                 keyed_index: None,
@@ -3156,8 +3604,7 @@ impl Executor {
     /// Commits the transaction of a block synchronously and leaves it (used when no off-thread
     /// `Committer` is attached or no engine transaction is open).
     fn commit_block(&mut self) -> Result<(), PgError> {
-        let conn = self.conn()?;
-        let result = if conn.get_auto_commit() {
+        let result = if !self.in_active_txn() {
             Ok(())
         } else {
             self.run_txn_control(TxnOp::Commit).map_err(engine)
@@ -3174,8 +3621,7 @@ impl Executor {
     /// READ WRITE and NOT DEFERRABLE. Once a query has taken a snapshot or the engine's transaction
     /// has begun, mode changes are checked by the same `25001` rules as [`Self::set_transaction`].
     fn take_modes(&mut self, modes: &[Mode]) -> Result<(), PgError> {
-        let started =
-            (self.queried && self.block != Block::None) || !self.conn()?.get_auto_commit();
+        let started = (self.queried && self.block != Block::None) || self.in_active_txn();
         if !started {
             self.read_only = false;
             self.deferrable = false;
@@ -3230,18 +3676,29 @@ impl Executor {
     pub(super) fn begin(&mut self) -> Result<(), PgError> {
         self.began = (self.clock)();
         self.queried = false;
+        if self.replica.is_some() {
+            return Ok(());
+        }
         self.run_txn_control(TxnOp::Begin).map_err(engine)
     }
 
     /// Leaves the block, without the writes of the engine's transaction if one is open: its portals go
     /// with it (`AtCleanup_Portals`, REL_19_0 src/backend/utils/mmgr/portalmem.c).
     pub(super) fn end(&mut self) {
+        let _ = self.end_returning_oid();
+    }
+
+    /// Like [`Self::end`], returning `Some(spent_pg_next_oid)` if an aborted replicated DDL
+    /// transaction consumed `pg_next_oid` above the storage's committed floor.
+    fn end_returning_oid(&mut self) -> Option<u32> {
         self.fused = None;
         self.block = Block::None;
         self.queried = false;
         self.portals.clear();
         self.fresh.clear();
-        self.abandon();
+        self.replicated_rp = None;
+        self.replicated_deferred_out.clear();
+        let spent_oid = self.abandon_returning_oid();
         self.read_only = false;
         self.deferrable = false;
         self.set_level(self.settings.current().default_isolation());
@@ -3259,13 +3716,21 @@ impl Executor {
             scratch.clear_and_shrink();
         }
         self.release_idle_lease();
+        spent_oid
     }
 
     /// Ends the engine's transaction if one is open, without its writes, and what it set
     /// (`AbortTransaction`, REL_19_0 src/backend/access/transam/xact.c): the sessions that wait for a
     /// row of its go on.
     fn abandon(&mut self) {
+        let _ = self.abandon_returning_oid();
+    }
+
+    fn abandon_returning_oid(&mut self) -> Option<u32> {
         self.settings.rollback();
+        if self.replica.is_some() {
+            return self.abort_replicated_speculative();
+        }
         if let Some(conn) = &self.conn
             && !conn.get_auto_commit()
         {
@@ -3274,11 +3739,19 @@ impl Executor {
                 tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
             }
         }
+        None
     }
 
     /// Answers with `error`, and ends what it ends: the transaction, at once
     /// (`AbortCurrentTransaction`), and the block but for END.
     pub(super) fn refused(&mut self, error: &PgError, out: &mut Vec<u8>) -> Result<(), PgError> {
+        let _ = self.refuse_transition(error)?;
+        wire::error_response(out, error)
+    }
+
+    /// Performs the transaction-abort state transition for a refusal and returns any spent
+    /// `pg_next_oid` that must be replicated to Raft quorum before replying to the client.
+    fn refuse_transition(&mut self, _error: &PgError) -> Result<Option<u32>, PgError> {
         // A statement stopped on a lock and refused before it resumed waits no more, and
         // [`Statements::resume`] finds nothing to go on with.
         if let Some(Stopped { running, .. }) = self.stopped.take() {
@@ -3290,18 +3763,58 @@ impl Executor {
         }
         self.fused = None;
         self.copying = None;
-        match self.block {
-            Block::None | Block::Started | Block::Implicit => self.end(),
+        self.replicated_deferred_out.clear();
+        let spent_oid = match self.block {
+            Block::None | Block::Started | Block::Implicit => self.end_returning_oid(),
             Block::Explicit | Block::Failed => {
                 self.block = Block::Failed;
                 for portal in self.portals.values_mut() {
                     portal.fail();
                 }
-                self.abandon();
+                let spent = self.abandon_returning_oid();
                 self.release_idle_lease();
+                spent
+            }
+        };
+        Ok(spent_oid)
+    }
+
+    /// Refuses with `error`; if an aborted replicated DDL consumed `pg_next_oid`, replicates that
+    /// monotonic floor to Raft quorum BEFORE emitting `ErrorResponse`.
+    pub(super) fn refuse_or_replicate_oid(
+        &mut self,
+        error: &PgError,
+        flow_on_done: Flow,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        let spent_oid = self.refuse_transition(error)?;
+        if let (Some(spent), Some(rep)) = (spent_oid, self.replica.clone()) {
+            match rep
+                .handle
+                .advance_pg_next_oid_async(spent, self.replicated_deadline())
+            {
+                Ok(waiter) => {
+                    self.committing = Some(Box::new(Committing {
+                        state: CommitState::RaftOidFloor {
+                            waiter,
+                            settled: None,
+                        },
+                        then: AfterCommit::ReplicatedRefused {
+                            error: error.clone(),
+                            flow_on_done,
+                        },
+                    }));
+                    return Ok(Flow::Committing);
+                }
+                Err(refusal) => {
+                    let mapped = refusal_to_pg_error(refusal);
+                    wire::error_response(out, &mapped)?;
+                    return Ok(flow_on_done);
+                }
             }
         }
-        wire::error_response(out, error)
+        wire::error_response(out, error)?;
+        Ok(flow_on_done)
     }
 
     /// A Query's statements in order (`exec_simple_query`, REL_19_0 src/backend/tcop/postgres.c): several
@@ -3329,7 +3842,7 @@ impl Executor {
             query.at = query.at.saturating_add(1);
         }
         if matches!(self.block, Block::Started | Block::Implicit) {
-            if !self.conn()?.get_auto_commit() {
+            if self.in_active_txn() {
                 return Err(Stop::CommitEnd);
             }
             self.commit_block()?;
@@ -3345,14 +3858,32 @@ impl Executor {
         running: Option<Box<Running>>,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
-        match self.statements(&mut query, running, out) {
+        let defer_implicit =
+            self.replica.is_some() && !matches!(self.block, Block::Explicit | Block::Failed);
+        let mut staged = if defer_implicit {
+            std::mem::take(&mut self.replicated_deferred_out)
+        } else {
+            Vec::new()
+        };
+        let target: &mut Vec<u8> = if defer_implicit { &mut staged } else { out };
+        let res = self.statements(&mut query, running, target);
+        match res {
             Ok(()) => {
+                if defer_implicit {
+                    out.extend_from_slice(&staged);
+                    if self.block == Block::None {
+                        self.replicated_rp = None;
+                    }
+                }
                 self.release_idle_lease();
                 Ok(Flow::Done)
             }
             Err(Stop::Wait {
                 holder, running, ..
             }) => {
+                if defer_implicit {
+                    out.extend_from_slice(&staged);
+                }
                 self.stopped = Some(Stopped {
                     work: Work::Query(query),
                     holder,
@@ -3361,10 +3892,17 @@ impl Executor {
                 Ok(Flow::Waiting)
             }
             Err(Stop::Copy(copy)) => {
+                if defer_implicit {
+                    // Emit `CopyInResponse` immediately so the client begins sending `CopyData`.
+                    out.extend_from_slice(&staged);
+                }
                 self.copying = Some((copy, Then::Query(query)));
                 Ok(Flow::CopyIn)
             }
             Err(Stop::Commit { tag, keyed_index }) => {
+                if defer_implicit {
+                    self.replicated_deferred_out = staged;
+                }
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
                     then: AfterCommit::QueryStatement {
@@ -3378,15 +3916,47 @@ impl Executor {
             Err(Stop::CommitEnd) => {
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
-                    then: AfterCommit::QueryEnd {
-                        deferred: Vec::new(),
-                    },
+                    then: AfterCommit::QueryEnd { deferred: staged },
                 }));
                 Ok(Flow::Committing)
             }
+            Err(Stop::ReplicatedOidFloor { spent, tag }) => {
+                if defer_implicit {
+                    out.extend_from_slice(&staged);
+                }
+                if let Some(rep) = self.replica.clone() {
+                    match rep
+                        .handle
+                        .advance_pg_next_oid_async(spent, self.replicated_deadline())
+                    {
+                        Ok(waiter) => {
+                            self.committing = Some(Box::new(Committing {
+                                state: CommitState::RaftOidFloor {
+                                    waiter,
+                                    settled: None,
+                                },
+                                then: AfterCommit::ReplicatedRollback {
+                                    query: Some(query),
+                                    from_execute: false,
+                                    tag,
+                                },
+                            }));
+                            Ok(Flow::Committing)
+                        }
+                        Err(refusal) => {
+                            wire::error_response(out, &refusal_to_pg_error(refusal))?;
+                            Ok(Flow::Done)
+                        }
+                    }
+                } else {
+                    complete(out, tag)?;
+                    query.at = query.at.saturating_add(1);
+                    self.run_query(query, None, out)
+                }
+            }
             Err(Stop::Refused(error)) => {
-                self.refused(&error, out)?;
-                Ok(Flow::Done)
+                drop(staged);
+                self.refuse_or_replicate_oid(&error, Flow::Done, out)
             }
         }
     }
@@ -3428,15 +3998,44 @@ impl Executor {
                 }));
                 Ok(Flow::Committing)
             }
-            Err(Stop::Refused(error)) => {
-                self.refused(&error, out)?;
-                Ok(Flow::Refused)
+            Err(Stop::ReplicatedOidFloor { spent, tag }) => {
+                if let Some(rep) = self.replica.clone() {
+                    match rep
+                        .handle
+                        .advance_pg_next_oid_async(spent, self.replicated_deadline())
+                    {
+                        Ok(waiter) => {
+                            self.committing = Some(Box::new(Committing {
+                                state: CommitState::RaftOidFloor {
+                                    waiter,
+                                    settled: None,
+                                },
+                                then: AfterCommit::ReplicatedRollback {
+                                    query: None,
+                                    from_execute: true,
+                                    tag,
+                                },
+                            }));
+                            Ok(Flow::Committing)
+                        }
+                        Err(refusal) => {
+                            wire::error_response(out, &refusal_to_pg_error(refusal))?;
+                            Ok(Flow::Refused)
+                        }
+                    }
+                } else {
+                    complete(out, tag)?;
+                    self.pipelining = true;
+                    Ok(Flow::Done)
+                }
             }
+            Err(Stop::Refused(error)) => self.refuse_or_replicate_oid(&error, Flow::Refused, out),
         }
     }
 
-    /// Submits any queued commit to the off-thread `Committer` at the `Statements` trait boundary,
-    /// once every local `Statement` handle (including `CopyIn::insert`) has been dropped.
+    /// Submits any queued commit to the off-thread `Committer` (standalone) or Raft quorum
+    /// (replicated) at the `Statements` trait boundary, once every local `Statement` handle
+    /// (including `CopyIn::insert`) has been dropped.
     pub(super) fn launch_commit(&mut self, flow: Flow, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if flow != Flow::Committing {
             return Ok(flow);
@@ -3446,10 +4045,47 @@ impl Executor {
         };
         if matches!(
             committing.state,
-            CommitState::InFlight(_) | CommitState::Coalesced(_)
+            CommitState::InFlight(_)
+                | CommitState::Coalesced(_)
+                | CommitState::RaftReadIndex { .. }
+                | CommitState::RaftCommit { .. }
+                | CommitState::RaftOidFloor { .. }
         ) {
             self.committing = Some(committing);
             return Ok(Flow::Committing);
+        }
+        if let Some(rep) = self.replica.clone() {
+            match self.finish_replicated_speculative() {
+                Ok(Some((prepared, spent_oid))) => {
+                    match rep.handle.propose_pg_prepared_async(
+                        prepared,
+                        spent_oid,
+                        self.replicated_deadline(),
+                    ) {
+                        Ok(waiter) => {
+                            committing.state = CommitState::RaftCommit {
+                                waiter,
+                                settled: None,
+                            };
+                            self.committing = Some(committing);
+                            return Ok(Flow::Committing);
+                        }
+                        Err(refusal) => {
+                            return self.fail_commit(
+                                committing.then,
+                                refusal_to_pg_error(refusal),
+                                out,
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return self.succeed_commit(committing.then, out);
+                }
+                Err(error) => {
+                    return self.fail_commit(committing.then, error, out);
+                }
+            }
         }
         let Some(committer) = self.committer.clone() else {
             let result = match self.conn() {
@@ -3480,6 +4116,7 @@ impl Executor {
         error: PgError,
         out: &mut Vec<u8>,
     ) -> Result<Flow, PgError> {
+        self.replicated_deferred_out.clear();
         match then {
             AfterCommit::QueryStatement { keyed_index, .. } => {
                 self.end();
@@ -3516,6 +4153,29 @@ impl Executor {
                 wire::error_response(out, &error)?;
                 Ok(Flow::Done)
             }
+            AfterCommit::ReplicatedSimpleQuery { .. } => {
+                self.end();
+                wire::error_response(out, &error)?;
+                Ok(Flow::Done)
+            }
+            AfterCommit::ReplicatedExtended(_) => {
+                self.end();
+                wire::error_response(out, &error)?;
+                Ok(Flow::Refused)
+            }
+            AfterCommit::ReplicatedRollback { from_execute, .. } => {
+                self.end();
+                wire::error_response(out, &error)?;
+                Ok(if from_execute {
+                    Flow::Refused
+                } else {
+                    Flow::Done
+                })
+            }
+            AfterCommit::ReplicatedRefused { flow_on_done, .. } => {
+                wire::error_response(out, &error)?;
+                Ok(flow_on_done)
+            }
         }
     }
 
@@ -3534,10 +4194,13 @@ impl Executor {
 
     /// Applies the successful commit's state transitions and resumes any trailing Query statements.
     fn succeed_commit(&mut self, then: AfterCommit, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+        self.sync_replicated_catalog();
+        let staged = std::mem::take(&mut self.replicated_deferred_out);
         match then {
             AfterCommit::QueryStatement { mut query, tag, .. } => {
                 self.settings.commit();
                 self.end();
+                out.extend_from_slice(&staged);
                 complete(out, &tag)?;
                 query.at = query.at.saturating_add(1);
                 self.run_query(query, None, out)
@@ -3545,17 +4208,20 @@ impl Executor {
             AfterCommit::QueryEnd { deferred } => {
                 self.settings.commit();
                 self.end();
+                out.extend_from_slice(&staged);
                 out.extend_from_slice(&deferred);
                 Ok(Flow::Done)
             }
             AfterCommit::Sync => {
                 self.settings.commit();
                 self.end();
+                out.extend_from_slice(&staged);
                 Ok(Flow::Done)
             }
             AfterCommit::Execute { tag, .. } => {
                 self.settings.commit();
                 self.end();
+                out.extend_from_slice(&staged);
                 complete(out, &tag)?;
                 self.pipelining = true;
                 Ok(Flow::Done)
@@ -3574,6 +4240,37 @@ impl Executor {
                 wire::message(out, b'2', |_| {})?;
                 complete(out, "INSERT 0 1")?;
                 Ok(Flow::Done)
+            }
+            AfterCommit::ReplicatedSimpleQuery { sql } => {
+                let flow = self.run_simple_query_body(&sql, out)?;
+                self.launch_commit(flow, out)
+            }
+            AfterCommit::ReplicatedExtended(msg) => {
+                let flow = self.dispatch_owned_extended(*msg, out)?;
+                self.launch_commit(flow, out)
+            }
+            AfterCommit::ReplicatedRollback {
+                query,
+                from_execute,
+                tag,
+            } => {
+                complete(out, tag)?;
+                if from_execute {
+                    self.pipelining = true;
+                    Ok(Flow::Done)
+                } else if let Some(mut query) = query {
+                    query.at = query.at.saturating_add(1);
+                    self.run_query(query, None, out)
+                } else {
+                    Ok(Flow::Done)
+                }
+            }
+            AfterCommit::ReplicatedRefused {
+                error,
+                flow_on_done,
+            } => {
+                wire::error_response(out, &error)?;
+                Ok(flow_on_done)
             }
         }
     }
@@ -3851,7 +4548,12 @@ impl Executor {
                         self.refused(&error, out)?;
                         return Ok(ReplayOutcome::Refused);
                     }
-                    Err(Stop::Copy(_) | Stop::Commit { .. } | Stop::CommitEnd) => {
+                    Err(
+                        Stop::Copy(_)
+                        | Stop::Commit { .. }
+                        | Stop::CommitEnd
+                        | Stop::ReplicatedOidFloor { .. },
+                    ) => {
                         drop(replay);
                         self.refused(&internal("unexpected stop during fused replay"), out)?;
                         return Ok(ReplayOutcome::Refused);
@@ -3896,7 +4598,12 @@ impl Executor {
                     self.refused(&error, out)?;
                     return Ok(ReplayOutcome::Refused);
                 }
-                Err(Stop::Copy(_) | Stop::Commit { .. } | Stop::CommitEnd) => {
+                Err(
+                    Stop::Copy(_)
+                    | Stop::Commit { .. }
+                    | Stop::CommitEnd
+                    | Stop::ReplicatedOidFloor { .. },
+                ) => {
                     drop(replay);
                     self.refused(&internal("unexpected stop during fused replay"), out)?;
                     return Ok(ReplayOutcome::Refused);
@@ -4056,10 +4763,7 @@ impl Executor {
     ) -> Result<Flow, PgError> {
         match done {
             Ok(()) => Ok(Flow::Done),
-            Err(error) => {
-                self.refused(&error, out)?;
-                Ok(Flow::Refused)
-            }
+            Err(error) => self.refuse_or_replicate_oid(&error, Flow::Refused, out),
         }
     }
 
@@ -4484,17 +5188,21 @@ impl Executor {
 
     fn finish_sync(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if matches!(self.block, Block::Started | Block::Implicit) {
-            if !self.conn()?.get_auto_commit() && self.committer.is_some() {
+            if self.in_active_txn() && self.has_async_commit() {
                 self.committing = Some(Box::new(Committing {
                     state: CommitState::Queued,
                     then: AfterCommit::Sync,
                 }));
                 return self.launch_commit(Flow::Committing, out);
             }
+            if !self.replicated_deferred_out.is_empty() {
+                out.extend_from_slice(&std::mem::take(&mut self.replicated_deferred_out));
+            }
             if let Err(error) = self.commit_block() {
                 wire::error_response(out, &error)?;
             }
         } else if self.block != Block::Explicit {
+            self.replicated_rp = None;
             self.release_idle_lease();
         } else if self.shrink_empty_scratch()
             && let Some(lease) = &self.lease
@@ -4502,6 +5210,160 @@ impl Executor {
             lease.release();
         }
         Ok(Flow::Done)
+    }
+
+    fn dispatch_owned_extended(
+        &mut self,
+        msg: OwnedExtendedMessage,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        match msg {
+            OwnedExtendedMessage::Parse {
+                statement,
+                sql,
+                types,
+            } => self.extended_immediate(
+                Message::Parse {
+                    statement: &statement,
+                    sql: &sql,
+                    types,
+                },
+                out,
+            ),
+            OwnedExtendedMessage::Bind {
+                portal,
+                statement,
+                raw_values,
+            } => self.extended_immediate(
+                Message::Bind {
+                    portal: &portal,
+                    statement: &statement,
+                    values: Values::from_bytes(&raw_values),
+                },
+                out,
+            ),
+            OwnedExtendedMessage::Describe(object) => {
+                self.extended_immediate(Message::Describe(object.as_ref()), out)
+            }
+            OwnedExtendedMessage::Execute { portal, max_rows } => self.extended_immediate(
+                Message::Execute {
+                    portal: &portal,
+                    max_rows,
+                },
+                out,
+            ),
+            OwnedExtendedMessage::Close(object) => {
+                self.extended_immediate(Message::Close(object.as_ref()), out)
+            }
+        }
+    }
+
+    fn extended_immediate(
+        &mut self,
+        message: Message<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Flow, PgError> {
+        self.sync_replicated_catalog();
+        match message {
+            Message::Bind {
+                portal,
+                statement,
+                values,
+            } => self.extended_bind(portal, statement, values, out),
+            Message::Execute { portal, max_rows } => self.extended_execute(portal, max_rows, out),
+            Message::Parse {
+                statement,
+                sql,
+                types,
+            } => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let bytes = statement
+                            .len()
+                            .saturating_add(sql.len())
+                            .saturating_add(std::mem::size_of_val(types.as_slice()));
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Parse {
+                                    statement: statement.to_owned(),
+                                    sql: sql.to_owned(),
+                                    types,
+                                    _held,
+                                });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.parse(statement, sql, &types, out);
+                self.finish_extended_unit(done, out)
+            }
+            Message::Describe(object) => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let (owned, bytes) = match object {
+                            Object::Statement(name) => {
+                                (OwnedObject::Statement(name.to_owned()), name.len())
+                            }
+                            Object::Portal(name) => {
+                                (OwnedObject::Portal(name.to_owned()), name.len())
+                            }
+                        };
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Describe {
+                                    object: owned,
+                                    _held,
+                                });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.describe(object, out);
+                self.finish_extended_unit(done, out)
+            }
+            Message::Close(object) => {
+                match self.flush_fused(out)? {
+                    FlushOutcome::Done => {}
+                    FlushOutcome::Refused => return Ok(Flow::Refused),
+                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
+                    FlushOutcome::Waiting {
+                        holder,
+                        replay,
+                        running,
+                    } => {
+                        let (owned, bytes) = match object {
+                            Object::Statement(name) => {
+                                (OwnedObject::Statement(name.to_owned()), name.len())
+                            }
+                            Object::Portal(name) => {
+                                (OwnedObject::Portal(name.to_owned()), name.len())
+                            }
+                        };
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Close {
+                                    object: owned,
+                                    _held,
+                                });
+                        return self.suspend_fused(holder, replay, running, barrier, out);
+                    }
+                }
+                let done = self.close(object, out);
+                self.finish_extended_unit(done, out)
+            }
+        }
     }
 
     fn extended_bind(
@@ -4513,7 +5375,8 @@ impl Executor {
     ) -> Result<Flow, PgError> {
         let raw = values.into_bytes();
         // A READ ONLY transaction's INSERT goes through Bind, which refuses it.
-        let candidate = if self.block == Block::Failed || self.read_only {
+        // In replicated mode skip local `FusedBatch` so all writes commit uniformly via Raft.
+        let candidate = if self.block == Block::Failed || self.read_only || self.replica.is_some() {
             None
         } else {
             self.fetched(statement).ok().and_then(|prepared| {
@@ -4771,6 +5634,38 @@ impl Executor {
                 return self.suspend_fused(holder, replay, running, barrier, out);
             }
         }
+        let defer_implicit =
+            self.replica.is_some() && !matches!(self.block, Block::Explicit | Block::Failed);
+        if defer_implicit {
+            let mut staged = Vec::new();
+            let ran = self.execute(portal, max_rows, &mut staged);
+            let flow = match &ran {
+                // `CopyInResponse` MUST reach the client immediately so it sends `CopyData`.
+                Err(Stop::Copy(_)) => {
+                    out.extend_from_slice(&staged);
+                    self.executed(portal, ran, out)?
+                }
+                // `BEGIN`/`COMMIT`/`ROLLBACK` or read-only `SELECT` without active speculative
+                // writes: emit immediately; implicit DML/DDL stays deferred until `Sync` commits.
+                Ok(()) if self.replicated_spec.is_none() => {
+                    out.extend_from_slice(&staged);
+                    self.executed(portal, ran, out)?
+                }
+                Ok(()) => {
+                    self.replicated_deferred_out.extend_from_slice(&staged);
+                    self.executed(portal, ran, out)?
+                }
+                Err(Stop::Commit { .. }) => {
+                    self.replicated_deferred_out.extend_from_slice(&staged);
+                    self.executed(portal, ran, out)?
+                }
+                Err(_) => {
+                    drop(staged);
+                    self.executed(portal, ran, out)?
+                }
+            };
+            return self.launch_commit(flow, out);
+        }
         let ran = self.execute(portal, max_rows, out);
         let flow = self.executed(portal, ran, out)?;
         self.launch_commit(flow, out)
@@ -4822,7 +5717,10 @@ impl Drop for Executor {
                     }
                     drop(committing);
                 }
-                CommitState::Queued => {
+                CommitState::Queued
+                | CommitState::RaftReadIndex { .. }
+                | CommitState::RaftCommit { .. }
+                | CommitState::RaftOidFloor { .. } => {
                     drop(committing);
                 }
             }
@@ -4835,7 +5733,11 @@ impl Drop for Executor {
         {
             drop(running.statement);
         }
-        self.end();
+        if let (Some(spent), Some(rep)) = (self.end_returning_oid(), self.replica.as_ref()) {
+            let _ = rep
+                .handle
+                .advance_pg_next_oid_async(spent, self.replicated_deadline());
+        }
     }
 }
 
@@ -4849,6 +5751,9 @@ impl Statements for Executor {
     }
 
     fn mark(&self) -> DurableFence {
+        if self.replica.is_some() {
+            return DurableFence::ZERO;
+        }
         self.conn.as_ref().map_or(DurableFence::ZERO, |conn| {
             conn.last_versioned_commit_fence()
         })
@@ -4858,6 +5763,10 @@ impl Statements for Executor {
     /// (`last_versioned_commit_fence`), and the commits it read or was refused by
     /// (`last_dependency_fence`, `last_read_snapshot_fence`), as the SQLite wire fences its answers.
     fn fence(&self, mark: DurableFence) -> Option<DurableFence> {
+        if self.replica.is_some() {
+            // Replicated PG commits are already Raft-quorum durable before CommandComplete/RFQ.
+            return None;
+        }
         let (conn, storage) = (self.conn.as_ref()?, self.storage.as_ref()?);
         let committed = conn.last_versioned_commit_fence();
         let needed = committed
@@ -4872,6 +5781,9 @@ impl Statements for Executor {
     }
 
     fn durable(&self) -> DurableFence {
+        if self.replica.is_some() {
+            return DurableFence::MAX;
+        }
         self.storage
             .as_ref()
             .map_or(DurableFence::MAX, |storage| storage.durable_fence())
@@ -4885,6 +5797,9 @@ impl Statements for Executor {
         fence: DurableFence,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), PgError>> {
+        if self.replica.is_some() {
+            return Poll::Ready(Ok(()));
+        }
         let Some(storage) = &self.storage else {
             return Poll::Ready(Ok(()));
         };
@@ -4913,6 +5828,29 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
+        if let Some(rep) = self.replica.clone() {
+            self.sync_replicated_catalog();
+            if self.block == Block::None {
+                match rep.handle.read_index_async(self.replicated_deadline()) {
+                    Ok(waiter) => {
+                        self.committing = Some(Box::new(Committing {
+                            state: CommitState::RaftReadIndex {
+                                waiter,
+                                settled: None,
+                            },
+                            then: AfterCommit::ReplicatedSimpleQuery {
+                                sql: sql.to_owned(),
+                            },
+                        }));
+                        return Ok(Flow::Committing);
+                    }
+                    Err(refusal) => {
+                        wire::error_response(out, &refusal_to_pg_error(refusal))?;
+                        return Ok(Flow::Done);
+                    }
+                }
+            }
+        }
         match self.flush_fused(out)? {
             FlushOutcome::Done => {}
             FlushOutcome::Refused => return Ok(Flow::Refused),
@@ -4940,106 +5878,64 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
-        match message {
-            Message::Bind {
-                portal,
-                statement,
-                values,
-            } => self.extended_bind(portal, statement, values, out),
-            Message::Execute { portal, max_rows } => self.extended_execute(portal, max_rows, out),
-            Message::Parse {
-                statement,
-                sql,
-                types,
-            } => {
-                match self.flush_fused(out)? {
-                    FlushOutcome::Done => {}
-                    FlushOutcome::Refused => return Ok(Flow::Refused),
-                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
-                    FlushOutcome::Waiting {
-                        holder,
-                        replay,
-                        running,
-                    } => {
-                        let bytes = statement
-                            .len()
-                            .saturating_add(sql.len())
-                            .saturating_add(std::mem::size_of_val(types.as_slice()));
-                        let barrier =
-                            self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Parse {
-                                    statement: statement.to_owned(),
-                                    sql: sql.to_owned(),
-                                    types,
-                                    _held,
-                                });
-                        return self.suspend_fused(holder, replay, running, barrier, out);
+        if let Some(rep) = self.replica.clone() {
+            self.sync_replicated_catalog();
+            if self.block == Block::None && self.replicated_rp.is_none() {
+                let owned = match message {
+                    Message::Parse {
+                        statement,
+                        sql,
+                        types,
+                    } => OwnedExtendedMessage::Parse {
+                        statement: statement.to_owned(),
+                        sql: sql.to_owned(),
+                        types,
+                    },
+                    Message::Bind {
+                        portal,
+                        statement,
+                        values,
+                    } => OwnedExtendedMessage::Bind {
+                        portal: portal.to_owned(),
+                        statement: statement.to_owned(),
+                        raw_values: values.into_bytes().to_vec(),
+                    },
+                    Message::Describe(Object::Statement(name)) => {
+                        OwnedExtendedMessage::Describe(OwnedObject::Statement(name.to_owned()))
+                    }
+                    Message::Describe(Object::Portal(name)) => {
+                        OwnedExtendedMessage::Describe(OwnedObject::Portal(name.to_owned()))
+                    }
+                    Message::Execute { portal, max_rows } => OwnedExtendedMessage::Execute {
+                        portal: portal.to_owned(),
+                        max_rows,
+                    },
+                    Message::Close(Object::Statement(name)) => {
+                        OwnedExtendedMessage::Close(OwnedObject::Statement(name.to_owned()))
+                    }
+                    Message::Close(Object::Portal(name)) => {
+                        OwnedExtendedMessage::Close(OwnedObject::Portal(name.to_owned()))
+                    }
+                };
+                match rep.handle.read_index_async(self.replicated_deadline()) {
+                    Ok(waiter) => {
+                        self.committing = Some(Box::new(Committing {
+                            state: CommitState::RaftReadIndex {
+                                waiter,
+                                settled: None,
+                            },
+                            then: AfterCommit::ReplicatedExtended(Box::new(owned)),
+                        }));
+                        return Ok(Flow::Committing);
+                    }
+                    Err(refusal) => {
+                        wire::error_response(out, &refusal_to_pg_error(refusal))?;
+                        return Ok(Flow::Refused);
                     }
                 }
-                let done = self.parse(statement, sql, &types, out);
-                self.finish_extended_unit(done, out)
-            }
-            Message::Describe(object) => {
-                match self.flush_fused(out)? {
-                    FlushOutcome::Done => {}
-                    FlushOutcome::Refused => return Ok(Flow::Refused),
-                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
-                    FlushOutcome::Waiting {
-                        holder,
-                        replay,
-                        running,
-                    } => {
-                        let (owned, bytes) = match object {
-                            Object::Statement(name) => {
-                                (OwnedObject::Statement(name.to_owned()), name.len())
-                            }
-                            Object::Portal(name) => {
-                                (OwnedObject::Portal(name.to_owned()), name.len())
-                            }
-                        };
-                        let barrier =
-                            self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Describe {
-                                    object: owned,
-                                    _held,
-                                });
-                        return self.suspend_fused(holder, replay, running, barrier, out);
-                    }
-                }
-                let done = self.describe(object, out);
-                self.finish_extended_unit(done, out)
-            }
-            Message::Close(object) => {
-                match self.flush_fused(out)? {
-                    FlushOutcome::Done => {}
-                    FlushOutcome::Refused => return Ok(Flow::Refused),
-                    FlushOutcome::Fatal => return Ok(Flow::Fatal),
-                    FlushOutcome::Waiting {
-                        holder,
-                        replay,
-                        running,
-                    } => {
-                        let (owned, bytes) = match object {
-                            Object::Statement(name) => {
-                                (OwnedObject::Statement(name.to_owned()), name.len())
-                            }
-                            Object::Portal(name) => {
-                                (OwnedObject::Portal(name.to_owned()), name.len())
-                            }
-                        };
-                        let barrier =
-                            self.lease_charge(bytes)
-                                .map(|_held| DeferredBarrier::Close {
-                                    object: owned,
-                                    _held,
-                                });
-                        return self.suspend_fused(holder, replay, running, barrier, out);
-                    }
-                }
-                let done = self.close(object, out);
-                self.finish_extended_unit(done, out)
             }
         }
+        self.extended_immediate(message, out)
     }
 
     /// A `SELECT`, DML (`UPDATE`/`INSERT`/`DELETE`), or plain transaction-control (`BEGIN`/
@@ -5050,7 +5946,11 @@ impl Statements for Executor {
         unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Flow>, PgError> {
-        if self.conn.is_none() || self.fused.is_some() || self.block == Block::Failed {
+        if self.conn.is_none()
+            || self.replica.is_some()
+            || self.fused.is_some()
+            || self.block == Block::Failed
+        {
             return Ok(None);
         }
         let Ok(prepared) = self.fetched(unit.statement) else {
@@ -5101,6 +6001,9 @@ impl Statements for Executor {
             wire::error_response(out, &retired_connection_error())?;
             return Ok(Flow::Fatal);
         }
+        if !self.replicated_deferred_out.is_empty() {
+            out.extend_from_slice(&std::mem::take(&mut self.replicated_deferred_out));
+        }
         match self.flush_fused(out)? {
             FlushOutcome::Done => {
                 self.release_idle_lease();
@@ -5147,11 +6050,13 @@ impl Statements for Executor {
         }
         let defer_complete = matches!(message, Copy::Done)
             && matches!(self.block, Block::Started | Block::Implicit)
-            && matches!(
-                self.copying.as_ref(),
-                Some((_, Then::Query(query)))
-                    if query.at.saturating_add(1) >= query.statements.len()
-            );
+            && match self.copying.as_ref() {
+                Some((_, Then::Query(query))) => {
+                    query.at.saturating_add(1) >= query.statements.len()
+                }
+                Some((_, Then::Execute)) => self.replica.is_some(),
+                None => false,
+            };
         // `copy_message` drops `CopyIn` (including its `insert: Statement`) before returning,
         // so `launch_commit` submits `conn` only once no local `Statement` remains alive.
         let flow = if defer_complete {
@@ -5165,6 +6070,12 @@ impl Statements for Executor {
                 } else {
                     out.extend_from_slice(&staged);
                 }
+            } else if self.replica.is_some()
+                && matches!(self.block, Block::Started | Block::Implicit)
+                && self.replicated_spec.is_some()
+                && flow == Flow::Done
+            {
+                self.replicated_deferred_out.extend_from_slice(&staged);
             } else {
                 out.extend_from_slice(&staged);
             }
@@ -5324,6 +6235,31 @@ impl Statements for Executor {
                 Some(coalescer) => coalescer.poll(*ticket, cx),
                 None => Poll::Ready(()),
             },
+            CommitState::RaftReadIndex { waiter, settled }
+            | CommitState::RaftCommit { waiter, settled } => {
+                if settled.is_some() {
+                    return Poll::Ready(());
+                }
+                match waiter.poll(cx) {
+                    Poll::Ready(res) => {
+                        *settled = Some(res);
+                        Poll::Ready(())
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            CommitState::RaftOidFloor { waiter, settled } => {
+                if settled.is_some() {
+                    return Poll::Ready(());
+                }
+                match waiter.poll(cx) {
+                    Poll::Ready(res) => {
+                        *settled = Some(res);
+                        Poll::Ready(())
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
             CommitState::Queued => Poll::Ready(()),
         }
     }
@@ -5358,6 +6294,131 @@ impl Statements for Executor {
                 Poll::Ready(Err(error)) => self.fail_commit(committing.then, error, out),
             };
         }
+        match committing.state {
+            CommitState::RaftReadIndex {
+                mut waiter,
+                settled,
+            } => {
+                let res = match settled {
+                    Some(res) => res,
+                    None => {
+                        let waker = std::task::Waker::noop();
+                        let mut cx = Context::from_waker(waker);
+                        match waiter.poll(&mut cx) {
+                            Poll::Ready(res) => res,
+                            Poll::Pending => {
+                                committing.state = CommitState::RaftReadIndex {
+                                    waiter,
+                                    settled: None,
+                                };
+                                self.committing = Some(committing);
+                                return Ok(Flow::Committing);
+                            }
+                        }
+                    }
+                };
+                match res {
+                    Ok(rp) => {
+                        self.replicated_rp = Some(rp);
+                        let flow = self.succeed_commit(committing.then, out)?;
+                        return self.launch_commit(flow, out);
+                    }
+                    Err(refusal) => {
+                        return self.fail_commit(
+                            committing.then,
+                            refusal_to_pg_error(refusal),
+                            out,
+                        );
+                    }
+                }
+            }
+            CommitState::RaftCommit {
+                mut waiter,
+                settled,
+            } => {
+                let res = match settled {
+                    Some(res) => res,
+                    None => {
+                        let waker = std::task::Waker::noop();
+                        let mut cx = Context::from_waker(waker);
+                        match waiter.poll(&mut cx) {
+                            Poll::Ready(res) => res,
+                            Poll::Pending => {
+                                committing.state = CommitState::RaftCommit {
+                                    waiter,
+                                    settled: None,
+                                };
+                                self.committing = Some(committing);
+                                return Ok(Flow::Committing);
+                            }
+                        }
+                    }
+                };
+                match res {
+                    Ok(rp) => {
+                        self.replicated_rp = Some(rp);
+                        let flow = self.succeed_commit(committing.then, out)?;
+                        return self.launch_commit(flow, out);
+                    }
+                    Err(refusal) => {
+                        return self.fail_commit(
+                            committing.then,
+                            refusal_to_pg_error(refusal),
+                            out,
+                        );
+                    }
+                }
+            }
+            CommitState::RaftOidFloor {
+                mut waiter,
+                settled,
+            } => {
+                let res = match settled {
+                    Some(res) => res,
+                    None => {
+                        let waker = std::task::Waker::noop();
+                        let mut cx = Context::from_waker(waker);
+                        match waiter.poll(&mut cx) {
+                            Poll::Ready(res) => res,
+                            Poll::Pending => {
+                                committing.state = CommitState::RaftOidFloor {
+                                    waiter,
+                                    settled: None,
+                                };
+                                self.committing = Some(committing);
+                                return Ok(Flow::Committing);
+                            }
+                        }
+                    }
+                };
+                match res {
+                    Ok(()) => {
+                        let flow = self.succeed_commit(committing.then, out)?;
+                        return self.launch_commit(flow, out);
+                    }
+                    Err(refusal) => {
+                        return self.fail_commit(
+                            committing.then,
+                            refusal_to_pg_error(refusal),
+                            out,
+                        );
+                    }
+                }
+            }
+            CommitState::InFlight(pending) => {
+                committing.state = CommitState::InFlight(pending);
+            }
+            CommitState::Queued => {
+                committing.state = CommitState::Queued;
+            }
+            CommitState::Coalesced(_) => {
+                return self.fail_commit(
+                    committing.then,
+                    internal("coalesced commit state handled earlier"),
+                    out,
+                );
+            }
+        }
         let outcome = match &mut committing.state {
             CommitState::InFlight(pending) => match pending.try_take() {
                 Poll::Pending => {
@@ -5374,10 +6435,13 @@ impl Statements for Executor {
                 };
                 Ok(CommitOutcome::Completed(result))
             }
-            CommitState::Coalesced(_) => {
+            CommitState::Coalesced(_)
+            | CommitState::RaftReadIndex { .. }
+            | CommitState::RaftCommit { .. }
+            | CommitState::RaftOidFloor { .. } => {
                 return self.fail_commit(
                     committing.then,
-                    internal("coalesced commit state handled earlier"),
+                    internal("async commit state handled earlier"),
                     out,
                 );
             }

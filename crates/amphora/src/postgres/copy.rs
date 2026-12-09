@@ -1128,15 +1128,12 @@ impl Executor {
                 Ok(Flow::Done)
             }
             (Err(error), then) => {
-                if copy.own {
-                    self.end();
-                }
                 drop(copy);
-                self.refused(&error, out)?;
-                Ok(match then {
+                let flow_on_done = match then {
                     Then::Query(_) => Flow::Done,
                     Then::Execute => Flow::Refused,
-                })
+                };
+                self.refuse_or_replicate_oid(&error, flow_on_done, out)
             }
         }
     }

@@ -1,0 +1,1332 @@
+//! End-to-end integration tests for Replicated PostgreSQL 19 on Amphora's unified `Versioned`
+//! Raft engine (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §S2b).
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros
+    )
+)]
+
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use amphora::daemon::{ClusterMode, Daemon, PgTlsMode, ServerSpec};
+use amphora::postgres::listener::StoredRoles;
+use amphora::postgres::scram;
+use amphora::serve;
+use amphora_api::replication::Durability;
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+const USER_ALICE: &str = "alice";
+const PASS_ALICE: &str = "alice-quorum-secret-19";
+const USER_BOB: &str = "bob";
+const PASS_BOB: &str = "bob-quorum-secret-19";
+
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn format_scram_verifier(password: &str, salt: &[u8], iterations: u32) -> String {
+    let salted = pg_salted_password(password, salt, iterations);
+    let client_key = pg_hmac(&salted, b"Client Key");
+    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let server_key = pg_hmac(&salted, b"Server Key");
+    format!(
+        "SCRAM-SHA-256${iterations}:{}${}:{}",
+        scram::base64_encode(salt),
+        scram::base64_encode(&stored_key),
+        scram::base64_encode(&server_key),
+    )
+}
+
+fn test_roles() -> StoredRoles {
+    let salt = [0x37u8; 16];
+    let alice_v = format_scram_verifier(PASS_ALICE, &salt, 4096);
+    let bob_v = format_scram_verifier(PASS_BOB, &salt, 4096);
+    let text = format!("{USER_ALICE} {alice_v} superuser\n{USER_BOB} {bob_v}\n");
+    StoredRoles::parse(&text).unwrap()
+}
+
+// =============================================================================
+// Minimal synchronous PostgreSQL v3 wire client (Simple, Extended, COPY, SCRAM)
+// =============================================================================
+
+struct PgClient {
+    stream: TcpStream,
+    held: Vec<u8>,
+}
+
+fn pg_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn pg_salted_password(password: &str, salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = pg_hmac(password.as_bytes(), &block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = pg_hmac(password.as_bytes(), &u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+fn pg_frontend(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut m = vec![tag];
+    m.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
+    m.extend_from_slice(body);
+    m
+}
+
+fn pg_startup_packet(user: &str) -> Vec<u8> {
+    let mut body = 0x0003_0000u32.to_be_bytes().to_vec();
+    body.extend_from_slice(b"user\0");
+    body.extend_from_slice(user.as_bytes());
+    body.extend_from_slice(b"\0database\0");
+    body.extend_from_slice(user.as_bytes());
+    body.extend_from_slice(b"\0\0");
+    let mut p = u32::try_from(body.len() + 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    p.extend_from_slice(&body);
+    p
+}
+
+fn pg_error_fields(body: &[u8]) -> Vec<(u8, String)> {
+    body.split(|&b| b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| (f[0], String::from_utf8_lossy(&f[1..]).into_owned()))
+        .collect()
+}
+
+fn error_sqlstate(fields: &[(u8, String)]) -> Option<&str> {
+    fields
+        .iter()
+        .find(|(k, _)| *k == b'C')
+        .map(|(_, v)| v.as_str())
+}
+
+#[derive(Debug, Default)]
+struct QueryResult {
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+    tags: Vec<String>,
+    errors: Vec<Vec<(u8, String)>>,
+    tx_status: u8,
+}
+
+impl QueryResult {
+    fn first_sqlstate(&self) -> Option<&str> {
+        self.errors.first().and_then(|e| error_sqlstate(e))
+    }
+
+    fn assert_ok(&self, ctx: &str) {
+        assert!(
+            self.errors.is_empty(),
+            "{ctx}: expected no PG errors, got {:?}",
+            self.errors
+        );
+    }
+}
+
+fn decode_messages(msgs: Vec<(u8, Vec<u8>)>) -> QueryResult {
+    let mut res = QueryResult::default();
+    for (tag, body) in msgs {
+        match tag {
+            b'T' => {
+                let count = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2;
+                res.columns.clear();
+                for _ in 0..count {
+                    let end = pos + body[pos..].iter().position(|&b| b == 0).unwrap();
+                    res.columns
+                        .push(String::from_utf8(body[pos..end].to_vec()).unwrap());
+                    pos = end + 1 + 18;
+                }
+            }
+            b'D' => {
+                let count = u16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut pos = 2;
+                let mut row = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = i32::from_be_bytes(body[pos..pos + 4].try_into().unwrap());
+                    pos += 4;
+                    if len < 0 {
+                        row.push(None);
+                    } else {
+                        let len = usize::try_from(len).unwrap();
+                        row.push(Some(
+                            String::from_utf8(body[pos..pos + len].to_vec()).unwrap(),
+                        ));
+                        pos += len;
+                    }
+                }
+                res.rows.push(row);
+            }
+            b'C' => {
+                let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+                res.tags
+                    .push(String::from_utf8(body[..end].to_vec()).unwrap());
+            }
+            b'E' => {
+                res.errors.push(pg_error_fields(&body));
+            }
+            b'Z' => {
+                if let Some(&st) = body.first() {
+                    res.tx_status = st;
+                }
+            }
+            _ => {}
+        }
+    }
+    res
+}
+
+impl PgClient {
+    fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Self {
+            stream,
+            held: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    fn try_send(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
+    fn recv(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if self.held.len() >= 5 {
+                let len = usize::try_from(u32::from_be_bytes(self.held[1..5].try_into().unwrap()))
+                    .unwrap();
+                if self.held.len() > len {
+                    let msg: Vec<u8> = self.held.drain(..=len).collect();
+                    return Some((msg[0], msg[5..].to_vec()));
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            let n = self.stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            self.held.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn try_log_in(&mut self, user: &str, pass: &str) -> Result<(), Vec<(u8, String)>> {
+        self.send(&pg_startup_packet(user));
+        let (tag, body) = self.recv().expect("server replied to startup");
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &10i32.to_be_bytes()[..]));
+        let client_first_bare = "n=,r=s2bReplNonce0001";
+        let data = format!("n,,{client_first_bare}");
+        let mut initial = scram::MECHANISM.as_bytes().to_vec();
+        initial.push(0);
+        initial.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+        initial.extend_from_slice(data.as_bytes());
+        self.send(&pg_frontend(b'p', &initial));
+
+        let (tag, body) = self.recv().unwrap();
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &11i32.to_be_bytes()[..]));
+        let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+        let attr = |name: &str| {
+            server_first
+                .split(',')
+                .find_map(|a| a.strip_prefix(name))
+                .unwrap()
+                .to_owned()
+        };
+        let salted = pg_salted_password(
+            pass,
+            &scram::base64_decode(attr("s=").as_bytes()).unwrap(),
+            attr("i=").parse().unwrap(),
+        );
+        let client_key = pg_hmac(&salted, b"Client Key");
+        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let without_proof = format!("c={},r={}", scram::base64_encode(b"n,,"), attr("r="));
+        let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+        let signature = pg_hmac(&stored_key, auth_message.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(signature)
+            .map(|(k, s)| k ^ s)
+            .collect();
+        self.send(&pg_frontend(
+            b'p',
+            format!("{without_proof},p={}", scram::base64_encode(&proof)).as_bytes(),
+        ));
+
+        let (tag, body) = self.recv().unwrap();
+        if tag == b'E' {
+            return Err(pg_error_fields(&body));
+        }
+        assert_eq!((tag, &body[..4]), (b'R', &12i32.to_be_bytes()[..]));
+        let (tag, body) = self.recv().unwrap();
+        assert_eq!((tag, body), (b'R', 0i32.to_be_bytes().to_vec()));
+        loop {
+            match self.recv().unwrap() {
+                (b'S' | b'K', _) => {}
+                (b'Z', _) => break,
+                (b'E', err) => return Err(pg_error_fields(&err)),
+                other => panic!("unexpected before ReadyForQuery: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn log_in_alice(addr: SocketAddr) -> Self {
+        let mut c = Self::connect(addr);
+        c.try_log_in(USER_ALICE, PASS_ALICE).unwrap();
+        c
+    }
+
+    fn simple(&mut self, sql: &str) -> QueryResult {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.send(&pg_frontend(b'Q', &body));
+        self.read_until_rfq()
+    }
+
+    fn try_simple(&mut self, sql: &str) -> Option<QueryResult> {
+        let mut body = sql.as_bytes().to_vec();
+        body.push(0);
+        self.try_send(&pg_frontend(b'Q', &body)).ok()?;
+        let mut msgs = Vec::new();
+        loop {
+            let msg = self.recv()?;
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return Some(decode_messages(msgs));
+            }
+        }
+    }
+
+    fn read_until_rfq(&mut self) -> QueryResult {
+        let mut msgs = Vec::new();
+        loop {
+            let msg = self.recv().expect("server answered before closing");
+            let done = msg.0 == b'Z';
+            msgs.push(msg);
+            if done {
+                return decode_messages(msgs);
+            }
+        }
+    }
+
+    fn parse_sync(&mut self, name: &str, sql: &str) -> QueryResult {
+        let mut parse_body = Vec::new();
+        parse_body.extend_from_slice(name.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(sql.as_bytes());
+        parse_body.push(0);
+        parse_body.extend_from_slice(&0i16.to_be_bytes());
+        let mut wire = pg_frontend(b'P', &parse_body);
+        wire.extend_from_slice(&pg_frontend(b'S', &[]));
+        self.send(&wire);
+        self.read_until_rfq()
+    }
+
+    fn bind_describe_execute_sync(
+        &mut self,
+        portal: &str,
+        stmt: &str,
+        params: &[Option<&str>],
+    ) -> QueryResult {
+        let mut bind_body = Vec::new();
+        bind_body.extend_from_slice(portal.as_bytes());
+        bind_body.push(0);
+        bind_body.extend_from_slice(stmt.as_bytes());
+        bind_body.push(0);
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // param format count (all text)
+        bind_body.extend_from_slice(&i16::try_from(params.len()).unwrap().to_be_bytes());
+        for p in params {
+            match p {
+                None => bind_body.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(s) => {
+                    bind_body.extend_from_slice(&i32::try_from(s.len()).unwrap().to_be_bytes());
+                    bind_body.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        bind_body.extend_from_slice(&0i16.to_be_bytes()); // result format count (all text)
+
+        let mut desc_body = vec![b'P'];
+        desc_body.extend_from_slice(portal.as_bytes());
+        desc_body.push(0);
+
+        let mut exec_body = Vec::new();
+        exec_body.extend_from_slice(portal.as_bytes());
+        exec_body.push(0);
+        exec_body.extend_from_slice(&0i32.to_be_bytes()); // max_rows = 0 (all)
+
+        let mut wire = pg_frontend(b'B', &bind_body);
+        wire.extend_from_slice(&pg_frontend(b'D', &desc_body));
+        wire.extend_from_slice(&pg_frontend(b'E', &exec_body));
+        wire.extend_from_slice(&pg_frontend(b'S', &[]));
+        self.send(&wire);
+        self.read_until_rfq()
+    }
+
+    fn copy_from_stdin(&mut self, copy_sql: &str, chunks: &[&[u8]]) -> QueryResult {
+        let mut body = copy_sql.as_bytes().to_vec();
+        body.push(0);
+        self.send(&pg_frontend(b'Q', &body));
+        loop {
+            let (tag, body) = self.recv().expect("server answered COPY");
+            match tag {
+                b'G' => break,
+                b'E' => {
+                    let mut msgs = vec![(tag, body)];
+                    loop {
+                        let m = self.recv().unwrap();
+                        let done = m.0 == b'Z';
+                        msgs.push(m);
+                        if done {
+                            return decode_messages(msgs);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for chunk in chunks {
+            self.send(&pg_frontend(b'd', chunk));
+        }
+        self.send(&pg_frontend(b'c', &[]));
+        self.read_until_rfq()
+    }
+}
+
+// =============================================================================
+// 3-Node Replicated PostgreSQL 19 Cluster Harness
+// =============================================================================
+
+struct PgCluster {
+    _dir: tempfile::TempDir,
+    node_dirs: [PathBuf; 3],
+    native_ports: [u16; 3],
+    members: Vec<serve::Member>,
+    secret: Vec<u8>,
+    daemons: [Option<Daemon>; 3],
+}
+
+impl PgCluster {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let native_ports = [free_port(), free_port(), free_port()];
+        let members: Vec<serve::Member> = (0..3)
+            .map(|i| serve::Member {
+                node: (i as u64) + 1,
+                addr: format!("127.0.0.1:{}", native_ports[i]),
+            })
+            .collect();
+        let secret = vec![0xA5u8; 32];
+        let node_dirs = [
+            dir.path().join("node1"),
+            dir.path().join("node2"),
+            dir.path().join("node3"),
+        ];
+        let mut cluster = Self {
+            _dir: dir,
+            node_dirs,
+            native_ports,
+            members,
+            secret,
+            daemons: [None, None, None],
+        };
+        for i in 0..3 {
+            cluster.start_node(i);
+        }
+        cluster.wait_pg_leader(Duration::from_secs(20));
+        cluster
+    }
+
+    fn node_spec(&self, idx: usize) -> ServerSpec {
+        let node_id = (idx as u64) + 1;
+        let mut spec = ServerSpec::local(self.node_dirs[idx].clone());
+        spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        spec.native_listen = Some(SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            self.native_ports[idx],
+        )));
+        spec.local_owner = None;
+        spec.metrics_listen = None;
+        spec.install_signals = false;
+        spec.cores = Some(2);
+        spec.pg_roles = Some(test_roles());
+        spec.pg_tls_mode = PgTlsMode::Optional;
+        spec.cluster_secret = Some(self.secret.clone());
+        spec.deadline = Duration::from_secs(10);
+        spec.cluster = ClusterMode::Replicated {
+            node_id,
+            voters: vec![1, 2, 3],
+            peers: self.members.clone(),
+            region: None,
+            durability: Durability::Persisted,
+            quorum_guard: false,
+        };
+        spec
+    }
+
+    fn start_node(&mut self, idx: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let spec = self.node_spec(idx);
+            match Daemon::start(spec) {
+                Ok(d) => {
+                    self.daemons[idx] = Some(d);
+                    return;
+                }
+                Err(e)
+                    if Instant::now() < deadline
+                        && format!("{e:#}").contains("the OS refused bind") =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("starting node {}: {e:#}", idx + 1),
+            }
+        }
+    }
+
+    /// Abruptly kills a node by dropping its `Daemon` without graceful leadership transfer.
+    fn kill_node(&mut self, idx: usize) {
+        let _ = self.daemons[idx].take();
+    }
+
+    fn pg_addr(&self, idx: usize) -> SocketAddr {
+        self.daemons[idx].as_ref().unwrap().pg_addr().unwrap()
+    }
+
+    fn pg_replica(&self, idx: usize) -> amphora::replication::ReplicaHandle {
+        self.daemons[idx].as_ref().unwrap().pg_replica().unwrap()
+    }
+
+    fn wait_pg_leader(&self, timeout: Duration) -> (usize, u64) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for idx in 0..3 {
+                if let Some(d) = &self.daemons[idx]
+                    && let Some(rep) = d.pg_replica()
+                    && let Ok(st) = rep.status()
+                    && st.leader == (idx as u64) + 1
+                    && st.term > 0
+                {
+                    // Ensure at least one follower also observes this leader & term.
+                    let mut followers_agree = 0usize;
+                    for other in 0..3 {
+                        if other != idx
+                            && let Some(od) = &self.daemons[other]
+                            && let Some(orep) = od.pg_replica()
+                            && let Ok(ost) = orep.status()
+                            && ost.leader == st.leader
+                            && ost.term == st.term
+                        {
+                            followers_agree += 1;
+                        }
+                    }
+                    if followers_agree >= 1 {
+                        return (idx, st.term);
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PG Raft group leader election"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_new_pg_leader(
+        &self,
+        old_leader: usize,
+        old_term: u64,
+        timeout: Duration,
+    ) -> (usize, u64) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            for idx in 0..3 {
+                if idx == old_leader {
+                    continue;
+                }
+                if let Some(d) = &self.daemons[idx]
+                    && let Some(rep) = d.pg_replica()
+                    && let Ok(st) = rep.status()
+                    && st.leader == (idx as u64) + 1
+                    && st.term > old_term
+                {
+                    return (idx, st.term);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for new PG leader after killing node {}",
+                old_leader + 1
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn followers_of(&self, leader: usize) -> Vec<usize> {
+        (0..3)
+            .filter(|&i| i != leader && self.daemons[i].is_some())
+            .collect()
+    }
+
+    fn shutdown_all(mut self) {
+        for slot in &mut self.daemons {
+            if let Some(d) = slot.take() {
+                let _ = d.shutdown();
+            }
+        }
+    }
+}
+
+fn query_pg_class_oid(client: &mut PgClient, table_name: &str) -> u32 {
+    let res = client.simple(&format!(
+        "SELECT oid FROM pg_class WHERE relname = '{table_name}'"
+    ));
+    res.assert_ok("query pg_class oid");
+    assert_eq!(
+        res.rows.len(),
+        1,
+        "expected exactly 1 pg_class row for {table_name}, got {:?}",
+        res.rows
+    );
+    res.rows[0][0].as_deref().unwrap().parse::<u32>().unwrap()
+}
+
+// =============================================================================
+// 1. Simple, Extended, Explicit BEGIN..COMMIT / ROLLBACK / 25P02, and COPY FROM
+//    STDIN from BOTH Leader AND Follower PG Clients
+// =============================================================================
+
+#[test]
+fn replicated_pg_simple_extended_txn_and_copy_from_leader_and_follower() {
+    let cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let followers = cluster.followers_of(leader);
+    let follower_a = followers[0];
+    let follower_b = followers[1];
+
+    let mut c_leader = PgClient::log_in_alice(cluster.pg_addr(leader));
+    let mut c_fa = PgClient::log_in_alice(cluster.pg_addr(follower_a));
+    let mut c_fb = PgClient::log_in_alice(cluster.pg_addr(follower_b));
+
+    // (1) Simple query DDL + DML from BOTH leader and follower
+    c_leader
+        .simple("CREATE TABLE items (id integer NOT NULL, src text NOT NULL, val integer NOT NULL); ALTER TABLE items ADD PRIMARY KEY (id)")
+        .assert_ok("leader CREATE TABLE");
+    c_fa.simple("CREATE INDEX items_val_idx ON items (val)")
+        .assert_ok("follower CREATE INDEX");
+    c_leader
+        .simple("INSERT INTO items VALUES (1, 'leader-simple', 10)")
+        .assert_ok("leader simple INSERT");
+    c_fa.simple("INSERT INTO items VALUES (2, 'follower-simple', 20)")
+        .assert_ok("follower simple INSERT");
+    c_fb.simple("UPDATE items SET val = 25 WHERE id = 2")
+        .assert_ok("follower simple UPDATE");
+
+    // (2) Extended query (Parse/Bind/Describe/Execute/Sync) from BOTH leader and follower
+    c_leader
+        .parse_sync(
+            "ins_l",
+            "INSERT INTO items (id, src, val) VALUES ($1, $2, $3)",
+        )
+        .assert_ok("leader Parse");
+    c_fa.parse_sync(
+        "ins_f",
+        "INSERT INTO items (id, src, val) VALUES ($1, $2, $3)",
+    )
+    .assert_ok("follower Parse");
+    c_leader
+        .bind_describe_execute_sync("", "ins_l", &[Some("3"), Some("leader-ext"), Some("30")])
+        .assert_ok("leader extended INSERT #1");
+    c_leader
+        .bind_describe_execute_sync("", "ins_l", &[Some("4"), Some("leader-ext-2"), Some("40")])
+        .assert_ok("leader extended INSERT #2");
+    c_fa.bind_describe_execute_sync("", "ins_f", &[Some("5"), Some("follower-ext"), Some("50")])
+        .assert_ok("follower extended INSERT #1");
+    c_fa.bind_describe_execute_sync(
+        "",
+        "ins_f",
+        &[Some("6"), Some("follower-ext-2"), Some("60")],
+    )
+    .assert_ok("follower extended INSERT #2");
+
+    // (3) Explicit BEGIN..COMMIT, ROLLBACK, and 25P02 aborted-txn from BOTH leader and follower
+    for (label, client, base_id) in [("leader", &mut c_leader, 100), ("follower", &mut c_fa, 200)] {
+        // Explicit BEGIN..COMMIT with own-write read before COMMIT
+        client.simple("BEGIN").assert_ok(label);
+        client
+            .simple(&format!(
+                "INSERT INTO items VALUES ({base_id}, '{label}-tx', {base_id})"
+            ))
+            .assert_ok(label);
+        client
+            .simple(&format!(
+                "INSERT INTO items VALUES ({}, '{label}-tx-2', {})",
+                base_id + 1,
+                base_id + 1
+            ))
+            .assert_ok(label);
+        let own = client.simple(&format!(
+            "SELECT count(*) FROM items WHERE id IN ({base_id}, {})",
+            base_id + 1
+        ));
+        own.assert_ok(label);
+        assert_eq!(own.rows, vec![vec![Some("2".to_owned())]]);
+        let committed = client.simple("COMMIT");
+        committed.assert_ok(label);
+        assert_eq!(committed.tags, vec!["COMMIT"]);
+
+        // Explicit ROLLBACK leaves zero rows
+        client.simple("BEGIN").assert_ok(label);
+        client
+            .simple(&format!(
+                "INSERT INTO items VALUES ({}, '{label}-rb', 999)",
+                base_id + 50
+            ))
+            .assert_ok(label);
+        let rb = client.simple("ROLLBACK");
+        rb.assert_ok(label);
+        assert_eq!(rb.tags, vec!["ROLLBACK"]);
+
+        // 25P02 aborted transaction semantics
+        client.simple("BEGIN").assert_ok(label);
+        client
+            .simple(&format!(
+                "INSERT INTO items VALUES ({}, '{label}-abort', 888)",
+                base_id + 60
+            ))
+            .assert_ok(label);
+        let dup = client.simple("INSERT INTO items VALUES (1, 'dup-pk', 0)");
+        assert_eq!(
+            dup.first_sqlstate(),
+            Some("23505"),
+            "{label}: duplicate PK must fail with 23505"
+        );
+        assert_eq!(dup.tx_status, b'E', "{label}: tx_status must enter 'E'");
+        let ignored = client.simple("SELECT 1");
+        assert_eq!(
+            ignored.first_sqlstate(),
+            Some("25P02"),
+            "{label}: command in aborted block must return 25P02"
+        );
+        let recover = client.simple("ROLLBACK");
+        recover.assert_ok(label);
+        assert_eq!(
+            recover.tx_status, b'I',
+            "{label}: ROLLBACK must restore idle"
+        );
+    }
+
+    // (4) COPY FROM STDIN from BOTH leader and follower
+    let copy_l = c_leader.copy_from_stdin(
+        "COPY items (id, src, val) FROM STDIN",
+        &[b"300\tleader-copy-1\t300\n301\tleader-copy-2\t301\n"],
+    );
+    copy_l.assert_ok("leader COPY FROM STDIN");
+    assert_eq!(copy_l.tags, vec!["COPY 2"]);
+
+    let copy_f = c_fb.copy_from_stdin(
+        "COPY items (id, src, val) FROM STDIN WITH (FORMAT csv)",
+        &[b"400,follower-copy-1,400\n", b"401,follower-copy-2,401\n"],
+    );
+    copy_f.assert_ok("follower COPY FROM STDIN");
+    assert_eq!(copy_f.tags, vec!["COPY 2"]);
+
+    // Verify exact linearizable equality on ALL 3 nodes with 0 mismatches!
+    let expected: Vec<Vec<Option<String>>> = vec![
+        vec![
+            Some("1".into()),
+            Some("leader-simple".into()),
+            Some("10".into()),
+        ],
+        vec![
+            Some("2".into()),
+            Some("follower-simple".into()),
+            Some("25".into()),
+        ],
+        vec![
+            Some("3".into()),
+            Some("leader-ext".into()),
+            Some("30".into()),
+        ],
+        vec![
+            Some("4".into()),
+            Some("leader-ext-2".into()),
+            Some("40".into()),
+        ],
+        vec![
+            Some("5".into()),
+            Some("follower-ext".into()),
+            Some("50".into()),
+        ],
+        vec![
+            Some("6".into()),
+            Some("follower-ext-2".into()),
+            Some("60".into()),
+        ],
+        vec![
+            Some("100".into()),
+            Some("leader-tx".into()),
+            Some("100".into()),
+        ],
+        vec![
+            Some("101".into()),
+            Some("leader-tx-2".into()),
+            Some("101".into()),
+        ],
+        vec![
+            Some("200".into()),
+            Some("follower-tx".into()),
+            Some("200".into()),
+        ],
+        vec![
+            Some("201".into()),
+            Some("follower-tx-2".into()),
+            Some("201".into()),
+        ],
+        vec![
+            Some("300".into()),
+            Some("leader-copy-1".into()),
+            Some("300".into()),
+        ],
+        vec![
+            Some("301".into()),
+            Some("leader-copy-2".into()),
+            Some("301".into()),
+        ],
+        vec![
+            Some("400".into()),
+            Some("follower-copy-1".into()),
+            Some("400".into()),
+        ],
+        vec![
+            Some("401".into()),
+            Some("follower-copy-2".into()),
+            Some("401".into()),
+        ],
+    ];
+    for (name, client) in [
+        ("leader", &mut c_leader),
+        ("follower_a", &mut c_fa),
+        ("follower_b", &mut c_fb),
+    ] {
+        let got = client.simple("SELECT id, src, val FROM items ORDER BY id");
+        got.assert_ok(name);
+        assert_eq!(got.rows, expected, "{name} diverged from expected rows");
+    }
+
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// 2. Wait-Free Linearizable `ReadIndex` MVCC Reads on Leader & Followers
+// =============================================================================
+
+#[test]
+fn replicated_pg_wait_free_read_index_linearizability() {
+    let cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let followers = cluster.followers_of(leader);
+
+    let mut clients: Vec<PgClient> = (0..3)
+        .map(|i| PgClient::log_in_alice(cluster.pg_addr(i)))
+        .collect();
+    clients[leader]
+        .simple("CREATE TABLE seq_log (k integer NOT NULL, v integer NOT NULL); ALTER TABLE seq_log ADD PRIMARY KEY (k)")
+        .assert_ok("CREATE TABLE");
+    for c in &mut clients {
+        c.parse_sync("sel_v", "SELECT v FROM seq_log WHERE k = $1")
+            .assert_ok("Parse SELECT");
+    }
+
+    // Alternate writes across leader and both followers; IMMEDIATELY assert every node reads the
+    // exact committed value via both Simple and Extended ReadIndex queries (0 stale reads).
+    let writers = [leader, followers[0], followers[1]];
+    for step in 1..=24i32 {
+        let w = writers[usize::try_from(step).unwrap() % writers.len()];
+        clients[w]
+            .simple(&format!(
+                "INSERT INTO seq_log VALUES ({step}, {})",
+                step * 10
+            ))
+            .assert_ok("sequential INSERT");
+
+        for (node_idx, reader) in clients.iter_mut().enumerate() {
+            let simple_r = reader.simple(&format!("SELECT v FROM seq_log WHERE k = {step}"));
+            simple_r.assert_ok("linearizable simple SELECT");
+            assert_eq!(
+                simple_r.rows,
+                vec![vec![Some((step * 10).to_string())]],
+                "stale simple read on node {} right after step {step}",
+                node_idx + 1
+            );
+
+            let ext_r = reader.bind_describe_execute_sync("", "sel_v", &[Some(&step.to_string())]);
+            ext_r.assert_ok("linearizable extended SELECT");
+            assert_eq!(
+                ext_r.rows,
+                vec![vec![Some((step * 10).to_string())]],
+                "stale extended read on node {} right after step {step}",
+                node_idx + 1
+            );
+        }
+    }
+
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// 3. PgCatalog, Prepared/WireTemplate & Portal Invalidation Across DDL,
+//    Streaming Snapshot `install()`, and Leader Failover
+// =============================================================================
+
+#[test]
+fn replicated_pg_catalog_and_portal_invalidation_across_ddl_snapshot_and_failover() {
+    let mut cluster = PgCluster::start();
+    let (leader, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let followers = cluster.followers_of(leader);
+    let f1 = followers[0];
+    let f2 = followers[1];
+
+    let mut c_leader = PgClient::log_in_alice(cluster.pg_addr(leader));
+    let mut c_f1 = PgClient::log_in_alice(cluster.pg_addr(f1));
+    let mut c_f2 = PgClient::log_in_alice(cluster.pg_addr(f2));
+
+    c_leader
+        .simple("CREATE TABLE evolve (id integer NOT NULL, a text); ALTER TABLE evolve ADD PRIMARY KEY (id)")
+        .assert_ok("CREATE TABLE evolve");
+    c_leader
+        .simple("INSERT INTO evolve VALUES (1, 'v1')")
+        .assert_ok("INSERT v1");
+
+    // Warm PgCatalog, Prepared::analyzed (WireTemplatePlan), and Prepared::compiled (BridgedAst)
+    // on ALL 3 long-lived sessions.
+    for c in [&mut c_leader, &mut c_f1, &mut c_f2] {
+        c.parse_sync("q_all", "SELECT * FROM evolve ORDER BY id")
+            .assert_ok("Parse q_all");
+        let warm = c.bind_describe_execute_sync("", "q_all", &[]);
+        warm.assert_ok("warm SELECT *");
+        assert_eq!(warm.columns, vec!["id", "a"]);
+        assert_eq!(warm.rows, vec![vec![Some("1".into()), Some("v1".into())]]);
+    }
+
+    // (a) DDL invalidation on existing sessions across leader + followers
+    c_f1.simple("ALTER TABLE evolve ADD COLUMN b integer")
+        .assert_ok("follower ALTER TABLE ADD COLUMN");
+    c_leader
+        .simple("INSERT INTO evolve (id, a, b) VALUES (2, 'v2', 42)")
+        .assert_ok("INSERT with new column");
+
+    for (name, c) in [
+        ("leader", &mut c_leader),
+        ("f1", &mut c_f1),
+        ("f2", &mut c_f2),
+    ] {
+        let after = c.simple("SELECT id, a, b FROM evolve ORDER BY id");
+        after.assert_ok(name);
+        assert_eq!(
+            after.rows,
+            vec![
+                vec![Some("1".into()), Some("v1".into()), None],
+                vec![Some("2".into()), Some("v2".into()), Some("42".into())],
+            ],
+            "{name} must observe ALTER TABLE column immediately"
+        );
+        // Existing prepared statement `SELECT *` must re-analyze against invalidated catalog!
+        let re_exec = c.bind_describe_execute_sync("", "q_all", &[]);
+        re_exec.assert_ok(name);
+        assert_eq!(
+            re_exec.columns,
+            vec!["id", "a", "b"],
+            "{name} prepared statement must drop stale WireTemplate/RowDesc after DDL"
+        );
+    }
+
+    // (b) Streaming snapshot `install()` invalidation: stop f2, advance + compact leader log,
+    //     restart f2 so it catches up via streaming snapshot!
+    drop(c_f2);
+    cluster.kill_node(f2);
+    for i in 10..35i32 {
+        c_leader
+            .simple(&format!(
+                "INSERT INTO evolve (id, a, b) VALUES ({i}, 'snap-{i}', {i})"
+            ))
+            .assert_ok("post-stop INSERT");
+    }
+    c_leader
+        .simple("CREATE TABLE post_snap (k integer NOT NULL, label text); ALTER TABLE post_snap ADD PRIMARY KEY (k)")
+        .assert_ok("CREATE TABLE post_snap");
+    c_leader
+        .simple("INSERT INTO post_snap VALUES (99, 'via-snapshot')")
+        .assert_ok("INSERT post_snap");
+
+    // Compact leader's PG Raft log so restarted f2 MUST install a streaming snapshot.
+    let compacted = cluster
+        .pg_replica(leader)
+        .compact_log(0, Instant::now() + Duration::from_secs(10))
+        .expect("leader compact_log");
+    assert!(
+        compacted,
+        "leader PG Raft log must compact before restarting f2"
+    );
+
+    cluster.start_node(f2);
+    let snap_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if cluster.pg_replica(f2).snapshot_stats().inbound_completed > 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < snap_deadline,
+            "restarted lagging follower f2 did not complete streaming snapshot install"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let mut c_f2 = PgClient::log_in_alice(cluster.pg_addr(f2));
+    let snap_check = c_f2.simple("SELECT k, label FROM post_snap");
+    snap_check.assert_ok("f2 post-snapshot SELECT");
+    assert_eq!(
+        snap_check.rows,
+        vec![vec![Some("99".into()), Some("via-snapshot".into())]]
+    );
+    let evolve_cnt = c_f2.simple("SELECT count(*) FROM evolve");
+    evolve_cnt.assert_ok("f2 evolve count");
+    assert_eq!(evolve_cnt.rows, vec![vec![Some("27".into())]]);
+
+    // (c) Leader failover catalog invalidation on existing surviving follower session
+    drop(c_leader);
+    cluster.kill_node(leader);
+    let (new_leader, _) = cluster.wait_new_pg_leader(leader, term1, Duration::from_secs(20));
+    let other_survivor = if new_leader == f1 { f2 } else { f1 };
+    let mut c_new_leader = PgClient::log_in_alice(cluster.pg_addr(new_leader));
+    let mut c_surv = if other_survivor == f1 { c_f1 } else { c_f2 };
+
+    c_new_leader
+        .simple("CREATE TABLE after_failover (id integer NOT NULL)")
+        .assert_ok("new leader CREATE TABLE");
+    c_new_leader
+        .simple("INSERT INTO after_failover VALUES (777)")
+        .assert_ok("new leader INSERT");
+
+    let seen = c_surv.simple("SELECT id FROM after_failover");
+    seen.assert_ok("surviving session after leader failover");
+    assert_eq!(seen.rows, vec![vec![Some("777".into())]]);
+
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// 4. Aborted-DDL `spent_pg_next_oid` Durability Across Immediate Leader Kill
+// =============================================================================
+
+#[test]
+fn replicated_pg_aborted_ddl_spent_oid_survives_immediate_leader_kill() {
+    let mut cluster = PgCluster::start();
+    let (leader1, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+
+    let mut c1 = PgClient::log_in_alice(cluster.pg_addr(leader1));
+    c1.simple("CREATE TABLE anchor_0 (id integer NOT NULL)")
+        .assert_ok("CREATE anchor_0");
+    let anchor0_oid = query_pg_class_oid(&mut c1, "anchor_0");
+
+    // Path A: Explicit `BEGIN; CREATE TABLE doomed_rb; ROLLBACK;` then IMMEDIATE leader kill!
+    c1.simple("BEGIN").assert_ok("BEGIN A");
+    c1.simple("CREATE TABLE doomed_rb (id integer NOT NULL)")
+        .assert_ok("CREATE doomed_rb");
+    let doomed_rb_oid = query_pg_class_oid(&mut c1, "doomed_rb");
+    assert!(
+        doomed_rb_oid > anchor0_oid,
+        "doomed_rb OID ({doomed_rb_oid}) must exceed anchor_0 OID ({anchor0_oid})"
+    );
+    let rb = c1.simple("ROLLBACK");
+    rb.assert_ok("ROLLBACK A");
+    assert_eq!(rb.tags, vec!["ROLLBACK"]);
+
+    // Kill leader1 IMMEDIATELY after client received ROLLBACK (no graceful transfer!).
+    drop(c1);
+    cluster.kill_node(leader1);
+    let (leader2, term2) = cluster.wait_new_pg_leader(leader1, term1, Duration::from_secs(20));
+
+    let mut c2 = PgClient::log_in_alice(cluster.pg_addr(leader2));
+    c2.simple("CREATE TABLE survivor_a (id integer NOT NULL)")
+        .assert_ok("CREATE survivor_a on new leader");
+    let survivor_a_oid = query_pg_class_oid(&mut c2, "survivor_a");
+    assert!(
+        survivor_a_oid > doomed_rb_oid,
+        "new leader reused aborted ROLLBACK DDL OID! doomed_rb={doomed_rb_oid}, survivor_a={survivor_a_oid}"
+    );
+
+    // Bring leader1 back so all 3 nodes are healthy before testing Path B.
+    cluster.start_node(leader1);
+    let rejoin_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < rejoin_deadline {
+        if let Ok(st) = cluster.pg_replica(leader1).status()
+            && st.leader == (leader2 as u64) + 1
+            && st.applied >= cluster.pg_replica(leader2).status().unwrap().applied
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Path B: `BEGIN; CREATE TABLE doomed_err; SELECT 1/0;` -> abort error enters 25P02
+    //         and replicates spent_pg_next_oid BEFORE client receives ErrorResponse ->
+    //         IMMEDIATE leader kill BEFORE client ever sends ROLLBACK!
+    c2.simple("BEGIN").assert_ok("BEGIN B");
+    c2.simple("CREATE TABLE doomed_err (id integer NOT NULL)")
+        .assert_ok("CREATE doomed_err");
+    let doomed_err_oid = query_pg_class_oid(&mut c2, "doomed_err");
+    assert!(doomed_err_oid > survivor_a_oid);
+
+    let err_res = c2.simple("SELECT 1 / 0");
+    assert_eq!(
+        err_res.first_sqlstate(),
+        Some("22012"),
+        "expected division by zero error"
+    );
+    assert_eq!(err_res.tx_status, b'E');
+
+    // Kill leader2 IMMEDIATELY after client received ErrorResponse (without sending ROLLBACK!).
+    drop(c2);
+    cluster.kill_node(leader2);
+    let (leader3, _) = cluster.wait_new_pg_leader(leader2, term2, Duration::from_secs(20));
+
+    let mut c3 = PgClient::log_in_alice(cluster.pg_addr(leader3));
+    c3.simple("CREATE TABLE survivor_b (id integer NOT NULL)")
+        .assert_ok("CREATE survivor_b on leader3");
+    let survivor_b_oid = query_pg_class_oid(&mut c3, "survivor_b");
+    assert!(
+        survivor_b_oid > doomed_err_oid,
+        "new leader reused aborted-error DDL OID! doomed_err={doomed_err_oid}, survivor_b={survivor_b_oid}"
+    );
+
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// 5. Configured PG Role Auth Across Leader & Follower Nodes (`28P01` on Deny)
+// =============================================================================
+
+#[test]
+fn replicated_pg_role_auth_across_leader_and_follower() {
+    let cluster = PgCluster::start();
+    let (leader, _) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let follower = cluster.followers_of(leader)[0];
+
+    for (label, idx) in [("leader", leader), ("follower", follower)] {
+        let addr = cluster.pg_addr(idx);
+
+        // Valid superuser & non-superuser credentials succeed
+        let mut alice = PgClient::connect(addr);
+        alice
+            .try_log_in(USER_ALICE, PASS_ALICE)
+            .unwrap_or_else(|e| panic!("{label}: valid alice login failed: {e:?}"));
+        let mut bob = PgClient::connect(addr);
+        bob.try_log_in(USER_BOB, PASS_BOB)
+            .unwrap_or_else(|e| panic!("{label}: valid bob login failed: {e:?}"));
+
+        // Wrong password rejected with 28P01
+        let mut bad_pass = PgClient::connect(addr);
+        let err = bad_pass
+            .try_log_in(USER_ALICE, "wrong-password")
+            .expect_err("wrong password must be denied");
+        assert_eq!(
+            error_sqlstate(&err),
+            Some("28P01"),
+            "{label}: wrong password must return 28P01, got {err:?}"
+        );
+
+        // Unknown role rejected with 28P01
+        let mut bad_user = PgClient::connect(addr);
+        let err = bad_user
+            .try_log_in("mallory", "anything")
+            .expect_err("unknown user must be denied");
+        assert_eq!(
+            error_sqlstate(&err),
+            Some("28P01"),
+            "{label}: unknown user must return 28P01, got {err:?}"
+        );
+    }
+
+    // Verify bob (authenticated on follower) can write & alice (authenticated on leader) reads it
+    let mut bob_f = PgClient::connect(cluster.pg_addr(follower));
+    bob_f.try_log_in(USER_BOB, PASS_BOB).unwrap();
+    let mut alice_l = PgClient::log_in_alice(cluster.pg_addr(leader));
+    alice_l
+        .simple("CREATE TABLE auth_check (id integer NOT NULL, who text); ALTER TABLE auth_check ADD PRIMARY KEY (id)")
+        .assert_ok("CREATE TABLE auth_check");
+    bob_f
+        .simple("INSERT INTO auth_check VALUES (1, 'bob-via-follower')")
+        .assert_ok("bob follower INSERT");
+    let got = alice_l.simple("SELECT who FROM auth_check WHERE id = 1");
+    got.assert_ok("alice leader SELECT");
+    assert_eq!(got.rows, vec![vec![Some("bob-via-follower".into())]]);
+
+    cluster.shutdown_all();
+}
+
+// =============================================================================
+// 6. Leader Crash / Failover Mid-Workload: 0 Acknowledged-Write Loss, 0 Dupes
+// =============================================================================
+
+#[test]
+fn replicated_pg_leader_crash_failover_zero_loss_zero_duplicates() {
+    let mut cluster = PgCluster::start();
+    let (leader1, term1) = cluster.wait_pg_leader(Duration::from_secs(15));
+    let followers = cluster.followers_of(leader1);
+    let f1 = followers[0];
+    let f2 = followers[1];
+
+    let mut c_leader = PgClient::log_in_alice(cluster.pg_addr(leader1));
+    let mut c_f1 = PgClient::log_in_alice(cluster.pg_addr(f1));
+
+    c_leader
+        .simple("CREATE TABLE ledger (id integer NOT NULL, phase text NOT NULL); ALTER TABLE ledger ADD PRIMARY KEY (id)")
+        .assert_ok("CREATE TABLE ledger");
+    c_f1.parse_sync(
+        "ins_ledger",
+        "INSERT INTO ledger (id, phase) VALUES ($1, $2)",
+    )
+    .assert_ok("Parse ins_ledger");
+
+    let mut acknowledged: BTreeSet<i32> = BTreeSet::new();
+
+    // Phase 1: interleaved acknowledged writes across leader (simple & explicit tx) + follower (extended)
+    for id in 1..=20i32 {
+        if id % 3 == 0 {
+            c_leader.simple("BEGIN").assert_ok("tx BEGIN");
+            c_leader
+                .simple(&format!("INSERT INTO ledger VALUES ({id}, 'pre-crash-tx')"))
+                .assert_ok("tx INSERT");
+            c_leader.simple("COMMIT").assert_ok("tx COMMIT");
+            acknowledged.insert(id);
+        } else if id % 2 == 0 {
+            let r = c_f1.bind_describe_execute_sync(
+                "",
+                "ins_ledger",
+                &[Some(&id.to_string()), Some("pre-crash-follower-ext")],
+            );
+            r.assert_ok("follower extended INSERT");
+            acknowledged.insert(id);
+        } else {
+            c_leader
+                .simple(&format!(
+                    "INSERT INTO ledger VALUES ({id}, 'pre-crash-leader')"
+                ))
+                .assert_ok("leader simple INSERT");
+            acknowledged.insert(id);
+        }
+    }
+
+    // Crash leader1 abruptly mid-workload!
+    drop(c_leader);
+    cluster.kill_node(leader1);
+
+    // Wait for new leader among surviving 2 nodes.
+    let (leader2, _) = cluster.wait_new_pg_leader(leader1, term1, Duration::from_secs(20));
+    let surv_follower = if leader2 == f1 { f2 } else { f1 };
+
+    let mut c_l2 = PgClient::log_in_alice(cluster.pg_addr(leader2));
+    let mut c_sf = PgClient::log_in_alice(cluster.pg_addr(surv_follower));
+
+    // Phase 2: continue writes across new leader + surviving follower while leader1 is dead.
+    for id in 21..=40i32 {
+        let client = if id % 2 == 0 { &mut c_l2 } else { &mut c_sf };
+        if let Some(res) =
+            client.try_simple(&format!("INSERT INTO ledger VALUES ({id}, 'post-crash')"))
+            && res.errors.is_empty()
+        {
+            acknowledged.insert(id);
+        }
+    }
+    assert!(
+        acknowledged.len() == 40,
+        "all 40 pre+post-crash writes must succeed cleanly across failover, got {}",
+        acknowledged.len()
+    );
+
+    // Restart crashed leader1 and verify ALL 3 nodes converge with 0 loss & 0 duplicates.
+    cluster.start_node(leader1);
+    let mut c_rejoined = PgClient::log_in_alice(cluster.pg_addr(leader1));
+    let mut all_sets: Vec<Vec<i32>> = Vec::new();
+    for (label, client) in [
+        ("leader2", &mut c_l2),
+        ("surv_follower", &mut c_sf),
+        ("rejoined_leader1", &mut c_rejoined),
+    ] {
+        let res = client.simple("SELECT id FROM ledger ORDER BY id");
+        res.assert_ok(label);
+        let ids: Vec<i32> = res
+            .rows
+            .iter()
+            .map(|r| r[0].as_deref().unwrap().parse::<i32>().unwrap())
+            .collect();
+        let unique: BTreeSet<i32> = ids.iter().copied().collect();
+        assert_eq!(
+            ids.len(),
+            unique.len(),
+            "{label}: duplicate rows detected: {ids:?}"
+        );
+        for &ack_id in &acknowledged {
+            assert!(
+                unique.contains(&ack_id),
+                "{label}: acknowledged write {ack_id} was LOST across failover!"
+            );
+        }
+        all_sets.push(ids);
+    }
+    assert_eq!(
+        all_sets[0], all_sets[1],
+        "leader2 vs surv_follower mismatch"
+    );
+    assert_eq!(
+        all_sets[0], all_sets[2],
+        "leader2 vs rejoined_leader1 mismatch"
+    );
+
+    cluster.shutdown_all();
+}

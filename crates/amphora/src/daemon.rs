@@ -16,15 +16,12 @@
 //!   versioned`) and reopens any folder already holding `state.db-versioned/` on it; replicated
 //!   Raft clusters (`--peers`) and existing store folders (`raft.log`, or `state.db` without
 //!   `state.db-versioned/`) use the store (`--sqlite-engine store` selects the store explicitly).
-//! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs single-node
-//!   PostgreSQL 19 wire sessions through the real [`crate::postgres::execute::Executor`] +
-//!   committer + coalescer stack ([`crate::postgres::runtime::PgRuntime::open`]; `amphora
-//!   postgres` builds the same stack in [`crate::postgres::listener`]), and is
-//!   backed up and restored atomically via `amphora backup` / `amphora restore`.
-//! - Because `<data_dir>/postgres.db` is node-local and not yet Raft-replicated, [`Daemon::start`]
-//!   fails closed with [`DaemonStartError::ReplicatedPostgresUnsupported`] whenever `pg_listen` is
-//!   enabled under [`ClusterMode::Replicated`] (CLI `amphora start --peers ...` defaults `--pg` to
-//!   `off` until Raft-replicated PostgreSQL storage lands).
+//! - `<data_dir>/postgres.db` (`PostgresDialect` + versioned MVCC storage) backs both single-node
+//!   PostgreSQL 19 wire sessions through [`crate::postgres::runtime::PgRuntime::open`] and
+//!   Raft-replicated PostgreSQL 19 clusters (`--peers` + `--pg`) through
+//!   [`crate::postgres::runtime::PgRuntime::open_replicated`] on `<data_dir>/postgres.db` +
+//!   `<data_dir>/postgres-raft.log` over multi-group authenticated peer links (`PG_RECORDS`/`PG_CONTROL`).
+//!   CLI `amphora start --peers ...` keeps `--pg` disabled by default unless `--pg <addr>` is passed.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
@@ -96,9 +93,10 @@ use crate::replication::ReplicaHandle;
 #[cfg(feature = "cli")]
 use crate::serve;
 use crate::serve::{
-    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PeerQueue, PreparedSql,
-    RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN, SQL_VERSION_SERIALIZATION, SqlAnswer,
-    SqlPipe, SqlRequest, TAG, Table, TlsFiles, per_peer_bound, to_peer,
+    ALPN as SERVE_ALPN, CLIENT, CONTROL, Keys, LINE_MAX, Member, NONCE, PG_CONTROL, PG_RECORDS,
+    PeerQueue, PreparedSql, RECORDS, SECRET_MIN, SQL, SQL_VERSION, SQL_VERSION_MIN,
+    SQL_VERSION_SERIALIZATION, SqlAnswer, SqlPipe, SqlRequest, TAG, Table, TlsFiles,
+    per_peer_bound, to_peer,
 };
 use crate::sqlite_wire::server::{run_native_q_loop, spawn_local_listener};
 use crate::sqlite_wire::{FrameWriter, Op, ROWS_MAX, Session, SqliteVersionedDb};
@@ -121,12 +119,6 @@ const STARTUP_OPEN_BUDGET: Duration = Duration::from_secs(120);
 /// Typed startup configuration refusal returned by [`Daemon::start`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DaemonStartError {
-    /// PostgreSQL wire listener requested in [`ClusterMode::Replicated`], where
-    /// `<data>/postgres.db` is node-local and not yet Raft-replicated.
-    #[error(
-        "PostgreSQL wire listener is not supported in replicated mode: <data>/postgres.db is node-local and not yet Raft-replicated; omit --pg (or pass --pg off / pg_listen: None) when running with --peers"
-    )]
-    ReplicatedPostgresUnsupported,
     /// Non-loopback PostgreSQL listener requested without explicit `--roles` credentials.
     #[error(
         "refusing to bind PostgreSQL listener on non-loopback address {addr} without --roles credentials"
@@ -1374,6 +1366,10 @@ pub(crate) struct DaemonContext {
 }
 
 impl DaemonContext {
+    fn pg_replica(&self) -> Option<ReplicaHandle> {
+        self.pg_runtime.as_ref().and_then(|rt| rt.replica.clone())
+    }
+
     fn reload_tls(&self) -> anyhow::Result<()> {
         let mut reloaded_any = false;
         if let Some(pg_tls) = &self.pg_tls {
@@ -2271,7 +2267,9 @@ async fn run_control_loop(
 async fn run_peer_records_loop(
     stream: &mut AsyncStream,
     ctx: &Arc<DaemonContext>,
+    replica: ReplicaHandle,
     kind: u8,
+    is_log_route: bool,
 ) -> anyhow::Result<()> {
     let mut from_buf = [0u8; 8];
     if !stream.read_exact(&mut from_buf).await? {
@@ -2282,10 +2280,6 @@ async fn run_peer_records_loop(
         from != ctx.node_id && ctx.peer_ids.contains(&from),
         "records from {from}, not a configured peer"
     );
-    let replica = ctx
-        .storage
-        .replica()
-        .ok_or_else(|| anyhow!("no replica configured"))?;
     let conn_id = ctx.peer_link_seq.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut links) = ctx.peer_links.lock() {
         links.insert((from, kind), conn_id);
@@ -2295,6 +2289,7 @@ async fn run_peer_records_loop(
         replica: &'a crate::replication::ReplicaHandle,
         from: u64,
         kind: u8,
+        is_log_route: bool,
         conn_id: u64,
     }
     impl Drop for PeerLinkGuard<'_> {
@@ -2307,7 +2302,7 @@ async fn run_peer_records_loop(
                     false
                 }
             });
-            if self.kind == RECORDS && still_current {
+            if self.is_log_route && still_current {
                 let _ = self.replica.peer_disconnected(self.from);
             }
         }
@@ -2317,6 +2312,7 @@ async fn run_peer_records_loop(
         replica: &replica,
         from,
         kind,
+        is_log_route,
         conn_id,
     };
     let res: anyhow::Result<()> = loop {
@@ -2393,7 +2389,23 @@ async fn handle_native_connection(tcp: TcpStream, ctx: Arc<DaemonContext>) {
     }
     match kind {
         [RECORDS] | [CONTROL] => {
-            let _ = run_peer_records_loop(&mut stream, &ctx, kind[0]).await;
+            if let Some(replica) = ctx.storage.replica() {
+                let _ =
+                    run_peer_records_loop(&mut stream, &ctx, replica, kind[0], kind[0] == RECORDS)
+                        .await;
+            }
+        }
+        [PG_RECORDS] | [PG_CONTROL] => {
+            if let Some(replica) = ctx.pg_replica() {
+                let _ = run_peer_records_loop(
+                    &mut stream,
+                    &ctx,
+                    replica,
+                    kind[0],
+                    kind[0] == PG_RECORDS,
+                )
+                .await;
+            }
         }
         [SQL] => {
             let permit = ctx.gate.try_admit(current_core_idx(), Protocol::Native);
@@ -2548,7 +2560,7 @@ pub struct Daemon<S = Arc<Database>> {
     runtime: Option<Runtime>,
     peer_queues: Vec<Arc<PeerQueue>>,
     peer_threads: Vec<JoinHandle<()>>,
-    relay_stop: Option<OneshotSender<()>>,
+    relay_stops: Vec<OneshotSender<()>>,
     // Dropped LAST so storage files, sockets, and runtimes close before releasing `daemon.lock`.
     _daemon_lock: DaemonLock,
 }
@@ -2747,9 +2759,6 @@ impl<S> Daemon<S> {
         spec: ServerSpec,
         open: impl FnOnce(&ServerSpec, Instant) -> anyhow::Result<Opened<S>>,
     ) -> anyhow::Result<Self> {
-        if matches!(spec.cluster, ClusterMode::Replicated { .. }) && spec.pg_listen.is_some() {
-            return Err(DaemonStartError::ReplicatedPostgresUnsupported.into());
-        }
         if let Some(pg_addr) = spec.pg_listen
             && !pg_addr.ip().is_loopback()
             && spec.pg_roles.is_none()
@@ -2848,10 +2857,48 @@ impl<S> Daemon<S> {
         let (pg_runtime, pg_db_path) = if spec.pg_listen.is_some() {
             let path = spec.data_dir.join("postgres.db");
             let require_tls = pg_tls.is_some() && spec.pg_tls_mode == PgTlsMode::Require;
-            (
-                Some(PgRuntime::open(&path, &budget, session_limit, require_tls)?),
-                Some(path),
-            )
+            let runtime = match &spec.cluster {
+                ClusterMode::Replicated {
+                    node_id,
+                    voters,
+                    durability,
+                    quorum_guard,
+                    ..
+                } => {
+                    let pg_log = spec.data_dir.join("postgres-raft.log");
+                    let learners = if voters.contains(node_id) {
+                        Vec::new()
+                    } else {
+                        vec![*node_id]
+                    };
+                    let replica_cfg = ReplicaConfig {
+                        node_id: *node_id,
+                        voters: voters.clone(),
+                        learners,
+                        bootstrap: None,
+                    };
+                    let policy = if *quorum_guard {
+                        QuorumPolicy::strict()
+                    } else {
+                        QuorumPolicy::default()
+                    };
+                    PgRuntime::open_replicated(
+                        &path,
+                        &pg_log,
+                        replica_cfg,
+                        durability.clone(),
+                        policy,
+                        &budget,
+                        require_tls,
+                        spec.deadline,
+                        until,
+                    )?
+                }
+                ClusterMode::SingleVoterLocal => {
+                    PgRuntime::open(&path, &budget, session_limit, require_tls)?
+                }
+            };
+            (Some(runtime), Some(path))
         } else {
             (None, None)
         };
@@ -2975,80 +3022,97 @@ impl<S> Daemon<S> {
             None => None,
         };
 
-        // Start event-driven peer outbound relay for replicated clusters using learned
-        // `OutgoingBound` (zero picked `OUTGOING_MESSAGES = 4096`) and `ReplicaHandle::listen`.
+        // Start event-driven peer outbound relays for all active replicated groups (`state.db` and,
+        // when `--pg` + `--peers` is enabled, `postgres.db`), dividing learned `OutgoingBound`
+        // fairly across every active route (`MemoryBudget`-bounded, zero picked constants).
         let mut peer_queues = Vec::new();
         let mut peer_threads = Vec::new();
-        let relay_stop = if let Some(replica) = ctx.storage.replica()
-            && peer_members.iter().any(|m| m.node != node_id)
-        {
-            let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
-            for m in peer_members.iter().filter(|m| m.node != node_id) {
-                for (route, kind, label) in [
-                    (Route::Log, RECORDS, "peer"),
-                    (Route::Control, CONTROL, "peer-control"),
-                ] {
-                    let q = PeerQueue::new();
-                    let rx = Arc::clone(&q);
-                    let (addr, keys, deadline) =
-                        (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
-                    let th = std::thread::Builder::new()
-                        .name(format!("amphora-daemon-{label}-{}", m.node))
-                        .spawn(move || to_peer(node_id, &addr, &keys, deadline, kind, &rx))?;
-                    peer_queues.push(Arc::clone(&q));
-                    peer_threads.push(th);
-                    routes.insert((m.node, route), q);
-                }
-            }
-            let route_count = routes.len().max(1);
-            let relay_ctx = Arc::clone(&ctx);
-            let (stop_tx, mut stop_rx) =
-                oneshot::<()>().map_err(|e| anyhow!("creating relay stop channel: {e}"))?;
+        let mut relay_stops = Vec::new();
+        let mut relay_groups: Vec<(ReplicaHandle, u8, u8, &'static str, &'static str)> = Vec::new();
+        if let Some(replica) = ctx.storage.replica() {
+            relay_groups.push((replica, RECORDS, CONTROL, "peer", "peer-control"));
+        }
+        if let Some(pg_replica) = ctx.pg_replica() {
+            relay_groups.push((
+                pg_replica,
+                PG_RECORDS,
+                PG_CONTROL,
+                "pg-peer",
+                "pg-peer-control",
+            ));
+        }
+        let remote_peer_count = peer_members.iter().filter(|m| m.node != node_id).count();
+        let total_route_count = remote_peer_count
+            .saturating_mul(2)
+            .saturating_mul(relay_groups.len())
+            .max(1);
+        if remote_peer_count > 0 && !relay_groups.is_empty() {
             let shard0 = *runtime
                 .shard_ids()
                 .first()
                 .ok_or_else(|| anyhow!("runtime has no shards"))?;
-            runtime
-                .spawn_on(shard0, async move {
-                    loop {
-                        let Ok(learned) = replica.outgoing_limits() else {
-                            relay_ctx.lifecycle.mark_fenced();
-                            break;
-                        };
-                        let Some(drained) = ReplicaDrainReady {
-                            replica: &replica,
-                            limit: learned.messages,
-                            stop: &mut stop_rx,
-                        }
-                        .await
-                        else {
-                            break;
-                        };
-                        let out = match drained {
-                            Ok(records) => records,
-                            Err(_) => {
+            for (replica, log_kind, ctrl_kind, log_label, ctrl_label) in relay_groups {
+                let mut routes: BTreeMap<(u64, Route), Arc<PeerQueue>> = BTreeMap::new();
+                for m in peer_members.iter().filter(|m| m.node != node_id) {
+                    for (route, kind, label) in [
+                        (Route::Log, log_kind, log_label),
+                        (Route::Control, ctrl_kind, ctrl_label),
+                    ] {
+                        let q = PeerQueue::new();
+                        let rx = Arc::clone(&q);
+                        let (addr, keys, deadline) =
+                            (m.addr.clone(), ctx.peer_keys.clone(), ctx.deadline);
+                        let th = std::thread::Builder::new()
+                            .name(format!("amphora-daemon-{label}-{}", m.node))
+                            .spawn(move || to_peer(node_id, &addr, &keys, deadline, kind, &rx))?;
+                        peer_queues.push(Arc::clone(&q));
+                        peer_threads.push(th);
+                        routes.insert((m.node, route), q);
+                    }
+                }
+                let relay_ctx = Arc::clone(&ctx);
+                let (stop_tx, mut stop_rx) =
+                    oneshot::<()>().map_err(|e| anyhow!("creating relay stop channel: {e}"))?;
+                runtime
+                    .spawn_on(shard0, async move {
+                        loop {
+                            let Ok(learned) = replica.outgoing_limits() else {
                                 relay_ctx.lifecycle.mark_fenced();
                                 break;
+                            };
+                            let Some(drained) = ReplicaDrainReady {
+                                replica: &replica,
+                                limit: learned.messages,
+                                stop: &mut stop_rx,
                             }
-                        };
-                        let peer_limit = per_peer_bound(learned, route_count);
-                        for record in out {
-                            if let Some(q) = routes.get(&(record.to, record.route))
-                                && !q.try_push(record.bytes, peer_limit)
-                            {
-                                relay_ctx.metrics.peer_record_shed();
+                            .await
+                            else {
+                                break;
+                            };
+                            let out = match drained {
+                                Ok(records) => records,
+                                Err(_) => {
+                                    relay_ctx.lifecycle.mark_fenced();
+                                    break;
+                                }
+                            };
+                            let peer_limit = per_peer_bound(learned, total_route_count);
+                            for record in out {
+                                if let Some(q) = routes.get(&(record.to, record.route))
+                                    && !q.try_push(record.bytes, peer_limit)
+                                {
+                                    relay_ctx.metrics.peer_record_shed();
+                                }
                             }
                         }
-                    }
-                    for q in routes.values() {
-                        q.close();
-                    }
-                })
-                .map_err(|e| anyhow!("spawning peer relay task: {e}"))?;
-            Some(stop_tx)
-        } else {
-            None
-        };
+                        for q in routes.values() {
+                            q.close();
+                        }
+                    })
+                    .map_err(|e| anyhow!("spawning peer relay task: {e}"))?;
+                relay_stops.push(stop_tx);
+            }
+        }
 
         if spec.install_signals {
             let shard0 = *runtime
@@ -3079,9 +3143,15 @@ impl<S> Daemon<S> {
             runtime: Some(runtime),
             peer_queues,
             peer_threads,
-            relay_stop,
+            relay_stops,
             _daemon_lock: daemon_lock,
         })
+    }
+
+    /// Dedicated Raft replica handle for `<data_dir>/postgres.db` when running replicated PG 19.
+    #[must_use]
+    pub fn pg_replica(&self) -> Option<ReplicaHandle> {
+        self.ctx.pg_replica()
     }
 
     #[must_use]
@@ -3158,6 +3228,9 @@ impl<S> Daemon<S> {
             .checked_add(self.ctx.deadline)
             .unwrap_or_else(Instant::now);
         let replica = self.ctx.storage.replica();
+        if let Some(pg_replica) = self.ctx.pg_replica() {
+            let _ = pg_replica.transfer_any(drain_until);
+        }
         let report = graceful_shutdown(&self.ctx.lifecycle, replica.as_ref(), drain_until);
         self.teardown();
         Ok(report)
@@ -3165,7 +3238,7 @@ impl<S> Daemon<S> {
 
     fn teardown(&mut self) {
         self.ctx.lifecycle.begin_shutdown();
-        if let Some(tx) = self.relay_stop.take() {
+        for tx in std::mem::take(&mut self.relay_stops) {
             let _ = tx.send(());
         }
         for q in &self.peer_queues {

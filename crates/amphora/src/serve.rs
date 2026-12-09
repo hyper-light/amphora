@@ -93,6 +93,11 @@ pub(crate) const SQL: u8 = b'Q';
 /// `RECORDS` (CP-T1.13, replication.md "Decision (lane P9)"): a heartbeat, a vote and their answers
 /// are never written, read or stepped behind an append. A kind appended; framed as `RECORDS` is.
 pub(crate) const CONTROL: u8 = b'H';
+/// Peer log & snapshot replication connection for the dedicated PostgreSQL 19 Raft group
+/// (`postgres.db` + `postgres-raft.log`, `S2b`), authenticated identically via `HMAC(secret, nonce || kind)`.
+pub(crate) const PG_RECORDS: u8 = b'P';
+/// Peer control connection (`Route::Control`) for the dedicated PostgreSQL 19 Raft group (`S2b`).
+pub(crate) const PG_CONTROL: u8 = b'G';
 /// The newest version of a `Q` connection's frames this side speaks. A variant appended to
 /// [`SqlRequest`] or [`SqlAnswer`] raises it and is sent only at a version agreed that takes it
 /// (docs/design/client-protocol.md, decision 2). A format value. 3: Refusal gained

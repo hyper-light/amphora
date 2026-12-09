@@ -1790,6 +1790,35 @@ padding, `OFFSET`-without-`LIMIT`, or `ON CONFLICT` divergence from PostgreSQL 1
 NUL-prefixed SQL string bypassing `Dialect::parse`; or any bridged statement recompiling a stale
 catalog-baked AST across DDL instead of returning `LimboError::SchemaUpdated`.
 
+## Decision (`RAFT-V7-S2B`, Blueprint V7 §S2b): Replicated PostgreSQL 19 on the unified `Versioned` Raft engine (2026-12-09; built)
+
+### What was wrong
+
+Previously, `<data_dir>/postgres.db` ran node-local only, so `Daemon::start` refused `ClusterMode::Replicated` + `pg_listen: Some(_)` with `DaemonStartError::ReplicatedPostgresUnsupported`.
+
+### The decision
+
+- **Unified `Versioned` Raft `Machine` in PostgreSQL 19 dialect (`db.rs`, `replication.rs`, `database/replicated.rs`):**
+  - `Machine::open_with_dialect(..., MachineDialect::Postgres)` runs a dedicated PG Raft group (`<data_dir>/postgres.db` + `<data_dir>/postgres-raft.log`, started via `database::replicated::start_postgres` / `PgRuntime::open_replicated`).
+  - `ReplicatedPostgresDialect` wraps `PostgresDialect` (`name() == "postgres"`), keeping internal `__amphora_*` Raft metadata tables out of `pg_class`/`pg_attribute` with zero `pg_next_oid` consumption (widening non-PK `INTEGER` columns on internal tables to `BIGINT` for 64-bit timestamps/indices) and guarding `next_rowid` against `cached.max(on_disk)` so promoted followers never collide with rows applied via `apply_resolved`.
+  - Multi-group peer wire demux (`serve.rs`, `daemon.rs`) adds append-only `PG_RECORDS = b'P'` and `PG_CONTROL = b'G'` connection kinds authenticated via `HMAC(secret, nonce || kind)`, with outbound peer relays sharing learned `OutgoingBound` fairly across all active routes (`MemoryBudget`-bounded, independent `peer_disconnected` snapshot cancellation).
+  - `DaemonStartError::ReplicatedPostgresUnsupported` is removed; CLI `amphora start --peers ...` keeps `--pg` disabled by default unless `--pg <addr>` is passed.
+- **Leader & follower PG writes through Raft quorum (`postgres/{execute.rs,portal.rs,copy.rs,runtime.rs,listener.rs}`):**
+  - Standalone PG 19 hot paths (`self.replica.is_none()`) remain untouched (`Committer`, `Coalescer`, `FusedBatch`, `WireTemplate`, `AnyPointPlan`, `TxnPlan`, `DurableFence`).
+  - In replicated mode (`Database::from_replicated`), every session opens with `set_versioned_deferred_sync(true)` (durability comes from Raft quorum, never local redo fsyncs; `mark()/fence()/durable()/poll_durable()` settle immediately).
+  - Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Flush`/`Sync`), explicit `BEGIN..COMMIT` / `ROLLBACK` / `25P02`, and `COPY FROM STDIN` execute mutations inside `ActiveTx::Speculative` aligned to `PublishedReadPoint`, extract a resolved `.v2` delta via `conn.finish_speculative()` + `Db::append_missing_made_tree_orders`, and commit asynchronously via Waker-driven `ReplicaHandle::propose_pg_prepared_async` (leader local + OCC/Escrow rebase; follower forwarded via `MsgPropose` + leader rebase) BEFORE acknowledging (`CommandComplete` / `ReadyForQuery`). Implicit single-query and extended-cycle output stays deferred until Raft quorum succeeds and is discarded on failure (`40001` / `40000`).
+- **Aborted-DDL `spent_pg_next_oid` quorum durability:**
+  - `Machine::apply` handles unconditional monotonic `PG_OID_FLOOR_MAGIC` (`b"amphora.pg_oid.v1\0"`) entries (treated as `Wrote::Empty` by `rebase_writes` so concurrent DML never conflicts) and preserves `HeaderDelta::BIT_PG_NEXT_OID` even on `on_base`-conflicted PG deltas.
+  - Whenever an aborted PG DDL (`ROLLBACK`, statement error entering `25P02`, `COPY` failure, or drop) consumes `pg_next_oid` above both its starting OID and committed `storage.header_metadata().pg_next_oid`, `Executor` commits `ReplicaHandle::advance_pg_next_oid_async(spent)` to Raft quorum BEFORE emitting `ROLLBACK` `CommandComplete` or `ErrorResponse`, eliminating OID reuse across immediate leader kill & election.
+- **Wait-free `ReadIndex` MVCC reads & catalog/portal invalidation:**
+  - Idle Simple Query and Extended Query cycles acquire a non-blocking linearizable `ReadIndex` (`ReplicaHandle::read_index_async`) and execute read-only `SELECT`s wait-free via `conn.with_read_only_snap_at(rp.mvcc_ts, ...)` (safely reloading `PublishedReadPoint` across concurrent snapshot generation swaps).
+  - `Machine::advance_with`, `Machine::apply_installed_state`, `apply_seed`, and `Actor::publish_status` sync `ReplicatedPostgresDialect.next_oid`, refresh `Database.schema`, and bump atomic `catalog_epoch`; `Executor::sync_replicated_catalog` invalidates `Catalog::answers`, `Prepared::{analyzed, compiled}` (`WireTemplatePlan`, `AnyPointPlan`, `BridgedAst`), `coalesce_cache`, and idle `portals` on any `catalog_epoch` or `storage_gen` change.
+
+### Evidence
+
+- `crates/amphora/tests/postgres_replicated.rs` (`--release`, 6 real 3-node cluster tests covering leader + follower simple/extended/explicit-txn/`25P02`/`COPY FROM STDIN`, wait-free `ReadIndex` linearizability, catalog/prepared/portal invalidation across DDL + streaming snapshot `install()` + leader failover, aborted-DDL `spent_pg_next_oid` across immediate leader kill on both `ROLLBACK` and `25P02` error paths, SCRAM-SHA-256 role auth + `28P01` denial across leader & followers, and mid-workload leader crash with 0 loss / 0 duplicates).
+- `crates/amphora/tests/daemon_lifecycle.rs::replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off`.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

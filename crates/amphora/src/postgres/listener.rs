@@ -632,12 +632,13 @@ pub(crate) struct PgExecutorContext<'a> {
     pub(crate) roles: &'a StoredRoles,
     pub(crate) time_zone: &'a str,
     pub(crate) budget: Arc<Budget>,
-    pub(crate) commits: Committer,
-    pub(crate) coalescer: Coalescer,
+    pub(crate) commits: Option<Committer>,
+    pub(crate) coalescer: Option<Coalescer>,
 }
 
-/// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto [`Database`], [`Committer`],
-/// and [`Coalescer`] (shared by both `amphora postgres` and `amphora start`).
+/// Single shared constructor wiring a PostgreSQL 19 [`Executor`] onto [`Database`] and, in
+/// standalone mode, [`Committer`] and [`Coalescer`] (shared by both `amphora postgres` and
+/// `amphora start`).
 pub(crate) fn open_pg_executor(
     ctx: PgExecutorContext<'_>,
     startup: &super::session::Startup,
@@ -653,9 +654,13 @@ pub(crate) fn open_pg_executor(
     let mut executor = ctx
         .database
         .session(role, ctx.time_zone, process_id)?
-        .charged_to(ctx.budget)
-        .with_committer(ctx.commits)
-        .with_coalescer(ctx.coalescer);
+        .charged_to(ctx.budget);
+    if let Some(commits) = ctx.commits {
+        executor = executor.with_committer(commits);
+    }
+    if let Some(coalescer) = ctx.coalescer {
+        executor = executor.with_coalescer(coalescer);
+    }
     if has_non_default_startup_gucs(startup.client_encoding, &startup.options) {
         executor = executor.with_non_default_gucs();
     }
@@ -828,8 +833,8 @@ impl Listener {
                     roles: &superusers,
                     time_zone: &time_zone,
                     budget,
-                    commits,
-                    coalescer,
+                    commits: Some(commits),
+                    coalescer: Some(coalescer),
                 },
                 startup,
                 process_id,

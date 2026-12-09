@@ -63,22 +63,27 @@ const CHAIN_COPIES: usize = 2;
 /// without it is a write's, as every barrier's was, and a leader before it echoes it unread. A
 /// read never proposes, so no entry's context carries it.
 const READ_BARRIER: u8 = 1;
-/// Whether a barrier's `context` is a read's ([`READ_BARRIER`]).
+/// Marker byte for caller-thread wait-free `ReadIndex` barriers (`Input::ReadIndex`): like
+/// [`READ_BARRIER`], asks no write slot on the leader, yet is NEVER mistaken for a follower's
+/// `close_behind` sentinel (`follows`) right after a forwarded proposal!
+const READ_INDEX_BARRIER: u8 = 3;
+/// Whether a barrier's `context` is a read's ([`READ_BARRIER`] or [`READ_INDEX_BARRIER`]).
 fn reads(context: &[u8]) -> bool {
-    context.get(CONTEXT_BYTES..) == Some([READ_BARRIER].as_slice())
+    matches!(
+        context.get(CONTEXT_BYTES..),
+        Some([READ_BARRIER] | [READ_INDEX_BARRIER])
+    )
 }
 /// Whether `close` is the context of the close a follower sent right behind its forward, whose
 /// request identity is `forward` (`Actor::close_behind`; CP-T1.8, lane V18): the same member, term
-/// and incarnation, the serial after the forward's, and a read's mark. No other context of that
-/// member, in that term and incarnation, has that serial: each names one request once, and the
-/// forward's owner makes none between the forward and its close.
+/// and incarnation, the serial after the forward's, and a `READ_BARRIER` mark.
 fn follows(forward: &[u8], close: &[u8]) -> bool {
     let head = CONTEXT_BYTES.saturating_sub(std::mem::size_of::<u64>());
     let serial = |context: &[u8]| {
         let bytes: [u8; 8] = context.get(head..CONTEXT_BYTES)?.try_into().ok()?;
         Some(u64::from_le_bytes(bytes))
     };
-    reads(close)
+    close.get(CONTEXT_BYTES..) == Some([READ_BARRIER].as_slice())
         && forward.get(..head).is_some()
         && forward.get(..head) == close.get(..head)
         && serial(forward).and_then(|serial| serial.checked_add(1)) == serial(close)
@@ -143,6 +148,123 @@ pub use tokens::{ReadMode, Served, SessionCounters, Token};
 type FloorSession = Box<dyn FnOnce(&mut Db) -> anyhow::Result<()> + Send>;
 type Durable<F = LogDevice> = Replica<GroupStore<F>, crate::replication::Machine, Bytes>;
 type Response<T> = mpsc::SyncSender<Result<T, Refusal>>;
+
+struct AsyncReplyState<T> {
+    result: Option<Result<T, Refusal>>,
+    waker: Option<std::task::Waker>,
+}
+
+/// Waker-driven one-shot async reply bridging the Raft owner thread to async `hyper-rt`
+/// PostgreSQL wire sessions with zero polling, zero thread blocking, and zero extra threads.
+struct AsyncReply<T> {
+    state: Mutex<AsyncReplyState<T>>,
+}
+
+impl<T> AsyncReply<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AsyncReplyState {
+                result: None,
+                waker: None,
+            }),
+        })
+    }
+
+    fn complete(&self, res: Result<T, Refusal>) {
+        let waker = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(res);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Event-driven future-like waiter for an async Raft `ReadIndex`, PG delta commit, or aborted-DDL
+/// `pg_next_oid` floor advance.
+pub(crate) struct ReplicaWaiter<T> {
+    reply: Arc<AsyncReply<T>>,
+}
+
+impl<T> ReplicaWaiter<T> {
+    pub(crate) fn poll(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<T, Refusal>> {
+        let mut state = self
+            .reply
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(res) = state.result.take() {
+            return std::task::Poll::Ready(res);
+        }
+        let should_store = state
+            .waker
+            .as_ref()
+            .is_none_or(|existing| !existing.will_wake(cx.waker()));
+        if should_store {
+            state.waker = Some(cx.waker().clone());
+        }
+        std::task::Poll::Pending
+    }
+}
+
+enum ReadReply {
+    Sync(Response<crate::replication::AppliedReadPoint>),
+    Async(Arc<AsyncReply<crate::replication::AppliedReadPoint>>),
+}
+
+impl ReadReply {
+    fn answer(self, result: Result<crate::replication::AppliedReadPoint, Refusal>) {
+        match self {
+            Self::Sync(tx) => answer(tx, result),
+            Self::Async(reply) => reply.complete(result),
+        }
+    }
+}
+
+enum PgReply {
+    Commit {
+        reply: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+    },
+    CommitThenErr {
+        err: Refusal,
+        reply: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+    },
+    OidFloor {
+        reply: Arc<AsyncReply<()>>,
+    },
+}
+
+impl PgReply {
+    fn fail(self, err: Refusal) {
+        match self {
+            Self::Commit { reply } | Self::CommitThenErr { reply, .. } => {
+                reply.complete(Err(err));
+            }
+            Self::OidFloor { reply } => {
+                reply.complete(Err(err));
+            }
+        }
+    }
+}
+
+struct PgWaiter {
+    term: u64,
+    leader: u64,
+    until: Instant,
+    kind: PgReply,
+    _reservation: Reservation,
+}
 
 /// Learned outgoing queue bounds (`Outgoing::bound`, QB.1): bytes and messages drained within an
 /// election timeout, bounded by the process memory room.
@@ -603,6 +725,10 @@ struct Control {
     bell: Arc<Bell>,
     /// Lock-free published [`AppliedReadPoint`] updated atomically on every apply and install.
     published: Arc<crate::replication::PublishedReadPoint>,
+    /// Shared engine [`amphora_engine::Database`] handle for replicated PG 19 wire sessions.
+    engine_db: Arc<amphora_engine::Database>,
+    /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
+    catalog_epoch: Arc<AtomicU64>,
     // This replica's closed time and measured lag, as its owner published them after its last
     // step; told on `moved` whenever the time moves or the owner ends (replication.md, "Follower
     // reads at a closed time").
@@ -1124,9 +1250,20 @@ enum Input {
     /// Wait-free linearizable read barrier (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.4): issues
     /// `replica.read` without calling `hold_apply(true)` and answers with [`AppliedReadPoint`]
     /// directly once the group confirms this member is current.
-    ReadIndex {
+    ReadIndex { until: Instant, response: ReadReply },
+    /// Proposes a resolved PostgreSQL 19 `.v2` delta through Raft quorum (from leader OR follower).
+    ProposePgPrepared {
+        prepared: crate::replication::Prepared,
+        spent_pg_next_oid: u32,
         until: Instant,
-        response: Response<crate::replication::AppliedReadPoint>,
+        response: Arc<AsyncReply<crate::replication::AppliedReadPoint>>,
+    },
+    /// Replicates an aborted PostgreSQL DDL's monotonic `spent_pg_next_oid` floor to Raft quorum
+    /// before the client receives the error / `ROLLBACK` acknowledgement.
+    AdvancePgNextOid {
+        spent_pg_next_oid: u32,
+        until: Instant,
+        response: Arc<AsyncReply<()>>,
     },
     /// Quorum-committed PITR second close (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.5): proposes
     /// `PitrClose { up_to_index: commit_index, closed_sec, unknown_from }` on the leader and
@@ -1157,7 +1294,7 @@ struct ReadIndexWaiter {
     term: u64,
     leader: u64,
     until: Instant,
-    response: Response<crate::replication::AppliedReadPoint>,
+    response: ReadReply,
     _reservation: Reservation,
 }
 /// Waiter for an explicit quorum-committed `PitrClose` proposal (`Input::ClosePitr`).
@@ -1792,6 +1929,8 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     durable_sub_gen: u64,
     // Concurrent caller-thread `ReadIndex` barriers keyed by their unique read context.
     read_index_waiters: std::collections::BTreeMap<Vec<u8>, ReadIndexWaiter>,
+    // Concurrent PostgreSQL 19 delta & aborted-DDL `pg_next_oid` proposals keyed by context.
+    pg_waiters: std::collections::BTreeMap<Vec<u8>, PgWaiter>,
     // Explicit `ClosePitr` proposals awaiting application, keyed by proposal context.
     pitr_close_waiters: std::collections::BTreeMap<Vec<u8>, PitrCloseWaiter>,
     // Explicit `ClosePitr` requests deferred until the newly elected leader commits its term no-op
@@ -2584,6 +2723,8 @@ impl ReplicaHandle {
             | Input::Transfer { until, .. }
             | Input::CatchUp { until, .. }
             | Input::ReadIndex { until, .. }
+            | Input::ProposePgPrepared { until, .. }
+            | Input::AdvancePgNextOid { until, .. }
             | Input::ClosePitr { until, .. }
             | Input::CompactLog { until, .. }
             | Input::SetSnapshotDiskBudget { until, .. } => match Room::place(room, bytes, true) {
@@ -2602,6 +2743,21 @@ impl ReplicaHandle {
         // Out of line once it is sent, so that a call behind it is sent after it.
         drop(turn);
         sent.map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
+        self.shared.bell.ring();
+        Ok(())
+    }
+
+    /// Non-blocking enqueue for async `hyper-rt` callers (PG wire sessions): charges `bytes` +
+    /// `ENVELOPE_BYTES` against the memory-budgeted command queue without blocking the shard thread.
+    fn enqueue_nonblocking(&self, command: Input, bytes: usize) -> Result<(), Refusal> {
+        let bytes = bytes.saturating_add(ENVELOPE_BYTES);
+        let reservation = Room::place(&self.shared.room, bytes, true)?;
+        self.sender
+            .send(Envelope {
+                command,
+                _reservation: reservation,
+            })
+            .map_err(|_| fenced("replica owner ended; reopen from durable state"))?;
         self.shared.bell.ring();
         Ok(())
     }
@@ -3112,13 +3268,115 @@ impl ReplicaHandle {
             return Err(Refusal::Timeout);
         }
         let (response, receiver) = mpsc::sync_channel(1);
-        self.enqueue(Input::ReadIndex { until, response }, 0)?;
+        self.enqueue(
+            Input::ReadIndex {
+                until,
+                response: ReadReply::Sync(response),
+            },
+            0,
+        )?;
         receiver
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .map_err(|error| match error {
                 mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
                 mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
             })?
+    }
+
+    /// Shared engine [`amphora_engine::Database`] handle for opening PG wire connections directly
+    /// against this replica's `Versioned` storage and synchronized dialect/catalog state.
+    #[must_use]
+    pub(crate) fn engine_database(&self) -> Arc<amphora_engine::Database> {
+        Arc::clone(&self.shared.engine_db)
+    }
+
+    /// Lock-free monotonic catalog/leader invalidation epoch observed by PG sessions.
+    #[must_use]
+    pub(crate) fn catalog_epoch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.catalog_epoch)
+    }
+
+    /// Lock-free published [`crate::replication::AppliedReadPoint`] handle.
+    #[must_use]
+    pub(crate) fn published_read_point(&self) -> Arc<crate::replication::PublishedReadPoint> {
+        Arc::clone(&self.shared.published)
+    }
+
+    /// Non-blocking async linearizable `ReadIndex` barrier for PG wire sessions.
+    pub(crate) fn read_index_async(
+        &self,
+        until: Instant,
+    ) -> Result<ReplicaWaiter<crate::replication::AppliedReadPoint>, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let reply = AsyncReply::new();
+        self.enqueue_nonblocking(
+            Input::ReadIndex {
+                until,
+                response: ReadReply::Async(Arc::clone(&reply)),
+            },
+            0,
+        )?;
+        Ok(ReplicaWaiter { reply })
+    }
+
+    /// Non-blocking async Raft commit for a resolved PostgreSQL 19 `.v2` delta from leader OR
+    /// follower.
+    pub(crate) fn propose_pg_prepared_async(
+        &self,
+        prepared: crate::replication::Prepared,
+        spent_pg_next_oid: u32,
+        until: Instant,
+    ) -> Result<ReplicaWaiter<crate::replication::AppliedReadPoint>, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let approx_bytes = prepared.ops.iter().fold(0usize, |acc, op| {
+            let add = match op {
+                amphora_engine::storage::versioned::redo::Op::Put { key, value, .. } => {
+                    key.len().saturating_add(value.len())
+                }
+                amphora_engine::storage::versioned::redo::Op::Remove { key, .. } => key.len(),
+                amphora_engine::storage::versioned::redo::Op::Ordered { order, .. } => order.len(),
+                amphora_engine::storage::versioned::redo::Op::EscrowAdd { key, .. } => key.len(),
+                _ => std::mem::size_of::<u64>(),
+            };
+            acc.saturating_add(add)
+        });
+        let reply = AsyncReply::new();
+        self.enqueue_nonblocking(
+            Input::ProposePgPrepared {
+                prepared,
+                spent_pg_next_oid,
+                until,
+                response: Arc::clone(&reply),
+            },
+            approx_bytes,
+        )?;
+        Ok(ReplicaWaiter { reply })
+    }
+
+    /// Non-blocking async Raft commit replicating an aborted PG DDL's monotonic
+    /// `spent_pg_next_oid` floor to quorum before returning the error / `ROLLBACK` to the client.
+    pub(crate) fn advance_pg_next_oid_async(
+        &self,
+        spent_pg_next_oid: u32,
+        until: Instant,
+    ) -> Result<ReplicaWaiter<()>, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let reply = AsyncReply::new();
+        self.enqueue_nonblocking(
+            Input::AdvancePgNextOid {
+                spent_pg_next_oid,
+                until,
+                response: Arc::clone(&reply),
+            },
+            std::mem::size_of::<u32>(),
+        )?;
+        Ok(ReplicaWaiter { reply })
     }
 
     /// Quorum-commits a strictly-monotonic [`crate::replication::closed::PitrClose`] for
@@ -3225,7 +3483,7 @@ pub(super) fn start(
     lease: Owned,
     until: Instant,
 ) -> Result<Client, Refusal> {
-    let (client, mut actor, receiver) = open(
+    let (client, mut actor, receiver) = open_with_dialect(
         path,
         log_path,
         config,
@@ -3235,6 +3493,7 @@ pub(super) fn start(
         lease,
         until,
         Arc::new(Instant::now),
+        crate::db::MachineDialect::Sqlite,
     )?;
     std::thread::Builder::new()
         .name("amphora.replica".into())
@@ -3243,9 +3502,41 @@ pub(super) fn start(
     Ok(client)
 }
 
+/// Starts a dedicated Raft-replicated PostgreSQL 19 `Versioned` replica group on `path`
+/// (`postgres.db`) + `log_path` (`postgres-raft.log`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_postgres(
+    path: &Path,
+    log_path: &Path,
+    config: ReplicaConfig,
+    durability: Durability,
+    policy: QuorumPolicy,
+    lease: Owned,
+    until: Instant,
+) -> Result<ReplicaHandle, Refusal> {
+    let (client, mut actor, receiver) = open_with_dialect(
+        path,
+        log_path,
+        config,
+        durability,
+        policy,
+        Arc::new(Changed::default()),
+        lease,
+        until,
+        Arc::new(Instant::now),
+        crate::db::MachineDialect::Postgres,
+    )?;
+    std::thread::Builder::new()
+        .name("amphora.pg-replica".into())
+        .spawn(move || actor.run(receiver))
+        .map_err(unavailable)?;
+    Ok(client.handle())
+}
+
 /// An owner and its handle, not yet running: `start` runs it on the owner thread, and a test
 /// shell steps it itself. `clock` is its shell's; the owner starts at its first reading.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn open(
     path: &Path,
     log_path: &Path,
@@ -3257,13 +3548,40 @@ fn open(
     until: Instant,
     clock: Clock,
 ) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
+    open_with_dialect(
+        path,
+        log_path,
+        config,
+        durability,
+        policy,
+        changed,
+        lease,
+        until,
+        clock,
+        crate::db::MachineDialect::Sqlite,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_dialect(
+    path: &Path,
+    log_path: &Path,
+    config: ReplicaConfig,
+    durability: Durability,
+    policy: QuorumPolicy,
+    changed: Arc<Changed>,
+    lease: Owned,
+    until: Instant,
+    clock: Clock,
+    dialect: crate::db::MachineDialect,
+) -> Result<(Client, Actor, mpsc::Receiver<Envelope>), Refusal> {
     if Instant::now() >= until {
         return Err(Refusal::Timeout);
     }
     validate(&config)?;
     validate_durability(&config, &durability)?;
     let log_owner = exclusive_file_of(log_path, &lease)?;
-    let machine = crate::replication::Machine::open_with_owner(
+    let machine = crate::replication::Machine::open_with_dialect(
         path,
         ConfState {
             voters: config.voters.clone(),
@@ -3274,6 +3592,7 @@ fn open(
         config.node_id,
         config.bootstrap.clone(),
         matches!(durability, Durability::Replicated(_)),
+        dialect,
     )?;
     // Streaming snapshots decouple full DB disk size from per-chunk RAM / `wire_room` (`AC-MB.1.2`):
     // `image_cap` stays unbounded by `first.wire` while staging disk headroom (`flushing.image_disk`)
@@ -3693,6 +4012,8 @@ fn open_on<F: BlockFile + 'static>(
     let sessions = Sessions::start(&machine, Arc::clone(&bell))?;
     let reader = machine.reader();
     let published_read_point = machine.published_read_point();
+    let engine_db = machine.engine_database();
+    let catalog_epoch = machine.catalog_epoch();
     let durable_sub = machine.subscribe_durable_advance();
     let durable_sub_gen = machine.storage().storage_gen();
     let initial_pitr_history = machine.pitr_history().to_vec();
@@ -3784,6 +4105,8 @@ fn open_on<F: BlockFile + 'static>(
         local,
         bell: Arc::clone(&bell),
         published: published_read_point,
+        engine_db,
+        catalog_epoch,
         closed: Mutex::new(Closed {
             time: replica.machine().closed(),
             lag: None,
@@ -3887,6 +4210,7 @@ fn open_on<F: BlockFile + 'static>(
         durable_sub,
         durable_sub_gen,
         read_index_waiters: std::collections::BTreeMap::new(),
+        pg_waiters: std::collections::BTreeMap::new(),
         pitr_close_waiters: std::collections::BTreeMap::new(),
         pitr_pending_closes: VecDeque::new(),
         pitr_pending_forwards: VecDeque::new(),
@@ -4200,6 +4524,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             // Leader waiters wake on the step that names another leader, term or fence, never on
             // a timer.
             if led {
+                self.control.catalog_epoch.fetch_add(1, Ordering::AcqRel);
                 self.control.led.notify_all();
             }
             fencing
@@ -4218,6 +4543,29 @@ impl<F: BlockFile + 'static> Actor<F> {
             return Ok(());
         }
         if self.replica.machine().bootstrap_pending() {
+            self.publish_status()?;
+            self.published = self.replica.applied().index;
+            return Ok(());
+        }
+        if self.replica.machine().dialect() == crate::db::MachineDialect::Postgres {
+            let persisted_causal = self
+                .replica
+                .machine()
+                .observed_causal_sec()
+                .saturating_mul(1_000_000);
+            if persisted_causal > 0 {
+                self.control
+                    .observed
+                    .fetch_max(persisted_causal, Ordering::AcqRel);
+            }
+            let history = self.replica.machine().pitr_history();
+            {
+                let mut published_pitr = locked(&self.control.pitr_history)?;
+                if published_pitr.len() != history.len() || published_pitr.last() != history.last()
+                {
+                    *published_pitr = history.to_vec();
+                }
+            }
             self.publish_status()?;
             self.published = self.replica.applied().index;
             return Ok(());
@@ -4347,7 +4695,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             answer(transferring.response, Err(unknown()));
         }
         for (_, waiter) in std::mem::take(&mut self.read_index_waiters) {
-            answer(waiter.response, Err(reason.clone()));
+            waiter.response.answer(Err(reason.clone()));
+        }
+        for (_, waiter) in std::mem::take(&mut self.pg_waiters) {
+            waiter.kind.fail(unknown());
         }
         for (_, waiter) in std::mem::take(&mut self.pitr_close_waiters) {
             answer(waiter.response, Err(unknown()));
@@ -4381,7 +4732,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         while let Some(envelope) = self.waiting.pop_front() {
             match envelope.command {
                 Input::Submit { response, .. } => answer(response, Err(reason.clone())),
-                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
+                Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 _ => {}
             }
@@ -4396,7 +4749,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
-                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
+                Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
                 Input::SetSnapshotDiskBudget { response, .. } => {
@@ -4419,7 +4774,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
-                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => response.answer(Err(reason.clone())),
+                Input::ProposePgPrepared { response, .. } => response.complete(Err(reason.clone())),
+                Input::AdvancePgNextOid { response, .. } => response.complete(Err(reason.clone())),
                 Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::CompactLog { response, .. } => answer(response, Err(reason.clone())),
                 Input::SetSnapshotDiskBudget { response, .. } => {
@@ -4563,6 +4920,7 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .map(|transferring| transferring.until),
             self.slots.until(),
             self.read_index_waiters.values().map(|w| w.until).min(),
+            self.pg_waiters.values().map(|w| w.until).min(),
             self.pitr_close_waiters.values().map(|w| w.until).min(),
             self.pitr_pending_closes.iter().map(|w| w.until).min(),
         ];
@@ -4749,10 +5107,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         while !self.replica.machine().bootstrap_pending()
             && self.replica.leader() != 0
             && !self.class_in_flight()
-            && matches!(
-                self.waiting.front().map(|e| &e.command),
-                Some(Input::ReadIndex { .. })
-            )
+            && match self.waiting.front().map(|e| &e.command) {
+                Some(Input::ReadIndex { .. }) => true,
+                Some(Input::ProposePgPrepared { .. } | Input::AdvancePgNextOid { .. }) => {
+                    !self.replica.is_leader() || self.pitr_ready()
+                }
+                _ => false,
+            }
             && let Some(envelope) = self.waiting.pop_front()
         {
             self.receive(envelope, Arrival::Front, receiver)?;
@@ -4761,6 +5122,10 @@ impl<F: BlockFile + 'static> Actor<F> {
             && ((self.pending.is_none() && self.next.is_none()) || self.front_pipelines())
             && self.replica.leader() != 0
             && !self.class_in_flight()
+            && !matches!(
+                self.waiting.front().map(|e| &e.command),
+                Some(Input::ProposePgPrepared { .. } | Input::AdvancePgNextOid { .. })
+            )
             && let Some(envelope) = self.waiting.pop_front()
         {
             self.receive(envelope, Arrival::Front, receiver)?;
@@ -5231,7 +5596,13 @@ impl<F: BlockFile + 'static> Actor<F> {
         for envelope in self.waiting.expire(self.at) {
             match envelope.command {
                 Input::Submit { response, .. } => answer(response, Err(Refusal::Timeout)),
-                Input::ReadIndex { response, .. } => answer(response, Err(Refusal::Timeout)),
+                Input::ReadIndex { response, .. } => response.answer(Err(Refusal::Timeout)),
+                Input::ProposePgPrepared { response, .. } => {
+                    response.complete(Err(Refusal::Timeout))
+                }
+                Input::AdvancePgNextOid { response, .. } => {
+                    response.complete(Err(Refusal::Timeout))
+                }
                 Input::ClosePitr { response, .. } => answer(response, Err(Refusal::Timeout)),
                 _ => {}
             }
@@ -5252,7 +5623,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         for ctx in stale_reads {
             if let Some(waiter) = self.read_index_waiters.remove(&ctx) {
                 if self.at >= waiter.until {
-                    answer(waiter.response, Err(Refusal::Timeout));
+                    waiter.response.answer(Err(Refusal::Timeout));
                 } else {
                     self.waiting.push_front(
                         waiter.until,
@@ -5265,6 +5636,22 @@ impl<F: BlockFile + 'static> Actor<F> {
                         },
                     );
                 }
+            }
+        }
+        // Fail closed PG commit / OID-floor waiters whose term/leader moved or deadline elapsed.
+        let mut stale_pg: Vec<Vec<u8>> = Vec::new();
+        for (ctx, waiter) in &self.pg_waiters {
+            if self.at >= waiter.until
+                || waiter.term != cur_term
+                || waiter.leader != cur_leader
+                || cur_leader == 0
+            {
+                stale_pg.push(ctx.clone());
+            }
+        }
+        for ctx in stale_pg {
+            if let Some(waiter) = self.pg_waiters.remove(&ctx) {
+                waiter.kind.fail(unknown());
             }
         }
         // Expire or fail-closed `ClosePitr` waiters whose term/leader moved or deadline elapsed.
@@ -5907,7 +6294,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             Input::ReadIndex { until, response } => {
                 if self.at >= until {
-                    answer(response, Err(Refusal::Timeout));
+                    response.answer(Err(Refusal::Timeout));
                 } else if self.replica.leader() == 0
                     || self.replica.machine().bootstrap_pending()
                     || self.class_in_flight()
@@ -5921,10 +6308,10 @@ impl<F: BlockFile + 'static> Actor<F> {
                         Arrival::Front => self.waiting.push_front(until, envelope),
                     }
                 } else {
-                    let context = match self.read_context() {
+                    let context = match self.read_index_context() {
                         Ok(context) => context,
                         Err(refusal) => {
-                            answer(response, Err(refusal.clone()));
+                            response.answer(Err(refusal.clone()));
                             return Err(refusal);
                         }
                     };
@@ -5942,7 +6329,180 @@ impl<F: BlockFile + 'static> Actor<F> {
                             );
                             self.driving = true;
                         }
-                        Err(error) => answer(response, Err(raft_error(error))),
+                        Err(error) => response.answer(Err(raft_error(error))),
+                    }
+                }
+            }
+            Input::ProposePgPrepared {
+                mut prepared,
+                spent_pg_next_oid,
+                until,
+                response,
+            } => {
+                if self.at >= until {
+                    response.complete(Err(Refusal::Timeout));
+                } else if self.replica.leader() == 0
+                    || self.replica.machine().bootstrap_pending()
+                    || self.class_in_flight()
+                    || (self.replica.is_leader() && !self.pitr_ready())
+                {
+                    let envelope = Envelope {
+                        command: Input::ProposePgPrepared {
+                            prepared,
+                            spent_pg_next_oid,
+                            until,
+                            response,
+                        },
+                        _reservation: reservation,
+                    };
+                    match arrival {
+                        Arrival::New => self.waiting.push_back(until, envelope),
+                        Arrival::Front => self.waiting.push_front(until, envelope),
+                    }
+                } else {
+                    let base = match self.replica.machine().session_base() {
+                        Ok(base) => base,
+                        Err(err) => {
+                            response.complete(Err(err));
+                            return Ok(());
+                        }
+                    };
+                    prepared.baseline = base.baseline;
+                    let propose_res = (|| -> Result<Vec<u8>, Refusal> {
+                        let payload = prepared.encode()?;
+                        let stamped = crate::replication::closed::stamp(0, &payload);
+                        let context = self.context()?;
+                        self.propose_stamped(&context, stamped)?;
+                        Ok(context)
+                    })();
+                    match propose_res {
+                        Ok(context) => {
+                            self.pg_waiters.insert(
+                                context,
+                                PgWaiter {
+                                    term: self.replica.term(),
+                                    leader: self.replica.leader(),
+                                    until,
+                                    kind: PgReply::Commit { reply: response },
+                                    _reservation: reservation,
+                                },
+                            );
+                            self.driving = true;
+                        }
+                        Err(err) => {
+                            if matches!(err, Refusal::Fenced(_)) {
+                                response.complete(Err(err.clone()));
+                                return Err(err);
+                            }
+                            let committed_oid = self
+                                .replica
+                                .machine()
+                                .storage()
+                                .header_metadata()
+                                .pg_next_oid;
+                            if spent_pg_next_oid > committed_oid {
+                                let oid_res = (|| -> Result<Vec<u8>, Refusal> {
+                                    let payload =
+                                        crate::replication::encode_pg_oid_floor(spent_pg_next_oid);
+                                    let stamped = crate::replication::closed::stamp(0, &payload);
+                                    let context = self.context()?;
+                                    self.propose_stamped(&context, stamped)?;
+                                    Ok(context)
+                                })();
+                                match oid_res {
+                                    Ok(context) => {
+                                        self.pg_waiters.insert(
+                                            context,
+                                            PgWaiter {
+                                                term: self.replica.term(),
+                                                leader: self.replica.leader(),
+                                                until,
+                                                kind: PgReply::CommitThenErr {
+                                                    err,
+                                                    reply: response,
+                                                },
+                                                _reservation: reservation,
+                                            },
+                                        );
+                                        self.driving = true;
+                                    }
+                                    Err(oid_err) => {
+                                        if matches!(oid_err, Refusal::Fenced(_)) {
+                                            response.complete(Err(oid_err.clone()));
+                                            return Err(oid_err);
+                                        }
+                                        response.complete(Err(oid_err));
+                                    }
+                                }
+                            } else {
+                                response.complete(Err(err));
+                            }
+                        }
+                    }
+                }
+            }
+            Input::AdvancePgNextOid {
+                spent_pg_next_oid,
+                until,
+                response,
+            } => {
+                if self.at >= until {
+                    response.complete(Err(Refusal::Timeout));
+                } else if self.replica.leader() == 0
+                    || self.replica.machine().bootstrap_pending()
+                    || self.class_in_flight()
+                    || (self.replica.is_leader() && !self.pitr_ready())
+                {
+                    let envelope = Envelope {
+                        command: Input::AdvancePgNextOid {
+                            spent_pg_next_oid,
+                            until,
+                            response,
+                        },
+                        _reservation: reservation,
+                    };
+                    match arrival {
+                        Arrival::New => self.waiting.push_back(until, envelope),
+                        Arrival::Front => self.waiting.push_front(until, envelope),
+                    }
+                } else if self
+                    .replica
+                    .machine()
+                    .storage()
+                    .header_metadata()
+                    .pg_next_oid
+                    >= spent_pg_next_oid
+                {
+                    response.complete(Ok(()));
+                } else {
+                    let propose_res = (|| -> Result<Vec<u8>, Refusal> {
+                        let payload = crate::replication::encode_pg_oid_floor(spent_pg_next_oid);
+                        let stamped = crate::replication::closed::stamp(0, &payload);
+                        let context = self.context()?;
+                        self.propose_stamped(&context, stamped)?;
+                        Ok(context)
+                    })();
+                    match propose_res {
+                        Ok(context) => {
+                            self.pg_waiters.insert(
+                                context,
+                                PgWaiter {
+                                    term: self.replica.term(),
+                                    leader: self.replica.leader(),
+                                    until,
+                                    kind: PgReply::OidFloor { reply: response },
+                                    _reservation: reservation,
+                                },
+                            );
+                            self.driving = true;
+                        }
+                        Err(err) => {
+                            if matches!(err, Refusal::Fenced(_)) {
+                                response.complete(Err(err.clone()));
+                                return Err(err);
+                            }
+                            response.complete(Err(err));
+                        }
                     }
                 }
             }
@@ -6722,6 +7282,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                         if matches!(
                             crate::replication::verdict(&entry.data, prev_point),
                             Ok(Err(Refusal::Serialization { .. }))
+                        ) || crate::replication::closed::open(&entry.data).is_ok_and(
+                            |(_, inner)| crate::replication::decode_pg_oid_floor(inner).is_some(),
                         ) {
                             readsets::Wrote::Empty
                         } else {
@@ -7355,6 +7917,25 @@ impl<F: BlockFile + 'static> Actor<F> {
                 answer(waiter.response, applied.result.map(|()| waiter.close));
                 continue;
             }
+            if let Some(waiter) = self.pg_waiters.remove(&applied.context) {
+                match waiter.kind {
+                    PgReply::Commit { reply } => match applied.result {
+                        Ok(()) => {
+                            let point = self.replica.machine().published_read_point().load().0;
+                            reply.complete(Ok(point));
+                        }
+                        Err(err) => reply.complete(Err(err)),
+                    },
+                    PgReply::CommitThenErr { err, reply } => match applied.result {
+                        Ok(()) => reply.complete(Err(err)),
+                        Err(oid_err) => reply.complete(Err(oid_err)),
+                    },
+                    PgReply::OidFloor { reply } => {
+                        reply.complete(applied.result);
+                    }
+                }
+                continue;
+            }
             // A refused write's pages never apply, whatever its place: no batch prepares over them
             // again, and one out that read them is decided as read over pages that never stood.
             if applied.result.is_err() {
@@ -7465,7 +8046,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         for (context, _) in output.reads {
             if let Some(waiter) = self.read_index_waiters.remove(&context) {
                 let point = self.replica.machine().published_read_point().load().0;
-                answer(waiter.response, Ok(point));
+                waiter.response.answer(Ok(point));
             } else if self.pending.as_ref().is_some_and(|p| p.context == context) {
                 self.prepare()?;
             } else if self
@@ -7483,6 +8064,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         for entry in output.displaced {
             if let Some(waiter) = self.pitr_close_waiters.remove(&entry.context) {
                 answer(waiter.response, Err(unknown()));
+            }
+            if let Some(waiter) = self.pg_waiters.remove(&entry.context) {
+                waiter.kind.fail(unknown());
             }
             let Some(pending) = self.pending.as_mut() else {
                 continue;
@@ -9465,6 +10049,13 @@ impl<F: BlockFile + 'static> Actor<F> {
     fn read_context(&mut self) -> Result<Vec<u8>, Refusal> {
         let mut context = self.context()?;
         context.push(READ_BARRIER);
+        Ok(context)
+    }
+    /// The request identity of a caller-thread wait-free `ReadIndex` barrier
+    /// ([`READ_INDEX_BARRIER`]), distinct from [`Self::close_behind`].
+    fn read_index_context(&mut self) -> Result<Vec<u8>, Refusal> {
+        let mut context = self.context()?;
+        context.push(READ_INDEX_BARRIER);
         Ok(context)
     }
     /// The request identity of a write ending at `until`, its barrier stating the time it has

@@ -2439,11 +2439,11 @@ fn daemon_hardening_metrics_timeout_exclusive_lock_preauth_and_non_loopback() {
 }
 
 // =============================================================================
-// Wave-2 P1: Fail Closed on PG Listener in Replicated Mode (No Split-Brain)
+// RAFT-V7-S2b: Replicated PostgreSQL 19 on Unified Versioned Raft Engine
 // =============================================================================
 
 #[test]
-fn replicated_mode_refuses_pg_listener_and_cli_peers_defaults_pg_off() {
+fn replicated_mode_supports_pg_listener_and_cli_peers_defaults_pg_off() {
     let dir = tempfile::tempdir().unwrap();
     let free_port = || {
         std::net::TcpListener::bind("127.0.0.1:0")
@@ -2453,11 +2453,13 @@ fn replicated_mode_refuses_pg_listener_and_cli_peers_defaults_pg_off() {
             .port()
     };
 
-    // (a) Library boundary: `Daemon::start` refuses `ClusterMode::Replicated` + `pg_listen: Some(_)`
-    // BEFORE creating DB files or binding sockets.
-    let repl_dir = dir.path().join("repl-with-pg");
+    // (a) Library boundary: `Daemon::start` starts a 3-node `ClusterMode::Replicated` cluster with
+    // `pg_listen: Some(_)` cleanly, creates `postgres.db-versioned/` + `postgres-raft.log`, and
+    // replicates PG writes across all 3 nodes through Raft quorum.
+    let secret = vec![0x42u8; 32];
     let p1 = free_port();
     let p2 = free_port();
+    let p3 = free_port();
     let members = vec![
         serve::Member {
             node: 1,
@@ -2467,51 +2469,75 @@ fn replicated_mode_refuses_pg_listener_and_cli_peers_defaults_pg_off() {
             node: 2,
             addr: format!("127.0.0.1:{p2}"),
         },
+        serve::Member {
+            node: 3,
+            addr: format!("127.0.0.1:{p3}"),
+        },
     ];
-    let mut bad_spec = base_spec(&repl_dir);
-    bad_spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-    bad_spec.native_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, p1)));
-    bad_spec.local_owner = None;
-    bad_spec.metrics_listen = None;
-    bad_spec.cluster = ClusterMode::Replicated {
-        node_id: 1,
-        voters: vec![1, 2],
-        peers: members,
-        region: None,
-        durability: amphora_api::replication::Durability::Persisted,
-        quorum_guard: false,
-    };
-    let err = Daemon::start(bad_spec)
-        .err()
-        .expect("replicated mode with pg_listen enabled must fail closed");
-    assert_eq!(
-        err.downcast_ref::<DaemonStartError>(),
-        Some(&DaemonStartError::ReplicatedPostgresUnsupported),
-        "expected typed ReplicatedPostgresUnsupported error, got: {err:#}"
-    );
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("replicated") && msg.contains("postgres.db"),
-        "expected replicated PG refusal error, got: {msg}"
-    );
-    assert!(
-        !repl_dir.join("state.db").exists()
-            && !repl_dir.join("postgres.db").exists()
-            && !repl_dir.join("postgres.db-versioned").exists()
-            && !repl_dir.join("raft.log").exists(),
-        "boundary refusal must not create state/postgres/raft files"
-    );
+    let mut nodes = Vec::new();
+    for (idx, port) in [(1u64, p1), (2u64, p2), (3u64, p3)] {
+        let node_dir = dir.path().join(format!("repl-pg-{idx}"));
+        let mut spec = base_spec(&node_dir);
+        spec.pg_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        spec.native_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        spec.local_owner = None;
+        spec.metrics_listen = None;
+        spec.cluster_secret = Some(secret.clone());
+        spec.cluster = ClusterMode::Replicated {
+            node_id: idx,
+            voters: vec![1, 2, 3],
+            peers: members.clone(),
+            region: None,
+            durability: amphora_api::replication::Durability::Persisted,
+            quorum_guard: false,
+        };
+        nodes.push(Daemon::start(spec).expect("replicated PG 19 node must start cleanly"));
+    }
+    let election_deadline = Instant::now() + Duration::from_secs(15);
+    for node in &nodes {
+        let pg_rep = node
+            .pg_replica()
+            .expect("replicated PG daemon must expose pg_replica()");
+        pg_rep
+            .wait_leader(0, election_deadline)
+            .expect("replicated PG Raft group must elect a leader");
+    }
+    for idx in 1..=3 {
+        let node_dir = dir.path().join(format!("repl-pg-{idx}"));
+        assert!(
+            node_dir.join("postgres-raft.log").exists()
+                && node_dir.join("postgres.db-versioned").exists(),
+            "replicated PG node {idx} must persist postgres.db-versioned and postgres-raft.log"
+        );
+    }
+    let mut pg1 = PgClient::connect_plain(nodes[0].pg_addr().unwrap());
+    pg1.log_in();
+    let _ = pg1.query_rows("CREATE TABLE repl_smoke (id integer NOT NULL, val text); ALTER TABLE repl_smoke ADD PRIMARY KEY (id)");
+    let _ = pg1.query_rows("INSERT INTO repl_smoke VALUES (1, 'quorum-ok')");
+    for (idx, node) in nodes.iter().enumerate() {
+        let mut client = PgClient::connect_plain(node.pg_addr().unwrap());
+        client.log_in();
+        let (_, rows) = client.query_rows("SELECT id, val FROM repl_smoke WHERE id = 1");
+        assert_eq!(
+            rows,
+            vec![vec![Some("1".to_owned()), Some("quorum-ok".to_owned())]],
+            "node {} must see replicated PG row via ReadIndex",
+            idx + 1
+        );
+    }
+    for node in nodes {
+        node.shutdown().unwrap();
+    }
 
-    // (b) CLI explicit `--peers` + `--pg <addr>` fails closed with exit status 2.
-    let cli_bad_dir = dir.path().join("cli-bad");
+    // (b) CLI explicit `--peers` + `--pg <addr>` starts replicated PG 19 cleanly and advertises `pg=`.
+    let cli_pg_dir = dir.path().join("cli-repl-pg");
     let bp1 = free_port();
-    let bp2 = free_port();
-    let bad_peers = format!("1@127.0.0.1:{bp1},2@127.0.0.1:{bp2}");
-    let bad_cli = Command::new(env!("CARGO_BIN_EXE_amphora"))
+    let bad_peers = format!("1@127.0.0.1:{bp1}");
+    let mut cli_pg = Command::new(env!("CARGO_BIN_EXE_amphora"))
         .args([
             "start",
             "--data",
-            cli_bad_dir.to_str().unwrap(),
+            cli_pg_dir.to_str().unwrap(),
             "--peers",
             &bad_peers,
             "--node",
@@ -2523,20 +2549,26 @@ fn replicated_mode_refuses_pg_listener_and_cli_peers_defaults_pg_off() {
             "--local",
             "off",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert_eq!(
-        bad_cli.status.code(),
-        Some(2),
-        "explicit --peers + --pg must fail closed; stdout={} stderr={}",
-        String::from_utf8_lossy(&bad_cli.stdout),
-        String::from_utf8_lossy(&bad_cli.stderr)
+    let mut stderr_pg = BufReader::new(cli_pg.stderr.take().unwrap());
+    let mut banner_pg = String::new();
+    stderr_pg.read_line(&mut banner_pg).unwrap();
+    assert!(
+        banner_pg.contains("amphora: serving")
+            && banner_pg.contains("native=")
+            && banner_pg.contains("pg="),
+        "expected clean serving banner for --peers --pg <addr>, got: {banner_pg:?}"
     );
     assert!(
-        !cli_bad_dir.join("postgres.db").exists()
-            && !cli_bad_dir.join("postgres.db-versioned").exists(),
-        "refused CLI start must not create postgres.db"
+        cli_pg_dir.join("postgres-raft.log").exists()
+            && cli_pg_dir.join("postgres.db-versioned").exists(),
+        "replicated CLI --peers --pg must create postgres.db-versioned and postgres-raft.log"
     );
+    let _ = cli_pg.kill();
+    let _ = cli_pg.wait();
 
     // (c) CLI `--peers` WITHOUT `--pg` defaults `pg_listen = None` and starts cleanly.
     let cli_ok_dir = dir.path().join("cli-ok-default");
