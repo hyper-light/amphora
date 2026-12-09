@@ -4165,3 +4165,401 @@ fn install_snapshot_validated_cleans_staged_dir_on_panic_and_retained_handle() {
     drop(leaked);
     assert!(!versioned_root.join("gen-1").exists());
 }
+
+#[test]
+fn install_snapshot_validated_preserves_published_gen_when_sync_dir_fails_after_rename() {
+    use amphora_engine::storage::versioned::disk::{File, Files};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultyCurrentDisk {
+        inner: Arc<dyn Disk>,
+        fail_sync_tmp_once: AtomicBool,
+        renamed_current: AtomicBool,
+        fail_sync_dir_once: AtomicBool,
+    }
+
+    impl FaultyCurrentDisk {
+        fn new(inner: Arc<dyn Disk>, fail_sync_tmp: bool, fail_sync_dir: bool) -> Self {
+            Self {
+                inner,
+                fail_sync_tmp_once: AtomicBool::new(fail_sync_tmp),
+                renamed_current: AtomicBool::new(false),
+                fail_sync_dir_once: AtomicBool::new(fail_sync_dir),
+            }
+        }
+    }
+
+    impl Disk for FaultyCurrentDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+        fn read_at(
+            &self,
+            file: File,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> amphora_engine::Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+        fn sync(&self, file: File) -> amphora_engine::Result<()> {
+            self.inner.sync(file)
+        }
+        fn len(&self, file: File) -> amphora_engine::Result<u64> {
+            self.inner.len(file)
+        }
+        fn truncate(&self, file: File, size: u64) -> amphora_engine::Result<()> {
+            self.inner.truncate(file, size)
+        }
+        fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+            self.inner.read_file(name)
+        }
+        fn write_file(&self, name: &str, bytes: &[u8]) -> amphora_engine::Result<()> {
+            self.inner.write_file(name, bytes)
+        }
+        fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+            if name == "CURRENT.tmp" && self.fail_sync_tmp_once.swap(false, Ordering::AcqRel) {
+                return Err(LimboError::InternalError(
+                    "injected sync_file failure on CURRENT.tmp".into(),
+                ));
+            }
+            self.inner.sync_file(name)
+        }
+        fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+            let res = self.inner.rename_file(from, to);
+            if res.is_ok() && from == "CURRENT.tmp" && to == "CURRENT" {
+                self.renamed_current.store(true, Ordering::Release);
+            }
+            res
+        }
+        fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_file(name)
+        }
+        fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.create_dir(name)
+        }
+        fn open_subdir(&self, name: &str, lanes: usize) -> amphora_engine::Result<Arc<dyn Disk>> {
+            self.inner.open_subdir(name, lanes)
+        }
+        fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+            self.inner.remove_dir_all(name)
+        }
+        fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+            self.inner.list_entries()
+        }
+        fn sync_dir(&self) -> amphora_engine::Result<()> {
+            if self.renamed_current.load(Ordering::Acquire)
+                && self.fail_sync_dir_once.swap(false, Ordering::AcqRel)
+            {
+                return Err(LimboError::InternalError(
+                    "injected sync_dir failure after CURRENT rename".into(),
+                ));
+            }
+            self.inner.sync_dir()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO items VALUES (1, 'from-snapshot'), (2, 'second-row')")
+        .unwrap();
+    let mut snap = Vec::new();
+    src_conn
+        .versioned_storage()
+        .unwrap()
+        .write_snapshot(&mut snap)
+        .unwrap();
+
+    // Part A: failure during `sync_file("CURRENT.tmp")` (before rename) MUST still unlink
+    // `gen-1/` and `CURRENT.tmp`, leaving `CURRENT` absent and live rows intact.
+    {
+        let live_path = dir.path().join("live_pre_rename.db");
+        let versioned_root = dir.path().join("live_pre_rename.db-versioned");
+        std::fs::create_dir_all(&versioned_root).unwrap();
+        let files: Arc<dyn Disk> = Arc::new(Files::open(&versioned_root, 2).unwrap());
+        let faulty: Arc<dyn Disk> = Arc::new(FaultyCurrentDisk::new(files, true, false));
+        let (_live_db, live_conn) = open_versioned_sqlite(&live_path, None, Some(faulty));
+        live_conn
+            .execute("CREATE TABLE kept (id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        live_conn
+            .execute("INSERT INTO kept VALUES (42, 'alive')")
+            .unwrap();
+        let storage = live_conn.versioned_storage().unwrap();
+        let res = storage.install_snapshot_validated(&snap[..], None, None, |_| Ok(()));
+        assert!(matches!(res, Err(LimboError::InternalError(_))));
+        assert!(!versioned_root.join("CURRENT").exists());
+        assert!(!versioned_root.join("CURRENT.tmp").exists());
+        assert!(!versioned_root.join("gen-1").exists());
+        assert_eq!(
+            query_text(&live_conn, "SELECT v FROM kept WHERE id = 42"),
+            "alive"
+        );
+    }
+
+    // Part B: failure during `sync_dir()` AFTER `rename_file("CURRENT.tmp", "CURRENT")` MUST
+    // preserve `gen-1/` on disk so reopening recovers all snapshot rows cleanly.
+    {
+        let live_path = dir.path().join("live_post_rename.db");
+        let versioned_root = dir.path().join("live_post_rename.db-versioned");
+        std::fs::create_dir_all(&versioned_root).unwrap();
+        let files: Arc<dyn Disk> = Arc::new(Files::open(&versioned_root, 2).unwrap());
+        let faulty: Arc<dyn Disk> = Arc::new(FaultyCurrentDisk::new(files, false, true));
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, Some(faulty));
+        live_conn
+            .execute("CREATE TABLE live_only (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        live_conn
+            .execute("INSERT INTO live_only VALUES (9)")
+            .unwrap();
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let res = storage.install_snapshot_validated(&snap[..], None, None, |_| Ok(()));
+        assert!(matches!(res, Err(LimboError::InternalError(_))));
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-1\n"
+        );
+        assert!(
+            versioned_root.join("gen-1").exists(),
+            "gen-1 must remain intact once CURRENT points to it"
+        );
+
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 1"),
+            "from-snapshot"
+        );
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 2"),
+            "second-row"
+        );
+    }
+
+    // Part C: in-process retry on the same `Storage` after a post-rename `sync_dir` failure
+    // advances to `gen-2/` instead of unlinking the `CURRENT`-referenced `gen-1/`.
+    {
+        let live_path = dir.path().join("live_retry.db");
+        let versioned_root = dir.path().join("live_retry.db-versioned");
+        std::fs::create_dir_all(&versioned_root).unwrap();
+        let files: Arc<dyn Disk> = Arc::new(Files::open(&versioned_root, 2).unwrap());
+        let faulty: Arc<dyn Disk> = Arc::new(FaultyCurrentDisk::new(files, false, true));
+        let (live_db, live_conn) = open_versioned_sqlite(&live_path, None, Some(faulty));
+        let storage = live_conn.versioned_storage().unwrap();
+
+        let first = storage.install_snapshot_validated(&snap[..], None, None, |_| Ok(()));
+        assert!(matches!(first, Err(LimboError::InternalError(_))));
+        assert!(versioned_root.join("gen-1").exists());
+
+        let (retry_gen, _) = storage
+            .install_snapshot_validated(&snap[..], None, None, |staged| {
+                assert_eq!(staged.storage_gen(), 2);
+                assert!(
+                    versioned_root.join("gen-1").exists(),
+                    "retry must stage into gen-2 without unlinking active CURRENT target gen-1"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(retry_gen, 2);
+        assert_eq!(
+            std::fs::read_to_string(versioned_root.join("CURRENT")).unwrap(),
+            "gen-2\n"
+        );
+        drop(storage);
+        drop(live_conn);
+        drop(live_db);
+
+        let (_reopen_db, reopen_conn) = open_versioned_sqlite(&live_path, None, None);
+        assert_eq!(query_text(&reopen_conn, "PRAGMA integrity_check"), "ok");
+        assert_eq!(
+            query_text(&reopen_conn, "SELECT v FROM items WHERE id = 2"),
+            "second-row"
+        );
+    }
+}
+
+#[test]
+fn provisional_orderslot_survives_savepoint_and_statement_rollbacks_and_same_txn_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected_desc: Vec<String> = ["k5", "k4", "k3", "k2", "k1"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    for (label, use_stmt_rollback) in [("explicit_savepoint", false), ("stmt_rollback", true)] {
+        let db_path = dir.path().join(format!("provisional_order_{label}.db"));
+        let (db, c1) = open_versioned_sqlite(&db_path, None, None);
+
+        c1.execute("BEGIN").unwrap();
+        c1.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a DESC, b DESC))",
+        )
+        .unwrap();
+
+        if use_stmt_rollback {
+            let err = c1.execute("INSERT INTO t VALUES (1, 'k9', 's1'), (1, 'k8', 's2')");
+            assert!(
+                matches!(err, Err(LimboError::Constraint(_))),
+                "[{label}] expected PK conflict to trigger implicit statement rollback, got {err:?}"
+            );
+        } else {
+            c1.execute("SAVEPOINT sp1").unwrap();
+            c1.execute("INSERT INTO t VALUES (1, 'k9', 'seed')")
+                .unwrap();
+            c1.execute("ROLLBACK TO sp1").unwrap();
+            c1.execute("RELEASE sp1").unwrap();
+        }
+
+        for i in 1..=5i64 {
+            c1.execute(format!("INSERT INTO t VALUES ({}, 'k{i}', 'p')", i + 1))
+                .unwrap();
+        }
+        c1.execute("COMMIT").unwrap();
+
+        let idx_tree = query_i64(
+            &c1,
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND tbl_name = 't'",
+        ) as u64;
+        let st = c1.versioned_storage().unwrap();
+        assert!(
+            st.current_generation().db.has_recorded_order(idx_tree),
+            "[{label}] committed provisional DESC index must have recorded Op::Ordered"
+        );
+        assert!(
+            st.current_generation()
+                .db
+                .v
+                .verify_tree_structure(idx_tree)
+                .is_ok(),
+            "[{label}] live provisional DESC index structure must verify cleanly"
+        );
+
+        let c2 = db
+            .connect(ConnectOpts::new().with_versioned_storage())
+            .unwrap();
+        assert_eq!(query_text(&c2, "PRAGMA integrity_check"), "ok");
+        let live_desc: Vec<String> = query_rows(&c2, "SELECT a FROM t ORDER BY a DESC, b DESC")
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::Text(t) => t.as_str().to_owned(),
+                other => panic!("expected TEXT, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(live_desc, expected_desc);
+
+        drop(c2);
+        drop(st);
+        drop(c1);
+        drop(db);
+
+        let (_db2, c3) = open_versioned_sqlite(&db_path, None, None);
+        assert_eq!(query_text(&c3, "PRAGMA integrity_check"), "ok");
+        let reopen_desc: Vec<String> = query_rows(&c3, "SELECT a FROM t ORDER BY a DESC, b DESC")
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::Text(t) => t.as_str().to_owned(),
+                other => panic!("expected TEXT, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(reopen_desc, expected_desc);
+        assert_eq!(
+            query_rows(&c3, "SELECT a FROM t WHERE a = 'k3' AND b = 'p'").len(),
+            1
+        );
+        let dup = c3.execute("INSERT INTO t VALUES (99, 'k1', 'p')");
+        assert!(
+            matches!(dup, Err(LimboError::Constraint(_))),
+            "[{label}] duplicate UNIQUE(a DESC, b DESC) row must be rejected after reopen, got {dup:?}"
+        );
+        assert_eq!(query_text(&c3, "PRAGMA integrity_check"), "ok");
+    }
+
+    // Same-transaction create + stage provisional DESC index + drop table + commit must revert
+    // cleanly without leaving stale OrderSlot state.
+    {
+        let db_path = dir.path().join("provisional_order_same_txn_drop.db");
+        let (db, c1) = open_versioned_sqlite(&db_path, None, None);
+        c1.execute("BEGIN").unwrap();
+        c1.execute(
+            "CREATE TABLE ephemeral (id INTEGER PRIMARY KEY, a TEXT NOT NULL, UNIQUE(a DESC))",
+        )
+        .unwrap();
+        c1.execute("INSERT INTO ephemeral VALUES (1, 'z'), (2, 'a')")
+            .unwrap();
+        c1.execute("DROP TABLE ephemeral").unwrap();
+        c1.execute("COMMIT").unwrap();
+        assert_eq!(query_text(&c1, "PRAGMA integrity_check"), "ok");
+        drop(c1);
+        drop(db);
+        let (_db2, c2) = open_versioned_sqlite(&db_path, None, None);
+        assert_eq!(query_text(&c2, "PRAGMA integrity_check"), "ok");
+    }
+
+    // Speculative capture + SAVEPOINT rollback covering first cursor open on provisional DESC
+    // index must re-emit `Op::Ordered` on subsequent INSERT before `finish_speculative`.
+    {
+        let (_src_db, src_conn) =
+            open_versioned_sqlite(&dir.path().join("spec_provisional_src.db"), None, None);
+        let (_dst_db, dst_conn) =
+            open_versioned_sqlite(&dir.path().join("spec_provisional_dst.db"), None, None);
+
+        let _ = src_conn.begin_speculative(None).unwrap();
+        src_conn
+            .execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, UNIQUE(a DESC, b DESC))",
+            )
+            .unwrap();
+        src_conn.execute("SAVEPOINT sp1").unwrap();
+        src_conn
+            .execute("INSERT INTO t VALUES (1, 'k9', 'seed')")
+            .unwrap();
+        src_conn.execute("ROLLBACK TO sp1").unwrap();
+        src_conn.execute("RELEASE sp1").unwrap();
+        for i in 1..=5i64 {
+            src_conn
+                .execute(format!("INSERT INTO t VALUES ({}, 'k{i}', 'p')", i + 1))
+                .unwrap();
+        }
+        let captured = src_conn.finish_speculative().unwrap();
+        assert!(
+            captured
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Ordered { .. })),
+            "speculative ResolvedCommit must contain Op::Ordered after savepoint rollback + re-insert"
+        );
+
+        let dst_st = dst_conn.versioned_storage().unwrap();
+        dst_st
+            .apply_resolved(&captured.ops, CommitDurability::SyncInline)
+            .unwrap();
+        assert_eq!(query_text(&dst_conn, "PRAGMA integrity_check"), "ok");
+        let spec_desc: Vec<String> =
+            query_rows(&dst_conn, "SELECT a FROM t ORDER BY a DESC, b DESC")
+                .into_iter()
+                .map(|r| match &r[0] {
+                    Value::Text(t) => t.as_str().to_owned(),
+                    other => panic!("expected TEXT, got {other:?}"),
+                })
+                .collect();
+        assert_eq!(spec_desc, expected_desc);
+        assert_eq!(
+            query_rows(&dst_conn, "SELECT a FROM t WHERE a = 'k3' AND b = 'p'").len(),
+            1
+        );
+        let dup = dst_conn.execute("INSERT INTO t VALUES (99, 'k1', 'p')");
+        assert!(matches!(dup, Err(LimboError::Constraint(_))));
+    }
+}

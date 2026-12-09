@@ -1627,7 +1627,12 @@ impl Storage {
         // Validate magic + header CRC BEFORE taking locks or touching disk.
         let snap_reader = SnapshotReader::open(reader)?;
         let _install_guard = self.install_lock.lock();
-        let prev_gen_id = self.storage_gen.load(Ordering::Acquire);
+        let mut prev_gen_id = self.storage_gen.load(Ordering::Acquire);
+        if let Ok(Some(bytes)) = self.root_disk.read_file("CURRENT") {
+            if let Ok((disk_gen_id, _)) = parse_current_pointer(&bytes) {
+                prev_gen_id = prev_gen_id.max(disk_gen_id);
+            }
+        }
         let next_gen_id = prev_gen_id
             .checked_add(1)
             .ok_or(LimboError::IntegerOverflow)?;
@@ -1705,13 +1710,22 @@ impl Storage {
             .root_disk
             .write_file("CURRENT.tmp", pointer_payload.as_bytes())
             .and_then(|()| self.root_disk.sync_file("CURRENT.tmp"))
-            .and_then(|()| self.root_disk.rename_file("CURRENT.tmp", "CURRENT"))
+        {
+            let _ = self.root_disk.remove_file("CURRENT.tmp");
+            drop(new_gen);
+            return Err(err);
+        }
+        // Disarm before attempting rename so a failed/ambiguous rename or post-rename
+        // `sync_dir()` error never unlinks a `next_dir` that `CURRENT` may already reference.
+        dir_guard.disarm();
+        if let Err(err) = self
+            .root_disk
+            .rename_file("CURRENT.tmp", "CURRENT")
             .and_then(|()| self.root_disk.sync_dir())
         {
             drop(new_gen);
             return Err(err);
         }
-        dir_guard.disarm();
         new_gen.db.enable_background_checkpoint();
         let old_gen = {
             let clock_guard = self.commit_sec_clock.lock();
@@ -2542,10 +2556,10 @@ struct SwitchState {
     /// Index order slots for uncommitted provisional trees created in this transaction (promoted
     /// to `storage.orders` on commit, discarded cleanly on rollback or savepoint unwind).
     provisional_orders: FxHashMap<u64, Arc<OrderSlot>>,
-    /// Existing committed index trees whose `Op::Ordered` was staged in this transaction and
-    /// should be committed with their [`KeyOrder`] once the commit succeeds (or reverted on
-    /// rollback / savepoint unwind).
-    staged_recorded_orders: Vec<(Arc<OrderSlot>, KeyOrder)>,
+    /// Index trees (existing committed or provisional) whose `Op::Ordered` was staged in this
+    /// transaction and should be committed with their [`KeyOrder`] once the commit succeeds (or
+    /// reverted on rollback, savepoint unwind, or same-transaction drop).
+    staged_recorded_orders: Vec<(u64, Arc<OrderSlot>, KeyOrder)>,
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
@@ -2627,7 +2641,7 @@ impl SwitchState {
         let staged_from = mark
             .staged_recorded_orders
             .min(self.staged_recorded_orders.len());
-        for (slot, _) in self.staged_recorded_orders.drain(staged_from..) {
+        for (_, slot, _) in self.staged_recorded_orders.drain(staged_from..) {
             slot.revert_staged();
         }
     }
@@ -3229,7 +3243,7 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            for (slot, _) in state.staged_recorded_orders.drain(..) {
+            for (_, slot, _) in state.staged_recorded_orders.drain(..) {
                 slot.revert_staged();
             }
             state.statements.clear();
@@ -3272,7 +3286,7 @@ impl Switch {
             state.dropped.clear();
             state.undone.clear();
             state.provisional_orders.clear();
-            for (slot, _) in state.staged_recorded_orders.drain(..) {
+            for (_, slot, _) in state.staged_recorded_orders.drain(..) {
                 slot.revert_staged();
             }
             state.statements.clear();
@@ -6937,6 +6951,7 @@ impl Switch {
                             drop(gen);
                             let info_opt = make_info()?;
                             let gen = self.current_gen();
+                            let mut newly_staged_slot: Option<(StagedOrderGuard, KeyOrder)> = None;
                             let resolved = match info_opt {
                                 Some(info) => {
                                     let order = if info.unique_int_be8 {
@@ -6944,7 +6959,14 @@ impl Switch {
                                     } else {
                                         KeyOrder::index(info)
                                     };
-                                    let encoded = encode_order(&order)?;
+                                    let (staged_order, did_stage) = slot.stage(order);
+                                    if did_stage {
+                                        newly_staged_slot = Some((
+                                            StagedOrderGuard::arm(Arc::clone(&slot)),
+                                            staged_order.clone(),
+                                        ));
+                                    }
+                                    let encoded = encode_order(&staged_order)?;
                                     if let Some(overlay) = spec_overlay {
                                         let mut guard = overlay.lock();
                                         let ov = guard.as_mut().ok_or_else(|| {
@@ -6964,14 +6986,13 @@ impl Switch {
                                                 )
                                             })?;
                                             txn.stage_order_tree(tree, encoded);
-                                            if order.is_byte_order() {
+                                            if staged_order.is_byte_order() {
                                                 gen.db
                                                     .v
                                                     .mark_provisional_tree_byte_order(tree, txn.id);
                                             }
                                         }
                                     }
-                                    let (staged_order, _) = slot.stage(order);
                                     staged_order
                                 }
                                 None => {
@@ -6986,6 +7007,13 @@ impl Switch {
                                 }
                             };
                             let mut state = self.state.lock();
+                            if let Some((mut guard, staged_order)) = newly_staged_slot {
+                                if let Some(slot) = guard.disarm() {
+                                    state
+                                        .staged_recorded_orders
+                                        .push((tree, slot, staged_order));
+                                }
+                            }
                             let access =
                                 self.access_for_open_on(&gen, &mut state, for_write, opening)?;
                             return Ok(VersionedCursor::new(
@@ -7117,7 +7145,9 @@ impl Switch {
                             let mut state = self.state.lock();
                             if let Some((mut guard, staged_order)) = newly_staged_slot {
                                 if let Some(slot) = guard.disarm() {
-                                    state.staged_recorded_orders.push((slot, staged_order));
+                                    state
+                                        .staged_recorded_orders
+                                        .push((tree, slot, staged_order));
                                 }
                             } else if !speculative {
                                 let latest_epoch = gen.db.v.catalog_epoch();
@@ -8177,12 +8207,19 @@ impl Switch {
                 }
             }
             drop(provisional_orders);
-            for (slot, _) in staged_recorded_orders {
+            for (_, slot, _) in staged_recorded_orders {
                 slot.revert_staged();
             }
         } else {
             if committed_header_delta {
                 self.storage.sync_schema_cookie_from_db();
+            }
+            for (tree, slot, order) in staged_recorded_orders {
+                if dropped.contains(&tree) {
+                    slot.revert_staged();
+                } else {
+                    slot.commit_recorded(Some(order));
+                }
             }
             if !provisional_orders.is_empty() {
                 let mut orders = gen.orders.write();
@@ -8192,15 +8229,14 @@ impl Switch {
                             if let Some(order) = slot.get_cloned() {
                                 slot.commit_recorded(Some(order));
                             }
-                        } else {
+                        } else if !slot.is_recorded() {
                             slot.revert_staged();
                         }
-                        orders.insert(tree, slot);
+                        if !db.v.tree_retired(tree) {
+                            orders.insert(tree, slot);
+                        }
                     }
                 }
-            }
-            for (slot, order) in staged_recorded_orders {
-                slot.commit_recorded(Some(order));
             }
             self.finish_committed_drops_on(gen, &dropped);
         }
