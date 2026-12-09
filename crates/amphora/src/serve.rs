@@ -528,9 +528,12 @@ struct Shared {
     log: PathBuf,
     /// Each member's address as the config names it, for the `leader` request's answer.
     addrs: BTreeMap<u64, String>,
-    /// Each peer's connection of each kind (`RECORDS`, `CONTROL`), to close it when the peer
-    /// opens another of that kind.
-    links: Mutex<BTreeMap<(u64, u8), TcpStream>>,
+    /// Monotonic identifier assigned to each accepted peer link to avoid connection-replacement ABA
+    /// races on `peer_disconnected`.
+    next_link_id: AtomicU64,
+    /// Each peer's active connection of each kind (`RECORDS`, `CONTROL`), keyed with its monotonic
+    /// `conn_id`, to close it when the peer opens another of that kind.
+    links: Mutex<BTreeMap<(u64, u8), (u64, TcpStream)>>,
 }
 
 /// Event-driven outbound peer queue dynamically bounded by the replica's learned drain limits
@@ -670,6 +673,7 @@ pub fn serve(config: &Config, ready: impl FnOnce(&str)) -> anyhow::Result<()> {
             .iter()
             .map(|m| (m.node, m.addr.clone()))
             .collect(),
+        next_link_id: AtomicU64::new(1),
         links: Mutex::new(BTreeMap::new()),
     });
     // Each peer's two paths, one sender each: its log's records and its control records.
@@ -773,7 +777,7 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
     // pooled client between requests. A dead peer's link is closed when it opens its next.
     socket.set_read_timeout(None)?;
     match kind {
-        [RECORDS] | [CONTROL] => {
+        [kind @ (RECORDS | CONTROL)] => {
             let mut from = [0u8; 8];
             r.read_exact(&mut from)?;
             let from = u64::from_le_bytes(from);
@@ -781,26 +785,60 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                 from != shared.node && shared.ids.contains(&from),
                 "records from {from}, not a peer"
             );
+            let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
             let link = socket.try_clone()?;
-            if let Some(old) = shared
+            let conn_id = shared.next_link_id.fetch_add(1, Ordering::Relaxed);
+            if let Some((_, old)) = shared
                 .links
                 .lock()
                 .map_err(|_| anyhow!("links poisoned"))?
-                .insert((from, kind[0]), link)
+                .insert((from, kind), (conn_id, link))
             {
                 let _ = old.shutdown(std::net::Shutdown::Both);
             }
-            let handle = shared.db.replica().ok_or_else(|| anyhow!("no replica"))?;
+            struct PeerLinkGuard<'a> {
+                shared: &'a Shared,
+                handle: &'a crate::replication::ReplicaHandle,
+                from: u64,
+                kind: u8,
+                conn_id: u64,
+            }
+            impl Drop for PeerLinkGuard<'_> {
+                fn drop(&mut self) {
+                    let still_current = self.shared.links.lock().ok().is_some_and(|mut links| {
+                        if links
+                            .get(&(self.from, self.kind))
+                            .is_some_and(|(id, _)| *id == self.conn_id)
+                        {
+                            links.remove(&(self.from, self.kind));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if self.kind == RECORDS && still_current {
+                        let _ = self.handle.peer_disconnected(self.from);
+                    }
+                }
+            }
+            let _link_guard = PeerLinkGuard {
+                shared,
+                handle: &handle,
+                from,
+                kind,
+                conn_id,
+            };
             loop {
                 // The replica's wire record bound in force (QB.1), read at each record.
                 let wire = handle.wire_bytes();
                 let mut len = [0u8; 4];
                 r.read_exact(&mut len)?;
                 let len = usize::try_from(u32::from_le_bytes(len))?;
-                ensure!(
-                    len <= wire,
-                    "a record of {len} bytes, past the replica's {wire}"
-                );
+                if len > wire {
+                    return Err(anyhow!(
+                        "a record of {len} bytes, past the replica's {wire}"
+                    ));
+                }
                 let mut bytes = vec![0u8; len];
                 r.read_exact(&mut bytes)?;
                 if !shared.cut.load(Ordering::Relaxed) {
@@ -3338,6 +3376,7 @@ mod tests {
             drills: true,
             log: dir.join("raft.log"),
             addrs: BTreeMap::new(),
+            next_link_id: AtomicU64::new(1),
             links: Mutex::new(BTreeMap::new()),
         })
     }

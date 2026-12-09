@@ -15,22 +15,27 @@
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use amphora_api::{self as api, Refusal};
 use amphora_engine::Value;
 #[cfg(test)]
 use amphora_engine::storage::versioned::disk::Disk as VersionedDisk;
 use amphora_engine::storage::versioned::durable::{
-    CommitDurability, DurableAdvanceSubscription, SNAPSHOT_V2_MAGIC,
+    CommitDurability, DurableAdvanceSubscription, RestoredSnapshotMeta, SNAPSHOT_V2_MAGIC,
+    SnapshotWriter,
 };
 use amphora_engine::storage::versioned::escrow_bamboo::EscrowSpec;
 use amphora_engine::storage::versioned::redo::Op;
 pub(crate) use amphora_engine::storage::versioned::switch::AppliedReadPoint;
-use amphora_engine::storage::versioned::switch::{DurableFence, Storage as VersionedStorage};
+use amphora_engine::storage::versioned::switch::{
+    DurableFence, Generation as VersionedGeneration, Storage as VersionedStorage,
+};
 use amphora_engine::storage::versioned::txn_arena::HeaderDelta;
-use amphora_engine::storage::versioned::version::VersionedOverlay;
+use amphora_engine::storage::versioned::version::{
+    Snapshot as VersionedSnapshot, VersionedOverlay,
+};
 use hyper_durable::{EntryRef, Fatal, Point, StateMachine};
 use hyper_raft::proto::{ConfChangeV2, ConfState};
 use hyper_raft::wire::Record;
@@ -38,7 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 
-pub use crate::database::replicated::{ReceiveReceipt, ReplicaHandle};
+pub use crate::database::replicated::{ReceiveReceipt, ReplicaHandle, SnapshotStreamStats};
 pub use closed::{PITR_V2_MAGIC, PitrClose, PitrCut, resolve_pitr_cut};
 pub mod bootstrap;
 pub mod bounded_clock;
@@ -75,6 +80,442 @@ pub(crate) fn image_room() -> Result<usize, Refusal> {
 
 /// Format: storage page size in bytes (`Versioned` `PAGE_SIZE`, 4,096 B).
 pub(crate) const PAGE_BYTES: usize = 4096;
+
+/// Target wire-chunk payload size derived from LZ4's 16-bit match-offset window (`65_536` B,
+/// matching `Versioned` `SnapshotWriter`'s `SNAP_WIRE_CHUNK_TARGET`).
+pub(crate) const SNAPSHOT_CHUNK_TARGET_BYTES: usize = (u16::MAX as usize) + 1;
+
+/// Minimum wire-chunk payload size: one storage page (`PAGE_BYTES`).
+pub(crate) const SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES: usize = PAGE_BYTES;
+
+/// Wire-chunked `O(page_size)` streaming snapshot framing (`amphora.snap.chunk.v2\0`,
+/// `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3 / `S2c`).
+///
+/// Every record begins with `b"amphora.snap.chunk.v2\0"` (first byte `0x61`, disjoint from
+/// `hyper_raft::wire::VERSION = 1`), ends with an 8-byte truncated SHA-256 checksum over the entire
+/// preceding frame, and is validated before any payload allocation (`check-your-boundaries`).
+pub(crate) mod snap_wire {
+    use amphora_api::{self as api, Refusal};
+    use hyper_durable::Point;
+    use sha2::{Digest, Sha256};
+
+    use super::{PAGE_BYTES, SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES, SNAPSHOT_CHUNK_TARGET_BYTES};
+
+    pub(crate) const MAGIC: &[u8; 22] = b"amphora.snap.chunk.v2\0";
+    pub(crate) const VERSION: u8 = 1;
+    const KIND_START: u8 = 1;
+    const KIND_DATA: u8 = 2;
+    const KIND_ACK: u8 = 3;
+    const KIND_ABORT: u8 = 4;
+    const CHECKSUM_BYTES: usize = 8;
+
+    /// Common header: magic (22) + version (1) + kind (1) + from (8) + to (8) + term (8) +
+    /// stream_id (8) = 56 B.
+    const COMMON_HEADER_BYTES: usize = MAGIC.len() + 1 + 1 + 8 + 8 + 8 + 8;
+
+    /// Exact non-payload framing of a `Data` wire frame: common header + seq (8) + is_final (1) +
+    /// payload_len (4) + running stream_digest (32) + frame checksum (8) = 109 B.
+    pub(crate) const DATA_FRAME_OVERHEAD_BYTES: usize =
+        COMMON_HEADER_BYTES + 8 + 1 + 4 + 32 + CHECKSUM_BYTES;
+
+    /// Minimum RAM budget required to stream a single page-sized snapshot chunk:
+    /// 1 page payload + exact `Data` wire framing + 1 page builder/copy scratch.
+    pub(crate) const MIN_CHUNK_RAM_BYTES: usize =
+        SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES + DATA_FRAME_OVERHEAD_BYTES + PAGE_BYTES;
+
+    fn frame_checksum(body: &[u8]) -> [u8; CHECKSUM_BYTES] {
+        let digest = Sha256::digest(body);
+        let mut out = [0u8; CHECKSUM_BYTES];
+        if let Some(prefix) = digest.get(..CHECKSUM_BYTES) {
+            out.copy_from_slice(prefix);
+        }
+        out
+    }
+
+    /// Running SHA-256 stream digest across chunks `0..=seq`.
+    pub(crate) fn stream_digest(hasher: &Sha256) -> [u8; 32] {
+        let digest = hasher.clone().finalize();
+        let mut out = [0u8; 32];
+        if let Some(slice) = digest.get(..32) {
+            out.copy_from_slice(slice);
+        }
+        out
+    }
+
+    /// Typed abort reason carried in one wire byte (`no-implicit-states`, `no-picked-constants`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum AbortReason {
+        Cancelled = 1,
+        Rejected = 2,
+        Corrupt = 3,
+        ResourceExhausted = 4,
+        InstallFailed = 5,
+    }
+
+    impl AbortReason {
+        fn from_byte(byte: u8) -> Option<Self> {
+            match byte {
+                1 => Some(Self::Cancelled),
+                2 => Some(Self::Rejected),
+                3 => Some(Self::Corrupt),
+                4 => Some(Self::ResourceExhausted),
+                5 => Some(Self::InstallFailed),
+                _ => None,
+            }
+        }
+    }
+
+    /// One bounded wire frame of a streaming Raft snapshot transfer.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Frame {
+        Start {
+            from: u64,
+            to: u64,
+            term: u64,
+            stream_id: u64,
+            point: Point,
+            classic: Option<u64>,
+            estimated_bytes: u64,
+            conf_bytes: Vec<u8>,
+            meta_envelope: Vec<u8>,
+        },
+        Data {
+            from: u64,
+            to: u64,
+            term: u64,
+            stream_id: u64,
+            seq: u64,
+            is_final: bool,
+            stream_digest: [u8; 32],
+            payload: Vec<u8>,
+        },
+        Ack {
+            from: u64,
+            to: u64,
+            term: u64,
+            stream_id: u64,
+            acked_seq: u64,
+            max_chunk_bytes: u32,
+            completed: bool,
+        },
+        Abort {
+            from: u64,
+            to: u64,
+            term: u64,
+            stream_id: u64,
+            reason: AbortReason,
+        },
+    }
+
+    impl Frame {
+        pub(crate) fn routing(&self) -> (u64, u64, u64, u64) {
+            match self {
+                Self::Start {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    ..
+                }
+                | Self::Data {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    ..
+                }
+                | Self::Ack {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    ..
+                }
+                | Self::Abort {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    ..
+                } => (*from, *to, *term, *stream_id),
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_snapshot_chunk_frame(bytes: &[u8]) -> bool {
+        bytes.starts_with(MAGIC)
+    }
+
+    /// Safe single-chunk payload size derived from live `Use::Images` stream RAM room and
+    /// `wire_bound` (`AC-MB.1.2`, zero picked constants). Returns `0` when below
+    /// [`SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES`].
+    pub(crate) fn chunk_payload_budget(wire_bound: usize) -> Result<usize, Refusal> {
+        let ram_room =
+            usize::try_from(crate::memory::process().stream_room(crate::memory::Use::Images)?)
+                .unwrap_or(usize::MAX);
+        let ram_payload =
+            ram_room.saturating_sub(DATA_FRAME_OVERHEAD_BYTES.saturating_add(PAGE_BYTES));
+        let wire_payload = wire_bound.saturating_sub(DATA_FRAME_OVERHEAD_BYTES);
+        let chosen = SNAPSHOT_CHUNK_TARGET_BYTES
+            .min(ram_payload)
+            .min(wire_payload);
+        if chosen < SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES {
+            Ok(0)
+        } else {
+            Ok(chosen)
+        }
+    }
+
+    fn invalid(why: &str) -> Refusal {
+        api::invalid("replica snapshot chunk", why)
+    }
+
+    fn take_u8(bytes: &[u8], at: &mut usize) -> Result<u8, Refusal> {
+        let b = *bytes
+            .get(*at)
+            .ok_or_else(|| invalid("truncated snapshot chunk frame"))?;
+        *at = at
+            .checked_add(1)
+            .ok_or_else(|| invalid("snapshot chunk cursor overflow"))?;
+        Ok(b)
+    }
+
+    fn take_u32(bytes: &[u8], at: &mut usize) -> Result<u32, Refusal> {
+        let end = at
+            .checked_add(4)
+            .ok_or_else(|| invalid("snapshot chunk cursor overflow"))?;
+        let raw: [u8; 4] = bytes
+            .get(*at..end)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| invalid("truncated snapshot chunk u32"))?;
+        *at = end;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn take_u64(bytes: &[u8], at: &mut usize) -> Result<u64, Refusal> {
+        let end = at
+            .checked_add(8)
+            .ok_or_else(|| invalid("snapshot chunk cursor overflow"))?;
+        let raw: [u8; 8] = bytes
+            .get(*at..end)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| invalid("truncated snapshot chunk u64"))?;
+        *at = end;
+        Ok(u64::from_le_bytes(raw))
+    }
+
+    fn take_slice<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Result<&'a [u8], Refusal> {
+        let end = at
+            .checked_add(len)
+            .ok_or_else(|| invalid("snapshot chunk length overflow"))?;
+        let slice = bytes
+            .get(*at..end)
+            .ok_or_else(|| invalid("truncated snapshot chunk payload"))?;
+        *at = end;
+        Ok(slice)
+    }
+
+    pub(crate) fn encode(frame: &Frame, out: &mut Vec<u8>) -> Result<(), Refusal> {
+        out.clear();
+        let (from, to, term, stream_id) = frame.routing();
+        let kind = match frame {
+            Frame::Start { .. } => KIND_START,
+            Frame::Data { .. } => KIND_DATA,
+            Frame::Ack { .. } => KIND_ACK,
+            Frame::Abort { .. } => KIND_ABORT,
+        };
+        out.extend_from_slice(MAGIC);
+        out.push(VERSION);
+        out.push(kind);
+        out.extend_from_slice(&from.to_le_bytes());
+        out.extend_from_slice(&to.to_le_bytes());
+        out.extend_from_slice(&term.to_le_bytes());
+        out.extend_from_slice(&stream_id.to_le_bytes());
+        match frame {
+            Frame::Start {
+                point,
+                classic,
+                estimated_bytes,
+                conf_bytes,
+                meta_envelope,
+                ..
+            } => {
+                let conf_len = u32::try_from(conf_bytes.len())
+                    .map_err(|_| invalid("conf_bytes exceeds u32"))?;
+                let meta_len = u32::try_from(meta_envelope.len())
+                    .map_err(|_| invalid("meta_envelope exceeds u32"))?;
+                out.extend_from_slice(&point.index.to_le_bytes());
+                out.extend_from_slice(&point.term.to_le_bytes());
+                out.push(u8::from(classic.is_some()));
+                out.extend_from_slice(&classic.unwrap_or(0).to_le_bytes());
+                out.extend_from_slice(&estimated_bytes.to_le_bytes());
+                out.extend_from_slice(&conf_len.to_le_bytes());
+                out.extend_from_slice(conf_bytes);
+                out.extend_from_slice(&meta_len.to_le_bytes());
+                out.extend_from_slice(meta_envelope);
+            }
+            Frame::Data {
+                seq,
+                is_final,
+                stream_digest,
+                payload,
+                ..
+            } => {
+                let payload_len = u32::try_from(payload.len())
+                    .map_err(|_| invalid("chunk payload exceeds u32"))?;
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.push(u8::from(*is_final));
+                out.extend_from_slice(&payload_len.to_le_bytes());
+                out.extend_from_slice(stream_digest);
+                out.extend_from_slice(payload);
+            }
+            Frame::Ack {
+                acked_seq,
+                max_chunk_bytes,
+                completed,
+                ..
+            } => {
+                out.extend_from_slice(&acked_seq.to_le_bytes());
+                out.extend_from_slice(&max_chunk_bytes.to_le_bytes());
+                out.push(u8::from(*completed));
+            }
+            Frame::Abort { reason, .. } => {
+                out.push(*reason as u8);
+            }
+        }
+        let checksum = frame_checksum(out);
+        out.extend_from_slice(&checksum);
+        Ok(())
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Frame, Refusal> {
+        let min_len = COMMON_HEADER_BYTES.saturating_add(CHECKSUM_BYTES);
+        if bytes.len() < min_len {
+            return Err(invalid("snapshot chunk frame shorter than header"));
+        }
+        let body_end = bytes
+            .len()
+            .checked_sub(CHECKSUM_BYTES)
+            .ok_or_else(|| invalid("snapshot chunk frame missing checksum"))?;
+        let body = bytes
+            .get(..body_end)
+            .ok_or_else(|| invalid("snapshot chunk body out of bounds"))?;
+        let stored_checksum = bytes
+            .get(body_end..)
+            .ok_or_else(|| invalid("snapshot chunk checksum truncated"))?;
+        if frame_checksum(body).as_slice() != stored_checksum {
+            return Err(invalid("snapshot chunk checksum mismatch"));
+        }
+        if body.get(..MAGIC.len()) != Some(MAGIC.as_slice()) {
+            return Err(invalid("missing amphora.snap.chunk.v2 magic"));
+        }
+        let mut at = MAGIC.len();
+        let version = take_u8(body, &mut at)?;
+        if version != VERSION {
+            return Err(invalid("unsupported snapshot chunk wire version"));
+        }
+        let kind = take_u8(body, &mut at)?;
+        let from = take_u64(body, &mut at)?;
+        let to = take_u64(body, &mut at)?;
+        let term = take_u64(body, &mut at)?;
+        let stream_id = take_u64(body, &mut at)?;
+        let frame = match kind {
+            KIND_START => {
+                let point_index = take_u64(body, &mut at)?;
+                let point_term = take_u64(body, &mut at)?;
+                let classic_flag = take_u8(body, &mut at)?;
+                let classic_val = take_u64(body, &mut at)?;
+                let classic = match classic_flag {
+                    0 => None,
+                    1 => Some(classic_val),
+                    _ => return Err(invalid("invalid snapshot Start classic flag")),
+                };
+                let estimated_bytes = take_u64(body, &mut at)?;
+                let conf_len = usize::try_from(take_u32(body, &mut at)?)
+                    .map_err(|_| invalid("conf length overflow"))?;
+                let conf_bytes = take_slice(body, &mut at, conf_len)?.to_vec();
+                let meta_len = usize::try_from(take_u32(body, &mut at)?)
+                    .map_err(|_| invalid("meta length overflow"))?;
+                let meta_envelope = take_slice(body, &mut at, meta_len)?.to_vec();
+                Frame::Start {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    point: Point {
+                        index: point_index,
+                        term: point_term,
+                    },
+                    classic,
+                    estimated_bytes,
+                    conf_bytes,
+                    meta_envelope,
+                }
+            }
+            KIND_DATA => {
+                let seq = take_u64(body, &mut at)?;
+                let final_byte = take_u8(body, &mut at)?;
+                let is_final = match final_byte {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid snapshot Data finality flag")),
+                };
+                let payload_len = usize::try_from(take_u32(body, &mut at)?)
+                    .map_err(|_| invalid("chunk payload length overflow"))?;
+                let digest_slice = take_slice(body, &mut at, 32)?;
+                let mut stream_digest = [0u8; 32];
+                stream_digest.copy_from_slice(digest_slice);
+                let payload = take_slice(body, &mut at, payload_len)?.to_vec();
+                Frame::Data {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    seq,
+                    is_final,
+                    stream_digest,
+                    payload,
+                }
+            }
+            KIND_ACK => {
+                let acked_seq = take_u64(body, &mut at)?;
+                let max_chunk_bytes = take_u32(body, &mut at)?;
+                let completed_byte = take_u8(body, &mut at)?;
+                let completed = match completed_byte {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid snapshot Ack completed flag")),
+                };
+                Frame::Ack {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    acked_seq,
+                    max_chunk_bytes,
+                    completed,
+                }
+            }
+            KIND_ABORT => {
+                let reason = AbortReason::from_byte(take_u8(body, &mut at)?)
+                    .ok_or_else(|| invalid("unknown snapshot Abort reason"))?;
+                Frame::Abort {
+                    from,
+                    to,
+                    term,
+                    stream_id,
+                    reason,
+                }
+            }
+            _ => return Err(invalid("unknown snapshot chunk frame kind")),
+        };
+        if at != body.len() {
+            return Err(invalid("trailing bytes in snapshot chunk frame"));
+        }
+        Ok(frame)
+    }
+}
 /// Format (postcard varint widths): `u64`/`usize` at most 10 bytes, `u32` at most 5, `u16` at most 3.
 const U64_MOST: usize = 10;
 const U32_MOST: usize = 5;
@@ -421,7 +862,7 @@ struct WireDeltaBody {
 /// Pre-install snapshot envelope metadata verified fail-closed BEFORE `Storage::install_snapshot`
 /// mutates any generation on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct SnapshotMeta {
+pub(crate) struct SnapshotMeta {
     declaration: Option<api::replication::Bootstrap>,
     class: Option<api::replication::Durability>,
     unproven_floor: bool,
@@ -837,7 +1278,9 @@ pub struct Machine {
     members: Arc<AtomicUsize>,
     bound: Option<usize>,
     image_cap: usize,
-    image_disk: usize,
+    image_disk: u64,
+    armed_install: Option<ArmedStagedInstall>,
+    last_installed_meta: Option<RestoredSnapshotMeta>,
     #[cfg(test)]
     free_bytes: Arc<std::sync::Mutex<Option<u64>>>,
     #[cfg(test)]
@@ -853,6 +1296,425 @@ pub struct Machine {
     imaged_bytes: u64,
     applied_bytes: u64,
     _owner: crate::database::Owned,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        self.cancel_armed_install();
+        if self.point.index <= self.flushed.index {
+            return;
+        }
+        #[cfg(test)]
+        if self.flush_gate.is_blocked() {
+            return;
+        }
+        let _ = self.storage.sync_through(self.storage.latest_published());
+    }
+}
+
+/// Catalog and replication metadata validated on a staged `gen-<N+1>/` before swapping `CURRENT`.
+pub(crate) struct ValidatedSnapshot {
+    class: Option<api::replication::Durability>,
+    bound: Option<usize>,
+    time: Option<u64>,
+    pitr_state: closed::PitrState,
+    pitr_history: Vec<PitrClose>,
+}
+
+/// One chunk emitted by the leader's bounded background `SnapshotWriter` exporter.
+pub(crate) struct ExportChunk {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) is_final: bool,
+}
+
+/// RAII guard pinning a `Versioned` MVCC snapshot on a specific generation until export finishes or
+/// cancels, guaranteeing zero leaked snapshot pins across every exit path.
+struct PinnedSnapshot {
+    generation: Arc<VersionedGeneration>,
+    snap: Option<VersionedSnapshot>,
+}
+
+impl Drop for PinnedSnapshot {
+    fn drop(&mut self) {
+        if let Some(snap) = self.snap.take() {
+            self.generation.db.close_snapshot(snap);
+        }
+    }
+}
+
+struct ChunkPipeWriter {
+    tx: mpsc::SyncSender<Result<ExportChunk, String>>,
+    chunk_size: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    buf: Vec<u8>,
+}
+
+impl ChunkPipeWriter {
+    fn target_chunk_bytes(&self) -> usize {
+        self.chunk_size.load(Ordering::Acquire).clamp(
+            SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+            SNAPSHOT_CHUNK_TARGET_BYTES,
+        )
+    }
+
+    fn emit(&mut self, bytes: Vec<u8>, is_final: bool) -> std::io::Result<()> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "snapshot export cancelled",
+            ));
+        }
+        self.tx
+            .send(Ok(ExportChunk { bytes, is_final }))
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "snapshot export closed")
+            })?;
+        (self.wake)();
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "snapshot export cancelled",
+                ));
+            }
+            let target = self.target_chunk_bytes();
+            if self.buf.len() > target {
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
+                self.emit(full, false)?;
+            } else {
+                let tail = std::mem::take(&mut self.buf);
+                return self.emit(tail, true);
+            }
+        }
+    }
+}
+
+impl std::io::Write for ChunkPipeWriter {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "snapshot export cancelled",
+                ));
+            }
+            let target = self.target_chunk_bytes();
+            if self.buf.len() >= target {
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
+                self.emit(full, false)?;
+                continue;
+            }
+            let room = target.saturating_sub(self.buf.len());
+            let take = data.len().min(room);
+            let head = data.get(..take).unwrap_or(&[]);
+            self.buf.extend_from_slice(head);
+            data = data.get(take..).unwrap_or(&[]);
+            if self.buf.len() >= target {
+                let remainder = self.buf.split_off(target);
+                let full = std::mem::replace(&mut self.buf, remainder);
+                self.emit(full, false)?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Active bounded `O(page_size)` leader snapshot exporter streaming directly from a pinned MVCC
+/// `Versioned` snapshot. Chunk production starts only once `StartAck` supplies the negotiated
+/// `max_chunk_bytes` via [`Self::start`]. Dropping immediately cancels the worker, releases the
+/// MVCC pin, and joins the exporter thread.
+pub(crate) struct SnapshotExport {
+    pub(crate) point: Point,
+    pub(crate) configuration: ConfState,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) meta_envelope: Vec<u8>,
+    chunk_size: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    start_tx: Option<mpsc::SyncSender<usize>>,
+    rx: Option<mpsc::Receiver<Result<ExportChunk, String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SnapshotExport {
+    pub(crate) fn start(&mut self, negotiated_bytes: usize) {
+        let clamped = negotiated_bytes.clamp(
+            SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+            SNAPSHOT_CHUNK_TARGET_BYTES,
+        );
+        self.chunk_size.store(clamped, Ordering::Release);
+        if let Some(tx) = self.start_tx.take() {
+            let _ = tx.try_send(clamped);
+        }
+    }
+
+    pub(crate) fn set_chunk_size(&self, bytes: usize) {
+        self.chunk_size.store(
+            bytes.clamp(
+                SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+                SNAPSHOT_CHUNK_TARGET_BYTES,
+            ),
+            Ordering::Release,
+        );
+    }
+
+    pub(crate) fn try_next(&self) -> Result<Result<ExportChunk, String>, mpsc::TryRecvError> {
+        match &self.rx {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::TryRecvError::Disconnected),
+        }
+    }
+}
+
+impl Drop for SnapshotExport {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        let _ = self.start_tx.take();
+        let _ = self.rx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Maximum queued [`InstallEvent`]s under strict 1-in-flight stop-and-wait:
+/// at most 1 chunk `Consumed` plus 1 terminal (`StagedReady` or `Failed`).
+const INSTALL_EVENT_SLOTS: usize = 2;
+
+enum PipeItem {
+    Chunk {
+        seq: u64,
+        bytes: Vec<u8>,
+        is_final: bool,
+        _charge: crate::memory::Charge,
+    },
+    Abort(&'static str),
+}
+
+struct ChunkPipeReader {
+    rx: mpsc::Receiver<PipeItem>,
+    events: mpsc::SyncSender<InstallEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    current: Option<(u64, Vec<u8>, usize, bool, crate::memory::Charge)>,
+    eof: bool,
+}
+
+impl std::io::Read for ChunkPipeReader {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if let Some((seq, bytes, offset, is_final, charge)) = self.current.take() {
+                let remaining = bytes.get(offset..).unwrap_or(&[]);
+                if remaining.is_empty() {
+                    drop(bytes);
+                    drop(charge);
+                    if is_final {
+                        self.eof = true;
+                    }
+                    let _ = self.events.send(InstallEvent::Consumed(seq));
+                    (self.wake)();
+                    continue;
+                }
+                let take = remaining.len().min(dst.len());
+                if let (Some(out), Some(src)) = (dst.get_mut(..take), remaining.get(..take)) {
+                    out.copy_from_slice(src);
+                }
+                let next_offset = offset.saturating_add(take);
+                if next_offset >= bytes.len() {
+                    drop(bytes);
+                    drop(charge);
+                    if is_final {
+                        self.eof = true;
+                    }
+                    let _ = self.events.send(InstallEvent::Consumed(seq));
+                    (self.wake)();
+                } else {
+                    self.current = Some((seq, bytes, next_offset, is_final, charge));
+                }
+                return Ok(take);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(PipeItem::Chunk {
+                    seq,
+                    bytes,
+                    is_final,
+                    _charge,
+                }) => {
+                    if bytes.is_empty() {
+                        drop(_charge);
+                        if is_final {
+                            self.eof = true;
+                        }
+                        let _ = self.events.send(InstallEvent::Consumed(seq));
+                        (self.wake)();
+                        if self.eof {
+                            return Ok(0);
+                        }
+                    } else {
+                        self.current = Some((seq, bytes, 0, is_final, _charge));
+                    }
+                }
+                Ok(PipeItem::Abort(why)) => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, why));
+                }
+                Err(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "snapshot stream sender disconnected",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Progress event sent from the follower's streaming installer worker back to the owner actor.
+pub(crate) enum InstallEvent {
+    Consumed(u64),
+    StagedReady(ValidatedSnapshot),
+    Failed(String),
+}
+
+/// Active follower streaming install feeding chunks directly into `Storage::install_snapshot_validated`
+/// (`1x` write amp, `O(page_size)` RAM) and holding `CURRENT` unswapped at `commit_gate` until Raft
+/// accepts the snapshot metadata. Dropping aborts cleanly and deletes `gen-<N+1>/`.
+pub(crate) struct StagedInstall {
+    point: Point,
+    configuration: ConfState,
+    pipe_tx: Option<mpsc::SyncSender<PipeItem>>,
+    events_rx: Option<mpsc::Receiver<InstallEvent>>,
+    commit_gate: Option<mpsc::SyncSender<bool>>,
+    done_rx: Option<mpsc::Receiver<Result<(u64, RestoredSnapshotMeta), Fatal>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StagedInstall {
+    pub(crate) fn push_chunk(
+        &mut self,
+        seq: u64,
+        bytes: Vec<u8>,
+        is_final: bool,
+        charge: crate::memory::Charge,
+    ) -> Result<(), &'static str> {
+        let send_res = {
+            let Some(tx) = &self.pipe_tx else {
+                return Err("snapshot pipe closed");
+            };
+            tx.try_send(PipeItem::Chunk {
+                seq,
+                bytes,
+                is_final,
+                _charge: charge,
+            })
+        };
+        match send_res {
+            Ok(()) => {
+                if is_final {
+                    let _ = self.pipe_tx.take();
+                }
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Full(_)) => Err("snapshot installer pipe full"),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("snapshot installer stopped"),
+        }
+    }
+
+    pub(crate) fn poll_event(&self) -> Result<InstallEvent, mpsc::TryRecvError> {
+        match &self.events_rx {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::TryRecvError::Disconnected),
+        }
+    }
+
+    pub(crate) fn into_armed(
+        mut self,
+        validated: ValidatedSnapshot,
+        installed_bytes: u64,
+        stream: crate::memory::Stream,
+    ) -> Result<ArmedStagedInstall, Fatal> {
+        let commit_gate = self
+            .commit_gate
+            .take()
+            .ok_or(Fatal("staged snapshot missing commit gate"))?;
+        let done_rx = self
+            .done_rx
+            .take()
+            .ok_or(Fatal("staged snapshot missing completion receiver"))?;
+        let thread = self.thread.take();
+        let point = self.point;
+        let configuration = std::mem::take(&mut self.configuration);
+        self.pipe_tx = None;
+        self.events_rx = None;
+        Ok(ArmedStagedInstall {
+            point,
+            configuration,
+            validated: Some(validated),
+            installed_bytes,
+            commit_gate: Some(commit_gate),
+            done_rx: Some(done_rx),
+            thread,
+            _stream: stream,
+        })
+    }
+}
+
+impl Drop for StagedInstall {
+    fn drop(&mut self) {
+        if let Some(tx) = self.pipe_tx.take() {
+            let _ = tx.try_send(PipeItem::Abort("snapshot install cancelled"));
+        }
+        // Drop receivers before joining so the worker can never block sending into a full channel.
+        let _ = self.events_rx.take();
+        let _ = self.done_rx.take();
+        if let Some(gate) = self.commit_gate.take() {
+            let _ = gate.try_send(false);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Verified `gen-<N+1>/` snapshot armed on [`Machine`] waiting for `hyper-durable` `Replica::write_ready`
+/// to call [`StateMachine::install_streamed`] right before writing WAL `Write { start }` (I8).
+/// Dropping aborts `commit_gate`, removes `gen-<N+1>/`, and refunds its `Use::Images` stream.
+pub(crate) struct ArmedStagedInstall {
+    point: Point,
+    configuration: ConfState,
+    validated: Option<ValidatedSnapshot>,
+    installed_bytes: u64,
+    commit_gate: Option<mpsc::SyncSender<bool>>,
+    done_rx: Option<mpsc::Receiver<Result<(u64, RestoredSnapshotMeta), Fatal>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _stream: crate::memory::Stream,
+}
+
+impl Drop for ArmedStagedInstall {
+    fn drop(&mut self) {
+        let _ = self.done_rx.take();
+        if let Some(gate) = self.commit_gate.take() {
+            let _ = gate.try_send(false);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1511,7 +2373,9 @@ impl Machine {
             members: Arc::new(AtomicUsize::new(bound.unwrap_or(0))),
             bound,
             image_cap: usize::MAX,
-            image_disk: usize::MAX,
+            image_disk: u64::MAX,
+            armed_install: None,
+            last_installed_meta: None,
             #[cfg(test)]
             free_bytes: Arc::default(),
             #[cfg(test)]
@@ -1593,9 +2457,10 @@ impl Machine {
 
     /// Synchronously flushes pending `Versioned` commits through the active durable point (used by
     /// tests and explicit compaction flushes).
-    #[cfg(test)]
     pub(crate) fn flush_durable(&mut self) -> Result<(), Refusal> {
-        self.log_flusher()().map_err(unavailable)?;
+        #[cfg(test)]
+        self.flush_gate.pass().map_err(unavailable)?;
+        self.db.flusher()().map_err(unavailable)?;
         self.sync_durable_from_storage();
         if self.point.index > self.flushed.index {
             self.flushed = self.point;
@@ -1651,10 +2516,15 @@ impl Machine {
         }
     }
 
-    /// Whether a logical snapshot of this database fits within the machine's snapshot budget.
+    /// Whether a streaming snapshot of this database fits within the per-chunk RAM budget AND the
+    /// separate staging disk headroom (`AC-MB.1.2`, `RAFT_VERSIONED_UNIFY_BLUEPRINT_V7.md` §1.3).
     pub(crate) fn image_fits(&mut self) -> Result<bool, Refusal> {
-        let size = usize::try_from(self.storage.encoded_snapshot_bytes()).unwrap_or(usize::MAX);
-        Ok(size <= self.snapshot_bytes()?)
+        let ram_room = image_room()?;
+        if ram_room < snap_wire::MIN_CHUNK_RAM_BYTES {
+            return Ok(false);
+        }
+        let size = self.storage.encoded_snapshot_bytes();
+        Ok(size <= self.staging_disk_room())
     }
 
     pub(crate) fn imaged_bytes(&self) -> u64 {
@@ -1665,13 +2535,24 @@ impl Machine {
         self.applied_bytes
     }
 
+    /// Disk headroom reserved for staging a snapshot generation (`gen-<N+1>/`), bounded by both
+    /// filesystem headroom (`image_disk`) and any explicit cap (`set_snapshot_bytes`).
+    pub(crate) fn staging_disk_room(&self) -> u64 {
+        u64::try_from(self.image_cap)
+            .unwrap_or(u64::MAX)
+            .min(self.image_disk)
+    }
+
     pub(crate) fn admits_joiner(&mut self) -> Result<(), Refusal> {
-        let size = usize::try_from(self.storage.encoded_snapshot_bytes()).unwrap_or(usize::MAX);
+        let ram_room = image_room()?;
         api::bound(
-            "database a joiner installs as a snapshot",
-            size,
-            self.snapshot_bytes()?,
-        )
+            "memory for a snapshot chunk",
+            snap_wire::MIN_CHUNK_RAM_BYTES,
+            ram_room,
+        )?;
+        let size = usize::try_from(self.storage.encoded_snapshot_bytes()).unwrap_or(usize::MAX);
+        let disk = usize::try_from(self.staging_disk_room()).unwrap_or(usize::MAX);
+        api::bound("database a joiner installs as a snapshot", size, disk)
     }
 
     #[cfg(test)]
@@ -1700,11 +2581,350 @@ impl Machine {
     }
 
     pub(crate) fn set_image_disk(&mut self, bytes: u64) {
-        self.image_disk = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.image_disk = bytes;
     }
 
     fn snapshot_bytes(&self) -> Result<usize, Refusal> {
-        Ok(image_room()?.min(self.image_cap).min(self.image_disk))
+        let disk = usize::try_from(self.staging_disk_room()).unwrap_or(usize::MAX);
+        Ok(image_room()?.min(disk))
+    }
+
+    /// Encodes the outer `amphora.snapshot.v2\0` + `SnapshotMeta` envelope for the current applied
+    /// state.
+    fn encode_snapshot_meta_envelope(&self) -> Result<Vec<u8>, Fatal> {
+        let has_unproven_floor = unproven_floor(&self.db).is_err();
+        let meta = SnapshotMeta {
+            declaration: self.baseline.declaration().cloned(),
+            class: self.class.clone(),
+            unproven_floor: has_unproven_floor,
+            closed_micros: self.time,
+        };
+        let meta_bytes = postcard::to_allocvec(&meta).map_err(failed)?;
+        let meta_len = u32::try_from(meta_bytes.len()).map_err(failed)?;
+        let mut envelope = Vec::with_capacity(
+            SNAPSHOT_V2_MAGIC
+                .len()
+                .saturating_add(core::mem::size_of::<u32>())
+                .saturating_add(meta_bytes.len()),
+        );
+        envelope.extend_from_slice(SNAPSHOT_V2_MAGIC);
+        envelope.extend_from_slice(&meta_len.to_le_bytes());
+        envelope.extend_from_slice(&meta_bytes);
+        Ok(envelope)
+    }
+
+    /// Parses and validates an outer `amphora.snapshot.v2\0` + `SnapshotMeta` envelope at the
+    /// boundary BEFORE opening any staging generation (`check-your-boundaries`).
+    pub(crate) fn decode_and_check_meta_envelope(
+        &self,
+        envelope: &[u8],
+    ) -> Result<(SnapshotMeta, usize), Fatal> {
+        if envelope.starts_with(LEGACY_SNAPSHOT_V1) {
+            return Err(failed(
+                "legacy amphora.snapshot.v1 is unsupported; requires amphora.snapshot.v2",
+            ));
+        }
+        let rest = envelope.strip_prefix(SNAPSHOT_V2_MAGIC).ok_or_else(|| {
+            failed("snapshot missing amphora.snapshot.v2 magic (untagged snapshots refused)")
+        })?;
+        let (len_bytes, after_len) = rest
+            .split_first_chunk::<4>()
+            .ok_or_else(|| failed("truncated amphora.snapshot.v2 metadata length"))?;
+        let meta_len = usize::try_from(u32::from_le_bytes(*len_bytes)).map_err(failed)?;
+        let meta_bytes = after_len
+            .get(..meta_len)
+            .ok_or_else(|| failed("truncated amphora.snapshot.v2 metadata body"))?;
+        let (meta, trailing): (SnapshotMeta, &[u8]) =
+            postcard::take_from_bytes(meta_bytes).map_err(failed)?;
+        if !trailing.is_empty() {
+            return Err(failed("trailing bytes in amphora.snapshot.v2 metadata"));
+        }
+        if self.baseline.declaration() != meta.declaration.as_ref() {
+            return Err(failed("snapshot baseline declaration differs"));
+        }
+        if meta.unproven_floor {
+            return Err(failed(
+                "a floor not proven by this group's members; raise it again once joins are tracked",
+            ));
+        }
+        if let (Some(stated), Some(record)) = (&self.stated, &meta.class)
+            && !class::compatible(stated, record)
+        {
+            return Err(Fatal(
+                "the group's log states another replicated class than this member's",
+            ));
+        }
+        let consumed = SNAPSHOT_V2_MAGIC
+            .len()
+            .saturating_add(core::mem::size_of::<u32>())
+            .saturating_add(meta_len);
+        Ok((meta, consumed))
+    }
+
+    /// Starts a bounded `O(page_size)` streaming export pinned synchronously to the leader's
+    /// current applied state `(self.point, self.configuration)` so concurrent applies never tear
+    /// the exported snapshot. Chunk production waits until `StartAck` supplies the negotiated
+    /// `max_chunk_bytes` via [`SnapshotExport::start`].
+    pub(crate) fn open_snapshot_export(
+        &mut self,
+        initial_chunk_bytes: usize,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<SnapshotExport, Fatal> {
+        self.require_baseline().map_err(failed)?;
+        let meta_envelope = self.encode_snapshot_meta_envelope()?;
+        let point = self.point;
+        let configuration = self.configuration.clone();
+        let estimated_bytes = self.storage.encoded_snapshot_bytes();
+        let generation = self.storage.current_generation();
+        let snap = generation.db.snapshot().map_err(failed)?;
+        let pinned = PinnedSnapshot {
+            generation,
+            snap: Some(snap),
+        };
+        let chunk_size = Arc::new(AtomicUsize::new(initial_chunk_bytes.clamp(
+            SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+            SNAPSHOT_CHUNK_TARGET_BYTES,
+        )));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::sync_channel::<usize>(1);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker_chunk_size = Arc::clone(&chunk_size);
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_wake = Arc::clone(&wake);
+        let thread = std::thread::Builder::new()
+            .name("amphora-snap-tx".into())
+            .spawn(move || {
+                let Ok(negotiated) = start_rx.recv() else {
+                    drop(pinned);
+                    return;
+                };
+                if worker_cancel.load(Ordering::Acquire) {
+                    drop(pinned);
+                    return;
+                }
+                worker_chunk_size.store(
+                    negotiated.clamp(
+                        SNAPSHOT_CHUNK_MIN_PAYLOAD_BYTES,
+                        SNAPSHOT_CHUNK_TARGET_BYTES,
+                    ),
+                    Ordering::Release,
+                );
+                let mut writer = ChunkPipeWriter {
+                    tx: tx.clone(),
+                    chunk_size: worker_chunk_size,
+                    cancel: Arc::clone(&worker_cancel),
+                    wake: Arc::clone(&worker_wake),
+                    buf: Vec::new(),
+                };
+                let write_res = if let Some(snap) = pinned.snap {
+                    SnapshotWriter::write_database(&pinned.generation.db, &snap, &mut writer)
+                } else {
+                    Err(amphora_engine::LimboError::InternalError(
+                        "missing pinned MVCC snapshot".into(),
+                    ))
+                };
+                match write_res {
+                    Ok(_) => {
+                        if let Err(err) = writer.finish()
+                            && !worker_cancel.load(Ordering::Acquire)
+                        {
+                            let _ = tx.send(Err(err.to_string()));
+                            (worker_wake)();
+                        }
+                    }
+                    Err(err) => {
+                        if !worker_cancel.load(Ordering::Acquire) {
+                            let _ = tx.send(Err(err.to_string()));
+                            (worker_wake)();
+                        }
+                    }
+                }
+                drop(pinned);
+            })
+            .map_err(failed)?;
+        Ok(SnapshotExport {
+            point,
+            configuration,
+            estimated_bytes,
+            meta_envelope,
+            chunk_size,
+            cancel,
+            start_tx: Some(start_tx),
+            rx: Some(rx),
+            thread: Some(thread),
+        })
+    }
+
+    /// Starts a bounded `O(page_size)` streaming install directly into `gen-<N+1>/` (`1x` write
+    /// amplification), holding `CURRENT` unswapped at `commit_gate` until Raft commits the
+    /// metadata-only `MsgSnapshot` via [`StateMachine::install_streamed`].
+    pub(crate) fn start_staged_install(
+        &self,
+        at: Point,
+        configuration: ConfState,
+        meta: SnapshotMeta,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<StagedInstall, Fatal> {
+        let marker_bytes = encode_replica_marker_file(
+            at,
+            &configuration,
+            meta.closed_micros,
+            self.baseline.declaration().cloned(),
+            true,
+        )
+        .map_err(failed)?;
+        let next_gen_hint = self.storage.storage_gen().saturating_add(1);
+        let install_rp = AppliedReadPoint {
+            applied_index: at.index,
+            applied_term: at.term,
+            closed_micros: meta.closed_micros.unwrap_or(0),
+            mvcc_ts: 0,
+            gen_id: next_gen_hint,
+        };
+        let storage = Arc::clone(&self.storage);
+        let stated = self.stated.clone();
+        let baseline_decl = self.baseline.declaration().cloned();
+        let worker_conf = configuration.clone();
+        let (pipe_tx, pipe_rx) = mpsc::sync_channel(1);
+        let (events_tx, events_rx) = mpsc::sync_channel(INSTALL_EVENT_SLOTS);
+        let (commit_tx, commit_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let reader_wake = Arc::clone(&wake);
+        let worker_wake = Arc::clone(&wake);
+        let thread = std::thread::Builder::new()
+            .name("amphora-snap-rx".into())
+            .spawn(move || {
+                let reader = ChunkPipeReader {
+                    rx: pipe_rx,
+                    events: events_tx.clone(),
+                    wake: reader_wake,
+                    current: None,
+                    eof: false,
+                };
+                let mut validation_fatal: Option<Fatal> = None;
+                let mut gate_aborted = false;
+                let res = storage.install_snapshot_validated(
+                    reader,
+                    Some(install_rp),
+                    Some(&marker_bytes),
+                    |staged_storage| {
+                        let checked = validate_staged_snapshot_generation(
+                            staged_storage,
+                            at,
+                            &worker_conf,
+                            &meta,
+                            &stated,
+                            baseline_decl.as_ref(),
+                        );
+                        match checked {
+                            Ok(validated) => {
+                                if events_tx
+                                    .send(InstallEvent::StagedReady(validated))
+                                    .is_err()
+                                {
+                                    gate_aborted = true;
+                                    return Err(amphora_engine::LimboError::Interrupt);
+                                }
+                                (worker_wake)();
+                                match commit_rx.recv() {
+                                    Ok(true) => Ok(()),
+                                    Ok(false) | Err(_) => {
+                                        gate_aborted = true;
+                                        Err(amphora_engine::LimboError::Interrupt)
+                                    }
+                                }
+                            }
+                            Err(fatal) => {
+                                validation_fatal = Some(fatal);
+                                Err(amphora_engine::LimboError::Constraint(
+                                    "snapshot catalog validation failed".into(),
+                                ))
+                            }
+                        }
+                    },
+                );
+                match res {
+                    Ok(installed) => {
+                        let _ = done_tx.send(Ok(installed));
+                    }
+                    Err(err) => {
+                        let fatal = validation_fatal.unwrap_or_else(|| failed(&err));
+                        if !gate_aborted {
+                            let _ = events_tx.send(InstallEvent::Failed(err.to_string()));
+                            (worker_wake)();
+                        }
+                        let _ = done_tx.send(Err(fatal));
+                    }
+                }
+            })
+            .map_err(failed)?;
+        Ok(StagedInstall {
+            point: at,
+            configuration,
+            pipe_tx: Some(pipe_tx),
+            events_rx: Some(events_rx),
+            commit_gate: Some(commit_tx),
+            done_rx: Some(done_rx),
+            thread: Some(thread),
+        })
+    }
+
+    pub(crate) fn arm_staged_install(&mut self, armed: ArmedStagedInstall) {
+        self.cancel_armed_install();
+        self.armed_install = Some(armed);
+    }
+
+    pub(crate) fn cancel_armed_install(&mut self) {
+        let _ = self.armed_install.take();
+    }
+
+    pub(crate) fn has_armed_install(&self) -> bool {
+        self.armed_install.is_some()
+    }
+
+    pub(crate) fn last_installed_meta(&self) -> Option<&RestoredSnapshotMeta> {
+        self.last_installed_meta.as_ref()
+    }
+
+    fn apply_installed_state(
+        &mut self,
+        at: Point,
+        configuration: &ConfState,
+        new_gen_id: u64,
+        installed_bytes: u64,
+        restored: RestoredSnapshotMeta,
+        validated: ValidatedSnapshot,
+    ) -> Result<(), Fatal> {
+        self.db.clear_statement_cache().map_err(failed)?;
+        self.point = at;
+        self.flushed = at;
+        self.watermarks.clear();
+        self.watermark_gen = new_gen_id;
+        self.unflushed_bytes = 0;
+        self.opened_bytes = installed_bytes;
+        self.last_installed_meta = Some(restored);
+        self.configuration = configuration.clone();
+        self.configuration_at = at.index;
+        self.baseline.completed();
+        self.class = validated.class;
+        self.bound = validated.bound;
+        if let Some(bound) = self.bound {
+            self.members.fetch_max(bound, Ordering::AcqRel);
+        }
+        self.time = validated.time;
+        self.pitr_state = validated.pitr_state;
+        self.pitr_history = validated.pitr_history;
+        self.last_data_term = if self.pitr_state.last_data_index > 0 {
+            at.term
+        } else {
+            0
+        };
+        self.prev_term_data_index = 0;
+        self.hold_to_class()?;
+        self.publish_read_point(self.storage.latest_sealed());
+        #[cfg(test)]
+        self.record_digest(at.index)?;
+        Ok(())
     }
 
     pub(crate) fn state_class(
@@ -2185,7 +3405,6 @@ impl Machine {
         self.lifted
     }
 
-    #[cfg(test)]
     pub(crate) fn unflushed(&self) -> Option<Point> {
         if self.point.index > self.flushed.index {
             Some(self.point)
@@ -2271,17 +3490,126 @@ impl Machine {
     }
 }
 
-impl Drop for Machine {
-    fn drop(&mut self) {
-        if self.point.index <= self.flushed.index {
-            return;
+fn validate_staged_snapshot_generation(
+    staged_storage: &Arc<VersionedStorage>,
+    at: Point,
+    configuration: &ConfState,
+    meta: &SnapshotMeta,
+    stated: &Option<api::replication::Durability>,
+    baseline_decl: Option<&api::replication::Bootstrap>,
+) -> Result<ValidatedSnapshot, Fatal> {
+    let mut staged_db = Db::open_versioned_staged(Arc::clone(staged_storage)).map_err(failed)?;
+    let checked = (|| -> Result<ValidatedSnapshot, Fatal> {
+        validate_staged_system_tables(&staged_db, baseline_decl).map_err(failed)?;
+        unproven_floor(&staged_db).map_err(failed)?;
+        let staged_class = class::recorded(&staged_db).map_err(failed)?;
+        if let (Some(stated), Some(record)) = (stated, &staged_class)
+            && !class::compatible(stated, record)
+        {
+            tracing::error!(
+                target: "amphora.replication",
+                event = "class_refused",
+                stated = ?stated,
+                recorded = ?record
+            );
+            return Err(Fatal(
+                "the group's log states another replicated class than this member's",
+            ));
         }
-        #[cfg(test)]
-        if self.flush_gate.is_blocked() {
-            return;
+        let staged_bound = members::recorded(&staged_db).map_err(failed)?;
+        let staged_time = closed::recorded(&staged_db).map_err(failed)?;
+        if meta.closed_micros != staged_time {
+            return Err(failed(
+                "snapshot closed_micros metadata differs from __amphora_closed",
+            ));
         }
-        let _ = self.storage.sync_through(self.storage.latest_published());
-    }
+        let staged_pitr_state = closed::pitr_load_state(&staged_db).map_err(failed)?;
+        let staged_pitr_history = closed::pitr_load_history(&staged_db).map_err(failed)?;
+        for mark in &staged_pitr_history {
+            if let Some(unknown_from) = mark.unknown_from
+                && unknown_from > mark.closed_sec
+            {
+                return Err(failed(
+                    "snapshot __amphora_pitr entry has unknown_from > closed_sec",
+                ));
+            }
+        }
+        staged_db
+            .transaction(|db| {
+                db.exec(META)?;
+                closed::init_tables(db)?;
+                class::init_table(db)?;
+                members::init_table(db)?;
+                marker(db, at, configuration)?;
+                if let Some(decl) = baseline_decl {
+                    db.exec(
+                        "CREATE TABLE IF NOT EXISTS __amphora_baseline (id INTEGER PRIMARY KEY CHECK(id = 1), source TEXT NOT NULL, identity BLOB NOT NULL, complete INTEGER NOT NULL, received TEXT NOT NULL, total TEXT NOT NULL, image BLOB NOT NULL)",
+                    )?;
+                    db.query(
+                        "INSERT OR IGNORE INTO __amphora_baseline(id,source,identity,complete,received,total,image) VALUES(1,?1,?2,1,'0','0',?3)",
+                        [
+                            Value::from_text(decl.source_node.to_string()),
+                            Value::from_slice(&decl.source_id)?,
+                            Value::from_slice(&[])?,
+                        ],
+                        |_| Ok(true),
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(failed)?;
+        let probe_pitr_sec = staged_pitr_history
+            .last()
+            .and_then(|mark| {
+                let max_i64 = u64::try_from(i64::MAX).ok()?;
+                (mark.closed_sec < max_i64).then(|| mark.closed_sec.saturating_add(1))
+            })
+            .unwrap_or(1);
+        let probe_class = staged_class
+            .clone()
+            .unwrap_or(api::replication::Durability::Persisted);
+        let probe_bound = staged_bound.unwrap_or(2);
+        let _ = staged_db
+            .prepare_speculative(None, |db| {
+                closed::record(db, None, Some(staged_time.unwrap_or(0)))?;
+                closed::pitr_save_state(db, staged_pitr_state)?;
+                closed::pitr_insert_close(
+                    db,
+                    PitrClose {
+                        up_to_index: 0,
+                        closed_sec: probe_pitr_sec,
+                        unknown_from: None,
+                    },
+                )?;
+                class::record(db, &probe_class)?;
+                members::record(db, probe_bound)?;
+                Ok(())
+            })
+            .map_err(failed)?;
+        staged_db.warm_schema_tree_orders(true).map_err(failed)?;
+        staged_storage
+            .apply_resolved_with_raft_index(&[], CommitDurability::Deferred, Some(at.index))
+            .map_err(failed)?;
+        staged_storage
+            .checkpoint(amphora_engine::CheckpointMode::Full)
+            .map_err(failed)?;
+        staged_storage.set_applied_read_point(AppliedReadPoint {
+            applied_index: at.index,
+            applied_term: at.term,
+            closed_micros: staged_time.unwrap_or(0),
+            mvcc_ts: staged_storage.latest_sealed(),
+            gen_id: staged_storage.storage_gen(),
+        });
+        Ok(ValidatedSnapshot {
+            class: staged_class,
+            bound: staged_bound,
+            time: staged_time,
+            pitr_state: staged_pitr_state,
+            pitr_history: staged_pitr_history,
+        })
+    })();
+    drop(staged_db);
+    checked
 }
 
 impl StateMachine for Machine {
@@ -2567,24 +3895,12 @@ impl StateMachine for Machine {
     fn image(&mut self, into: &mut Vec<u8>) -> Result<(Point, ConfState), Fatal> {
         self.require_baseline().map_err(failed)?;
         let room = self.snapshot_bytes().map_err(failed)?;
-        let has_unproven_floor = unproven_floor(&self.db).is_err();
-        let meta = SnapshotMeta {
-            declaration: self.baseline.declaration().cloned(),
-            class: self.class.clone(),
-            unproven_floor: has_unproven_floor,
-            closed_micros: self.time,
-        };
-        let meta_bytes = postcard::to_allocvec(&meta).map_err(failed)?;
-        let meta_len = u32::try_from(meta_bytes.len()).map_err(failed)?;
+        let meta_envelope = self.encode_snapshot_meta_envelope()?;
         let mut storage_stream = Vec::new();
         self.storage
             .write_snapshot(&mut storage_stream)
             .map_err(failed)?;
-        let total_len = SNAPSHOT_V2_MAGIC
-            .len()
-            .saturating_add(core::mem::size_of::<u32>())
-            .saturating_add(meta_bytes.len())
-            .saturating_add(storage_stream.len());
+        let total_len = meta_envelope.len().saturating_add(storage_stream.len());
         let envelope_members = self.members().max(match &self.class {
             Some(api::replication::Durability::Replicated(fates)) => fates.of.len(),
             _ => 0,
@@ -2596,9 +3912,7 @@ impl StateMachine for Machine {
         )
         .map_err(failed)?;
         into.reserve(total_len);
-        into.extend_from_slice(SNAPSHOT_V2_MAGIC);
-        into.extend_from_slice(&meta_len.to_le_bytes());
-        into.extend_from_slice(&meta_bytes);
+        into.extend_from_slice(&meta_envelope);
         into.extend_from_slice(&storage_stream);
         self.imaged_bytes = u64::try_from(total_len).unwrap_or(u64::MAX);
         Ok((self.point, self.configuration.clone()))
@@ -2615,34 +3929,14 @@ impl StateMachine for Machine {
             .len()
             .saturating_add(configuration.learners.len());
         let envelope_members = self.members().max(conf_members);
-        // Fail closed on `.v1` and untagged snapshots BEFORE touching disk or mutating state!
-        if image.starts_with(LEGACY_SNAPSHOT_V1) {
-            return Err(failed(
-                "legacy amphora.snapshot.v1 is unsupported; requires amphora.snapshot.v2",
-            ));
-        }
-        let rest = image.strip_prefix(SNAPSHOT_V2_MAGIC).ok_or_else(|| {
-            failed("snapshot missing amphora.snapshot.v2 magic (untagged snapshots refused)")
-        })?;
-        let (len_bytes, after_len) = rest
-            .split_first_chunk::<4>()
-            .ok_or_else(|| failed("truncated amphora.snapshot.v2 metadata length"))?;
-        let meta_len = usize::try_from(u32::from_le_bytes(*len_bytes)).map_err(failed)?;
-        let meta_bytes = after_len
-            .get(..meta_len)
-            .ok_or_else(|| failed("truncated amphora.snapshot.v2 metadata body"))?;
-        let storage_stream = after_len
-            .get(meta_len..)
+        let (meta, header_len) = self.decode_and_check_meta_envelope(image)?;
+        let storage_stream = image
+            .get(header_len..)
             .ok_or_else(|| failed("missing amphora.snapshot.v2 stream body"))?;
         if !storage_stream.starts_with(SNAPSHOT_V2_MAGIC) {
             return Err(failed(
                 "inner snapshot stream lacks amphora.snapshot.v2 magic",
             ));
-        }
-        let (meta, trailing): (SnapshotMeta, &[u8]) =
-            postcard::take_from_bytes(meta_bytes).map_err(failed)?;
-        if !trailing.is_empty() {
-            return Err(failed("trailing bytes in amphora.snapshot.v2 metadata"));
         }
         let envelope_members = envelope_members.max(match &meta.class {
             Some(api::replication::Durability::Replicated(fates)) => fates.of.len(),
@@ -2654,21 +3948,6 @@ impl StateMachine for Machine {
             room.saturating_add(image_envelope_for(envelope_members)),
         )
         .map_err(failed)?;
-        if self.baseline.declaration() != meta.declaration.as_ref() {
-            return Err(failed("snapshot baseline declaration differs"));
-        }
-        if meta.unproven_floor {
-            return Err(failed(
-                "a floor not proven by this group's members; raise it again once joins are tracked",
-            ));
-        }
-        if let (Some(stated), Some(record)) = (&self.stated, &meta.class)
-            && !class::compatible(stated, record)
-        {
-            return Err(Fatal(
-                "the group's log states another replicated class than this member's",
-            ));
-        }
 
         let marker_bytes = encode_replica_marker_file(
             at,
@@ -2687,181 +3966,102 @@ impl StateMachine for Machine {
             gen_id: next_gen_hint,
         };
 
-        struct ValidatedSnapshot {
-            class: Option<api::replication::Durability>,
-            bound: Option<usize>,
-            time: Option<u64>,
-            pitr_state: closed::PitrState,
-            pitr_history: Vec<PitrClose>,
-        }
         let mut validated: Option<ValidatedSnapshot> = None;
         let mut validation_fatal: Option<Fatal> = None;
         let stated = &self.stated;
-        let baseline = &self.baseline;
+        let baseline_decl = self.baseline.declaration();
 
-        // Stream directly into disk-backed `gen-<N+1>/` (`1x` write amplification, `O(page_size)`
-        // RAM), validate ALL replicated catalogs/metadata, and run the entire initialization
-        // transaction, order warming, raft-index stamp, and full checkpoint strictly BEFORE
-        // swapping `CURRENT` (Blueprint V7 §0 D1 & §1.3). On any error, `StagedDirGuard` removes
-        // `gen-<N+1>/` and advances `attempted_gen`, leaving the live replica untouched.
         let install_res = self.storage.install_snapshot_validated(
             Cursor::new(storage_stream),
             Some(install_rp),
             Some(&marker_bytes),
-            |staged_storage| {
-                let mut staged_db = Db::open_versioned_staged(Arc::clone(staged_storage))
-                    .map_err(|e| amphora_engine::LimboError::Corrupt(e.to_string()))?;
-                let checked = (|| -> Result<ValidatedSnapshot, Fatal> {
-                    validate_staged_system_tables(&staged_db, baseline.declaration())
-                        .map_err(failed)?;
-                    unproven_floor(&staged_db).map_err(failed)?;
-                    let staged_class = class::recorded(&staged_db).map_err(failed)?;
-                    if let (Some(stated), Some(record)) = (stated, &staged_class)
-                        && !class::compatible(stated, record)
-                    {
-                        tracing::error!(
-                            target: "amphora.replication",
-                            event = "class_refused",
-                            stated = ?stated,
-                            recorded = ?record
-                        );
-                        return Err(Fatal(
-                            "the group's log states another replicated class than this member's",
-                        ));
-                    }
-                    let staged_bound = members::recorded(&staged_db).map_err(failed)?;
-                    let staged_time = closed::recorded(&staged_db).map_err(failed)?;
-                    if meta.closed_micros != staged_time {
-                        return Err(failed(
-                            "snapshot closed_micros metadata differs from __amphora_closed",
-                        ));
-                    }
-                    let staged_pitr_state = closed::pitr_load_state(&staged_db).map_err(failed)?;
-                    let staged_pitr_history =
-                        closed::pitr_load_history(&staged_db).map_err(failed)?;
-                    for mark in &staged_pitr_history {
-                        if let Some(unknown_from) = mark.unknown_from
-                            && unknown_from > mark.closed_sec
-                        {
-                            return Err(failed(
-                                "snapshot __amphora_pitr entry has unknown_from > closed_sec",
-                            ));
-                        }
-                    }
-                    staged_db
-                        .transaction(|db| {
-                            db.exec(META)?;
-                            closed::init_tables(db)?;
-                            class::init_table(db)?;
-                            members::init_table(db)?;
-                            marker(db, at, configuration)?;
-                            baseline.completed_marker(db)
-                        })
-                        .map_err(failed)?;
-                    let probe_pitr_sec = staged_pitr_history
-                        .last()
-                        .and_then(|mark| {
-                            let max_i64 = u64::try_from(i64::MAX).ok()?;
-                            (mark.closed_sec < max_i64).then(|| mark.closed_sec.saturating_add(1))
-                        })
-                        .unwrap_or(1);
-                    let probe_class = staged_class
-                        .clone()
-                        .unwrap_or(api::replication::Durability::Persisted);
-                    let probe_bound = staged_bound.unwrap_or(2);
-                    let _ = staged_db
-                        .prepare_speculative(None, |db| {
-                            closed::record(db, None, Some(staged_time.unwrap_or(0)))?;
-                            closed::pitr_save_state(db, staged_pitr_state)?;
-                            closed::pitr_insert_close(
-                                db,
-                                PitrClose {
-                                    up_to_index: 0,
-                                    closed_sec: probe_pitr_sec,
-                                    unknown_from: None,
-                                },
-                            )?;
-                            class::record(db, &probe_class)?;
-                            members::record(db, probe_bound)?;
-                            Ok(())
-                        })
-                        .map_err(failed)?;
-                    staged_db.warm_schema_tree_orders(true).map_err(failed)?;
-                    staged_storage
-                        .apply_resolved_with_raft_index(
-                            &[],
-                            CommitDurability::Deferred,
-                            Some(at.index),
-                        )
-                        .map_err(failed)?;
-                    staged_storage
-                        .checkpoint(amphora_engine::CheckpointMode::Full)
-                        .map_err(failed)?;
-                    staged_storage.set_applied_read_point(AppliedReadPoint {
-                        applied_index: at.index,
-                        applied_term: at.term,
-                        closed_micros: staged_time.unwrap_or(0),
-                        mvcc_ts: staged_storage.latest_sealed(),
-                        gen_id: staged_storage.storage_gen(),
-                    });
-                    Ok(ValidatedSnapshot {
-                        class: staged_class,
-                        bound: staged_bound,
-                        time: staged_time,
-                        pitr_state: staged_pitr_state,
-                        pitr_history: staged_pitr_history,
-                    })
-                })();
-                drop(staged_db);
-                match checked {
-                    Ok(snapshot) => {
-                        validated = Some(snapshot);
-                        Ok(())
-                    }
-                    Err(fatal) => {
-                        validation_fatal = Some(fatal);
-                        Err(amphora_engine::LimboError::Constraint(
-                            "snapshot catalog validation failed".into(),
-                        ))
-                    }
+            |staged_storage| match validate_staged_snapshot_generation(
+                staged_storage,
+                at,
+                configuration,
+                &meta,
+                stated,
+                baseline_decl,
+            ) {
+                Ok(snapshot) => {
+                    validated = Some(snapshot);
+                    Ok(())
+                }
+                Err(fatal) => {
+                    validation_fatal = Some(fatal);
+                    Err(amphora_engine::LimboError::Constraint(
+                        "snapshot catalog validation failed".into(),
+                    ))
                 }
             },
         );
-        let (new_gen_id, _) = match install_res {
+        let (new_gen_id, restored_meta) = match install_res {
             Ok(installed) => installed,
             Err(err) => return Err(validation_fatal.unwrap_or_else(|| failed(err))),
         };
         let validated = validated.ok_or_else(|| failed("snapshot validation returned no state"))?;
-        self.db.clear_statement_cache().map_err(failed)?;
+        self.apply_installed_state(
+            at,
+            configuration,
+            new_gen_id,
+            u64::try_from(image.len()).unwrap_or(u64::MAX),
+            restored_meta,
+            validated,
+        )
+    }
 
-        self.point = at;
-        self.flushed = at;
-        self.watermarks.clear();
-        self.watermark_gen = new_gen_id;
-        self.unflushed_bytes = 0;
-        self.opened_bytes = u64::try_from(image.len()).unwrap_or(u64::MAX);
-        self.configuration = configuration.clone();
-        self.configuration_at = at.index;
-        self.baseline.completed();
-        self.class = validated.class;
-        self.bound = validated.bound;
-        if let Some(bound) = self.bound {
-            self.members.fetch_max(bound, Ordering::AcqRel);
+    fn streams_snapshots(&self) -> bool {
+        true
+    }
+
+    fn snapshot_descriptor(&mut self) -> Result<(Point, ConfState, u64), Fatal> {
+        self.require_baseline().map_err(failed)?;
+        let estimated = self.storage.encoded_snapshot_bytes();
+        self.imaged_bytes = estimated;
+        Ok((self.point, self.configuration.clone(), estimated))
+    }
+
+    fn install_streamed(&mut self, at: Point, configuration: &ConfState) -> Result<u64, Fatal> {
+        let mut armed = self.armed_install.take().ok_or(Fatal(
+            "install_streamed called without an armed staged snapshot",
+        ))?;
+        if armed.point != at || armed.configuration != *configuration {
+            return Err(Fatal(
+                "armed staged snapshot point or configuration mismatch",
+            ));
         }
-        self.time = validated.time;
-        self.pitr_state = validated.pitr_state;
-        self.pitr_history = validated.pitr_history;
-        self.last_data_term = if self.pitr_state.last_data_index > 0 {
-            at.term
-        } else {
-            0
-        };
-        self.prev_term_data_index = 0;
-        self.hold_to_class()?;
-        self.publish_read_point(self.storage.latest_sealed());
-        #[cfg(test)]
-        self.record_digest(at.index)?;
-        Ok(())
+        let validated = armed
+            .validated
+            .take()
+            .ok_or(Fatal("armed staged snapshot missing validated state"))?;
+        let installed_bytes = armed.installed_bytes;
+        let commit_gate = armed
+            .commit_gate
+            .take()
+            .ok_or(Fatal("armed staged snapshot missing commit gate"))?;
+        commit_gate
+            .send(true)
+            .map_err(|_| Fatal("staged snapshot installer stopped before commit gate"))?;
+        let done_rx = armed
+            .done_rx
+            .take()
+            .ok_or(Fatal("armed staged snapshot missing completion receiver"))?;
+        let outcome = done_rx
+            .recv()
+            .map_err(|_| Fatal("staged snapshot installer dropped before completion"))?;
+        if let Some(handle) = armed.thread.take() {
+            let _ = handle.join();
+        }
+        let (new_gen_id, restored_meta) = outcome?;
+        self.apply_installed_state(
+            at,
+            configuration,
+            new_gen_id,
+            installed_bytes,
+            restored_meta,
+            validated,
+        )?;
+        Ok(installed_bytes)
     }
 
     fn install_configuration(&mut self, at: Point, configuration: &ConfState) -> Result<(), Fatal> {
@@ -3315,8 +4515,10 @@ mod image_room_tests {
         }
     }
 
-    /// SB.1: snapshot admission uses `Storage::encoded_snapshot_bytes()` against the process memory
-    /// budget's room for one image and carrier cap.
+    /// SB.1 / AC-MB.1.2 (`S2c`): streaming snapshot admission checks RAM per in-flight chunk
+    /// (`MIN_CHUNK_RAM_BYTES`, so a DB strictly larger than RAM room still fits!) while checking
+    /// full logical snapshot bytes separately against staging disk headroom (`image_disk`) and any
+    /// explicit snapshot ceiling (`set_snapshot_bytes`).
     #[test]
     fn sb1_an_image_is_bounded_by_the_memory_budgets_room_for_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -3331,13 +4533,23 @@ mod image_room_tests {
         assert!(machine.image_fits().unwrap());
         machine.admits_joiner().unwrap();
 
+        // A 128 KiB+ DB strictly larger than a 64 KiB RAM room still fits via O(page_size)
+        // streaming chunks when staging disk room suffices.
         fed.set(Some((1 << 20) + (64 << 10)), Some(1 << 20));
+        assert!(machine.image_fits().unwrap());
+        machine.admits_joiner().unwrap();
+
+        // Exhausting RAM below a single page chunk refuses deterministically with `TooLarge`.
+        let sub_chunk_ram = u64::try_from(snap_wire::MIN_CHUNK_RAM_BYTES - 1).unwrap();
+        fed.set(Some((1 << 20) + sub_chunk_ram), Some(1 << 20));
         assert!(!machine.image_fits().unwrap());
-        let refused = machine.admits_joiner();
+        let refused_ram = machine.admits_joiner();
         assert!(
-            matches!(&refused, Err(Refusal::TooLarge { what, size, limit })
-                if what.contains("joiner") && *size > 64 << 10 && *limit == 64 << 10),
-            "{refused:?}"
+            matches!(&refused_ram, Err(Refusal::TooLarge { what, size, limit })
+                if what.contains("snapshot chunk")
+                    && *size == snap_wire::MIN_CHUNK_RAM_BYTES
+                    && *limit == snap_wire::MIN_CHUNK_RAM_BYTES - 1),
+            "{refused_ram:?}"
         );
 
         fed.set(None, Some(1 << 20));
@@ -3347,13 +4559,88 @@ mod image_room_tests {
             Err(Refusal::Unavailable(_))
         ));
 
+        // Exhausting staging disk headroom refuses full DB size against `image_disk`.
         fed.set(Some(1 << 30), Some(1 << 20));
+        machine.set_image_disk(64 << 10);
+        assert!(!machine.image_fits().unwrap());
+        let refused_disk = machine.admits_joiner();
+        assert!(
+            matches!(&refused_disk, Err(Refusal::TooLarge { what, size, limit })
+                if what.contains("joiner") && *size > 64 << 10 && *limit == 64 << 10),
+            "{refused_disk:?}"
+        );
+        machine.set_image_disk(u64::MAX);
+
         machine.set_snapshot_bytes(32 << 10);
         let refused = machine.admits_joiner();
         assert!(
             matches!(&refused, Err(Refusal::TooLarge { limit, .. }) if *limit == 32 << 10),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn snap_wire_frames_round_trip_and_reject_corrupt_or_truncated_input() {
+        let frames = [
+            snap_wire::Frame::Start {
+                from: 1,
+                to: 2,
+                term: 7,
+                stream_id: 42,
+                point: Point { index: 99, term: 6 },
+                classic: Some(98),
+                estimated_bytes: 4_194_304,
+                conf_bytes: vec![1, 2, 3, 4],
+                meta_envelope: SNAPSHOT_V2_MAGIC.to_vec(),
+            },
+            snap_wire::Frame::Data {
+                from: 1,
+                to: 2,
+                term: 7,
+                stream_id: 42,
+                seq: 3,
+                is_final: true,
+                stream_digest: [0x5a; 32],
+                payload: vec![0xab; PAGE_BYTES],
+            },
+            snap_wire::Frame::Ack {
+                from: 2,
+                to: 1,
+                term: 7,
+                stream_id: 42,
+                acked_seq: 3,
+                max_chunk_bytes: 65_536,
+                completed: true,
+            },
+            snap_wire::Frame::Abort {
+                from: 2,
+                to: 1,
+                term: 7,
+                stream_id: 42,
+                reason: snap_wire::AbortReason::Corrupt,
+            },
+        ];
+        let mut buf = Vec::new();
+        for frame in &frames {
+            snap_wire::encode(frame, &mut buf).unwrap();
+            assert!(snap_wire::is_snapshot_chunk_frame(&buf));
+            assert_ne!(buf[0], hyper_raft::wire::VERSION);
+            assert_eq!(snap_wire::decode(&buf).unwrap(), *frame);
+
+            // Bit flip anywhere in the frame must fail the 8-byte SHA-256 frame checksum.
+            let mut flipped = buf.clone();
+            let mid = flipped.len() / 2;
+            flipped[mid] ^= 0x01;
+            assert!(snap_wire::decode(&flipped).is_err());
+
+            // Truncated frame must fail cleanly.
+            assert!(snap_wire::decode(&buf[..buf.len() - 1]).is_err());
+
+            // Trailing garbage must fail cleanly.
+            let mut trailing = buf.clone();
+            trailing.push(0);
+            assert!(snap_wire::decode(&trailing).is_err());
+        }
     }
 }
 

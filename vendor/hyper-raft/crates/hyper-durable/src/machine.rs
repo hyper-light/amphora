@@ -82,6 +82,42 @@ pub trait StateMachine {
     /// makes it durable before returning: the log's start moves to `at` only after (I8).
     fn install(&mut self, image: &[u8], at: Point, configuration: &ConfState) -> Result<(), Fatal>;
 
+    /// Whether this machine transfers snapshots out-of-band in bounded wire chunks instead of
+    /// materializing the full image into `Snapshot::data`.
+    ///
+    /// When `true`:
+    /// - [`crate::Replica::compact`] and lazy snapshot preparation ask
+    ///   [`StateMachine::snapshot_descriptor`] instead of calling [`StateMachine::image`], keeping
+    ///   only metadata (`Snapshot::data` empty) in memory;
+    /// - an empty-data streaming `Snapshot` accepted by the core commits through
+    ///   [`StateMachine::install_streamed`] before the WAL start advances (I8).
+    fn streams_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Snapshot metadata descriptor `(point, configuration, estimated_bytes)` without
+    /// materializing the state machine's image in memory. Called only when
+    /// [`StateMachine::streams_snapshots`] returns `true`.
+    fn snapshot_descriptor(&mut self) -> Result<(Point, ConfState, u64), Fatal> {
+        Err(Fatal(
+            "streaming state machine does not implement snapshot_descriptor",
+        ))
+    }
+
+    /// Commits a previously streamed snapshot for `at` under `configuration` durably before the
+    /// log's start advances (I8), returning the installed image byte count for compaction
+    /// accounting. Called only when [`StateMachine::streams_snapshots`] returns `true` and an
+    /// empty-data streaming `Snapshot` reaches [`crate::Replica`].
+    fn install_streamed(
+        &mut self,
+        _at: Point,
+        _configuration: &ConfState,
+    ) -> Result<u64, Fatal> {
+        Err(Fatal(
+            "streaming state machine does not implement install_streamed",
+        ))
+    }
+
     /// Persists metadata (`at` and `configuration`) for a witness replica without applying
     /// user-data payloads or installing a state-machine image, making [`StateMachine::durable`]
     /// report `at` and [`StateMachine::configuration`] report `configuration` on reopen.

@@ -2519,10 +2519,10 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
             }
             _ => None,
         };
-        let start = match start {
-            Some(Ok(point)) => Some(point),
+        let (start, imaged_bytes) = match start {
+            Some(Ok((point, imaged))) => (Some(point), imaged),
             Some(Err(cause)) => return Err(self.fence(cause)),
-            None => None,
+            None => (None, None),
         };
         let write = Write {
             start,
@@ -2536,26 +2536,21 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         }
         let submitted = persist.store.log.submit(&write, waker);
         if let Some(point) = start {
-            self.installed(point);
+            self.installed(point, imaged_bytes);
         }
         self.submitted_state(submitted)
     }
 
     /// A snapshot was installed at `point`: it replaces whatever page waited behind the fence,
     /// which it covers.
-    fn installed(&mut self, point: Point) {
+    fn installed(&mut self, point: Point, imaged_bytes: Option<u64>) {
         self.applied = point;
         self.conf_index = point.index;
         // The log starts at the image's point, holding nothing applied past it.
         self.compactable = 0;
         self.sizes.clear();
         self.sizes_from = point.index.saturating_add(1);
-        self.imaged = self
-            .node
-            .store()
-            .snapshot
-            .as_ref()
-            .map(|s| bytes(s.data.len()));
+        self.imaged = imaged_bytes;
         if self.fence.take().is_some() {
             self.paged = false;
             if !self.held {
@@ -2861,6 +2856,20 @@ impl<L: LogStore, M: StateMachine, B: Budget> Replica<L, M, B> {
         if self.witness {
             self.node.store_mut().snapshot = None;
             return Ok(0);
+        }
+        if self.machine.streams_snapshots() {
+            let described = self.machine.snapshot_descriptor();
+            let (point, configuration, imaged) = self.machine_did(described)?;
+            let snapshot = Snapshot {
+                data: Vec::new(),
+                metadata: Some(SnapshotMetadata {
+                    conf_state: Some(configuration),
+                    index: point.index,
+                    term: point.term,
+                }),
+            };
+            self.node.store_mut().snapshot = Some(snapshot);
+            return Ok(imaged);
         }
         let mut data = Vec::new();
         let imaged = self.machine.image(&mut data);
@@ -3219,7 +3228,7 @@ fn install<L: LogStore, M: StateMachine>(
     machine: &mut M,
     snapshot: &Snapshot,
     witness: bool,
-) -> Result<Point, Cause> {
+) -> Result<(Point, Option<u64>), Cause> {
     let metadata = snapshot
         .metadata
         .as_ref()
@@ -3235,14 +3244,26 @@ fn install<L: LogStore, M: StateMachine>(
             .map_err(Cause::Machine)?;
         held.configuration = configuration;
         held.snapshot = None;
-        return Ok(point);
+        return Ok((point, None));
+    }
+    if machine.streams_snapshots() && snapshot.data.is_empty() {
+        let installed_bytes = machine
+            .install_streamed(point, &configuration)
+            .map_err(Cause::Machine)?;
+        held.configuration = configuration;
+        held.snapshot = Some(Snapshot {
+            data: Vec::new(),
+            metadata: snapshot.metadata.clone(),
+        });
+        return Ok((point, Some(installed_bytes)));
     }
     machine
         .install(&snapshot.data, point, &configuration)
         .map_err(Cause::Machine)?;
+    let installed_bytes = bytes(snapshot.data.len());
     held.configuration = configuration;
     held.snapshot = Some(snapshot.clone());
-    Ok(point)
+    Ok((point, Some(installed_bytes)))
 }
 
 /// What the log and the state machine hold when the member opens, made to agree before the core
