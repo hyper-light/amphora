@@ -3277,7 +3277,13 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         OpenOptions::new(Arc::new(SqliteDialect)),
     )
     .unwrap();
-    let conn = db.connect(ConnectOpts::new()).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
+    assert!(
+        conn.versioned_storage().is_some(),
+        "Part 2 must run on versioned storage"
+    );
     conn.execute(
         "CREATE TABLE hot (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL CHECK (bal >= 0), tag TEXT)",
     )
@@ -3319,8 +3325,9 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
     let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut handles = Vec::new();
-    // 32 contending writers on row id=1: net-negative mix (-7 vs +5) from initial bal=10 ensures
-    // deterministic CHECK (bal >= 0) quota borrowing AND real refusals alongside committed deltas.
+    // 32 contending writers on row id=1: deterministic large underflowing withdrawals (-10_000,
+    // larger than the maximum possible balance 10 + 512 * 5 = 2_570) alongside the contending
+    // -7/+5 mix guarantee schedule-independent CHECK (bal >= 0) refusals AND quota borrowing.
     for t in 0..32usize {
         let db_c = db.clone();
         let bar = Arc::clone(&start);
@@ -3329,10 +3336,18 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         let checks = Arc::clone(&check_refusals);
         let bad_c = Arc::clone(&bad);
         handles.push(std::thread::spawn(move || {
-            let c = db_c.connect(ConnectOpts::new()).unwrap();
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
             bar.wait();
             for i in 0..16usize {
-                let delta = if (t + i) % 2 == 0 { -7i64 } else { 5i64 };
+                let delta = if i % 5 == 4 {
+                    -10_000i64
+                } else if (t + i) % 2 == 0 {
+                    -7i64
+                } else {
+                    5i64
+                };
                 let sql = if delta < 0 {
                     format!("UPDATE hot SET bal = bal - {} WHERE id = 1", -delta)
                 } else {
@@ -3371,7 +3386,9 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         let stop_c = Arc::clone(&stop);
         let bad_c = Arc::clone(&bad);
         handles.push(std::thread::spawn(move || {
-            let c = db_c.connect(ConnectOpts::new()).unwrap();
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
             bar.wait();
             while !stop_c.load(Ordering::Acquire) {
                 match read_bal(&c) {
@@ -3404,7 +3421,9 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         let done_c = Arc::clone(&writers_done);
         let bad_c = Arc::clone(&bad);
         handles.push(std::thread::spawn(move || {
-            let c = db_c.connect(ConnectOpts::new()).unwrap();
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
             bar.wait();
             let mut i = 0usize;
             while (!done_c.load(Ordering::Acquire) && i < 256)
@@ -3442,7 +3461,9 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         let done_c = Arc::clone(&writers_done);
         let bad_c = Arc::clone(&bad);
         handles.push(std::thread::spawn(move || {
-            let c = db_c.connect(ConnectOpts::new()).unwrap();
+            let c = db_c
+                .connect(ConnectOpts::new().with_versioned_storage())
+                .unwrap();
             bar.wait();
             for attempt in 0..512usize {
                 match exec_sql(&c, "ALTER TABLE hot ADD COLUMN extra INTEGER DEFAULT 0") {
@@ -3495,6 +3516,10 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
         "non-vacuity: 32-thread sharded escrow stress must commit deltas"
     );
     assert!(
+        conn.versioned_storage().unwrap().escrow_direct_hits() > 0,
+        "non-vacuity: 32-thread SQL stress must execute sharded versioned escrow direct hits"
+    );
+    assert!(
         check_refusals.load(Ordering::SeqCst) > 0,
         "non-vacuity: CHECK (bal >= 0) must reject underflowing withdrawals"
     );
@@ -3511,7 +3536,9 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
     drop(db);
     let reopened =
         SqlDatabase::open(io, &path_str, OpenOptions::new(Arc::new(SqliteDialect))).unwrap();
-    let conn2 = reopened.connect(ConnectOpts::new()).unwrap();
+    let conn2 = reopened
+        .connect(ConnectOpts::new().with_versioned_storage())
+        .unwrap();
     assert_eq!(
         read_bal(&conn2).unwrap(),
         expected_bal,
@@ -3550,7 +3577,13 @@ fn w4_b1b_sharded_hot_row_escrow_32_threads_bounds_readers_ddl_and_power_cut() {
                 let mut d = Descender::new();
                 bar.wait();
                 for i in 0..8usize {
-                    let delta = if (t + i) % 2 == 0 { -7i64 } else { 5i64 };
+                    let delta = if i == 7 {
+                        -10_000i64
+                    } else if (t + i) % 2 == 0 {
+                        -7i64
+                    } else {
+                        5i64
+                    };
                     let mut txn = db_c.begin().unwrap();
                     let ed = EscrowDelta {
                         delta,
@@ -3859,6 +3892,110 @@ fn w4_b1b_bamboo_watermark_rejects_zero_and_duplicate_ts_and_preserves_owner_lif
         // Capacity 2 is 100% reclaimed.
         coord.register(TxnId(3)).unwrap();
         coord.register(TxnId(4)).unwrap();
+    }
+
+    // 4. REV-W4-B1B-R2 P2 Case A (pre-await saturation): `register` refuses with `MemoryBudget`
+    //    at capacity rather than evicting live `Phase::Durable` owners, so `await` and
+    //    `mark_durable` never suffer spurious `NoSuchTransactionID`.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3, t4) = (TxnId(1), TxnId(2), TxnId(3), TxnId(4));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        coord.record_committed(t1, 10).unwrap();
+        coord.record_committed(t2, 12).unwrap();
+        assert_eq!(coord.advance_durable_watermark(12).unwrap(), 2);
+
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(matches!(
+            coord.register(t4),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        coord.mark_durable(t1).unwrap();
+        coord.mark_durable(t2).unwrap();
+        coord.register(t3).unwrap();
+        coord.register(t4).unwrap();
+    }
+
+    // 5. REV-W4-B1B-R2 P2 Case B (post-await saturation before `mark_durable`): after
+    //    `await_predecessors_durable` returns (waiters == 0), concurrent `register` at capacity
+    //    is refused with `MemoryBudget` so the caller's follow-up `mark_durable` succeeds.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3, t4) = (TxnId(10), TxnId(11), TxnId(12), TxnId(13));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)).unwrap(),
+            Retirement::Retired(_)
+        ));
+        coord.record_committed(t1, 10).unwrap();
+        coord.record_committed(t2, 12).unwrap();
+        assert_eq!(coord.advance_durable_watermark(12).unwrap(), 2);
+
+        assert_eq!(
+            coord
+                .await_predecessors_durable(t2, Instant::now() + Duration::from_secs(1))
+                .unwrap(),
+            DepOutcome::PredecessorsDurable
+        );
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        assert!(matches!(
+            coord.register(t4),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        coord.mark_durable(t2).unwrap();
+        coord.mark_durable(t1).unwrap();
+    }
+
+    // 6. REV-W4-B1B-R2 P2 Case C (ABA `TxnId` reuse prevention) + P4 `retire_early` on
+    //    `Phase::Durable` returns `Err(TxError)` consistently with `notify_abort`.
+    {
+        let coord = BambooCoordinator::new(2);
+        let (t1, t2, t3) = (TxnId(1), TxnId(2), TxnId(3));
+        coord.register(t1).unwrap();
+        coord.register(t2).unwrap();
+        coord.record_committed(t1, 10).unwrap();
+        assert_eq!(coord.advance_durable_watermark(10).unwrap(), 1);
+
+        assert!(matches!(
+            coord.retire_early(t1, Some(t2)),
+            Err(LimboError::TxError(_))
+        ));
+        assert!(matches!(
+            coord.retire_early(t2, Some(t1)),
+            Err(LimboError::TxError(_))
+        ));
+        assert!(matches!(
+            coord.register(t3),
+            Err(LimboError::MemoryBudget(_))
+        ));
+        coord.mark_durable(t2).unwrap();
+        // `t1` is still owned by its live owner (`Phase::Durable`), so reusing `TxnId(1)` fails
+        // with `InvalidArgument` rather than allowing ABA premature durability on a new attempt.
+        assert!(matches!(
+            coord.register(t1),
+            Err(LimboError::InvalidArgument(_))
+        ));
+        coord.mark_durable(t1).unwrap();
+        coord.register(t1).unwrap();
+        coord.register(t3).unwrap();
     }
 }
 

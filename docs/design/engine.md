@@ -1367,7 +1367,8 @@ can ever occur. Hot registry lookups (`try_escrow_add`, `escrow_registered_at`,
 `escrow_column_for`, `refuse_escrowed_write`, `{tree,row}_has_active_escrow`) read an immutable
 `ArcSwap<ActiveEscrowLookup>` snapshot sharing `Arc<[u8]>` keys and `Arc<ActiveEscrowEntry>`
 payloads with `EscrowState::keys` (zero deep key duplication, fallible `try_reserve`, atomic
-in-place `quiescing` flag) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`),
+in-place lifecycle state `Active` / `Quiescing` / `Retired` so lock-free lookups immediately ignore
+retired entries even if a shrink snapshot allocation fails) paired with a per-core `EscrowState::quiesce_gate` (`ShardedGate`),
 eliminating shared `RwLock::read()` cache-line writes across cores while `quiesce_one_escrow_key`
 and `retire_escrow_tree` drain in-flight callers via `quiesce_gate.write()`. `enable_escrow`
 charges the `EscrowTable` slot array, `quiesce_gate` shard slice, and `EscrowState` heap to
@@ -1393,10 +1394,10 @@ dependents (`record_committed`, `max_dep_ts`). Advancing the durable redo waterm
 `Phase::Durable` and detaches dependents in one iterative Kahn wave (`settle_covered_wave`),
 waking all blocked `await_predecessors_durable` waiters simultaneously — eliminating serial
 multi-flush daisy-chains while retaining each settled `Phase::Durable` entry until its owner
-retires it uniformly via `mark_durable` (or bounded oldest-first FIFO reclamation if `register`
-reaches `capacity`, keeping `nodes.len() <= capacity` with zero spurious `NoSuchTransactionID` and
-zero slot leaks) and refusing `notify_abort` on already-durable transactions while cascading
-running-predecessor aborts immediately. Independent commutative escrow deltas on the same hot row hold no predecessor edges
+explicitly retires it via `mark_durable` (`register` refuses with `MemoryBudget` while
+`nodes.len() >= capacity` rather than evicting live owners, preventing spurious
+`NoSuchTransactionID` and `TxnId` ABA reuse), refusing `notify_abort` and `retire_early` on
+already-durable transactions with `TxError`, and cascading running-predecessor aborts immediately. Independent commutative escrow deltas on the same hot row hold no predecessor edges
 against each other and never wait on each other's durability.
 
 **Wire format.** `kind = 8`: `tree` (`u64`), `8`, `key_len` (`u32`) + `key`, `col_idx` (`u16` LE),

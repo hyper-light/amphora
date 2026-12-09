@@ -3065,3 +3065,187 @@ fn combiner_serial_commit_before_ddl_and_parallel_epoch_recovers_without_dropped
         }
     }
 }
+
+/// REV-W4-B1B-R2 P1 (`AC-NS.2.1`): when a `PointLookupRoute::UniqueIntIndex` delta update
+/// (`UPDATE u SET bal = bal + 1 WHERE k = 10`) contends, promotes the row to escrow, and retries
+/// on either a fresh autocommit transaction (`!in_txn`) or a renewed explicit `READ COMMITTED`
+/// transaction, it must re-resolve `UniqueIntIndex` rather than applying to the stale `rowid`.
+/// Do: race a general writer moving `(k = 10, bal = 1000) -> (k = 99, bal = 500)` against
+/// contending `UniqueIntIndex` direct delta writers (verified `insn_executed == 0`) in both
+/// autocommit and explicit `READ COMMITTED` modes across SQLite `STRICT` and PostgreSQL `BIGINT
+/// PRIMARY KEY`. Expect `SELECT bal FROM u WHERE k = 99` to equal `500` on every single round
+/// (zero silent corruption of the moved row).
+#[test]
+fn w4_b1b_unique_int_index_contended_promotion_reresolves_moved_key() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    for (dialect, explicit_rc) in [
+        (Dialect::Sqlite, false),
+        (Dialect::Postgres, false),
+        (Dialect::Sqlite, true),
+        (Dialect::Postgres, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, setup) = dialect.open(&dir);
+        let (ddl, init_sql, move_to_99, reset_to_10, other_ddl, other_init) = match dialect {
+            Dialect::Postgres => (
+                "CREATE TABLE u (k BIGINT PRIMARY KEY, bal BIGINT NOT NULL)",
+                "INSERT INTO u (k, bal) VALUES (10, 1000)",
+                "UPDATE u SET k = 99, bal = 500 WHERE k = 10",
+                "UPDATE u SET k = 10, bal = 1000 WHERE k = 99",
+                "CREATE TABLE other (id BIGINT PRIMARY KEY, v BIGINT NOT NULL, tag TEXT)",
+                "INSERT INTO other (id, v, tag) VALUES (1, 0, 'a')",
+            ),
+            Dialect::Sqlite => (
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER UNIQUE NOT NULL, bal INTEGER NOT NULL) STRICT",
+                "INSERT INTO u (id, k, bal) VALUES (1, 10, 1000)",
+                "UPDATE u SET k = 99, bal = 500 WHERE id = 1",
+                "UPDATE u SET k = 10, bal = 1000 WHERE id = 1",
+                "CREATE TABLE other (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, tag TEXT) STRICT",
+                "INSERT INTO other (id, v, tag) VALUES (1, 0, 'a')",
+            ),
+        };
+        setup.execute(ddl).unwrap();
+        setup.execute(init_sql).unwrap();
+        setup.execute(other_ddl).unwrap();
+        setup.execute(other_init).unwrap();
+
+        // Non-vacuity: verify `UPDATE u SET bal = bal + 0 WHERE k = 10` runs via
+        // `DirectPlan::CommutativeDeltaUpdate` with 0 VDBE instructions.
+        {
+            let check = connect(&db);
+            let mut s = check
+                .prepare("UPDATE u SET bal = bal + 0 WHERE k = 10")
+                .unwrap();
+            let (insns, res) = run_dml(&mut s);
+            res.unwrap();
+            assert_eq!(
+                insns, 0,
+                "{dialect:?} (explicit_rc={explicit_rc}): expected 0-VDBE DirectPlan::CommutativeDeltaUpdate"
+            );
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let pause_t2 = Arc::new(AtomicBool::new(true));
+        let t2_threads = 6usize;
+        let noise_threads = 2usize;
+        let bar = Arc::new(Barrier::new(t2_threads + noise_threads + 1));
+        let t2_attempts = Arc::new(AtomicUsize::new(0));
+        let mut hs = Vec::new();
+
+        for n in 0..noise_threads {
+            let dbn = Arc::clone(&db);
+            let stopn = Arc::clone(&stop);
+            let barn = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || {
+                let cn = connect(&dbn);
+                let sql = if n == 0 {
+                    "UPDATE other SET tag = 'b' WHERE id = 1"
+                } else {
+                    "UPDATE other SET v = v + 1 WHERE id = 1"
+                };
+                let mut stmt = cn.prepare(sql).unwrap();
+                barn.wait();
+                while !stopn.load(Ordering::Acquire) {
+                    stmt.reset().unwrap();
+                    let _ = run_dml(&mut stmt);
+                }
+            }));
+        }
+
+        for _ in 0..t2_threads {
+            let db2 = Arc::clone(&db);
+            let stop2 = Arc::clone(&stop);
+            let pause2 = Arc::clone(&pause_t2);
+            let bar2 = Arc::clone(&bar);
+            let attempts2 = Arc::clone(&t2_attempts);
+            hs.push(std::thread::spawn(move || {
+                let c2 = connect(&db2);
+                if explicit_rc {
+                    c2.set_isolation(Level::ReadCommitted);
+                }
+                let mut stmt = c2
+                    .prepare("UPDATE u SET bal = bal + 1 WHERE k = 10")
+                    .unwrap();
+                bar2.wait();
+                while !stop2.load(Ordering::Acquire) {
+                    if pause2.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    attempts2.fetch_add(1, Ordering::Relaxed);
+                    if explicit_rc {
+                        let _ = c2.execute("ROLLBACK");
+                        if c2.execute("BEGIN").is_err() {
+                            continue;
+                        }
+                    }
+                    stmt.reset().unwrap();
+                    let (_, res) = run_dml(&mut stmt);
+                    if explicit_rc {
+                        if res.is_ok() {
+                            let _ = c2.execute("COMMIT");
+                        } else {
+                            let _ = c2.execute("ROLLBACK");
+                        }
+                    }
+                }
+                if explicit_rc {
+                    let _ = c2.execute("ROLLBACK");
+                }
+            }));
+        }
+
+        let c1 = connect(&db);
+        bar.wait();
+
+        for round in 0..80usize {
+            loop {
+                let _ = c1.execute("ROLLBACK");
+                if c1.execute("BEGIN").is_ok() && c1.execute(move_to_99).is_ok() {
+                    break;
+                }
+                let _ = c1.execute("ROLLBACK");
+                std::thread::yield_now();
+            }
+            pause_t2.store(false, Ordering::Release);
+            for _ in 0..((round % 5) * 40 + 40) {
+                std::hint::spin_loop();
+            }
+            c1.execute("COMMIT").unwrap();
+            for _ in 0..300 {
+                std::hint::spin_loop();
+            }
+            pause_t2.store(true, Ordering::Release);
+            std::thread::sleep(std::time::Duration::from_micros(150));
+
+            let rows = setup
+                .prepare("SELECT bal FROM u WHERE k = 99")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{dialect:?} round {round}: row k=99 missing");
+            let bal = rows[0][0].as_int().unwrap();
+            assert_eq!(
+                bal, 500,
+                "{dialect:?} (explicit_rc={explicit_rc}) round {round}: stale rowid corrupted moved row k=99 to bal={bal}"
+            );
+
+            loop {
+                if setup.execute(reset_to_10).is_ok() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(
+            t2_attempts.load(Ordering::Relaxed) > 0,
+            "{dialect:?} (explicit_rc={explicit_rc}): contending delta writers must execute"
+        );
+    }
+}

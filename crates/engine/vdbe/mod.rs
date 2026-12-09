@@ -2980,6 +2980,9 @@ pub(crate) fn writes_unsealed_single_key(insns: &[(Insn, usize)]) -> bool {
     let mut has_insert = false;
     let mut has_delete = false;
     let body = insns.get(1..init_pc).unwrap_or(&[]);
+    if !matches!(body.last(), Some((Insn::Halt { .. }, _))) {
+        return false;
+    }
     for (offset, (insn, _)) in body.iter().enumerate() {
         let pc = offset.saturating_add(1);
         let forward = |off: BranchOffset| -> bool {
@@ -6232,6 +6235,83 @@ mod tests {
     use super::*;
     use crate::ConnectOpts;
     use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn w4_b1b_writes_unsealed_single_key_requires_halting_body_end() {
+        let mk_program = |body_last: Insn| -> Vec<(Insn, usize)> {
+            vec![
+                (
+                    Insn::Init {
+                        target_pc: BranchOffset::Offset(6),
+                    },
+                    0,
+                ),
+                (
+                    Insn::OpenWrite {
+                        cursor_id: 0,
+                        root_page: insn::RegisterOrLiteral::Literal(2),
+                        db: 0,
+                    },
+                    0,
+                ),
+                (
+                    Insn::SeekRowid {
+                        cursor_id: 0,
+                        src_reg: 1,
+                        target_pc: BranchOffset::Offset(5),
+                    },
+                    0,
+                ),
+                (
+                    Insn::Delete {
+                        cursor_id: 0,
+                        table_name: "t".into(),
+                        is_part_of_update: false,
+                    },
+                    0,
+                ),
+                (Insn::Close { cursor_id: 0 }, 0),
+                (body_last, 0),
+                (
+                    Insn::Transaction {
+                        db: 0,
+                        tx_mode: crate::TransactionMode::Write,
+                        schema_cookie: 1,
+                    },
+                    0,
+                ),
+                (
+                    Insn::Goto {
+                        target_pc: BranchOffset::Offset(1),
+                    },
+                    0,
+                ),
+            ]
+        };
+
+        let halting = mk_program(Insn::Halt {
+            err_code: 0,
+            description: String::new(),
+            on_error: None,
+            description_reg: None,
+        });
+        assert!(
+            writes_unsealed_single_key(&halting),
+            "forward-only single-key RMW ending in Halt before init_pc must qualify"
+        );
+
+        let fallthrough_noop = mk_program(Insn::Noop);
+        assert!(
+            !writes_unsealed_single_key(&fallthrough_noop),
+            "synthetic body ending in Noop must be rejected so it cannot fall through into init_pc -> Goto(1)"
+        );
+
+        let fallthrough_close = mk_program(Insn::Close { cursor_id: 0 });
+        assert!(
+            !writes_unsealed_single_key(&fallthrough_close),
+            "synthetic body ending in Close must be rejected so it cannot fall through into init_pc -> Goto(1)"
+        );
+    }
 
     #[test]
     fn change_count_increment_matches_atomic_wraparound() {

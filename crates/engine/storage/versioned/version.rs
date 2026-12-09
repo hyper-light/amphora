@@ -12981,14 +12981,67 @@ type EscrowColumns = SmallVec<[EscrowCol; 1]>;
 /// A row's quiesced historical escrow columns kept for open pre-quiesce snapshots.
 type QuiescedColumns = SmallVec<[QuiescedEscrowCol; 1]>;
 
+const ACTIVE_ENTRY_ACTIVE: u8 = 0;
+const ACTIVE_ENTRY_QUIESCING: u8 = 1;
+const ACTIVE_ENTRY_RETIRED: u8 = 2;
+
+/// Explicit lifecycle state of one [`ActiveEscrowEntry`] shared between `EscrowState::keys` and
+/// `EscrowState::active_lookup` (`Active` -> `Quiescing` <-> `Active` -> terminal `Retired`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveEntryState {
+    Active,
+    Quiescing,
+    Retired,
+}
+
 /// Active escrow state for one row `(tree, key)`, shared between `EscrowState::keys` and
 /// `EscrowState::active_lookup` so key payloads and column lists are never duplicated on heap and
-/// `quiescing` toggles atomically in place without rebuilding the lookup map.
+/// quiesce / retirement transitions occur atomically in place without allocating.
 struct ActiveEscrowEntry {
     columns: EscrowColumns,
-    /// Set under `keys.write()` while `quiesce_escrow_*` materializes this row under `gate.write()`:
-    /// concurrent `try_escrow_add` sees `true` and returns retryable `WriteWriteConflict`.
-    quiescing: AtomicBool,
+    /// Atomic lifecycle state (`Active` / `Quiescing` / terminal `Retired`). Even if
+    /// `publish_active_lookup_shrinking` cannot allocate a smaller snapshot under OS OOM or a
+    /// tight budget, marking an entry `Retired` guarantees every lock-free lookup immediately
+    /// treats it as unregistered with zero stale `WriteWriteConflict` or `InvalidArgument`.
+    state: AtomicU8,
+}
+
+impl ActiveEscrowEntry {
+    fn new(columns: EscrowColumns) -> Self {
+        Self {
+            columns,
+            state: AtomicU8::new(ACTIVE_ENTRY_ACTIVE),
+        }
+    }
+
+    #[inline]
+    fn state(&self) -> ActiveEntryState {
+        match self.state.load(Ordering::Acquire) {
+            ACTIVE_ENTRY_ACTIVE => ActiveEntryState::Active,
+            ACTIVE_ENTRY_QUIESCING => ActiveEntryState::Quiescing,
+            _ => ActiveEntryState::Retired,
+        }
+    }
+
+    #[inline]
+    fn is_retired(&self) -> bool {
+        self.state() == ActiveEntryState::Retired
+    }
+
+    #[inline]
+    fn set_quiescing(&self) {
+        self.state.store(ACTIVE_ENTRY_QUIESCING, Ordering::Release);
+    }
+
+    #[inline]
+    fn clear_quiescing(&self) {
+        self.state.store(ACTIVE_ENTRY_ACTIVE, Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_retired(&self) {
+        self.state.store(ACTIVE_ENTRY_RETIRED, Ordering::Release);
+    }
 }
 
 /// A tree's registered escrow rows, quiesced historical rows kept for open pre-quiesce snapshots,
@@ -14655,6 +14708,7 @@ impl Versioned {
                 return Ok(());
             };
             for active in escrowed.rows.values() {
+                active.mark_retired();
                 for col in &active.columns {
                     state.table.slot(col.slot_id)?.retire();
                     retired_slots.push(col.slot_id);
@@ -18906,7 +18960,7 @@ impl Versioned {
             .load()
             .trees
             .get(&tree)
-            .is_some_and(|rows| !rows.is_empty())
+            .is_some_and(|rows| rows.values().any(|entry| !entry.is_retired()))
     }
 
     /// Whether row `(tree, key)` currently has any active (unquiesced) escrow columns.
@@ -18924,7 +18978,8 @@ impl Versioned {
             .load()
             .trees
             .get(&tree)
-            .is_some_and(|rows| rows.contains_key(key))
+            .and_then(|rows| rows.get(key))
+            .is_some_and(|entry| !entry.is_retired())
     }
 
     /// Marks `tree` for deferred quiescing once its active escrow holder finishes. Stored directly
@@ -18995,6 +19050,7 @@ impl Versioned {
             .trees
             .get(&tree)
             .and_then(|rows| rows.get(key))
+            .filter(|entry| !entry.is_retired())
             .and_then(|entry| column_entry(&entry.columns, col_idx))
             .map(|c| c.reg_at)
     }
@@ -19125,7 +19181,7 @@ impl Versioned {
             .map(|(k, v)| (Arc::clone(k), Arc::clone(v)));
         if existing_entry
             .as_ref()
-            .is_some_and(|(_, active)| active.quiescing.load(Ordering::Acquire))
+            .is_some_and(|(_, active)| active.state() != ActiveEntryState::Active)
         {
             return Err(LimboError::WriteWriteConflict);
         }
@@ -19232,10 +19288,7 @@ impl Versioned {
             slot_id,
             reg_at: seeded_at,
         });
-        let new_entry = Arc::new(ActiveEscrowEntry {
-            columns: next_cols,
-            quiescing: AtomicBool::new(false),
-        });
+        let new_entry = Arc::new(ActiveEscrowEntry::new(next_cols));
         rows.insert(Arc::clone(&key_arc), Arc::clone(&new_entry));
         active_guard.armed = false;
         if let Some(lookup_rows) = new_lookup_trees.get_mut(&tree) {
@@ -19332,7 +19385,7 @@ impl Versioned {
             }
             for key in keys {
                 if let Some(active) = escrowed.rows.get(key.as_slice()) {
-                    if active.quiescing.load(Ordering::Acquire) {
+                    if active.state() != ActiveEntryState::Active {
                         return Err(LimboError::WriteWriteConflict);
                     }
                     for col in &active.columns {
@@ -19371,13 +19424,13 @@ impl Versioned {
                     let by_tree = self.state.keys.read();
                     if let Some(active) = by_tree.get(&self.tree).and_then(|t| t.rows.get(self.key))
                     {
-                        active.quiescing.store(false, Ordering::Release);
+                        active.clear_quiescing();
                     }
                 }
             }
         }
 
-        // Phase 1: under `keys.write()`, flip `active.quiescing` to `true` atomically in place
+        // Phase 1: under `keys.write()`, transition `active` to `Quiescing` atomically in place
         // (shared with `active_lookup`, zero allocation), then drain every in-flight
         // `try_escrow_add` caller via `quiesce_gate.write()` before checking `holds_reservations()`
         // — zero reservation/quiesce race and zero shared `RwLock::read()` bouncing on hot
@@ -19393,10 +19446,10 @@ impl Versioned {
             let Some(active) = escrowed.rows.get(key) else {
                 return Ok(false);
             };
-            if active.quiescing.load(Ordering::Acquire) {
+            if active.state() != ActiveEntryState::Active {
                 return Err(LimboError::WriteWriteConflict);
             }
-            active.quiescing.store(true, Ordering::Release);
+            active.set_quiescing();
         }
         let mut guard = QuiesceReset {
             state,
@@ -19561,6 +19614,7 @@ impl Versioned {
             guard.armed = false;
             if let Some(escrowed) = by_tree.get_mut(&tree) {
                 if let Some(removed) = escrowed.rows.remove(key) {
+                    removed.mark_retired();
                     for col in &removed.columns {
                         if let Ok(slot) = state.table.slot(col.slot_id) {
                             slot.retire();
@@ -19831,7 +19885,8 @@ impl Versioned {
             .load()
             .trees
             .get(&tree)
-            .is_some_and(|rows| rows.contains_key(key))
+            .and_then(|rows| rows.get(key))
+            .is_some_and(|entry| !entry.is_retired())
         {
             return Err(LimboError::InvalidArgument(format!(
                 "versioned storage: a row of tree {tree} with escrow columns takes no general write"
@@ -19854,6 +19909,7 @@ impl Versioned {
             .trees
             .get(&tree)
             .and_then(|rows| rows.get(key))
+            .filter(|entry| !entry.is_retired())
             .and_then(|entry| column_slot(&entry.columns, col_idx))
     }
 
@@ -19885,17 +19941,19 @@ impl Versioned {
         };
         let budget = self.clock.budget.credit_budget();
         // Hold core-local `quiesce_gate.read()` + lock-free `active_lookup.load()` across
-        // `slot.reserve_held` so a concurrent `quiesce_one_escrow_key` (which flips
-        // `quiescing = true` then drains `quiesce_gate.write()`) either sees `holds_reservations()
-        // == true` or forces this call to observe `quiescing == true` — zero shared lock bouncing!
+        // `slot.reserve_held` so a concurrent `quiesce_one_escrow_key` (which transitions state to
+        // `Quiescing` then drains `quiesce_gate.write()`) either sees `holds_reservations() ==
+        // true` or forces this call to observe `Quiescing`/`Retired` — zero shared lock bouncing!
         let (slot_id, slot, held, shard, prev_cap) = {
             let _quiesce_guard = state.quiesce_gate.read();
             let lookup = state.active_lookup.load();
             let Some(entry) = lookup.trees.get(&tree).and_then(|rows| rows.get(key)) else {
                 return Ok(EscrowAddOutcome::NotRegistered);
             };
-            if entry.quiescing.load(Ordering::Acquire) {
-                return Err(LimboError::WriteWriteConflict);
+            match entry.state() {
+                ActiveEntryState::Active => {}
+                ActiveEntryState::Quiescing => return Err(LimboError::WriteWriteConflict),
+                ActiveEntryState::Retired => return Ok(EscrowAddOutcome::NotRegistered),
             }
             let Some(slot_id) = column_slot(&entry.columns, col_idx) else {
                 return Ok(EscrowAddOutcome::NotRegistered);
@@ -27108,5 +27166,70 @@ mod kept_write_sets {
         );
         v.abort(contender, &mut d).unwrap();
         assert!(!v.clock.has_open_writers());
+    }
+
+    /// REV-W4-B1B-R2 P3 (`AC-MB.1.2`): when an active escrow row or tree is retired, marking its
+    /// shared `ActiveEscrowEntry` `Retired` guarantees every lock-free `active_lookup` reader
+    /// immediately ignores it — even if `publish_active_lookup_shrinking` could not allocate a
+    /// smaller snapshot under OS OOM or tight budget — while other active entries stay visible.
+    #[test]
+    fn w4_b1b_retired_active_lookup_entry_is_invisible_without_snapshot_rebuild() {
+        let v = Versioned::new(64, 2, |_| Box::new(|a: &[u8], b: &[u8]| a.cmp(b))).unwrap();
+        v.enable_escrow(4).unwrap();
+        let slot0 = v
+            .register_escrow_column(0, b"k0", 0, IntDomain::Int8, Some(100))
+            .unwrap()
+            .unwrap();
+        let slot1 = v
+            .register_escrow_column(1, b"k1", 0, IntDomain::Int8, Some(200))
+            .unwrap()
+            .unwrap();
+        let state = v.escrow.get().unwrap();
+        // Capture the pre-retirement `active_lookup` snapshot containing both tree 0 and tree 1.
+        let stale_snapshot = state.active_lookup.load_full();
+        assert!(v.tree_has_active_escrow(0));
+        assert!(v.row_has_active_escrow(0, b"k0"));
+        assert_eq!(v.escrow_column_for(0, b"k0", 0), Some(slot0));
+        assert!(v.escrow_registered_at(0, b"k0", 0).is_some());
+        assert!(v.refuse_escrowed_write(0, b"k0").is_err());
+
+        // Retire tree 0 (marks tree 0's shared `ActiveEscrowEntry` as `Retired`), then restore
+        // `stale_snapshot` into `active_lookup` to simulate `publish_active_lookup_shrinking`
+        // failing to allocate a shrunk map under OOM / tight budget.
+        v.retire_escrow_tree(0, 1).unwrap();
+        state.active_lookup.store(stale_snapshot);
+
+        // Every lock-free reader must ignore the `Retired` entry on tree 0...
+        assert!(!v.tree_has_active_escrow(0));
+        assert!(!v.row_has_active_escrow(0, b"k0"));
+        assert_eq!(v.escrow_registered_at(0, b"k0", 0), None);
+        assert_eq!(v.escrow_column_for(0, b"k0", 0), None);
+        assert!(v.refuse_escrowed_write(0, b"k0").is_ok());
+
+        let mut txn = v.clock.begin().unwrap();
+        let delta = EscrowDelta {
+            delta: 5,
+            min_bound: None,
+            max_bound: None,
+            where_min: None,
+            where_max: None,
+        };
+        assert_eq!(
+            v.try_escrow_add(&mut txn, 0, b"k0", 0, delta).unwrap(),
+            EscrowAddOutcome::NotRegistered
+        );
+
+        // ...while tree 1's live `Active` entry in the same snapshot remains visible & usable.
+        assert!(v.tree_has_active_escrow(1));
+        assert!(v.row_has_active_escrow(1, b"k1"));
+        assert_eq!(v.escrow_column_for(1, b"k1", 0), Some(slot1));
+        assert!(v.escrow_registered_at(1, b"k1", 0).is_some());
+        assert!(v.refuse_escrowed_write(1, b"k1").is_err());
+        assert_eq!(
+            v.try_escrow_add(&mut txn, 1, b"k1", 0, delta).unwrap(),
+            EscrowAddOutcome::Applied
+        );
+        let mut d = Descender::new();
+        v.abort(txn, &mut d).unwrap();
     }
 }

@@ -9020,6 +9020,75 @@ impl Switch {
         }
     }
 
+    /// Re-resolves `plan.route` + `key` on a fresh autocommit or renewed `READ COMMITTED`
+    /// transaction after `DeltaStepResult::Contended` promoted an escrow slot, so a
+    /// `UniqueIntIndex` delta update never mutates a stale `rowid` whose indexed key moved
+    /// concurrently (`AC-NS.2.1`).
+    fn retry_promoted_escrow_on_txn_on(
+        db: &VDatabase,
+        d: &mut Descender,
+        txn: &mut Txn,
+        plan: &CommutativeDeltaPlan,
+        key: i64,
+        delta: EscrowDelta,
+    ) -> Result<EscrowApplyOutcome> {
+        let mut renewed_for_reg = false;
+        loop {
+            match Self::resolve_direct_write_target_on(db, d, txn, plan.route, key)? {
+                ResolvedWriteTarget::NeedsRenewal => {
+                    db.v.clock.renew(txn)?;
+                }
+                ResolvedWriteTarget::Fallback => return Ok(EscrowApplyOutcome::NotRegistered),
+                ResolvedWriteTarget::Missing => return Ok(EscrowApplyOutcome::Applied(0)),
+                ResolvedWriteTarget::Found {
+                    table_tree,
+                    rowid,
+                    index_tree,
+                } => {
+                    let rowid8 = rowid_key(rowid);
+                    let Some(reg_at) =
+                        db.v.escrow_registered_at(table_tree, &rowid8, plan.target_col_idx)
+                    else {
+                        return Ok(EscrowApplyOutcome::NotRegistered);
+                    };
+                    if txn.start < reg_at {
+                        if renewed_for_reg {
+                            return Err(LimboError::WriteWriteConflict);
+                        }
+                        renewed_for_reg = true;
+                        db.v.clock.renew(txn)?;
+                        continue;
+                    }
+                    match Self::apply_escrow_add_on_txn_on(
+                        db,
+                        txn,
+                        plan,
+                        table_tree,
+                        rowid,
+                        delta,
+                        index_tree.is_none(),
+                    )? {
+                        EscrowApplyOutcome::NeedsRenewal => {
+                            db.v.clock.renew(txn)?;
+                        }
+                        EscrowApplyOutcome::Applied(changes) => {
+                            if let Some(idx_tree) = index_tree {
+                                if txn.tracks_reads() {
+                                    let key8 = rowid_key(key);
+                                    db.v.keep_point(txn, idx_tree, &key8)?;
+                                }
+                            }
+                            return Ok(EscrowApplyOutcome::Applied(changes));
+                        }
+                        EscrowApplyOutcome::NotRegistered => {
+                            return Ok(EscrowApplyOutcome::NotRegistered);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn execute_direct_escrow_step_on(
         db: &VDatabase,
         txn: &mut Txn,
@@ -9485,6 +9554,7 @@ impl Switch {
                 let promoted = reg_outcome == EscrowRegOutcome::Registered;
                 if promoted && (!in_txn || prep.is_read_committed) {
                     if !in_txn {
+                        let old_gen_id = gen.gen_id;
                         self.rollback_opened_after_error_on(
                             &gen,
                             true,
@@ -9492,6 +9562,18 @@ impl Switch {
                         );
                         drop(gen);
                         let retry_gen = self.current_gen_fresh();
+                        if retry_gen.gen_id != old_gen_id {
+                            if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route
+                            {
+                                let Ok(index_tree) = tree_of(index_root) else {
+                                    return Ok(DirectWriteOutcome::Fallback);
+                                };
+                                if !Self::ensure_unique_int_index_order_on(&retry_gen, index_tree)?
+                                {
+                                    return Ok(DirectWriteOutcome::Fallback);
+                                }
+                            }
+                        }
                         let Some(fresh) = self.begin_direct_write_txn_on(
                             &retry_gen,
                             plan.schema_cookie,
@@ -9503,15 +9585,17 @@ impl Switch {
                         let res = {
                             let mut guard = fresh.shared.lock();
                             match guard.as_mut() {
-                                Some(txn) => Self::apply_escrow_add_on_txn_on(
-                                    &retry_gen.db,
-                                    txn,
-                                    plan,
-                                    table_tree,
-                                    rowid,
-                                    delta,
-                                    true,
-                                ),
+                                Some(txn) => {
+                                    let mut d = self.d.lock();
+                                    Self::retry_promoted_escrow_on_txn_on(
+                                        &retry_gen.db,
+                                        &mut d,
+                                        txn,
+                                        plan,
+                                        key,
+                                        delta,
+                                    )
+                                }
                                 None => Err(err),
                             }
                         };
@@ -9542,18 +9626,20 @@ impl Switch {
                         }
                     }
                     // Explicit READ COMMITTED: roll back statement savepoint, renew snapshot,
-                    // and execute `escrow_add` cleanly without aborting the transaction.
+                    // re-resolve the route on the renewed snapshot, and execute `escrow_add`
+                    // cleanly without aborting the transaction.
                     let retry_res = {
                         let mut guard = prep.shared.lock();
                         match guard.as_mut() {
                             Some(txn) => {
-                                if let Some(sp) = prep.sp {
-                                    let mut d = self.d.lock();
-                                    let _ = db.rollback_to(&mut d, txn, sp);
-                                }
-                                db.v.clock.renew(txn).and_then(|()| {
-                                    Self::apply_escrow_add_on_txn_on(
-                                        db, txn, plan, table_tree, rowid, delta, true,
+                                let mut d = self.d.lock();
+                                let rb = match prep.sp {
+                                    Some(sp) => db.rollback_to(&mut d, txn, sp),
+                                    None => Ok(()),
+                                };
+                                rb.and_then(|()| db.v.clock.renew(txn)).and_then(|()| {
+                                    Self::retry_promoted_escrow_on_txn_on(
+                                        db, &mut d, txn, plan, key, delta,
                                     )
                                 })
                             }

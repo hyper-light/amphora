@@ -2601,59 +2601,17 @@ struct Node {
 #[derive(Debug)]
 struct Graph {
     nodes: HashMap<TxnId, Node>,
-    /// FIFO order of settled `Phase::Durable` nodes still in `nodes`, bounded by `capacity`.
-    /// Evicted oldest-first only if `register` hits `capacity` before the owner calls
-    /// `mark_durable`, guaranteeing zero slot leaks while keeping `nodes.len() <= capacity`.
-    durable_fifo: VecDeque<TxnId>,
     capacity: usize,
     durable_watermark: u64,
 }
 
 impl Graph {
-    /// Removes `txn` from `durable_fifo` when a `Phase::Durable` node is explicitly forgotten.
-    fn remove_durable_fifo(&mut self, txn: TxnId) {
-        if self.durable_fifo.front() == Some(&txn) {
-            self.durable_fifo.pop_front();
-        } else {
-            self.durable_fifo.retain(|id| *id != txn);
-        }
-    }
-
-    /// Reclaims the oldest unwatched `Phase::Durable` tombstone so `register` never leaks capacity
-    /// for transactions settled purely by a watermark wave.
-    fn evict_one_durable(&mut self) -> bool {
-        let len = self.durable_fifo.len();
-        for _ in 0..len {
-            let Some(id) = self.durable_fifo.pop_front() else {
-                return false;
-            };
-            let evictable = matches!(
-                self.nodes.get(&id),
-                Some(node) if node.phase == Phase::Durable && node.waiters == 0
-            );
-            if evictable {
-                self.nodes.remove(&id);
-                return true;
-            }
-            if matches!(
-                self.nodes.get(&id),
-                Some(node) if node.phase == Phase::Durable
-            ) {
-                self.durable_fifo.push_back(id);
-            }
-        }
-        false
-    }
-
     /// Stops tracking `txn`, detaching it from both ends of each of its edges.
     fn forget(&mut self, txn: TxnId) -> Result<Node, LimboError> {
         let node = self
             .nodes
             .remove(&txn)
             .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
-        if node.phase == Phase::Durable {
-            self.remove_durable_fifo(txn);
-        }
         for predecessor in &node.predecessors {
             if let Some(held) = self.nodes.get_mut(predecessor) {
                 held.dependents.retain(|dependent| *dependent != txn);
@@ -2693,7 +2651,9 @@ impl Graph {
             .ok_or_else(|| LimboError::NoSuchTransactionID(txn.to_string()))?;
         match node.phase {
             Phase::Running => Ok(node),
-            Phase::Durable => Err(LimboError::NoSuchTransactionID(txn.to_string())),
+            Phase::Durable => Err(LimboError::TxError(format!(
+                "transaction {txn} is already durable"
+            ))),
             Phase::Doomed { .. } => Err(LimboError::CommitDependencyAborted),
         }
     }
@@ -2776,7 +2736,6 @@ impl Graph {
             if let Some(node) = self.nodes.get_mut(&id) {
                 node.phase = Phase::Durable;
             }
-            self.durable_fifo.push_back(id);
             let dependents = self.detach_dependents(id);
             settled = settled.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
             for dep in dependents {
@@ -2811,7 +2770,6 @@ impl BambooCoordinator {
         Self {
             graph: parking_lot::Mutex::new(Graph {
                 nodes: HashMap::new(),
-                durable_fifo: VecDeque::new(),
                 capacity,
                 durable_watermark: 0,
             }),
@@ -2826,9 +2784,6 @@ impl BambooCoordinator {
             return Err(LimboError::InvalidArgument(format!(
                 "transaction {txn} is already registered"
             )));
-        }
-        if graph.nodes.len() >= graph.capacity {
-            let _ = graph.evict_one_durable();
         }
         if graph.nodes.len() >= graph.capacity {
             return Err(budget_full::<Node>(
