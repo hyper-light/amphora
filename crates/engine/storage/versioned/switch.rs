@@ -2545,7 +2545,7 @@ struct SwitchState {
     /// Existing committed index trees whose `Op::Ordered` was staged in this transaction and
     /// should be committed with their [`KeyOrder`] once the commit succeeds (or reverted on
     /// rollback / savepoint unwind).
-    staged_recorded_orders: SmallVec<[(Arc<OrderSlot>, KeyOrder); 2]>,
+    staged_recorded_orders: Vec<(Arc<OrderSlot>, KeyOrder)>,
     named: Vec<(String, Savepoint, Mark)>,
     failed: Option<LimboError>,
     level: Option<Level>,
@@ -3063,6 +3063,16 @@ impl Switch {
         self.storage.schema_cookie_matches(expected)
     }
 
+    /// [`Self::schema_cookie_matches_pinned`] against an already-borrowed `gen.gen_id` (avoids
+    /// re-loading `self.db_gen` while the caller holds `self.gen.read()`).
+    #[inline]
+    fn schema_cookie_matches_on_gen(&self, gen_id: u64, expected: u32) -> bool {
+        if self.schema_gen_synced.load(Ordering::Acquire) != gen_id {
+            return false;
+        }
+        self.storage.schema_cookie_matches(expected)
+    }
+
     /// True iff [`Storage::install_snapshot`] published a newer generation than the one this
     /// connection last loaded `sqlite_schema` from (even when `schema_cookie` is unchanged).
     #[inline]
@@ -3321,6 +3331,26 @@ impl Switch {
     /// `Arc::clone` refcount bouncing.
     #[inline]
     fn current_gen(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        self.gen.read()
+    }
+
+    /// Borrows this switch's cached [`Generation`] after checking whether [`Storage::storage_gen`]
+    /// has advanced in one `Acquire` load against `gen.gen_id`, avoiding the redundant `db_gen`
+    /// check of [`Self::refresh_if_needed`] followed by [`Self::current_gen`].
+    #[inline]
+    fn current_gen_fresh(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        let gen = self.gen.read();
+        if self.storage.storage_gen.load(Ordering::Acquire) == gen.gen_id {
+            return gen;
+        }
+        drop(gen);
+        self.refresh_and_current_gen_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_and_current_gen_slow(&self) -> crate::sync::RwLockReadGuard<'_, Arc<Generation>> {
+        self.refresh_slow();
         self.gen.read()
     }
 
@@ -4152,8 +4182,7 @@ impl Switch {
     /// statements read the same snapshot; in autocommit none (the statement reads at a snapshot
     /// of its own).
     pub(crate) fn reading(&self, autocommit: bool) -> Result<Reading> {
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let state = self.state.lock();
         self.reading_locked(&gen, state, autocommit)
     }
@@ -4933,9 +4962,8 @@ impl Switch {
         intent: CursorIntent,
         opening: Opening,
     ) -> Result<bool> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let catalog_epoch = gen.db.v.catalog_epoch();
         if !cursor.can_reuse_for(&gen.db, gen.gen_id, tree, catalog_epoch) {
             return Ok(false);
@@ -5408,8 +5436,7 @@ impl Switch {
         cache: &mut FastRowidCache,
         mut decode: impl FnMut(i64, &[u8], &[(u16, i64)]) -> Result<()>,
     ) -> Result<(FastRowidOutcome, bool)> {
-        self.refresh_if_needed();
-        let pinned_gen = self.current_gen();
+        let pinned_gen = self.current_gen_fresh();
         cache.invalidate_if_gen_changed(pinned_gen.gen_id);
         let Some(prep) = self.prepare_txn_fast_read_on(&pinned_gen, schema_cookie)? else {
             return Ok((FastRowidOutcome::Fallback, false));
@@ -6884,10 +6911,9 @@ impl Switch {
         intent: CursorIntent,
         opening: Opening,
     ) -> Result<VersionedCursor> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let for_write = intent.opens_write_txn();
         let (order, access) = {
             if intent.mutates_tree() && !speculative {
@@ -7329,10 +7355,9 @@ impl Switch {
 
     /// Removes every row of the tree at `root_page` in the connection's transaction: how many.
     pub fn clear(&self, root_page: i64, pager: Arc<Pager>) -> Result<u64> {
-        self.refresh_if_needed();
         let tree = tree_of(root_page)?;
         let speculative = self.is_speculative();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         if !speculative {
             self.prepare_general_write_tree_on(&gen.db, tree)?;
         }
@@ -7561,6 +7586,7 @@ impl Switch {
         self.end_locked(&gen, state, rollback, async_durable)
     }
 
+    #[inline]
     fn end_with_gen(
         &self,
         gen: &Generation,
@@ -7568,7 +7594,7 @@ impl Switch {
         async_durable: bool,
     ) -> Result<Option<DurableFence>> {
         let state = self.state.lock();
-        if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+        if self.db_gen.load(Ordering::Relaxed) != gen.gen_id {
             return self.end_with_reloaded_gen(state, rollback, async_durable);
         }
         self.end_locked(gen, state, rollback, async_durable)
@@ -7586,7 +7612,228 @@ impl Switch {
         self.end_locked(&gen, state, rollback, async_durable)
     }
 
+    #[inline]
+    fn finish_committed_tail(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        pending_durable_ts: Option<Ts>,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        if db.v.has_pending_escrow_quiesces() {
+            self.drain_pending_escrow_quiesces_cold(db);
+        }
+        if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
+            self.drain_pending_escrow_promotions_on(db);
+        }
+        if let Some(ts) = pending_durable_ts {
+            return self.wait_or_return_durable_fence(db, gen_id, ts, async_durable);
+        }
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_escrow_quiesces_cold(&self, db: &VDatabase) {
+        if let Err(error) = self.drain_pending_escrow_quiesces_on(db) {
+            tracing::warn!(
+                target: "amphora.versioned",
+                event = "escrow_quiesce_drain_failed",
+                %error,
+                "deferred escrow tree quiesce failed"
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_in_place_error_cold(
+        &self,
+        db: &VDatabase,
+        err: LimboError,
+    ) -> Result<Option<DurableFence>> {
+        self.refused_on(db);
+        if db.v.has_pending_escrow_quiesces() {
+            self.drain_pending_escrow_quiesces_cold(db);
+        }
+        Err(err)
+    }
+
+    #[inline]
+    fn wait_or_return_durable_fence(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        ts: Ts,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        if db.durable_published() >= ts {
+            if self.db_gen.load(Ordering::Acquire) == gen_id {
+                self.clear_owed_through(ts);
+                if !async_durable {
+                    db.owe_after_durable(&mut self.d.lock());
+                }
+            }
+            return Ok(None);
+        }
+        if async_durable {
+            return Ok(Some(DurableFence::new(gen_id, ts)));
+        }
+        self.wait_durable_fence_cold(db, gen_id, ts)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_durable_fence_cold(
+        &self,
+        db: &VDatabase,
+        gen_id: u64,
+        ts: Ts,
+    ) -> Result<Option<DurableFence>> {
+        let fence = DurableFence::new(gen_id, ts);
+        self.storage.wait_durable_fence(fence)?;
+        if self.db_gen.load(Ordering::Acquire) == gen_id {
+            self.clear_owed_through(ts);
+            db.owe_after_durable(&mut self.d.lock());
+        }
+        Ok(None)
+    }
+
     fn end_locked(
+        &self,
+        gen: &Generation,
+        mut state: SwitchStateGuard<'_>,
+        rollback: bool,
+        async_durable: bool,
+    ) -> Result<Option<DurableFence>> {
+        let clean_meta = state.made.is_empty()
+            && state.dropped.is_empty()
+            && state.undone.is_empty()
+            && state.provisional_orders.is_empty()
+            && state.staged_recorded_orders.is_empty()
+            && state.statements.is_empty()
+            && state.named.is_empty()
+            && state.general_write_trees.is_empty();
+        if clean_meta {
+            if !rollback {
+                if let ActiveTx::Txn(s) = &mut state.tx {
+                    if let Some(slot_opt) = Arc::get_mut(s).map(Mutex::get_mut) {
+                        if let Some(txn) = slot_opt.as_mut() {
+                            if txn.wrote() && txn.can_recycle_in_place() {
+                                let db = &gen.db;
+                                let gen_id = gen.gen_id;
+                                let mode = self.sync_mode();
+                                let escrow_deltas = txn.escrow_reservation_count();
+                                let durability = match mode {
+                                    SyncMode::Full => {
+                                        super::durable::CommitDurability::GroupFlusher
+                                    }
+                                    SyncMode::Deferred => {
+                                        super::durable::CommitDurability::Deferred
+                                    }
+                                    SyncMode::Off => super::durable::CommitDurability::Unflushed,
+                                };
+                                let res = {
+                                    let mut d = self.d.lock();
+                                    db.commit_opt_with_routed_in_place(
+                                        txn,
+                                        &mut d,
+                                        durability,
+                                        None::<fn() -> Result<()>>,
+                                    )
+                                };
+                                match res {
+                                    Ok((ts, _)) => {
+                                        if escrow_deltas > 0 {
+                                            self.storage.escrow_hits.fetch_add(
+                                                u64::try_from(escrow_deltas).unwrap_or(u64::MAX),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        self.committed(ts);
+                                        self.owes.fetch_max(ts, Ordering::Release);
+                                        let pending_durable_ts =
+                                            (mode == SyncMode::Full).then_some(ts);
+                                        let dropped_txn = if let ActiveTx::Txn(owned) =
+                                            std::mem::replace(&mut state.tx, ActiveTx::None)
+                                        {
+                                            if state.spare_txn.is_none() {
+                                                state.spare_txn = Some(SpareTxn::Warm(owned));
+                                                None
+                                            } else {
+                                                Some(owned)
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        drop(state);
+                                        drop(dropped_txn);
+                                        return self.finish_committed_tail(
+                                            db,
+                                            gen_id,
+                                            pending_durable_ts,
+                                            async_durable,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        *slot_opt = None;
+                                        let dropped_txn = if let ActiveTx::Txn(owned) =
+                                            std::mem::replace(&mut state.tx, ActiveTx::None)
+                                        {
+                                            if state.spare_txn.is_none() {
+                                                state.spare_txn = Some(SpareTxn::Empty(owned));
+                                                None
+                                            } else {
+                                                Some(owned)
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        drop(state);
+                                        drop(dropped_txn);
+                                        return self.finish_in_place_error_cold(db, e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let ActiveTx::ReadOnlySnap {
+                pin:
+                    ReadOnlySnapPin::Autocommit {
+                        slot,
+                        ssi_seq_before,
+                    },
+                ..
+            } = state.tx
+            {
+                state.tx = ActiveTx::None;
+                drop(state);
+                let db = &gen.db;
+                db.v.clock.close_snapshot_slot(slot);
+                // A durable snapshot closed by a rollback answers nothing: the refusal that
+                // rolled it back, if any, is recorded where it is returned (`Program::abort`).
+                if !rollback {
+                    if let Some(seq_before) = ssi_seq_before {
+                        if db.v.clock.out_first_seq() != seq_before {
+                            self.refused_on(db);
+                            return Err(LimboError::SerializationFailure);
+                        }
+                    }
+                    if self.sync_mode() == SyncMode::Full && self.owes.load(Ordering::Acquire) != 0
+                    {
+                        self.clear_owed_through(db.durable());
+                    }
+                }
+                return Ok(None);
+            }
+        }
+        self.end_locked_slow(gen, state, rollback, async_durable)
+    }
+
+    #[inline(never)]
+    fn end_locked_slow(
         &self,
         gen: &Generation,
         state: SwitchStateGuard<'_>,
@@ -7672,8 +7919,6 @@ impl Switch {
                     drop(state);
                     self.storage.unpin_general_write_trees(&pinned_write_trees);
                     db.v.clock.close_snapshot_slot(slot);
-                    // A durable snapshot closed by a rollback answers nothing: the refusal that
-                    // rolled it back, if any, is recorded where it is returned (`Program::abort`).
                     if !rollback {
                         if let Some(seq_before) = ssi_seq_before {
                             if db.v.clock.out_first_seq() != seq_before {
@@ -7687,114 +7932,15 @@ impl Switch {
                     }
                     return Ok(None);
                 }
-                if !rollback && matches!(state.tx, ActiveTx::Txn(_)) {
-                    let prev_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    if let ActiveTx::Txn(mut s) = prev_tx {
-                        let ran_in_place =
-                            if let Some(slot_opt) = Arc::get_mut(&mut s).map(Mutex::get_mut) {
-                                if let Some(txn) = slot_opt.as_mut() {
-                                    if txn.wrote() && txn.can_recycle_in_place() {
-                                        let escrow_deltas = txn.escrow_reservation_count();
-                                        let durability = match mode {
-                                            SyncMode::Full => {
-                                                super::durable::CommitDurability::GroupFlusher
-                                            }
-                                            SyncMode::Deferred => {
-                                                super::durable::CommitDurability::Deferred
-                                            }
-                                            SyncMode::Off => {
-                                                super::durable::CommitDurability::Unflushed
-                                            }
-                                        };
-                                        let res = {
-                                            let mut d = self.d.lock();
-                                            db.commit_opt_with_routed_in_place(
-                                                txn,
-                                                &mut d,
-                                                durability,
-                                                None::<fn() -> Result<()>>,
-                                            )
-                                        };
-                                        match res {
-                                            Ok((ts, _)) => {
-                                                if escrow_deltas > 0 {
-                                                    self.storage.escrow_hits.fetch_add(
-                                                        u64::try_from(escrow_deltas)
-                                                            .unwrap_or(u64::MAX),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                }
-                                                self.committed(ts);
-                                                self.owes.fetch_max(ts, Ordering::Release);
-                                                if mode == SyncMode::Full {
-                                                    pending_durable_ts = Some(ts);
-                                                }
-                                                in_place_done = Some(Ok(()));
-                                                true
-                                            }
-                                            Err(e) => {
-                                                *slot_opt = None;
-                                                in_place_done = Some(Err(e));
-                                                true
-                                            }
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                        if ran_in_place {
-                            if state.spare_txn.is_none() {
-                                state.spare_txn =
-                                    Some(if in_place_done.as_ref().is_some_and(Result::is_ok) {
-                                        SpareTxn::Warm(s)
-                                    } else {
-                                        SpareTxn::Empty(s)
-                                    });
-                            }
-                            (
-                                Vec::new(),
-                                Vec::new(),
-                                FxHashMap::default(),
-                                SmallVec::new(),
-                                ActiveTx::None,
-                                pinned_write_trees,
-                            )
-                        } else {
-                            (
-                                Vec::new(),
-                                Vec::new(),
-                                FxHashMap::default(),
-                                SmallVec::new(),
-                                ActiveTx::Txn(s),
-                                pinned_write_trees,
-                            )
-                        }
-                    } else {
-                        (
-                            Vec::new(),
-                            Vec::new(),
-                            FxHashMap::default(),
-                            SmallVec::new(),
-                            prev_tx,
-                            pinned_write_trees,
-                        )
-                    }
-                } else {
-                    let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
-                    (
-                        Vec::new(),
-                        Vec::new(),
-                        FxHashMap::default(),
-                        SmallVec::new(),
-                        active_tx,
-                        pinned_write_trees,
-                    )
-                }
+                let active_tx = std::mem::replace(&mut state.tx, ActiveTx::None);
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    FxHashMap::default(),
+                    Vec::new(),
+                    active_tx,
+                    pinned_write_trees,
+                )
             } else {
                 state.statements.clear();
                 state.named.clear();
@@ -8060,38 +8206,14 @@ impl Switch {
         }
         self.storage.unpin_general_write_trees(&pinned_write_trees);
         if db.v.has_pending_escrow_quiesces() {
-            if let Err(error) = self.drain_pending_escrow_quiesces_on(db) {
-                tracing::warn!(
-                    target: "amphora.versioned",
-                    event = "escrow_quiesce_drain_failed",
-                    %error,
-                    "deferred escrow tree quiesce failed"
-                );
-            }
+            self.drain_pending_escrow_quiesces_cold(db);
         }
         ended?;
         if self.storage.pending_escrow_flag.load(Ordering::Acquire) {
             self.drain_pending_escrow_promotions_on(db);
         }
         if let Some(ts) = pending_durable_ts {
-            if db.durable_published() >= ts {
-                if self.db_gen.load(Ordering::Acquire) == gen_id {
-                    self.clear_owed_through(ts);
-                    if !async_durable {
-                        db.owe_after_durable(&mut self.d.lock());
-                    }
-                }
-                return Ok(None);
-            }
-            if async_durable {
-                return Ok(Some(DurableFence::new(gen_id, ts)));
-            }
-            let fence = DurableFence::new(gen_id, ts);
-            self.storage.wait_durable_fence(fence)?;
-            if self.db_gen.load(Ordering::Acquire) == gen_id {
-                self.clear_owed_through(ts);
-                db.owe_after_durable(&mut self.d.lock());
-            }
+            return self.wait_or_return_durable_fence(db, gen_id, ts, async_durable);
         }
         Ok(None)
     }
@@ -8481,12 +8603,12 @@ impl Switch {
         // stale `header_at` (spurious `SchemaConflict`), while any concurrent catalog change after
         // this point is still caught at commit (`Switch::pager_read_begins`, `AC-NS.2.1`).
         let autocommit_header_at = (!in_txn).then(|| gen.db.v.clock.published());
-        if self.is_speculative() || !self.schema_cookie_matches_pinned(schema_cookie) {
+        if self.is_speculative() || !self.schema_cookie_matches_on_gen(gen.gen_id, schema_cookie) {
             return Ok(None);
         }
         let (shared, opened_txn, is_read_committed) = {
             let mut state = self.state.lock();
-            if self.db_gen.load(Ordering::Acquire) != gen.gen_id {
+            if self.db_gen.load(Ordering::Relaxed) != gen.gen_id {
                 return Ok(None);
             }
             if in_txn {
@@ -8554,7 +8676,7 @@ impl Switch {
                 None
             }
         };
-        if !self.schema_cookie_matches_pinned(schema_cookie) {
+        if !self.schema_cookie_matches_on_gen(gen.gen_id, schema_cookie) {
             self.rollback_opened_for_fallback_on(gen, opened_txn)?;
             return Ok(None);
         }
@@ -8574,8 +8696,7 @@ impl Switch {
         schema_cookie: u32,
         opening: Opening,
     ) -> Result<Option<PreparedDirectWrite>> {
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         self.begin_direct_write_txn_on(&gen, schema_cookie, opening)
     }
 
@@ -8866,8 +8987,7 @@ impl Switch {
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         let in_txn = opts.in_txn;
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -9159,8 +9279,7 @@ impl Switch {
                             "execute_direct_delta_update_promote_autocommit",
                         );
                         drop(gen);
-                        self.refresh_if_needed();
-                        let retry_gen = self.current_gen();
+                        let retry_gen = self.current_gen_fresh();
                         let Some(fresh) = self.begin_direct_write_txn_on(
                             &retry_gen,
                             plan.schema_cookie,
@@ -9282,8 +9401,7 @@ impl Switch {
         get_param: impl Fn(std::num::NonZero<usize>) -> Option<&'a Value>,
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -9572,8 +9690,7 @@ impl Switch {
         opts: DirectWriteOpts<'_>,
     ) -> Result<DirectWriteOutcome> {
         let in_txn = opts.in_txn;
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         let db = &gen.db;
         if let PointLookupRoute::UniqueIntIndex { index_root, .. } = plan.route {
             let Ok(index_tree) = tree_of(index_root) else {
@@ -9782,8 +9899,7 @@ impl Switch {
                 }
             }
         };
-        self.refresh_if_needed();
-        let gen = self.current_gen();
+        let gen = self.current_gen_fresh();
         cache.invalidate_if_gen_changed(gen.gen_id);
         let db = &gen.db;
         let unique_pk = match &plan.unique_int_pk {
