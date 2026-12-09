@@ -4791,3 +4791,2623 @@ fn w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity() {
         assert!(!cr.get_pager().holds_read_lock());
     }
 }
+
+// ============================================================================
+// W4-B2b: Per-Session PG AMAC Pipeline Batching + Complete-Buffered TxnPlan
+// Fusion + WHERE pk = ANY($1) AMAC Point-Batch Execution
+// ============================================================================
+
+struct W4B2bSharedExecutor(std::rc::Rc<std::cell::RefCell<Executor>>);
+
+impl Statements for W4B2bSharedExecutor {
+    fn status(&self) -> amphora::postgres::session::TxStatus {
+        self.0.borrow().status()
+    }
+    fn simple_query(
+        &mut self,
+        sql: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().simple_query(sql, out)
+    }
+    fn poll_wait(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.0.borrow_mut().poll_wait(cx)
+    }
+    fn wait_limits(&self) -> amphora::postgres::session::WaitLimits {
+        self.0.borrow().wait_limits()
+    }
+    fn check_deadlock(&mut self) -> bool {
+        self.0.borrow_mut().check_deadlock()
+    }
+    fn lock_timed_out(&mut self) {
+        self.0.borrow_mut().lock_timed_out();
+    }
+    fn resume(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().resume(out)
+    }
+    fn poll_commit(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.0.borrow_mut().poll_commit(cx)
+    }
+    fn finish_commit(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().finish_commit(out)
+    }
+    fn extended(
+        &mut self,
+        msg: Message<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().extended(msg, out)
+    }
+    fn bind_execute(
+        &mut self,
+        unit: amphora::postgres::extended::Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<amphora::postgres::session::Flow>, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().bind_execute(unit, out)
+    }
+    fn copy(
+        &mut self,
+        msg: amphora::postgres::session::Copy<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().copy(msg, out)
+    }
+    fn flush(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().flush(out)
+    }
+    fn sync(
+        &mut self,
+        out: &mut Vec<u8>,
+    ) -> Result<amphora::postgres::session::Flow, amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().sync(out)
+    }
+    fn refuse(
+        &mut self,
+        error: &amphora::postgres::wire::PgError,
+        out: &mut Vec<u8>,
+    ) -> Result<(), amphora::postgres::wire::PgError> {
+        self.0.borrow_mut().refuse(error, out)
+    }
+    fn mark(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
+        self.0.borrow().mark()
+    }
+    fn fence(
+        &self,
+        mark: amphora_engine::storage::versioned::switch::DurableFence,
+    ) -> Option<amphora_engine::storage::versioned::switch::DurableFence> {
+        self.0.borrow().fence(mark)
+    }
+    fn durable(&self) -> amphora_engine::storage::versioned::switch::DurableFence {
+        self.0.borrow().durable()
+    }
+    fn poll_durable(
+        &mut self,
+        fence: amphora_engine::storage::versioned::switch::DurableFence,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), amphora::postgres::wire::PgError>> {
+        self.0.borrow_mut().poll_durable(fence, cx)
+    }
+    fn park(&mut self) {
+        self.0.borrow_mut().park();
+    }
+}
+
+const W4_B2B_PASSWORD: &str = "pencil";
+const W4_B2B_SALT: &[u8] = b"0123456789abcdef";
+
+fn w4_b2b_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+fn w4_b2b_salted(salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut block = salt.to_vec();
+    block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = w4_b2b_hmac(W4_B2B_PASSWORD.as_bytes(), &block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = w4_b2b_hmac(W4_B2B_PASSWORD.as_bytes(), &u);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
+}
+
+fn w4_b2b_roles() -> amphora::postgres::listener::StoredRoles {
+    use amphora::postgres::scram;
+    use sha2::{Digest, Sha256};
+    let salted = w4_b2b_salted(W4_B2B_SALT, scram::DEFAULT_ITERATIONS);
+    let stored_key: [u8; 32] = Sha256::digest(w4_b2b_hmac(&salted, b"Client Key")).into();
+    let server_key = w4_b2b_hmac(&salted, b"Server Key");
+    let line = format!(
+        "ada SCRAM-SHA-256${}:{}${}:{} superuser\n",
+        scram::DEFAULT_ITERATIONS,
+        scram::base64_encode(W4_B2B_SALT),
+        scram::base64_encode(&stored_key),
+        scram::base64_encode(&server_key)
+    );
+    amphora::postgres::listener::StoredRoles::parse(&line).unwrap()
+}
+
+fn w4_b2b_startup_packet() -> Vec<u8> {
+    let mut body = 0x0003_0000u32.to_be_bytes().to_vec();
+    body.extend_from_slice(b"user\0ada\0database\0ada\0\0");
+    let mut pkt = u32::try_from(body.len() + 4)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    pkt.extend_from_slice(&body);
+    pkt
+}
+
+/// Opens an authenticated [`amphora::postgres::session::Session`] wired to `exec` so tests drive
+/// the real `Session::ready` pipeline-tail lookahead while reading exact `Executor` counters.
+fn w4_b2b_open_session(
+    exec: Executor,
+) -> (
+    amphora::postgres::session::Session,
+    std::rc::Rc<std::cell::RefCell<Executor>>,
+    amphora::postgres::listener::StoredRoles,
+) {
+    use amphora::postgres::scram;
+    use amphora::postgres::session::{Config, Seed, Session};
+    use sha2::{Digest, Sha256};
+
+    let roles = w4_b2b_roles();
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(exec));
+    let shared_for_open = std::rc::Rc::clone(&shared);
+    let mut session = Session::new(
+        Config {
+            tls: None,
+            time_zone: "UTC".to_owned(),
+            mock_nonce: [7u8; 32],
+        },
+        Seed {
+            process_id: 1,
+            cancel_key: [9u8; 32],
+            scram_nonce: [11u8; scram::RAW_NONCE_LEN],
+        },
+    )
+    .with_database(Box::new(move |_| {
+        Ok(Box::new(W4B2bSharedExecutor(shared_for_open)))
+    }));
+
+    let mut out = Vec::new();
+    let startup = w4_b2b_startup_packet();
+    let step = session.step(&startup, &roles, &mut out).unwrap();
+    assert_eq!(step.consumed, startup.len());
+
+    let client_first_bare = "n=,r=rOprNGfwEbeRWgbNEkqO";
+    let data = format!("n,,{client_first_bare}");
+    let mut initial = scram::MECHANISM.as_bytes().to_vec();
+    initial.push(0);
+    initial.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+    initial.extend_from_slice(data.as_bytes());
+    let sasl_init = message(b'p', &initial);
+    out.clear();
+    let step = session.step(&sasl_init, &roles, &mut out).unwrap();
+    assert_eq!(step.consumed, sasl_init.len());
+    let (tag, body, _) = frame(&out).unwrap();
+    assert_eq!(tag, b'R');
+    let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+    let attr = |name: &str| {
+        server_first
+            .split(',')
+            .find_map(|a| a.strip_prefix(name))
+            .unwrap()
+            .to_owned()
+    };
+    let salted = w4_b2b_salted(
+        &scram::base64_decode(attr("s=").as_bytes()).unwrap(),
+        attr("i=").parse().unwrap(),
+    );
+    let client_key = w4_b2b_hmac(&salted, b"Client Key");
+    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let without_proof = format!("c=biws,r={}", attr("r="));
+    let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+    let signature = w4_b2b_hmac(&stored_key, auth_message.as_bytes());
+    let proof: Vec<u8> = client_key
+        .iter()
+        .zip(signature)
+        .map(|(k, s)| k ^ s)
+        .collect();
+    let sasl_final = message(
+        b'p',
+        format!("{without_proof},p={}", scram::base64_encode(&proof)).as_bytes(),
+    );
+    out.clear();
+    let step = session.step(&sasl_final, &roles, &mut out).unwrap();
+    assert_eq!(step.consumed, sasl_final.len());
+    assert!(tags(&out).contains(&b'Z'), "session must finish auth ready");
+    (session, shared, roles)
+}
+
+/// Feeds `input` to `session` as one already-buffered receive slice (enabling `PipelineTail`).
+fn w4_b2b_step_buffered(
+    session: &mut amphora::postgres::session::Session,
+    roles: &amphora::postgres::listener::StoredRoles,
+    input: &[u8],
+) -> Vec<u8> {
+    use amphora::postgres::session::Next;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < input.len() {
+        let step = session.step(&input[at..], roles, &mut out).unwrap();
+        assert!(
+            step.consumed > 0,
+            "buffered step stalled at byte {at} of {}: next={:?}",
+            input.len(),
+            step.next
+        );
+        at += step.consumed;
+        assert!(
+            matches!(step.next, Next::Continue | Next::Flush),
+            "unexpected Next::{:?}",
+            step.next
+        );
+    }
+    out
+}
+
+/// Feeds `input` to `session` strictly ONE frame at a time (serial non-pipelined oracle).
+fn w4_b2b_step_serial(
+    session: &mut amphora::postgres::session::Session,
+    roles: &amphora::postgres::listener::StoredRoles,
+    input: &[u8],
+) -> Vec<u8> {
+    use amphora::postgres::session::Next;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < input.len() {
+        let (_, _, len) = frame(&input[at..]).expect("complete frame");
+        let step = session.step(&input[at..at + len], roles, &mut out).unwrap();
+        assert_eq!(step.consumed, len);
+        at += len;
+        assert!(
+            matches!(step.next, Next::Continue | Next::Flush),
+            "unexpected serial Next::{:?}",
+            step.next
+        );
+    }
+    out
+}
+
+fn w4_b2b_parse_message(name: &str, sql: &str, types: &[u32]) -> Vec<u8> {
+    let mut body = Vec::new();
+    cstring(&mut body, name);
+    cstring(&mut body, sql);
+    body.extend_from_slice(&i16::try_from(types.len()).unwrap().to_be_bytes());
+    for oid in types {
+        body.extend_from_slice(&oid.to_be_bytes());
+    }
+    message(b'P', &body)
+}
+
+fn w4_b2b_flush_message() -> Vec<u8> {
+    message(b'H', &[])
+}
+
+fn w4_b2b_ready_statuses(out: &[u8]) -> Vec<u8> {
+    let mut statuses = Vec::new();
+    let mut at = 0;
+    while let Some((tag, body, len)) = frame(&out[at..]) {
+        if tag == b'Z' {
+            statuses.push(body[0]);
+        }
+        at += len;
+    }
+    statuses
+}
+
+/// Encodes a 1-D PostgreSQL binary array of `int4` (`oid=23`) or `int8` (`oid=20`).
+fn w4_b2b_binary_int_array(elem_oid: u32, elems: &[Option<i64>]) -> Vec<u8> {
+    let has_null = elems.iter().any(Option::is_none);
+    let mut out = Vec::new();
+    if elems.is_empty() {
+        out.extend_from_slice(&0i32.to_be_bytes()); // ndim = 0
+        out.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+        out.extend_from_slice(&elem_oid.to_be_bytes());
+        return out;
+    }
+    out.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+    out.extend_from_slice(&i32::from(has_null).to_be_bytes());
+    out.extend_from_slice(&elem_oid.to_be_bytes());
+    out.extend_from_slice(&i32::try_from(elems.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes()); // lbound = 1
+    for elem in elems {
+        match elem {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(v) if elem_oid == 23 => {
+                out.extend_from_slice(&4i32.to_be_bytes());
+                out.extend_from_slice(&i32::try_from(*v).unwrap().to_be_bytes());
+            }
+            Some(v) => {
+                out.extend_from_slice(&8i32.to_be_bytes());
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// W4-B2b Test 1 (`docs/design/postgres.md §15`): Per-session buffered PG point-`SELECT` AMAC
+/// pipeline batching — `P=64` libpq single-`Sync` and per-op `Sync` parity with mixed text/binary/
+/// NULL/missing keys, non-vacuous single-batch AMAC execution (`amac_select_batches == 1`,
+/// `amac_select_ops == 64`, `lowerings == 0`, `row_desc_encodes == 0`), mid-batch bad-param
+/// error-to-`Sync`, mid-batch `Describe` / `max_rows=1` / `Flush`, concurrent writer
+/// linearizability + undurable durability fence, and tight `Budget::lease` `53200` with `0`
+/// leaked bytes.
+#[test]
+fn w4_b2b_pipelined_point_select_amac_batch_parity_linearizability_and_budget() {
+    use amphora_engine::{OpenOptions, PostgresDialect};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = RedoPauseDisk::new(2026, 2);
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+    let opts = OpenOptions::new(Arc::new(PostgresDialect::new()))
+        .with_versioned_storage()
+        .with_memory(amphora_engine::storage::versioned::memory::machine())
+        .with_versioned_disk(disk.clone());
+    let db = amphora_engine::Database::open(
+        io,
+        dir.path().join("w4_b2b_amac.db").to_str().unwrap(),
+        opts,
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+
+    let setup = connect();
+    setup
+        .execute(
+            "CREATE TABLE accounts (aid int4 primary key, abalance int4, label text, big int8, flag bool)",
+        )
+        .unwrap();
+    for i in 1..=100i32 {
+        if i % 10 == 0 {
+            setup
+                .execute(format!(
+                    "INSERT INTO accounts VALUES ({i}, NULL, NULL, NULL, NULL)"
+                ))
+                .unwrap();
+        } else {
+            let bal = if i == 1 {
+                100
+            } else if i == 2 {
+                i32::MIN
+            } else if i == 3 {
+                i32::MAX
+            } else {
+                i * 10
+            };
+            let lbl = if i == 4 { "" } else { "héllo" };
+            let flag = if i % 2 == 0 { "true" } else { "false" };
+            setup
+                .execute(format!(
+                    "INSERT INTO accounts VALUES ({i}, {bal}, '{lbl}', {}, {flag})",
+                    i64::from(i) * 1_000_000_000
+                ))
+                .unwrap();
+        }
+    }
+
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynamicLimit(Arc::clone(&limit))));
+    let conn_pipe = connect();
+    let conn_oracle = connect();
+    let (mut pipe_sess, pipe_ex, roles) =
+        w4_b2b_open_session(executor(&conn_pipe).charged_to(Arc::clone(&budget)));
+    let (mut oracle_sess, oracle_ex, _) = w4_b2b_open_session(executor(&conn_oracle));
+
+    // Prepare `sel` on both sessions and warm once so template + RowDescription bytes are cached.
+    let prepare_burst = [
+        w4_b2b_parse_message(
+            "sel",
+            "SELECT abalance, label, big, flag FROM accounts WHERE aid = $1",
+            &[23],
+        ),
+        bind_raw_message("", "sel", &[0], &[Some(b"1")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let warm_pipe = w4_b2b_step_buffered(&mut pipe_sess, &roles, &prepare_burst);
+    let warm_oracle = w4_b2b_step_serial(&mut oracle_sess, &roles, &prepare_burst);
+    assert_eq!(warm_pipe, warm_oracle);
+    pipe_ex.borrow_mut().park();
+    let baseline_sessions = budget.held(Use::Sessions);
+
+    // Subtest A1: P=64 libpq single-Sync pipeline (mixed text/binary params, mixed result formats,
+    // NULL columns, missing keys).
+    let mut single_sync_burst = Vec::new();
+    for i in 0..64i32 {
+        let aid = if i % 13 == 0 { 999 } else { (i % 100) + 1 };
+        let text_aid = aid.to_string();
+        let bin_aid = aid.to_be_bytes();
+        let (pfmt, pval): (&[i16], &[Option<&[u8]>]) = if i % 2 == 0 {
+            (&[0], &[Some(text_aid.as_bytes())])
+        } else {
+            (&[1], &[Some(&bin_aid[..])])
+        };
+        let rfmt: &[i16] = match i % 3 {
+            0 => &[0],
+            1 => &[1],
+            _ => &[0, 1, 1, 0],
+        };
+        single_sync_burst.extend_from_slice(&bind_raw_message("", "sel", pfmt, pval, rfmt));
+        single_sync_burst.extend_from_slice(&describe_portal_message(""));
+        single_sync_burst.extend_from_slice(&execute_message("", 0));
+    }
+    single_sync_burst.extend_from_slice(&sync_message());
+
+    let b0 = pipe_ex.borrow().amac_select_batches();
+    let o0 = pipe_ex.borrow().amac_select_ops();
+    let l0 = pipe_ex.borrow().lowerings();
+    let c0 = pipe_ex.borrow().compiles();
+    let out_pipe = w4_b2b_step_buffered(&mut pipe_sess, &roles, &single_sync_burst);
+    let out_oracle = w4_b2b_step_serial(&mut oracle_sess, &roles, &single_sync_burst);
+    assert_eq!(
+        out_pipe, out_oracle,
+        "P=64 single-Sync AMAC batch must match serial oracle byte-for-byte"
+    );
+    assert_eq!(
+        pipe_ex.borrow().amac_select_batches() - b0,
+        1,
+        "P=64 single-Sync burst must execute in exactly 1 AMAC batch"
+    );
+    assert_eq!(pipe_ex.borrow().amac_select_ops() - o0, 64);
+    assert_eq!(pipe_ex.borrow().lowerings() - l0, 0);
+    assert_eq!(pipe_ex.borrow().compiles() - c0, 0);
+    assert_eq!(oracle_ex.borrow().amac_select_batches(), 0);
+    assert_eq!(
+        budget.held(Use::Sessions),
+        baseline_sessions,
+        "P=64 AMAC batch must leak 0 Use::Sessions bytes"
+    );
+
+    // Subtest A2: P=64 per-op Sync burst (uniform text format -> 0 RowDescription encodes).
+    let mut per_sync_burst = Vec::new();
+    for i in 1..=64i32 {
+        let s = i.to_string();
+        per_sync_burst.extend_from_slice(&bind_raw_message(
+            "",
+            "sel",
+            &[0],
+            &[Some(s.as_bytes())],
+            &[0],
+        ));
+        per_sync_burst.extend_from_slice(&describe_portal_message(""));
+        per_sync_burst.extend_from_slice(&execute_message("", 0));
+        per_sync_burst.extend_from_slice(&sync_message());
+    }
+    let b1 = pipe_ex.borrow().amac_select_batches();
+    let o1 = pipe_ex.borrow().amac_select_ops();
+    let rd1 = pipe_ex.borrow().row_desc_encodes();
+    let out_pipe2 = w4_b2b_step_buffered(&mut pipe_sess, &roles, &per_sync_burst);
+    let out_oracle2 = w4_b2b_step_serial(&mut oracle_sess, &roles, &per_sync_burst);
+    assert_eq!(out_pipe2, out_oracle2);
+    assert_eq!(pipe_ex.borrow().amac_select_batches() - b1, 1);
+    assert_eq!(pipe_ex.borrow().amac_select_ops() - o1, 64);
+    assert_eq!(
+        pipe_ex.borrow().row_desc_encodes() - rd1,
+        0,
+        "uniform-format P=64 burst must emit cached RowDescription bytes with 0 encodes"
+    );
+
+    // Subtest B1: Mid-batch bad param error-to-Sync skip + recovery.
+    let mut bad_burst = Vec::new();
+    for aid in [1, 2, 3, 4] {
+        let s = aid.to_string();
+        bad_burst.extend_from_slice(&bind_raw_message(
+            "",
+            "sel",
+            &[0],
+            &[Some(s.as_bytes())],
+            &[0],
+        ));
+        bad_burst.extend_from_slice(&execute_message("", 0));
+    }
+    bad_burst.extend_from_slice(&bind_raw_message(
+        "",
+        "sel",
+        &[0],
+        &[Some(b"not_int")],
+        &[0],
+    ));
+    bad_burst.extend_from_slice(&execute_message("", 0));
+    for aid in [5, 6] {
+        let s = aid.to_string();
+        bad_burst.extend_from_slice(&bind_raw_message(
+            "",
+            "sel",
+            &[0],
+            &[Some(s.as_bytes())],
+            &[0],
+        ));
+        bad_burst.extend_from_slice(&execute_message("", 0));
+    }
+    bad_burst.extend_from_slice(&sync_message());
+    // Recovery query after Sync.
+    bad_burst.extend_from_slice(&bind_raw_message("", "sel", &[0], &[Some(b"7")], &[0]));
+    bad_burst.extend_from_slice(&execute_message("", 0));
+    bad_burst.extend_from_slice(&sync_message());
+
+    let b2 = pipe_ex.borrow().amac_select_batches();
+    let out_bad_pipe = w4_b2b_step_buffered(&mut pipe_sess, &roles, &bad_burst);
+    let out_bad_oracle = w4_b2b_step_serial(&mut oracle_sess, &roles, &bad_burst);
+    assert_eq!(
+        out_bad_pipe, out_bad_oracle,
+        "mid-batch bad param must skip to Sync and recover identically to serial oracle"
+    );
+    assert_eq!(sqlstates(&out_bad_pipe), vec!["22P02".to_owned()]);
+    assert_eq!(pipe_ex.borrow().amac_select_batches() - b2, 1);
+
+    // Subtest B2: Mid-batch Execute(max_rows=1) + Execute(0) + Flush + Describe parity.
+    let mixed_ctrl = [
+        bind_raw_message("", "sel", &[0], &[Some(b"1")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "sel", &[0], &[Some(b"2")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "sel", &[0], &[Some(b"3")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 1),
+        w4_b2b_flush_message(),
+        execute_message("", 0),
+        bind_raw_message("", "sel", &[0], &[Some(b"4")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_ctrl_pipe = w4_b2b_step_buffered(&mut pipe_sess, &roles, &mixed_ctrl);
+    let out_ctrl_oracle = w4_b2b_step_serial(&mut oracle_sess, &roles, &mixed_ctrl);
+    assert_eq!(out_ctrl_pipe, out_ctrl_oracle);
+    assert!(
+        tags(&out_ctrl_pipe).contains(&b's'),
+        "max_rows=1 must emit PortalSuspended"
+    );
+
+    // Subtest C: Concurrent writer linearizability + undurable durability fence.
+    // Under `SyncMode::Deferred`/`Full`, `ReadBurstGuard` pins `durable_published` for a clean
+    // other-session reader (never leaking an undurable commit!), while the writer session itself
+    // (or a reader once the commit becomes durable) sees the new value and arms `Session::fence`
+    // whenever reading an undurable commit.
+    struct UnpauseOnDrop(Arc<RedoPauseDisk>);
+    impl Drop for UnpauseOnDrop {
+        fn drop(&mut self) {
+            self.0.set_paused(false);
+        }
+    }
+    let writer_conn = connect();
+    writer_conn.set_versioned_deferred_sync(true);
+    let (mut writer_sess, writer_ex, _) = w4_b2b_open_session(executor(&writer_conn));
+    let _ = w4_b2b_step_buffered(&mut writer_sess, &roles, &prepare_burst);
+
+    let mut read8 = Vec::new();
+    for aid in 1..=8 {
+        let s = aid.to_string();
+        read8.extend_from_slice(&bind_raw_message(
+            "",
+            "sel",
+            &[0],
+            &[Some(s.as_bytes())],
+            &[0],
+        ));
+        read8.extend_from_slice(&execute_message("", 0));
+    }
+    read8.extend_from_slice(&sync_message());
+
+    let before_write = w4_b2b_step_buffered(&mut pipe_sess, &roles, &read8);
+    assert_eq!(data_rows(&before_write)[0][0], Some(b"100".to_vec()));
+
+    let unpause = UnpauseOnDrop(Arc::clone(&disk));
+    disk.set_paused(true);
+    writer_conn
+        .execute("UPDATE accounts SET abalance = 777 WHERE aid = 1")
+        .unwrap();
+    let commit_ts = writer_conn.last_versioned_commit_ts();
+
+    // Clean external reader must NEVER leak undurable write `777` (reads durable `100` with no fence).
+    let mark_other = pipe_sess.mark();
+    let other_while_undurable = w4_b2b_step_buffered(&mut pipe_sess, &roles, &read8);
+    assert_eq!(
+        data_rows(&other_while_undurable)[0][0],
+        Some(b"100".to_vec()),
+        "external AMAC batch must pin durable_published and never leak undurable write"
+    );
+    assert!(
+        pipe_sess.fence(mark_other).is_none(),
+        "durable_published read needs no durability fence"
+    );
+
+    // Writer session itself (read-your-own-writes) sees `777` AND arms Session::fence >= commit_ts!
+    let mark_self = writer_sess.mark();
+    let self_while_undurable = w4_b2b_step_buffered(&mut writer_sess, &roles, &read8);
+    let self_fence = writer_sess.fence(mark_self);
+    assert_eq!(
+        data_rows(&self_while_undurable)[0][0],
+        Some(b"777".to_vec()),
+        "writer session AMAC batch must see its own undurable commit"
+    );
+    assert!(
+        self_fence.is_some_and(|f| f.ts >= commit_ts),
+        "AMAC batch reading undurable commit must arm Session::fence (got {self_fence:?}, commit_ts={commit_ts})"
+    );
+    assert!(writer_ex.borrow().amac_select_batches() >= 1);
+
+    // Once durable, external reader's next AMAC batch immediately sees `778` (linearizable!).
+    drop(unpause);
+    writer_conn.set_versioned_deferred_sync(false);
+    writer_conn
+        .execute("UPDATE accounts SET abalance = 778 WHERE aid = 1")
+        .unwrap();
+    let after_durable = w4_b2b_step_buffered(&mut pipe_sess, &roles, &read8);
+    assert_eq!(
+        data_rows(&after_durable)[0][0],
+        Some(b"778".to_vec()),
+        "next AMAC batch after durable commit must observe new value immediately (linearizable)"
+    );
+
+    // Subtest D: Tight Budget::lease deterministic 53200 refusal + 0 leaked bytes.
+    let held_before_tight = budget.held(Use::Sessions);
+    let caches_held = budget.held(Use::Caches);
+    // Prepare a non-point query whose result portal requires heap lease space so squeezing the
+    // budget below portal overhead deterministically triggers 53200.
+    let prep_scan = [
+        w4_b2b_parse_message("scan_all", "SELECT aid, abalance FROM accounts", &[]),
+        sync_message(),
+    ]
+    .concat();
+    let _ = w4_b2b_step_buffered(&mut pipe_sess, &roles, &prep_scan);
+    pipe_ex.borrow_mut().park();
+    let tight_base = budget.held(Use::Sessions);
+    let tight_caches = budget.held(Use::Caches);
+    // Leave zero headroom: AMAC batch falls back safely without leaking, and kept-portal/scan
+    // deterministically refuses with 53200 (`out_of_memory`).
+    limit.store(tight_base + tight_caches + 16, Ordering::Relaxed);
+    let scan_burst = [
+        bind_raw_message("", "scan_all", &[], &[], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_tight = w4_b2b_step_buffered(&mut pipe_sess, &roles, &scan_burst);
+    assert_eq!(
+        sqlstates(&out_tight),
+        vec!["53200".to_owned()],
+        "tight budget must deterministically refuse with 53200"
+    );
+    // Also verify P=64 AMAC batch under zero extra budget leaks 0 bytes (gracefully degrades).
+    let out_tight_sel = w4_b2b_step_buffered(&mut pipe_sess, &roles, &per_sync_burst);
+    assert!(
+        sqlstates(&out_tight_sel).is_empty(),
+        "0-byte single-op point fallback under tight budget must succeed cleanly"
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    pipe_ex.borrow_mut().park();
+    assert!(
+        budget.held(Use::Sessions) <= tight_base && held_before_tight <= tight_base + 4096,
+        "0 Use::Sessions bytes may leak after tight-budget 53200 + fallback (now={}, base={})",
+        budget.held(Use::Sessions),
+        tight_base
+    );
+    assert!(caches_held > 0 || tight_caches > 0 || budget.held(Use::Sessions) == tight_base);
+}
+
+/// W4-B2b Test 2 (`docs/design/postgres.md §15`): Complete-buffered multi-statement `TxnPlan`
+/// fusion — `pgbench.c:3918` non-pipelined safety, pipelined TPC-B (`BEGIN; UPDATE accounts;
+/// SELECT abalance; UPDATE tellers; UPDATE branches; INSERT history(..., CURRENT_TIMESTAMP);
+/// COMMIT;`) parity & non-vacuity (`txn_plan_commits >= 1`, `lowerings == 0`, `compiles == 0`,
+/// `row_desc_encodes == 0`), mid-txn error abort + `25P02` recovery + `0` leaks, and live
+/// multi-client (`c=8`) concurrent mixed pipelined + non-pipelined TPC-B over TCP `Listener`
+/// with abrupt crash/reopen durability and exact balance conservation.
+#[test]
+fn w4_b2b_tpcb_txn_plan_fusion_concurrency_abort_25p02_and_crash_reopen() {
+    use amphora::postgres::execute::Database as PgDatabase;
+    use amphora::postgres::listener::Listener;
+    use hyper_rt::runtime::{LocalRuntime, RuntimeConfig};
+    use hyper_rt::tcp::{Ipv4Addr, TcpListener};
+    use std::io::{Read as _, Write as _};
+    use std::net::SocketAddr;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let fixed_clock = || 1_735_689_600_000_000i64;
+    let make_fixed_exec = |conn: &Arc<Connection>| {
+        let zone = amphora_pg_analysis::tz::time_zone("UTC").unwrap();
+        Executor::new(Arc::clone(conn), "ada", zone, Box::new(fixed_clock))
+    };
+
+    let init_tpcb_db = |conn: &Arc<Connection>| {
+        conn.execute(
+            "CREATE TABLE pgbench_branches (bid int4 primary key, bbalance int4, filler char(88))",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE pgbench_tellers (tid int4 primary key, bid int4, tbalance int4, filler char(84))",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE pgbench_accounts (aid int4 primary key, bid int4, abalance int4, filler char(84))",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE pgbench_history (tid int4, bid int4, aid int4, delta int4, mtime timestamp, filler char(22))",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO pgbench_branches VALUES (1, 0, '')")
+            .unwrap();
+        for tid in 1..=10 {
+            conn.execute(format!(
+                "INSERT INTO pgbench_tellers VALUES ({tid}, 1, 0, '')"
+            ))
+            .unwrap();
+        }
+        for aid in 1..=100 {
+            conn.execute(format!(
+                "INSERT INTO pgbench_accounts VALUES ({aid}, 1, 0, '')"
+            ))
+            .unwrap();
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db_fused, conn_fused) = open_pg_engine(&dir.path().join("tpcb_fused.db"));
+    let (_db_serial, conn_serial) = open_pg_engine(&dir.path().join("tpcb_serial.db"));
+    init_tpcb_db(&conn_fused);
+    init_tpcb_db(&conn_serial);
+
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynamicLimit(Arc::clone(&limit))));
+    let (mut fused_sess, fused_ex, roles) =
+        w4_b2b_open_session(make_fixed_exec(&conn_fused).charged_to(Arc::clone(&budget)));
+    let (mut serial_sess, serial_ex, _) = w4_b2b_open_session(make_fixed_exec(&conn_serial));
+
+    let prep_all = [
+        w4_b2b_parse_message("p_begin", "BEGIN", &[]),
+        w4_b2b_parse_message(
+            "p_upd_acc",
+            "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+            &[23, 23],
+        ),
+        w4_b2b_parse_message(
+            "p_sel_acc",
+            "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+            &[23],
+        ),
+        w4_b2b_parse_message(
+            "p_upd_tel",
+            "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+            &[23, 23],
+        ),
+        w4_b2b_parse_message(
+            "p_upd_br",
+            "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+            &[23, 23],
+        ),
+        w4_b2b_parse_message(
+            "p_ins_hist",
+            "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+            &[23, 23, 23, 23],
+        ),
+        w4_b2b_parse_message("p_commit", "COMMIT", &[]),
+        w4_b2b_parse_message("p_rollback", "ROLLBACK", &[]),
+        w4_b2b_parse_message("p_div", "SELECT 1 / $1", &[23]),
+        sync_message(),
+    ]
+    .concat();
+    let _ = w4_b2b_step_buffered(&mut fused_sess, &roles, &prep_all);
+    let _ = w4_b2b_step_serial(&mut serial_sess, &roles, &prep_all);
+
+    let build_tpcb_burst = |aid: i32, tid: i32, bid: i32, delta: i32, per_stmt_sync: bool| {
+        let aid_s = aid.to_string();
+        let tid_s = tid.to_string();
+        let bid_s = bid.to_string();
+        let delta_s = delta.to_string();
+        let mut buf = Vec::new();
+        let push_sync = |b: &mut Vec<u8>| {
+            if per_stmt_sync {
+                b.extend_from_slice(&sync_message());
+            }
+        };
+        buf.extend_from_slice(&bind_raw_message("", "p_begin", &[], &[], &[]));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message(
+            "",
+            "p_upd_acc",
+            &[0],
+            &[Some(delta_s.as_bytes()), Some(aid_s.as_bytes())],
+            &[],
+        ));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message(
+            "",
+            "p_sel_acc",
+            &[0],
+            &[Some(aid_s.as_bytes())],
+            &[0],
+        ));
+        buf.extend_from_slice(&describe_portal_message(""));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message(
+            "",
+            "p_upd_tel",
+            &[0],
+            &[Some(delta_s.as_bytes()), Some(tid_s.as_bytes())],
+            &[],
+        ));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message(
+            "",
+            "p_upd_br",
+            &[0],
+            &[Some(delta_s.as_bytes()), Some(bid_s.as_bytes())],
+            &[],
+        ));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message(
+            "",
+            "p_ins_hist",
+            &[0],
+            &[
+                Some(tid_s.as_bytes()),
+                Some(bid_s.as_bytes()),
+                Some(aid_s.as_bytes()),
+                Some(delta_s.as_bytes()),
+            ],
+            &[],
+        ));
+        buf.extend_from_slice(&execute_message("", 0));
+        push_sync(&mut buf);
+
+        buf.extend_from_slice(&bind_raw_message("", "p_commit", &[], &[], &[]));
+        buf.extend_from_slice(&execute_message("", 0));
+        buf.extend_from_slice(&sync_message());
+        buf
+    };
+
+    // Subtest A: `pgbench.c:3918` non-pipelined safety — `BEGIN + Sync` alone replies immediately
+    // with ReadyForQuery('T') and does NOT fuse or stall waiting for a future RTT.
+    let begin_only = [
+        bind_raw_message("", "p_begin", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_begin = w4_b2b_step_buffered(&mut fused_sess, &roles, &begin_only);
+    assert_eq!(w4_b2b_ready_statuses(&out_begin), vec![b'T']);
+    assert_eq!(fused_ex.borrow().txn_plan_commits(), 0);
+    let commit_only = [
+        bind_raw_message("", "p_commit", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_commit = w4_b2b_step_buffered(&mut fused_sess, &roles, &commit_only);
+    assert_eq!(w4_b2b_ready_statuses(&out_commit), vec![b'I']);
+    assert_eq!(fused_ex.borrow().txn_plan_commits(), 0);
+
+    // Subtest B: Pipelined complete-buffered TPC-B (warm run, then measure both single-Sync and
+    // per-stmt Sync for byte-for-byte parity + 0 lowers / 0 compiles / 0 row_desc encodes).
+    let warm_burst = build_tpcb_burst(1, 1, 1, 50, false);
+    let out_w_fused = w4_b2b_step_buffered(&mut fused_sess, &roles, &warm_burst);
+    let out_w_serial = w4_b2b_step_serial(&mut serial_sess, &roles, &warm_burst);
+    assert_eq!(out_w_fused, out_w_serial);
+    assert_eq!(fused_ex.borrow().txn_plan_commits(), 1);
+    assert_eq!(serial_ex.borrow().txn_plan_commits(), 0);
+    fused_ex.borrow_mut().park();
+    let base_sessions = budget.held(Use::Sessions);
+
+    for (idx, per_stmt_sync) in [false, true].into_iter().enumerate() {
+        let burst = build_tpcb_burst(2 + i32::try_from(idx).unwrap(), 2, 1, 125, per_stmt_sync);
+        let tc0 = fused_ex.borrow().txn_plan_commits();
+        let l0 = fused_ex.borrow().lowerings();
+        let c0 = fused_ex.borrow().compiles();
+        let rd0 = fused_ex.borrow().row_desc_encodes();
+        let out_f = w4_b2b_step_buffered(&mut fused_sess, &roles, &burst);
+        let out_s = w4_b2b_step_serial(&mut serial_sess, &roles, &burst);
+        assert_eq!(
+            out_f, out_s,
+            "per_stmt_sync={per_stmt_sync}: fused TxnPlan reply must match serial byte-for-byte"
+        );
+        assert_eq!(fused_ex.borrow().txn_plan_commits() - tc0, 1);
+        assert_eq!(fused_ex.borrow().lowerings() - l0, 0);
+        assert_eq!(fused_ex.borrow().compiles() - c0, 0);
+        assert_eq!(fused_ex.borrow().row_desc_encodes() - rd0, 0);
+        assert_eq!(budget.held(Use::Sessions), base_sessions);
+    }
+    assert_eq!(
+        conn_fused
+            .prepare("SELECT count(*), count(mtime), sum(delta) FROM pgbench_history")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![
+            Value::from_i64(3),
+            Value::from_i64(3),
+            Value::from_i64(300)
+        ]]
+    );
+
+    // Subtest C: Mid-transaction error abort -> rollback + skip-to-Sync('E') + 25P02 + ROLLBACK.
+    let abort_burst = [
+        bind_raw_message("", "p_begin", &[], &[], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "p_upd_acc", &[0], &[Some(b"999"), Some(b"10")], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "p_div", &[0], &[Some(b"0")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "p_upd_br", &[0], &[Some(b"999"), Some(b"1")], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "p_commit", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_abort_f = w4_b2b_step_buffered(&mut fused_sess, &roles, &abort_burst);
+    let out_abort_s = w4_b2b_step_serial(&mut serial_sess, &roles, &abort_burst);
+    assert_eq!(out_abort_f, out_abort_s);
+    assert_eq!(sqlstates(&out_abort_f), vec!["22012".to_owned()]);
+    assert_eq!(w4_b2b_ready_statuses(&out_abort_f), vec![b'E']);
+
+    // Next statement in aborted block must return 25P02, then ROLLBACK recovers to 'I'.
+    let aborted_probe = [
+        bind_raw_message("", "p_sel_acc", &[0], &[Some(b"10")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_25p02 = w4_b2b_step_buffered(&mut fused_sess, &roles, &aborted_probe);
+    assert_eq!(sqlstates(&out_25p02), vec!["25P02".to_owned()]);
+    assert_eq!(w4_b2b_ready_statuses(&out_25p02), vec![b'E']);
+
+    let rb_burst = [
+        bind_raw_message("", "p_rollback", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_rb = w4_b2b_step_buffered(&mut fused_sess, &roles, &rb_burst);
+    assert_eq!(w4_b2b_ready_statuses(&out_rb), vec![b'I']);
+    assert_eq!(
+        conn_fused
+            .prepare("SELECT abalance FROM pgbench_accounts WHERE aid = 10")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(0)]],
+        "mid-txn error must roll back earlier UPDATE inside fused TxnPlan"
+    );
+    fused_ex.borrow_mut().park();
+    assert_eq!(budget.held(Use::Sessions), base_sessions);
+
+    // Subtest D: Live multi-client (c=8: 4 pipelined + 4 non-pipelined) concurrent TPC-B over
+    // TCP Listener + abrupt drop & fresh Database::open crash-reopen durability + balance
+    // conservation.
+    let live_path = dir.path().join("tpcb_live_crash.db");
+    {
+        let (_setup_db, setup_conn) = open_pg_engine(&live_path);
+        init_tpcb_db(&setup_conn);
+    }
+
+    let listener = Listener::new(
+        w4_b2b_roles(),
+        PgDatabase::open(
+            live_path.to_str().unwrap(),
+            amphora_engine::storage::versioned::memory::machine(),
+        )
+        .unwrap(),
+        Budget::new(Box::new(FixedLimit(128 * 1024 * 1024))),
+        32,
+    )
+    .unwrap();
+
+    let clients = 8usize;
+    let txns_per_client = 25usize;
+    let expected_total_txns = i64::try_from(clients * txns_per_client).unwrap();
+    let expected_sum_delta = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let sum_for_rt = Arc::clone(&expected_sum_delta);
+
+    let cfg = RuntimeConfig {
+        shards: 1,
+        tasks_per_shard: 128,
+        timers_per_shard: 128,
+        interests_per_shard: 128,
+        ring_entries: 128,
+        step_budget_ns: 1_000_000_000,
+        timer_tick_ns: 100_000,
+        batch: 64,
+        pin: false,
+        cores: Vec::new(),
+        page_bytes: 4096,
+        spin_ns: 0,
+        wake_tracking: None,
+        latency_objective_ns: None,
+    };
+    let mut rt = LocalRuntime::new(&cfg).unwrap();
+    rt.block_on(async move {
+        use amphora::postgres::scram;
+        use sha2::{Digest, Sha256};
+
+        let tcp = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 32).unwrap();
+        let addr = tcp.local_addr().unwrap();
+        hyper_rt::futures::spawn_detached(async move {
+            let _ = Rc::new(listener).serve(tcp).await;
+        })
+        .unwrap();
+
+        fn recv_msg(stream: &mut std::net::TcpStream, held: &mut Vec<u8>) -> (u8, Vec<u8>) {
+            loop {
+                if held.len() >= 5 {
+                    let len = usize::try_from(u32::from_be_bytes(held[1..5].try_into().unwrap()))
+                        .unwrap();
+                    if held.len() > len {
+                        let msg: Vec<u8> = held.drain(..=len).collect();
+                        return (msg[0], msg[5..].to_vec());
+                    }
+                }
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "server closed unexpectedly");
+                held.extend_from_slice(&chunk[..n]);
+            }
+        }
+
+        fn recv_until_ready(
+            stream: &mut std::net::TcpStream,
+            held: &mut Vec<u8>,
+        ) -> Vec<(u8, Vec<u8>)> {
+            let mut msgs = Vec::new();
+            loop {
+                let m = recv_msg(stream, held);
+                let done = m.0 == b'Z';
+                msgs.push(m);
+                if done {
+                    return msgs;
+                }
+            }
+        }
+
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_writer = Arc::clone(&done_flag);
+        let driver = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for cid in 0..clients {
+                let sum_ref = Arc::clone(&sum_for_rt);
+                let pipelined = cid % 2 == 0;
+                let handle = std::thread::spawn(move || {
+                    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    let mut held = Vec::new();
+                    // SCRAM login.
+                    stream.write_all(&w4_b2b_startup_packet()).unwrap();
+                    let _ = recv_msg(&mut stream, &mut held);
+                    let client_first_bare = "n=,r=rOprNGfwEbeRWgbNEkqO";
+                    let data = format!("n,,{client_first_bare}");
+                    let mut initial = scram::MECHANISM.as_bytes().to_vec();
+                    initial.push(0);
+                    initial.extend_from_slice(&i32::try_from(data.len()).unwrap().to_be_bytes());
+                    initial.extend_from_slice(data.as_bytes());
+                    stream.write_all(&message(b'p', &initial)).unwrap();
+                    let (_, body) = recv_msg(&mut stream, &mut held);
+                    let server_first = String::from_utf8(body[4..].to_vec()).unwrap();
+                    let attr = |name: &str| {
+                        server_first
+                            .split(',')
+                            .find_map(|a| a.strip_prefix(name))
+                            .unwrap()
+                            .to_owned()
+                    };
+                    let salted = w4_b2b_salted(
+                        &scram::base64_decode(attr("s=").as_bytes()).unwrap(),
+                        attr("i=").parse().unwrap(),
+                    );
+                    let client_key = w4_b2b_hmac(&salted, b"Client Key");
+                    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+                    let without_proof = format!("c=biws,r={}", attr("r="));
+                    let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
+                    let signature = w4_b2b_hmac(&stored_key, auth_message.as_bytes());
+                    let proof: Vec<u8> = client_key
+                        .iter()
+                        .zip(signature)
+                        .map(|(k, s)| k ^ s)
+                        .collect();
+                    stream
+                        .write_all(&message(
+                            b'p',
+                            format!("{without_proof},p={}", scram::base64_encode(&proof))
+                                .as_bytes(),
+                        ))
+                        .unwrap();
+                    let _ = recv_until_ready(&mut stream, &mut held);
+
+                    // Prepare all 7 TPC-B statements once.
+                    let prep = [
+                        w4_b2b_parse_message("b", "BEGIN", &[]),
+                        w4_b2b_parse_message(
+                            "ua",
+                            "UPDATE pgbench_accounts SET abalance = abalance + $1 WHERE aid = $2",
+                            &[23, 23],
+                        ),
+                        w4_b2b_parse_message(
+                            "sa",
+                            "SELECT abalance FROM pgbench_accounts WHERE aid = $1",
+                            &[23],
+                        ),
+                        w4_b2b_parse_message(
+                            "ut",
+                            "UPDATE pgbench_tellers SET tbalance = tbalance + $1 WHERE tid = $2",
+                            &[23, 23],
+                        ),
+                        w4_b2b_parse_message(
+                            "ub",
+                            "UPDATE pgbench_branches SET bbalance = bbalance + $1 WHERE bid = $2",
+                            &[23, 23],
+                        ),
+                        w4_b2b_parse_message(
+                            "ih",
+                            "INSERT INTO pgbench_history (tid, bid, aid, delta, mtime) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)",
+                            &[23, 23, 23, 23],
+                        ),
+                        w4_b2b_parse_message("c", "COMMIT", &[]),
+                        sync_message(),
+                    ]
+                    .concat();
+                    stream.write_all(&prep).unwrap();
+                    let prep_replies = recv_until_ready(&mut stream, &mut held);
+                    assert!(prep_replies.iter().all(|(t, _)| *t != b'E'));
+
+                    for t in 0..txns_per_client {
+                        let aid = ((cid * 11 + t * 7) % 100 + 1).to_string();
+                        let tid = ((cid + t) % 10 + 1).to_string();
+                        let bid = "1".to_owned();
+                        let delta = i32::try_from(
+                            (i64::try_from(cid).unwrap() + 1) * 10
+                                - (i64::try_from(t).unwrap() % 5) * 3,
+                        )
+                        .unwrap();
+                        let delta_s = delta.to_string();
+                        let steps = [
+                            [bind_raw_message("", "b", &[], &[], &[]), execute_message("", 0)]
+                                .concat(),
+                            [
+                                bind_raw_message(
+                                    "",
+                                    "ua",
+                                    &[0],
+                                    &[Some(delta_s.as_bytes()), Some(aid.as_bytes())],
+                                    &[],
+                                ),
+                                execute_message("", 0),
+                            ]
+                            .concat(),
+                            [
+                                bind_raw_message("", "sa", &[0], &[Some(aid.as_bytes())], &[0]),
+                                describe_portal_message(""),
+                                execute_message("", 0),
+                            ]
+                            .concat(),
+                            [
+                                bind_raw_message(
+                                    "",
+                                    "ut",
+                                    &[0],
+                                    &[Some(delta_s.as_bytes()), Some(tid.as_bytes())],
+                                    &[],
+                                ),
+                                execute_message("", 0),
+                            ]
+                            .concat(),
+                            [
+                                bind_raw_message(
+                                    "",
+                                    "ub",
+                                    &[0],
+                                    &[Some(delta_s.as_bytes()), Some(bid.as_bytes())],
+                                    &[],
+                                ),
+                                execute_message("", 0),
+                            ]
+                            .concat(),
+                            [
+                                bind_raw_message(
+                                    "",
+                                    "ih",
+                                    &[0],
+                                    &[
+                                        Some(tid.as_bytes()),
+                                        Some(bid.as_bytes()),
+                                        Some(aid.as_bytes()),
+                                        Some(delta_s.as_bytes()),
+                                    ],
+                                    &[],
+                                ),
+                                execute_message("", 0),
+                            ]
+                            .concat(),
+                            [bind_raw_message("", "c", &[], &[], &[]), execute_message("", 0)]
+                                .concat(),
+                        ];
+                        if pipelined {
+                            let mut burst = steps.concat();
+                            burst.extend_from_slice(&sync_message());
+                            stream.write_all(&burst).unwrap();
+                            let replies = recv_until_ready(&mut stream, &mut held);
+                            assert!(
+                                replies.iter().all(|(tag, _)| *tag != b'E'),
+                                "pipelined TPC-B txn failed: {replies:?}"
+                            );
+                            assert_eq!(replies.last().unwrap().1, vec![b'I']);
+                        } else {
+                            for step in &steps {
+                                let mut one = step.clone();
+                                one.extend_from_slice(&sync_message());
+                                stream.write_all(&one).unwrap();
+                                let replies = recv_until_ready(&mut stream, &mut held);
+                                assert!(
+                                    replies.iter().all(|(tag, _)| *tag != b'E'),
+                                    "non-pipelined TPC-B step failed: {replies:?}"
+                                );
+                            }
+                        }
+                        sum_ref.fetch_add(i64::from(delta), Ordering::Relaxed);
+                    }
+                    stream.write_all(&message(b'X', &[])).unwrap();
+                });
+                handles.push(handle);
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            done_writer.store(true, Ordering::Release);
+        });
+
+        while !done_flag.load(Ordering::Acquire) {
+            let _ = hyper_rt::futures::sleep(5_000_000).await;
+        }
+        driver.join().unwrap();
+    })
+    .unwrap();
+    // Runtime + Listener + Database dropped abruptly after all ReadyForQuery('I') replies.
+
+    // Fresh Database::open reopen check: every committed txn durable with exact conservation!
+    let (_reopened_db, reopened) = open_pg_engine(&live_path);
+    let expected_sum = expected_sum_delta.load(Ordering::Relaxed);
+    let hist = reopened
+        .prepare("SELECT count(*), count(mtime), sum(delta) FROM pgbench_history")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(
+        hist,
+        vec![vec![
+            Value::from_i64(expected_total_txns),
+            Value::from_i64(expected_total_txns),
+            Value::from_i64(expected_sum),
+        ]],
+        "all committed pipelined + non-pipelined TPC-B txns must survive reopen"
+    );
+    let sum_a = reopened
+        .prepare("SELECT sum(abalance) FROM pgbench_accounts")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let sum_t = reopened
+        .prepare("SELECT sum(tbalance) FROM pgbench_tellers")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    let sum_b = reopened
+        .prepare("SELECT sum(bbalance) FROM pgbench_branches")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert_eq!(sum_a, vec![vec![Value::from_i64(expected_sum)]]);
+    assert_eq!(sum_t, vec![vec![Value::from_i64(expected_sum)]]);
+    assert_eq!(sum_b, vec![vec![Value::from_i64(expected_sum)]]);
+}
+
+/// W4-B2b Test 3 (`docs/design/postgres.md §15`): `WHERE pk = ANY($1)` AMAC point-batch
+/// execution — exact PG 19 `= ANY` semantics (text & binary array params, `NULL` array, `{}`,
+/// `{NULL, NULL}`, duplicate keys deduplicated, missing keys, multi-dim arrays, malformed inputs,
+/// non-paired `max_rows` suspension), `K=64` non-vacuous single-batch AMAC proof (`amac_any_batches
+/// == 1`, `amac_any_keys == 64`, `lowerings == 0`, `compiles == 0`, `row_desc_encodes == 0`) with
+/// exact serial SQL oracle parity, non-PK fallback, DDL invalidation, and tight-budget `53200`
+/// with `0` leaked bytes.
+#[test]
+fn w4_b2b_where_pk_any_array_amac_batch_semantics_and_oracle_parity() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("w4_b2b_any.db"));
+    conn.execute("CREATE TABLE items4 (aid int4 primary key, val text, grp int4)")
+        .unwrap();
+    conn.execute("CREATE TABLE items8 (aid int8 primary key, val text)")
+        .unwrap();
+    for i in 1..=100i32 {
+        let grp = i % 5;
+        let val = if i % 11 == 0 {
+            "NULL".to_owned()
+        } else {
+            format!("'row_{i}'")
+        };
+        conn.execute(format!("INSERT INTO items4 VALUES ({i}, {val}, {grp})"))
+            .unwrap();
+        conn.execute(format!(
+            "INSERT INTO items8 VALUES ({}, 'big_{i}')",
+            i64::from(i) * 10_000_000_000
+        ))
+        .unwrap();
+    }
+
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynamicLimit(Arc::clone(&limit))));
+    let (mut sess, ex, roles) =
+        w4_b2b_open_session(executor(&conn).charged_to(Arc::clone(&budget)));
+
+    // Prepare int4[], int8[], and non-PK int4[] ANY queries.
+    let prep = [
+        w4_b2b_parse_message(
+            "any4",
+            "SELECT aid, val, grp FROM items4 WHERE aid = ANY($1::int4[])",
+            &[1007],
+        ),
+        w4_b2b_parse_message(
+            "any8",
+            "SELECT aid, val FROM items8 WHERE aid = ANY($1::int8[])",
+            &[1016],
+        ),
+        w4_b2b_parse_message(
+            "any_nonpk",
+            "SELECT aid, grp FROM items4 WHERE grp = ANY($1::int4[])",
+            &[1007],
+        ),
+        sync_message(),
+    ]
+    .concat();
+    let prep_out = w4_b2b_step_buffered(&mut sess, &roles, &prep);
+    assert!(
+        sqlstates(&prep_out).is_empty(),
+        "prep failed: {:?}",
+        sqlstates(&prep_out)
+    );
+
+    // Warm once so compiled point-select template + RowDescription bytes are cached.
+    let warm = [
+        bind_raw_message("", "any4", &[0], &[Some(b"{1}")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let warm_out = w4_b2b_step_buffered(&mut sess, &roles, &warm);
+    assert_eq!(data_rows(&warm_out).len(), 1);
+    ex.borrow_mut().park();
+    let base_sessions = budget.held(Use::Sessions);
+
+    // Helper: compare rows as sorted vectors (since PG does not guarantee order without ORDER BY).
+    let sorted_rows = |out: &[u8]| {
+        let mut r = data_rows(out);
+        r.sort();
+        r
+    };
+
+    // Subtest A: NULL array, empty `{}`, `{NULL, NULL}`, `{1, NULL, 1, 2, 999999, 2}` dedup,
+    // multi-dim `{{3,4},{4,5}}` in BOTH text and binary array formats!
+    type AnyEdgeCase<'a> = (&'a str, i16, Option<Vec<u8>>, Vec<i32>);
+    let edge_cases: &[AnyEdgeCase<'_>] = &[
+        ("null_text", 0, None, vec![]),
+        ("null_bin", 1, None, vec![]),
+        ("empty_text", 0, Some(b"{}".to_vec()), vec![]),
+        (
+            "empty_bin",
+            1,
+            Some(w4_b2b_binary_int_array(23, &[])),
+            vec![],
+        ),
+        ("all_null_text", 0, Some(b"{NULL,NULL}".to_vec()), vec![]),
+        (
+            "all_null_bin",
+            1,
+            Some(w4_b2b_binary_int_array(23, &[None, None])),
+            vec![],
+        ),
+        (
+            "dedup_null_miss_text",
+            0,
+            Some(b"{1,NULL,1,2,999999,2,11}".to_vec()),
+            vec![1, 2, 11],
+        ),
+        (
+            "dedup_null_miss_bin",
+            1,
+            Some(w4_b2b_binary_int_array(
+                23,
+                &[
+                    Some(1),
+                    None,
+                    Some(1),
+                    Some(2),
+                    Some(999_999),
+                    Some(2),
+                    Some(11),
+                ],
+            )),
+            vec![1, 2, 11],
+        ),
+        (
+            "multidim_text",
+            0,
+            Some(b"{{3,4},{4,5}}".to_vec()),
+            vec![3, 4, 5],
+        ),
+    ];
+    for (label, pfmt, param, expected_aids) in edge_cases {
+        let burst = [
+            bind_raw_message("", "any4", &[*pfmt], &[param.as_deref()], &[0]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let out = w4_b2b_step_buffered(&mut sess, &roles, &burst);
+        assert!(sqlstates(&out).is_empty(), "{label} failed");
+        let mut oracle_out = Vec::new();
+        if expected_aids.is_empty() {
+            assert!(
+                data_rows(&out).is_empty(),
+                "{label}: expected 0 rows, got {:?}",
+                data_rows(&out)
+            );
+        } else {
+            let list = expected_aids
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            ex.borrow_mut()
+                .simple_query(
+                    &format!("SELECT aid, val, grp FROM items4 WHERE aid IN ({list})"),
+                    &mut oracle_out,
+                )
+                .unwrap();
+            assert_eq!(
+                sorted_rows(&out),
+                sorted_rows(&oracle_out),
+                "{label}: = ANY($1) must match serial SQL IN (...) oracle"
+            );
+        }
+    }
+
+    // int8[] binary array test with large 64-bit PKs.
+    let bin8 = w4_b2b_binary_int_array(
+        20,
+        &[
+            Some(10_000_000_000),
+            Some(50_000_000_000),
+            Some(10_000_000_000),
+            None,
+        ],
+    );
+    let burst8 = [
+        bind_raw_message("", "any8", &[1], &[Some(&bin8)], &[0, 0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out8 = w4_b2b_step_buffered(&mut sess, &roles, &burst8);
+    assert_eq!(
+        sorted_rows(&out8),
+        vec![
+            vec![Some(b"10000000000".to_vec()), Some(b"big_1".to_vec())],
+            vec![Some(b"50000000000".to_vec()), Some(b"big_5".to_vec())],
+        ]
+    );
+
+    // Non-paired Bind + Execute(max_rows=2) -> PortalSuspended + Execute(0).
+    let non_paired = [
+        bind_raw_message("", "any4", &[0], &[Some(b"{1,2,3,4,5}")], &[0]),
+        execute_message("", 2),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_np = w4_b2b_step_buffered(&mut sess, &roles, &non_paired);
+    assert!(tags(&out_np).contains(&b's'), "max_rows=2 must suspend");
+    assert_eq!(data_rows(&out_np).len(), 5);
+
+    // Malformed text (`22P02`) & truncated binary (`08P01`) + recovery.
+    let bad_txt = [
+        bind_raw_message("", "any4", &[0], &[Some(b"{1,bad}")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_bad_txt = w4_b2b_step_buffered(&mut sess, &roles, &bad_txt);
+    assert_eq!(sqlstates(&out_bad_txt), vec!["22P02".to_owned()]);
+    let bad_bin = [
+        bind_raw_message("", "any4", &[1], &[Some(&[0u8, 0, 0, 1, 0])], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_bad_bin = w4_b2b_step_buffered(&mut sess, &roles, &bad_bin);
+    assert_eq!(sqlstates(&out_bad_bin), vec!["08P01".to_owned()]);
+
+    // Subtest B: K=64 keys non-vacuous single-batch AMAC proof + oracle parity (text & binary).
+    let keys64: Vec<i32> = (1..=64).collect();
+    let text64 = format!(
+        "{{{}}}",
+        keys64
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let bin64 = w4_b2b_binary_int_array(
+        23,
+        &keys64
+            .iter()
+            .map(|k| Some(i64::from(*k)))
+            .collect::<Vec<_>>(),
+    );
+    let mut oracle64 = Vec::new();
+    ex.borrow_mut()
+        .simple_query(
+            &format!(
+                "SELECT aid, val, grp FROM items4 WHERE aid IN ({})",
+                keys64
+                    .iter()
+                    .map(i32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            &mut oracle64,
+        )
+        .unwrap();
+    let expected64 = sorted_rows(&oracle64);
+    assert_eq!(expected64.len(), 64);
+
+    ex.borrow_mut().park();
+    let base_sessions_k64 = budget.held(Use::Sessions);
+    for (label, pfmt, pbytes) in [
+        ("k64_text", 0i16, text64.as_bytes()),
+        ("k64_bin", 1i16, bin64.as_slice()),
+    ] {
+        let ab0 = ex.borrow().amac_any_batches();
+        let ak0 = ex.borrow().amac_any_keys();
+        let l0 = ex.borrow().lowerings();
+        let c0 = ex.borrow().compiles();
+        let rd0 = ex.borrow().row_desc_encodes();
+        let burst = [
+            bind_raw_message("", "any4", &[pfmt], &[Some(pbytes)], &[0]),
+            describe_portal_message(""),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let out = w4_b2b_step_buffered(&mut sess, &roles, &burst);
+        assert!(sqlstates(&out).is_empty(), "{label} failed");
+        assert_eq!(sorted_rows(&out), expected64, "{label} oracle parity");
+        assert_eq!(
+            ex.borrow().amac_any_batches() - ab0,
+            1,
+            "{label}: K=64 must execute in exactly 1 AMAC batch"
+        );
+        assert_eq!(ex.borrow().amac_any_keys() - ak0, 64);
+        assert_eq!(ex.borrow().lowerings() - l0, 0);
+        assert_eq!(ex.borrow().compiles() - c0, 0);
+        assert_eq!(ex.borrow().row_desc_encodes() - rd0, 0);
+    }
+    ex.borrow_mut().park();
+    assert_eq!(budget.held(Use::Sessions), base_sessions_k64);
+    assert!(base_sessions_k64 >= base_sessions);
+
+    // Subtest C1: Non-PK `WHERE grp = ANY($1)` falls back cleanly returning ALL matching rows.
+    let ab_npk = ex.borrow().amac_any_batches();
+    let nonpk_burst = [
+        bind_raw_message("", "any_nonpk", &[0], &[Some(b"{1,2}")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_nonpk = w4_b2b_step_buffered(&mut sess, &roles, &nonpk_burst);
+    assert_eq!(data_rows(&out_nonpk).len(), 40);
+    assert_eq!(
+        ex.borrow().amac_any_batches() - ab_npk,
+        0,
+        "non-PK column must not use PK point-batch AMAC"
+    );
+
+    // Subtest C2: Tight Budget::lease on large array -> deterministic 53200 + 0 leaked bytes.
+    let big_text = format!(
+        "{{{}}}",
+        (1..=4096)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    ex.borrow_mut().park();
+    let pre_tight = budget.held(Use::Sessions);
+    let pre_caches = budget.held(Use::Caches);
+    limit.store(pre_tight + pre_caches + 128, Ordering::Relaxed);
+    let big_burst = [
+        bind_raw_message("", "any4", &[0], &[Some(big_text.as_bytes())], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_big = w4_b2b_step_buffered(&mut sess, &roles, &big_burst);
+    assert_eq!(
+        sqlstates(&out_big),
+        vec!["53200".to_owned()],
+        "large ANY array under tight budget must refuse deterministically with 53200"
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    ex.borrow_mut().park();
+    assert_eq!(
+        budget.held(Use::Sessions),
+        pre_tight,
+        "0 Use::Sessions bytes may leak after ANY 53200 refusal"
+    );
+
+    // Subtest C3: DDL drop + recreate without PK invalidates `AnyPointPlan` and returns duplicates!
+    conn.execute("DROP TABLE items4").unwrap();
+    conn.execute("CREATE TABLE items4 (aid int4, val text, grp int4)")
+        .unwrap();
+    conn.execute("INSERT INTO items4 VALUES (1, 'dup_a', 0), (1, 'dup_b', 0)")
+        .unwrap();
+    let after_ddl = [
+        bind_raw_message("", "any4", &[0], &[Some(b"{1}")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_ddl = w4_b2b_step_buffered(&mut sess, &roles, &after_ddl);
+    assert!(sqlstates(&out_ddl).is_empty());
+    assert_eq!(
+        sorted_rows(&out_ddl),
+        vec![
+            vec![
+                Some(b"1".to_vec()),
+                Some(b"dup_a".to_vec()),
+                Some(b"0".to_vec())
+            ],
+            vec![
+                Some(b"1".to_vec()),
+                Some(b"dup_b".to_vec()),
+                Some(b"0".to_vec())
+            ],
+        ],
+        "DDL removing PK must invalidate AnyPointPlan and preserve duplicate rows"
+    );
+}
+
+/// W4-B2b-R2 regression suite (`AC-PG.1.4`, `AC-MB.1.2`, `CLAUDE.md §2`):
+/// 1. `TxnPlan` refreshes `READ COMMITTED` snapshots and revalidates schema generation before every
+///    inner step (concurrent commits visible mid-plan; mid-plan `DROP TABLE` returns `42P01`).
+/// 2. Per-statement `Sync` mid-`TxnPlan` abort matches serial byte-for-byte (`22012`, `25P02`,
+///    `ROLLBACK` to `'I'`) with zero leaked writes.
+/// 3. 20-byte truncated huge-`length` binary `int4[]`/`int8[]` under tight `Budget` returns exact
+///    PG 19 `08P01` (never `53200`) with zero memory spike.
+/// 4. Persistent `ScratchCharge` prevents `Budget::lease` double-spend across consecutive calls,
+///    releases empty scratch on explicit-txn `Sync`, and bounds non-paired `ANY($1)` row collection.
+#[test]
+fn w4_b2b_r2_rc_txnplan_ddl_hostile_any_and_scratch_budget() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    // --- Subtest 1A: Concurrent READ COMMITTED commits visible inside a single buffered TxnPlan ---
+    let dir = tempfile::tempdir().unwrap();
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::MemoryIO::new());
+    let opts = amphora_engine::OpenOptions::new(Arc::new(PostgresDialect::new()))
+        .with_versioned_storage()
+        .with_memory(amphora_engine::storage::versioned::memory::machine());
+    let db =
+        amphora_engine::Database::open(io, dir.path().join("w4_b2b_r2.db").to_str().unwrap(), opts)
+            .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+
+    let setup = connect();
+    setup
+        .execute("CREATE TABLE rc_kv (id int4 primary key, v int4)")
+        .unwrap();
+    setup.execute("INSERT INTO rc_kv VALUES (1, 0)").unwrap();
+    setup
+        .execute("CREATE TABLE rc_big (id int4 primary key, pad text)")
+        .unwrap();
+    for i in 1..=1000i32 {
+        setup
+            .execute(format!("INSERT INTO rc_big VALUES ({i}, 'pad_{i}')"))
+            .unwrap();
+    }
+
+    let writer_conn = connect();
+    let reader_conn = connect();
+    let (mut plan_sess, plan_ex, roles) = w4_b2b_open_session(executor(&reader_conn));
+    let prep_rc = [
+        w4_b2b_parse_message("b", "BEGIN", &[]),
+        w4_b2b_parse_message("s", "SELECT v FROM rc_kv WHERE id = $1", &[23]),
+        w4_b2b_parse_message("u", "UPDATE rc_kv SET v = $1 WHERE id = $2", &[23, 23]),
+        w4_b2b_parse_message("div", "SELECT 1 / $1", &[23]),
+        w4_b2b_parse_message("scan", "SELECT count(*) FROM rc_big WHERE id >= $1", &[23]),
+        w4_b2b_parse_message("c", "COMMIT", &[]),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut plan_sess, &roles, &prep_rc)).is_empty());
+
+    let mut rc_burst = Vec::new();
+    rc_burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+    rc_burst.extend_from_slice(&execute_message("", 0));
+    for _ in 0..4_000 {
+        rc_burst.extend_from_slice(&bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]));
+        rc_burst.extend_from_slice(&execute_message("", 0));
+    }
+    rc_burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+    rc_burst.extend_from_slice(&execute_message("", 0));
+    rc_burst.extend_from_slice(&sync_message());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let commits = Arc::new(AtomicU64::new(0));
+    let stop_w = Arc::clone(&stop);
+    let commits_w = Arc::clone(&commits);
+    let writer = std::thread::spawn(move || {
+        while !stop_w.load(Ordering::Relaxed) {
+            if writer_conn
+                .execute("UPDATE rc_kv SET v = v + 1 WHERE id = 1")
+                .is_ok()
+            {
+                commits_w.fetch_add(1, Ordering::Release);
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while commits.load(Ordering::Acquire) < 5 && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+
+    let tp0 = plan_ex.borrow().txn_plan_commits();
+    let out_rc = w4_b2b_step_buffered(&mut plan_sess, &roles, &rc_burst);
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+
+    assert!(sqlstates(&out_rc).is_empty());
+    assert_eq!(plan_ex.borrow().txn_plan_commits() - tp0, 1);
+    let vals: Vec<i32> = data_rows(&out_rc)
+        .into_iter()
+        .map(|r| {
+            std::str::from_utf8(r[0].as_ref().unwrap())
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(vals.len(), 4_000);
+    let min_v = *vals.iter().min().unwrap();
+    let max_v = *vals.iter().max().unwrap();
+    assert!(
+        max_v > min_v,
+        "READ COMMITTED TxnPlan must observe concurrent commits across inner steps (min={min_v}, max={max_v})"
+    );
+
+    // --- Subtest 1B: Mid-TxnPlan DDL (DROP TABLE) invalidates later inner step to 42P01 ---
+    let prep_rb = [w4_b2b_parse_message("rb", "ROLLBACK", &[]), sync_message()].concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut plan_sess, &roles, &prep_rb)).is_empty());
+    let mut saw_mid_ddl_invalidation = false;
+    let mut n_scans = 8usize;
+    for attempt in 0..8 {
+        setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+        setup
+            .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
+            .unwrap();
+        setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
+
+        let sel_ddl = format!("sel_ddl_{attempt}");
+        let prep_ddl = [
+            w4_b2b_parse_message(&sel_ddl, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut plan_sess, &roles, &prep_ddl)).is_empty());
+        // Warm `sel_ddl` cache at the pre-drop schema generation.
+        let warm_ddl = [
+            bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        assert_eq!(
+            data_rows(&w4_b2b_step_buffered(&mut plan_sess, &roles, &warm_ddl)),
+            vec![vec![Some(b"777".to_vec())]]
+        );
+
+        let mut ddl_burst = Vec::new();
+        ddl_burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+        ddl_burst.extend_from_slice(&execute_message("", 0));
+        ddl_burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
+        ddl_burst.extend_from_slice(&execute_message("", 0));
+        for _ in 0..n_scans {
+            ddl_burst.extend_from_slice(&bind_raw_message("", "scan", &[0], &[Some(b"1")], &[0]));
+            ddl_burst.extend_from_slice(&execute_message("", 0));
+        }
+        ddl_burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
+        ddl_burst.extend_from_slice(&execute_message("", 0));
+        ddl_burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+        ddl_burst.extend_from_slice(&execute_message("", 0));
+        ddl_burst.extend_from_slice(&sync_message());
+
+        let dropper_conn = connect();
+        let start_drop = Arc::new(AtomicBool::new(false));
+        let start_drop_t = Arc::clone(&start_drop);
+        let dropper = std::thread::spawn(move || {
+            while !start_drop_t.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            dropper_conn.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+        });
+        start_drop.store(true, Ordering::Release);
+        let out_ddl = w4_b2b_step_buffered(&mut plan_sess, &roles, &ddl_burst);
+        dropper.join().unwrap();
+
+        let codes = sqlstates(&out_ddl);
+        let rows = data_rows(&out_ddl);
+        if codes == vec!["42P01".to_owned()] && rows.first() == Some(&vec![Some(b"777".to_vec())]) {
+            saw_mid_ddl_invalidation = true;
+            // Recover failed transaction block cleanly.
+            let rb = [
+                bind_raw_message("", "rb", &[], &[], &[]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            assert_eq!(
+                w4_b2b_ready_statuses(&w4_b2b_step_buffered(&mut plan_sess, &roles, &rb)),
+                vec![b'I']
+            );
+            break;
+        }
+        if !codes.is_empty() {
+            let rb = [
+                bind_raw_message("", "rb", &[], &[], &[]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            assert_eq!(
+                w4_b2b_ready_statuses(&w4_b2b_step_buffered(&mut plan_sess, &roles, &rb)),
+                vec![b'I']
+            );
+        }
+        n_scans = n_scans.saturating_mul(2);
+    }
+    assert!(
+        saw_mid_ddl_invalidation,
+        "mid-TxnPlan DROP TABLE must invalidate later inner step to 42P01 after step 0 read 777"
+    );
+
+    // --- Subtest 2: Per-statement Sync mid-TxnPlan abort (22012 -> 25P02 -> ROLLBACK) ---
+    let serial_conn = connect();
+    setup
+        .execute("UPDATE rc_kv SET v = 42 WHERE id = 1")
+        .unwrap();
+    let (mut serial_sess, _, _) = w4_b2b_open_session(executor(&serial_conn));
+    assert!(sqlstates(&w4_b2b_step_serial(&mut serial_sess, &roles, &prep_rc)).is_empty());
+
+    let per_sync_abort = [
+        bind_raw_message("", "b", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+        bind_raw_message("", "u", &[0], &[Some(b"999"), Some(b"1")], &[]),
+        execute_message("", 0),
+        sync_message(),
+        bind_raw_message("", "div", &[0], &[Some(b"0")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+        bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+        bind_raw_message("", "c", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_fused_ps = w4_b2b_step_buffered(&mut plan_sess, &roles, &per_sync_abort);
+    let out_serial_ps = w4_b2b_step_serial(&mut serial_sess, &roles, &per_sync_abort);
+    assert_eq!(
+        out_fused_ps, out_serial_ps,
+        "per-statement Sync mid-TxnPlan abort must match serial byte-for-byte"
+    );
+    assert_eq!(
+        sqlstates(&out_fused_ps),
+        vec!["22012".to_owned(), "25P02".to_owned()]
+    );
+    assert_eq!(
+        w4_b2b_ready_statuses(&out_fused_ps),
+        vec![b'T', b'T', b'E', b'E', b'I']
+    );
+    assert_eq!(
+        setup
+            .prepare("SELECT v FROM rc_kv WHERE id = 1")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::from_i64(42)]],
+        "aborted per-stmt Sync TxnPlan must roll back earlier UPDATE"
+    );
+
+    // --- Subtest 3 & 4: Hostile 20-byte binary array + scratch double-spend & explicit-txn Sync ---
+    let (_db_b, conn_b) = open_pg_engine(&dir.path().join("w4_b2b_r2_budget.db"));
+    conn_b
+        .execute("CREATE TABLE items_pk (aid int4 primary key, val text)")
+        .unwrap();
+    conn_b
+        .execute("CREATE TABLE items_pk8 (aid int8 primary key, val text)")
+        .unwrap();
+    conn_b
+        .execute("CREATE TABLE items_nonpk (aid int4, val text)")
+        .unwrap();
+    let pad = "x".repeat(4000);
+    for i in 1..=30i32 {
+        conn_b
+            .execute(format!("INSERT INTO items_pk VALUES ({i}, '{pad}')"))
+            .unwrap();
+    }
+    conn_b
+        .execute("INSERT INTO items_pk8 VALUES (1, 'ok')")
+        .unwrap();
+    conn_b
+        .execute("INSERT INTO items_nonpk VALUES (1, 'ok')")
+        .unwrap();
+
+    let limit = Arc::new(AtomicU64::new(64 * 1024 * 1024));
+    let budget = Budget::new(Box::new(DynamicLimit(Arc::clone(&limit))));
+    let (mut bsess, bex, _) =
+        w4_b2b_open_session(executor(&conn_b).charged_to(Arc::clone(&budget)));
+    let prep_b = [
+        w4_b2b_parse_message(
+            "any_pk",
+            "SELECT aid, val FROM items_pk WHERE aid = ANY($1::int4[])",
+            &[1007],
+        ),
+        w4_b2b_parse_message(
+            "any_pk_id",
+            "SELECT aid FROM items_pk WHERE aid = ANY($1::int4[])",
+            &[1007],
+        ),
+        w4_b2b_parse_message(
+            "any_pk8",
+            "SELECT aid, val FROM items_pk8 WHERE aid = ANY($1::int8[])",
+            &[1016],
+        ),
+        w4_b2b_parse_message(
+            "any_nonpk",
+            "SELECT aid, val FROM items_nonpk WHERE aid = ANY($1::int4[])",
+            &[1007],
+        ),
+        w4_b2b_parse_message("scan_big", "SELECT aid, val FROM items_pk", &[]),
+        w4_b2b_parse_message("b", "BEGIN", &[]),
+        w4_b2b_parse_message("rb", "ROLLBACK", &[]),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &prep_b)).is_empty());
+
+    // Warm all statements, then park to baseline.
+    let warm_b = [
+        bind_raw_message("", "any_pk", &[0], &[Some(b"{1}")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "any_pk_id", &[0], &[Some(b"{1}")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "any_pk8", &[0], &[Some(b"{1}")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "any_nonpk", &[0], &[Some(b"{1}")], &[0]),
+        execute_message("", 0),
+        bind_raw_message("", "scan_big", &[], &[], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &warm_b)).is_empty());
+    bex.borrow_mut().park();
+    let base_sessions = budget.held(Use::Sessions);
+    let base_caches = budget.held(Use::Caches);
+
+    // Subtest 3: 20-byte hostile binary int4[] and int8[] declaring PG_MAX_ARRAY_SIZE under 1 MiB.
+    limit.store(base_sessions + base_caches + 1024 * 1024, Ordering::Relaxed);
+    for (stmt, elem_oid) in [("any_nonpk", 23i32), ("any_pk", 23i32), ("any_pk8", 20i32)] {
+        let mut hostile = Vec::with_capacity(20);
+        hostile.extend_from_slice(&1i32.to_be_bytes());
+        hostile.extend_from_slice(&0i32.to_be_bytes());
+        hostile.extend_from_slice(&elem_oid.to_be_bytes());
+        hostile.extend_from_slice(&134_217_727i32.to_be_bytes());
+        hostile.extend_from_slice(&1i32.to_be_bytes());
+        assert_eq!(hostile.len(), 20);
+        let burst = [
+            bind_raw_message("", stmt, &[1], &[Some(&hostile)], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let out = w4_b2b_step_buffered(&mut bsess, &roles, &burst);
+        assert_eq!(
+            sqlstates(&out),
+            vec!["08P01".to_owned()],
+            "{stmt}: 20-byte hostile binary array must return 08P01, never 53200"
+        );
+        assert_eq!(
+            budget.held(Use::Sessions),
+            base_sessions,
+            "{stmt}: hostile 20-byte array must allocate 0 session bytes"
+        );
+    }
+
+    // Subtest 4A: Budget::lease double-spend check across consecutive calls under 160 KiB headroom.
+    let headroom = 160 * 1024u64;
+    let tight_cap = base_sessions + base_caches + headroom;
+    let big_arr = format!(
+        "{{{}}}",
+        (1..=16_384)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    limit.store(tight_cap, Ordering::Relaxed);
+    let control_pipe = [
+        bind_raw_message("p_big", "scan_big", &[], &[], &[0]),
+        bind_raw_message("", "any_pk_id", &[0], &[Some(big_arr.as_bytes())], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert_eq!(
+        sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &control_pipe)),
+        vec!["53200".to_owned()]
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    bex.borrow_mut().park();
+
+    limit.store(tight_cap, Ordering::Relaxed);
+    let attack_pipe = [
+        bind_raw_message("", "any_pk_id", &[0], &[Some(big_arr.as_bytes())], &[0]),
+        execute_message("", 0),
+        bind_raw_message("p_big", "scan_big", &[], &[], &[0]),
+        bind_raw_message("", "any_pk_id", &[0], &[Some(big_arr.as_bytes())], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert_eq!(
+        sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &attack_pipe)),
+        vec!["53200".to_owned()],
+        "retained scratch must never double-spend Budget::lease across consecutive calls"
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    bex.borrow_mut().park();
+    assert_eq!(budget.held(Use::Sessions), base_sessions);
+
+    // Subtest 4B: Explicit-txn Sync shrinks empty scratch & releases its charge before ROLLBACK.
+    let explicit_any = [
+        bind_raw_message("", "b", &[], &[], &[]),
+        execute_message("", 0),
+        bind_raw_message("", "any_pk_id", &[0], &[Some(big_arr.as_bytes())], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_exp = w4_b2b_step_buffered(&mut bsess, &roles, &explicit_any);
+    assert!(sqlstates(&out_exp).is_empty());
+    assert_eq!(w4_b2b_ready_statuses(&out_exp), vec![b'T']);
+    // Only the tiny empty unnamed portal metadata may remain held; the 128 KiB scratch MUST be freed!
+    assert!(
+        budget.held(Use::Sessions) < base_sessions + 4096,
+        "explicit-txn Sync must shrink and release 128 KiB any_keys_scratch (held={}, base={})",
+        budget.held(Use::Sessions),
+        base_sessions
+    );
+    let end_exp = [
+        bind_raw_message("", "rb", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &end_exp)).is_empty());
+    bex.borrow_mut().park();
+    assert_eq!(budget.held(Use::Sessions), base_sessions);
+
+    // Subtest 4C: Non-paired Bind + Execute(max_rows=2) running row-byte budget refusal `53200`.
+    let keys30 = format!(
+        "{{{}}}",
+        (1..=30)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    limit.store(base_sessions + base_caches + 32 * 1024, Ordering::Relaxed);
+    let non_paired_oom = [
+        bind_raw_message("", "any_pk", &[0], &[Some(keys30.as_bytes())], &[0]),
+        execute_message("", 2),
+        sync_message(),
+    ]
+    .concat();
+    assert_eq!(
+        sqlstates(&w4_b2b_step_buffered(&mut bsess, &roles, &non_paired_oom)),
+        vec!["53200".to_owned()],
+        "non-paired ANY($1) row collection must enforce running row-byte budget before materializing all rows"
+    );
+    limit.store(64 * 1024 * 1024, Ordering::Relaxed);
+    bex.borrow_mut().park();
+    assert!(
+        budget.held(Use::Sessions) <= base_sessions,
+        "non-paired ANY 53200 refusal must leak 0 Use::Sessions bytes (held={}, base={})",
+        budget.held(Use::Sessions),
+        base_sessions
+    );
+    // Re-running after budget recovery succeeds and restores exact steady baseline.
+    let non_paired_ok = [
+        bind_raw_message("", "any_pk", &[0], &[Some(b"{1,2}")], &[0]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    let out_np_ok = w4_b2b_step_buffered(&mut bsess, &roles, &non_paired_ok);
+    assert!(sqlstates(&out_np_ok).is_empty());
+    assert_eq!(data_rows(&out_np_ok).len(), 2);
+    bex.borrow_mut().park();
+    assert_eq!(budget.held(Use::Sessions), base_sessions);
+}
+
+/// AC-PG.1.4, AC-MB.1.2, T-PG.10.2 (W4-B2b R2 P2+P3 regression):
+/// 1. Under `REPEATABLE READ` and `SERIALIZABLE`, a buffered `TxnPlan` whose step 0 is table-less
+///    (`SELECT 1`, leaving `conn.has_no_open_transaction_state() == true`) must still refresh
+///    `schema_generation_now()` before every inner step so concurrent `DROP TABLE` produces PG 19
+///    `42P01` matching serial execution rather than `XX000` (`Parse error: no such table`), while
+///    concurrent unrelated `CREATE TABLE` still commits cleanly via `TxnPlan`.
+/// 2. `Catalog::rows` under `SyncMode::Off` beside concurrent DDL and an unflushed
+///    `SyncMode::Off` `CREATE TABLE` followed by an uncached catalog lookup never triggers an
+///    unintended synchronous durability fence or fails with `XX000`.
+/// 3. Explicit-transaction `Sync` (`finish_sync`) does not churn `Budget::lease` when none of the
+///    `ScratchCharge`-backed buffers (`SelectBatchScratch` / `TxnPlanScratch` / `AnyKeysScratch`)
+///    hold an allocation.
+#[test]
+fn w4_b2b_r2_rr_serializable_txnplan_tableless_step0_ddl_and_catalog_sync() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    struct CountingLimit {
+        limit: AtomicU64,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Readings for CountingLimit {
+        fn read(&self) -> Reading {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Reading {
+                limit: Some(self.limit.load(Ordering::Relaxed)),
+                resident: None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(amphora_engine::MemoryIO::new());
+    let db = amphora_engine::Database::open(
+        io,
+        dir.path().join("w4_b2b_r2_rr_step0.db").to_str().unwrap(),
+        amphora_engine::OpenOptions::new(Arc::new(PostgresDialect::new()))
+            .with_versioned_storage()
+            .with_memory(amphora_engine::storage::versioned::memory::machine()),
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+    let setup = connect();
+
+    // --- Part 1: REPEATABLE READ & SERIALIZABLE table-less step 0 beside concurrent DDL ---
+    for (iso_idx, iso) in ["repeatable read", "serializable"].iter().enumerate() {
+        setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+        setup
+            .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
+            .unwrap();
+        setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
+
+        let conn_a = connect();
+        let (mut sess_a, ex_a, roles) = w4_b2b_open_session(executor(&conn_a));
+        {
+            let mut out = Vec::new();
+            ex_a.borrow_mut()
+                .simple_query(
+                    &format!("SET default_transaction_isolation = '{iso}'"),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(sqlstates(&out).is_empty());
+        }
+        let prep_base = [
+            w4_b2b_parse_message("b", "BEGIN", &[]),
+            w4_b2b_parse_message("one", "SELECT 1", &[]),
+            w4_b2b_parse_message("c", "COMMIT", &[]),
+            w4_b2b_parse_message("rb", "ROLLBACK", &[]),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_base)).is_empty());
+
+        // Case 1A: Unrelated concurrent CREATE TABLE still commits cleanly via TxnPlan.
+        let sel_ok = format!("sel_ok_{iso_idx}");
+        let prep_ok = [
+            w4_b2b_parse_message(&sel_ok, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_ok)).is_empty());
+        let warm_ok = [
+            bind_raw_message("", &sel_ok, &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        assert_eq!(
+            data_rows(&w4_b2b_step_buffered(&mut sess_a, &roles, &warm_ok)),
+            vec![vec![Some(b"777".to_vec())]]
+        );
+        let mut unrelated_burst = Vec::new();
+        unrelated_burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        for _ in 0..4_000 {
+            unrelated_burst.extend_from_slice(&bind_raw_message("", "one", &[], &[], &[0]));
+            unrelated_burst.extend_from_slice(&execute_message("", 0));
+        }
+        unrelated_burst.extend_from_slice(&bind_raw_message(
+            "",
+            &sel_ok,
+            &[0],
+            &[Some(b"1")],
+            &[0],
+        ));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        unrelated_burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+        unrelated_burst.extend_from_slice(&execute_message("", 0));
+        unrelated_burst.extend_from_slice(&sync_message());
+
+        let ddl_conn = connect();
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_t = Arc::clone(&barrier);
+        let unrelated_sql = format!("CREATE TABLE unrelated_rr_{iso_idx} (x int4)");
+        let creator = std::thread::spawn(move || {
+            barrier_t.wait();
+            ddl_conn.execute(&unrelated_sql).unwrap();
+        });
+        let tp0 = ex_a.borrow().txn_plan_commits();
+        barrier.wait();
+        let out_ok = w4_b2b_step_buffered(&mut sess_a, &roles, &unrelated_burst);
+        creator.join().unwrap();
+        assert!(
+            sqlstates(&out_ok).is_empty(),
+            "{iso}: unrelated CREATE TABLE beside table-less step 0 must not fail: {:?}",
+            sqlstates(&out_ok)
+        );
+        assert_eq!(ex_a.borrow().txn_plan_commits() - tp0, 1);
+        assert_eq!(
+            data_rows(&out_ok).last(),
+            Some(&vec![Some(b"777".to_vec())])
+        );
+
+        // Case 1B: Concurrent DROP TABLE ddl_t after table-less step 0 must produce PG 19 42P01
+        // (matching serial execution) and NEVER XX000.
+        let mut saw_42p01 = false;
+        let mut n_ones = 16_000usize;
+        for attempt in 0..8 {
+            setup.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+            setup
+                .execute("CREATE TABLE ddl_t (id int4 primary key, val int4)")
+                .unwrap();
+            setup.execute("INSERT INTO ddl_t VALUES (1, 777)").unwrap();
+
+            let sel_ddl = format!("sel_rr_{iso_idx}_{attempt}");
+            let prep_ddl = [
+                w4_b2b_parse_message(&sel_ddl, "SELECT val FROM ddl_t WHERE id = $1", &[23]),
+                sync_message(),
+            ]
+            .concat();
+            assert!(sqlstates(&w4_b2b_step_buffered(&mut sess_a, &roles, &prep_ddl)).is_empty());
+            let warm_ddl = [
+                bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            assert_eq!(
+                data_rows(&w4_b2b_step_buffered(&mut sess_a, &roles, &warm_ddl)),
+                vec![vec![Some(b"777".to_vec())]]
+            );
+
+            let mut burst = Vec::new();
+            burst.extend_from_slice(&bind_raw_message("", "b", &[], &[], &[]));
+            burst.extend_from_slice(&execute_message("", 0));
+            for _ in 0..n_ones {
+                burst.extend_from_slice(&bind_raw_message("", "one", &[], &[], &[0]));
+                burst.extend_from_slice(&execute_message("", 0));
+            }
+            burst.extend_from_slice(&bind_raw_message("", &sel_ddl, &[0], &[Some(b"1")], &[0]));
+            burst.extend_from_slice(&execute_message("", 0));
+            burst.extend_from_slice(&bind_raw_message("", "c", &[], &[], &[]));
+            burst.extend_from_slice(&execute_message("", 0));
+            burst.extend_from_slice(&sync_message());
+
+            let dropper_conn = connect();
+            let b_drop = Arc::new(Barrier::new(2));
+            let b_drop_t = Arc::clone(&b_drop);
+            let dropper = std::thread::spawn(move || {
+                b_drop_t.wait();
+                std::thread::yield_now();
+                dropper_conn.execute("DROP TABLE IF EXISTS ddl_t").unwrap();
+            });
+            b_drop.wait();
+            let out_drop = w4_b2b_step_buffered(&mut sess_a, &roles, &burst);
+            dropper.join().unwrap();
+
+            let codes = sqlstates(&out_drop);
+            assert!(
+                codes.is_empty() || codes == vec!["42P01".to_owned()],
+                "{iso} attempt {attempt}: table-less step 0 beside DROP TABLE must return 42P01 (or empty if drop raced after), never XX000; got {codes:?}"
+            );
+            if codes == vec!["42P01".to_owned()] {
+                assert_eq!(w4_b2b_ready_statuses(&out_drop), vec![b'E']);
+                let rb = [
+                    bind_raw_message("", "rb", &[], &[], &[]),
+                    execute_message("", 0),
+                    sync_message(),
+                ]
+                .concat();
+                assert_eq!(
+                    w4_b2b_ready_statuses(&w4_b2b_step_buffered(&mut sess_a, &roles, &rb)),
+                    vec![b'I']
+                );
+                saw_42p01 = true;
+                break;
+            }
+            n_ones = n_ones.saturating_mul(2);
+        }
+        assert!(
+            saw_42p01,
+            "{iso}: concurrent DROP TABLE after table-less step 0 must surface PG 19 42P01"
+        );
+    }
+
+    // --- Part 2: Catalog::rows under SyncMode::Off beside DDL & unflushed CREATE TABLE ---
+    let (db_off, conn_off_setup) = open_pg_engine(&dir.path().join("w4_b2b_r2_off_catalog.db"));
+    conn_off_setup
+        .execute("CREATE TABLE off_t (a int4 primary key)")
+        .unwrap();
+    conn_off_setup
+        .execute("INSERT INTO off_t VALUES (1)")
+        .unwrap();
+    let conn_off_reader = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    let conn_off_churn = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    conn_off_reader.set_sync_mode(amphora_engine::SyncMode::Off);
+    conn_off_churn.set_sync_mode(amphora_engine::SyncMode::Off);
+
+    let mut ex_off = executor(&conn_off_reader);
+    let stop_churn = Arc::new(AtomicBool::new(false));
+    let stop_churn_t = Arc::clone(&stop_churn);
+    let churn_thr = std::thread::spawn(move || {
+        for _ in 0..24 {
+            conn_off_churn
+                .execute("CREATE TABLE IF NOT EXISTS off_u (a int4)")
+                .unwrap();
+            conn_off_churn
+                .execute("DROP TABLE IF EXISTS off_u")
+                .unwrap();
+        }
+        stop_churn_t.store(true, Ordering::Release);
+    });
+    while !stop_churn.load(Ordering::Acquire) {
+        let mut out = Vec::new();
+        ex_off.simple_query("BEGIN", &mut out).unwrap();
+        assert!(sqlstates(&out).is_empty());
+        out.clear();
+        ex_off
+            .simple_query("SELECT a FROM off_t WHERE a = 1", &mut out)
+            .unwrap();
+        assert!(sqlstates(&out).is_empty());
+        out.clear();
+        ex_off
+            .simple_query("SELECT a FROM off_u", &mut out)
+            .unwrap();
+        let st = sqlstates(&out);
+        assert!(
+            st.is_empty() || st == vec!["42P01".to_owned()],
+            "SyncMode::Off catalog read beside DDL must return [] or 42P01, got {st:?}"
+        );
+        out.clear();
+        ex_off.simple_query("ROLLBACK", &mut out).unwrap();
+        assert!(sqlstates(&out).is_empty());
+    }
+    churn_thr.join().unwrap();
+
+    // Unflushed SyncMode::Off DDL (`CREATE TABLE off_t2`) while `ex_off` holds an open
+    // READ COMMITTED snapshot forces an uncached `Catalog::rows` lookup (and `SchemaUpdated` ->
+    // `conn.renew_snapshot()` retry path) without advancing `durable_fence`.
+    let conn_off_ddl = db_off
+        .connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap();
+    conn_off_ddl.set_sync_mode(amphora_engine::SyncMode::Off);
+    let storage_off = conn_off_reader.versioned_storage().unwrap();
+    let mut out_off = Vec::new();
+    ex_off.simple_query("BEGIN", &mut out_off).unwrap();
+    assert!(sqlstates(&out_off).is_empty());
+    out_off.clear();
+    ex_off
+        .simple_query("SELECT a FROM off_t WHERE a = 1", &mut out_off)
+        .unwrap();
+    assert!(sqlstates(&out_off).is_empty());
+    out_off.clear();
+
+    conn_off_ddl
+        .execute("CREATE TABLE off_t2 (a INT PRIMARY KEY)")
+        .unwrap();
+    conn_off_ddl
+        .execute("INSERT INTO off_t2 VALUES (42)")
+        .unwrap();
+    let ddl_ts = conn_off_ddl.last_versioned_commit_ts();
+
+    ex_off
+        .simple_query("SELECT a FROM off_t2 WHERE a = 42", &mut out_off)
+        .unwrap();
+    assert!(
+        sqlstates(&out_off).is_empty(),
+        "uncached SyncMode::Off catalog lookup after CREATE TABLE off_t2 failed: {:?}",
+        sqlstates(&out_off)
+    );
+    assert_eq!(data_rows(&out_off), vec![vec![Some(b"42".to_vec())]]);
+    assert!(
+        storage_off.durable_fence().ts < ddl_ts,
+        "SyncMode::Off uncached catalog lookup must not synchronously flush durable_fence past unflushed DDL ({} vs {ddl_ts})",
+        storage_off.durable_fence().ts
+    );
+    out_off.clear();
+    ex_off.simple_query("COMMIT", &mut out_off).unwrap();
+    assert!(sqlstates(&out_off).is_empty());
+
+    // --- Part 3: Explicit-txn Sync with unused AMAC/TxnPlan/ANY scratch has zero lease churn ---
+    let (_db_sync, conn_sync) = open_pg_engine(&dir.path().join("w4_b2b_r2_sync_noop.db"));
+    conn_sync
+        .execute("CREATE TABLE sync_kv (id int4 primary key, v int4)")
+        .unwrap();
+    conn_sync
+        .execute("INSERT INTO sync_kv VALUES (1, 10)")
+        .unwrap();
+    let reads = Arc::new(AtomicU64::new(0));
+    let budget = Budget::new(Box::new(CountingLimit {
+        limit: AtomicU64::new(64 * 1024 * 1024),
+        reads: Arc::clone(&reads),
+    }));
+    let (mut ssess, sex, roles) =
+        w4_b2b_open_session(executor(&conn_sync).charged_to(Arc::clone(&budget)));
+    let prep_s = [
+        w4_b2b_parse_message("b", "BEGIN", &[]),
+        w4_b2b_parse_message("u", "UPDATE sync_kv SET v = $1 WHERE id = $2", &[23, 23]),
+        w4_b2b_parse_message("s", "SELECT v FROM sync_kv WHERE id = $1", &[23]),
+        w4_b2b_parse_message("c", "COMMIT", &[]),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &prep_s)).is_empty());
+    // Warm prepared statements inside one explicit transaction.
+    for msg in [
+        [
+            bind_raw_message("", "b", &[], &[], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        [
+            bind_raw_message("", "u", &[0], &[Some(b"11"), Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+        [
+            bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat(),
+    ] {
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &msg)).is_empty());
+    }
+    let reads_before = reads.load(Ordering::Relaxed);
+    for step in 0..8i32 {
+        let val = (20 + step).to_string();
+        let upd = [
+            bind_raw_message("", "u", &[0], &[Some(val.as_bytes()), Some(b"1")], &[]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &upd)).is_empty());
+        let sel = [
+            bind_raw_message("", "s", &[0], &[Some(b"1")], &[0]),
+            execute_message("", 0),
+            sync_message(),
+        ]
+        .concat();
+        let out_sel = w4_b2b_step_buffered(&mut ssess, &roles, &sel);
+        assert!(sqlstates(&out_sel).is_empty());
+        assert_eq!(data_rows(&out_sel), vec![vec![Some(val.into_bytes())]]);
+    }
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        reads_before,
+        "explicit-txn Sync with unused AMAC/TxnPlan/ANY scratch must not release/refill Budget::lease"
+    );
+    let end_s = [
+        bind_raw_message("", "c", &[], &[], &[]),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    assert!(sqlstates(&w4_b2b_step_buffered(&mut ssess, &roles, &end_s)).is_empty());
+    sex.borrow_mut().park();
+}

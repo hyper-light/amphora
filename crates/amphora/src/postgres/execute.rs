@@ -45,8 +45,9 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
-    Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared, TxnControl,
-    bind_lowered, collect, setting_field, stored_row_bytes,
+    AnyKeysScratch, Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared,
+    SelectBatchScratch, TxnControl, TxnPlanScratch, bind_lowered, collect, setting_field,
+    stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -228,16 +229,49 @@ impl Drop for Kept {
     }
 }
 
+/// SQLite 3.54.1's `SQLITE_MAX_SCHEMA_RETRY` (`sqliteInt.h`, matching
+/// `crates/engine/statement.rs:finish_step`): bounds catalog re-reads under continuous DDL.
+const MAX_SCHEMA_RETRY: usize = 50;
+
 impl Catalog {
     fn rows(&self, sql: &str, binds: &[Value]) -> Option<Vec<Vec<Value>>> {
-        self.reads.set(self.reads.get().saturating_add(1));
-        let mut statement = self.conn.as_ref()?.prepare(sql).ok()?;
-        for (at, value) in binds.iter().enumerate() {
-            statement
-                .bind_at(NonZero::new(at.checked_add(1)?)?, value.clone())
-                .ok()?;
+        let conn = self.conn.as_ref()?;
+        let mut waited_fence = None;
+        for _ in 0..MAX_SCHEMA_RETRY {
+            if conn.is_interrupted() {
+                return None;
+            }
+            self.reads.set(self.reads.get().saturating_add(1));
+            let mut statement = conn.prepare(sql).ok()?;
+            for (at, value) in binds.iter().enumerate() {
+                statement
+                    .bind_at(NonZero::new(at.checked_add(1)?)?, value.clone())
+                    .ok()?;
+            }
+            match statement.run_collect_rows() {
+                Ok(rows) => return Some(rows),
+                Err(LimboError::SchemaUpdated) => {
+                    drop(statement);
+                    if conn.is_interrupted() {
+                        return None;
+                    }
+                    let storage = conn.versioned_storage()?;
+                    let published = storage.latest_published_fence();
+                    if waited_fence == Some(published) {
+                        return None;
+                    }
+                    waited_fence = Some(published);
+                    // Delegate snapshot and durability settlement to `conn.renew_snapshot()`,
+                    // which calls `Switch::settle_read_ts_on` and waits for durability only under
+                    // `SyncMode::Full` (never stalling `SyncMode::Off` or deferred async sessions).
+                    if conn.renew_snapshot().is_err() {
+                        return None;
+                    }
+                }
+                Err(_) => return None,
+            }
         }
-        statement.run_collect_rows().ok()
+        None
     }
 
     /// The answers given of the connection's schema as it is now, emptied first when it has
@@ -560,6 +594,73 @@ pub(super) struct LeasedCharge {
 impl Drop for LeasedCharge {
     fn drop(&mut self) {
         self.lease.give(self.bytes);
+    }
+}
+
+/// Persistent session-budget charge embedded inside reusable scratch buffers (`AC-MB.1.2`).
+///
+/// Grows strictly by charging only the positive delta before any heap allocation (never dropping
+/// existing coverage on growth failure) and reduces coverage only after backing capacity shrinks.
+#[derive(Default)]
+pub(super) struct ScratchCharge {
+    held: Option<LeasedCharge>,
+}
+
+impl ScratchCharge {
+    pub(super) fn charged_bytes(&self) -> usize {
+        self.held
+            .as_ref()
+            .map_or(0, |h| usize::try_from(h.bytes).unwrap_or(usize::MAX))
+    }
+
+    /// Charges only `needed - current` against `lease`, leaving prior coverage intact on refusal.
+    pub(super) fn ensure(
+        &mut self,
+        lease: Option<&Rc<Lease>>,
+        needed: usize,
+    ) -> Result<(), PgError> {
+        let Some(lease) = lease else {
+            return Ok(());
+        };
+        let current = self.charged_bytes();
+        if needed <= current {
+            return Ok(());
+        }
+        let delta = needed.saturating_sub(current);
+        let asked = u64::try_from(delta).unwrap_or(u64::MAX);
+        if lease.hold(asked).is_err() {
+            return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {delta}.")));
+        }
+        match &mut self.held {
+            Some(held) => held.bytes = held.bytes.saturating_add(asked),
+            None => {
+                self.held = Some(LeasedCharge {
+                    lease: Rc::clone(lease),
+                    bytes: asked,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Refunds coverage down to `actual_bytes` after backing buffers have already been shrunk.
+    pub(super) fn release_down_to(&mut self, actual_bytes: usize) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let target = u64::try_from(actual_bytes).unwrap_or(u64::MAX);
+        if target == 0 {
+            self.held = None;
+        } else if target < held.bytes {
+            let freed = held.bytes.saturating_sub(target);
+            held.lease.give(freed);
+            held.bytes = target;
+        }
+    }
+
+    pub(super) fn into_leased(mut self) -> Option<LeasedCharge> {
+        self.held.take()
     }
 }
 
@@ -1328,20 +1429,20 @@ pub struct Executor {
     path: SearchPath,
     pub(super) time_zone: TimeZone,
     default_gucs: bool,
-    clock: Box<dyn Fn() -> i64>,
+    pub(super) clock: Box<dyn Fn() -> i64>,
     pub(super) block: Block,
     /// The open transaction's start (`GetCurrentTransactionStartTimestamp`).
     pub(super) began: i64,
     /// The open transaction's isolation level (`XactIsoLevel`); READ COMMITTED out of one, 19's
     /// `default_transaction_isolation`.
-    level: Level,
+    pub(super) level: Level,
     /// Whether the open transaction is READ ONLY (`XactReadOnly`): what it would change is refused
     /// `25006`. READ WRITE out of one.
     read_only: bool,
     /// Whether the open transaction is DEFERRABLE (`XactDeferrable`).
     deferrable: bool,
     /// Whether a statement of the block has taken a snapshot (`FirstSnapshotSet`).
-    queried: bool,
+    pub(super) queried: bool,
     /// The Query a wait stopped, and the open transaction its statement waits for.
     stopped: Option<Stopped>,
     /// Why a stopped statement won't go on: its wait is part of a ring of waits, or went on too long.
@@ -1364,10 +1465,22 @@ pub struct Executor {
     budget: Option<Arc<Budget>>,
     /// Per-connection [`Lease`] over `budget` (`Use::Sessions`, `AC-MB.1.2`), serving per-message
     /// charges with zero global atomic traffic in steady state and releasing spare bytes when idle.
-    lease: Option<Rc<Lease>>,
+    pub(super) lease: Option<Rc<Lease>>,
     /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
     /// cleared immediately after each Bind and shrunk when idle).
     pub(super) stored_scratch: Rc<RefCell<Vec<Value>>>,
+    /// Reusable scratch for per-session buffered point-`SELECT` AMAC pipeline batching (cleared on
+    /// every exit via RAII guard, persistently charged for exact capacity, and shrunk to zero when
+    /// idle or under budget pressure).
+    pub(super) select_batch_scratch: Rc<RefCell<SelectBatchScratch>>,
+    /// Reusable scratch for complete-buffered `TxnPlan` step offsets (cleared on every exit via
+    /// RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or under
+    /// budget pressure).
+    pub(super) txn_plan_scratch: Rc<RefCell<TxnPlanScratch>>,
+    /// Reusable scratch for `WHERE pk = ANY($1)` deduplicated integer keys (cleared on every exit
+    /// via RAII guard, persistently charged for exact capacity, and shrunk to zero when idle or
+    /// under budget pressure).
+    pub(super) any_keys_scratch: Rc<RefCell<AnyKeysScratch>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -1393,6 +1506,16 @@ pub struct Executor {
     pub(super) lowerings: Cell<u64>,
     /// Full `RowDescription` wire encodings performed (0 when copying pre-encoded `WireResultMeta`).
     pub(super) row_desc_encodes: Cell<u64>,
+    /// Buffered pipelined point-`SELECT` runs executed via `try_stream_point_batch_fast_in_burst`.
+    pub(super) amac_select_batches: Cell<u64>,
+    /// Total point-`SELECT` operations served by AMAC pipeline batches.
+    pub(super) amac_select_ops: Cell<u64>,
+    /// Complete buffered explicit `BEGIN..COMMIT` transactions executed via fused `TxnPlan`.
+    pub(super) txn_plan_commits: Cell<u64>,
+    /// `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
+    pub(super) amac_any_batches: Cell<u64>,
+    /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
+    pub(super) amac_any_keys: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1545,6 +1668,9 @@ impl Executor {
             budget: None,
             lease: None,
             stored_scratch: Rc::new(RefCell::new(Vec::new())),
+            select_batch_scratch: Rc::new(RefCell::new(SelectBatchScratch::default())),
+            txn_plan_scratch: Rc::new(RefCell::new(TxnPlanScratch::default())),
+            any_keys_scratch: Rc::new(RefCell::new(AnyKeysScratch::default())),
             committer: None,
             storage,
             coalescer: None,
@@ -1556,6 +1682,11 @@ impl Executor {
             compiles: Cell::new(0),
             lowerings: Cell::new(0),
             row_desc_encodes: Cell::new(0),
+            amac_select_batches: Cell::new(0),
+            amac_select_ops: Cell::new(0),
+            txn_plan_commits: Cell::new(0),
+            amac_any_batches: Cell::new(0),
+            amac_any_keys: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -1608,6 +1739,15 @@ impl Executor {
         if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut() {
             scratch.clear();
             scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
         }
         self.release_idle_lease();
         self.conn = None;
@@ -1665,6 +1805,38 @@ impl Executor {
         0
     }
 
+    /// Number of buffered pipelined point-`SELECT` runs executed via
+    /// `Statement::try_stream_point_batch_fast_in_burst`.
+    #[must_use]
+    pub fn amac_select_batches(&self) -> u64 {
+        self.amac_select_batches.get()
+    }
+
+    /// Total pipelined point-`SELECT` operations served by AMAC pipeline batches.
+    #[must_use]
+    pub fn amac_select_ops(&self) -> u64 {
+        self.amac_select_ops.get()
+    }
+
+    /// Number of complete buffered explicit `BEGIN..COMMIT` transactions executed via fused
+    /// `TxnPlan`.
+    #[must_use]
+    pub fn txn_plan_commits(&self) -> u64 {
+        self.txn_plan_commits.get()
+    }
+
+    /// Number of `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
+    #[must_use]
+    pub fn amac_any_batches(&self) -> u64 {
+        self.amac_any_batches.get()
+    }
+
+    /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
+    #[must_use]
+    pub fn amac_any_keys(&self) -> u64 {
+        self.amac_any_keys.get()
+    }
+
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
     /// A pool running the engine's own `COMMIT` is not needed on versioned storage: the connection
     /// commits at deferred sync, without waiting for the disk, and its answers wait for the
@@ -1716,14 +1888,46 @@ impl Executor {
         })
     }
 
+    /// Shrinks every currently empty, unborrowed `ScratchCharge`-backed scratch buffer down to
+    /// zero capacity before releasing its persistent charge. Returns `true` iff any charged
+    /// allocation was reclaimed (zero-work no-op on steady-state paths whose scratch capacity is 0).
+    pub(super) fn shrink_empty_scratch(&self) -> bool {
+        let mut reclaimed = false;
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
+            && scratch.is_empty()
+            && scratch.has_allocation()
+        {
+            scratch.clear_and_shrink();
+            reclaimed = true;
+        }
+        reclaimed
+    }
+
     /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`), taking
-    /// spare bytes with zero global atomic traffic in steady state and refusing `53200` on OOM.
+    /// spare bytes with zero global atomic traffic in steady state, reclaiming empty scratch
+    /// allocations on budget pressure, and refusing `53200` on OOM.
     pub(super) fn lease_charge(&self, bytes: usize) -> Result<Option<LeasedCharge>, PgError> {
         let Some(lease) = &self.lease else {
             return Ok(None);
         };
         let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
-        if lease.hold(asked).is_err() {
+        if lease.hold(asked).is_err()
+            && (!self.shrink_empty_scratch() || lease.hold(asked).is_err())
+        {
             return Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {bytes}.")));
         }
@@ -1733,11 +1937,32 @@ impl Executor {
         }))
     }
 
+    /// Ensures `charge` covers `needed` bytes against this session's [`Lease`], reclaiming any
+    /// other empty scratch buffer before refusing `53200`.
+    pub(super) fn ensure_scratch_charge(
+        &self,
+        charge: &mut ScratchCharge,
+        needed: usize,
+    ) -> Result<(), PgError> {
+        if charge.ensure(self.lease.as_ref(), needed).is_ok() {
+            return Ok(());
+        }
+        if self.shrink_empty_scratch() {
+            charge.ensure(self.lease.as_ref(), needed)
+        } else {
+            let delta = needed.saturating_sub(charge.charged_bytes());
+            Err(PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {delta}.")))
+        }
+    }
+
     /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget` and shrinks
-    /// an empty parameter scratch allocation back to zero.
+    /// empty scratch allocations back to zero before releasing their charges.
     pub(super) fn release_idle_lease(&self) {
+        let _ = self.shrink_empty_scratch();
         if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
             && scratch.is_empty()
+            && scratch.capacity() > 0
         {
             scratch.shrink_to_fit();
         }
@@ -2992,6 +3217,15 @@ impl Executor {
             scratch.clear();
             scratch.shrink_to_fit();
         }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
         self.release_idle_lease();
     }
 
@@ -3126,7 +3360,7 @@ impl Executor {
     }
 
     /// How an Execute of the portal `name` ended: the messages until Sync are skipped after a refusal.
-    fn executed(
+    pub(super) fn executed(
         &mut self,
         name: &str,
         ran: Result<(), Stop>,
@@ -3171,7 +3405,7 @@ impl Executor {
 
     /// Submits any queued commit to the off-thread `Committer` at the `Statements` trait boundary,
     /// once every local `Statement` handle (including `CopyIn::insert`) has been dropped.
-    fn launch_commit(&mut self, flow: Flow, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+    pub(super) fn launch_commit(&mut self, flow: Flow, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if flow != Flow::Committing {
             return Ok(flow);
         }
@@ -3783,7 +4017,7 @@ impl Executor {
         }
     }
 
-    fn finish_extended_unit(
+    pub(super) fn finish_extended_unit(
         &mut self,
         done: Result<(), PgError>,
         out: &mut Vec<u8>,
@@ -4230,6 +4464,10 @@ impl Executor {
             }
         } else if self.block != Block::Explicit {
             self.release_idle_lease();
+        } else if self.shrink_empty_scratch()
+            && let Some(lease) = &self.lease
+        {
+            lease.release();
         }
         Ok(Flow::Done)
     }
@@ -4796,6 +5034,13 @@ impl Statements for Executor {
         };
         match kind {
             PairedKind::Select(id) => {
+                if self.block == Block::None
+                    && unit.pipeline.is_some()
+                    && let Some(flow) =
+                        self.try_bind_paired_select_amac_batch(&prepared, id, &unit, out)?
+                {
+                    return Ok(Some(flow));
+                }
                 let done = self.bind_paired_select(&prepared, id, unit, out);
                 self.finish_extended_unit(done, out).map(Some)
             }
@@ -4805,6 +5050,13 @@ impl Statements for Executor {
                 self.launch_commit(flow, out).map(Some)
             }
             PairedKind::Txn(control) => {
+                if let TxnControl::Begin { start_tag } = control
+                    && self.block == Block::None
+                    && unit.pipeline.is_some()
+                    && let Some(flow) = self.try_bind_paired_txn_plan(start_tag, &unit, out)?
+                {
+                    return Ok(Some(flow));
+                }
                 let ran = self.bind_paired_txn(control, unit, out);
                 let flow = self.executed("", ran, out)?;
                 self.launch_commit(flow, out).map(Some)
@@ -6091,6 +6343,16 @@ mod tests {
         assert_eq!(sqlstates(&out), vec!["53200".to_owned()]);
         executor.sync(&mut out).unwrap();
         assert_eq!(budget.held(Use::Sessions), before);
+
+        // AC-MB.1.2: `shrink_empty_scratch()` covers only `ScratchCharge`-backed buffers
+        // (preserving zero lease churn on `Block::Explicit` `Sync`), while idle `park()`
+        // reclaims empty `stored_scratch` capacity.
+        executor.stored_scratch.borrow_mut().reserve_exact(64);
+        assert!(executor.stored_scratch.borrow().capacity() >= 64);
+        assert!(!executor.shrink_empty_scratch());
+        assert!(executor.stored_scratch.borrow().capacity() >= 64);
+        executor.park();
+        assert_eq!(executor.stored_scratch.borrow().capacity(), 0);
     }
 
     /// CLAUDE.md section 2 (every cache has a bound) and AC-MB.1.2: what a session keeps of the

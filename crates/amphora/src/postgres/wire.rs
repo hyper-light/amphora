@@ -360,13 +360,21 @@ pub fn message(out: &mut Vec<u8>, tag: u8, body: impl FnOnce(&mut Vec<u8>)) -> R
     ))
 }
 
-/// Pre-framed 5-byte empty backend messages (`doc/src/sgml/protocol.sgml`).
+/// Pre-framed backend messages (`doc/src/sgml/protocol.sgml`).
 pub(super) const PARSE_COMPLETE: [u8; 5] = [b'1', 0, 0, 0, 4];
 pub(super) const BIND_COMPLETE: [u8; 5] = [b'2', 0, 0, 0, 4];
 pub(super) const CLOSE_COMPLETE: [u8; 5] = [b'3', 0, 0, 0, 4];
 pub(super) const EMPTY_QUERY_RESPONSE: [u8; 5] = [b'I', 0, 0, 0, 4];
 pub(super) const NO_DATA: [u8; 5] = [b'n', 0, 0, 0, 4];
 pub(super) const PORTAL_SUSPENDED: [u8; 5] = [b's', 0, 0, 0, 4];
+pub(super) const READY_FOR_QUERY_IDLE: [u8; 6] = [b'Z', 0, 0, 0, 5, b'I'];
+pub(super) const READY_FOR_QUERY_TX: [u8; 6] = [b'Z', 0, 0, 0, 5, b'T'];
+pub(super) const COMPLETE_SELECT_0: [u8; 14] = [
+    b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'0', 0,
+];
+pub(super) const COMPLETE_SELECT_1: [u8; 14] = [
+    b'C', 0, 0, 0, 13, b'S', b'E', b'L', b'E', b'C', b'T', b' ', b'1', 0,
+];
 
 /// Writes `value` in base 10 into `out` without allocating or invoking `std::fmt`.
 pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {

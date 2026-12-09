@@ -9,6 +9,7 @@ use super::extended::{Message, Paired, text};
 use super::scram::{self, Binding, ScramSecret, ScramServer};
 use super::wire::{self, Frame, PROTOCOL_3_2, PgError, Reader, SqlState};
 use amphora_engine::storage::versioned::switch::DurableFence;
+use std::cell::Cell;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -525,7 +526,7 @@ fn read_sasl_initial(body: &[u8]) -> Result<(&str, &[u8]), PgError> {
 
 /// The whole message `input` begins with, as [`Session::ready`] reads one; `None` for a partial
 /// or malformed one.
-fn whole(input: &[u8]) -> Option<(u8, &[u8], usize)> {
+pub(super) fn whole(input: &[u8]) -> Option<(u8, &[u8], usize)> {
     match wire::message_frame(input, ready_limit) {
         Ok(Frame::Whole {
             tag: Some(tag),
@@ -1109,19 +1110,25 @@ impl Session {
         if tag == b'B'
             && !skip
             && let Some(statements) = &mut self.statements
-            && let Some(unit) = Paired::read(body, input.get(len..).unwrap_or_default(), whole)
-            && let Some(consumed) = len.checked_add(unit.then)
-            && let Some(flow) = statements.bind_execute(unit, out)?
+            && let Some(mut unit) = Paired::read(body, input.get(len..).unwrap_or_default(), whole)
+            && let Some(consumed_base) = len.checked_add(unit.then)
         {
-            let next = self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
-            if next != Next::Close {
-                self.phase = Phase::Ready {
-                    startup,
-                    skip_to_sync: skip,
-                    activity: next_activity,
-                };
+            let extra_consumed = Cell::new(0usize);
+            let tail = input.get(consumed_base..).unwrap_or_default();
+            unit.attach_pipeline(tail, &extra_consumed);
+            if let Some(flow) = statements.bind_execute(unit, out)? {
+                let consumed = consumed_base.saturating_add(extra_consumed.get());
+                let next =
+                    self.settle(Origin::Execute, flow, &mut skip, &mut next_activity, out)?;
+                if next != Next::Close {
+                    self.phase = Phase::Ready {
+                        startup,
+                        skip_to_sync: skip,
+                        activity: next_activity,
+                    };
+                }
+                return Ok(Step { consumed, next });
             }
-            return Ok(Step { consumed, next });
         }
         match tag {
             // Terminate and Sync end a skip to Sync; everything else waits it out
