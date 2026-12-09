@@ -249,6 +249,7 @@ pub fn message_frame(
 
 /// A cursor over one message's body; each read fails rather than run past the end, with
 /// PostgreSQL's words for it (`src/backend/libpq/pqformat.c`).
+#[derive(Clone, Copy)]
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
@@ -352,6 +353,47 @@ pub fn message(out: &mut Vec<u8>, tag: u8, body: impl FnOnce(&mut Vec<u8>)) -> R
         SqlState::INTERNAL_ERROR,
         "a message longer than the protocol's length word",
     ))
+}
+
+/// Pre-framed 5-byte empty backend messages (`doc/src/sgml/protocol.sgml`).
+pub(super) const PARSE_COMPLETE: [u8; 5] = [b'1', 0, 0, 0, 4];
+pub(super) const BIND_COMPLETE: [u8; 5] = [b'2', 0, 0, 0, 4];
+pub(super) const CLOSE_COMPLETE: [u8; 5] = [b'3', 0, 0, 0, 4];
+pub(super) const EMPTY_QUERY_RESPONSE: [u8; 5] = [b'I', 0, 0, 0, 4];
+pub(super) const NO_DATA: [u8; 5] = [b'n', 0, 0, 0, 4];
+pub(super) const PORTAL_SUSPENDED: [u8; 5] = [b's', 0, 0, 0, 4];
+
+/// Writes `value` in base 10 into `out` without allocating or invoking `std::fmt`.
+pub(super) fn write_i64_decimal(out: &mut Vec<u8>, value: i64) {
+    let mut buf = [0u8; 20];
+    let mut mag = value.unsigned_abs();
+    let mut at = buf.len();
+    loop {
+        at = at.saturating_sub(1);
+        let digit = u8::try_from(mag.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+        if let Some(slot) = buf.get_mut(at) {
+            *slot = b'0'.saturating_add(digit);
+        }
+        mag = mag.checked_div(10).unwrap_or(0);
+        if mag == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push(b'-');
+    }
+    if let Some(digits) = buf.get(at..) {
+        out.extend_from_slice(digits);
+    }
+}
+
+/// Appends a `CommandComplete` (`'C'`) frame whose tag is `<prefix><count>` without allocating.
+pub(super) fn complete_count(out: &mut Vec<u8>, prefix: &[u8], count: i64) -> Result<(), PgError> {
+    message(out, b'C', |out| {
+        out.extend_from_slice(prefix);
+        write_i64_decimal(out, count);
+        out.push(0);
+    })
 }
 
 pub fn put_cstr(out: &mut Vec<u8>, text: &[u8]) {

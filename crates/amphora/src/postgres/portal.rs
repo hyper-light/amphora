@@ -17,7 +17,7 @@ use amphora_engine::{LimboError, Numeric, Statement, StepResult, Value as Stored
 use amphora_engine_parser::ast::{
     self as engine_ast, Expr as EngineExpr, Literal as EngineLiteral,
 };
-use amphora_pg_analysis::expr::{Series, Table};
+use amphora_pg_analysis::expr::{ExprId, Exprs, Series, Table};
 use amphora_pg_analysis::stmt::Command;
 use amphora_pg_analysis::{
     Array, Column, Expr, ExprKind, Field, Lowered, Query, Target, Value, analyze, binary, fields,
@@ -27,8 +27,10 @@ use amphora_pg_catalog::data::type_oid;
 use amphora_pg_parser::gram;
 use amphora_pg_parser::tree::{Node, NodeId, TransactionStmtKind, Tree};
 
-use super::execute::{Block, Executor, Stop, aborted, complete, engine, refusal, unparsed};
-use super::extended::{Formats, Object, Paired, Values, text};
+use super::execute::{
+    Block, Executor, LeasedCharge, Ran, Stop, aborted, complete, engine, refusal, unparsed,
+};
+use super::extended::{FormatSpec, Object, Paired, Values, text};
 use super::wire::{self, PgError, SqlState};
 use crate::memory::Charge;
 
@@ -122,6 +124,232 @@ impl FusedInsertPlan {
     }
 }
 
+/// Pre-encoded result column metadata shared by a [`Prepared`], its cached [`Analyzed`], and its
+/// portals. Pre-encoding both homogeneous `AllText` (`0`) and `AllBinary` (`1`) `RowDescription`
+/// wire frames once per schema generation eliminates per-`Describe`/per-`Execute` wire encoding
+/// while preserving exact fallback encoding for mixed or custom [`FormatSpec`]s.
+pub(super) struct WireResultMeta {
+    fields: Columns,
+    row_desc_text: Box<[u8]>,
+    row_desc_binary: Box<[u8]>,
+}
+
+impl WireResultMeta {
+    fn from_fields(fields: Columns) -> Result<Self, PgError> {
+        let mut text_buf = Vec::new();
+        super::execute::row_description(&mut text_buf, &fields, &FormatSpec::AllText { given: 0 })?;
+        let mut binary_buf = Vec::new();
+        super::execute::row_description(
+            &mut binary_buf,
+            &fields,
+            &FormatSpec::AllBinary { given: 1 },
+        )?;
+        Ok(Self {
+            fields,
+            row_desc_text: text_buf.into_boxed_slice(),
+            row_desc_binary: binary_buf.into_boxed_slice(),
+        })
+    }
+
+    pub(super) fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    /// Emits `RowDescription` using pre-encoded bytes for homogeneous text/binary formats, falling
+    /// back to live encoding for mixed or custom format lists.
+    fn write_row_description(
+        &self,
+        executor: &Executor,
+        out: &mut Vec<u8>,
+        formats: &FormatSpec,
+    ) -> Result<(), PgError> {
+        if formats.is_all_text() {
+            out.extend_from_slice(&self.row_desc_text);
+            Ok(())
+        } else if formats.is_all_binary() {
+            out.extend_from_slice(&self.row_desc_binary);
+            Ok(())
+        } else {
+            executor.write_row_description(out, &self.fields, formats)
+        }
+    }
+
+    fn held_bytes(&self) -> usize {
+        std::mem::size_of::<usize>()
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(fields_held_bytes(&self.fields))
+            .saturating_add(self.row_desc_text.len())
+            .saturating_add(self.row_desc_binary.len())
+    }
+}
+
+/// Plain transaction-control command with no extra transaction modes (`BEGIN`, `START TRANSACTION`,
+/// `COMMIT`, `ROLLBACK`), pre-classified once at `Parse` for zero-parse execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TxnControl {
+    Begin { start_tag: bool },
+    Commit,
+    Rollback,
+}
+
+/// Statement category eligible for unified `Bind + [Describe] + Execute` execution on the unnamed
+/// portal (`Statements::bind_execute`).
+pub(super) enum PairedKind {
+    Select(NodeId),
+    Dml(Command, NodeId),
+    Txn(TxnControl),
+}
+
+/// Value source for one engine `?k` parameter slot in a pre-lowered [`WireTemplatePlan`].
+enum ParamBinding {
+    /// Zero-based wire parameter index `$wire_idx + 1`, directly convertible to engine [`Stored`].
+    DirectWire { wire_idx: usize, type_oid: u32 },
+    /// Immutable constant value folded once when building the template.
+    Const(Stored),
+    /// Transaction timestamp (`CURRENT_TIMESTAMP`), bound from `Executor::began`.
+    CurrentTimestamp,
+}
+
+/// Pre-lowered engine SQL and bind-slot mapping compiled once per schema generation on
+/// [`Analyzed`]. Eliminates per-`Bind` `lower_without_fields` calls and SQL string construction
+/// across steady-state prepared `SELECT`, `UPDATE`, `INSERT`, and `DELETE`.
+struct WireTemplatePlan {
+    sql: Box<str>,
+    bindings: Box<[ParamBinding]>,
+    /// True when `NULL` wire values preserve exact PostgreSQL strict-NULL evaluation semantics
+    /// without needing plan-time `lower_without_fields` folding.
+    null_safe: bool,
+    /// True when every wire parameter can decode straight from PG wire bytes into engine `Stored`
+    /// with zero intermediate `PgValue` / `Vec<Option<Value>>` allocation.
+    direct_wire_decode: bool,
+}
+
+impl WireTemplatePlan {
+    fn held_bytes(&self) -> usize {
+        let bindings_extra = self
+            .bindings
+            .iter()
+            .map(|binding| match binding {
+                ParamBinding::Const(Stored::Text(t)) => t.as_str().len(),
+                ParamBinding::Const(Stored::Blob(b)) => b.len(),
+                ParamBinding::Const(Stored::Null | Stored::Numeric(_))
+                | ParamBinding::DirectWire { .. }
+                | ParamBinding::CurrentTimestamp => 0,
+            })
+            .fold(0usize, usize::saturating_add);
+        std::mem::size_of::<usize>()
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(self.sql.len())
+            .saturating_add(std::mem::size_of_val(self.bindings.as_ref()))
+            .saturating_add(bindings_extra)
+    }
+
+    /// Binds `?1..=?k` directly onto `statement` from pre-decoded wire `Stored` values.
+    fn bind_from_stored(
+        &self,
+        statement: &mut Statement,
+        wire: &[Stored],
+        began: i64,
+    ) -> Result<(), LimboError> {
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let value = match binding {
+                ParamBinding::DirectWire { wire_idx, .. } => {
+                    wire.get(*wire_idx).cloned().ok_or_else(|| {
+                        LimboError::InternalError("wire parameter out of bounds".to_owned())
+                    })?
+                }
+                ParamBinding::Const(val) => val.clone(),
+                ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+            };
+            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+                LimboError::InternalError("a statement has too many parameters".to_owned())
+            })?;
+            statement.bind_at(index, value)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes engine bind values from pre-decoded wire `Stored` values (for non-paired
+    /// portals or rare lock-wait/EPQ retries).
+    fn materialize_from_stored(
+        &self,
+        wire: &[Stored],
+        began: i64,
+    ) -> Result<Vec<Stored>, LimboError> {
+        let mut out = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            let value = match binding {
+                ParamBinding::DirectWire { wire_idx, .. } => {
+                    wire.get(*wire_idx).cloned().ok_or_else(|| {
+                        LimboError::InternalError("wire parameter out of bounds".to_owned())
+                    })?
+                }
+                ParamBinding::Const(val) => val.clone(),
+                ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+            };
+            out.push(value);
+        }
+        Ok(out)
+    }
+
+    /// Binds `?1..=?k` directly onto `statement` from decoded `Option<Value>` parameters.
+    fn bind_from_values(
+        &self,
+        statement: &mut Statement,
+        params: &[Option<Value>],
+        began: i64,
+    ) -> Result<(), LimboError> {
+        for (at, binding) in self.bindings.iter().enumerate() {
+            let value = match binding {
+                ParamBinding::DirectWire { wire_idx, type_oid } => match params.get(*wire_idx) {
+                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(None) => Stored::Null,
+                    None => {
+                        return Err(LimboError::InternalError(
+                            "wire parameter out of bounds".to_owned(),
+                        ));
+                    }
+                },
+                ParamBinding::Const(val) => val.clone(),
+                ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+            };
+            let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+                LimboError::InternalError("a statement has too many parameters".to_owned())
+            })?;
+            statement.bind_at(index, value)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes engine bind values from decoded `Option<Value>` parameters.
+    fn materialize_from_values(
+        &self,
+        params: &[Option<Value>],
+        began: i64,
+    ) -> Result<Vec<Stored>, LimboError> {
+        let mut out = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            let value = match binding {
+                ParamBinding::DirectWire { wire_idx, type_oid } => match params.get(*wire_idx) {
+                    Some(Some(val)) => to_engine(*type_oid, val)?,
+                    Some(None) => Stored::Null,
+                    None => {
+                        return Err(LimboError::InternalError(
+                            "wire parameter out of bounds".to_owned(),
+                        ));
+                    }
+                },
+                ParamBinding::Const(val) => val.clone(),
+                ParamBinding::CurrentTimestamp => Stored::from_i64(began),
+            };
+            out.push(value);
+        }
+        Ok(out)
+    }
+}
+
 /// A prepared statement (`CachedPlanSource`).
 pub(super) struct Prepared {
     sql: String,
@@ -131,8 +359,8 @@ pub(super) struct Prepared {
     what: What,
     /// `$n`'s types, `$1` first.
     params: Vec<u32>,
-    /// Its result's columns: none where it gives no rows.
-    fields: Option<Columns>,
+    /// Its result's columns and pre-encoded `RowDescription` bytes: none where it gives no rows.
+    meta: Option<Rc<WireResultMeta>>,
     /// Eligible plain single-row `INSERT` plan for pipeline fusion, if any.
     pub(super) fused: Option<Rc<FusedInsertPlan>>,
     /// Its analysis, which each Bind reuses while the schema it was made against stands
@@ -140,7 +368,7 @@ pub(super) struct Prepared {
     analyzed: RefCell<Option<Analyzed>>,
     /// The engine program the last of its runs to end ran (`CachedPlan`): none until one ends.
     compiled: RefCell<Option<Compiled>>,
-    _held: Option<Charge>,
+    _held: Option<LeasedCharge>,
 }
 
 /// A statement's analysis and the schema generation it was made at
@@ -149,24 +377,27 @@ pub(super) struct Prepared {
 struct Analyzed {
     generation: u64,
     query: Rc<Query>,
-    /// Its result's columns as that schema has them, which a portal's RowDescription sends.
-    fields: Option<Columns>,
-    /// Declared last so `query` and `fields` drop before their charge refunds to the budget.
-    _held: Option<Charge>,
+    /// Its result's columns and pre-encoded `RowDescription` bytes as that schema has them.
+    meta: Option<Rc<WireResultMeta>>,
+    /// Pre-lowered zero-alloc parameter template for steady-state Bind/Execute, when eligible.
+    template: Option<Rc<WireTemplatePlan>>,
+    /// Declared last so `query`, `meta`, and `template` drop before refunding to the lease.
+    _held: Option<LeasedCharge>,
 }
 
-/// An engine program, ready to run, and what it was compiled from: the lowered text and the
-/// schema generation. A Bind lowering to the same text at the same generation runs it rather
+/// An engine program, ready to run, and what it was compiled from: the lowered text (or `None`
+/// when compiled from `Analyzed::template` for `generation`) and the schema generation. A Bind
+/// lowering to the same text (or matching the same template) at the same generation runs it rather
 /// than compiling its own; the engine recompiles a program whose connection settings changed
 /// (its `PrepareContext`).
 pub(super) struct Compiled {
     statement: Statement,
-    sql: String,
+    sql: Option<String>,
     generation: u64,
     held: Option<Charge>,
 }
 
-/// How a paired SELECT's run was answered ([`Executor::bind_paired`]).
+/// How a paired SELECT's run was answered ([`Executor::bind_paired_select`]).
 enum Sent {
     /// Its rows and CommandComplete, or its refusal, answered at its Execute.
     Run(Result<(), PgError>),
@@ -198,7 +429,24 @@ impl Keep {
         if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
             *kept = Some(Compiled {
                 statement,
-                sql,
+                sql: Some(sql),
+                generation: self.generation,
+                held: self.held,
+            });
+        }
+    }
+
+    /// Gives `statement`, compiled from the prepared statement's [`WireTemplatePlan`], back with
+    /// zero `String` allocation.
+    pub(super) fn give_back_template(self, mut statement: Statement) {
+        if statement.reset().is_err() {
+            return;
+        }
+        statement.clear_bindings();
+        if let Ok(mut kept) = self.home.compiled.try_borrow_mut() {
+            *kept = Some(Compiled {
+                statement,
+                sql: None,
                 generation: self.generation,
                 held: self.held,
             });
@@ -212,7 +460,18 @@ impl Prepared {
     /// program this run compiles takes its place.
     fn take_compiled(&self, sql: &str, generation: u64) -> Option<(Statement, Option<Charge>)> {
         let kept = self.compiled.try_borrow_mut().ok()?.take()?;
-        if kept.generation == generation && kept.sql == sql {
+        if kept.generation == generation && kept.sql.as_deref() == Some(sql) {
+            Some((kept.statement, kept.held))
+        } else {
+            None
+        }
+    }
+
+    /// Its kept template program, taken to run, where it was compiled from the statement's
+    /// [`WireTemplatePlan`] at `generation` (zero SQL string comparison).
+    fn take_template_compiled(&self, generation: u64) -> Option<(Statement, Option<Charge>)> {
+        let kept = self.compiled.try_borrow_mut().ok()?.take()?;
+        if kept.generation == generation && kept.sql.is_none() {
             Some((kept.statement, kept.held))
         } else {
             None
@@ -224,10 +483,19 @@ impl Prepared {
         self.compiled.try_borrow_mut().ok()?.take()
     }
 
-    /// Its statement where it is a SELECT, which a [`Paired`] Bind and Execute may run as one.
-    pub(super) fn select(&self) -> Option<NodeId> {
-        match (self.what, &self.fields) {
-            (What::Optimizable, Some(_)) => self.statement,
+    /// Classification for unified `Bind + [Describe] + Execute` execution on the unnamed portal.
+    pub(super) fn paired_kind(&self) -> Option<PairedKind> {
+        match (self.what, self.statement) {
+            (What::Optimizable(Command::Select), Some(id)) if self.meta.is_some() => {
+                Some(PairedKind::Select(id))
+            }
+            (
+                What::Optimizable(cmd @ (Command::Insert | Command::Update | Command::Delete)),
+                Some(id),
+            ) => Some(PairedKind::Dml(cmd, id)),
+            (What::Txn(control), Some(_)) if self.params.is_empty() => {
+                Some(PairedKind::Txn(control))
+            }
             _ => None,
         }
     }
@@ -241,6 +509,12 @@ fn compiled_bytes(statement: &Statement, lowered: &Lowered) -> usize {
     statement
         .memory_footprint_bytes()
         .saturating_add(lowered.sql.capacity())
+}
+
+/// Charge for a compiled [`WireTemplatePlan`] program (whose SQL text is already charged inside
+/// [`Analyzed`], so [`Compiled`] holds no duplicate SQL `String`).
+fn compiled_template_bytes(statement: &Statement) -> usize {
+    statement.memory_footprint_bytes()
 }
 
 /// The bytes `items`' buffer holds, used or not.
@@ -258,22 +532,44 @@ fn copy_buffer_bytes<T: Copy>(items: &Vec<T>) -> usize {
 enum What {
     Empty,
     /// SELECT, INSERT, UPDATE or DELETE, which analysis types.
-    Optimizable,
-    /// COMMIT or ROLLBACK, which a failed block takes (`IsTransactionExitStmt`).
+    Optimizable(Command),
+    /// Plain `BEGIN` / `START TRANSACTION` / `COMMIT` / `ROLLBACK` with no transaction options.
+    Txn(TxnControl),
+    /// COMMIT or ROLLBACK with extra options, which a failed block still takes (`IsTransactionExitStmt`).
     Exit,
     Show,
     Utility,
 }
 
+impl What {
+    fn is_optimizable(self) -> bool {
+        matches!(self, Self::Optimizable(_))
+    }
+
+    fn is_exit(self) -> bool {
+        matches!(
+            self,
+            Self::Exit | Self::Txn(TxnControl::Commit | TxnControl::Rollback)
+        )
+    }
+}
+
 /// A result's columns, one allocation a statement, its kept analysis and its portals share.
 type Columns = Rc<[Field]>;
 
+/// Cached analysis view returned by [`Executor::analysis_of`].
+type AnalyzedRef = (
+    Rc<Query>,
+    Option<Rc<WireResultMeta>>,
+    Option<Rc<WireTemplatePlan>>,
+);
+
 /// A portal (src/include/utils/portal.h).
 pub(super) struct Portal {
-    fields: Option<Columns>,
-    formats: Formats,
+    meta: Option<Rc<WireResultMeta>>,
+    formats: FormatSpec,
     run: Run,
-    _held: Vec<Charge>,
+    _held: Vec<LeasedCharge>,
 }
 
 /// What an Execute of a portal does.
@@ -287,13 +583,22 @@ enum Run {
         tag: Tag,
     },
     Show(String),
-    /// A statement that changes rows, and the prepared statement whose kept program runs it.
+    /// A statement that changes rows, lowered dynamically, and its prepared statement.
     Change(Command, Lowered, Rc<Prepared>),
+    /// A pre-bound `WireTemplatePlan` DML statement ready to execute without lowering.
+    ChangeTemplate {
+        command: Command,
+        sql: Box<str>,
+        values: Vec<Stored>,
+        prepared: Rc<Prepared>,
+    },
     /// Materialized single-row fused `INSERT` portal (e.g., bound before a `Flush`/`Describe`).
     FusedInsert {
         plan: Rc<FusedInsertPlan>,
         values: Vec<Stored>,
     },
+    /// Plain transaction-control command (`BEGIN`/`COMMIT`/`ROLLBACK`) with zero SQL parsing.
+    Txn(TxnControl),
     /// Refuses what the planner leaves to the statement's run ([`amphora_pg_analysis::Error::runs`]).
     Refused(PgError),
     Utility(Rc<Prepared>),
@@ -317,7 +622,7 @@ enum Planned {
 }
 
 /// A Bind's result formats, which name none, one for every column, or one each.
-fn formats_fit(formats: &Formats, columns: usize) -> Result<(), PgError> {
+fn formats_fit(formats: &FormatSpec, columns: usize) -> Result<(), PgError> {
     if formats.given() > 1 && formats.given() != columns {
         return Err(PgError::error(
             SqlState::PROTOCOL_VIOLATION,
@@ -335,15 +640,18 @@ fn formats_fit(formats: &Formats, columns: usize) -> Result<(), PgError> {
 /// `int8`, a `bool`, a `text` (or, as text, a `varchar`), as `from_engine` and
 /// [`Executor::column`] would write them. `false`, having written nothing, for any other.
 fn write_direct(type_oid: u32, format: i16, value: ValueRef<'_>, out: &mut Vec<u8>) -> bool {
-    use std::io::Write as _;
     let integer = match value {
         ValueRef::Numeric(Numeric::Integer(integer)) => Some(integer),
         _ => None,
     };
     match (type_oid, format, integer, value) {
-        (type_oid::INT4, 0, Some(integer), _) => {
-            i32::try_from(integer).is_ok_and(|integer| write!(out, "{integer}").is_ok())
-        }
+        (type_oid::INT4, 0, Some(integer), _) => match i32::try_from(integer) {
+            Ok(integer) => {
+                wire::write_i64_decimal(out, i64::from(integer));
+                true
+            }
+            Err(_) => false,
+        },
         (type_oid::INT4, 1, Some(integer), _) => match i32::try_from(integer) {
             Ok(integer) => {
                 out.extend_from_slice(&integer.to_be_bytes());
@@ -351,7 +659,10 @@ fn write_direct(type_oid: u32, format: i16, value: ValueRef<'_>, out: &mut Vec<u
             }
             Err(_) => false,
         },
-        (type_oid::INT8, 0, Some(integer), _) => write!(out, "{integer}").is_ok(),
+        (type_oid::INT8, 0, Some(integer), _) => {
+            wire::write_i64_decimal(out, integer);
+            true
+        }
         (type_oid::INT8, 1, Some(integer), _) => {
             out.extend_from_slice(&integer.to_be_bytes());
             true
@@ -408,19 +719,18 @@ impl Portal {
     /// One being bound (`PORTAL_NEW`), or whose transaction failed.
     pub(super) fn undefined() -> Self {
         Self {
-            fields: None,
-            formats: Formats::default(),
+            meta: None,
+            formats: FormatSpec::default(),
             run: Run::Done,
             _held: Vec::new(),
         }
     }
 
-    /// A completed fused `INSERT` portal (`PORTAL_DONE`) retaining its name charge until close or
-    /// transaction end.
-    pub(super) fn done_with_charge(charge: Option<Charge>) -> Self {
+    /// A completed portal (`PORTAL_DONE`) retaining its charge until close or transaction end.
+    pub(super) fn done_with_charge(charge: Option<LeasedCharge>) -> Self {
         Self {
-            fields: None,
-            formats: Formats::default(),
+            meta: None,
+            formats: FormatSpec::default(),
             run: Run::Done,
             _held: charge.into_iter().collect(),
         }
@@ -430,11 +740,11 @@ impl Portal {
     pub(super) fn fused_insert(
         plan: Rc<FusedInsertPlan>,
         values: Vec<Stored>,
-        held: Vec<Charge>,
+        held: Vec<LeasedCharge>,
     ) -> Self {
         Self {
-            fields: None,
-            formats: Formats::default(),
+            meta: None,
+            formats: FormatSpec::default(),
             run: Run::FusedInsert { plan, values },
             _held: held,
         }
@@ -448,11 +758,14 @@ impl Portal {
     /// The program kept on the prepared statement it runs, taken out: none where it runs none.
     pub(super) fn take_kept(&self) -> Option<Compiled> {
         match &self.run {
-            Run::Change(_, _, prepared) | Run::Utility(prepared) => prepared.take_kept(),
+            Run::Change(_, _, prepared)
+            | Run::ChangeTemplate { prepared, .. }
+            | Run::Utility(prepared) => prepared.take_kept(),
             Run::Empty
             | Run::Rows { .. }
             | Run::Show(_)
             | Run::FusedInsert { .. }
+            | Run::Txn(_)
             | Run::Refused(_)
             | Run::Done => None,
         }
@@ -686,13 +999,332 @@ fn fields_held_bytes(fields: &[Field]) -> usize {
 }
 
 /// Heap bytes a kept [`Analyzed`] is charged: its `Rc<Query>` allocation (two refcounts + `Query`
-/// and every heap buffer inside it) plus its result [`Columns`], which it shares with its statement
-/// or a portal and is charged for again, so the charges never fall short of the heap.
-fn analyzed_bytes(query: &Query, fields: Option<&[Field]>) -> usize {
+/// and every heap buffer inside it), its [`WireResultMeta`], and its [`WireTemplatePlan`].
+fn analyzed_bytes(
+    query: &Query,
+    meta: Option<&WireResultMeta>,
+    template: Option<&WireTemplatePlan>,
+) -> usize {
     std::mem::size_of::<usize>()
         .saturating_mul(2)
         .saturating_add(query_held_bytes(query))
-        .saturating_add(fields.map_or(0, fields_held_bytes))
+        .saturating_add(meta.map_or(0, WireResultMeta::held_bytes))
+        .saturating_add(template.map_or(0, WireTemplatePlan::held_bytes))
+}
+
+/// CommandComplete tag prefix for an optimizable command (`INSERT 0 `, `UPDATE `, `DELETE `,
+/// `SELECT `), avoiding per-`Execute` `format!` string allocation.
+const fn command_prefix(command: Command) -> &'static [u8] {
+    match command {
+        Command::Insert => b"INSERT 0 ",
+        Command::Delete => b"DELETE ",
+        Command::Update => b"UPDATE ",
+        Command::Select => b"SELECT ",
+    }
+}
+
+/// Distinct valid non-NULL probe values for `type_oid` used to self-verify `WireTemplatePlan`
+/// SQL invariance and map wire parameters to engine `?k` bind slots.
+fn probe_pair(type_oid: u32) -> Option<(Value, Value)> {
+    Some(match type_oid {
+        type_oid::INT4 => (Value::Int4(101), Value::Int4(202)),
+        type_oid::INT8 => (Value::Int8(1001), Value::Int8(2002)),
+        type_oid::BOOL => (Value::Bool(true), Value::Bool(false)),
+        type_oid::TEXT | type_oid::VARCHAR | type_oid::BPCHAR | type_oid::NAME => {
+            (Value::Text("a".to_owned()), Value::Text("b".to_owned()))
+        }
+        type_oid::OID | type_oid::REGCLASS => (Value::Oid(101), Value::Oid(202)),
+        type_oid::CHAR => (Value::Char(b'a'), Value::Char(b'b')),
+        type_oid::TIMESTAMP | type_oid::TIMESTAMPTZ => {
+            (Value::Timestamp(1_000_000), Value::Timestamp(2_000_000))
+        }
+        type_oid::NUMERIC => (
+            Value::Numeric("1.25".to_owned()),
+            Value::Numeric("2.50".to_owned()),
+        ),
+        _ => return None,
+    })
+}
+
+/// Scalar PG types whose text and binary wire representations decode directly into engine
+/// [`Stored`] without timezone/session dependencies or intermediate `PgValue` allocations.
+fn is_direct_wire_decode_type(oid: u32) -> bool {
+    matches!(
+        oid,
+        type_oid::INT4 | type_oid::INT8 | type_oid::BOOL | type_oid::TEXT | type_oid::VARCHAR
+    )
+}
+
+/// Whether `id` resolves to a bare column reference (`Var` or `Relabel(Var)`), which can never
+/// raise a runtime error (unlike e.g. `1 / col`) when paired with a `NULL` parameter.
+fn is_bare_var(exprs: &Exprs, id: ExprId) -> bool {
+    match exprs.get(id).map(|e| &e.kind) {
+        Ok(ExprKind::Var { .. }) => true,
+        Ok(ExprKind::Relabel { arg, .. }) => {
+            matches!(exprs.get(*arg).map(|e| &e.kind), Ok(ExprKind::Var { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// Iterative (non-recursive) check whether `root` reaches any `ExprKind::Param(_)` inside `exprs`.
+fn expr_has_param(exprs: &Exprs, root: ExprId, max_steps: usize) -> bool {
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        if steps >= max_steps {
+            return true;
+        }
+        steps = steps.saturating_add(1);
+        let Ok(expr) = exprs.get(id) else {
+            return true;
+        };
+        match &expr.kind {
+            ExprKind::Param(_) => return true,
+            ExprKind::Const(_) | ExprKind::Var { .. } | ExprKind::CurrentTimestamp => {}
+            ExprKind::Relabel { arg, .. }
+            | ExprKind::ViaIo { arg, .. }
+            | ExprKind::NullTest { arg, .. } => stack.push(*arg),
+            ExprKind::ScalarArrayOp { left, right, .. } => {
+                stack.push(*left);
+                stack.push(*right);
+            }
+            ExprKind::Agg { args, .. }
+            | ExprKind::Op { args, .. }
+            | ExprKind::Func { args, .. }
+            | ExprKind::Bool { args, .. }
+            | ExprKind::Array { elements: args } => {
+                stack.extend(args.iter().copied());
+            }
+        }
+    }
+    false
+}
+
+/// Builds a fail-closed, perturbation-verified [`WireTemplatePlan`] once per schema generation.
+///
+/// Any statement whose lowered SQL depends on parameter values, evaluates plan-time coercions or
+/// casts (`bpchar`, `varchar(n)`, `ViaIo`, `CASE`, `COALESCE`, `IS NULL`, `LIMIT $1`, volatile
+/// functions, or constant-folded expressions over `$n`), returns `None` and falls back to
+/// `lower_without_fields` cleanly with zero behavioral divergence.
+fn build_wire_template(
+    query: &Query,
+    node: &Node,
+    session_a: &amphora_pg_analysis::Session<'_>,
+    session_b: &amphora_pg_analysis::Session<'_>,
+) -> Option<WireTemplatePlan> {
+    if query.locking.is_some() {
+        return None;
+    }
+    if !matches!(
+        node,
+        Node::SelectStmt(_)
+            | Node::InsertStmt { .. }
+            | Node::UpdateStmt { .. }
+            | Node::DeleteStmt { .. }
+    ) {
+        return None;
+    }
+    if query.tables.iter().any(|t| t.series.is_some()) {
+        return None;
+    }
+    let expr_count = query.exprs.iter().count().saturating_add(1);
+    if let Some(limit_id) = query.limit
+        && expr_has_param(&query.exprs, limit_id, expr_count)
+    {
+        return None;
+    }
+
+    let mut has_current_timestamp = false;
+    let mut null_safe = true;
+    let mut param_referenced = vec![false; query.params.len()];
+    let is_param =
+        |id: ExprId| matches!(query.exprs.get(id).map(|e| &e.kind), Ok(ExprKind::Param(_)));
+
+    for expr in query.exprs.iter() {
+        match &expr.kind {
+            ExprKind::Param(num) => {
+                let idx = usize::try_from(*num).ok()?.checked_sub(1)?;
+                let slot = param_referenced.get_mut(idx)?;
+                *slot = true;
+            }
+            ExprKind::CurrentTimestamp => {
+                has_current_timestamp = true;
+            }
+            ExprKind::Func { function, args, .. } => {
+                if function.volatile == b'v' || args.iter().any(|arg| is_param(*arg)) {
+                    return None;
+                }
+            }
+            ExprKind::Op { function, args, .. } => {
+                if args.iter().any(|arg| is_param(*arg)) {
+                    if !function.strict {
+                        return None;
+                    }
+                    let [left, right] = args.as_slice() else {
+                        return None;
+                    };
+                    let other = if is_param(*left) && !is_param(*right) {
+                        *right
+                    } else if is_param(*right) && !is_param(*left) {
+                        *left
+                    } else {
+                        return None;
+                    };
+                    match query.exprs.get(other).map(|e| &e.kind) {
+                        Ok(
+                            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::CurrentTimestamp,
+                        )
+                        | Err(_) => return None,
+                        Ok(_) if is_bare_var(&query.exprs, other) => {}
+                        Ok(_) => {
+                            if expr_has_param(&query.exprs, other, expr_count) {
+                                return None;
+                            }
+                            null_safe = false;
+                        }
+                    }
+                }
+            }
+            ExprKind::Relabel { arg, .. }
+            | ExprKind::ViaIo { arg, .. }
+            | ExprKind::NullTest { arg, .. } => {
+                if is_param(*arg) {
+                    return None;
+                }
+            }
+            ExprKind::ScalarArrayOp { left, right, .. } => {
+                if is_param(*left) || is_param(*right) {
+                    return None;
+                }
+            }
+            ExprKind::Agg { args, .. }
+            | ExprKind::Bool { args, .. }
+            | ExprKind::Array { elements: args } => {
+                if args.iter().any(|arg| is_param(*arg)) {
+                    return None;
+                }
+            }
+            ExprKind::Const(_) | ExprKind::Var { .. } => {}
+        }
+    }
+
+    let mut probe_a: Vec<Option<Value>> = Vec::with_capacity(query.params.len());
+    let mut probe_b: Vec<Option<Value>> = Vec::with_capacity(query.params.len());
+    for &oid in &query.params {
+        let (a, b) = probe_pair(oid)?;
+        probe_a.push(Some(a));
+        probe_b.push(Some(b));
+    }
+
+    let base = lower_without_fields(query, session_a, &probe_a).ok()?;
+    let mut slots: Vec<Option<ParamBinding>> = std::iter::repeat_with(|| None)
+        .take(base.binds.len())
+        .collect();
+    let mut perturbed = probe_a.clone();
+
+    for (j, &param_oid) in query.params.iter().enumerate() {
+        let b_val = probe_b.get(j).cloned()?;
+        let a_val = probe_a.get(j).cloned()?;
+        if let Some(slot) = perturbed.get_mut(j) {
+            *slot = b_val.clone();
+        }
+        let next = lower_without_fields(query, session_a, &perturbed).ok()?;
+        if let Some(slot) = perturbed.get_mut(j) {
+            *slot = a_val.clone();
+        }
+        if next.sql != base.sql || next.binds.len() != base.binds.len() {
+            return None;
+        }
+        let mut matched_any = false;
+        for (k, (base_bind, next_bind)) in base.binds.iter().zip(&next.binds).enumerate() {
+            if base_bind != next_bind {
+                if base_bind.0 != param_oid
+                    || next_bind.0 != param_oid
+                    || base_bind.1 != a_val
+                    || next_bind.1 != b_val
+                {
+                    return None;
+                }
+                let target = slots.get_mut(k)?;
+                if target.is_some() {
+                    return None;
+                }
+                *target = Some(ParamBinding::DirectWire {
+                    wire_idx: j,
+                    type_oid: param_oid,
+                });
+                matched_any = true;
+            }
+        }
+        if param_referenced.get(j).copied().unwrap_or(false) && !matched_any {
+            return None;
+        }
+    }
+
+    if has_current_timestamp {
+        let ts_next = lower_without_fields(query, session_b, &probe_a).ok()?;
+        if ts_next.sql != base.sql || ts_next.binds.len() != base.binds.len() {
+            return None;
+        }
+        let now_a = session_a.now?;
+        let now_b = session_b.now?;
+        let mut matched_ts = false;
+        for (k, (base_bind, next_bind)) in base.binds.iter().zip(&ts_next.binds).enumerate() {
+            if base_bind != next_bind {
+                if base_bind.1 != Some(Value::Timestamp(now_a))
+                    || next_bind.1 != Some(Value::Timestamp(now_b))
+                {
+                    return None;
+                }
+                let target = slots.get_mut(k)?;
+                if target.is_some() {
+                    return None;
+                }
+                *target = Some(ParamBinding::CurrentTimestamp);
+                matched_ts = true;
+            }
+        }
+        if !matched_ts {
+            return None;
+        }
+    }
+
+    let mut bindings = Vec::with_capacity(base.binds.len());
+    for (k, slot) in slots.into_iter().enumerate() {
+        if let Some(binding) = slot {
+            bindings.push(binding);
+        } else {
+            let (type_oid, val) = base.binds.get(k)?;
+            let stored = match val {
+                None => Stored::Null,
+                Some(v) => to_engine(*type_oid, v).ok()?,
+            };
+            bindings.push(ParamBinding::Const(stored));
+        }
+    }
+
+    let direct_wire_decode = query
+        .params
+        .iter()
+        .all(|oid| is_direct_wire_decode_type(*oid));
+    Some(WireTemplatePlan {
+        sql: base.sql.into_boxed_str(),
+        bindings: bindings.into_boxed_slice(),
+        null_safe,
+        direct_wire_decode,
+    })
+}
+
+/// Binds a pre-materialized slice of engine [`Stored`] values to `statement`, `?1` first.
+fn bind_stored_slice(statement: &mut Statement, values: &[Stored]) -> Result<(), LimboError> {
+    for (at, value) in values.iter().enumerate() {
+        let index = at.checked_add(1).and_then(NonZero::new).ok_or_else(|| {
+            LimboError::InternalError("a statement has too many parameters".to_owned())
+        })?;
+        statement.bind_at(index, value.clone())?;
+    }
+    Ok(())
 }
 
 /// Whether two results' columns are one row type (`equalRowTypes`, src/backend/access/common/
@@ -846,10 +1478,23 @@ fn raw(tree: &Tree, id: NodeId) -> Result<&Node, PgError> {
 impl What {
     fn of(node: &Node) -> Self {
         match node {
-            Node::SelectStmt(_)
-            | Node::InsertStmt { .. }
-            | Node::UpdateStmt { .. }
-            | Node::DeleteStmt { .. } => Self::Optimizable,
+            Node::SelectStmt(_) => Self::Optimizable(Command::Select),
+            Node::InsertStmt { .. } => Self::Optimizable(Command::Insert),
+            Node::UpdateStmt { .. } => Self::Optimizable(Command::Update),
+            Node::DeleteStmt { .. } => Self::Optimizable(Command::Delete),
+            Node::TransactionStmt {
+                kind,
+                options,
+                chain: false,
+                savepoint_name: None,
+                gid: None,
+                ..
+            } if options.is_empty() => match kind {
+                TransactionStmtKind::Begin => Self::Txn(TxnControl::Begin { start_tag: false }),
+                TransactionStmtKind::Start => Self::Txn(TxnControl::Begin { start_tag: true }),
+                TransactionStmtKind::Commit => Self::Txn(TxnControl::Commit),
+                TransactionStmtKind::Rollback => Self::Txn(TxnControl::Rollback),
+            },
             Node::TransactionStmt {
                 kind: TransactionStmtKind::Commit | TransactionStmtKind::Rollback,
                 ..
@@ -895,7 +1540,30 @@ impl Executor {
         } else {
             self.named.insert(name.to_owned(), prepared);
         }
-        wire::message(out, b'1', |_| {})
+        self.release_idle_lease();
+        out.extend_from_slice(&wire::PARSE_COMPLETE);
+        Ok(())
+    }
+
+    fn build_analyzed(
+        &self,
+        generation: u64,
+        query: Query,
+        node: &Node,
+        meta: Option<Rc<WireResultMeta>>,
+    ) -> Result<Analyzed, PgError> {
+        let session_a = self.analysis(Some(1_000_000));
+        let session_b = self.analysis(Some(2_000_000));
+        let template = build_wire_template(&query, node, &session_a, &session_b).map(Rc::new);
+        let held =
+            self.lease_charge(analyzed_bytes(&query, meta.as_deref(), template.as_deref()))?;
+        Ok(Analyzed {
+            generation,
+            query: Rc::new(query),
+            meta,
+            template,
+            _held: held,
+        })
     }
 
     fn analyzed(
@@ -908,24 +1576,25 @@ impl Executor {
     ) -> Result<Prepared, PgError> {
         let mut what = What::Empty;
         let mut params = types.to_vec();
-        let mut columns = None;
+        let mut meta = None;
         let mut fused = None;
         let mut pending_analyzed = None;
         if let Some(id) = statement {
             let node = raw(&tree, id)?;
             what = What::of(node);
-            if self.block == Block::Failed && what != What::Exit {
+            if self.block == Block::Failed && !what.is_exit() {
                 return Err(aborted());
             }
             match (what, node) {
-                (What::Optimizable, _) => {
+                (What::Optimizable(_), _) => {
                     self.take_snapshot()?;
                     let generation = self.schema_generation_now()?;
                     self.analyses.set(self.analyses.get().saturating_add(1));
                     let query = analyze(&tree, id, &self.analysis(None), types)
                         .map_err(|e| refusal(e, sql))?;
                     if query.command == Command::Select {
-                        columns = Some(Rc::from(fields(&query).map_err(|e| refusal(e, sql))?));
+                        let cols = Rc::from(fields(&query).map_err(|e| refusal(e, sql))?);
+                        meta = Some(Rc::new(WireResultMeta::from_fields(cols)?));
                     } else if query.command == Command::Insert {
                         fused = self.analyze_fused_insert(node, &query).map(Rc::new);
                     }
@@ -935,7 +1604,7 @@ impl Executor {
                     // it read stood until it ended.
                     let stood = self.schema_generation_now()? == generation;
                     if stood && types == query.params.as_slice() {
-                        pending_analyzed = Some((generation, query));
+                        pending_analyzed = Some((generation, query, id));
                     }
                 }
                 (
@@ -945,7 +1614,8 @@ impl Executor {
                     },
                 ) => {
                     let (name, _) = self.shown(setting)?;
-                    columns = Some(Rc::from([setting_field(name)]));
+                    let cols = Rc::from([setting_field(name)]);
+                    meta = Some(Rc::new(WireResultMeta::from_fields(cols)?));
                 }
                 _ => {}
             }
@@ -969,20 +1639,14 @@ impl Executor {
             sql.len().saturating_mul(2),
             tree.bytes(),
             std::mem::size_of_val(params.as_slice()),
-            columns.as_deref().map_or(0, fields_held_bytes),
+            meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             fused.as_deref().map_or(0, FusedInsertPlan::held_bytes),
         ];
-        let held = self.charge(held.into_iter().fold(0, usize::saturating_add))?;
+        let held = self.lease_charge(held.into_iter().fold(0, usize::saturating_add))?;
         let analyzed = match pending_analyzed {
-            Some((generation, query)) => {
-                let kept_fields = columns.clone();
-                let analyzed_held = self.charge(analyzed_bytes(&query, kept_fields.as_deref()))?;
-                Some(Analyzed {
-                    generation,
-                    query: Rc::new(query),
-                    fields: kept_fields,
-                    _held: analyzed_held,
-                })
+            Some((generation, query, id)) => {
+                let node = raw(&tree, id)?;
+                Some(self.build_analyzed(generation, query, node, meta.clone())?)
             }
             None => None,
         };
@@ -992,7 +1656,7 @@ impl Executor {
             statement,
             what,
             params,
-            fields: columns,
+            meta,
             fused,
             analyzed: RefCell::new(analyzed),
             compiled: RefCell::new(None),
@@ -1184,47 +1848,182 @@ impl Executor {
         let prepared = self.fetched(statement)?;
         let (params, result_formats) = self.bound(portal, statement, &prepared, values)?;
         let mut defined = self.define(portal, &prepared, &params)?;
-        if let Some(columns) = &defined.fields {
-            formats_fit(&result_formats, columns.len())?;
+        if let Some(meta) = &defined.meta {
+            formats_fit(&result_formats, meta.fields().len())?;
             defined.formats = result_formats;
         }
         self.portals.insert(portal, defined);
-        wire::message(out, b'2', |_| {})
+        out.extend_from_slice(&wire::BIND_COMPLETE);
+        Ok(())
     }
 
-    /// The Bind, Describe and Execute of `unit`, which binds `prepared`, a SELECT whose statement
-    /// is `id`: their answers as [`Self::bind`], [`Self::describe`] and [`Self::execute`] give
-    /// them, and the unnamed portal left as they leave it, but where `unit` ends it unseen, kept
-    /// not at all, so neither its rows nor its charge are made (`docs/design/postgres.md` §13).
-    pub(super) fn bind_paired(
+    /// Validates a `Bind` message's parameter format list and parameter count header against
+    /// `prepared`, returning `(param_formats, count)` with zero heap allocation.
+    fn bind_header(
+        &mut self,
+        statement: &str,
+        prepared: &Prepared,
+        values: &mut Values<'_>,
+    ) -> Result<(FormatSpec, usize), PgError> {
+        self.start_command()?;
+        let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
+        let formats = values.formats()?;
+        let count = values.count()?;
+        if formats.given() > 1 && formats.given() != count {
+            return Err(violation(format!(
+                "bind message has {} parameter formats but {count} parameters",
+                formats.given()
+            )));
+        }
+        if count != prepared.params.len() {
+            return Err(violation(format!(
+                "bind message supplies {count} parameters, but prepared statement \"{statement}\" requires {}",
+                prepared.params.len()
+            )));
+        }
+        Ok((formats, count))
+    }
+
+    /// Decodes a `Bind` message's parameters directly into `self.stored_scratch` when every
+    /// parameter type supports zero-intermediate wire decoding, returning `(result_formats, saw_null)`.
+    fn decode_wire_into_scratch(
+        &self,
+        portal: &str,
+        prepared: &Prepared,
+        param_formats: &FormatSpec,
+        values: &mut Values<'_>,
+    ) -> Result<(FormatSpec, bool), PgError> {
+        let mut scratch = self.stored_scratch.try_borrow_mut().map_err(|_| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "parameter scratch buffer already borrowed",
+            )
+        })?;
+        scratch.clear();
+        let mut saw_null = false;
+        for (at, type_oid) in prepared.params.iter().enumerate() {
+            let number = at.saturating_add(1);
+            let mut shown = None;
+            let stored = self
+                .decode_wire_stored(*type_oid, param_formats.of(at), number, values, &mut shown)
+                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))?;
+            if matches!(stored, Stored::Null) {
+                saw_null = true;
+            }
+            scratch.push(stored);
+        }
+        let result_formats = values.formats()?;
+        values.end()?;
+        Ok((result_formats, saw_null))
+    }
+
+    /// Decodes a `Bind` message's parameters into `Vec<Option<Value>>` after `bind_header`.
+    fn decode_values_after_header(
+        &self,
+        portal: &str,
+        prepared: &Prepared,
+        param_formats: &FormatSpec,
+        values: &mut Values<'_>,
+    ) -> Result<(Vec<Option<Value>>, FormatSpec), PgError> {
+        let mut params = Vec::with_capacity(prepared.params.len());
+        for (at, type_oid) in prepared.params.iter().enumerate() {
+            let number = at.saturating_add(1);
+            let mut shown = None;
+            let value = self
+                .parameter(*type_oid, param_formats.of(at), number, values, &mut shown)
+                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))?;
+            params.push(value);
+        }
+        let result_formats = values.formats()?;
+        values.end()?;
+        Ok((params, result_formats))
+    }
+
+    /// Unified `Bind + [Describe] + Execute` of a prepared `SELECT` on the unnamed portal
+    /// (`docs/design/postgres.md` §13–§14): uses pre-compiled [`WireTemplatePlan`] and
+    /// [`WireResultMeta`] when eligible so steady-state runs allocate zero SQL strings, zero
+    /// `Formats` vectors, zero `PgValue` vectors, and zero `RowDescription` re-encodes.
+    pub(super) fn bind_paired_select(
         &mut self,
         prepared: &Rc<Prepared>,
         id: NodeId,
-        unit: Paired<'_>,
+        mut unit: Paired<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
-        let (params, formats) = self.bound("", unit.statement, prepared, unit.values)?;
-        let (planned, fields) = self.planned(prepared, id, &params)?;
-        // What the run refuses is answered at its Execute, as a portal's refusal is.
-        let program = match planned {
-            Planned::Select(lowered) => {
-                let (statement, keep) = self.compiled(prepared, &lowered)?;
-                Ok((statement, keep, lowered))
+        let (param_formats, _count) =
+            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+        if self.block == Block::Failed {
+            return Err(aborted());
+        }
+        let values_after_header = unit.values;
+        // Drop any prior unnamed portal first so its charge refunds into the session's `Lease`
+        // spare before any new portal charge is taken.
+        self.portals.insert("", Portal::undefined());
+        self.take_snapshot()?;
+
+        let session = self.analysis(Some(self.began));
+        let (query, meta, template) = self.analysis_of(prepared, id, &session)?;
+        self.may_run(&query)?;
+        if query.locking.is_some() {
+            return Err(PgError::error(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "a SELECT that locks its rows is not supported through Bind",
+            ));
+        }
+
+        enum SelectProgram {
+            Template(Statement, Keep),
+            Lowered(Statement, Keep, String),
+            Refused(PgError),
+        }
+
+        let mut fast_result: Option<(SelectProgram, FormatSpec)> = None;
+        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
+            let mut vals = values_after_header;
+            let (result_formats, saw_null) =
+                self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
+            if !saw_null || tpl.null_safe {
+                let (statement, keep) = self.compiled_template_from_scratch(prepared, tpl)?;
+                fast_result = Some((SelectProgram::Template(statement, keep), result_formats));
             }
-            Planned::Refused(error) => Err(error),
-            Planned::Change(..) => Err(PgError::error(
-                SqlState::INTERNAL_ERROR,
-                "a statement that returns rows was planned as one that changes them",
-            )),
+        }
+
+        let (program, formats) = match fast_result {
+            Some(ready) => ready,
+            None => {
+                let mut vals = values_after_header;
+                let (params, result_formats) =
+                    self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
+                let program = if let Some(tpl) = template
+                    .as_ref()
+                    .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+                {
+                    let (statement, keep) =
+                        self.compiled_template_from_values(prepared, tpl, &params)?;
+                    SelectProgram::Template(statement, keep)
+                } else {
+                    self.lowerings.set(self.lowerings.get().saturating_add(1));
+                    let sql = prepared.sql.as_str();
+                    match lower_without_fields(&query, &session, &params) {
+                        Err(error) if error.runs => SelectProgram::Refused(refusal(error, sql)),
+                        Err(error) => return Err(refusal(error, sql)),
+                        Ok(lowered) => {
+                            let (statement, keep) = self.compiled(prepared, &lowered)?;
+                            SelectProgram::Lowered(statement, keep, lowered.sql)
+                        }
+                    }
+                };
+                (program, result_formats)
+            }
         };
-        let columns = fields.as_deref().unwrap_or_default();
+
+        let columns = meta.as_deref().map_or(&[][..], WireResultMeta::fields);
         formats_fit(&formats, columns.len())?;
+        let meta_bytes = meta.as_deref().map_or(0, WireResultMeta::held_bytes);
         let kept = !unit.portal_ends || self.block == Block::Explicit;
-        let held: Vec<Charge> = if kept {
-            let bytes = [std::mem::size_of::<Portal>(), fields_held_bytes(columns)];
-            self.charge(bytes.into_iter().fold(0, usize::saturating_add))?
-                .into_iter()
-                .collect()
+        let held: Vec<LeasedCharge> = if kept {
+            let bytes = std::mem::size_of::<Portal>().saturating_add(meta_bytes);
+            self.lease_charge(bytes)?.into_iter().collect()
         } else {
             Vec::new()
         };
@@ -1233,29 +2032,38 @@ impl Executor {
         let unkept = if kept {
             0
         } else {
-            std::mem::size_of::<Portal>().saturating_add(fields_held_bytes(columns))
+            std::mem::size_of::<Portal>().saturating_add(meta_bytes)
         };
         let unit_start = out.len();
-        wire::message(out, b'2', |_| {})?;
+        out.extend_from_slice(&wire::BIND_COMPLETE);
         if unit.describe {
             self.start_command()?;
-            described(out, fields.as_deref(), &formats)?;
+            self.describe_meta(out, meta.as_deref(), &formats)?;
         }
         self.start_command()?;
         let sent = match program {
-            Ok((mut statement, keep, lowered)) => {
+            SelectProgram::Template(mut statement, keep) => {
                 let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
                 if matches!(sent, Sent::Run(Ok(()))) {
-                    keep.give_back(statement, lowered.sql);
+                    keep.give_back_template(statement);
                 } else {
-                    // The program and its text go before the charge they are counted in.
                     drop(statement);
-                    drop(lowered);
                     drop(keep);
                 }
                 sent
             }
-            Err(error) => Sent::Run(Err(error)),
+            SelectProgram::Lowered(mut statement, keep, sql) => {
+                let sent = self.send_run(&mut statement, columns, &formats, unkept, out);
+                if matches!(sent, Sent::Run(Ok(()))) {
+                    keep.give_back(statement, sql);
+                } else {
+                    drop(statement);
+                    drop(sql);
+                    drop(keep);
+                }
+                sent
+            }
+            SelectProgram::Refused(error) => Sent::Run(Err(error)),
         };
         let ran = match sent {
             Sent::Run(ran) => ran,
@@ -1269,7 +2077,7 @@ impl Executor {
             self.portals.insert(
                 "",
                 Portal {
-                    fields,
+                    meta,
                     formats,
                     run: Run::Rows {
                         rows: Vec::new().into_iter(),
@@ -1279,6 +2087,344 @@ impl Executor {
                     _held: held,
                 },
             );
+        } else {
+            self.portals.remove("");
+        }
+        if ran.is_ok() {
+            self.pipelining = true;
+        }
+        ran
+    }
+
+    /// Unified `Bind + [Describe] + Execute` of a prepared DML statement (`UPDATE`, `INSERT`, or
+    /// `DELETE`) on the unnamed portal, sharing the same [`WireTemplatePlan`] cache as
+    /// [`Self::bind_paired_select`].
+    pub(super) fn bind_paired_dml(
+        &mut self,
+        prepared: &Rc<Prepared>,
+        command: Command,
+        id: NodeId,
+        mut unit: Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Stop> {
+        let (param_formats, _count) =
+            self.bind_header(unit.statement, prepared, &mut unit.values)?;
+        if self.block == Block::Failed {
+            return Err(aborted().into());
+        }
+        let values_after_header = unit.values;
+        self.portals.insert("", Portal::undefined());
+        self.take_snapshot()?;
+
+        let (query, _meta, template) = {
+            let session = self.analysis(Some(self.began));
+            self.analysis_of(prepared, id, &session)?
+        };
+
+        let kept = !unit.portal_ends || self.block == Block::Explicit;
+
+        // Fast zero-alloc path: direct wire decode into `stored_scratch` + cached `WireTemplatePlan`.
+        if let Some(tpl) = template.as_ref().filter(|t| t.direct_wire_decode) {
+            let mut vals = values_after_header;
+            let (_result_formats, saw_null) =
+                self.decode_wire_into_scratch("", prepared, &param_formats, &mut vals)?;
+            if !saw_null || tpl.null_safe {
+                self.may_run_command(command)?;
+                let portal_charge = if kept {
+                    self.lease_charge(std::mem::size_of::<Portal>())?
+                } else {
+                    None
+                };
+                out.extend_from_slice(&wire::BIND_COMPLETE);
+                if unit.describe {
+                    self.start_command()?;
+                    out.extend_from_slice(&wire::NO_DATA);
+                }
+                self.start_command()?;
+                self.ensure_transaction()?;
+                self.take_snapshot()?;
+
+                let (mut statement, keep) = self.compiled_template_from_scratch(prepared, tpl)?;
+                let conn = self.conn()?;
+                let in_block = !conn.get_auto_commit();
+                if in_block && let Err(err) = conn.open_statement() {
+                    drop(statement);
+                    drop(keep);
+                    return Err(engine(err).into());
+                }
+                match self.step(&mut statement) {
+                    Ok(Ran::Done(changed)) => {
+                        if in_block {
+                            conn.close_statement(false).map_err(engine)?;
+                        }
+                        keep.give_back_template(statement);
+                        wire::complete_count(out, command_prefix(command), changed)?;
+                        if kept {
+                            self.portals
+                                .insert("", Portal::done_with_charge(portal_charge));
+                        } else {
+                            self.portals.remove("");
+                        }
+                        self.pipelining = true;
+                        return Ok(());
+                    }
+                    Ok(Ran::Waits(holder)) => {
+                        let values = self.materialize_template_from_scratch(tpl)?;
+                        let running = Self::suspended_template_change(
+                            statement,
+                            command,
+                            Box::from(tpl.sql.as_ref()),
+                            values,
+                            in_block,
+                            keep,
+                        );
+                        if kept {
+                            self.portals
+                                .insert("", Portal::done_with_charge(portal_charge));
+                        }
+                        return Err(Stop::Wait {
+                            holder,
+                            running: Some(running),
+                        });
+                    }
+                    Err(error) => {
+                        drop(statement);
+                        drop(keep);
+                        if in_block {
+                            conn.close_statement(true).map_err(engine)?;
+                        }
+                        let retry_values = match error {
+                            LimboError::RowTaken(Some(holder)) => {
+                                let values = self.materialize_template_from_scratch(tpl)?;
+                                self.insert_retry_template_portal(
+                                    command,
+                                    Box::from(tpl.sql.as_ref()),
+                                    values,
+                                    prepared,
+                                )?;
+                                return Err(Stop::Wait {
+                                    holder,
+                                    running: None,
+                                });
+                            }
+                            LimboError::RowTaken(None) if self.needs_epq() => {
+                                Some(self.materialize_template_from_scratch(tpl)?)
+                            }
+                            other => return Err(engine(other).into()),
+                        };
+                        if let Some(values) = retry_values {
+                            conn.renew_snapshot().map_err(engine)?;
+                            let sql: Box<str> = Box::from(tpl.sql.as_ref());
+                            let running = self.begin_template_change(
+                                command,
+                                sql.clone(),
+                                values.clone(),
+                                prepared,
+                            )?;
+                            let ran = self.change(running, out);
+                            if let Err(Stop::Wait { running: None, .. }) = &ran {
+                                self.insert_retry_template_portal(command, sql, values, prepared)?;
+                            } else if kept {
+                                self.portals
+                                    .insert("", Portal::done_with_charge(portal_charge));
+                            } else {
+                                self.portals.remove("");
+                            }
+                            if ran.is_ok() {
+                                self.pipelining = true;
+                            }
+                            return ran;
+                        }
+                    }
+                }
+            }
+        }
+
+        // General fallback (non-direct-decode types, NULL on `!null_safe`, or non-templated DML).
+        let mut vals = values_after_header;
+        let (params, _result_formats) =
+            self.decode_values_after_header("", prepared, &param_formats, &mut vals)?;
+        self.may_run(&query)?;
+        let portal_charge = if kept {
+            self.lease_charge(std::mem::size_of::<Portal>())?
+        } else {
+            None
+        };
+
+        if let Some(tpl) = template
+            .as_ref()
+            .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+        {
+            let sql: Box<str> = Box::from(tpl.sql.as_ref());
+            let values = tpl
+                .materialize_from_values(&params, self.began)
+                .map_err(engine)?;
+            out.extend_from_slice(&wire::BIND_COMPLETE);
+            if unit.describe {
+                self.start_command()?;
+                out.extend_from_slice(&wire::NO_DATA);
+            }
+            self.start_command()?;
+            self.ensure_transaction()?;
+            self.take_snapshot()?;
+            let running =
+                self.begin_template_change(command, sql.clone(), values.clone(), prepared)?;
+            let ran = self.change(running, out);
+            if let Err(Stop::Wait { running: None, .. }) = &ran {
+                self.insert_retry_template_portal(command, sql, values, prepared)?;
+            } else if kept {
+                self.portals
+                    .insert("", Portal::done_with_charge(portal_charge));
+            } else {
+                self.portals.remove("");
+            }
+            if ran.is_ok() {
+                self.pipelining = true;
+            }
+            return ran;
+        }
+
+        self.lowerings.set(self.lowerings.get().saturating_add(1));
+        let sql_str = prepared.sql.as_str();
+        let lowered = {
+            let session = self.analysis(Some(self.began));
+            match lower_without_fields(&query, &session, &params) {
+                Err(error) if error.runs => {
+                    out.extend_from_slice(&wire::BIND_COMPLETE);
+                    if unit.describe {
+                        self.start_command()?;
+                        out.extend_from_slice(&wire::NO_DATA);
+                    }
+                    self.start_command()?;
+                    return Err(refusal(error, sql_str).into());
+                }
+                Err(error) => return Err(refusal(error, sql_str).into()),
+                Ok(lowered) => lowered,
+            }
+        };
+        out.extend_from_slice(&wire::BIND_COMPLETE);
+        if unit.describe {
+            self.start_command()?;
+            out.extend_from_slice(&wire::NO_DATA);
+        }
+        self.start_command()?;
+        self.ensure_transaction()?;
+        self.take_snapshot()?;
+        let running = self.begin_change(command, lowered.clone(), Some(prepared))?;
+        let ran = self.change(running, out);
+        if let Err(Stop::Wait { running: None, .. }) = &ran {
+            let bytes = std::mem::size_of::<Portal>().saturating_add(change_bytes(&lowered));
+            let held = self.lease_charge(bytes)?.into_iter().collect();
+            self.portals.insert(
+                "",
+                Portal {
+                    meta: None,
+                    formats: FormatSpec::default(),
+                    run: Run::Change(command, lowered, Rc::clone(prepared)),
+                    _held: held,
+                },
+            );
+        } else if kept {
+            self.portals
+                .insert("", Portal::done_with_charge(portal_charge));
+        } else {
+            self.portals.remove("");
+        }
+        if ran.is_ok() {
+            self.pipelining = true;
+        }
+        ran
+    }
+
+    fn materialize_template_from_scratch(
+        &self,
+        tpl: &WireTemplatePlan,
+    ) -> Result<Vec<Stored>, PgError> {
+        let scratch = self.stored_scratch.try_borrow().map_err(|_| {
+            PgError::error(
+                SqlState::INTERNAL_ERROR,
+                "parameter scratch buffer already borrowed",
+            )
+        })?;
+        tpl.materialize_from_stored(&scratch, self.began)
+            .map_err(engine)
+    }
+
+    fn insert_retry_template_portal(
+        &mut self,
+        command: Command,
+        sql: Box<str>,
+        values: Vec<Stored>,
+        prepared: &Rc<Prepared>,
+    ) -> Result<(), PgError> {
+        let bytes = std::mem::size_of::<Portal>()
+            .saturating_add(sql.len())
+            .saturating_add(stored_row_bytes(&values));
+        let held = self.lease_charge(bytes)?.into_iter().collect();
+        self.portals.insert(
+            "",
+            Portal {
+                meta: None,
+                formats: FormatSpec::default(),
+                run: Run::ChangeTemplate {
+                    command,
+                    sql,
+                    values,
+                    prepared: Rc::clone(prepared),
+                },
+                _held: held,
+            },
+        );
+        Ok(())
+    }
+
+    /// Unified `Bind + [Describe] + Execute` of a plain prepared `BEGIN` / `START TRANSACTION` /
+    /// `COMMIT` / `ROLLBACK` on the unnamed portal with zero SQL parsing and zero heap allocation.
+    pub(super) fn bind_paired_txn(
+        &mut self,
+        control: TxnControl,
+        mut unit: Paired<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Stop> {
+        self.start_command()?;
+        let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
+        let formats = unit.values.formats()?;
+        let count = unit.values.count()?;
+        if formats.given() > 1 && formats.given() != count {
+            return Err(violation(format!(
+                "bind message has {} parameter formats but {count} parameters",
+                formats.given()
+            ))
+            .into());
+        }
+        if count != 0 {
+            return Err(violation(format!(
+                "bind message supplies {count} parameters, but prepared statement \"{}\" requires 0",
+                unit.statement
+            ))
+            .into());
+        }
+        let _result_formats = unit.values.formats()?;
+        unit.values.end()?;
+        self.portals.insert("", Portal::undefined());
+        let may_keep = !unit.portal_ends
+            || matches!(control, TxnControl::Begin { .. })
+            || self.block == Block::Explicit;
+        let portal_charge = if may_keep {
+            self.lease_charge(std::mem::size_of::<Portal>())?
+        } else {
+            None
+        };
+        out.extend_from_slice(&wire::BIND_COMPLETE);
+        if unit.describe {
+            self.start_command()?;
+            out.extend_from_slice(&wire::NO_DATA);
+        }
+        self.start_command()?;
+        let ran = self.run_txn_control_stmt(control, out);
+        if self.block != Block::None && (!unit.portal_ends || self.block == Block::Explicit) {
+            self.portals
+                .insert("", Portal::done_with_charge(portal_charge));
         } else {
             self.portals.remove("");
         }
@@ -1299,11 +2445,11 @@ impl Executor {
         &self,
         statement: &mut Statement,
         columns: &[Field],
-        formats: &Formats,
+        formats: &FormatSpec,
         unkept: usize,
         out: &mut Vec<u8>,
     ) -> Sent {
-        if (0..columns.len()).all(|at| matches!(formats.of(at), 0 | 1)) {
+        if formats.is_all_valid(columns.len()) {
             let start = out.len();
             out.push(b'D');
             out.extend_from_slice(&[0; 6]);
@@ -1354,7 +2500,7 @@ impl Executor {
             .iter()
             .map(|row| stored_row_bytes(row))
             .fold(unkept, usize::saturating_add);
-        let _held = match self.charge(held) {
+        let _held = match self.lease_charge(held) {
             Ok(held) => held,
             Err(error) => return Sent::NoRoom(error),
         };
@@ -1365,7 +2511,7 @@ impl Executor {
     fn send_collected(
         &self,
         columns: &[Field],
-        formats: &Formats,
+        formats: &FormatSpec,
         rows: &[Vec<Stored>],
         refused: Option<LimboError>,
         out: &mut Vec<u8>,
@@ -1376,7 +2522,11 @@ impl Executor {
         if let Some(error) = refused {
             return Err(engine(error));
         }
-        complete(out, &format!("SELECT {}", rows.len()))
+        wire::complete_count(
+            out,
+            b"SELECT ",
+            i64::try_from(rows.len()).unwrap_or(i64::MAX),
+        )
     }
 
     /// A column of a DataRow, its length then its bytes: `value`, of `field`'s type, in `format`.
@@ -1431,24 +2581,9 @@ impl Executor {
         statement: &str,
         prepared: &Prepared,
         mut values: Values<'_>,
-    ) -> Result<(Vec<Option<Value>>, Formats), PgError> {
-        self.start_command()?;
-        let violation = |text: String| PgError::error(SqlState::PROTOCOL_VIOLATION, text);
-        let formats = values.formats()?;
-        let count = values.count()?;
-        if formats.given() > 1 && formats.given() != count {
-            return Err(violation(format!(
-                "bind message has {} parameter formats but {count} parameters",
-                formats.given()
-            )));
-        }
-        if count != prepared.params.len() {
-            return Err(violation(format!(
-                "bind message supplies {count} parameters, but prepared statement \"{statement}\" requires {}",
-                prepared.params.len()
-            )));
-        }
-        if self.block == Block::Failed && (prepared.what != What::Exit || count != 0) {
+    ) -> Result<(Vec<Option<Value>>, FormatSpec), PgError> {
+        let (formats, count) = self.bind_header(statement, prepared, &mut values)?;
+        if self.block == Block::Failed && (!prepared.what.is_exit() || count != 0) {
             return Err(aborted());
         }
         if !portal.is_empty() && self.portals.contains_key(portal) {
@@ -1458,38 +2593,115 @@ impl Executor {
             ));
         }
         self.portals.insert(portal, Portal::undefined());
-        if count > 0 || prepared.what == What::Optimizable {
+        if count > 0 || prepared.what.is_optimizable() {
             self.take_snapshot()?;
         }
-        let mut params = Vec::new();
-        for (at, type_oid) in prepared.params.iter().enumerate() {
-            let number = at.saturating_add(1);
-            let mut shown = None;
-            let value = self
-                .parameter(*type_oid, formats.of(at), number, &mut values, &mut shown)
-                .map_err(|error| error.with_context(parameter_context(portal, number, shown)))?;
-            params.push(value);
-        }
-        let result_formats = values.formats()?;
-        values.end()?;
-        Ok((params, result_formats))
+        self.decode_values_after_header(portal, prepared, &formats, &mut values)
     }
 
-    /// A parameter's value: `shown` is its text as the error's context shows it, once it has one.
+    /// Zero-intermediate scalar wire decoder for [`WireTemplatePlan`] direct-decode types
+    /// (`INT4`, `INT8`, `BOOL`, `TEXT`, `VARCHAR`). Any malformed input falls back to PG 19's
+    /// full `input` / `binary::receive` path so exact SQLSTATEs and error messages are preserved.
+    fn decode_wire_stored(
+        &self,
+        type_oid: u32,
+        format: i16,
+        number: usize,
+        values: &mut Values<'_>,
+        shown: &mut Option<&'static str>,
+    ) -> Result<Stored, PgError> {
+        let raw = values.value()?;
+        match (format, raw) {
+            (0, None) => Ok(Stored::Null),
+            (1, None) => {
+                binary::receivable(type_oid).map_err(|e| refusal(e, ""))?;
+                Ok(Stored::Null)
+            }
+            (0, Some(bytes)) => {
+                let given = text(bytes)?;
+                *shown = Some(if given.is_empty() { "''" } else { "'...'" });
+                match type_oid {
+                    type_oid::INT4 => {
+                        let trimmed = given.trim_matches(|c: char| {
+                            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+                        });
+                        if let Ok(n) = trimmed.parse::<i32>() {
+                            return Ok(Stored::from_i64(i64::from(n)));
+                        }
+                    }
+                    type_oid::INT8 => {
+                        let trimmed = given.trim_matches(|c: char| {
+                            matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+                        });
+                        if let Ok(n) = trimmed.parse::<i64>() {
+                            return Ok(Stored::from_i64(n));
+                        }
+                    }
+                    type_oid::BOOL => match given {
+                        "t" | "true" | "1" => return Ok(Stored::from_i64(1)),
+                        "f" | "false" | "0" => return Ok(Stored::from_i64(0)),
+                        _ => {}
+                    },
+                    type_oid::TEXT | type_oid::VARCHAR => {
+                        return Ok(Stored::build_text(given.to_owned()));
+                    }
+                    _ => {}
+                }
+                let val =
+                    input(type_oid, given, &self.analysis(None)).map_err(|e| refusal(e, ""))?;
+                to_engine(type_oid, &val).map_err(engine)
+            }
+            (1, Some(bytes)) => {
+                match type_oid {
+                    type_oid::INT4 if bytes.len() == 4 => {
+                        if let Ok(arr) = <[u8; 4]>::try_from(bytes) {
+                            return Ok(Stored::from_i64(i64::from(i32::from_be_bytes(arr))));
+                        }
+                    }
+                    type_oid::INT8 if bytes.len() == 8 => {
+                        if let Ok(arr) = <[u8; 8]>::try_from(bytes) {
+                            return Ok(Stored::from_i64(i64::from_be_bytes(arr)));
+                        }
+                    }
+                    type_oid::BOOL if bytes.len() == 1 => {
+                        if let Some(&b) = bytes.first() {
+                            return Ok(Stored::from_i64(i64::from(b != 0)));
+                        }
+                    }
+                    type_oid::TEXT | type_oid::VARCHAR => {
+                        let given = text(bytes)?;
+                        return Ok(Stored::build_text(given.to_owned()));
+                    }
+                    _ => {}
+                }
+                let (val, read) = binary::receive(type_oid, bytes).map_err(|e| refusal(e, ""))?;
+                if read != bytes.len() {
+                    return Err(PgError::error(
+                        SqlState::INVALID_BINARY_REPRESENTATION,
+                        format!("incorrect binary data format in bind parameter {number}"),
+                    ));
+                }
+                to_engine(type_oid, &val).map_err(engine)
+            }
+            _ => Err(unsupported_format(format)),
+        }
+    }
+
+    /// A parameter's value: `shown` is its static placeholder as the error's context shows it.
     fn parameter(
         &self,
         type_oid: u32,
         format: i16,
         number: usize,
         values: &mut Values<'_>,
-        shown: &mut Option<String>,
+        shown: &mut Option<&'static str>,
     ) -> Result<Option<Value>, PgError> {
         let value = values.value()?;
         match (format, value) {
             (0, None) => Ok(None),
             (0, Some(bytes)) => {
                 let given = text(bytes)?;
-                *shown = Some(if given.is_empty() { "''" } else { "'...'" }.to_owned());
+                *shown = Some(if given.is_empty() { "''" } else { "'...'" });
                 let value =
                     input(type_oid, given, &self.analysis(None)).map_err(|e| refusal(e, ""))?;
                 Ok(Some(value))
@@ -1529,11 +2741,15 @@ impl Executor {
         prepared: &Prepared,
         id: NodeId,
         session: &amphora_pg_analysis::Session<'_>,
-    ) -> Result<(Rc<Query>, Option<Columns>), PgError> {
+    ) -> Result<AnalyzedRef, PgError> {
         let generation = self.schema_generation_now()?;
         if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
             if let Some(current) = kept.as_ref().filter(|kept| kept.generation == generation) {
-                return Ok((Rc::clone(&current.query), current.fields.clone()));
+                return Ok((
+                    Rc::clone(&current.query),
+                    current.meta.clone(),
+                    current.template.clone(),
+                ));
             }
             // Schema moved (or nothing kept): drop stale analysis and refund its charge before
             // charging the replacement so old and new are never double-held and a refusal leaves
@@ -1549,31 +2765,36 @@ impl Executor {
         self.analyses.set(self.analyses.get().saturating_add(1));
         let query =
             analyze(&prepared.tree, id, session, &prepared.params).map_err(|e| refusal(e, sql))?;
-        let columns = match query.command {
-            Command::Select => Some(Rc::from(fields(&query).map_err(|e| refusal(e, sql))?)),
+        let meta = match query.command {
+            Command::Select => {
+                let cols = Rc::from(fields(&query).map_err(|e| refusal(e, sql))?);
+                Some(Rc::new(WireResultMeta::from_fields(cols)?))
+            }
             Command::Insert | Command::Update | Command::Delete => None,
         };
-        if !same_row_type(columns.as_deref(), prepared.fields.as_deref()) {
+        if !same_row_type(
+            meta.as_deref().map(WireResultMeta::fields),
+            prepared.meta.as_deref().map(WireResultMeta::fields),
+        ) {
             return Err(PgError::error(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "cached plan must not change result type",
             ));
         }
+        let node = raw(&prepared.tree, id)?;
         if self.schema_generation_now()? == generation {
-            let kept_fields = columns.clone();
-            let held = self.charge(analyzed_bytes(&query, kept_fields.as_deref()))?;
-            let query = Rc::new(query);
+            let built = self.build_analyzed(generation, query, node, meta.clone())?;
+            let q = Rc::clone(&built.query);
+            let t = built.template.clone();
             if let Ok(mut kept) = prepared.analyzed.try_borrow_mut() {
-                *kept = Some(Analyzed {
-                    generation,
-                    query: Rc::clone(&query),
-                    fields: kept_fields,
-                    _held: held,
-                });
+                *kept = Some(built);
             }
-            return Ok((query, columns));
+            return Ok((q, meta, t));
         }
-        Ok((Rc::new(query), columns))
+        let session_a = self.analysis(Some(1_000_000));
+        let session_b = self.analysis(Some(2_000_000));
+        let template = build_wire_template(&query, node, &session_a, &session_b).map(Rc::new);
+        Ok((Rc::new(query), meta, template))
     }
 
     /// `lowered`'s engine statement, its parameters bound (`GetCachedPlan`): `home`'s kept program
@@ -1612,17 +2833,111 @@ impl Executor {
         Ok((statement, keep))
     }
 
+    fn take_or_prepare_template(
+        &self,
+        home: &Rc<Prepared>,
+        sql: &str,
+    ) -> Result<(Statement, Option<Charge>, u64), PgError> {
+        let now = self.schema_generation_now()?;
+        match home.take_template_compiled(now) {
+            Some((statement, held)) => Ok((statement, held, now)),
+            None => {
+                self.compiles.set(self.compiles.get().saturating_add(1));
+                let conn = self.conn()?;
+                let statement = conn.prepare(sql).map_err(engine)?;
+                let held = self.charge(compiled_template_bytes(&statement))?;
+                Ok((statement, held, conn.schema_generation()))
+            }
+        }
+    }
+
+    fn compiled_template_from_scratch(
+        &self,
+        home: &Rc<Prepared>,
+        tpl: &WireTemplatePlan,
+    ) -> Result<(Statement, Keep), PgError> {
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.sql)?;
+        let bound = {
+            let scratch = self.stored_scratch.try_borrow().map_err(|_| {
+                PgError::error(
+                    SqlState::INTERNAL_ERROR,
+                    "parameter scratch buffer already borrowed",
+                )
+            })?;
+            tpl.bind_from_stored(&mut statement, &scratch, self.began)
+        };
+        if let Err(error) = bound {
+            drop(statement);
+            drop(held);
+            return Err(engine(error));
+        }
+        Ok((
+            statement,
+            Keep {
+                home: Rc::clone(home),
+                generation,
+                held,
+            },
+        ))
+    }
+
+    fn compiled_template_from_values(
+        &self,
+        home: &Rc<Prepared>,
+        tpl: &WireTemplatePlan,
+        params: &[Option<Value>],
+    ) -> Result<(Statement, Keep), PgError> {
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, &tpl.sql)?;
+        if let Err(error) = tpl.bind_from_values(&mut statement, params, self.began) {
+            drop(statement);
+            drop(held);
+            return Err(engine(error));
+        }
+        Ok((
+            statement,
+            Keep {
+                home: Rc::clone(home),
+                generation,
+                held,
+            },
+        ))
+    }
+
+    /// Reuses or compiles `home`'s cached [`WireTemplatePlan`] engine program and binds
+    /// pre-materialized `values`.
+    pub(super) fn compiled_template_values(
+        &self,
+        home: &Rc<Prepared>,
+        sql: &str,
+        values: &[Stored],
+    ) -> Result<(Statement, Keep), PgError> {
+        let (mut statement, held, generation) = self.take_or_prepare_template(home, sql)?;
+        if let Err(error) = bind_stored_slice(&mut statement, values) {
+            drop(statement);
+            drop(held);
+            return Err(engine(error));
+        }
+        Ok((
+            statement,
+            Keep {
+                home: Rc::clone(home),
+                generation,
+                held,
+            },
+        ))
+    }
+
     /// What an optimizable statement, `id` of `prepared`, runs over its parameters' values
-    /// (`GetCachedPlan`), with its result's columns as the schema now has them.
+    /// (`GetCachedPlan`), with its result's metadata as the schema now has it.
     fn planned(
         &self,
         prepared: &Rc<Prepared>,
         id: NodeId,
         params: &[Option<Value>],
-    ) -> Result<(Planned, Option<Columns>), PgError> {
+    ) -> Result<(Planned, Option<Rc<WireResultMeta>>), PgError> {
         let sql = prepared.sql.as_str();
         let session = self.analysis(Some(self.began));
-        let (query, fields) = self.analysis_of(prepared, id, &session)?;
+        let (query, meta, _template) = self.analysis_of(prepared, id, &session)?;
         self.may_run(&query)?;
         if query.locking.is_some() {
             return Err(PgError::error(
@@ -1630,13 +2945,14 @@ impl Executor {
                 "a SELECT that locks its rows is not supported through Bind",
             ));
         }
+        self.lowerings.set(self.lowerings.get().saturating_add(1));
         let planned = match lower_without_fields(&query, &session, params) {
             Err(error) if error.runs => Planned::Refused(refusal(error, sql)),
             Err(error) => return Err(refusal(error, sql)),
             Ok(lowered) if query.command == Command::Select => Planned::Select(lowered),
             Ok(lowered) => Planned::Change(query.command, lowered),
         };
-        Ok((planned, fields))
+        Ok((planned, meta))
     }
 
     /// The portal of a statement over its parameters' values (`GetCachedPlan`, `PortalStart`).
@@ -1654,21 +2970,31 @@ impl Executor {
                 Node::VariableShowStmt { name: Some(name) } => Run::Show(name.clone()),
                 _ => Run::Utility(Rc::clone(prepared)),
             },
+            (What::Txn(control), Some(_)) => Run::Txn(control),
             (What::Utility | What::Exit, Some(_)) => Run::Utility(Rc::clone(prepared)),
-            (What::Optimizable, Some(id)) => {
-                let (planned, fields) = self.planned(prepared, id, params)?;
-                analyzed = Some(fields);
-                match planned {
-                    Planned::Refused(error) => Run::Refused(error),
-                    Planned::Select(lowered) => {
-                        let (mut statement, keep) = self.compiled(prepared, &lowered)?;
+            (What::Optimizable(_), Some(id)) => {
+                let session = self.analysis(Some(self.began));
+                let (query, meta, template) = self.analysis_of(prepared, id, &session)?;
+                self.may_run(&query)?;
+                if query.locking.is_some() {
+                    return Err(PgError::error(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "a SELECT that locks its rows is not supported through Bind",
+                    ));
+                }
+                analyzed = Some(meta);
+                if let Some(tpl) = template
+                    .as_ref()
+                    .filter(|t| t.null_safe || params.iter().all(Option::is_some))
+                {
+                    if query.command == Command::Select {
+                        let (mut statement, keep) =
+                            self.compiled_template_from_values(prepared, tpl, params)?;
                         let (rows, refused) = collect(&mut statement);
                         if refused.is_none() {
-                            keep.give_back(statement, lowered.sql);
+                            keep.give_back_template(statement);
                         } else {
-                            // The program and its text go before the charge they are counted in.
                             drop(statement);
-                            drop(lowered);
                             drop(keep);
                         }
                         held = rows
@@ -1680,28 +3006,65 @@ impl Executor {
                             refused: refused.map(engine),
                             tag: Tag::Select,
                         }
+                    } else {
+                        let sql: Box<str> = Box::from(tpl.sql.as_ref());
+                        let values = tpl
+                            .materialize_from_values(params, self.began)
+                            .map_err(engine)?;
+                        held = sql.len().saturating_add(stored_row_bytes(&values));
+                        Run::ChangeTemplate {
+                            command: query.command,
+                            sql,
+                            values,
+                            prepared: Rc::clone(prepared),
+                        }
                     }
-                    Planned::Change(command, lowered) => {
-                        held = change_bytes(&lowered);
-                        Run::Change(command, lowered, Rc::clone(prepared))
+                } else {
+                    let (planned, _) = self.planned(prepared, id, params)?;
+                    match planned {
+                        Planned::Refused(error) => Run::Refused(error),
+                        Planned::Select(lowered) => {
+                            let (mut statement, keep) = self.compiled(prepared, &lowered)?;
+                            let (rows, refused) = collect(&mut statement);
+                            if refused.is_none() {
+                                keep.give_back(statement, lowered.sql);
+                            } else {
+                                drop(statement);
+                                drop(lowered);
+                                drop(keep);
+                            }
+                            held = rows
+                                .iter()
+                                .map(|row| stored_row_bytes(row))
+                                .fold(0, usize::saturating_add);
+                            Run::Rows {
+                                rows: rows.into_iter(),
+                                refused: refused.map(engine),
+                                tag: Tag::Select,
+                            }
+                        }
+                        Planned::Change(command, lowered) => {
+                            held = change_bytes(&lowered);
+                            Run::Change(command, lowered, Rc::clone(prepared))
+                        }
                     }
                 }
             }
         };
-        let fields = analyzed.unwrap_or_else(|| prepared.fields.clone());
+        let meta = analyzed.unwrap_or_else(|| prepared.meta.clone());
         // The portal under its name, its columns, and what it runs or sends.
         let held = [
             std::mem::size_of::<Portal>(),
             name.len(),
-            fields.as_deref().map_or(0, fields_held_bytes),
+            meta.as_deref().map_or(0, WireResultMeta::held_bytes),
             held,
         ];
         Ok(Portal {
-            fields,
-            formats: Formats::default(),
+            meta,
+            formats: FormatSpec::default(),
             run,
             _held: self
-                .charge(held.into_iter().fold(0, usize::saturating_add))?
+                .lease_charge(held.into_iter().fold(0, usize::saturating_add))?
                 .into_iter()
                 .collect(),
         })
@@ -1717,9 +3080,33 @@ impl Executor {
         match object {
             Object::Statement(name) => {
                 let prepared = self.fetched(name)?;
-                if self.block == Block::Failed && prepared.fields.is_some() {
+                if self.block == Block::Failed && prepared.meta.is_some() {
                     return Err(aborted());
                 }
+                let meta = if let (What::Optimizable(Command::Select), Some(id)) =
+                    (prepared.what, prepared.statement)
+                {
+                    if let Ok(generation) = self.schema_generation_now() {
+                        let cached = prepared.analyzed.try_borrow().ok().and_then(|kept| {
+                            kept.as_ref()
+                                .filter(|a| a.generation == generation)
+                                .and_then(|a| a.meta.clone())
+                        });
+                        match cached {
+                            Some(m) => Some(m),
+                            None if self.block != Block::Failed => {
+                                let session = self.analysis(Some(self.began));
+                                let (_, fresh, _) = self.analysis_of(&prepared, id, &session)?;
+                                fresh
+                            }
+                            None => prepared.meta.clone(),
+                        }
+                    } else {
+                        prepared.meta.clone()
+                    }
+                } else {
+                    prepared.meta.clone()
+                };
                 let count = u16::try_from(prepared.params.len()).map_err(|_| {
                     PgError::error(
                         SqlState::INTERNAL_ERROR,
@@ -1732,14 +3119,31 @@ impl Executor {
                         out.extend_from_slice(&type_oid.to_be_bytes());
                     }
                 })?;
-                described(out, prepared.fields.as_deref(), &Formats::default())
+                self.describe_meta(out, meta.as_deref(), &FormatSpec::default())
             }
             Object::Portal(name) => {
                 let portal = self.portals.get(name).ok_or_else(|| no_portal(name))?;
-                if self.block == Block::Failed && portal.fields.is_some() {
+                if self.block == Block::Failed && portal.meta.is_some() {
                     return Err(aborted());
                 }
-                described(out, portal.fields.as_deref(), &portal.formats)
+                let meta = portal.meta.clone();
+                let formats = portal.formats.clone();
+                self.describe_meta(out, meta.as_deref(), &formats)
+            }
+        }
+    }
+
+    fn describe_meta(
+        &self,
+        out: &mut Vec<u8>,
+        meta: Option<&WireResultMeta>,
+        formats: &FormatSpec,
+    ) -> Result<(), PgError> {
+        match meta {
+            Some(meta) => meta.write_row_description(self, out, formats),
+            None => {
+                out.extend_from_slice(&wire::NO_DATA);
+                Ok(())
             }
         }
     }
@@ -1755,7 +3159,9 @@ impl Executor {
                 self.portals.remove(name);
             }
         }
-        wire::message(out, b'3', |_| {})
+        self.release_idle_lease();
+        out.extend_from_slice(&wire::CLOSE_COMPLETE);
+        Ok(())
     }
 
     /// `exec_execute_message`.
@@ -1767,8 +3173,12 @@ impl Executor {
     ) -> Result<(), Stop> {
         let portal = self.portals.get(name).ok_or_else(|| no_portal(name))?;
         let exits = match &portal.run {
-            Run::Empty => return Ok(wire::message(out, b'I', |_| {})?),
-            Run::Utility(prepared) => prepared.what == What::Exit,
+            Run::Empty => {
+                out.extend_from_slice(&wire::EMPTY_QUERY_RESPONSE);
+                return Ok(());
+            }
+            Run::Txn(TxnControl::Commit | TxnControl::Rollback) => true,
+            Run::Utility(prepared) => prepared.what.is_exit(),
             _ => false,
         };
         self.start_command()?;
@@ -1820,6 +3230,27 @@ impl Executor {
                 }
                 ran
             }
+            Run::ChangeTemplate {
+                command,
+                sql,
+                values,
+                prepared,
+            } => {
+                self.ensure_transaction()?;
+                self.take_snapshot()?;
+                let running =
+                    self.begin_template_change(command, sql.clone(), values.clone(), &prepared)?;
+                let ran = self.change(running, out);
+                if let Err(Stop::Wait { running: None, .. }) = &ran {
+                    portal.run = Run::ChangeTemplate {
+                        command,
+                        sql,
+                        values,
+                        prepared,
+                    };
+                }
+                ran
+            }
             Run::FusedInsert { plan, values } => {
                 self.ensure_transaction()?;
                 self.take_snapshot()?;
@@ -1830,6 +3261,7 @@ impl Executor {
                 }
                 ran
             }
+            Run::Txn(control) => self.run_txn_control_stmt(control, out),
             Run::Refused(error) => Err(error.into()),
             Run::Utility(prepared) => match prepared.statement {
                 Some(id) => self.statement(&prepared.sql, &prepared.tree, id, out),
@@ -1851,7 +3283,10 @@ impl Executor {
         max_rows: i32,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
-        let columns = portal.fields.as_deref().unwrap_or_default();
+        let columns = portal
+            .meta
+            .as_deref()
+            .map_or(&[][..], WireResultMeta::fields);
         let Run::Rows { rows, refused, tag } = &mut portal.run else {
             return Ok(());
         };
@@ -1868,8 +3303,13 @@ impl Executor {
             sent = sent.saturating_add(1);
         }
         match (limit, *tag) {
-            (Some(limit), _) if sent == limit => wire::message(out, b's', |_| {}),
-            (_, Tag::Select) => complete(out, &format!("SELECT {sent}")),
+            (Some(limit), _) if sent == limit => {
+                out.extend_from_slice(&wire::PORTAL_SUSPENDED);
+                Ok(())
+            }
+            (_, Tag::Select) => {
+                wire::complete_count(out, b"SELECT ", i64::try_from(sent).unwrap_or(i64::MAX))
+            }
             (_, Tag::Show) => complete(out, "SHOW"),
         }
     }
@@ -1878,7 +3318,7 @@ impl Executor {
     pub(super) fn data_row(
         &self,
         columns: &[Field],
-        formats: &Formats,
+        formats: &FormatSpec,
         row: &[Stored],
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
@@ -1917,18 +3357,6 @@ pub(super) fn setting_field(name: String) -> Field {
     }
 }
 
-/// RowDescription, or NoData for what gives no rows.
-fn described(
-    out: &mut Vec<u8>,
-    columns: Option<&[Field]>,
-    formats: &Formats,
-) -> Result<(), PgError> {
-    match columns {
-        Some(columns) => super::execute::row_description(out, columns, formats),
-        None => wire::message(out, b'n', |_| {}),
-    }
-}
-
 fn unsupported_format(format: i16) -> PgError {
     PgError::error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -1938,7 +3366,7 @@ fn unsupported_format(format: i16) -> PgError {
 
 /// `bind_param_error_callback` (postgres.c:2596), a value shown as `log_parameter_max_length_on_error` at
 /// its default of 0 leaves it.
-fn parameter_context(portal: &str, number: usize, shown: Option<String>) -> String {
+fn parameter_context(portal: &str, number: usize, shown: Option<&'static str>) -> String {
     let portal = if portal.is_empty() {
         "unnamed portal".to_owned()
     } else {

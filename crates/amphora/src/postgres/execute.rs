@@ -43,15 +43,15 @@ use super::coalesce::{
     is_plain_single_row_insert_ast,
 };
 use super::copy::{CopyIn, Then};
-use super::extended::{Formats, Message, Object, Paired, Values};
+use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
-    Compiled, FusedInsertPlan, Keep, Portal, Portals, Prepared, bind_lowered, collect,
-    setting_field, stored_row_bytes,
+    Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared, TxnControl,
+    bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
 use super::wire::{self, PgError, Severity, SqlState};
-use crate::memory::{Budget, Charge, Use};
+use crate::memory::{Budget, Charge, Lease, Use};
 
 /// Microseconds from PostgreSQL's epoch, 2000-01-01 UTC, to Unix's (`src/include/datatype/timestamp.h`,
 /// `POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE` days).
@@ -550,6 +550,91 @@ impl Catalog {
     }
 }
 
+/// Owned bytes charged against a session's [`Lease`] (`Use::Sessions`), returned to the lease
+/// on drop with zero global atomic traffic in steady state (`AC-MB.1.2`).
+pub(super) struct LeasedCharge {
+    lease: Rc<Lease>,
+    bytes: u64,
+}
+
+impl Drop for LeasedCharge {
+    fn drop(&mut self) {
+        self.lease.give(self.bytes);
+    }
+}
+
+/// Engine transaction lifecycle command run without SQL parsing (`prepare_translated_stmt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TxnOp {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+/// Pre-compiled engine transaction-control statements (`BEGIN`, `COMMIT`, `ROLLBACK`) reused
+/// across every transaction boundary on one connection with zero SQL parses.
+pub(super) struct TxnControls {
+    begin: Statement,
+    commit: Statement,
+    rollback: Statement,
+}
+
+impl TxnControls {
+    pub(super) fn new(conn: &Arc<Connection>) -> Result<Self, LimboError> {
+        Ok(Self {
+            begin: prepare_txn_stmt(conn, TxnOp::Begin)?,
+            commit: prepare_txn_stmt(conn, TxnOp::Commit)?,
+            rollback: prepare_txn_stmt(conn, TxnOp::Rollback)?,
+        })
+    }
+
+    pub(super) fn run(&mut self, conn: &Arc<Connection>, op: TxnOp) -> Result<(), LimboError> {
+        let stmt = match op {
+            TxnOp::Begin => &mut self.begin,
+            TxnOp::Commit => &mut self.commit,
+            TxnOp::Rollback => &mut self.rollback,
+        };
+        if stmt.reset().is_err() {
+            *stmt = prepare_txn_stmt(conn, op)?;
+        }
+        let res = stmt.run_ignore_rows();
+        let _ = stmt.reset();
+        // Reset cumulative per-statement `VmStep` count after each reuse so `conn.metrics` records
+        // only this execution's instructions instead of adding the statement's lifetime total again.
+        stmt.reset_stmt_status(amphora_engine::StatementStatusCounter::VmStep);
+        res
+    }
+}
+
+fn prepare_txn_stmt(conn: &Arc<Connection>, op: TxnOp) -> Result<Statement, LimboError> {
+    use amphora_engine_parser::ast::Stmt;
+    let (stmt, sql) = match op {
+        TxnOp::Begin => (
+            Stmt::Begin {
+                typ: None,
+                name: None,
+            },
+            "BEGIN",
+        ),
+        TxnOp::Commit => (Stmt::Commit { name: None }, "COMMIT"),
+        TxnOp::Rollback => (
+            Stmt::Rollback {
+                tx_name: None,
+                savepoint_name: None,
+            },
+            "ROLLBACK",
+        ),
+    };
+    conn.prepare_translated_stmt(stmt, sql)
+}
+
+/// Executes a single typed engine transaction control (`BEGIN`/`COMMIT`/`ROLLBACK`) without SQL
+/// parsing for stateless off-thread commit workers.
+pub(super) fn run_txn_control_once(conn: &Arc<Connection>, op: TxnOp) -> Result<(), LimboError> {
+    let mut stmt = prepare_txn_stmt(conn, op)?;
+    stmt.run_ignore_rows()
+}
+
 /// The transaction block a session is in between two statements, as far as xact.c's `TBlockState` tells
 /// them apart (REL_19_0 src/backend/access/transam/xact.c:141-165).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -590,7 +675,10 @@ enum SlotState {
     Ready(CommitOutcome),
     /// Executor dropped before consuming the result; worker drops `conn` without waking, and
     /// the programs the session's prepared statements kept once the commit has ended.
-    Abandoned { _held: Vec<Compiled> },
+    Abandoned {
+        _held: Vec<Compiled>,
+        _controls: Option<Box<TxnControls>>,
+    },
 }
 
 struct CommitJob {
@@ -677,7 +765,7 @@ impl Committer {
     #[must_use]
     pub fn new(max_connections: usize) -> Self {
         Self::pool(max_connections, Commits::Engine, |conn| {
-            conn.execute("COMMIT")
+            run_txn_control_once(conn, TxnOp::Commit)
         })
     }
 
@@ -759,6 +847,7 @@ impl Committer {
         Ok(PendingCommit {
             slot,
             held: Vec::new(),
+            controls: None,
         })
     }
 }
@@ -1006,7 +1095,7 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
     if abandoned_before_start {
         if let Some(conn) = active.conn.take()
             && !conn.get_auto_commit()
-            && let Err(error) = conn.execute("ROLLBACK")
+            && let Err(error) = run_txn_control_once(&conn, TxnOp::Rollback)
         {
             tracing::warn!(
                 target: "amphora.postgres.execute",
@@ -1026,7 +1115,7 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
     if let Some(conn) = active.conn.take() {
         if result.is_err()
             && !conn.get_auto_commit()
-            && let Err(error) = conn.execute("ROLLBACK")
+            && let Err(error) = run_txn_control_once(&conn, TxnOp::Rollback)
         {
             tracing::warn!(
                 target: "amphora.postgres.execute",
@@ -1045,7 +1134,13 @@ fn run_commit_job(runner: &CommitRunner, job: CommitJob) {
 fn publish_outcome(slot: &Arc<Mutex<SlotState>>, outcome: CommitOutcome) {
     let waker = {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
+        match std::mem::replace(
+            &mut *guard,
+            SlotState::Abandoned {
+                _held: Vec::new(),
+                _controls: None,
+            },
+        ) {
             SlotState::Pending { waker } => {
                 *guard = SlotState::Ready(outcome);
                 waker
@@ -1066,6 +1161,7 @@ struct PendingCommit {
     slot: Arc<Mutex<SlotState>>,
     /// What goes with the commit if it is abandoned, let go once it has ended.
     held: Vec<Compiled>,
+    controls: Option<Box<TxnControls>>,
 }
 
 impl PendingCommit {
@@ -1092,7 +1188,13 @@ impl PendingCommit {
         match &*guard {
             SlotState::Pending { .. } => Poll::Pending,
             SlotState::Ready(_) | SlotState::Abandoned { .. } => {
-                match std::mem::replace(&mut *guard, SlotState::Abandoned { _held: Vec::new() }) {
+                match std::mem::replace(
+                    &mut *guard,
+                    SlotState::Abandoned {
+                        _held: Vec::new(),
+                        _controls: None,
+                    },
+                ) {
                     SlotState::Ready(outcome) => Poll::Ready(Ok(outcome)),
                     SlotState::Pending { .. } | SlotState::Abandoned { .. } => {
                         Poll::Ready(Err(internal("commit finished without a result")))
@@ -1110,6 +1212,7 @@ impl Drop for PendingCommit {
         let mut guard = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = SlotState::Abandoned {
             _held: std::mem::take(&mut self.held),
+            _controls: self.controls.take(),
         };
     }
 }
@@ -1145,7 +1248,7 @@ enum AfterCommit {
     /// Coalesced single-statement Extended Query autocommit `INSERT` + `Sync`.
     CoalesceSync {
         batch: Box<FusedBatch>,
-        row_portal: Option<(String, Option<Charge>)>,
+        row_portal: Option<(String, Option<LeasedCharge>)>,
     },
 }
 
@@ -1158,7 +1261,7 @@ struct Committing {
 struct FusedRow {
     values: Vec<Value>,
     /// `None` for the unnamed portal `""`; `Some((name, charge))` for a single-use named portal.
-    portal: Option<(String, Option<Charge>)>,
+    portal: Option<(String, Option<LeasedCharge>)>,
 }
 
 impl AsRef<[Value]> for FusedRow {
@@ -1173,7 +1276,7 @@ struct PendingBound {
     portal: String,
     values: Vec<Value>,
     bytes: usize,
-    portal_charge: Option<Charge>,
+    portal_charge: Option<LeasedCharge>,
 }
 
 /// Buffered homogeneous `INSERT` pipeline on one [`Executor`].
@@ -1186,7 +1289,8 @@ struct FusedBatch {
     named_portals: BTreeSet<String>,
     bytes: usize,
     charged: usize,
-    held: Vec<Charge>,
+    fallback_charge: Option<Charge>,
+    held: Vec<LeasedCharge>,
 }
 
 enum OwnedObject {
@@ -1211,32 +1315,32 @@ enum DeferredBarrier {
     Sync,
     SimpleQuery {
         sql: String,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
     Parse {
         statement: String,
         sql: String,
         types: Vec<u32>,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
     Bind {
         portal: String,
         statement: String,
         raw_values: Vec<u8>,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
     Execute {
         portal: String,
         max_rows: i32,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
     Describe {
         object: OwnedObject,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
     Close {
         object: OwnedObject,
-        _held: Option<Charge>,
+        _held: Option<LeasedCharge>,
     },
 }
 
@@ -1249,7 +1353,8 @@ struct FusedReplay {
     front_bind_emitted: bool,
     bound: Option<PendingBound>,
     after: DeferredBarrier,
-    held: Vec<Charge>,
+    fallback_charge: Option<Charge>,
+    held: Vec<LeasedCharge>,
 }
 
 enum FlushOutcome {
@@ -1328,6 +1433,14 @@ pub struct Executor {
     fused: Option<FusedBatch>,
     /// What the statements and portals are charged to: none bounds them by the client's messages alone.
     budget: Option<Arc<Budget>>,
+    /// Per-connection [`Lease`] over `budget` (`Use::Sessions`, `AC-MB.1.2`), serving per-message
+    /// charges with zero global atomic traffic in steady state and releasing spare bytes when idle.
+    lease: Option<Rc<Lease>>,
+    /// Lazily compiled `BEGIN`/`COMMIT`/`ROLLBACK` engine statements (zero SQL parses).
+    controls: RefCell<Option<Box<TxnControls>>>,
+    /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
+    /// cleared and shrunk when idle).
+    pub(super) stored_scratch: RefCell<Vec<Value>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -1349,6 +1462,12 @@ pub struct Executor {
     pub(super) analyses: Cell<u64>,
     /// The engine programs compiled for prepared statements, for [`Executor::compiles`].
     pub(super) compiles: Cell<u64>,
+    /// Bind-time calls to `pg_analysis::lower_without_fields` (0 on warm `WireTemplate` hits).
+    pub(super) lowerings: Cell<u64>,
+    /// Full `RowDescription` wire encodings performed (0 when copying pre-encoded `WireResultMeta`).
+    pub(super) row_desc_encodes: Cell<u64>,
+    /// Engine transaction-control statement compilations (at most 1 set per connection).
+    txn_control_compiles: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1378,6 +1497,10 @@ enum Work {
 /// Statement source retained so `RowTaken(None)` retries on a renewed snapshot under READ COMMITTED.
 enum ChangeSource {
     Lowered(Lowered),
+    Template {
+        sql: Box<str>,
+        values: Vec<Value>,
+    },
     Fused {
         plan: Rc<FusedInsertPlan>,
         values: Vec<Value>,
@@ -1494,6 +1617,9 @@ impl Executor {
             pipelining: false,
             fused: None,
             budget: None,
+            lease: None,
+            controls: RefCell::new(None),
+            stored_scratch: RefCell::new(Vec::new()),
             committer: None,
             storage,
             coalescer: None,
@@ -1503,6 +1629,9 @@ impl Executor {
             fresh: BTreeSet::new(),
             analyses: Cell::new(0),
             compiles: Cell::new(0),
+            lowerings: Cell::new(0),
+            row_desc_encodes: Cell::new(0),
+            txn_control_compiles: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -1552,6 +1681,14 @@ impl Executor {
         for prepared in self.unnamed.iter().chain(self.named.values()) {
             drop(prepared.take_kept());
         }
+        if let Ok(mut controls) = self.controls.try_borrow_mut() {
+            *controls = None;
+        }
+        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        self.release_idle_lease();
         self.conn = None;
     }
 
@@ -1561,7 +1698,9 @@ impl Executor {
         // What was kept before, uncharged (the search path's schemas, read as it was made), goes.
         self.catalog.answers = RefCell::default();
         self.catalog.budget = Some(Arc::clone(&budget));
+        let lease = Rc::new(budget.lease(Use::Sessions));
         self.budget = Some(budget);
+        self.lease = Some(lease);
         self
     }
 
@@ -1583,6 +1722,25 @@ impl Executor {
     #[must_use]
     pub fn compiles(&self) -> u64 {
         self.compiles.get()
+    }
+
+    /// Bind-time calls to `pg_analysis::lower_without_fields` (0 on warm `WireTemplate` hits).
+    #[must_use]
+    pub fn lowerings(&self) -> u64 {
+        self.lowerings.get()
+    }
+
+    /// Full `RowDescription` wire encodings performed (0 when copying pre-encoded `WireResultMeta`).
+    #[must_use]
+    pub fn row_desc_encodes(&self) -> u64 {
+        self.row_desc_encodes.get()
+    }
+
+    /// Number of times this connection compiled its reusable `BEGIN`/`COMMIT`/`ROLLBACK` control
+    /// statements (at most 1 set per connection; 0 SQL parses).
+    #[must_use]
+    pub fn txn_control_compiles(&self) -> u64 {
+        self.txn_control_compiles.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -1623,7 +1781,8 @@ impl Executor {
         }
     }
 
-    /// `bytes` of the session's, refused `53200` when there is no room for them.
+    /// `bytes` of the session's charged directly against `Budget` (`copy.rs` and `Send` `Compiled`
+    /// programs), refused `53200` when there is no room for them.
     pub(super) fn charge(&self, bytes: usize) -> Result<Option<Charge>, PgError> {
         let Some(budget) = &self.budget else {
             return Ok(None);
@@ -1633,6 +1792,51 @@ impl Executor {
             PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
                 .with_detail(format!("Failed on request of size {bytes}."))
         })
+    }
+
+    /// `bytes` of the session's charged from the per-connection [`Lease`] (`AC-MB.1.2`), taking
+    /// spare bytes with zero global atomic traffic in steady state and refusing `53200` on OOM.
+    pub(super) fn lease_charge(&self, bytes: usize) -> Result<Option<LeasedCharge>, PgError> {
+        let Some(lease) = &self.lease else {
+            return Ok(None);
+        };
+        let asked = u64::try_from(bytes).unwrap_or(u64::MAX);
+        lease.hold(asked).map_err(|_| {
+            PgError::error(SqlState::OUT_OF_MEMORY, "out of memory")
+                .with_detail(format!("Failed on request of size {bytes}."))
+        })?;
+        Ok(Some(LeasedCharge {
+            lease: Rc::clone(lease),
+            bytes: asked,
+        }))
+    }
+
+    /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget`.
+    pub(super) fn release_idle_lease(&self) {
+        if let Some(lease) = &self.lease {
+            lease.release();
+        }
+    }
+
+    /// Runs `BEGIN`, `COMMIT`, or `ROLLBACK` via the connection's cached pre-compiled engine
+    /// [`TxnControls`] (0 SQL parses on every transaction boundary).
+    pub(super) fn run_txn_control(&self, op: TxnOp) -> Result<(), LimboError> {
+        let conn = self.conn.as_ref().ok_or_else(|| {
+            LimboError::InternalError(
+                "connection was retired after commit worker failure".to_owned(),
+            )
+        })?;
+        if let Ok(mut slot) = self.controls.try_borrow_mut() {
+            if slot.is_none() {
+                self.txn_control_compiles
+                    .set(self.txn_control_compiles.get().saturating_add(1));
+                *slot = Some(Box::new(TxnControls::new(conn)?));
+            }
+            if let Some(controls) = slot.as_deref_mut() {
+                return controls.run(conn, op);
+            }
+        }
+        run_txn_control_once(conn, op)
     }
 
     /// What analysis asks of the session; `now` is its transaction's start.
@@ -1669,7 +1873,7 @@ impl Executor {
     pub(super) fn ensure_transaction(&self) -> Result<(), PgError> {
         let conn = self.conn()?;
         if matches!(self.block, Block::Started | Block::Implicit) && conn.get_auto_commit() {
-            conn.execute("BEGIN").map_err(engine)?;
+            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
         }
         Ok(())
     }
@@ -1723,7 +1927,7 @@ impl Executor {
                 return Err(unsupported("this transaction command").into());
             }
             let modes = transaction_modes(tree, options)?;
-            return self.transaction(*kind, modes, out);
+            return self.transaction(*kind, &modes, out);
         }
         if self.block == Block::Failed {
             return Err(aborted().into());
@@ -1819,7 +2023,7 @@ impl Executor {
                 // Raised as the statement runs, behind its RowDescription.
                 Err(error) if error.runs && query.command == Command::Select => {
                     let columns = fields(&query).map_err(|e| refusal(e, sql))?;
-                    row_description(out, &columns, &Formats::default())?;
+                    self.write_row_description(out, &columns, &FormatSpec::default())?;
                     return Err(refusal(error, sql).into());
                 }
                 Err(error) => return Err(refusal(error, sql).into()),
@@ -1930,7 +2134,7 @@ impl Executor {
             self.refuse_outside_keys(utility, &tables)
         };
         if own && ran.is_ok() {
-            self.conn()?.execute("BEGIN").map_err(engine)?;
+            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
         }
         // Every key referencing a table of the list is then the list's own, so the rows go as 19's
         // TRUNCATE and DROP TABLE take them: no key of theirs is checked or acted on
@@ -1964,7 +2168,7 @@ impl Executor {
                     keyed_index,
                 });
             }
-            ran = conn.execute("COMMIT").map_err(engine);
+            ran = self.run_txn_control(TxnOp::Commit).map_err(engine);
         }
         if let Err(error) = ran {
             if own
@@ -1972,7 +2176,7 @@ impl Executor {
                 && !conn.get_auto_commit()
             {
                 // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
-                if let Err(error) = conn.execute("ROLLBACK") {
+                if let Err(error) = self.run_txn_control(TxnOp::Rollback) {
                     tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
                 }
             }
@@ -2010,7 +2214,7 @@ impl Executor {
 
     /// Commits the transaction a COPY began for itself.
     pub(super) fn conn_commit(&mut self) -> Result<(), PgError> {
-        let result = self.conn()?.execute("COMMIT").map_err(engine);
+        let result = self.run_txn_control(TxnOp::Commit).map_err(engine);
         if result.is_err() {
             self.abandon();
         }
@@ -2037,8 +2241,8 @@ impl Executor {
             Command::Select => {
                 let lowered = &lowered;
                 let mut statement = self.prepared(lowered).map_err(engine)?;
-                let text = Formats::default();
-                row_description(out, &lowered.fields, &text)?;
+                let text = FormatSpec::default();
+                self.write_row_description(out, &lowered.fields, &text)?;
                 let (rows, refused) = collect(&mut statement);
                 for row in &rows {
                     self.data_row(&lowered.fields, &text, row, out)?;
@@ -2046,12 +2250,16 @@ impl Executor {
                 if let Some(error) = refused {
                     return Err(engine(error).into());
                 }
-                complete(out, &format!("SELECT {}", rows.len()))?;
+                wire::complete_count(
+                    out,
+                    b"SELECT ",
+                    i64::try_from(rows.len()).unwrap_or(i64::MAX),
+                )?;
             }
             Command::Update | Command::Insert | Command::Delete => {
                 let conn = self.conn()?;
                 if self.block == Block::None && self.committer.is_some() && conn.get_auto_commit() {
-                    conn.execute("BEGIN").map_err(engine)?;
+                    self.run_txn_control(TxnOp::Begin).map_err(engine)?;
                 }
                 let running = self.begin_change(command, lowered, None)?;
                 self.change(running, out)?;
@@ -2074,23 +2282,26 @@ impl Executor {
             .ok_or_else(|| internal("a SELECT that locks has no lock"))?;
         let conn = self.conn()?;
         if conn.get_auto_commit() {
-            conn.execute("BEGIN").map_err(engine)?;
+            self.run_txn_control(TxnOp::Begin).map_err(engine)?;
         }
         let locked = self.locked(lowered, lock)?;
         if self.block == Block::None {
             // Its snapshot ends with the statement's own transaction: the next BEGIN names modes
             // as before any query.
             self.queried = false;
-            self.conn()?.execute("ROLLBACK").map_err(engine)?;
+            self.run_txn_control(TxnOp::Rollback).map_err(engine)?;
         }
-        let text = Formats::default();
-        row_description(out, &lowered.fields, &text)?;
+        let text = FormatSpec::default();
+        self.write_row_description(out, &lowered.fields, &text)?;
         for row in &locked.rows {
             self.data_row(&lowered.fields, &text, row, out)?;
         }
-        let count = locked.rows.len();
+        let count = i64::try_from(locked.rows.len()).unwrap_or(i64::MAX);
         drop(locked);
-        Ok(complete(out, &format!("SELECT {count}"))?)
+        if self.block == Block::None {
+            self.release_idle_lease();
+        }
+        Ok(wire::complete_count(out, b"SELECT ", count)?)
     }
 
     /// The rows a SELECT that locks them took, each as its [`RowLock`] gave it. Steps the
@@ -2259,6 +2470,36 @@ impl Executor {
         self.begin_change_source(command, ChangeSource::Lowered(lowered), home)
     }
 
+    /// A pre-bound `WireTemplate` DML statement, ready to run through [`Self::change`].
+    pub(super) fn begin_template_change(
+        &self,
+        command: Command,
+        sql: Box<str>,
+        values: Vec<Value>,
+        home: &Rc<Prepared>,
+    ) -> Result<Box<Running>, PgError> {
+        self.begin_change_source(command, ChangeSource::Template { sql, values }, Some(home))
+    }
+
+    /// Wraps an already-active `Statement` that paused mid-execution (`Ran::Waits`) inside a
+    /// `Running` handle so `Session::resume` finishes it seamlessly.
+    pub(super) fn suspended_template_change(
+        statement: Statement,
+        command: Command,
+        sql: Box<str>,
+        values: Vec<Value>,
+        in_block: bool,
+        keep: Keep,
+    ) -> Box<Running> {
+        Box::new(Running {
+            statement,
+            command,
+            source: ChangeSource::Template { sql, values },
+            in_block,
+            keep: Some(keep),
+        })
+    }
+
     /// A pre-decoded single-row fused `INSERT`, ready to run through [`Self::change`].
     pub(super) fn begin_fused_change(
         &self,
@@ -2285,6 +2526,13 @@ impl Executor {
                 .map(|(statement, keep)| (statement, Some(keep))),
             (ChangeSource::Lowered(lowered), None) => self
                 .prepared(lowered)
+                .map(|statement| (statement, None))
+                .map_err(engine),
+            (ChangeSource::Template { sql, values }, Some(home)) => self
+                .compiled_template_values(home, sql, values)
+                .map(|(statement, keep)| (statement, Some(keep))),
+            (ChangeSource::Template { sql, values }, None) => self
+                .prepared_values(sql, values)
                 .map(|statement| (statement, None))
                 .map_err(engine),
             (ChangeSource::Fused { plan, values }, _) => self
@@ -2340,30 +2588,42 @@ impl Executor {
                     if running.in_block {
                         conn.close_statement(false).map_err(engine)?;
                     }
-                    let tag = match running.command {
-                        Command::Insert => format!("INSERT 0 {changed}"),
-                        Command::Delete => format!("DELETE {changed}"),
-                        Command::Select | Command::Update => format!("UPDATE {changed}"),
-                    };
+                    let command = running.command;
                     let Running {
                         statement,
                         source,
                         keep,
                         ..
                     } = *running;
-                    if let (Some(keep), ChangeSource::Lowered(lowered)) = (keep, source) {
-                        keep.give_back(statement, lowered.sql);
+                    match (keep, source) {
+                        (Some(keep), ChangeSource::Lowered(lowered)) => {
+                            keep.give_back(statement, lowered.sql);
+                        }
+                        (Some(keep), ChangeSource::Template { .. }) => {
+                            keep.give_back_template(statement);
+                        }
+                        _ => {}
                     }
                     if self.block == Block::None
                         && self.committer.is_some()
                         && !conn.get_auto_commit()
                     {
+                        let tag = match command {
+                            Command::Insert => format!("INSERT 0 {changed}"),
+                            Command::Delete => format!("DELETE {changed}"),
+                            Command::Select | Command::Update => format!("UPDATE {changed}"),
+                        };
                         return Err(Stop::Commit {
                             tag,
                             keyed_index: None,
                         });
                     }
-                    return Ok(complete(out, &tag)?);
+                    let prefix: &[u8] = match command {
+                        Command::Insert => b"INSERT 0 ",
+                        Command::Delete => b"DELETE ",
+                        Command::Select | Command::Update => b"UPDATE ",
+                    };
+                    return Ok(wire::complete_count(out, prefix, changed)?);
                 }
                 Ok(Ran::Waits(holder)) => {
                     return Err(Stop::Wait {
@@ -2508,11 +2768,43 @@ impl Executor {
         }
     }
 
+    /// `ExecCheckXactReadOnly` for a non-locking `WireTemplate` command without touching `Analyzed`.
+    pub(super) fn may_run_command(&self, command: Command) -> Result<(), PgError> {
+        match command {
+            Command::Select => Ok(()),
+            Command::Insert => self.writable("INSERT"),
+            Command::Update => self.writable("UPDATE"),
+            Command::Delete => self.writable("DELETE"),
+        }
+    }
+
+    /// Whether the active transaction isolation level requires EvalPlanQual snapshot renewal on
+    /// `RowTaken(None)`.
+    pub(super) fn needs_epq(&self) -> bool {
+        policy(self.level).needs_epq()
+    }
+
+    /// Executes a plain prepared transaction-control command (`BEGIN`/`START TRANSACTION`/
+    /// `COMMIT`/`ROLLBACK`) with zero AST inspection or `Vec<Mode>` allocation.
+    pub(super) fn run_txn_control_stmt(
+        &mut self,
+        control: TxnControl,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Stop> {
+        let kind = match control {
+            TxnControl::Begin { start_tag: true } => TransactionStmtKind::Start,
+            TxnControl::Begin { start_tag: false } => TransactionStmtKind::Begin,
+            TxnControl::Commit => TransactionStmtKind::Commit,
+            TxnControl::Rollback => TransactionStmtKind::Rollback,
+        };
+        self.transaction(kind, &[], out)
+    }
+
     fn show(&self, name: &str, out: &mut Vec<u8>) -> Result<(), PgError> {
         let (name, value) = self.shown(name)?;
         let columns = [setting_field(name)];
-        let text = Formats::default();
-        row_description(out, &columns, &text)?;
+        let text = FormatSpec::default();
+        self.write_row_description(out, &columns, &text)?;
         self.data_row(&columns, &text, &[Value::build_text(value)], out)?;
         complete(out, "SHOW")
     }
@@ -2572,7 +2864,7 @@ impl Executor {
     pub(super) fn row(
         &self,
         fields: &[Field],
-        formats: &Formats,
+        formats: &FormatSpec,
         row: &[Value],
     ) -> Result<Vec<Option<Vec<u8>>>, PgError> {
         let session = self.analysis(None);
@@ -2611,7 +2903,7 @@ impl Executor {
     fn transaction(
         &mut self,
         kind: TransactionStmtKind,
-        modes: Vec<Mode>,
+        modes: &[Mode],
         out: &mut Vec<u8>,
     ) -> Result<(), Stop> {
         let tag = match kind {
@@ -2620,13 +2912,13 @@ impl Executor {
         };
         match (kind, self.block) {
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::None) => {
-                self.take_modes(&modes)?;
+                self.take_modes(modes)?;
                 self.begin()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
             }
             (TransactionStmtKind::Begin | TransactionStmtKind::Start, Block::Started) => {
-                self.take_modes(&modes)?;
+                self.take_modes(modes)?;
                 self.ensure_transaction()?;
                 self.block = Block::Explicit;
                 Ok(complete(out, tag)?)
@@ -2691,7 +2983,7 @@ impl Executor {
         let result = if conn.get_auto_commit() {
             Ok(())
         } else {
-            conn.execute("COMMIT").map_err(engine)
+            self.run_txn_control(TxnOp::Commit).map_err(engine)
         };
         if result.is_ok() {
             self.settings.commit();
@@ -2761,7 +3053,7 @@ impl Executor {
     pub(super) fn begin(&mut self) -> Result<(), PgError> {
         self.began = (self.clock)();
         self.queried = false;
-        self.conn()?.execute("BEGIN").map_err(engine)
+        self.run_txn_control(TxnOp::Begin).map_err(engine)
     }
 
     /// Leaves the block, without the writes of the engine's transaction if one is open: its portals go
@@ -2776,6 +3068,11 @@ impl Executor {
         self.read_only = false;
         self.deferrable = false;
         self.set_level(self.settings.current().default_isolation());
+        if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        self.release_idle_lease();
     }
 
     /// Ends the engine's transaction if one is open, without its writes, and what it set
@@ -2787,7 +3084,7 @@ impl Executor {
             && !conn.get_auto_commit()
         {
             // A refused ROLLBACK has nothing more to undo: the engine's own refusal is logged.
-            if let Err(error) = conn.execute("ROLLBACK") {
+            if let Err(error) = self.run_txn_control(TxnOp::Rollback) {
                 tracing::warn!(target: "amphora.postgres.execute", event = "rollback_failed", %error);
             }
         }
@@ -2963,7 +3260,7 @@ impl Executor {
         let Some(committer) = self.committer.clone() else {
             let result = match self.conn() {
                 Ok(conn) if conn.get_auto_commit() => Ok(()),
-                Ok(conn) => conn.execute("COMMIT").map_err(engine),
+                Ok(_) => self.run_txn_control(TxnOp::Commit).map_err(engine),
                 Err(error) => Err(error),
             };
             return self.fail_or_sync_complete(committing.then, result, out);
@@ -3085,11 +3382,10 @@ impl Executor {
         )
     }
 
-    /// Reserves `Use::Sessions` budget room for buffered rows using Cormen §17.4 doubling grants
-    /// with exact-deficit fallback (zero picked constants).
+    /// Reserves `Use::Sessions` budget room for buffered rows via the session's [`Lease`].
     fn reserve_session_bytes(
         &self,
-        held: &mut Vec<Charge>,
+        held: &mut Vec<LeasedCharge>,
         bytes: &mut usize,
         charged: &mut usize,
         added_bytes: usize,
@@ -3101,7 +3397,7 @@ impl Executor {
         }
         let deficit = needed.saturating_sub(*charged);
         let grant = deficit.max(*charged);
-        if let Ok(charge) = self.charge(grant) {
+        if let Ok(charge) = self.lease_charge(grant) {
             if let Some(charge) = charge {
                 held.push(charge);
             }
@@ -3110,7 +3406,7 @@ impl Executor {
             return Ok(());
         }
         if grant > deficit
-            && let Ok(charge) = self.charge(deficit)
+            && let Ok(charge) = self.lease_charge(deficit)
         {
             if let Some(charge) = charge {
                 held.push(charge);
@@ -3125,7 +3421,7 @@ impl Executor {
 
     /// Records a completed fused row's portal in `self.portals` when inside an active block so
     /// subsequent `Describe`/`Close`/duplicate-`Bind` messages match PostgreSQL 19 verbatim.
-    fn record_fused_portal(&mut self, portal: Option<(String, Option<Charge>)>) {
+    fn record_fused_portal(&mut self, portal: Option<(String, Option<LeasedCharge>)>) {
         if self.block == Block::None {
             return;
         }
@@ -3144,7 +3440,7 @@ impl Executor {
         &mut self,
         plan: Rc<FusedInsertPlan>,
         pending: PendingBound,
-        mut carried_held: Vec<Charge>,
+        mut carried_held: Vec<LeasedCharge>,
         out: &mut Vec<u8>,
     ) -> Result<(), PgError> {
         let PendingBound {
@@ -3162,7 +3458,7 @@ impl Executor {
                         .saturating_add(portal.len())
                         .saturating_add(bytes)
                 };
-                if let Some(charge) = self.charge(extra_bytes)? {
+                if let Some(charge) = self.lease_charge(extra_bytes)? {
                     carried_held.push(charge);
                 }
             }
@@ -3177,7 +3473,8 @@ impl Executor {
             drop(portal_charge);
             drop(carried_held);
         }
-        wire::message(out, b'2', |_| {})
+        out.extend_from_slice(&wire::BIND_COMPLETE);
+        Ok(())
     }
 
     /// Flushes any buffered homogeneous `INSERT` pipeline via `Connection::bulk_insert_rows`
@@ -3190,6 +3487,7 @@ impl Executor {
             let FusedBatch {
                 plan,
                 bound,
+                fallback_charge,
                 held,
                 named_portals,
                 rows,
@@ -3197,6 +3495,7 @@ impl Executor {
             } = batch;
             drop(rows);
             drop(named_portals);
+            drop(fallback_charge);
             if let Some(pending) = bound {
                 if let Err(error) = self.materialize_pending_bound(plan, pending, held, out) {
                     self.refused(&error, out)?;
@@ -3255,12 +3554,14 @@ impl Executor {
                     rows,
                     bound,
                     named_portals,
+                    fallback_charge,
                     held,
                     ..
                 } = batch;
                 // Free-before-refund: release row allocations before dropping `Budget` charges.
                 drop(rows);
                 drop(named_portals);
+                drop(fallback_charge);
                 drop(held);
                 if let Some(pending) = bound
                     && let Err(error) =
@@ -3280,6 +3581,7 @@ impl Executor {
                     rows,
                     bound,
                     named_portals,
+                    fallback_charge,
                     held,
                     ..
                 } = batch;
@@ -3290,6 +3592,7 @@ impl Executor {
                     front_bind_emitted: false,
                     bound,
                     after: DeferredBarrier::None,
+                    fallback_charge,
                     held,
                 });
                 match self.replay_fused(replay, None, out)? {
@@ -3390,10 +3693,12 @@ impl Executor {
             remaining,
             bound,
             after,
+            fallback_charge,
             held,
             ..
         } = *replay;
         drop(remaining);
+        drop(fallback_charge);
         drop(held);
         if let Some(pending) = bound
             && let Err(error) = self.materialize_pending_bound(plan, pending, Vec::new(), out)
@@ -3444,7 +3749,7 @@ impl Executor {
             .len()
             .saturating_add(statement.len())
             .saturating_add(raw.len());
-        let held = self.charge(bytes)?;
+        let held = self.lease_charge(bytes)?;
         Ok(DeferredBarrier::Bind {
             portal: portal.to_owned(),
             statement: statement.to_owned(),
@@ -3791,9 +4096,11 @@ impl Executor {
         };
         // Release the session-side `Use::Sessions` staging charge before taking `Use::Queues` so
         // tight memory budgets never double-charge a queued row.
+        batch.fallback_charge = None;
         batch.held.clear();
         batch.bytes = 0;
         batch.charged = 0;
+        self.release_idle_lease();
 
         let submitted = match (&self.coalescer, &self.coalesce_cache.extended) {
             (Some(coalescer), Some(cached)) => {
@@ -3905,9 +4212,7 @@ impl Executor {
                         values,
                         portal: row_portal,
                     });
-                    if let Some(charge) = charge {
-                        batch.held.push(charge);
-                    }
+                    batch.fallback_charge = charge;
                     self.fused = Some(*batch);
                     let flow = match self.flush_fused(out)? {
                         FlushOutcome::Done => self.finish_sync(out)?,
@@ -3959,6 +4264,8 @@ impl Executor {
             if let Err(error) = self.commit_block() {
                 wire::error_response(out, &error)?;
             }
+        } else if self.block != Block::Explicit {
+            self.release_idle_lease();
         }
         Ok(Flow::Done)
     }
@@ -4062,7 +4369,7 @@ impl Executor {
                 .reserve_fused_bytes(&mut batch, row_size)
                 .and_then(|()| {
                     if portal_size > 0 {
-                        self.charge(portal_size)
+                        self.lease_charge(portal_size)
                     } else {
                         Ok(None)
                     }
@@ -4099,13 +4406,13 @@ impl Executor {
 
         if self.fused.is_none() {
             let initial = std::mem::size_of::<FusedBatch>().saturating_add(row_size);
-            let Ok(batch_charge) = self.charge(initial) else {
+            let Ok(batch_charge) = self.lease_charge(initial) else {
                 drop(row_values);
                 let done = self.bind(portal, statement, Values::from_bytes(raw), out);
                 return self.finish_extended_unit(done, out);
             };
             if portal_size > 0 {
-                match self.charge(portal_size) {
+                match self.lease_charge(portal_size) {
                     Ok(charge) => portal_charge = charge,
                     Err(_) => {
                         drop(row_values);
@@ -4138,6 +4445,7 @@ impl Executor {
                 named_portals: BTreeSet::new(),
                 bytes: initial,
                 charged: initial,
+                fallback_charge: None,
                 held: batch_charge.into_iter().collect(),
             });
             return Ok(Flow::Done);
@@ -4219,13 +4527,13 @@ impl Executor {
                 replay,
                 running,
             } => {
-                let barrier = self
-                    .charge(portal.len())
-                    .map(|_held| DeferredBarrier::Execute {
-                        portal: portal.to_owned(),
-                        max_rows,
-                        _held,
-                    });
+                let barrier =
+                    self.lease_charge(portal.len())
+                        .map(|_held| DeferredBarrier::Execute {
+                            portal: portal.to_owned(),
+                            max_rows,
+                            _held,
+                        });
                 return self.suspend_fused(holder, replay, running, barrier, out);
             }
         }
@@ -4266,6 +4574,11 @@ impl Drop for Executor {
                         .filter_map(|prepared| prepared.take_kept())
                         .chain(self.portals.values().filter_map(Portal::take_kept))
                         .collect();
+                    pending.controls = self
+                        .controls
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut c| c.take());
                     drop(pending);
                     self.block = Block::None;
                     self.queried = false;
@@ -4380,12 +4693,12 @@ impl Statements for Executor {
                 replay,
                 running,
             } => {
-                let barrier = self
-                    .charge(sql.len())
-                    .map(|_held| DeferredBarrier::SimpleQuery {
-                        sql: sql.to_owned(),
-                        _held,
-                    });
+                let barrier =
+                    self.lease_charge(sql.len())
+                        .map(|_held| DeferredBarrier::SimpleQuery {
+                            sql: sql.to_owned(),
+                            _held,
+                        });
                 return self.suspend_fused(holder, replay, running, barrier, out);
             }
         }
@@ -4423,12 +4736,14 @@ impl Statements for Executor {
                             .len()
                             .saturating_add(sql.len())
                             .saturating_add(std::mem::size_of_val(types.as_slice()));
-                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Parse {
-                            statement: statement.to_owned(),
-                            sql: sql.to_owned(),
-                            types,
-                            _held,
-                        });
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Parse {
+                                    statement: statement.to_owned(),
+                                    sql: sql.to_owned(),
+                                    types,
+                                    _held,
+                                });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
@@ -4453,10 +4768,12 @@ impl Statements for Executor {
                                 (OwnedObject::Portal(name.to_owned()), name.len())
                             }
                         };
-                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Describe {
-                            object: owned,
-                            _held,
-                        });
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Describe {
+                                    object: owned,
+                                    _held,
+                                });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
@@ -4481,10 +4798,12 @@ impl Statements for Executor {
                                 (OwnedObject::Portal(name.to_owned()), name.len())
                             }
                         };
-                        let barrier = self.charge(bytes).map(|_held| DeferredBarrier::Close {
-                            object: owned,
-                            _held,
-                        });
+                        let barrier =
+                            self.lease_charge(bytes)
+                                .map(|_held| DeferredBarrier::Close {
+                                    object: owned,
+                                    _held,
+                                });
                         return self.suspend_fused(holder, replay, running, barrier, out);
                     }
                 }
@@ -4494,8 +4813,9 @@ impl Statements for Executor {
         }
     }
 
-    /// A SELECT bound to the unnamed portal with no fused INSERT batch held before it, in a
-    /// transaction that hasn't failed; anything else is run a message at a time.
+    /// A `SELECT`, DML (`UPDATE`/`INSERT`/`DELETE`), or plain transaction-control (`BEGIN`/
+    /// `COMMIT`/`ROLLBACK`) bound to the unnamed portal with no fused `INSERT` batch held before
+    /// it, in a transaction that hasn't failed; anything else is run a message at a time.
     fn bind_execute(
         &mut self,
         unit: Paired<'_>,
@@ -4507,11 +4827,30 @@ impl Statements for Executor {
         let Ok(prepared) = self.fetched(unit.statement) else {
             return Ok(None);
         };
-        let Some(id) = prepared.select() else {
+        // Preserve multi-row `FusedBatch` / `Coalescer` pipelining for `Bind+Execute` INSERTs
+        // without `Describe`; libpq's `Bind+Describe+Execute` runs through the unified `WireTemplate`.
+        if prepared.fused.is_some() && !unit.describe {
+            return Ok(None);
+        }
+        let Some(kind) = prepared.paired_kind() else {
             return Ok(None);
         };
-        let done = self.bind_paired(&prepared, id, unit, out);
-        self.finish_extended_unit(done, out).map(Some)
+        match kind {
+            PairedKind::Select(id) => {
+                let done = self.bind_paired_select(&prepared, id, unit, out);
+                self.finish_extended_unit(done, out).map(Some)
+            }
+            PairedKind::Dml(command, id) => {
+                let ran = self.bind_paired_dml(&prepared, command, id, unit, out);
+                let flow = self.executed("", ran, out)?;
+                self.launch_commit(flow, out).map(Some)
+            }
+            PairedKind::Txn(control) => {
+                let ran = self.bind_paired_txn(control, unit, out);
+                let flow = self.executed("", ran, out)?;
+                self.launch_commit(flow, out).map(Some)
+            }
+        }
     }
 
     fn flush(&mut self, out: &mut Vec<u8>) -> Result<Flow, PgError> {
@@ -4769,7 +5108,7 @@ impl Statements for Executor {
             CommitState::Queued => {
                 let result = match self.conn() {
                     Ok(conn) if conn.get_auto_commit() => Ok(()),
-                    Ok(conn) => conn.execute("COMMIT"),
+                    Ok(_) => self.run_txn_control(TxnOp::Commit),
                     Err(error) => return self.fail_commit(committing.then, error, out),
                 };
                 Ok(CommitOutcome::Completed(result))
@@ -5032,7 +5371,7 @@ fn next_locked_rowid(statement: &mut Statement) -> Result<Option<i64>, LimboErro
 /// budget stays charged until the rows are written to the wire and dropped.
 struct LockedRows {
     rows: Vec<Vec<Value>>,
-    _held: Vec<Charge>,
+    _held: Vec<LeasedCharge>,
 }
 
 /// What a row's lock came to.
@@ -5195,10 +5534,26 @@ fn typlen(oid: u32) -> i16 {
         .unwrap_or(-1)
 }
 
+impl Executor {
+    /// Encodes a `RowDescription` message directly from `fields` and `formats`, bumping the
+    /// diagnostic `row_desc_encodes` counter so tests can prove cached `WireResultMeta` avoids
+    /// per-`Execute` re-encoding.
+    pub(super) fn write_row_description(
+        &self,
+        out: &mut Vec<u8>,
+        fields: &[Field],
+        formats: &FormatSpec,
+    ) -> Result<(), PgError> {
+        self.row_desc_encodes
+            .set(self.row_desc_encodes.get().saturating_add(1));
+        row_description(out, fields, formats)
+    }
+}
+
 pub(super) fn row_description(
     out: &mut Vec<u8>,
     fields: &[Field],
-    formats: &Formats,
+    formats: &FormatSpec,
 ) -> Result<(), PgError> {
     let count =
         i16::try_from(fields.len()).map_err(|_| internal("a result has too many columns"))?;

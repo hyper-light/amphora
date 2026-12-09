@@ -1457,6 +1457,62 @@ alone is, section 12; a schema change).
 differential tests); a budget reading or a VDBE instruction per unit of a pipeline of point reads
 each ended by a Sync; or a paired read's answer leaving before the commit it read is durable.
 
+## 14. Unified zero-alloc `WireTemplate`, inline `FormatSpec`, precompiled `TxnControls`, and `Budget::lease`
+
+**Decision.** Extended-protocol execution shares one unified zero-alloc hot path across `SELECT`,
+DML (`UPDATE`, `INSERT`, `DELETE`), and plain transaction-control (`BEGIN`, `START TRANSACTION`,
+`COMMIT`, `ROLLBACK`):
+
+1. **Inline `FormatSpec` (`extended.rs`).** Replaces heap-allocated `Formats(Vec<i16>)` with an
+   inline enum (`AllText`, `AllBinary`, `MixedBits { given: u8, bits: u64 }`, `Single(i16)`, and
+   `PerCol(Box<[i16]>)` only past `u64::BITS` mixed columns or multi-code custom lists), giving zero
+   per-`Bind` heap allocation while preserving wire count validation (`08P01`) and exact column codes
+   (`22023`, `RowDescription`).
+2. **Pre-compiled `WireResultMeta` + `WireTemplatePlan` (`portal.rs`).** Once per schema generation
+   (`Connection::schema_generation`), `Analyzed` caches:
+   - `WireResultMeta`: immutable pre-encoded `RowDescription` wire frames for `AllText` and
+     `AllBinary` (copied straight to `out` on `Describe` with zero re-encoding, falling back cleanly
+     for mixed/custom formats; invalidated immediately on DDL / schema-generation advance).
+   - `WireTemplatePlan`: a fail-closed, perturbation-verified engine SQL string and `ParamBinding`
+     map (`DirectWire`, `Const`, `CurrentTimestamp`), rejecting dynamic SQL, volatile functions,
+     `CASE`/`COALESCE`/sublinks, `LIMIT $1`, `bpchar`/`varchar(n)` coercions, and constant-folded
+     expressions, and flagging strict-`NULL` safety (`null_safe`) so non-`Var` strict expressions
+     (e.g. `(1 / col) = $1` with `$1 = NULL`) fall back to `lower_without_fields` without losing
+     strict-`NULL` short-circuiting. For direct scalar wire types (`int4`, `int8`, `bool`, `text`,
+     `varchar`), `Bind` decodes wire bytes into a reusable per-executor `stored_scratch` buffer and
+     binds directly onto the cached engine `Statement`, doing **0** `lower_without_fields` calls,
+     **0** SQL `String` allocations, **0** `Vec<Option<Value>>` allocations, **0** `"'...'".to_owned()`
+     allocations, and **0** `format!` command-tag allocations (`wire::complete_count` + 5-byte
+     pre-framed constants).
+   - `Statements::bind_execute` unifies `PairedKind::{Select, Dml, Txn}` onto one paired execution
+     seam while preserving `FusedBatch`/`Coalescer` pipelining for `Bind+Execute` `INSERT`s without
+     `Describe`.
+3. **Zero-SQL-parse `TxnControls` (`execute.rs`, `coalesce.rs`).** Every production
+   `conn.execute("BEGIN" / "COMMIT" / "ROLLBACK")` call on session and coalescer paths is replaced
+   by cached typed engine statements compiled once via `Connection::prepare_translated_stmt`
+   (`ast::Stmt::{Begin, Commit, Rollback}`), preserving 100% of PostgreSQL 19 `25P02`, `READ ONLY`,
+   `PendingAck`, `ReadyForQuery` (`'I'`/`'T'`/`'E'`), and off-thread `Committer` ownership (moving
+   `TxnControls` into `SlotState::Abandoned` if an executor drops mid-commit).
+4. **Per-connection `Budget::lease` (`execute.rs`, `portal.rs`, `AC-MB.1.2`).** Session charges
+   (`Prepared`, `Analyzed`, `Portal`, `FusedBatch`, `LockedRows`, `DeferredBarrier`, collected rows)
+   draw from one per-executor `Rc<Lease>` (`Use::Sessions`), eliminating steady-state global atomic
+   and `Readings::read()` traffic across pipelines and explicit transaction blocks while enforcing
+   deterministic `53200` refusals and returning all spare leased bytes on idle (`Parse`, `Close`,
+   `end()`, and `Sync` outside explicit transaction blocks) and drop so idle RSS stays `< 25.0 MiB`.
+
+**Evidence.** `tests/postgres_wire_1000x.rs`:
+`w4_b2a_wire_template_format_spec_parity_and_ddl_invalidation`,
+`w4_b2a_budget_lease_zero_steady_readings_deterministic_53200_and_zero_leaks`,
+`w4_b2a_txn_controls_state_transitions_and_read_only_semantics`, and
+`w4_b2a_tpcb_non_pipelined_and_pipelined_conservation_and_crash_reopen`, plus
+`extended::tests::format_spec_parses_inline_without_heap_and_preserves_wire_counts`.
+
+**What would falsify it.** A non-zero per-`Bind` lowering or `RowDescription` re-encode count on
+steady-state `SELECT`/DML/TPC-B; a `varchar(n)` `22001` or strict-`NULL` `(1 / col) = NULL`
+divergence; stale `RowDescription` table OIDs after DDL; >1 `TxnControls` compile across a
+session's transactions; unbounded `Readings::read()` per message inside a transaction or pipeline;
+or non-zero `Budget::held(Use::Sessions)` after `Close`/idle `Sync`/drop.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.
