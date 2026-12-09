@@ -2,6 +2,8 @@
 //! (REL_19_0 src/backend/tcop/postgres.c:4839-5040): a message that came whole and is malformed inside
 //! refuses its statement, not the connection (`src/backend/libpq/pqformat.c`).
 
+use std::cell::Cell;
+
 use amphora_pg_analysis::{Error, binary};
 
 use super::wire::{PgError, Reader, SqlState};
@@ -108,6 +110,14 @@ impl<'a> Message<'a> {
     }
 }
 
+/// Already-buffered unread wire bytes immediately following a [`Paired`] unit's `Execute` frame,
+/// paired with an out-parameter reporting how many additional buffered bytes were executed in one
+/// step (AMAC point-`SELECT` batching or complete-buffered `TxnPlan` fusion).
+pub(super) struct PipelineTail<'a> {
+    pub(super) rest: &'a [u8],
+    pub(super) extra_consumed: &'a Cell<usize>,
+}
+
 /// A Bind of the unnamed portal followed at once, in the same input, by an Execute of all its rows,
 /// with a Describe of that portal between them where the client sends one (libpq's
 /// `PQsendQueryGuts` always does): the unit a prepared statement's run is
@@ -121,6 +131,9 @@ pub struct Paired<'a> {
     pub portal_ends: bool,
     /// The input bytes the Describe and Execute take, after the Bind's.
     pub then: usize,
+    /// Remaining already-buffered wire bytes attached by [`super::session::Session`], `None` for
+    /// single-unit callers.
+    pub(super) pipeline: Option<PipelineTail<'a>>,
 }
 
 impl<'a> Paired<'a> {
@@ -174,7 +187,18 @@ impl<'a> Paired<'a> {
             describe,
             portal_ends,
             then,
+            pipeline: None,
         })
+    }
+
+    /// Attaches the already-buffered bytes following this unit's `Execute` frame so
+    /// [`super::session::Statements::bind_execute`] can fuse consecutive buffered operations
+    /// without waiting for any future network round trip.
+    pub(super) fn attach_pipeline(&mut self, rest: &'a [u8], extra_consumed: &'a Cell<usize>) {
+        self.pipeline = Some(PipelineTail {
+            rest,
+            extra_consumed,
+        });
     }
 }
 

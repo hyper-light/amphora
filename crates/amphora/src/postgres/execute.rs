@@ -45,8 +45,8 @@ use super::coalesce::{
 use super::copy::{CopyIn, Then};
 use super::extended::{FormatSpec, Message, Object, Paired, Values};
 use super::portal::{
-    Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared, TxnControl,
-    bind_lowered, collect, setting_field, stored_row_bytes,
+    Compiled, FusedInsertPlan, Keep, PairedKind, Portal, Portals, Prepared, SelectBatchScratch,
+    TxnControl, TxnStepRange, bind_lowered, collect, setting_field, stored_row_bytes,
 };
 use super::session::{Copy, Flow, Statements, TxStatus, WaitLimits};
 use super::settings::{Settings, Transactional, level_name, level_named};
@@ -1328,20 +1328,20 @@ pub struct Executor {
     path: SearchPath,
     pub(super) time_zone: TimeZone,
     default_gucs: bool,
-    clock: Box<dyn Fn() -> i64>,
+    pub(super) clock: Box<dyn Fn() -> i64>,
     pub(super) block: Block,
     /// The open transaction's start (`GetCurrentTransactionStartTimestamp`).
     pub(super) began: i64,
     /// The open transaction's isolation level (`XactIsoLevel`); READ COMMITTED out of one, 19's
     /// `default_transaction_isolation`.
-    level: Level,
+    pub(super) level: Level,
     /// Whether the open transaction is READ ONLY (`XactReadOnly`): what it would change is refused
     /// `25006`. READ WRITE out of one.
     read_only: bool,
     /// Whether the open transaction is DEFERRABLE (`XactDeferrable`).
     deferrable: bool,
     /// Whether a statement of the block has taken a snapshot (`FirstSnapshotSet`).
-    queried: bool,
+    pub(super) queried: bool,
     /// The Query a wait stopped, and the open transaction its statement waits for.
     stopped: Option<Stopped>,
     /// Why a stopped statement won't go on: its wait is part of a ring of waits, or went on too long.
@@ -1368,6 +1368,15 @@ pub struct Executor {
     /// Reusable per-Bind engine parameter buffer (zero alloc on warm `WireTemplate` hits;
     /// cleared immediately after each Bind and shrunk when idle).
     pub(super) stored_scratch: Rc<RefCell<Vec<Value>>>,
+    /// Reusable scratch for per-session buffered point-`SELECT` AMAC pipeline batching (cleared on
+    /// every exit via RAII guard and shrunk to zero capacity when idle).
+    pub(super) select_batch_scratch: Rc<RefCell<SelectBatchScratch>>,
+    /// Reusable scratch for complete-buffered `TxnPlan` step offsets (cleared on every exit via
+    /// RAII guard and shrunk to zero capacity when idle).
+    pub(super) txn_plan_scratch: Rc<RefCell<Vec<TxnStepRange>>>,
+    /// Reusable scratch for `WHERE pk = ANY($1)` deduplicated integer keys (cleared on every exit
+    /// via RAII guard and shrunk to zero capacity when idle).
+    pub(super) any_keys_scratch: Rc<RefCell<Vec<i64>>>,
     /// Bounded commit pool that offloads blocking commits off the event loop when attached; none
     /// when the connection's commits are deferred to its storage's group-commit flusher.
     committer: Option<Committer>,
@@ -1393,6 +1402,16 @@ pub struct Executor {
     pub(super) lowerings: Cell<u64>,
     /// Full `RowDescription` wire encodings performed (0 when copying pre-encoded `WireResultMeta`).
     pub(super) row_desc_encodes: Cell<u64>,
+    /// Buffered pipelined point-`SELECT` runs executed via `try_stream_point_batch_fast_in_burst`.
+    pub(super) amac_select_batches: Cell<u64>,
+    /// Total point-`SELECT` operations served by AMAC pipeline batches.
+    pub(super) amac_select_ops: Cell<u64>,
+    /// Complete buffered explicit `BEGIN..COMMIT` transactions executed via fused `TxnPlan`.
+    pub(super) txn_plan_commits: Cell<u64>,
+    /// `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
+    pub(super) amac_any_batches: Cell<u64>,
+    /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
+    pub(super) amac_any_keys: Cell<u64>,
 }
 
 /// A Query's statements, the next one to run at `at`.
@@ -1545,6 +1564,9 @@ impl Executor {
             budget: None,
             lease: None,
             stored_scratch: Rc::new(RefCell::new(Vec::new())),
+            select_batch_scratch: Rc::new(RefCell::new(SelectBatchScratch::default())),
+            txn_plan_scratch: Rc::new(RefCell::new(Vec::new())),
+            any_keys_scratch: Rc::new(RefCell::new(Vec::new())),
             committer: None,
             storage,
             coalescer: None,
@@ -1556,6 +1578,11 @@ impl Executor {
             compiles: Cell::new(0),
             lowerings: Cell::new(0),
             row_desc_encodes: Cell::new(0),
+            amac_select_batches: Cell::new(0),
+            amac_select_ops: Cell::new(0),
+            txn_plan_commits: Cell::new(0),
+            amac_any_batches: Cell::new(0),
+            amac_any_keys: Cell::new(0),
         }
         .at_level(Level::ReadCommitted)
     }
@@ -1606,6 +1633,17 @@ impl Executor {
             drop(prepared.take_kept());
         }
         if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
             scratch.clear();
             scratch.shrink_to_fit();
         }
@@ -1663,6 +1701,38 @@ impl Executor {
     #[must_use]
     pub fn txn_control_compiles(&self) -> u64 {
         0
+    }
+
+    /// Number of buffered pipelined point-`SELECT` runs executed via
+    /// `Statement::try_stream_point_batch_fast_in_burst`.
+    #[must_use]
+    pub fn amac_select_batches(&self) -> u64 {
+        self.amac_select_batches.get()
+    }
+
+    /// Total pipelined point-`SELECT` operations served by AMAC pipeline batches.
+    #[must_use]
+    pub fn amac_select_ops(&self) -> u64 {
+        self.amac_select_ops.get()
+    }
+
+    /// Number of complete buffered explicit `BEGIN..COMMIT` transactions executed via fused
+    /// `TxnPlan`.
+    #[must_use]
+    pub fn txn_plan_commits(&self) -> u64 {
+        self.txn_plan_commits.get()
+    }
+
+    /// Number of `WHERE pk = ANY($1)` executions served via `try_stream_point_batch_fast*`.
+    #[must_use]
+    pub fn amac_any_batches(&self) -> u64 {
+        self.amac_any_batches.get()
+    }
+
+    /// Total deduplicated integer keys looked up via `WHERE pk = ANY($1)` AMAC batches.
+    #[must_use]
+    pub fn amac_any_keys(&self) -> u64 {
+        self.amac_any_keys.get()
     }
 
     /// Attaches a bounded off-thread commit pool so durable commits do not block the event loop.
@@ -1734,9 +1804,24 @@ impl Executor {
     }
 
     /// Returns any idle spare bytes held by this session's [`Lease`] back to `Budget` and shrinks
-    /// an empty parameter scratch allocation back to zero.
+    /// empty scratch allocations back to zero.
     pub(super) fn release_idle_lease(&self) {
         if let Ok(mut scratch) = self.stored_scratch.try_borrow_mut()
+            && scratch.is_empty()
+        {
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut()
+            && scratch.is_empty()
+        {
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut()
+            && scratch.is_empty()
+        {
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut()
             && scratch.is_empty()
         {
             scratch.shrink_to_fit();
@@ -2992,6 +3077,17 @@ impl Executor {
             scratch.clear();
             scratch.shrink_to_fit();
         }
+        if let Ok(mut scratch) = self.select_batch_scratch.try_borrow_mut() {
+            scratch.clear_and_shrink();
+        }
+        if let Ok(mut scratch) = self.txn_plan_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut scratch) = self.any_keys_scratch.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
         self.release_idle_lease();
     }
 
@@ -3126,7 +3222,7 @@ impl Executor {
     }
 
     /// How an Execute of the portal `name` ended: the messages until Sync are skipped after a refusal.
-    fn executed(
+    pub(super) fn executed(
         &mut self,
         name: &str,
         ran: Result<(), Stop>,
@@ -3171,7 +3267,7 @@ impl Executor {
 
     /// Submits any queued commit to the off-thread `Committer` at the `Statements` trait boundary,
     /// once every local `Statement` handle (including `CopyIn::insert`) has been dropped.
-    fn launch_commit(&mut self, flow: Flow, out: &mut Vec<u8>) -> Result<Flow, PgError> {
+    pub(super) fn launch_commit(&mut self, flow: Flow, out: &mut Vec<u8>) -> Result<Flow, PgError> {
         if flow != Flow::Committing {
             return Ok(flow);
         }
@@ -3783,7 +3879,7 @@ impl Executor {
         }
     }
 
-    fn finish_extended_unit(
+    pub(super) fn finish_extended_unit(
         &mut self,
         done: Result<(), PgError>,
         out: &mut Vec<u8>,
@@ -4796,6 +4892,13 @@ impl Statements for Executor {
         };
         match kind {
             PairedKind::Select(id) => {
+                if self.block == Block::None
+                    && unit.pipeline.is_some()
+                    && let Some(flow) =
+                        self.try_bind_paired_select_amac_batch(&prepared, id, &unit, out)?
+                {
+                    return Ok(Some(flow));
+                }
                 let done = self.bind_paired_select(&prepared, id, unit, out);
                 self.finish_extended_unit(done, out).map(Some)
             }
@@ -4805,6 +4908,13 @@ impl Statements for Executor {
                 self.launch_commit(flow, out).map(Some)
             }
             PairedKind::Txn(control) => {
+                if let TxnControl::Begin { start_tag } = control
+                    && self.block == Block::None
+                    && unit.pipeline.is_some()
+                    && let Some(flow) = self.try_bind_paired_txn_plan(start_tag, &unit, out)?
+                {
+                    return Ok(Some(flow));
+                }
                 let ran = self.bind_paired_txn(control, unit, out);
                 let flow = self.executed("", ran, out)?;
                 self.launch_commit(flow, out).map(Some)

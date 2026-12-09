@@ -1558,6 +1558,84 @@ tracking or `changes()` drift on direct `commit_txn`/`begin_deferred_txn`/`rollb
 `Lease::spare` bytes after `COMMIT+Flush`, `CoalesceSync`, `DeferredBarrier`, `SimpleQuery`,
 `refused()`, `Close`, idle `Sync`, `park()`, or drop.
 
+## 15. Per-session buffered point-`SELECT` AMAC batching, complete-buffered `TxnPlan` fusion, and `WHERE pk = ANY($1)` AMAC execution
+
+**Decision.** Three unified buffered-execution optimizations build directly on section 14's
+`WireTemplatePlan` and `Paired` seam without adding any new `Statements` trait method (so both
+standalone `amphora postgres` and daemon `amphora start --pg`'s `ObservedStatements` execute the
+exact same path):
+
+1. **Per-session buffered point-`SELECT` AMAC pipeline batching (`extended.rs`, `session.rs`,
+   `portal.rs`, `execute.rs`).** `Session::ready` attaches the remaining already-buffered bytes
+   (`PipelineTail { rest, extra_consumed }`) onto `Paired` without changing `Statements::bind_execute`.
+   When a clean autocommit session (`Block::None`, `conn.get_auto_commit()`) holds `>= 2`
+   consecutive buffered `Paired` units for the same prepared single-key integer `DirectPlan::PointSelect`
+   statement (`max_rows <= 0`, `INT4` or `INT8` `$1`, verified via
+   `Statement::is_point_select_batch_eligible()`), `Executor::try_bind_paired_select_amac_batch`
+   executes the entire run inside ONE per-session lock-free `ReadBurstGuard` +
+   `Statement::try_stream_point_batch_fast_in_burst` AMAC wave:
+   - Handles both per-operation `Sync` (`[Bind, [Desc], Exec, Sync]` × N) and libpq pipeline mode
+     (`[Bind, [Desc], Exec]` × N `[+ Sync]`), streaming `BindComplete`, pre-encoded
+     `RowDescription`, `DataRow` (text/binary/NULL), `SELECT 1`/`SELECT 0`, and `ReadyForQuery('I')`
+     directly into `out` with zero VDBE steps and zero `begin_deferred_txn`/`commit_txn` calls.
+   - Strictly releases `ReadBurstGuard` via `burst.finish()` before returning (never shared across
+     connections or held across RTTs), preserving SSI validation, concurrent-writer linearizability,
+     and `PendingAck` durability fencing (`Switch::begin_read_burst` calls `read_at_on(snap.start)`,
+     so `Executor::fence` holds all batch replies behind any undurable snapshot).
+   - Stops cleanly before any differing statement, `Flush`, `Execute(max_rows > 0)`, named portal,
+     `NULL` key, or malformed parameter so the next step runs the single-operation path and enforces
+     exact PG 19 error-to-`Sync` skip semantics. Under `REPEATABLE READ` / `SERIALIZABLE`, an
+     unsynced prefix without a trailing `Sync` declines autocommit batching so any subsequent write
+     before `Sync` shares the transaction snapshot and SSI read-set.
+   - Charges batch scratch (`SelectBatchScratch`) against the session's `Budget::lease` (zero picked
+     batch-size constants), bounding batch growth to live budget room and shrinking scratch to `0 B`
+     on idle (`release_idle_lease` / `park` / `retire`).
+
+2. **Complete-buffered multi-statement `TxnPlan` fusion (`portal.rs`, `execute.rs`).** When a clean
+   session (`Block::None`) receives a `Paired` `BEGIN` / `START TRANSACTION`,
+   `Executor::try_bind_paired_txn_plan` looks ahead strictly inside `PipelineTail::rest` (never
+   waiting for a future network RTT — 100% safe for non-pipelined `pgbench` waiting per
+   `ReadyForQuery` at `pgbench.c:3918`). Only when a complete `BEGIN; <Paired Select/Dml...>; COMMIT;`
+   sequence is already buffered does it fuse the transaction into ONE direct engine transaction
+   (`begin_deferred_txn` -> pinned schema generation and single transaction snapshot across inner
+   zero-parse `WireTemplate` / `DirectPlan` steps without per-step `Portal` churn -> `commit_txn`)
+   with ONE durability fence at `COMMIT`:
+   - Preserves `CURRENT_TIMESTAMP` (`ParamBinding::CurrentTimestamp` / `CurrentTimestampLocal`),
+     exact `BindComplete` / `RowDescription` / `NoData` / `DataRow` / `CommandComplete` /
+     `ReadyForQuery` wire sequences, statement savepoints (`open_statement` / `close_statement`)
+     with `Opening::InTransactionWrite` and `RowTaken`/EPQ retries, row-lock `Flow::Waiting`
+     suspension and resume, off-thread `Flow::Committing` handoff, and mid-transaction rollback into
+     `Block::Failed` (`25P02`) with exact skip-to-`Sync`.
+   - Preserves `FusedBatch` bulk-`INSERT` pipelining by declining non-described fused-`INSERT` steps.
+
+3. **`WHERE pk = ANY($1)` AMAC point-batch execution (`portal.rs`, `crates/engine/statement.rs`).**
+   `Analyzed` caches an `AnyPointPlan` once per schema generation for single-table
+   `SELECT <cols> FROM <t> WHERE <pk> = ANY($1)` over `int4[]` (`1007`) or `int8[]` (`1016`)
+   without `ORDER BY`/`LIMIT`/`DISTINCT`/`GROUP BY`/`HAVING`/locking, rewriting the 1-element
+   lowered predicate `IN (?1)` into `= ?1` and verifying `Statement::is_point_select_batch_eligible()`
+   so non-PK / non-unique columns fail closed to `lower_without_fields`:
+   - Decodes text and binary 1D integer arrays directly into `Executor::any_keys_scratch` (falling
+     back cleanly to PG 19 `input`/`binary::receive` for multi-dimensional, quoted, or malformed
+     payloads), charges scratch capacity to `Budget::lease` (`53200` on OOM with `0` leaked bytes),
+     ignores `NULL` elements, sorts and deduplicates keys for exact PG 19 set semantics (`NULL`
+     array, `{}`, and `{NULL}` return `0` rows; duplicate keys return each matching row once), and
+     executes ONE AMAC batch via `try_stream_point_batch_fast_in_burst` (autocommit) or
+     `try_stream_point_batch_fast` (in-transaction and non-paired portals) with `0` per-bind
+     `lower()` calls.
+
+**Evidence.** `tests/postgres_wire_1000x.rs`:
+`w4_b2b_pipelined_point_select_amac_batch_parity_linearizability_and_budget`,
+`w4_b2b_tpcb_txn_plan_fusion_concurrency_abort_25p02_and_crash_reopen`, and
+`w4_b2b_where_pk_any_array_amac_batch_semantics_and_oracle_parity`.
+
+**What would falsify it.** A non-pipelined `BEGIN` stalling for a future RTT; an AMAC read batch
+reading stale data across RTTs after a concurrent commit or leaking an undurable snapshot ahead of
+its durability fence; a `WHERE pk = ANY($1)` query returning duplicate rows for `{1, 1}`, returning
+rows on `NULL`/`{}`/`{NULL}`, dropping rows on a non-PK column, or invoking `lower_without_fields`
+on warm binds; a mid-`TxnPlan` error failing to roll back earlier writes, skipping `25P02`, or
+diverging from PG 19's skip-to-`Sync` wire sequence; or any retained scratch or `Lease` bytes on
+idle or `53200` refusal.
+
 ## Choices for Ada
 
 Ada answered all four on 2026-11-23. Her answers bind.

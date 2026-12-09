@@ -1200,6 +1200,19 @@ impl Statement {
         self.stream_point_batch_fast(None, keys, visit_row)
     }
 
+    /// Returns whether this compiled statement carries a [`crate::translate::direct::DirectPlan::PointSelect`]
+    /// keyed by a single `?1`/`$1` parameter, eligible for [`Self::try_stream_point_batch_fast`] /
+    /// [`Self::try_stream_point_batch_fast_in_burst`].
+    #[must_use]
+    pub fn is_point_select_batch_eligible(&self) -> bool {
+        use crate::translate::direct::{DirectPlan, IntOperand};
+        matches!(
+            self.program.direct_plan(),
+            Some(DirectPlan::PointSelect(plan))
+                if matches!(plan.key, IntOperand::Param(idx) if idx.get() == 1)
+        ) && self.parameters_count() == 1
+    }
+
     /// [`Statement::try_stream_point_batch_fast`] on `burst`'s pinned lock-free snapshot
     /// ([`crate::Connection::begin_read_burst`]), with no snapshot pin, publish lock, or redo
     /// flush of its own: returns `Ok(None)` when `burst` is another connection's, the statement
