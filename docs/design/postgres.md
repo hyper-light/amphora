@@ -1486,11 +1486,14 @@ DML (`UPDATE`, `INSERT`, `DELETE`), and plain transaction-control (`BEGIN`, `STA
      `(1 + 9) < $1`, `(1 + 9) / $1`, `abs(-10) < $1`, and `ARRAY[500, (0 + 1) * $1]` can never be
      constant-folded under bind-slot identification markers), and unsupported `CURRENT_TIMESTAMP`
      wrappers. Strict-`NULL` safety (`null_safe`) propagates bottom-up across the topologically
-     ordered `query.exprs` arena and clears whenever `SelectStmt::having_clause.is_some()` so direct,
-     nested, and cross-clause `HAVING` parameter-bearing expressions (e.g. `(10 / denom) + (amt + $1)`,
-     `((amt + $1) IS NOT NULL)` in `AND`, `abs(amt + $1)`, `WHERE (10 / denom) = 1 ... HAVING amt = $1`)
-     fall back to `lower_without_fields` when a wire parameter is `NULL` without losing strict-`NULL`
-     short-circuiting. `CURRENT_TIMESTAMP` binds raw UTC `began` (`CurrentTimestamp`) strictly for
+     ordered `query.exprs` arena and clears whenever `SelectStmt::having_clause.is_some()` or
+     `query.tables.len() > 1` (multi-table `JOIN` / `LEFT JOIN` / `UPDATE ... FROM` / `DELETE ... USING` /
+     `INSERT ... SELECT`) so direct, nested, `HAVING`, and multi-table `JOIN` cross-clause
+     parameter-bearing expressions (e.g. `(10 / denom) + (amt + $1)`, `((amt + $1) IS NOT NULL)` in
+     `AND`, `abs(amt + $1)`, `WHERE (10 / denom) = 1 ... HAVING amt = $1`, and `INNER`/`LEFT JOIN`
+     `where_empty`/`on_empty`/`null_extended_tables` short-circuits) fall back to
+     `lower_without_fields` when a wire parameter is `NULL` while single-table OLTP queries and
+     non-`NULL` `HAVING`/`JOIN` executions stay templated with `lowers = 0`. `CURRENT_TIMESTAMP` binds raw UTC `began` (`CurrentTimestamp`) strictly for
      `TIMESTAMPTZ` targets and converts via `datetime::to_timestamp(began, &self.time_zone)`
      (`CurrentTimestampLocal`) strictly for `TIMESTAMP` targets (preserving zero-alloc templating
      for `pgbench_history.mtime` with exact DST behavior across all IANA per-session `TimeZone`
@@ -1538,16 +1541,19 @@ DML (`UPDATE`, `INSERT`, `DELETE`), and plain transaction-control (`BEGIN`, `STA
 `w4_b2a_cte_subquery_dst_nested_null_and_boundary_hardening`,
 `w4_b2a_lease_release_scratch_cleanup_and_multihop_lock_wait_resume`,
 `w4_b2a_tight_budget_evicts_txn_controls_so_wave2_bulk_insert_runs`, and
-`w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release`, plus
+`w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release`,
+`w4_b2a_r3_join_strict_null_and_nonnull_templating`, and
+`w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity`, plus
 `extended::tests::format_spec_parses_inline_without_heap_and_preserves_wire_counts`.
 
 **What would falsify it.** A non-zero per-`Bind` lowering or `RowDescription` re-encode count on
-steady-state `SELECT`/DML/TPC-B; a CTE or compound constant-parameter (`(1 + 9) < $1`,
+steady-state `SELECT`/DML/TPC-B or non-`NULL` `HAVING`/`JOIN`; a CTE or compound constant-parameter (`(1 + 9) < $1`,
 `ARRAY[500, (0 + 1) * $1]`) fold or `LIMIT $1` bypass; a DST timestamp drift across IANA per-session
-`TimeZone` settings; a `varchar(n)` `22001`, nested strict-`NULL` `22012`, or cross-clause `HAVING`
-strict-`NULL` `22012` divergence; stale `RowDescription` table OIDs after DDL; non-zero
-`Use::Caches` bytes pinned by idle transaction controls or `>0` per-connection txn-control statement
-compilations; unbounded `Readings::read()` per message inside a transaction or pipeline; retained
+`TimeZone` settings; a `varchar(n)` `22001`, nested strict-`NULL` `22012`, cross-clause `HAVING`
+strict-`NULL` `22012`, or multi-table `JOIN` strict-`NULL` `22012` divergence; stale `RowDescription`
+table OIDs after DDL; non-zero `Use::Caches` bytes pinned by idle transaction controls or `>0`
+per-connection txn-control statement compilations; missing `T-T1.3.1` durability-fence refusal
+tracking or `changes()` drift on direct `commit_txn`/`begin_deferred_txn`/`rollback_txn` failures; unbounded `Readings::read()` per message inside a transaction or pipeline; retained
 `stored_scratch` payload bytes after `Bind`; multi-hop lock-wait `55000`/`34000` errors; or stuck
 `Lease::spare` bytes after `COMMIT+Flush`, `CoalesceSync`, `DeferredBarrier`, `SimpleQuery`,
 `refused()`, `Close`, idle `Sync`, `park()`, or drop.

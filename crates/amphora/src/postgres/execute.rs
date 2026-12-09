@@ -4202,6 +4202,7 @@ impl Executor {
                 }
             },
             CoalesceOutcome::WorkerUnwound => {
+                drop(then);
                 drop(charge);
                 self.retire();
                 wire::error_response(out, &retired_connection_error())?;

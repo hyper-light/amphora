@@ -3734,14 +3734,17 @@ impl Connection {
         self.start_root_statement()?;
         let _root_guard = RootStatementGuard(self);
         if self.is_interrupted() {
+            self.record_versioned_refusal();
             return Err(LimboError::Interrupt);
         }
         if !self.auto_commit.load(Ordering::SeqCst) {
+            self.record_versioned_refusal();
             return Err(LimboError::TxError(
                 "cannot start a transaction within a transaction".to_string(),
             ));
         }
         if self.tx_is_poisoned() {
+            self.record_versioned_refusal();
             return Err(LimboError::InternalError(
                 "rollback-only marker leaked outside an explicit transaction".to_string(),
             ));
@@ -3771,7 +3774,7 @@ impl Connection {
             && !cdc_commit_record
             && !self.tx_is_poisoned()
             && !pager.holds_write_lock()
-            && !pager.holds_read_lock()
+            && (!pager.holds_read_lock() || tx_state == TransactionState::Read)
             && self.vtab_txn_states.read().is_empty()
             && matches!(
                 tx_state,
@@ -3800,20 +3803,27 @@ impl Connection {
         self.start_root_statement()?;
         let _root_guard = RootStatementGuard(self);
         if self.is_interrupted() {
+            main.refused();
             return Err(LimboError::Interrupt);
         }
         if self.auto_commit.load(Ordering::SeqCst) {
+            main.refused();
             return Err(LimboError::TxError(
                 "cannot commit - no transaction is active".to_string(),
             ));
         }
         if self.n_active_writes.load(Ordering::SeqCst) > 0 {
+            main.refused();
             return Err(LimboError::StatementsInProgress(
                 "cannot commit transaction",
             ));
         }
         let fk_on = self.foreign_keys_enabled();
         if fk_on && self.get_deferred_foreign_key_violations() > 0 {
+            let settled = main.settle_open_snapshot();
+            main.refused();
+            self.set_changes(0);
+            settled?;
             return Err(LimboError::ForeignKeyConstraint(
                 "FOREIGN KEY constraint failed".into(),
             ));
@@ -3823,21 +3833,29 @@ impl Connection {
             Ok(())
         } else {
             self.set_tx_state(TransactionState::None);
+            if pager.holds_read_lock() {
+                pager.end_read_tx();
+            }
             let res = main.finish(false);
-            if matches!(tx_state, TransactionState::Write { .. })
+            if res.is_ok()
+                && matches!(tx_state, TransactionState::Write { .. })
                 && self.db.skipping.installs() != 0
             {
-                let writer = self.skipping_id();
-                if res.is_err() {
-                    self.db.skipping.rolled_back(writer);
-                } else {
-                    self.db.skipping.committed(writer);
-                }
+                self.db.skipping.committed(self.skipping_id());
             }
             res
         };
         if let Err(err) = ended {
+            main.refused();
             self.rollback_current_txn_state(&pager, true);
+            if matches!(
+                err,
+                LimboError::WriteWriteConflict
+                    | LimboError::SchemaConflict
+                    | LimboError::SerializationFailure
+            ) {
+                self.set_changes(0);
+            }
             self.set_cdc_transaction_id(-1);
             return Err(err);
         }
@@ -3867,7 +3885,6 @@ impl Connection {
             && !self.has_temp_database()
             && self.view_transaction_states.is_empty()
             && !pager.holds_write_lock()
-            && !pager.holds_read_lock()
             && self.vtab_txn_states.read().is_empty()
             && !matches!(
                 tx_state,
@@ -3875,7 +3892,7 @@ impl Connection {
                     schema_did_change: true,
                 }
             );
-        let Some(_main) = self
+        let Some(main) = self
             .versioned
             .as_ref()
             .filter(|main| clean_versioned && !main.is_speculative())
@@ -3893,14 +3910,17 @@ impl Connection {
         self.start_root_statement()?;
         let _root_guard = RootStatementGuard(self);
         if self.is_interrupted() {
+            main.refused();
             return Err(LimboError::Interrupt);
         }
         if self.auto_commit.load(Ordering::SeqCst) {
+            main.refused();
             return Err(LimboError::TxError(
                 "cannot rollback - no transaction is active".to_string(),
             ));
         }
         if self.n_active_writes.load(Ordering::SeqCst) > 0 {
+            main.refused();
             return Err(LimboError::StatementsInProgress(
                 "cannot rollback transaction",
             ));

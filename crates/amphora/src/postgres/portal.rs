@@ -1160,10 +1160,11 @@ fn build_wire_template(
             if select.with_clause.is_some() || select.op != 0 || select.limit_offset.is_some() {
                 return None;
             }
-            // A strict-NULL `HAVING` predicate (e.g. `HAVING amt = $1`) can fold to constant NULL
-            // and short-circuit `WHERE` evaluation (avoiding e.g. `22012` in `WHERE (10 / denom)`),
-            // so `NULL` parameters must fall back to `lower_without_fields`.
-            if select.having_clause.is_some() {
+            // A strict-NULL `HAVING` predicate or multi-table `JOIN` predicate (`where_empty`,
+            // `on_empty`, `mark_null_extended`) can fold to constant NULL and short-circuit
+            // cross-clause evaluation (avoiding e.g. `22012` in `ON` or `WHERE`), so `NULL`
+            // parameters must fall back to `lower_without_fields`.
+            if select.having_clause.is_some() || query.tables.len() > 1 {
                 null_safe = false;
             }
         }
@@ -1183,6 +1184,9 @@ fn build_wire_template(
                 {
                     return None;
                 }
+                if select.having_clause.is_some() {
+                    null_safe = false;
+                }
             }
         }
         Node::UpdateStmt {
@@ -1192,6 +1196,9 @@ fn build_wire_template(
             with_clause: None, ..
         } => {}
         _ => return None,
+    }
+    if query.tables.len() > 1 {
+        null_safe = false;
     }
     // Reject CTE references, FROM-subqueries (`outputs`), `generate_series`, and `excluded`.
     if query

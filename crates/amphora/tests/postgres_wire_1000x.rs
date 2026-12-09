@@ -3970,7 +3970,8 @@ fn w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release() {
             )
         };
 
-        let select_cases: &[(&str, &str, &str, &[Option<&[u8]>])] = &[
+        type SelectCase<'a> = (&'a str, &'a str, &'a str, &'a [Option<&'a [u8]>]);
+        let select_cases: &[SelectCase<'_>] = &[
             (
                 "where_op_add",
                 "SELECT id FROM items WHERE id = 1 AND (1 + 9) < 1",
@@ -4234,11 +4235,37 @@ fn w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release() {
             &mut out,
         );
         assert_eq!(flow, Flow::Committing);
-        let mut cx = Context::from_waker(Waker::noop());
-        let start = std::time::Instant::now();
+        struct CommitWake {
+            ready: std::sync::Mutex<bool>,
+            cv: std::sync::Condvar,
+        }
+        impl std::task::Wake for CommitWake {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                *self.ready.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+        }
+        let signal = Arc::new(CommitWake {
+            ready: std::sync::Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while ex.poll_commit(&mut cx).is_pending() {
-            assert!(start.elapsed().as_secs() < 10, "coalesce commit timed out");
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let mut ready = signal.ready.lock().unwrap();
+            while !*ready {
+                let remaining = deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .expect("coalesce commit timed out");
+                let (guard, timeout) = signal.cv.wait_timeout(ready, remaining).unwrap();
+                ready = guard;
+                assert!(!timeout.timed_out(), "coalesce commit timed out");
+            }
+            *ready = false;
         }
         assert_eq!(ex.finish_commit(&mut out).unwrap(), Flow::Done);
         assert_eq!(ex.status(), TxStatus::Idle);
@@ -4326,5 +4353,441 @@ fn w4_b2a_r2_const_param_fold_having_null_zero_byte_txn_and_spare_release() {
         );
         limit.store(64 * 1024 * 1024, Ordering::Relaxed);
         drop(ex2);
+    }
+}
+
+/// R3 V1 regression (AC-T1.2.1, `docs/design/postgres.md §14`): multi-table `INNER JOIN` and
+/// `LEFT JOIN` queries must clear `null_safe` so `NULL` parameters fall back to
+/// `lower_without_fields` (preserving `where_empty`, `on_empty`, and `null_extended_tables`
+/// short-circuits without spurious `22012`), while non-`NULL` `JOIN` stays templated (`lowers=0`).
+#[test]
+fn w4_b2a_r3_join_strict_null_and_nonnull_templating() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_pg_engine(&dir.path().join("r3_join_null.db"));
+    conn.execute("CREATE TABLE big_a (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    for i in 1..=60 {
+        conn.execute(format!("INSERT INTO big_a VALUES ({i}, {}, 1)", i * 10))
+            .unwrap();
+    }
+    conn.execute("CREATE TABLE small_b (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    conn.execute("INSERT INTO small_b VALUES (1, 10, 0)")
+        .unwrap();
+    conn.execute("CREATE TABLE big_zero (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    for i in 1..=60 {
+        let d = if i == 1 { 0 } else { 1 };
+        conn.execute(format!(
+            "INSERT INTO big_zero VALUES ({i}, {}, {d})",
+            i * 10
+        ))
+        .unwrap();
+    }
+    conn.execute("CREATE TABLE safe_b (id int4 primary key, amt int4, denom int4)")
+        .unwrap();
+    conn.execute("INSERT INTO safe_b VALUES (1, 10, 10)")
+        .unwrap();
+
+    let mut session = executor(&conn);
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "inner_join_where_null",
+            "SELECT big_a.id FROM big_a JOIN small_b ON (10 / small_b.denom) = 1 WHERE big_a.amt = NULL::int4",
+            "SELECT big_a.id FROM big_a JOIN small_b ON (10 / small_b.denom) = 1 WHERE big_a.amt = $1",
+        ),
+        (
+            "inner_join_on_null",
+            "SELECT big_a.id FROM big_a JOIN small_b ON big_a.amt = NULL::int4 WHERE (10 / small_b.denom) = 1",
+            "SELECT big_a.id FROM big_a JOIN small_b ON big_a.amt = $1 WHERE (10 / small_b.denom) = 1",
+        ),
+        (
+            "left_join_on_null_div_and_notnull",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = NULL::int4 WHERE (10 / big_zero.denom) = 1 AND small_b.id IS NOT NULL",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = $1 WHERE (10 / big_zero.denom) = 1 AND small_b.id IS NOT NULL",
+        ),
+        (
+            "left_join_on_null_notnull_and_div",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = NULL::int4 WHERE small_b.id IS NOT NULL AND (10 / big_zero.denom) = 1",
+            "SELECT big_zero.id FROM big_zero LEFT JOIN small_b ON small_b.amt = $1 WHERE small_b.id IS NOT NULL AND (10 / big_zero.denom) = 1",
+        ),
+    ];
+
+    for (idx, (label, simple_sql, prep_sql)) in cases.iter().enumerate() {
+        let mut simple_out = Vec::new();
+        session.simple_query(simple_sql, &mut simple_out).unwrap();
+        let es = sqlstates(&simple_out);
+        let rs = data_rows(&simple_out);
+        assert!(es.is_empty() && rs.is_empty(), "{label} oracle failed");
+        for paired in [true, false] {
+            let name = format!("r3_j_{idx}_{paired}");
+            assert_eq!(parse_typed(&mut session, &name, prep_sql, &[23]), None);
+            let lowers_before = session.lowerings();
+            let mut out = Vec::new();
+            let burst = [
+                bind_raw_message("", &name, &[0], &[None], &[0]),
+                describe_portal_message(""),
+                execute_message("", 0),
+                sync_message(),
+            ]
+            .concat();
+            drive(&mut session, &burst, paired, &mut out);
+            assert_eq!(sqlstates(&out), es, "{label} paired={paired}");
+            assert_eq!(data_rows(&out), rs, "{label} paired={paired}");
+            assert_eq!(
+                session.lowerings() - lowers_before,
+                1,
+                "{label} paired={paired}: NULL JOIN must fall back to lower_without_fields"
+            );
+        }
+    }
+
+    assert_eq!(
+        parse_typed(
+            &mut session,
+            "r3_join_nonnull",
+            "SELECT big_a.id FROM big_a JOIN safe_b ON (10 / safe_b.denom) = 1 WHERE big_a.amt = $1",
+            &[23],
+        ),
+        None
+    );
+    let lowers_before = session.lowerings();
+    let mut out = Vec::new();
+    let burst = [
+        bind_raw_message("", "r3_join_nonnull", &[0], &[Some(b"20")], &[0]),
+        describe_portal_message(""),
+        execute_message("", 0),
+        sync_message(),
+    ]
+    .concat();
+    drive(&mut session, &burst, true, &mut out);
+    assert!(sqlstates(&out).is_empty());
+    assert_eq!(data_rows(&out), vec![vec![Some(b"2".to_vec())]]);
+    assert_eq!(
+        session.lowerings() - lowers_before,
+        0,
+        "non-NULL JOIN must stay templated with 0 Bind lowers"
+    );
+}
+
+struct RedoPauseDisk {
+    inner: Arc<dyn amphora_engine::storage::versioned::disk::Disk>,
+    paused: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl RedoPauseDisk {
+    fn new(seed: u64, lanes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(
+                amphora_engine::storage::versioned::disk::Simulated::new(seed, lanes).unwrap(),
+            ),
+            paused: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        })
+    }
+
+    fn set_paused(&self, pause: bool) {
+        *self.paused.0.lock().unwrap() = pause;
+        if !pause {
+            self.paused.1.notify_all();
+        }
+    }
+
+    fn wait_if_paused(&self, file: amphora_engine::storage::versioned::disk::File) {
+        if !matches!(
+            file,
+            amphora_engine::storage::versioned::disk::File::Redo { .. }
+        ) {
+            return;
+        }
+        let mut p = self.paused.0.lock().unwrap();
+        while *p {
+            p = self.paused.1.wait(p).unwrap();
+        }
+    }
+}
+
+impl amphora_engine::storage::versioned::disk::Disk for RedoPauseDisk {
+    fn lanes(&self) -> usize {
+        self.inner.lanes()
+    }
+    fn read_at(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> amphora_engine::Result<usize> {
+        self.inner.read_at(file, offset, buf)
+    }
+    fn write_at(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)
+    }
+    fn sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+    ) -> amphora_engine::Result<()> {
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn len(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+    ) -> amphora_engine::Result<u64> {
+        self.inner.len(file)
+    }
+    fn truncate(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        len: u64,
+    ) -> amphora_engine::Result<()> {
+        self.inner.truncate(file, len)
+    }
+    fn write_sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.inner.write_at(file, offset, data)?;
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn write_vectored_sync(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        slices: &[&[u8]],
+    ) -> amphora_engine::Result<()> {
+        let mut at = offset;
+        for s in slices {
+            if !s.is_empty() {
+                self.inner.write_at(file, at, s)?;
+                at += s.len() as u64;
+            }
+        }
+        self.wait_if_paused(file);
+        self.inner.sync(file)
+    }
+    fn write_sync_in_place(
+        &self,
+        file: amphora_engine::storage::versioned::disk::File,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        self.write_sync(file, offset, data)
+    }
+    fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.create_dir(name)
+    }
+    fn open_subdir(
+        &self,
+        name: &str,
+        lanes: usize,
+    ) -> amphora_engine::Result<Arc<dyn amphora_engine::storage::versioned::disk::Disk>> {
+        let sub = self.inner.open_subdir(name, lanes)?;
+        Ok(Arc::new(RedoPauseDisk {
+            inner: sub,
+            paused: Arc::clone(&self.paused),
+        }))
+    }
+    fn write_file(&self, name: &str, data: &[u8]) -> amphora_engine::Result<()> {
+        self.inner.write_file(name, data)
+    }
+    fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+        self.inner.read_file(name)
+    }
+    fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.sync_file(name)
+    }
+    fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+        self.inner.rename_file(from, to)
+    }
+    fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(name)
+    }
+    fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_dir_all(name)
+    }
+    fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+        self.inner.list_entries()
+    }
+    fn sync_dir(&self) -> amphora_engine::Result<()> {
+        self.inner.sync_dir()
+    }
+}
+
+/// R3 V2 regression (T-T1.3.1, `docs/design/postgres.md §14`): direct `Connection::commit_txn` /
+/// `begin_deferred_txn` / `rollback_txn` preserve `T-T1.3.1` durability-fence refusal tracking,
+/// `changes() == 0` on deferred FK and SSI commit failures, and cleanly release a read-only pager
+/// lock taken by fast-point `SELECT` inside an explicit transaction.
+#[test]
+fn w4_b2a_r3_commit_txn_refusal_fence_changes_and_read_lock_parity() {
+    use amphora_engine::{LimboError, OpenOptions, SqliteDialect};
+
+    let dir = tempfile::tempdir().unwrap();
+    let disk = RedoPauseDisk::new(42, 2);
+    let io: Arc<dyn amphora_engine::IO> = Arc::new(PlatformIO::new().unwrap());
+    let opts = OpenOptions::new(Arc::new(SqliteDialect))
+        .with_versioned_storage()
+        .with_memory(amphora_engine::storage::versioned::memory::machine())
+        .with_versioned_disk(disk.clone());
+    let db = amphora_engine::Database::open(
+        io,
+        dir.path().join("r3_commit_txn.db").to_str().unwrap(),
+        opts,
+    )
+    .unwrap();
+    let connect = || {
+        db.connect(
+            ConnectOpts::new()
+                .with_versioned_storage()
+                .with_memory(amphora_engine::storage::versioned::memory::machine()),
+        )
+        .unwrap()
+    };
+
+    let setup = connect();
+    setup.execute("PRAGMA foreign_keys = ON").unwrap();
+    setup
+        .execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+    setup.execute("INSERT INTO parent VALUES (1)").unwrap();
+    setup
+        .execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup
+        .execute("INSERT INTO kv VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
+
+    // Case A: Deferred FK refusal at COMMIT tracks T-T1.3.1 dependency_ts and resets changes() = 0.
+    let writer_a = connect();
+    writer_a.set_versioned_deferred_sync(true);
+    let b_sql = connect();
+    b_sql.set_versioned_deferred_sync(true);
+    b_sql.execute("PRAGMA foreign_keys = ON").unwrap();
+    let b_dir = connect();
+    b_dir.set_versioned_deferred_sync(true);
+    b_dir.execute("PRAGMA foreign_keys = ON").unwrap();
+
+    b_sql.execute("BEGIN").unwrap();
+    b_sql.execute("INSERT INTO child VALUES (10, 999)").unwrap();
+    b_dir.begin_deferred_txn().unwrap();
+    b_dir.execute("INSERT INTO child VALUES (11, 999)").unwrap();
+
+    disk.set_paused(true);
+    writer_a.execute("INSERT INTO parent VALUES (2)").unwrap();
+    let ts_a = writer_a.last_versioned_commit_ts();
+    let durable_now = writer_a.versioned_storage().unwrap().durable_fence().ts;
+    assert!(ts_a > durable_now);
+
+    assert!(matches!(
+        b_sql.execute("COMMIT"),
+        Err(LimboError::ForeignKeyConstraint(_))
+    ));
+    assert!(matches!(
+        b_dir.commit_txn(),
+        Err(LimboError::ForeignKeyConstraint(_))
+    ));
+    assert!(b_sql.last_dependency_ts() >= ts_a);
+    assert!(b_dir.last_dependency_ts() >= ts_a);
+    assert_eq!(b_sql.changes(), 0);
+    assert_eq!(b_dir.changes(), 0);
+
+    // Early TxError refusals on direct begin/commit/rollback also record T-T1.3.1 dependency_ts.
+    let c_ref = connect();
+    c_ref.set_versioned_deferred_sync(true);
+    assert!(matches!(c_ref.commit_txn(), Err(LimboError::TxError(_))));
+    assert!(c_ref.last_dependency_ts() >= ts_a);
+    let c_rb = connect();
+    c_rb.set_versioned_deferred_sync(true);
+    assert!(matches!(c_rb.rollback_txn(), Err(LimboError::TxError(_))));
+    assert!(c_rb.last_dependency_ts() >= ts_a);
+    c_rb.begin_deferred_txn().unwrap();
+    let c_bg = connect();
+    c_bg.set_versioned_deferred_sync(true);
+    c_bg.begin_deferred_txn().unwrap();
+    assert!(matches!(
+        c_bg.begin_deferred_txn(),
+        Err(LimboError::TxError(_))
+    ));
+    assert!(c_bg.last_dependency_ts() >= ts_a);
+
+    disk.set_paused(false);
+    b_sql.execute("ROLLBACK").unwrap();
+    b_dir.rollback_txn().unwrap();
+    c_rb.rollback_txn().unwrap();
+    c_bg.rollback_txn().unwrap();
+
+    // Case B: SSI SerializationFailure at direct commit_txn resets changes() = 0 and auto_commit = true.
+    let run_ssi = |use_direct: bool, ka: i64, kb: i64| -> (bool, i64) {
+        let c1 = connect();
+        let c2 = connect();
+        c1.set_isolation(amphora_engine::storage::versioned::switch::Level::Serializable);
+        c2.set_isolation(amphora_engine::storage::versioned::switch::Level::Serializable);
+        if use_direct {
+            c1.begin_deferred_txn().unwrap();
+        } else {
+            c1.execute("BEGIN").unwrap();
+        }
+        c2.execute("BEGIN").unwrap();
+        let mut s1 = c1
+            .prepare(format!("SELECT v + 0 FROM kv WHERE k = {ka}"))
+            .unwrap();
+        let _ = s1.run_collect_rows().unwrap();
+        let mut s2 = c2
+            .prepare(format!("SELECT v + 0 FROM kv WHERE k = {kb}"))
+            .unwrap();
+        let _ = s2.run_collect_rows().unwrap();
+        c1.execute(format!("UPDATE kv SET v = v + 1 WHERE k = {kb}"))
+            .unwrap();
+        c2.execute(format!("UPDATE kv SET v = v + 1 WHERE k = {ka}"))
+            .unwrap();
+        c2.execute("COMMIT").unwrap();
+        let err = if use_direct {
+            c1.commit_txn()
+        } else {
+            c1.execute("COMMIT")
+        };
+        assert!(matches!(err, Err(LimboError::SerializationFailure)));
+        (c1.get_auto_commit(), c1.changes())
+    };
+    assert_eq!(run_ssi(false, 3, 4), (true, 0));
+    assert_eq!(run_ssi(true, 1, 2), (true, 0));
+
+    // Case C: Read-only fast-point explicit txn (`pager.holds_read_lock() == true`) commits & rolls
+    // back directly on the fast path and releases the pager read lock cleanly.
+    let cr = connect();
+    let mut fast_sel = cr.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
+    for commit in [true, false] {
+        cr.begin_deferred_txn().unwrap();
+        fast_sel.reset().unwrap();
+        fast_sel
+            .bind_at(1.try_into().unwrap(), Value::from_i64(1))
+            .unwrap();
+        let mut got = None;
+        let fast = fast_sel
+            .try_stream_point_fast(|_, val| {
+                got = val.as_int();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fast, Some(true));
+        assert!(got.is_some());
+        if commit {
+            cr.commit_txn().unwrap();
+        } else {
+            cr.rollback_txn().unwrap();
+        }
+        assert!(cr.get_auto_commit());
+        assert!(!cr.get_pager().holds_read_lock());
     }
 }
