@@ -743,7 +743,7 @@ impl Server {
     }
 
     pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
-        self.connect_version(transport, 5)
+        self.connect_version(transport, amphora::serve::SQL_VERSION)
     }
 
     pub fn connect_version(
@@ -1704,7 +1704,13 @@ pub fn gated<T: Send>(
     clients: usize,
     work: impl Fn(usize, Client) -> T + Sync,
 ) -> anyhow::Result<(Instant, Vec<T>)> {
-    gated_version(server, transport, clients, 5, work)
+    gated_version(
+        server,
+        transport,
+        clients,
+        amphora::serve::SQL_VERSION,
+        work,
+    )
 }
 
 fn gated_version<T: Send>(
@@ -1787,7 +1793,7 @@ fn gated_version<T: Send>(
 
 /// Runs `spec` against `server`, every client released together once all have connected.
 pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
-    run_one_with_protocol(server, spec, 5)
+    run_one_with_protocol(server, spec, amphora::serve::SQL_VERSION)
 }
 
 /// Runs `spec` against `server`, negotiating at most `max_version` during `Hello`.
@@ -1911,7 +1917,7 @@ pub fn parse_args_with_protocol(args: &[String]) -> anyhow::Result<(Config, u32)
     )?;
     let max_version = match flags.get("--protocol").copied().unwrap_or("v5") {
         "v4" => 4u32,
-        "v5" => 5u32,
+        "v5" => amphora::serve::SQL_VERSION,
         other => bail!("--protocol {other}: expected v4 or v5"),
     };
     let pipeline: usize = flags
@@ -1969,7 +1975,7 @@ pub fn parse_args_with_protocol(args: &[String]) -> anyhow::Result<(Config, u32)
                     .unwrap_or("select_only,simple_update,tpcb"),
                 Workload::parse,
             )?;
-            if max_version < 5 && workloads.iter().any(|w| w.is_batch()) {
+            if max_version < amphora::serve::SQL_VERSION && workloads.iter().any(|w| w.is_batch()) {
                 bail!(
                     "--protocol v4 does not support batch workloads (select_batch, \
                      simple_update_batch); use --protocol v5"
@@ -2126,7 +2132,7 @@ pub fn markdown(report: &Report) -> String {
 /// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
 /// to `jsonl` as it ends.
 pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
-    run_with_protocol(config, 5, jsonl)
+    run_with_protocol(config, amphora::serve::SQL_VERSION, jsonl)
 }
 
 /// Like [`run`], negotiating at most `max_version` during `Hello` on every client connection.

@@ -507,6 +507,13 @@ pub(crate) struct ReadBurst<'s> {
 }
 
 impl ReadBurst<'_> {
+    /// Updates the remaining burst deadline before starting the next wave or fallback step so
+    /// every fast-path lookup honors the shared `batch.until` budget.
+    #[inline]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     /// Returns whether prepared statement `id` is read-only and strictly carries a single `?1`
     /// (`Param(1)`) point-select direct plan eligible for AMAC batching.
     pub(crate) fn is_prepared_point_batch_eligible(&mut self, id: u32) -> Result<bool, Refusal> {
@@ -563,11 +570,9 @@ impl ReadBurst<'_> {
             }
             prepared.needs_reset = false;
         }
-        if self.timeout < Duration::from_millis(1) {
-            prepared
-                .statement
-                .set_query_timeout_override(Some(Some(self.timeout)));
-        }
+        prepared
+            .statement
+            .set_query_timeout_override(Some(Some(self.timeout)));
 
         enum Stop {
             WriterFull,
@@ -764,6 +769,7 @@ impl ReadBurst<'_> {
                 Ok(PointBatchOutcome::Completed)
             }
             Ok(None) => {
+                prepared.statement.set_query_timeout_override(None);
                 writer.truncate(committed_pos);
                 Ok(PointBatchOutcome::Fallback { emitted: 0 })
             }
@@ -787,6 +793,16 @@ impl ReadBurst<'_> {
                         Ok(PointBatchOutcome::Refused { emitted, refusal })
                     }
                     None if matches!(err, LimboError::SerializationFailure) => Err(err),
+                    None if matches!(err, LimboError::Interrupt) => {
+                        if emitted >= keys.len() {
+                            Ok(PointBatchOutcome::Completed)
+                        } else {
+                            Ok(PointBatchOutcome::Refused {
+                                emitted,
+                                refusal: Refusal::Timeout,
+                            })
+                        }
+                    }
                     None => Ok(PointBatchOutcome::Fallback { emitted }),
                 }
             }
@@ -1485,11 +1501,9 @@ impl Session {
                 }
                 prepared.needs_reset = false;
             }
-            if burst.timeout < Duration::from_millis(1) {
-                prepared
-                    .statement
-                    .set_query_timeout_override(Some(Some(burst.timeout)));
-            }
+            prepared
+                .statement
+                .set_query_timeout_override(Some(Some(burst.timeout)));
             let encoded_columns = prepared.columns.encoded.as_slice();
             let col_count = prepared.columns.names.len();
             let col_decoded_bytes = prepared.columns.decoded_bytes;
@@ -1640,21 +1654,25 @@ impl Session {
         writer: &mut FrameWriter,
         until: Instant,
         version: u32,
-    ) -> Result<BatchStats, (Refusal, Option<DurableFence>)> {
+    ) -> Result<BatchStats, (Refusal, BatchStats)> {
         {
             let prepared = self
                 .statements
                 .prepared_mut(id)
-                .map_err(|ran| (ran.refusal(0), None))?;
+                .map_err(|ran| (ran.refusal(0), BatchStats::default()))?;
             if !prepared.reads {
                 return Err((
                     amphora_api::invalid("SQL read", "a read runs no statement that writes"),
-                    None,
+                    BatchStats::default(),
                 ));
             }
         }
-        self.roll_back().await.map_err(|r| (r, None))?;
-        let mut frame = writer.begin_batch(keys.len()).map_err(|r| (r, None))?;
+        self.roll_back()
+            .await
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut frame = writer
+            .begin_batch(keys.len())
+            .map_err(|r| (r, BatchStats::default()))?;
         let mut stats = BatchStats::default();
         let mut scratch = Vec::with_capacity(1);
         for &key in keys {
@@ -1667,7 +1685,7 @@ impl Session {
                 Ok(table) => {
                     if let Err(refusal) = frame.push_table(&table) {
                         drop(frame);
-                        return Err((refusal, stats.fence));
+                        return Err((refusal, stats));
                     }
                     stats.ok = stats.ok.saturating_add(1);
                 }
@@ -1679,14 +1697,14 @@ impl Session {
                     };
                     if let Err(refusal) = frame.push_refusal(&adapted) {
                         drop(frame);
-                        return Err((refusal, stats.fence));
+                        return Err((refusal, stats));
                     }
                     stats.err = stats.err.saturating_add(1);
                 }
             }
         }
         if let Err(refusal) = frame.finish() {
-            return Err((refusal, stats.fence));
+            return Err((refusal, stats));
         }
         Ok(stats)
     }
@@ -1700,21 +1718,25 @@ impl Session {
         writer: &mut FrameWriter,
         until: Instant,
         version: u32,
-    ) -> Result<BatchStats, (Refusal, Option<DurableFence>)> {
+    ) -> Result<BatchStats, (Refusal, BatchStats)> {
         {
             let prepared = self
                 .statements
                 .prepared_mut(id)
-                .map_err(|ran| (ran.refusal(0), None))?;
+                .map_err(|ran| (ran.refusal(0), BatchStats::default()))?;
             if !prepared.reads {
                 return Err((
                     amphora_api::invalid("SQL read", "a read runs no statement that writes"),
-                    None,
+                    BatchStats::default(),
                 ));
             }
         }
-        self.roll_back().await.map_err(|r| (r, None))?;
-        let mut frame = writer.begin_batch(batch.len()).map_err(|r| (r, None))?;
+        self.roll_back()
+            .await
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut frame = writer
+            .begin_batch(batch.len())
+            .map_err(|r| (r, BatchStats::default()))?;
         let mut stats = BatchStats::default();
         for params in batch.iter_mut() {
             let item_mark = self.mark();
@@ -1724,7 +1746,7 @@ impl Session {
                 Ok(table) => {
                     if let Err(refusal) = frame.push_table(&table) {
                         drop(frame);
-                        return Err((refusal, stats.fence));
+                        return Err((refusal, stats));
                     }
                     stats.ok = stats.ok.saturating_add(1);
                 }
@@ -1736,14 +1758,14 @@ impl Session {
                     };
                     if let Err(refusal) = frame.push_refusal(&adapted) {
                         drop(frame);
-                        return Err((refusal, stats.fence));
+                        return Err((refusal, stats));
                     }
                     stats.err = stats.err.saturating_add(1);
                 }
             }
         }
         if let Err(refusal) = frame.finish() {
-            return Err((refusal, stats.fence));
+            return Err((refusal, stats));
         }
         Ok(stats)
     }
@@ -2424,9 +2446,7 @@ fn stream_in_burst(
         *needs_reset = false;
     }
     bind_drain(statement, bound_params, params).map_err(|ran| ran.refusal(0))?;
-    if timeout < Duration::from_millis(1) {
-        statement.set_query_timeout_override(Some(Some(timeout)));
-    }
+    statement.set_query_timeout_override(Some(Some(timeout)));
     let mut frame = writer.begin_point_table(&columns.encoded, columns.names.len())?;
     let mut visit_refusal: Option<Refusal> = None;
     let outcome = statement.try_stream_point_fast_in_burst(guard, |index, value: ValueRef<'_>| {

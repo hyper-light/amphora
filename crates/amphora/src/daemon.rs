@@ -1749,40 +1749,26 @@ impl SqlEngine {
     }
 
     /// Prepared read `id`'s answer encoded into `writer` as its rows are stepped: `false`,
-    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer`]). The
-    /// session stops it at the request deadline itself: its future is never dropped part way.
+    /// nothing encoded, when this engine answers it as a table instead ([`Self::answer_until`]).
+    /// The session stops it at `until` itself: its future is never dropped part way.
     pub(crate) async fn read_into(
         &mut self,
         ctx: &Arc<DaemonContext>,
         id: u32,
         params: &[Value],
         writer: &mut FrameWriter,
+        until: Instant,
     ) -> Result<bool, Refusal> {
         let Self::Sqlite(Ok(session)) = self else {
             return Ok(false);
         };
         let _guard = ctx.lifecycle.enter_in_flight().map_err(Refusal::from)?;
-        let until = Instant::now()
-            .checked_add(ctx.deadline)
-            .unwrap_or_else(Instant::now);
         session.read_into(id, params, writer, until).await
     }
 
-    /// A request of statements' tables: `Read`, `Write` and the prepared `Exec*`. A session
-    /// stops each at the request deadline itself ([`Session::write`]): its future is never
-    /// dropped part way.
-    pub(crate) async fn answer(
-        &mut self,
-        ctx: &Arc<DaemonContext>,
-        request: SqlRequest,
-    ) -> Result<Vec<Table>, Refusal> {
-        let until = Instant::now()
-            .checked_add(ctx.deadline)
-            .unwrap_or_else(Instant::now);
-        self.answer_until(ctx, request, until).await
-    }
-
-    /// Like [`Self::answer`], bounded by an explicit shared deadline `until` (for batch execution).
+    /// A request of statements' tables (`Read`, `Write`, and the prepared `Exec*`) bounded by an
+    /// explicit shared deadline `until`. A session stops each at `until` itself: its future is
+    /// never dropped part way.
     pub(crate) async fn answer_until(
         &mut self,
         ctx: &Arc<DaemonContext>,
@@ -1864,6 +1850,9 @@ async fn execute_native_async(
     statements: Vec<Statement>,
     until: Instant,
 ) -> Result<Vec<Table>, Refusal> {
+    if Instant::now() >= until {
+        return Err(Refusal::Timeout);
+    }
     let DaemonStorage::Records(db) = &ctx.storage else {
         return Err(Refusal::Unavailable(
             "this daemon's SQL runs on its connections' sessions".to_owned(),
@@ -1895,17 +1884,19 @@ async fn execute_native_async(
 /// One request's answer encoded into `writer`; an answer refused (past its budget's room, or past
 /// the API's result bound for protocol 1) is answered refused instead, nothing of it kept:
 /// [`Refusal::UnknownOutcome`] when the request committed, since its commit stands though its
-/// answer can't be held.
+/// answer can't be held. Returns `Ok(true)` iff an `Ok` answer frame was encoded, or `Ok(false)`
+/// when a refusal was encoded.
 pub(crate) fn answer_or_refuse(
     writer: &mut FrameWriter,
     res: Result<Vec<Table>, Refusal>,
     version: u32,
     committed: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let res = match res {
         Err(_) if committed => Err(Refusal::UnknownOutcome),
         other => other,
     };
+    let ok = res.is_ok();
     let at = writer.len();
     if let Err(refusal) = encode_sql_answer(writer, res, version) {
         writer.truncate(at);
@@ -1915,8 +1906,9 @@ pub(crate) fn answer_or_refuse(
             refusal
         };
         writer.push_refusal(refusal)?;
+        return Ok(false);
     }
-    Ok(())
+    Ok(ok)
 }
 
 /// Encodes one answer's frames into `writer`, moving the tables in (never copying them). An

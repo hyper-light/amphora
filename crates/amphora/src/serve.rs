@@ -878,25 +878,91 @@ fn connection(shared: &Shared, s: TcpStream) -> anyhow::Result<()> {
                     None => return Ok(()),
                     Some(Frame::Refused(refusal)) => Frames::one(refused_frame(refusal)?),
                     Some(Frame::Held(bytes, _charge, until)) => {
-                        match postcard::from_bytes::<SqlRequest>(&bytes) {
-                            Ok(request) => {
-                                match request_charge(&request, until, replica.ending()) {
-                                    Ok(_decoded) => shared.sql(
-                                        request,
-                                        until,
-                                        &mut agreed,
-                                        &mut prepared,
-                                        &answering,
-                                    )?,
-                                    Err(refusal) => Frames::one(refused_frame(refusal)?),
+                        match crate::sqlite_wire::decode_request_tag(&bytes) {
+                            Err(refusal) => Frames::one(refused_frame(refusal)?),
+                            Ok(
+                                crate::sqlite_wire::EXEC_READ_BATCH_TAG
+                                | crate::sqlite_wire::EXEC_WRITE_BATCH_TAG,
+                            ) => {
+                                if agreed.is_none() {
+                                    Frames::one(refused_frame(amphora_api::invalid(
+                                        "SQL request",
+                                        "asked before Hello",
+                                    ))?)
+                                } else if agreed.is_some_and(|v| v < SQL_VERSION_BATCH) {
+                                    Frames::one(refused_frame(unagreed_version(SQL_VERSION_BATCH))?)
+                                } else {
+                                    let mut decoded_charge = Charged::new();
+                                    match crate::sqlite_wire::decode_prepared_batch(
+                                        &bytes,
+                                        None,
+                                        |need| decoded_charge.cover(need),
+                                    ) {
+                                        Some(Ok(
+                                            crate::sqlite_wire::DecodedBatch::ReadGeneral {
+                                                id,
+                                                batch,
+                                            },
+                                        )) => shared.sql(
+                                            SqlRequest::ExecReadBatch { id, batch },
+                                            until,
+                                            &mut agreed,
+                                            &mut prepared,
+                                            &answering,
+                                        )?,
+                                        Some(Ok(crate::sqlite_wire::DecodedBatch::Write {
+                                            id,
+                                            batch,
+                                        })) => shared.sql(
+                                            SqlRequest::ExecWriteBatch { id, batch },
+                                            until,
+                                            &mut agreed,
+                                            &mut prepared,
+                                            &answering,
+                                        )?,
+                                        Some(Ok(
+                                            crate::sqlite_wire::DecodedBatch::ReadPoints { .. },
+                                        )) => {
+                                            drop(decoded_charge);
+                                            Frames::one(refused_frame(amphora_api::invalid(
+                                                "SQL request",
+                                                "unexpected point batch without scratch",
+                                            ))?)
+                                        }
+                                        Some(Err(err)) => {
+                                            drop(decoded_charge);
+                                            Frames::one(refused_frame(err.into_refusal())?)
+                                        }
+                                        None => {
+                                            drop(decoded_charge);
+                                            Frames::one(refused_frame(amphora_api::invalid(
+                                                "SQL request",
+                                                "invalid request variant tag",
+                                            ))?)
+                                        }
+                                    }
                                 }
                             }
-                            Err(e) => Frames::one(refused_frame(amphora_api::invalid(
-                                "SQL request",
-                                &format!(
-                                    "{e}: this member speaks versions {SQL_VERSION_MIN} to {SQL_VERSION}"
-                                ),
-                            ))?),
+                            Ok(_) => match crate::sqlite_wire::decode_strict_request(&bytes) {
+                                Ok(request) => {
+                                    match request_charge(&request, until, replica.ending()) {
+                                        Ok(_decoded) => shared.sql(
+                                            request,
+                                            until,
+                                            &mut agreed,
+                                            &mut prepared,
+                                            &answering,
+                                        )?,
+                                        Err(refusal) => Frames::one(refused_frame(refusal)?),
+                                    }
+                                }
+                                Err(e) => Frames::one(refused_frame(amphora_api::invalid(
+                                    "SQL request",
+                                    &format!(
+                                        "{e}: this member speaks versions {SQL_VERSION_MIN} to {SQL_VERSION}"
+                                    ),
+                                ))?),
+                            },
                         }
                     }
                 };
@@ -1755,6 +1821,16 @@ impl Charged {
         self.budget.hold(Use::Queues, bytes)?;
         self.held = after;
         Ok(bytes)
+    }
+
+    fn cover(&mut self, total: u64) -> Result<(), Refusal> {
+        if total <= self.held {
+            return Ok(());
+        }
+        let delta = total.saturating_sub(self.held);
+        self.budget.hold(Use::Queues, delta)?;
+        self.held = total;
+        Ok(())
     }
 
     /// Whether a row of `bytes` (as [`crate::sql::row_bytes`] counts it) fits the frame beside the

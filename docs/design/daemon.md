@@ -222,23 +222,27 @@ hot path:
   non-blocking `Budget::hold`/`Budget::give` (never locking `Budget::leases` or triggering blocking
   `Budget::reclaim` sweeps on async shard threads). Warm steady-state bursts reuse `Peaks`-settled
   buffers with zero `Readings::read()` calls, shrunk spike buffers return bytes immediately with
-  zero spare hoarding, `Use::Queues` refunds to `0` on burst drop, and `Use::Sessions` refunds to
-  `0` on close. `BatchMetrics::flush` records the entire burst's `ok`, `err`, and duration counters
+  zero spare hoarding, `BurstCharge::release_to` releases completed/rejected batch and owned
+  request charges immediately across a burst while keeping amortized credit only for live
+  `params_scratch`, `Use::Queues` refunds to `0` on burst drop, and `Use::Sessions` refunds to `0`
+  on close. `BatchMetrics::flush` records the entire burst's `ok`, `err`, and duration counters
   through one batched `DaemonMetrics::queries_finished` call (`crates/amphora/src/metrics_http.rs`).
 - **Protocol v5 `ExecReadBatch` / `ExecWriteBatch`.** Appended at the end of `SqlRequest` (tags
   `8`, `9`) and `SqlAnswer::Batch` (tag `6`) so existing v1–v4 postcard discriminants stay
-  unchanged (`SQL_VERSION = 5`). Decoders require canonical LEB128 variant tags, reject v5 batch
-  requests upfront on `< v5` connections with zero payload allocation, reject trailing bytes via
-  `de.finalize()`, and validate item counts against `TX_MAX` and live `MemoryBudget` before
-  allocating so hostile huge varint counts refuse `Refusal::Invalid` with zero pre-allocation.
+  unchanged (`SQL_VERSION = 5`). Both `sqlite_wire/server.rs` and `serve.rs` require canonical
+  LEB128 variant tags, reject v5 batch requests upfront on pre-`Hello` / `< v5` connections with
+  zero payload allocation, reject trailing bytes via `de.finalize()` across all `SqlRequest`
+  variants, and charge exact `Vec` capacity (`reserve_exact` + live `MemoryBudget` room) before
+  allocating so hostile huge varint counts and `Vec` doubling boundaries refuse cleanly with zero
+  pre-allocation or budget overshoot.
 
 Falsified by: `sparse_param2_and_multi_param_exec_read_pipeline_never_misbinds_or_fabricates_rows`,
 `concurrent_undurable_writer_never_stalls_pipelined_amac_read_and_mid_batch_budget_refuses_cleanly`,
 `exec_write_homogeneous_wave_isolates_mid_batch_error_and_survives_sigkill`, and
 `exec_read_batch_and_exec_write_batch_roundtrip_bounds_schema_sigkill_and_compat`
 (`crates/amphora/tests/sqlite_wire_versioned.rs`);
-`frame_writer_lease_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop` and
+`frame_writer_hold_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop` and
 `batch_frame_matches_postcard_and_decode_prepared_batch_rejects_hostile_varint_count`
 (`crates/amphora/src/sqlite_wire/frames.rs`); and
-`burst_charge_lease_reads_budget_once_and_refunds_zero_and_batch_metrics_flushes_once`
+`burst_charge_hold_reads_budget_once_and_refunds_zero_and_batch_metrics_flushes_once`
 (`crates/amphora/src/sqlite_wire/server.rs`).

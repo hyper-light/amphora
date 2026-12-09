@@ -280,8 +280,8 @@ impl Drop for Held {
 
 /// Reusable scratch buffers for collecting consecutive homogeneous single-`i64` `ExecRead` frames
 /// (and single-`i64` `ExecReadBatch` items) for `Statement::try_stream_point_batch_fast_in_burst`.
-/// Bound strictly by live `Use::Sessions` `Budget::lease` room (zero picked batch cap), keeping
-/// settled burst capacity via `Peaks` hysteresis and releasing spikes/spare credit on idle.
+/// Bound strictly by live `Use::Sessions` `Budget::hold`/`Budget::give` room (zero picked batch
+/// cap), keeping settled burst capacity via `Peaks` hysteresis and releasing spikes on idle.
 pub(crate) struct AmacScratch {
     keys: Vec<i64>,
     frame_starts: Vec<usize>,
@@ -329,7 +329,14 @@ impl AmacScratch {
             let target = if self.held.cover(doubled_bytes).is_ok() {
                 doubled
             } else {
-                let exact_bytes = needed.saturating_mul(AMAC_FRAMED_ENTRY_BYTES);
+                let exact_bytes = needed
+                    .max(self.keys.capacity())
+                    .saturating_mul(std::mem::size_of::<i64>())
+                    .saturating_add(
+                        needed
+                            .max(self.frame_starts.capacity())
+                            .saturating_mul(std::mem::size_of::<usize>()),
+                    );
                 self.held.cover(exact_bytes)?;
                 needed
             };
@@ -451,6 +458,7 @@ pub(crate) enum DecodedBatch {
 }
 
 /// Why a native batch frame was refused before execution.
+#[derive(Debug)]
 pub(crate) enum BatchDecodeError {
     Invalid(Refusal),
     Budget(Refusal),
@@ -495,6 +503,24 @@ pub(crate) fn decode_request_tag(payload: &[u8]) -> Result<u64, Refusal> {
     let mut rest = payload;
     read_canonical_varint(&mut rest)
         .ok_or_else(|| amphora_api::invalid("SQL request", "invalid request variant tag"))
+}
+
+/// Decodes any [`crate::serve::SqlRequest`] requiring a canonical LEB128 variant tag and rejecting
+/// trailing bytes via `de.finalize()`.
+pub(crate) fn decode_strict_request(
+    payload: &[u8],
+) -> Result<crate::serve::SqlRequest, postcard::Error> {
+    let mut tag_rest = payload;
+    if read_canonical_varint(&mut tag_rest).is_none() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    let mut de = postcard::Deserializer::from_bytes(payload);
+    let request = crate::serve::SqlRequest::deserialize(&mut de)?;
+    let rem = de.finalize()?;
+    if !rem.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(request)
 }
 
 fn unzigzag(n: u64) -> i64 {
@@ -550,15 +576,70 @@ fn all_single_i64_batch_items(mut rest: &[u8], count: usize) -> bool {
     rest.is_empty()
 }
 
-fn value_decoded_bytes(value: &amphora_api::Value) -> usize {
-    let extra = match value {
+fn value_heap_bytes(value: &amphora_api::Value) -> usize {
+    match value {
         amphora_api::Value::Text(s) => s.capacity(),
         amphora_api::Value::Blob(b) => b.capacity(),
         amphora_api::Value::Null | amphora_api::Value::Integer(_) | amphora_api::Value::Real(_) => {
             0
         }
-    };
-    std::mem::size_of::<amphora_api::Value>().saturating_add(extra)
+    }
+}
+
+fn charge_decoded_delta(
+    decoded_bytes: &mut usize,
+    add: usize,
+    budget_refused: &mut Option<Refusal>,
+    cover: &mut impl FnMut(u64) -> Result<(), Refusal>,
+) -> Result<(), &'static str> {
+    if add == 0 {
+        return Ok(());
+    }
+    let next = decoded_bytes
+        .checked_add(add)
+        .ok_or("batch size overflow")?;
+    if next > amphora_api::REQUEST_MAX {
+        return Err("batch decoded bytes exceed bound");
+    }
+    let charge = u64::try_from(next).map_err(|_| "batch size overflow")?;
+    if let Err(refusal) = cover(charge) {
+        *budget_refused = Some(refusal);
+        return Err("batch exceeds live memory budget");
+    }
+    *decoded_bytes = next;
+    Ok(())
+}
+
+fn reserve_exact_charged<T>(
+    vec: &mut Vec<T>,
+    target_cap: usize,
+    charged_cap: &mut usize,
+    decoded_bytes: &mut usize,
+    budget_refused: &mut Option<Refusal>,
+    cover: &mut impl FnMut(u64) -> Result<(), Refusal>,
+) -> Result<(), &'static str> {
+    let add_slots = target_cap.saturating_sub(*charged_cap);
+    if add_slots == 0 {
+        return Ok(());
+    }
+    let slot_bytes = add_slots
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or("batch size overflow")?;
+    charge_decoded_delta(decoded_bytes, slot_bytes, budget_refused, cover)?;
+    *charged_cap = (*charged_cap).saturating_add(add_slots);
+    if target_cap > vec.capacity() {
+        vec.reserve_exact(target_cap.saturating_sub(vec.len()));
+    }
+    let actual_cap = vec.capacity();
+    if actual_cap > *charged_cap {
+        let extra_slots = actual_cap.saturating_sub(*charged_cap);
+        let extra_bytes = extra_slots
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or("batch size overflow")?;
+        charge_decoded_delta(decoded_bytes, extra_bytes, budget_refused, cover)?;
+        *charged_cap = actual_cap;
+    }
+    Ok(())
 }
 
 struct BudgetParamsSeed<'a, F> {
@@ -591,28 +672,51 @@ where
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                if seq.size_hint().is_some_and(|n| n > amphora_api::TX_MAX) {
-                    return Err(de::Error::custom("transport sequence exceeds bound"));
-                }
                 let mut params = Vec::new();
+                let mut charged_cap = 0usize;
+                if let Some(hint) = seq.size_hint() {
+                    if hint > amphora_api::TX_MAX {
+                        return Err(de::Error::custom("transport sequence exceeds bound"));
+                    }
+                    if hint > 0 {
+                        reserve_exact_charged(
+                            &mut params,
+                            hint,
+                            &mut charged_cap,
+                            self.decoded_bytes,
+                            self.budget_refused,
+                            self.cover,
+                        )
+                        .map_err(de::Error::custom)?;
+                    }
+                }
                 for _ in 0..amphora_api::TX_MAX {
                     let Some(value) = seq.next_element::<amphora_api::Value>()? else {
                         return Ok(params);
                     };
-                    let next = self
-                        .decoded_bytes
-                        .checked_add(value_decoded_bytes(&value))
-                        .ok_or_else(|| de::Error::custom("batch size overflow"))?;
-                    if next > amphora_api::REQUEST_MAX {
-                        return Err(de::Error::custom("batch decoded bytes exceed bound"));
+                    if params.len() == params.capacity() {
+                        let next_cap = params
+                            .capacity()
+                            .saturating_mul(2)
+                            .clamp(1, amphora_api::TX_MAX);
+                        reserve_exact_charged(
+                            &mut params,
+                            next_cap,
+                            &mut charged_cap,
+                            self.decoded_bytes,
+                            self.budget_refused,
+                            self.cover,
+                        )
+                        .map_err(de::Error::custom)?;
                     }
-                    let charge = u64::try_from(next)
-                        .map_err(|_| de::Error::custom("batch size overflow"))?;
-                    if let Err(refusal) = (self.cover)(charge) {
-                        *self.budget_refused = Some(refusal);
-                        return Err(de::Error::custom("batch exceeds live memory budget"));
-                    }
-                    *self.decoded_bytes = next;
+                    let extra = value_heap_bytes(&value);
+                    charge_decoded_delta(
+                        self.decoded_bytes,
+                        extra,
+                        self.budget_refused,
+                        self.cover,
+                    )
+                    .map_err(de::Error::custom)?;
                     params.push(value);
                 }
                 if seq.next_element::<de::IgnoredAny>()?.is_some() {
@@ -633,8 +737,8 @@ where
 /// Decodes `SqlRequest::ExecReadBatch` or `SqlRequest::ExecWriteBatch` validating item count
 /// (`<= TX_MAX`), total decoded bytes (`<= REQUEST_MAX`), trailing bytes, and live `MemoryBudget`
 /// room via `cover_bytes` BEFORE allocating per-item storage (zero `Vec::with_capacity` DoS on
-/// hostile varint counts, zero leaked bytes on refusal). Returns `None` for other canonical
-/// variants.
+/// hostile varint counts, exact `Vec` capacity charging, zero leaked bytes on refusal). Returns
+/// `None` for other canonical variants.
 pub(crate) fn decode_prepared_batch(
     payload: &[u8],
     amac: Option<&mut AmacScratch>,
@@ -679,6 +783,12 @@ pub(crate) fn decode_prepared_batch(
             "batch item count exceeds bound",
         ))));
     }
+    if count > rest.len() {
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            "truncated batch request",
+        ))));
+    }
     if is_read
         && count > 0
         && let Some(amac) = amac
@@ -718,35 +828,28 @@ pub(crate) fn decode_prepared_batch(
     let mut decoded_bytes = base_bytes;
     let mut budget_refused: Option<Refusal> = None;
     let mut batch: Vec<Vec<amphora_api::Value>> = Vec::new();
-    let mut de = postcard::Deserializer::from_bytes(rest);
-    for _ in 0..count {
-        let Some(next) = decoded_bytes.checked_add(std::mem::size_of::<Vec<amphora_api::Value>>())
-        else {
-            drop(batch);
-            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                "SQL request",
-                "batch size overflow",
-            ))));
-        };
-        if next > amphora_api::REQUEST_MAX {
-            drop(batch);
-            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                "SQL request",
-                "batch decoded bytes exceed bound",
-            ))));
-        }
-        let Ok(next_u64) = u64::try_from(next) else {
-            drop(batch);
-            return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
-                "SQL request",
-                "batch size overflow",
-            ))));
-        };
-        if let Err(refusal) = cover_bytes(next_u64) {
-            drop(batch);
+    let mut outer_charged_cap = 0usize;
+    if count > 0
+        && let Err(why) = reserve_exact_charged(
+            &mut batch,
+            count,
+            &mut outer_charged_cap,
+            &mut decoded_bytes,
+            &mut budget_refused,
+            &mut cover_bytes,
+        )
+    {
+        drop(batch);
+        if let Some(refusal) = budget_refused {
             return Some(Err(BatchDecodeError::Budget(refusal)));
         }
-        decoded_bytes = next;
+        return Some(Err(BatchDecodeError::Invalid(amphora_api::invalid(
+            "SQL request",
+            why,
+        ))));
+    }
+    let mut de = postcard::Deserializer::from_bytes(rest);
+    for _ in 0..count {
         let seed = BudgetParamsSeed {
             decoded_bytes: &mut decoded_bytes,
             budget_refused: &mut budget_refused,
@@ -1281,9 +1384,20 @@ impl FrameWriter {
     }
 
     /// Drops every frame from relative byte `at` on (a frame [`Self::push`] made that must not be
-    /// sent).
+    /// sent). Clearing the entire writer (`self.len() == 0`) also clears `self.full` so callers
+    /// never spin with zero ready bytes waiting on an empty full writer.
     pub(crate) fn truncate(&mut self, at: usize) {
         self.buf.truncate(self.cursor.saturating_add(at));
+        if self.len() == 0 {
+            self.buf.clear();
+            self.cursor = 0;
+            self.fences.clear();
+            self.full = false;
+            if self.held.cover(self.buf.capacity()).is_err() {
+                self.buf = Vec::new();
+                let _ = self.held.cover(0);
+            }
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2603,10 +2717,11 @@ mod tests {
         }
     }
 
-    /// W4-B3 (`AC-MB.1.2`): `FrameWriter` backed by `Budget::lease(Use::Sessions)` amortizes
-    /// `Readings::read()` across burst writes and refunds `Use::Sessions` to exact 0 on idle/drop.
+    /// W4-B3 (`AC-MB.1.2`): `FrameWriter` backed by `Budget::hold`/`Budget::give` (`Use::Sessions`)
+    /// amortizes `Readings::read()` across burst writes and refunds `Use::Sessions` to exact 0 on
+    /// idle/drop.
     #[test]
-    fn frame_writer_lease_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop() {
+    fn frame_writer_hold_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop() {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         struct CountingReadings {
@@ -2787,5 +2902,93 @@ mod tests {
         drop(scratch);
         drop(writer);
         assert_eq!(budget.held(Use::Sessions), 0);
+    }
+
+    /// W4-B3 R2 regressions (`CLAUDE.md §2`, `AC-MB.1.2`): `BudgetParamsSeed` reserves exact
+    /// capacity for 513-element param lists (no 2x `Vec` doubling overshoot), `FrameWriter::truncate(0)`
+    /// clears `full`, `AmacScratch::push_framed` never releases charged `keys` bytes on fallback,
+    /// and `decode_strict_request` rejects trailing bytes and overlong tags.
+    #[test]
+    fn r2_budget_params_exact_cap_truncate_full_amac_fallback_and_strict_request() {
+        // 1. 513-element param lists reserve exact capacity (513, not 1024) and charge outer+inner.
+        let mut payload = vec![u8::try_from(EXEC_READ_BATCH_TAG).unwrap(), 0];
+        varint(&mut payload, 4);
+        for _ in 0..4 {
+            varint(&mut payload, 513);
+            payload.extend(std::iter::repeat_n(0u8, 513));
+        }
+        let mut max_covered = 0u64;
+        let decoded = decode_prepared_batch(&payload, None, |b| {
+            max_covered = max_covered.max(b);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        let DecodedBatch::ReadGeneral { batch, .. } = decoded else {
+            panic!("expected ReadGeneral");
+        };
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch.capacity(), 4);
+        let actual_bytes = std::mem::size_of::<Vec<Vec<Value>>>()
+            + batch.capacity() * std::mem::size_of::<Vec<Value>>()
+            + batch
+                .iter()
+                .map(|p| {
+                    assert_eq!(p.len(), 513);
+                    assert_eq!(p.capacity(), 513);
+                    p.capacity() * std::mem::size_of::<Value>()
+                })
+                .sum::<usize>();
+        assert!(
+            max_covered >= u64::try_from(actual_bytes).unwrap(),
+            "covered {max_covered} must cover exact allocated Vec capacities {actual_bytes}"
+        );
+
+        // 2. FrameWriter::truncate(0) clears `full` even when writer was marked full.
+        let fed = crate::memory::tests::Fed::new(Some(64 << 10), Some(0));
+        let (budget, _guard) = crate::memory::tests::budget(&fed);
+        let mut writer = FrameWriter::new(Arc::clone(&budget));
+        writer.push_empty_table(1, 1).unwrap();
+        writer.mark_full();
+        assert!(writer.full());
+        writer.truncate(0);
+        assert_eq!(writer.len(), 0);
+        assert!(!writer.full());
+
+        // 3. AmacScratch::push_framed preserves charged `keys` capacity on tight-budget fallback.
+        let mut scratch = AmacScratch::new(&budget);
+        for i in 0..512i64 {
+            scratch.push_key(i).unwrap();
+        }
+        let keys_cap = scratch.keys.capacity();
+        assert!(keys_cap >= 512);
+        let keys_bytes = u64::try_from(keys_cap * std::mem::size_of::<i64>()).unwrap();
+        scratch.clear();
+        // Tighten budget so doubled_bytes fails, but exact_bytes (keys_bytes + 8) fits.
+        let writer_held = budget.held(Use::Sessions).saturating_sub(keys_bytes);
+        fed.set(Some(writer_held + keys_bytes + 32), Some(0));
+        scratch.push_framed(42, 0).unwrap();
+        assert!(
+            budget.held(Use::Sessions) >= writer_held + keys_bytes + 8,
+            "push_framed must never release charged keys bytes when keys.capacity() > needed"
+        );
+        fed.set(Some(4 << 30), Some(0));
+        drop(scratch);
+        drop(writer);
+        assert_eq!(budget.held(Use::Sessions), 0);
+
+        // 4. decode_strict_request rejects trailing bytes and overlong tags.
+        let req = crate::serve::SqlRequest::ExecRead {
+            id: 1,
+            params: vec![Value::Integer(7)],
+        };
+        let valid = postcard::to_allocvec(&req).unwrap();
+        assert!(decode_strict_request(&valid).is_ok());
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&[0xde, 0xad]);
+        assert!(decode_strict_request(&trailing).is_err());
+        let mut overlong = vec![0x80 | valid[0], 0x00];
+        overlong.extend_from_slice(&valid[1..]);
+        assert!(decode_strict_request(&overlong).is_err());
     }
 }
