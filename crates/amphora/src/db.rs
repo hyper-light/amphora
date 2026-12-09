@@ -14,10 +14,15 @@ use amphora_engine::busy::BusyWake;
 use amphora_engine::storage::log_segments::SegmentId;
 use amphora_engine::storage::optimistic_pages::SharedPageReads;
 use amphora_engine::storage::sqlite3_ondisk::CacheSize;
+use amphora_engine::storage::versioned::blink::Descender;
+use amphora_engine::storage::versioned::disk::{Disk as VersionedDisk, File as VersionedFile};
+use amphora_engine::storage::versioned::durable::GroupMeasure;
+use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+use amphora_engine::storage::versioned::version::{ResolvedCommit, VersionedOverlay};
 use amphora_engine::{
     Buffer, CheckpointMode, Completion, CompletionError, ConnectOpts, Connection, Database,
-    DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, OpenFlags, OpenOptions, PlatformIO,
-    PostgresDialect, Row, SqliteDialect, Statement, StepResult, Value,
+    DatabaseOpts, Dialect, IO, IOExt, LimboError, LogBefore, MemoryIO, OpenFlags, OpenOptions,
+    PlatformIO, PostgresDialect, Row, SqliteDialect, Statement, StepResult, Value,
 };
 
 use crate::store::{Checkpointed, Config, Flush, Opener};
@@ -134,6 +139,12 @@ fn reader_cache_pages(conn: &Connection) -> i64 {
 /// timeout isn't set per request: the engine's setter makes every cached statement prepare again.
 fn connect(db: &Arc<Database>) -> Result<Arc<Connection>, LimboError> {
     let conn = db.connect(connect_opts())?;
+    conn.set_busy_timeout(Duration::MAX);
+    Ok(conn)
+}
+
+fn connect_versioned(db: &Arc<Database>) -> Result<Arc<Connection>, LimboError> {
+    let conn = db.connect(connect_opts().with_versioned_storage())?;
     conn.set_busy_timeout(Duration::MAX);
     Ok(conn)
 }
@@ -294,15 +305,21 @@ pub(crate) type Pages = Vec<(u32, Vec<u8>)>;
 
 /// Page images by page number that a preparation reads in place of the committed ones
 /// (`Db::prepare_traced`): the engine's `ReadOverlay`.
+#[cfg(test)]
 pub(crate) type ReadOverlay = std::collections::HashMap<u32, Arc<[u8]>>;
 
-/// What a traced preparation read (`Db::prepare_traced`): its read set, `None` past its bound,
-/// page 1 as it stood at the session's base and the lock vote to publish at apply, if any.
+/// What a traced preparation read (`Db::prepare_traced`): page 1 as it stood at the session's base.
+#[cfg(test)]
 pub(crate) struct Traced {
-    pub(crate) lock: Option<crate::xgroup::TxnId>,
-    pub(crate) reads: Option<Vec<u32>>,
     pub(crate) page_one: Vec<u8>,
 }
+
+type SchemaTreeOrder = (
+    u64,
+    i64,
+    Arc<amphora_engine::types::IndexInfo>,
+    amphora_engine::storage::versioned::cursor::KeyOrder,
+);
 
 pub struct Db {
     io: Arc<dyn IO>,
@@ -320,6 +337,8 @@ pub struct Db {
     backup: Option<Arc<crate::backup::Hooks>>,
     /// The one cross-group lock step in this writer transaction, cleared on commit or rollback.
     lock: Option<crate::xgroup::TxnId>,
+    /// True while this connection is inside a wait-free MVCC `ReadOnlySnap` closure.
+    in_read_only_snap: bool,
 }
 
 /// What a reader's opener and the flusher keep of their database: the engine's handles, then the
@@ -361,26 +380,616 @@ fn log_room(frames: u64, page_bytes: u64) -> Option<u64> {
         .and_then(|bytes| bytes.checked_add(LOG_HEADER_BYTES))
 }
 
+/// Copy-on-write read-only [`VersionedDisk`] backed by a real source directory.
+///
+/// Opens source files strictly read-only (`std::fs::File::open`) and absorbs any open-time
+/// recovery/trim writes into a bounded in-memory overlay whose byte budget is shared
+/// across the root directory and all opened subdirectories.
+struct ReadOnlyOverlayDisk {
+    dir: PathBuf,
+    lanes: usize,
+    budget: usize,
+    held_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    overlay: std::sync::Mutex<ReadOnlyOverlayState>,
+}
+
+#[derive(Default)]
+struct ReadOnlyOverlayState {
+    files: std::collections::HashMap<String, Option<Vec<u8>>>,
+    subdirs: std::collections::HashMap<String, Option<Arc<ReadOnlyOverlayDisk>>>,
+    created_dirs: std::collections::HashSet<String>,
+}
+
+impl Drop for ReadOnlyOverlayDisk {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.overlay.lock() {
+            let mut released = 0usize;
+            for (_, entry) in state.files.drain() {
+                if let Some(bytes) = entry {
+                    released = released.saturating_add(bytes.len());
+                }
+            }
+            if released > 0 {
+                self.account_shrink(released);
+            }
+        }
+    }
+}
+
+impl ReadOnlyOverlayDisk {
+    fn open_dir(dir: PathBuf, min_lanes: usize, budget: usize) -> amphora_engine::Result<Self> {
+        Self::open_dir_with_shared(
+            dir,
+            min_lanes,
+            budget,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )
+    }
+
+    fn open_dir_with_shared(
+        dir: PathBuf,
+        min_lanes: usize,
+        budget: usize,
+        held_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> amphora_engine::Result<Self> {
+        let mut lanes = min_lanes.max(1);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("read_dir", e))?;
+                    if let Some(lane) = entry.file_name().to_str().and_then(Self::parse_redo_lane) {
+                        let next = lane.checked_add(1).ok_or(LimboError::IntegerOverflow)?;
+                        lanes = lanes.max(next);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("read_dir", err)),
+        }
+        Ok(Self {
+            dir,
+            lanes,
+            budget,
+            held_bytes,
+            overlay: std::sync::Mutex::new(ReadOnlyOverlayState::default()),
+        })
+    }
+
+    fn parse_redo_lane(name: &str) -> Option<usize> {
+        let rest = name.strip_prefix("redo-")?;
+        let (lane, turn) = rest.split_once('-')?;
+        if turn == "0" || turn == "1" {
+            lane.parse().ok()
+        } else {
+            None
+        }
+    }
+
+    fn validate_name(name: &str) -> amphora_engine::Result<()> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "readonly overlay disk: invalid entry name {name:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn file_name(file: VersionedFile) -> String {
+        match file {
+            VersionedFile::Data => "data".to_owned(),
+            VersionedFile::Journal => "journal".to_owned(),
+            VersionedFile::JournalNext => "journal-next".to_owned(),
+            VersionedFile::Spill => "spill".to_owned(),
+            VersionedFile::Redo { lane, turn } => format!("redo-{lane}-{turn}"),
+        }
+    }
+
+    fn io_err(op: &'static str, err: std::io::Error) -> LimboError {
+        LimboError::CompletionError(CompletionError::IOError(err.kind(), op))
+    }
+
+    fn lock_overlay(
+        &self,
+    ) -> amphora_engine::Result<std::sync::MutexGuard<'_, ReadOnlyOverlayState>> {
+        self.overlay
+            .lock()
+            .map_err(|_| LimboError::InternalError("readonly overlay lock poisoned".into()))
+    }
+
+    fn account_growth(&self, add: usize) -> amphora_engine::Result<()> {
+        if add == 0 {
+            return Ok(());
+        }
+        let mut cur = self.held_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(add).ok_or(LimboError::IntegerOverflow)?;
+            if next > self.budget {
+                return Err(LimboError::OutOfMemory);
+            }
+            match self.held_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn account_shrink(&self, sub: usize) {
+        if sub == 0 {
+            return;
+        }
+        let mut cur = self.held_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(sub);
+            match self.held_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn ensure_cow<'a>(
+        &self,
+        state: &'a mut ReadOnlyOverlayState,
+        name: &str,
+    ) -> amphora_engine::Result<&'a mut Vec<u8>> {
+        if !state.files.contains_key(name) {
+            let path = self.dir.join(name);
+            let initial = match std::fs::metadata(&path) {
+                Ok(meta) => {
+                    let meta_len =
+                        usize::try_from(meta.len()).map_err(|_| LimboError::OutOfMemory)?;
+                    self.account_growth(meta_len)?;
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            if bytes.len() > meta_len {
+                                if let Err(err) =
+                                    self.account_growth(bytes.len().saturating_sub(meta_len))
+                                {
+                                    self.account_shrink(meta_len);
+                                    return Err(err);
+                                }
+                            } else if bytes.len() < meta_len {
+                                self.account_shrink(meta_len.saturating_sub(bytes.len()));
+                            }
+                            bytes
+                        }
+                        Err(err) => {
+                            self.account_shrink(meta_len);
+                            if err.kind() == std::io::ErrorKind::NotFound {
+                                Vec::new()
+                            } else {
+                                return Err(Self::io_err("read", err));
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => return Err(Self::io_err("metadata", err)),
+            };
+            state.files.insert(name.to_owned(), Some(initial));
+        }
+        let slot = state
+            .files
+            .entry(name.to_owned())
+            .or_insert_with(|| Some(Vec::new()));
+        Ok(slot.get_or_insert_with(Vec::new))
+    }
+}
+
+impl VersionedDisk for ReadOnlyOverlayDisk {
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    fn read_at(
+        &self,
+        file: VersionedFile,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> amphora_engine::Result<usize> {
+        use std::io::{Read, Seek, SeekFrom};
+        let name = Self::file_name(file);
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(&name) {
+                let Some(bytes) = entry.as_ref() else {
+                    return Ok(0);
+                };
+                let start = match usize::try_from(offset) {
+                    Ok(pos) if pos < bytes.len() => pos,
+                    _ => return Ok(0),
+                };
+                let avail = bytes.len().saturating_sub(start);
+                let n = buf.len().min(avail);
+                let end = start.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                let src = bytes.get(start..end).ok_or(LimboError::IntegerOverflow)?;
+                let dst = buf.get_mut(..n).ok_or(LimboError::IntegerOverflow)?;
+                dst.copy_from_slice(src);
+                return Ok(n);
+            }
+        }
+        let mut handle = match std::fs::File::open(self.dir.join(&name)) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(Self::io_err("open", err)),
+        };
+        handle
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| Self::io_err("seek", e))?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let rem = buf.get_mut(done..).ok_or(LimboError::IntegerOverflow)?;
+            match handle.read(rem) {
+                Ok(0) => break,
+                Ok(n) => {
+                    done = done.checked_add(n).ok_or(LimboError::IntegerOverflow)?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(Self::io_err("read", err)),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(
+        &self,
+        file: VersionedFile,
+        offset: u64,
+        data: &[u8],
+    ) -> amphora_engine::Result<()> {
+        let name = Self::file_name(file);
+        let start = usize::try_from(offset).map_err(|_| LimboError::IntegerOverflow)?;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(LimboError::IntegerOverflow)?;
+        let mut state = self.lock_overlay()?;
+        let prev_len = self.ensure_cow(&mut state, &name)?.len();
+        if end > prev_len {
+            let grow = end.saturating_sub(prev_len);
+            self.account_growth(grow)?;
+        }
+        let buf = self.ensure_cow(&mut state, &name)?;
+        if end > buf.len() {
+            let grow = end.saturating_sub(buf.len());
+            if buf.try_reserve(grow).is_err() {
+                self.account_shrink(end.saturating_sub(prev_len));
+                return Err(LimboError::OutOfMemory);
+            }
+            buf.resize(end, 0);
+        }
+        let dst = buf.get_mut(start..end).ok_or(LimboError::IntegerOverflow)?;
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn sync(&self, _file: VersionedFile) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn len(&self, file: VersionedFile) -> amphora_engine::Result<u64> {
+        let name = Self::file_name(file);
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(&name) {
+                return match entry.as_ref() {
+                    Some(bytes) => {
+                        u64::try_from(bytes.len()).map_err(|_| LimboError::IntegerOverflow)
+                    }
+                    None => Ok(0),
+                };
+            }
+        }
+        match std::fs::metadata(self.dir.join(&name)) {
+            Ok(meta) => Ok(meta.len()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(err) => Err(Self::io_err("metadata", err)),
+        }
+    }
+
+    fn truncate(&self, file: VersionedFile, len: u64) -> amphora_engine::Result<()> {
+        let name = Self::file_name(file);
+        let target = usize::try_from(len).map_err(|_| LimboError::IntegerOverflow)?;
+        let mut state = self.lock_overlay()?;
+        if target == 0 {
+            if let Some(Some(prev)) = state.files.insert(name, Some(Vec::new())) {
+                self.account_shrink(prev.len());
+            }
+            return Ok(());
+        }
+        let prev_len = self.ensure_cow(&mut state, &name)?.len();
+        if target > prev_len {
+            self.account_growth(target.saturating_sub(prev_len))?;
+        } else {
+            self.account_shrink(prev_len.saturating_sub(target));
+        }
+        let buf = self.ensure_cow(&mut state, &name)?;
+        if target > buf.len() {
+            let grow = target.saturating_sub(buf.len());
+            if buf.try_reserve(grow).is_err() {
+                self.account_shrink(target.saturating_sub(prev_len));
+                return Err(LimboError::OutOfMemory);
+            }
+        }
+        buf.resize(target, 0);
+        Ok(())
+    }
+
+    fn preallocate(&self, _file: VersionedFile, _min_end: u64) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn preallocate_materialized(
+        &self,
+        _file: VersionedFile,
+        _target_len: u64,
+    ) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+
+    fn create_dir(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if matches!(state.subdirs.get(name), Some(None)) {
+            state.subdirs.remove(name);
+        }
+        state.created_dirs.insert(name.to_owned());
+        Ok(())
+    }
+
+    fn open_subdir(
+        &self,
+        name: &str,
+        lanes: usize,
+    ) -> amphora_engine::Result<Arc<dyn VersionedDisk>> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if let Some(slot) = state.subdirs.get(name) {
+            return match slot {
+                Some(sub) => Ok(Arc::clone(sub) as Arc<dyn VersionedDisk>),
+                None => Err(Self::io_err(
+                    "open_subdir",
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                )),
+            };
+        }
+        let sub_path = self.dir.join(name);
+        let exists_on_disk = sub_path.is_dir();
+        if !exists_on_disk && !state.created_dirs.contains(name) {
+            return Err(Self::io_err(
+                "open_subdir",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
+        }
+        let sub = Arc::new(Self::open_dir_with_shared(
+            sub_path,
+            lanes,
+            self.budget,
+            Arc::clone(&self.held_bytes),
+        )?);
+        state
+            .subdirs
+            .insert(name.to_owned(), Some(Arc::clone(&sub)));
+        Ok(sub as Arc<dyn VersionedDisk>)
+    }
+
+    fn write_file(&self, name: &str, data: &[u8]) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        let prev = state
+            .files
+            .get(name)
+            .and_then(|v| v.as_ref())
+            .map_or(0, Vec::len);
+        let grew = data.len().saturating_sub(prev);
+        if grew > 0 {
+            self.account_growth(grew)?;
+        }
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(data.len()).is_err() {
+            if grew > 0 {
+                self.account_shrink(grew);
+            }
+            return Err(LimboError::OutOfMemory);
+        }
+        copy.extend_from_slice(data);
+        if prev > data.len() {
+            self.account_shrink(prev.saturating_sub(data.len()));
+        }
+        state.files.insert(name.to_owned(), Some(copy));
+        Ok(())
+    }
+
+    fn read_file(&self, name: &str) -> amphora_engine::Result<Option<Vec<u8>>> {
+        Self::validate_name(name)?;
+        {
+            let state = self.lock_overlay()?;
+            if let Some(entry) = state.files.get(name) {
+                return Ok(entry.clone());
+            }
+        }
+        match std::fs::read(self.dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(Self::io_err("read_file", err)),
+        }
+    }
+
+    fn sync_file(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)
+    }
+
+    fn rename_file(&self, from: &str, to: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(from)?;
+        Self::validate_name(to)?;
+        let bytes = self.read_file(from)?.ok_or_else(|| {
+            Self::io_err(
+                "rename_file",
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            )
+        })?;
+        self.write_file(to, &bytes)?;
+        self.remove_file(from)
+    }
+
+    fn remove_file(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        if let Some(Some(prev)) = state.files.insert(name.to_owned(), None) {
+            self.account_shrink(prev.len());
+        }
+        Ok(())
+    }
+
+    fn remove_dir_all(&self, name: &str) -> amphora_engine::Result<()> {
+        Self::validate_name(name)?;
+        let mut state = self.lock_overlay()?;
+        state.created_dirs.remove(name);
+        state.subdirs.insert(name.to_owned(), None);
+        Ok(())
+    }
+
+    fn list_entries(&self) -> amphora_engine::Result<Vec<String>> {
+        let mut names = std::collections::BTreeSet::new();
+        match std::fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|e| Self::io_err("list_entries", e))?;
+                    if let Some(s) = entry.file_name().to_str() {
+                        names.insert(s.to_owned());
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(Self::io_err("list_entries", err)),
+        }
+        let state = self.lock_overlay()?;
+        for k in &state.created_dirs {
+            names.insert(k.clone());
+        }
+        for (k, v) in &state.files {
+            if v.is_some() {
+                names.insert(k.clone());
+            } else {
+                names.remove(k);
+            }
+        }
+        for (k, v) in &state.subdirs {
+            if v.is_some() {
+                names.insert(k.clone());
+            } else {
+                names.remove(k);
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    fn sync_dir(&self) -> amphora_engine::Result<()> {
+        Ok(())
+    }
+}
+
+/// In-memory [`IO`] shim that binds [`Database::do_open`] directly to an existing staged
+/// [`VersionedStorage`] without opening any host files, touching the process registry, or
+/// allocating a second storage instance.
+struct StagedStorageIo {
+    inner: MemoryIO,
+    storage: Arc<VersionedStorage>,
+}
+
+impl amphora_engine::io::Clock for StagedStorageIo {
+    fn current_time_monotonic(&self) -> amphora_engine::io::clock::MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> amphora_engine::io::clock::WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for StagedStorageIo {
+    fn open_file(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        direct: bool,
+    ) -> amphora_engine::Result<Arc<dyn amphora_engine::io::File>> {
+        self.inner
+            .open_file(path, flags | OpenFlags::Create, direct)
+    }
+
+    fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
+        self.inner.remove_file(path)
+    }
+
+    fn is_memory(&self) -> bool {
+        true
+    }
+
+    fn page_read_backend(&self) -> Option<&'static str> {
+        self.inner.page_read_backend()
+    }
+
+    fn versioned_kept(&self, _path: &str) -> bool {
+        true
+    }
+
+    fn versioned_beside(
+        &self,
+        _path: &str,
+        _make: &mut dyn FnMut() -> amphora_engine::Result<Arc<VersionedStorage>>,
+    ) -> amphora_engine::Result<Option<Arc<VersionedStorage>>> {
+        Ok(Some(Arc::clone(&self.storage)))
+    }
+}
+
 impl Db {
-    /// Read-only source inspection. This opens no directories, creates no database, and executes
-    /// no writable connection PRAGMAs. The caller owns the product's external lease.
-    pub(crate) fn open_readonly(path: &Path) -> anyhow::Result<Self> {
+    /// Read-only source inspection on `Versioned` storage without creating or modifying any files
+    /// in the source directory (all open-time recovery/trim writes stay in a bounded in-memory
+    /// copy-on-write overlay).
+    pub(crate) fn open_versioned_readonly(path: &Path) -> anyhow::Result<Self> {
         ensure_restored(path)?;
         let name = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("the database path is not UTF-8"))?;
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
-        // Do not let a registry hit substitute a writable engine for this inspection handle.
-        let db = Database::do_open(
-            Arc::clone(&io),
-            name,
-            OpenOptions::new(Arc::new(SqliteDialect))
-                .flags(OpenFlags::ReadOnly)
-                .db_opts(DatabaseOpts::new().with_without_rowid(true)),
-        )
-        .map_err(fail)?;
-        let conn = connect(&db).map_err(fail)?;
+        let mut vdir_os = path.as_os_str().to_os_string();
+        vdir_os.push("-versioned");
+        let vdir = PathBuf::from(vdir_os);
+        let budget = crate::memory::process()
+            .image_room()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let overlay = Arc::new(ReadOnlyOverlayDisk::open_dir(vdir, 1, budget).map_err(fail)?);
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .flags(OpenFlags::ReadOnly)
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_disk(overlay)
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        let db = Database::do_open(Arc::clone(&io), name, opts).map_err(fail)?;
+        let conn = connect_versioned(&db).map_err(fail)?;
         conn.set_statement_journals(false);
+        conn.set_query_only(true);
         Ok(Self {
             io,
             db,
@@ -392,7 +1001,138 @@ impl Db {
             log_kept: log_kept(),
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         })
+    }
+
+    /// Opens a database directly on `Versioned` storage charged to the process's memory budget,
+    /// creating parent directories as needed.
+    pub fn open_versioned(path: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::open_versioned_made(path)
+    }
+
+    /// Opens a writable SQL handle bound directly to an unpublished disk-backed staged
+    /// [`VersionedStorage`] generation (used inside `Storage::install_snapshot_validated` to
+    /// validate and initialize snapshot catalogs before swapping `CURRENT`, with `O(page_size)`
+    /// RAM and `1x` write amplification). Callers must drop this handle before returning from the
+    /// validator so no reference to the staged storage escapes.
+    pub(crate) fn open_versioned_staged(storage: Arc<VersionedStorage>) -> anyhow::Result<Self> {
+        let io: Arc<dyn IO> = Arc::new(StagedStorageIo {
+            inner: MemoryIO::new(),
+            storage,
+        });
+        let opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage()
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        let db = Database::do_open(Arc::clone(&io), ":memory:", opts).map_err(fail)?;
+        let conn = connect_versioned(&db).map_err(fail)?;
+        conn.set_statement_journals(false);
+        conn.set_versioned_deferred_sync(true);
+        let d = Self {
+            io,
+            db,
+            conn,
+            path: PathBuf::from(":staged:"),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            log_kept: log_kept(),
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        };
+        d.exec("PRAGMA foreign_keys = ON")?;
+        Ok(d)
+    }
+
+    /// Opens a database directly on `Versioned` storage in an existing directory (`SyncMode::Full`
+    /// by default; replicated machines explicitly opt into deferred sync via [`Db::set_deferred_sync`]).
+    pub(crate) fn open_versioned_made(path: &Path) -> anyhow::Result<Self> {
+        ensure_restored(path)?;
+        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(fail)?);
+        Self::open_versioned_any(path, io, None, false)
+    }
+
+    /// Opens a database directly on `Versioned` storage backed by a custom [`VersionedDisk`]
+    /// (e.g. `Simulated` disk for power-cut testing), bypassing the process-wide registry so every
+    /// reopen recovers cleanly from `disk`.
+    #[cfg(test)]
+    pub(crate) fn open_versioned_with_disk(
+        path: &Path,
+        disk: Arc<dyn VersionedDisk>,
+    ) -> anyhow::Result<Self> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        Self::open_versioned_any(path, io, Some(disk), true)
+    }
+
+    fn open_versioned_any(
+        path: &Path,
+        io: Arc<dyn IO>,
+        disk: Option<Arc<dyn VersionedDisk>>,
+        bypass_registry: bool,
+    ) -> anyhow::Result<Self> {
+        let name = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("the path isn't UTF-8: {}", path.display()))?;
+        let mut opts = OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(
+                DatabaseOpts::new()
+                    .with_without_rowid(true)
+                    .with_views(true),
+            )
+            .with_versioned_storage()
+            .with_memory(Arc::new(crate::memory::StorageMemory(
+                crate::memory::process(),
+            )));
+        if let Some(custom_disk) = disk {
+            opts = opts.with_versioned_disk(custom_disk);
+        }
+        let db = if bypass_registry {
+            Database::do_open(Arc::clone(&io), name, opts)
+                .map_err(|e| anyhow::anyhow!("opening {name}: {e}"))?
+        } else {
+            let until = Instant::now()
+                .checked_add(LOCK_WAIT)
+                .unwrap_or_else(Instant::now);
+            loop {
+                match Database::open(Arc::clone(&io), name, opts.clone()) {
+                    Err(LimboError::LockingError(_)) if Instant::now() < until => {
+                        pause(Duration::from_millis(100));
+                    }
+                    opened => break opened.map_err(|e| anyhow::anyhow!("opening {name}: {e}"))?,
+                }
+            }
+        };
+        let conn =
+            connect_versioned(&db).map_err(|e| anyhow::anyhow!("connecting to {name}: {e}"))?;
+        conn.set_statement_journals(false);
+        let d = Self {
+            io,
+            db,
+            conn,
+            path: path.to_path_buf(),
+            statements: cache::Cache::default(),
+            owner: None,
+            fenced: Arc::new(AtomicBool::new(false)),
+            log_kept: log_kept(),
+            backup: None,
+            lock: None,
+            in_read_only_snap: false,
+        };
+        d.exec("PRAGMA foreign_keys = ON")?;
+        Ok(d)
     }
 
     /// Bound SQL VM work by the request's absolute deadline. The owning caller drops this guard
@@ -537,6 +1277,7 @@ impl Db {
             log_kept: log_kept(),
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         };
         d.db.keep_wal_writes(
             d.kept_log_bytes(),
@@ -575,6 +1316,7 @@ impl Db {
     }
 
     /// This connection's page cache as `PRAGMA cache_size` states it: pages, or KiB when negative.
+    #[cfg(test)]
     pub(crate) fn cache_pages(&self) -> anyhow::Result<i64> {
         let mut pages = None;
         self.query("PRAGMA cache_size", [], |row| {
@@ -586,10 +1328,16 @@ impl Db {
 
     fn open_peer(&self, pages: Option<i64>) -> anyhow::Result<Self> {
         self.ensure_unfenced()?;
+        let is_versioned = self.conn.versioned_storage().is_some();
+        let conn = if is_versioned {
+            connect_versioned(&self.db).map_err(fail)?
+        } else {
+            connect(&self.db).map_err(fail)?
+        };
         let peer = Self {
             io: self.io.clone(),
             db: self.db.clone(),
-            conn: connect(&self.db).map_err(fail)?,
+            conn,
             path: self.path.clone(),
             statements: cache::Cache::default(),
             owner: self.owner.clone(),
@@ -597,10 +1345,76 @@ impl Db {
             log_kept: self.log_kept,
             backup: None,
             lock: None,
+            in_read_only_snap: false,
         };
-        let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
-        peer.keep_pages(keep)?;
+        if !is_versioned {
+            let keep = pages.unwrap_or_else(|| reader_cache_pages(&peer.conn));
+            peer.keep_pages(keep)?;
+        }
         Ok(peer)
+    }
+
+    /// Underlying `Versioned` [`VersionedStorage`] if this `Db` runs on versioned storage.
+    #[must_use]
+    pub(crate) fn versioned_storage(&self) -> Option<Arc<VersionedStorage>> {
+        self.conn.versioned_storage()
+    }
+
+    /// Clears this connection's prepared-statement cache (e.g. after schema or snapshot install).
+    pub(crate) fn clear_statement_cache(&mut self) -> anyhow::Result<()> {
+        self.statements.clear()?;
+        Ok(())
+    }
+
+    /// Reads one raw row record `(tree, key)` at the current committed `Versioned` snapshot.
+    pub(crate) fn read_versioned_row(
+        &self,
+        tree: u64,
+        key: &[u8],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+        let generation = storage.current_generation();
+        let snap = generation.db.snapshot().map_err(fail)?;
+        let mut d = Descender::new();
+        let res = generation.db.get(&mut d, &snap, tree, key).map_err(fail);
+        generation.db.close_snapshot(snap);
+        res
+    }
+
+    /// Whether `tree` positively exists in applied `Versioned` storage as a raw lexicographical
+    /// byte-ordered tree (returns `Some(false)` conservatively for unknown/unapplied trees or any
+    /// tree with a custom recorded SQLite comparator).
+    pub(crate) fn versioned_tree_is_byte_order(&self, tree: u64) -> Option<bool> {
+        let storage = self.conn.versioned_storage()?;
+        let generation = storage.current_generation();
+        if generation.db.tree_root(tree).is_err() {
+            return Some(false);
+        }
+        Some(!generation.db.has_recorded_order(tree))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_speculative_escrow(
+        &self,
+        spec: amphora_engine::storage::versioned::escrow_bamboo::EscrowSpec,
+        resolved_record: Vec<u8>,
+        eligibility: amphora_engine::storage::versioned::escrow_bamboo::EscrowEligibility,
+    ) -> anyhow::Result<bool> {
+        self.conn
+            .record_speculative_escrow(spec, resolved_record, eligibility)
+            .map_err(fail)
+    }
+
+    /// Unconditionally measures `tree`'s logical used bytes and optional split point on `Versioned`.
+    pub(crate) fn versioned_measure_and_split(&self, tree: u64) -> anyhow::Result<GroupMeasure> {
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+        storage.measure_and_split(tree).map_err(fail)
     }
 
     /// Effective private page-cache size in pages for a new reader opened on this database right
@@ -613,6 +1427,7 @@ impl Db {
 
     /// Queries [`Db::reader_pages`] dynamically from any thread without opening a connection or
     /// extending the database handle's lifetime. Reflects late [`Db::share_pages_in`] attachment.
+    #[cfg(test)]
     pub(crate) fn reader_pages_probe(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
         let db_file = Arc::downgrade(&self.conn.get_pager().db_file);
         Arc::new(move || {
@@ -649,14 +1464,20 @@ impl Db {
         let path = self.path.clone();
         let fenced = Arc::clone(&self.fenced);
         let log_kept = self.log_kept;
+        let is_versioned = self.conn.versioned_storage().is_some();
         Arc::new(move || {
             // The whole of `held` is captured, so its fields drop in their declared order.
             let held = &held;
             Self::check_fence(&fenced)?;
+            let conn = if is_versioned {
+                connect_versioned(&held.db).map_err(fail)?
+            } else {
+                connect(&held.db).map_err(fail)?
+            };
             let r = Self {
                 io: held.io.clone(),
                 db: held.db.clone(),
-                conn: connect(&held.db).map_err(fail)?,
+                conn,
                 path: path.clone(),
                 statements: cache::Cache::default(),
                 owner: held.owner.clone(),
@@ -664,9 +1485,12 @@ impl Db {
                 log_kept,
                 backup: None,
                 lock: None,
+                in_read_only_snap: false,
             };
-            let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
-            r.keep_pages(keep)?;
+            if !is_versioned {
+                let keep = fixed_pages.unwrap_or_else(|| reader_cache_pages(&r.conn));
+                r.keep_pages(keep)?;
+            }
             Ok(r)
         })
     }
@@ -692,6 +1516,19 @@ impl Db {
     /// across restarts (within [`Db::keep_log`]), so once it has been as long as it gets, a flush
     /// writes no metadata.
     pub fn flusher(&self) -> Flush {
+        if let Some(storage) = self.conn.versioned_storage() {
+            let held = EngineHandles {
+                io: self.io.clone(),
+                db: self.db.clone(),
+                owner: self.owner.clone(),
+            };
+            return Box::new(move || {
+                let _held = &held;
+                storage
+                    .sync_through(storage.latest_published())
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+            });
+        }
         let held = EngineHandles {
             io: self.io.clone(),
             db: self.db.clone(),
@@ -732,6 +1569,22 @@ impl Db {
     /// flushed again for it.
     pub fn checkpoint(&mut self) -> anyhow::Result<Checkpointed> {
         self.ensure_unfenced()?;
+        if let Some(storage) = self.conn.versioned_storage() {
+            let before = self.log_frames_in_use().unwrap_or(0);
+            match storage.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            }) {
+                Ok(()) => {
+                    let after = self.log_frames_in_use().unwrap_or(0);
+                    return Ok(Checkpointed {
+                        log: before,
+                        left: after,
+                    });
+                }
+                Err(LimboError::Busy) => return Ok(Checkpointed::default()),
+                Err(e) => return Err(fail(e)),
+            }
+        }
         match self.conn.checkpoint(CheckpointMode::Passive {
             upper_bound_inclusive: self.db.wal_durable_frame(),
         }) {
@@ -778,7 +1631,18 @@ impl Db {
     /// [`Db::restart_log`]'s switch alone, copying nothing: for a writer whose passes run on
     /// another thread. What the segment it closes still holds uncopied, the next pass copies
     /// ([`Db::checkpoint`]): the closing segment first (decision 45).
+    #[cfg(test)]
     pub(crate) fn switch_log(&mut self) -> anyhow::Result<bool> {
+        if let Some(storage) = self.conn.versioned_storage() {
+            self.ensure_unfenced()?;
+            match storage.checkpoint(CheckpointMode::Passive {
+                upper_bound_inclusive: None,
+            }) {
+                Ok(()) => return Ok(true),
+                Err(LimboError::Busy) => return Ok(false),
+                Err(e) => return Err(fail(e)),
+            }
+        }
         self.start_log_again(false)
     }
 
@@ -841,12 +1705,6 @@ impl Db {
     /// emptying of the log when this connection closes last ([`Db::back_up`]).
     pub(crate) fn hold_log(&self) {
         self.conn.wal_auto_actions_disable();
-    }
-
-    /// Leaves this database's log to its owner: no write on this connection starts it again by
-    /// itself, only [`Db::switch_log`] and [`Db::restart_log`] do.
-    pub(crate) fn own_restarts(&self) {
-        self.conn.wal_auto_restart_disable();
     }
 
     /// The frames of log a restart keeps the log's file for ([`Db::keep_log`]): the most a log
@@ -1058,6 +1916,14 @@ impl Db {
     /// that view on the segment it closed until the connection's next transaction, so a replica
     /// past its room would refuse every submit after the restart that brought it back within.
     pub(crate) fn log_frames_in_use(&self) -> anyhow::Result<u64> {
+        if let Some(storage) = self.conn.versioned_storage() {
+            let bytes: u64 = storage
+                .inspect_redo_segments()
+                .map_err(fail)?
+                .into_iter()
+                .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len));
+            return Ok(bytes.div_ceil(PAGE_BYTES));
+        }
         Ok(self.db.wal_backfill().0)
     }
 
@@ -1074,6 +1940,7 @@ impl Db {
     }
 
     /// The reads that count on the log's closing segment, none when no segment closes.
+    #[cfg(test)]
     pub(crate) fn closing_reads(&self) -> u64 {
         self.db.closing_reads()
     }
@@ -1412,38 +2279,7 @@ impl Db {
         result
     }
 
-    /// Captures a speculative writer transaction without publishing a commit. The engine's
-    /// image includes spilled dirty pages; no random/default/trigger expression is replayed.
-    pub(crate) fn prepare_pages<R>(
-        &mut self,
-        max_bytes: usize,
-        f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
-    ) -> anyhow::Result<(R, Pages)> {
-        self.exec("BEGIN IMMEDIATE")?;
-        let result = f(self).and_then(|answer| {
-            let pages = self
-                .conn
-                .get_pager()
-                .transaction_image(max_bytes)
-                .map_err(fail)?;
-            Ok((answer, pages))
-        });
-        // A prepared transaction never leaves an engine commit marker, even when capture fails.
-        self.exec("ROLLBACK")?;
-        result
-    }
-
-    /// `prepare_pages`, answering also what the session read: its read set (`None` when it read
-    /// more than `bound` pages, as if unknown) and page 1 as it was at the session's base. The
-    /// record ends before capture: capturing reads every dirty page again, which the session itself
-    /// may not have read (replication.md, "A follower's write that read nothing written since its
-    /// base: read sets").
-    ///
-    /// With `overlay`, the transaction reads its pages in place of the committed ones: the pages
-    /// of the writes a leader prepared before this one in its batch, page 1 among them
-    /// (replication.md, "Decision (C4)"). Its pages, read set and page 1 are this write's alone,
-    /// and its failure rolls back only this write; the overlay is cleared once the transaction
-    /// ends, whatever its outcome.
+    #[cfg(test)]
     pub(crate) fn prepare_traced<R>(
         &mut self,
         max_bytes: usize,
@@ -1460,18 +2296,9 @@ impl Db {
             let page_one = self.page_one()?;
             pager.record_access(bound).map_err(fail)?;
             let answer = f(self)?;
-            let access = pager.take_access().map_err(fail)?;
+            let _access = pager.take_access().map_err(fail)?;
             let pages = pager.transaction_image(max_bytes).map_err(fail)?;
-            let reads = (!access.overflowed()).then(|| access.read().collect());
-            Ok((
-                answer,
-                pages,
-                Traced {
-                    reads,
-                    page_one,
-                    lock: self.lock,
-                },
-            ))
+            Ok((answer, pages, Traced { page_one }))
         });
         self.lock = None;
         pager.end_access();
@@ -1502,6 +2329,7 @@ impl Db {
     }
 
     /// Page 1's bytes in the transaction under way.
+    #[cfg(test)]
     fn page_one(&self) -> anyhow::Result<Vec<u8>> {
         let pager = self.conn.get_pager();
         let (page, completion) = self.io.block(|| pager.read_page(1))?;
@@ -1530,6 +2358,7 @@ impl Db {
     }
 
     /// The pages an image of this database holds now, and their bytes.
+    #[cfg(test)]
     fn image_extent(&self) -> anyhow::Result<(u32, usize)> {
         let pager = self.conn.get_pager();
         let count = self
@@ -1543,10 +2372,12 @@ impl Db {
     }
 
     /// The bytes an image of this database would hold now, as `image_pages` counts them.
+    #[cfg(test)]
     pub(crate) fn image_bytes(&mut self) -> anyhow::Result<usize> {
         self.on_snapshot(|db| db.image_extent().map(|(_, size)| size))
     }
 
+    #[cfg(test)]
     pub(crate) fn image_pages(&mut self, max_bytes: usize) -> anyhow::Result<Pages> {
         self.on_snapshot(|db| {
             let (count, size) = db.image_extent()?;
@@ -1574,6 +2405,7 @@ impl Db {
     /// Without one the connection looks a page up in the log as its last transaction left it, and
     /// that view knows no segment a switch has closed since (store.md, decision 45): its pages
     /// would be read from the file, stale or not there yet.
+    #[cfg(test)]
     fn on_snapshot<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
@@ -1588,6 +2420,7 @@ impl Db {
 
     /// Applies resolved pages and the caller's applied-index update in one WAL transaction.
     /// Raw pages have no commit marker; only the final SQL marker update publishes the batch.
+    #[cfg(test)]
     pub(crate) fn apply_pages<R>(
         &mut self,
         pages: &[(u32, Vec<u8>)],
@@ -1759,6 +2592,321 @@ impl Db {
         done
     }
 
+    /// Captures a speculative `Versioned` transaction layered on optional frozen `parent` overlay
+    /// without publishing to live storage, running the engine's non-publishing commit-verdict
+    /// checks before freezing the [`ResolvedCommit`].
+    pub(crate) fn prepare_speculative<R>(
+        &mut self,
+        parent: Option<Arc<VersionedOverlay>>,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<R>,
+    ) -> anyhow::Result<(R, ResolvedCommit, Option<crate::xgroup::TxnId>, u32)> {
+        self.ensure_unfenced()?;
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("prepare_speculative requires versioned storage"))?;
+        let orig_schema_cookie = parent.as_ref().map_or_else(
+            || storage.header_metadata().schema_cookie,
+            |ov| ov.effective_header().schema_cookie,
+        );
+        let _shared = self.conn.begin_speculative(parent).map_err(fail)?;
+        if let Err(err) = self.exec("BEGIN IMMEDIATE") {
+            let _ = self.conn.abort_speculative();
+            let _ = self.statements.schema(&self.conn.current_schema());
+            return Err(err);
+        }
+        self.lock = None;
+        let answer = f(self);
+        let lock = self.lock.take();
+        let post_schema = self.conn.current_schema();
+        match answer {
+            Ok(value) => match self.conn.finish_speculative() {
+                Ok(mut resolved) => {
+                    let order_result = Self::append_missing_made_tree_orders(
+                        post_schema.as_ref(),
+                        &mut resolved.ops,
+                    );
+                    let rolled_back = if self.conn.get_auto_commit() {
+                        Ok(())
+                    } else {
+                        self.exec("ROLLBACK")
+                    };
+                    if resolved.header_delta.is_some_and(|d| {
+                        (d.mask
+                            & amphora_engine::storage::versioned::txn_arena::HeaderDelta::BIT_SCHEMA_COOKIE)
+                            != 0
+                    }) {
+                        let _ = self.statements.clear();
+                    } else {
+                        let _ = self.statements.schema(&self.conn.current_schema());
+                    }
+                    rolled_back?;
+                    order_result?;
+                    Ok((value, resolved, lock, orig_schema_cookie))
+                }
+                Err(err) => {
+                    if !self.conn.get_auto_commit() {
+                        let _ = self.exec("ROLLBACK");
+                    }
+                    let _ = self.conn.abort_speculative();
+                    let _ = self.statements.clear();
+                    Err(fail(err))
+                }
+            },
+            Err(err) => {
+                if !self.conn.get_auto_commit() {
+                    let _ = self.exec("ROLLBACK");
+                }
+                let _ = self.conn.abort_speculative();
+                let _ = self.statements.clear();
+                Err(err)
+            }
+        }
+    }
+
+    /// Computes `(tree_id, IndexInfo, KeyOrder)` for every `WITHOUT ROWID` table and index in
+    /// `schema`.
+    fn collect_schema_tree_orders(
+        schema: &amphora_engine::schema::Schema,
+    ) -> anyhow::Result<Vec<SchemaTreeOrder>> {
+        use amphora_engine::schema::Table;
+        use amphora_engine::storage::versioned::cursor::KeyOrder;
+        use amphora_engine::types::{IndexInfo, KeyInfo};
+
+        let mut entries = Vec::new();
+        for table in schema.tables.values() {
+            if let Table::BTree(bt) = table.as_ref()
+                && !bt.has_rowid
+                && let Ok(tree) = u64::try_from(bt.root_page)
+            {
+                let mut key_info = Vec::with_capacity(bt.primary_key_columns.len());
+                for (col_name, sort_order) in &bt.primary_key_columns {
+                    let (_, column) = bt.get_column(col_name).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "WITHOUT ROWID table '{}' missing primary key column '{col_name}'",
+                            bt.name
+                        )
+                    })?;
+                    let pk_collation = bt
+                        .unique_sets
+                        .iter()
+                        .find(|us| us.is_primary_key)
+                        .and_then(|us| us.columns.iter().find(|c| c.name == *col_name))
+                        .and_then(|c| c.collation);
+                    let collation = pk_collation
+                        .or_else(|| column.collation_opt())
+                        .unwrap_or_default();
+                    key_info.push(KeyInfo {
+                        sort_order: *sort_order,
+                        collation,
+                        nulls_order: None,
+                    });
+                }
+                let info = Arc::new(
+                    IndexInfo::new(key_info, false, bt.primary_key_columns.len(), true)
+                        .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?,
+                );
+                let order = KeyOrder::index(Arc::clone(&info));
+                entries.push((tree, bt.root_page, info, order));
+            }
+        }
+        for list in schema.indexes.values() {
+            for index in list {
+                if let Ok(tree) = u64::try_from(index.root_page) {
+                    let unique_int_be8 = schema.index_is_unique_int_be8(index);
+                    let physical_index;
+                    let target_index = if !index.has_rowid
+                        && let Some(table) = schema.get_btree_table(&index.table_name)
+                    {
+                        physical_index = index.physical_index(table.as_ref()).map_err(fail)?;
+                        &physical_index
+                    } else {
+                        index.as_ref()
+                    };
+                    let info = Arc::new(
+                        IndexInfo::new_from_index(target_index)
+                            .map_err(|e| anyhow::anyhow!("index info allocation: {e}"))?
+                            .with_unique_int_be8(unique_int_be8),
+                    );
+                    let order = if info.unique_int_be8 {
+                        KeyOrder::unique_int_be8(Arc::clone(&info))
+                    } else {
+                        KeyOrder::index(Arc::clone(&info))
+                    };
+                    entries.push((tree, index.root_page, info, order));
+                }
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Emits [`Op::Ordered`] for every newly created `WITHOUT ROWID` table or index tree in `ops`
+    /// that did not already record its [`KeyOrder`], so `apply_resolved` and recovery construct
+    /// the B-link tree with the exact SQLite record comparator instead of raw rowid byte order.
+    fn append_missing_made_tree_orders(
+        schema: &amphora_engine::schema::Schema,
+        ops: &mut Vec<amphora_engine::storage::versioned::redo::Op>,
+    ) -> anyhow::Result<()> {
+        use amphora_engine::storage::versioned::redo::Op;
+        use amphora_engine::storage::versioned::switch::encode_order;
+
+        let mut made = Vec::new();
+        let mut ordered = Vec::new();
+        let mut dropped = Vec::new();
+        for op in ops.iter() {
+            match op {
+                Op::Made { tree } => made.push(*tree),
+                Op::Ordered { tree, .. } => ordered.push(*tree),
+                Op::Dropped { tree } => dropped.push(*tree),
+                Op::Put { .. }
+                | Op::Remove { .. }
+                | Op::EscrowAdd { .. }
+                | Op::Header(_)
+                | Op::EpochSeal { .. } => {}
+            }
+        }
+        if made.is_empty() {
+            return Ok(());
+        }
+        let schema_orders = Self::collect_schema_tree_orders(schema)?;
+        let mut extra = Vec::new();
+        for tree in made {
+            if ordered.contains(&tree) || dropped.contains(&tree) {
+                continue;
+            }
+            if let Some((_, _, _, order)) = schema_orders.iter().find(|(t, _, _, _)| *t == tree) {
+                let encoded = encode_order(order).map_err(fail)?;
+                ordered.push(tree);
+                extra.push(Op::Ordered {
+                    tree,
+                    order: encoded,
+                });
+            }
+        }
+        ops.extend(extra);
+        Ok(())
+    }
+
+    /// Initializes every `WITHOUT ROWID` table and index `OrderSlot` in live `Versioned` memory,
+    /// and when `persist` is true also records `Op::Ordered` in the redo log so crash-reopen
+    /// preserves exact SQLite record comparators before any `apply_resolved` runs.
+    pub(crate) fn warm_schema_tree_orders(&self, persist: bool) -> anyhow::Result<()> {
+        use amphora_engine::storage::versioned::durable::CommitDurability;
+        use amphora_engine::storage::versioned::redo::Op;
+        use amphora_engine::storage::versioned::switch::{
+            CursorIntent, Opening, Switch, encode_order,
+        };
+
+        let Some(storage) = self.conn.versioned_storage() else {
+            return Ok(());
+        };
+        let schema = self.conn.current_schema();
+        let entries = Self::collect_schema_tree_orders(schema.as_ref())?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let pager = self.conn.get_pager();
+        let mut ops = if persist {
+            Vec::with_capacity(entries.len())
+        } else {
+            Vec::new()
+        };
+        {
+            let switch = Switch::new(Arc::clone(&storage));
+            for (tree, root_page, info, order) in entries {
+                let _cursor = switch
+                    .cursor_with_access(
+                        root_page,
+                        Some(info),
+                        Arc::clone(&pager),
+                        CursorIntent::ReadOnly,
+                        Opening::Autocommit,
+                    )
+                    .map_err(fail)?;
+                if persist {
+                    ops.push(Op::Ordered {
+                        tree,
+                        order: encode_order(&order).map_err(fail)?,
+                    });
+                }
+            }
+        }
+        if persist && !ops.is_empty() {
+            storage
+                .apply_resolved(&ops, CommitDurability::Deferred)
+                .map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    /// Enables deferred sync on this connection so speculative prepares and schema reparses never
+    /// force an inline `Versioned` redo flush before Raft durability requires it.
+    pub(crate) fn set_deferred_sync(&self) {
+        if self.conn.versioned_storage().is_some() {
+            self.conn.set_versioned_deferred_sync(true);
+        }
+    }
+
+    /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` on `Versioned` storage (zero
+    /// `publish_gate.write()` calls).
+    pub(crate) fn with_read_only_snap<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_read_only_snap_for_gen(0, 0, f)
+    }
+
+    /// Runs `f` inside a wait-free MVCC `ReadOnlySnap` pinned at `>= min_ts` on generation
+    /// `target_gen`, cleanly succeeding with the active generation's sealed snapshot if an
+    /// `install_snapshot` already superseded `target_gen` with a lower replacement clock.
+    pub(crate) fn with_read_only_snap_for_gen<T, F>(
+        &mut self,
+        target_gen: u64,
+        min_ts: u64,
+        f: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce(&mut Self) -> anyhow::Result<T>,
+    {
+        self.ensure_unfenced()?;
+        if self.in_read_only_snap {
+            return f(self);
+        }
+        let storage = self
+            .conn
+            .versioned_storage()
+            .ok_or_else(|| anyhow::anyhow!("with_read_only_snap requires versioned storage"))?;
+        let conn = Arc::clone(&self.conn);
+        let mut cell = Some(f);
+        let use_min_ts = min_ts > 0 && storage.storage_gen() <= target_gen;
+        let run_once = |db: &mut Self, pin_ts: Option<u64>, cell: &mut Option<F>| {
+            let previous = db.in_read_only_snap;
+            db.in_read_only_snap = true;
+            let outcome = match pin_ts {
+                Some(ts) => conn.with_read_only_snap_at(ts, |_| match cell.take() {
+                    Some(closure) => Ok(closure(db)),
+                    None => Ok(Err(anyhow::anyhow!("read-only snap closure already ran"))),
+                }),
+                None => conn.with_read_only_snap(|_| match cell.take() {
+                    Some(closure) => Ok(closure(db)),
+                    None => Ok(Err(anyhow::anyhow!("read-only snap closure already ran"))),
+                }),
+            };
+            db.in_read_only_snap = previous;
+            outcome
+        };
+        let pin_ts = if use_min_ts { Some(min_ts) } else { None };
+        let first = run_once(self, pin_ts, &mut cell);
+        match first {
+            Ok(inner) => inner,
+            Err(_) if use_min_ts && cell.is_some() && storage.storage_gen() > target_gen => {
+                self.clear_statement_cache()?;
+                run_once(self, None, &mut cell).map_err(fail)?
+            }
+            Err(err) => Err(fail(err)),
+        }
+    }
+
     /// `f` in one read transaction (`BEGIN`, deferred), its statements on one snapshot of what was
     /// committed when it began, with every statement that writes refused (the engine's
     /// `query_only`) and the transaction ended by a rollback, so nothing it did stays: a query
@@ -1767,6 +2915,12 @@ impl Db {
         &mut self,
         f: impl FnOnce(&mut Self) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        if self.in_read_only_snap {
+            return self.query_only(f);
+        }
+        if self.conn.versioned_storage().is_some() {
+            return self.with_read_only_snap(|db| db.query_only(f));
+        }
         self.conn.set_query_only(true);
         let done = self.query("BEGIN", [], |_| Ok(true)).and_then(|()| f(self));
         let ended = if self.conn.get_auto_commit() {
@@ -3555,6 +4709,7 @@ mod tests {
                 log_kept: log_kept(),
                 backup: None,
                 lock: None,
+                in_read_only_snap: false,
             };
             d.db.keep_wal_writes(
                 d.kept_log_bytes(),

@@ -1320,29 +1320,41 @@ fn lower_wire(
 /// member holds every row.
 #[test]
 fn c4_a_wire_lowered_under_built_appends_and_a_lagging_follower_never_fences_its_leader() {
-    let limit = crate::memory::process()
-        .room(crate::memory::Use::Queues)
-        .unwrap();
-    let fed = crate::memory::tests::Fed::new(Some(limit), None);
-    let (budget, _unset) = crate::memory::tests::budget(&fed);
     let dir = tempfile::tempdir().unwrap();
     let mut driven = Driven::new();
     let clients: Vec<Client> = (1..=3)
         .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
         .collect();
+    // Install the test's synthetic memory budget after `driven.open` so `Versioned`'s internal
+    // `StorageMemory` caches are not starved below a single 8 KiB row while `lower_wire` holds the
+    // actor's wire/queue headroom to one entry; `Actor::rebound`, `Room`, and `wire_room` read
+    // `crate::memory::process()` dynamically on every step.
+    let limit = crate::memory::process()
+        .room(crate::memory::Use::Queues)
+        .unwrap();
+    let fed = crate::memory::tests::Fed::new(Some(limit), None);
+    let (budget, _unset) = crate::memory::tests::budget(&fed);
     let mut pump = Pump::new(&clients);
     let leader = driven.elect(&mut pump, &clients, 1, 0);
     let writer = clients.get(leader).unwrap();
     let until = driven.until() + Duration::from_secs(3600);
     let made = submit(writer, until, |db: &mut Db| {
-        db.exec("CREATE TABLE member_items(value)")?;
+        db.exec("CREATE TABLE member_items(value, pad)")?;
         Ok(Vec::new())
     });
     assert!(driven.answer(&mut pump, &made).is_ok(), "the table made");
+    let insert_padded = |value: u8| {
+        move |db: &mut Db| {
+            db.exec(&format!(
+                "INSERT INTO member_items VALUES({value}, zeroblob(8192))"
+            ))?;
+            Ok(Vec::new())
+        }
+    };
     let lagging = (leader + 1) % clients.len();
     pump.lost.push(u64::try_from(lagging + 1).unwrap());
     let before = last(&driven, leader);
-    let alone = submit(writer, until, insert(5));
+    let alone = submit(writer, until, insert_padded(5));
     assert!(
         driven.answer(&mut pump, &alone).unwrap().token.is_some(),
         "an insert alone"
@@ -1364,21 +1376,48 @@ fn c4_a_wire_lowered_under_built_appends_and_a_lagging_follower_never_fences_its
     let (go, wait) = mpsc::channel();
     let base = last(&driven, leader);
     let first = submit(writer, until, move |db: &mut Db| {
-        db.exec("INSERT INTO member_items VALUES(9)")?;
+        db.exec("INSERT INTO member_items VALUES(9, zeroblob(8192))")?;
         let _ = began.send(());
         let _ = wait.recv();
         Ok(Vec::new())
     });
     rounds_until(&mut driven, &mut pump, |_| started.try_recv().is_ok());
-    let batch = [insert(1), insert(2), insert(3)].map(|call| submit(writer, until, call));
+    let batch = [insert_padded(1), insert_padded(2), insert_padded(3)]
+        .map(|call| submit(writer, until, call));
     rounds_until(&mut driven, &mut pump, |driven| {
         driven.owner(leader).waiting.len() == 3
     });
     go.send(()).unwrap();
-    // The held write's entry, then the batch's three.
-    rounds_until(&mut driven, &mut pump, |driven| {
-        last(driven, leader) >= base + 4
-    });
+    // Drive the cluster until the held write and the batch's three have proposed, checking
+    // `last >= base + 4` after EVERY single leader `run_step` so a trailing `run_step(None)` in
+    // the same round cannot drain the batch's 3-entry append out of `core.raft.messages()`.
+    for _ in 0..ROUNDS {
+        if last(&driven, leader) >= base + 4 {
+            break;
+        }
+        if pump.drive_until(driven.until()) == 0 {
+            std::thread::park_timeout(POLL);
+        }
+        for idx in 0..clients.len() {
+            let (owner, inputs) = driven.owners.get_mut(idx).unwrap().as_mut().unwrap();
+            while let Ok(input) = inputs.try_recv() {
+                owner.run_step(Some(input), Some(inputs)).unwrap();
+                if idx == leader
+                    && owner.replica.core().raft.log().last_index().unwrap() >= base + 4
+                {
+                    break;
+                }
+            }
+            if idx == leader && owner.replica.core().raft.log().last_index().unwrap() >= base + 4 {
+                break;
+            }
+            owner.run_step(None, Some(inputs)).unwrap();
+            if idx == leader && owner.replica.core().raft.log().last_index().unwrap() >= base + 4 {
+                break;
+            }
+        }
+    }
+    assert!(last(&driven, leader) >= base + 4, "batch did not propose");
     let carried = driven
         .owner(leader)
         .replica
@@ -2317,7 +2356,7 @@ fn c4_follower_batch_respects_wire_room_closes_slot_via_forwarded_and_recovers_o
     let (began, started) = mpsc::channel();
     let (go, wait) = mpsc::channel();
     let held_first = submit(follower_client, until, move |db: &mut Db| {
-        db.exec("INSERT INTO member_items VALUES(21)")?;
+        db.exec("INSERT INTO member_items VALUES(zeroblob(8192))")?;
         let _ = began.send(());
         let _ = wait.recv();
         Ok(Vec::new())
@@ -2342,12 +2381,10 @@ fn c4_follower_batch_respects_wire_room_closes_slot_via_forwarded_and_recovers_o
         driven.step();
     }
     hyper_durable::Budget::release(driven.owner_mut(follower).replica.budget_mut(), filled);
+    let ans1 = driven.answer(&mut pump, &held_first).map(|a| a.token);
     assert!(
-        matches!(
-            driven.answer(&mut pump, &held_first),
-            Err(Refusal::Unavailable(_))
-        ),
-        "first write refused Unavailable when budget dropped batch"
+        matches!(ans1, Err(Refusal::Unavailable(_))),
+        "first write refused Unavailable when budget dropped batch: got {ans1:?}"
     );
     assert!(
         matches!(
@@ -4069,11 +4106,35 @@ fn chain_under_budget(tight: Tight) -> UnderBudget {
     let writer = clients.get(leader).unwrap();
     let until = driven.until() + Duration::from_secs(3600);
     let made = submit(writer, until, |db| {
-        db.exec("CREATE TABLE member_items(value)")?;
+        db.exec("CREATE TABLE member_items(value, pad)")?;
         Ok(Vec::new())
     });
     driven.answer(&mut pump, &made).unwrap();
-    let entry = row_of_one(&mut driven, &mut pump, writer, leader, until);
+    let insert_padded = |value: u8| {
+        move |db: &mut Db| {
+            db.exec(&format!(
+                "INSERT INTO member_items VALUES({value}, zeroblob(4096))"
+            ))?;
+            Ok(Vec::new())
+        }
+    };
+    let before_one = last(&driven, leader);
+    let one = submit(writer, until, insert_padded(1));
+    driven.answer(&mut pump, &one).unwrap();
+    driven.drain(&mut pump);
+    let entry = {
+        let log = driven.owner(leader).replica.core().raft.log();
+        let end = log.last_index().unwrap();
+        log.entries(before_one + 1, u64::MAX, usize::MAX)
+            .unwrap()
+            .iter()
+            .take(usize::try_from(end - before_one).unwrap())
+            .map(|entry| {
+                hyper_raft::wire::ENTRY_FIXED_BYTES + entry.context.len() + entry.data.len()
+            })
+            .max()
+            .unwrap()
+    };
     let mut charged = match tight {
         Tight::Start => tighten(&mut driven, leader, entry),
         Tight::Extend => 0,
@@ -4091,7 +4152,7 @@ fn chain_under_budget(tight: Tight) -> UnderBudget {
         }
     };
     let held_at = last(&driven, leader);
-    let two = submit(writer, until, insert(2));
+    let two = submit(writer, until, insert_padded(2));
     let took_two = rounds_while_held(&mut driven, &mut pump, |driven| {
         watch(driven);
         last(driven, leader) > held_at
@@ -4100,7 +4161,7 @@ fn chain_under_budget(tight: Tight) -> UnderBudget {
     if let Tight::Extend = tight {
         charged = tighten(&mut driven, leader, entry);
     }
-    let three = submit(writer, until, insert(3));
+    let three = submit(writer, until, insert_padded(3));
     let took_three = rounds_while_held(&mut driven, &mut pump, |driven| {
         watch(driven);
         last(driven, leader) > two_at || driven.owner(leader).waiting.len() == 1

@@ -92,9 +92,26 @@ pub(super) fn recorded(db: &Db) -> anyhow::Result<Option<usize>> {
     Ok(bound)
 }
 
+/// Creates `__amphora_member_bound` outside speculative apply so all replicas get deterministic
+/// `sqlite_schema` rowids.
+pub(super) fn init_table(db: &Db) -> anyhow::Result<()> {
+    db.exec(TABLE)
+}
+
 /// Records `bound` as the group's member bound, in the transaction under way.
 pub(super) fn record(db: &mut Db, bound: usize) -> anyhow::Result<()> {
-    db.exec(TABLE)?;
+    let mut exists = false;
+    db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name = '__amphora_member_bound'",
+        [],
+        |_| {
+            exists = true;
+            Ok(false)
+        },
+    )?;
+    if !exists {
+        db.exec(TABLE)?;
+    }
     db.query(
         "INSERT INTO __amphora_member_bound(id, bound) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET bound = excluded.bound",
         [amphora_engine::Value::from_slice(&u64::try_from(bound)?.to_le_bytes())?],

@@ -122,15 +122,18 @@ impl Client {
         let mut seen = None;
         let mut waited = false;
         loop {
-            match self.wait_token(token, seen, began, until)? {
+            let point = match self.wait_token(token, seen, began, until)? {
                 Wait::Redirect => {
                     sessions.redirects.fetch_add(1, Ordering::Relaxed);
                     return Ok(Served::Redirect);
                 }
-                Wait::Waited => waited = true,
-                Wait::Ready => {}
-            }
-            match self.read_local(until, &mut read)? {
+                Wait::Waited(point) => {
+                    waited = true;
+                    point
+                }
+                Wait::Ready(point) => point,
+            };
+            match self.read_local_at(Some(point), until, &mut read)? {
                 Ok(answer) => {
                     if waited {
                         let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -158,7 +161,7 @@ impl Client {
         let mut point = locked(&shared.closed)?;
         let mut waited = false;
         loop {
-            if locked(&shared.local.open)?.is_none() {
+            if !shared.local.is_live() {
                 shared.meter.local_refused(LocalRefusal::Fenced);
                 return Err(fenced("replica owner ended"));
             }
@@ -176,7 +179,12 @@ impl Client {
             }
             let later = seen.is_none_or(|seen| point.time.is_some_and(|time| time > seen));
             if token.served_by(&point) && later {
-                return Ok(if waited { Wait::Waited } else { Wait::Ready });
+                let rp = shared.published.load().0;
+                return Ok(if waited {
+                    Wait::Waited(rp)
+                } else {
+                    Wait::Ready(rp)
+                });
             }
             // The bound is this replica's own measured apply lag: a replica further behind than
             // that is slower than it has been 99 times in 100, and the leader answers sooner.
@@ -242,7 +250,7 @@ impl Client {
 
 /// How a token's wait ended.
 enum Wait {
-    Ready,
-    Waited,
+    Ready(crate::replication::AppliedReadPoint),
+    Waited(crate::replication::AppliedReadPoint),
     Redirect,
 }

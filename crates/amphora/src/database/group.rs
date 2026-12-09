@@ -15,10 +15,10 @@
 //! revision moved in, so the new group's next commit is newer than every row it took.
 
 use crate::db::Db;
+use crate::events::{Changed, Exported, Moved};
 use crate::reshard::holding::replays;
 use crate::reshard::plan::Cut;
 use crate::reshard::{Pos, Seq, Span, position_of, row_key, row_parts};
-use crate::store::{Changed, Exported, Moved};
 
 use super::{blob, bytes, integer, rev, text};
 
@@ -183,6 +183,26 @@ pub(super) fn wrote(db: &Db, ns: &str, family: &str, key: &[u8]) -> anyhow::Resu
 /// (CP-T1.9; docs/design/reshard.md, decision "Load from the store's meter"). A file doesn't
 /// shrink when rows leave it, so its length would count a swept range's pages long after.
 pub(super) fn used_bytes(db: &Db) -> anyhow::Result<u64> {
+    if db.versioned_storage().is_some() {
+        let mut trees = Vec::new();
+        db.query(
+            "SELECT rootpage FROM sqlite_schema WHERE rootpage > 0",
+            [],
+            |r| {
+                if let Ok(root) = r.get::<i64>(0)
+                    && let Ok(tree) = u64::try_from(root)
+                {
+                    trees.push(tree);
+                }
+                Ok(true)
+            },
+        )?;
+        let mut total = 0u64;
+        for tree in trees {
+            total = total.saturating_add(db.versioned_measure_and_split(tree)?.used_bytes);
+        }
+        return Ok(total);
+    }
     let one = |sql: &'static str| -> anyhow::Result<u64> {
         let mut out = 0;
         db.query(sql, [], |r| {
@@ -214,10 +234,31 @@ pub(super) fn size_cut(db: &Db) -> anyhow::Result<Option<Cut>> {
     let Some(root) = root else {
         return Ok(None);
     };
+    if db.versioned_storage().is_some() {
+        let tree = u64::try_from(root)?;
+        let measure = db.versioned_measure_and_split(tree)?;
+        let Some(split) = measure.split else {
+            return Ok(None);
+        };
+        let Some(at) = record_pos(&split.split_key) else {
+            return Ok(None);
+        };
+        let left = split.left_rows.max(1);
+        let right = split.right_rows.max(1);
+        return Ok(Some(Cut { at, left, right }));
+    }
     let page = Some(db.page(root)?);
     // Page 1 starts with the file's header (SQLite's file format, §1.3: 100 bytes, a format value).
     let header = if root == 1 { 100 } else { 0 };
     Ok(page.and_then(|page| middle(&page, header)))
+}
+
+/// Extracts the leading SQLite-record integer column (`pos`) from an index key record.
+fn record_pos(record: &[u8]) -> Option<Pos> {
+    let (header_len, n) = varint(record)?;
+    let (serial, _) = varint(record.get(n..)?)?;
+    let body = usize::try_from(header_len).ok()?;
+    Some(pos_of(integer_of(serial, record.get(body..)?)?))
 }
 
 /// The middle cell of an index B-tree page as a cut: its key's first column (a position, as SQL

@@ -1637,6 +1637,17 @@ impl VersionedCursor {
         rowid
     }
 
+    /// Largest rowid visible through the active speculative overlay chain, recording the tail
+    /// range read `[last_key, +inf)` (or full tree when empty) so concurrent tail inserts
+    /// conflict deterministically under Raft OCC rebase.
+    fn speculative_largest_rowid_recording_tail(&mut self) -> Result<Option<i64>> {
+        let found = self.speculative_last_before_inner(&Point::Last, true)?;
+        let rowid = if found { self.rowid_now()? } else { None };
+        self.record_stale();
+        self.at = At::Nowhere;
+        Ok(rowid)
+    }
+
     /// Lock-free monotonic rowid allocation backed by the table tree's per-tree `RowidAllocator`,
     /// lazily seeded once from committed rows without recording an SSI tail range read
     /// (`AC-NS.2.1`). Returns `Ok(None)` only at `i64::MAX` for random fallback.
@@ -1651,7 +1662,18 @@ impl VersionedCursor {
         after: Option<i64>,
     ) -> Result<Option<(i64, Option<i64>)>> {
         if self.speculative.is_some() {
-            return Ok(None);
+            let prev = self.speculative_largest_rowid_recording_tail()?;
+            let base = match (prev, after) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let next = match base {
+                Some(cur) => cur.checked_add(1),
+                None => Some(1),
+            };
+            return Ok(next.map(|new_rowid| (new_rowid, base)));
         }
         let shared = self.txn()?;
         {
@@ -1678,12 +1700,17 @@ impl VersionedCursor {
     /// seeded once from committed rows without recording an SSI tail-of-table range read,
     /// `AC-NS.2.1`). Returns `Ok(None)` if `count` would overflow `i64::MAX`.
     pub(crate) fn next_rowid_block(&mut self, count: usize) -> Result<Option<i64>> {
-        if self.speculative.is_some() {
-            return Ok(None);
-        }
         let Ok(count_i64) = i64::try_from(count) else {
             return Ok(None);
         };
+        if self.speculative.is_some() {
+            let prev = self.speculative_largest_rowid_recording_tail()?;
+            let base = prev.unwrap_or(0);
+            if count_i64 <= 0 {
+                return Ok(Some(base));
+            }
+            return Ok(base.checked_add(count_i64).map(|_| base));
+        }
         let shared = self.txn()?;
         {
             let mut guard = shared.lock();
@@ -3225,7 +3252,11 @@ impl VersionedCursor {
                 None => Ok(None),
             };
         }
-        let is_index = self.order.info().is_some();
+        let is_index = match self.order.info() {
+            Some(info) if !info.has_rowid => return Ok(None),
+            Some(_) => true,
+            None => false,
+        };
         if let Some(key) = self.moved_key() {
             return key_rowid(key).map(Some);
         }

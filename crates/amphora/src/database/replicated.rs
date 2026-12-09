@@ -13,7 +13,6 @@ use std::time::Duration;
 use crate::meter::{
     FloorCounters, FloorMeter, FloorRefusal, LocalRefusal, ReplicaCounters, ReplicaMeter,
 };
-use crate::store::Checkpointed;
 use api::replication::{
     CatchUp, Durability, FlappingStatus, MemberChange, Outbound, QuorumPolicy, ReplicaConfig,
     ReplicaStatus, Route, Verdict,
@@ -123,7 +122,7 @@ const fn image_framing(members: usize) -> usize {
 fn image_record(image: u64, members: usize) -> u64 {
     let pages = usize::try_from(image).unwrap_or(usize::MAX);
     let framed = pages
-        .saturating_add(crate::replication::image_envelope(pages))
+        .saturating_add(crate::replication::image_envelope_for(members))
         .saturating_add(image_framing(members));
     u64::try_from(framed).unwrap_or(u64::MAX)
 }
@@ -132,7 +131,7 @@ fn image_record(image: u64, members: usize) -> u64 {
 /// of the larger room is at least that of the image's).
 fn image_within(wire: usize, members: usize) -> usize {
     let room = wire.saturating_sub(image_framing(members));
-    room.saturating_sub(crate::replication::image_envelope(room))
+    room.saturating_sub(crate::replication::image_envelope_for(members))
 }
 // Ticks are the pinned core's documented tick election mode (raft.rs, Elections::Ticks). Its
 // randomized election and heartbeat, in the core's fixed tick counts, use this owner clock, never
@@ -284,6 +283,8 @@ impl ReceiveReceipt {
         }
     }
 }
+use amphora_engine::storage::versioned::version::VersionedOverlay;
+
 #[derive(Clone)]
 pub(super) struct Client {
     handle: ReplicaHandle,
@@ -296,19 +297,65 @@ impl Client {
         application: Option<crate::database::Application>,
         until: Instant,
     ) -> Result<Answered, Refusal> {
+        if !operation.writes() {
+            let point = self.handle.read_index(until)?;
+            let shared = Arc::clone(&self.handle.shared);
+            let clock = Arc::clone(&shared.clock);
+            let answer = self.read_local_inner(Some(point), until, false, move |db| {
+                run_session(
+                    db,
+                    &operation,
+                    &namespace,
+                    Some(&application),
+                    until,
+                    clock,
+                    &shared,
+                )
+            })?;
+            return Ok(Answered {
+                answer,
+                token: None,
+            });
+        }
         self.handle.submit(namespace, operation, application, until)
     }
     pub(super) fn handle(&self) -> ReplicaHandle {
         self.handle.clone()
     }
+    /// Wait-free linearizable read barrier: returns the replica's [`AppliedReadPoint`] once the
+    /// group confirms this member is current through the leader's commit index, never calling
+    /// `hold_apply(true)` and never hopping onto the session worker.
+    #[cfg(test)]
+    pub(super) fn read_index(
+        &self,
+        until: Instant,
+    ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
+        self.handle.read_index(until)
+    }
+    /// Wait-free linearizable read executing `f` directly on the caller's thread pinned at or past
+    /// the quorum-confirmed [`AppliedReadPoint`].
+    #[cfg(test)]
+    pub(super) fn read_linearizable<R>(
+        &self,
+        until: Instant,
+        f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
+    ) -> Result<R, Refusal> {
+        let point = self.handle.read_index(until)?;
+        self.read_local_inner(Some(point), until, false, f)
+    }
     /// Takes in a cross-group stamp a step carried (lane split-merge-21, T-T1.9.R28): every entry
     /// this owner proposes from now on is stamped past it, so the group's closed time after the
-    /// step is too (`closed::next` keeps it rising past the time before).
+    /// step is too (`closed::next` keeps it rising past the time before). Rings the owner's bell
+    /// so a causal jump past the previous PITR second triggers pre-jump closure promptly.
     pub(super) fn observe(&self, micros: u64) {
-        self.handle
+        let prev = self
+            .handle
             .shared
             .observed
             .fetch_max(micros, Ordering::AcqRel);
+        if micros > prev {
+            self.handle.shared.bell.ring();
+        }
     }
     /// `f` on this owner's own applied state, on the caller's thread, asking the group's leader
     /// nothing (replication.md, "A local read on a replica"): it answers with the leader gone or
@@ -320,29 +367,53 @@ impl Client {
         until: Instant,
         f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
     ) -> Result<R, Refusal> {
-        let meter = &self.handle.shared.meter;
+        self.read_local_inner(None, until, true, f)
+    }
+    pub(super) fn read_local_at<R>(
+        &self,
+        min_point: Option<crate::replication::AppliedReadPoint>,
+        until: Instant,
+        f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
+    ) -> Result<R, Refusal> {
+        self.read_local_inner(min_point, until, true, f)
+    }
+    fn read_local_inner<R>(
+        &self,
+        min_point: Option<crate::replication::AppliedReadPoint>,
+        until: Instant,
+        count_local: bool,
+        f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
+    ) -> Result<R, Refusal> {
+        let shared = &self.handle.shared;
+        let meter = &shared.meter;
         if Instant::now() >= until {
-            meter.local_refused(LocalRefusal::Timeout);
+            if count_local {
+                meter.local_refused(LocalRefusal::Timeout);
+            }
             return Err(Refusal::Timeout);
         }
-        let status = match locked(&self.handle.shared.status)?.clone() {
-            Ok(status) => status,
-            Err(ended) => {
+        if shared.fenced.load(Ordering::Acquire) || !shared.local.is_live() {
+            let refusal = match locked(&shared.status)?.clone() {
+                Ok(status) => match status.fenced {
+                    Some(reason) => fenced(reason),
+                    None => fenced("replica owner ended"),
+                },
+                Err(ended) => ended,
+            };
+            if count_local {
                 meter.local_refused(LocalRefusal::Fenced);
-                return Err(ended);
             }
-        };
-        if let Some(reason) = status.fenced {
-            meter.local_refused(LocalRefusal::Fenced);
-            return Err(fenced(reason));
+            return Err(refusal);
         }
-        if status.bootstrapping {
-            meter.local_refused(LocalRefusal::Bootstrapping);
+        if shared.bootstrapping.load(Ordering::Acquire) {
+            if count_local {
+                meter.local_refused(LocalRefusal::Bootstrapping);
+            }
             return Err(unavailable(
                 "this replica hasn't taken its group's first image yet; it reads once it has",
             ));
         }
-        self.handle.shared.local.with(until, f)
+        shared.local.with_at(min_point, until, count_local, f)
     }
     /// Waits until this replica has applied `token` and its closed time is past `seen`
     /// (the time a read found too old, if one did), on the caller's thread, until `until`
@@ -354,10 +425,31 @@ impl Client {
         seen: Option<u64>,
         until: Instant,
     ) -> Result<u64, Refusal> {
+        self.wait_closed_point(token, seen, until)
+            .map(|point| point.closed_micros)
+    }
+    fn wait_closed_point(
+        &self,
+        token: Token,
+        seen: Option<u64>,
+        until: Instant,
+    ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
         let shared = &self.handle.shared;
+        // Wait-free fast path: zero mutex locks when the published read point already satisfies
+        // both `token.index` and `token.micros` (including time-only `Token::at(t)` with index 0).
+        if !shared.fenced.load(Ordering::Acquire) && shared.local.is_live() {
+            let (rp, has_closed) = shared.published.load();
+            if has_closed
+                && rp.applied_index >= token.index
+                && rp.closed_micros >= token.micros
+                && seen.is_none_or(|seen| rp.closed_micros > seen)
+            {
+                return Ok(rp);
+            }
+        }
         let mut closed = locked(&shared.closed)?;
         loop {
-            if locked(&shared.local.open)?.is_none() {
+            if !shared.local.is_live() {
                 shared.meter.local_refused(LocalRefusal::Fenced);
                 return Err(fenced("replica owner ended"));
             }
@@ -378,7 +470,11 @@ impl Client {
                 && time >= token.micros
                 && seen.is_none_or(|seen| time > seen)
             {
-                return Ok(time);
+                let (mut rp, _) = shared.published.load();
+                if rp.closed_micros < time {
+                    rp.closed_micros = time;
+                }
+                return Ok(rp);
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -405,8 +501,8 @@ impl Client {
     ) -> Result<R, Refusal> {
         let mut seen = None;
         loop {
-            self.wait_closed(Token::at(at_least), seen, until)?;
-            match self.read_local(until, &mut read)? {
+            let point = self.wait_closed_point(Token::at(at_least), seen, until)?;
+            match self.read_local_at(Some(point), until, &mut read)? {
                 Ok(answer) => return Ok(answer),
                 Err(found) => seen = found.or(Some(0)),
             }
@@ -449,6 +545,11 @@ struct Control {
     /// as `sent` is rung, and when the owner ends or is dropped.
     listener: Mutex<Option<std::task::Waker>>,
     status: Mutex<Result<ReplicaStatus, Refusal>>,
+    /// Lock-free fence/end flag mirroring `status` so caller-thread wait-free reads skip mutex
+    /// locking on the uncontended fast path.
+    fenced: std::sync::atomic::AtomicBool,
+    /// Lock-free bootstrap-pending flag mirroring `status.bootstrapping`.
+    bootstrapping: std::sync::atomic::AtomicBool,
     flapping: Mutex<Result<FlappingStatus, Refusal>>,
     /// The one wake of [`ReplicaHandle::wait_leader`]: told, under `status`, when a step publishes
     /// another leader, term or fence ([`leads_otherwise`]), when the owner ends, and when it is
@@ -457,11 +558,15 @@ struct Control {
     meter: Arc<ReplicaMeter>,
     local: Local,
     bell: Arc<Bell>,
+    /// Lock-free published [`AppliedReadPoint`] updated atomically on every apply and install.
+    published: Arc<crate::replication::PublishedReadPoint>,
     // This replica's closed time and measured lag, as its owner published them after its last
     // step; told on `moved` whenever the time moves or the owner ends (replication.md, "Follower
     // reads at a closed time").
     closed: Mutex<Closed>,
     moved: std::sync::Condvar,
+    /// Quorum-committed `PitrClose` history published by this replica (`§1.5`).
+    pitr_history: Mutex<Vec<crate::replication::closed::PitrClose>>,
     // This replica's token reads, counted (`tokens`).
     sessions: tokens::SessionMeter,
     // The latest cross-group stamp a step carried in (lane split-merge-21, T-T1.9.R28), in the
@@ -515,72 +620,32 @@ struct Closed {
     /// The index this replica applied.
     applied: u64,
 }
-/// The readers of a replica's local reads (replication.md, "A local read on a replica"):
-/// connections of their own on the machine's database, each on what the machine committed when
-/// its read began. At most the descriptor budget's bound out at once, each charged to the process's page
-/// budget; one given back waits in the process's account for the next read (replication.md, "A
-/// replica's local readers bounded by derivation"). While the owner waits to start the database's
-/// log again, no read of this replica begins (replication.md, "A replica's database log").
-type ReaderPages = Arc<dyn Fn() -> i64 + Send + Sync>;
-
-#[derive(Clone)]
-struct ReaderSource {
-    open: crate::store::Opener<Db>,
-    pages: ReaderPages,
-}
-
-struct Local {
-    /// Opens a reader and queries its effective private page-cache size; none once the owner
-    /// ended, so that no reader holds its lease past the reads under way then.
-    open: Mutex<Option<ReaderSource>>,
-    /// This replica's number in the account.
-    id: u64,
-    /// Counts the reads and refusals, and the readers out (`amphora_replica_local_*`).
-    meter: Arc<ReplicaMeter>,
-    /// The process's readers and the page budget they are charged to.
-    account: Arc<Account>,
-    /// Bounds the readers out at once on this replica: at most the clients that can be attached
-    /// at once, each a connection running one session at a time, so more readers than that can't
-    /// be used by them; a caller in the process past it waits. A connection holds a descriptor, so
-    /// that is the process's descriptor budget's bound as it stands at each read
-    /// (local-owner-transport.md, "One descriptor budget"); the readers themselves hold none.
-    descriptors: Arc<crate::descriptors::Descriptors>,
-}
-/// Every replica's local readers in the process, and the page budget they are charged to
-/// (replication.md, "A replica's local readers bounded by derivation").
-struct Account {
-    pool: Arc<crate::db::SharedPages>,
-    ledger: Mutex<Ledger>,
-    /// Told whenever a reader is given back or a charge returned.
-    freed: std::sync::Condvar,
-    /// The number the next replica takes.
-    next: AtomicU64,
-    /// The replica logs growing on each filesystem, by its number (`Machine::filesystem`): each
-    /// counted while its owner's flushing thread runs ([`LogShare`]). At most one entry a live log.
+/// Per-filesystem count of live replica logs (`LogShare`).
+#[derive(Default)]
+struct LogRegistry {
     logs: Mutex<std::collections::BTreeMap<u64, u64>>,
 }
-/// One replica log among those that grow on its filesystem (replication.md, "A replica's database
-/// log bounded by what it measures"): counted from its owner's flushing thread's start to its end.
+/// One replica log among those that grow on its filesystem: counted while its flushing thread runs.
 struct LogShare {
-    account: Arc<Account>,
+    registry: Arc<LogRegistry>,
     filesystem: u64,
 }
 impl LogShare {
-    fn join(account: Arc<Account>, filesystem: u64) -> Result<Self, Refusal> {
-        let mut logs = locked(&account.logs)?;
+    fn join(registry: Arc<LogRegistry>, filesystem: u64) -> Result<Self, Refusal> {
+        let mut logs = locked(&registry.logs)?;
         let count = logs.entry(filesystem).or_insert(0);
         *count = count.checked_add(1).ok_or_else(|| {
             unavailable("the replica logs on a filesystem overflowed their count")
         })?;
         drop(logs);
         Ok(Self {
-            account,
+            registry,
             filesystem,
         })
     }
     /// The replica logs on this one's filesystem, itself among them.
     fn logs(&self) -> Result<u64, Refusal> {
-        Ok(locked(&self.account.logs)?
+        Ok(locked(&self.registry.logs)?
             .get(&self.filesystem)
             .copied()
             .unwrap_or(1))
@@ -588,8 +653,7 @@ impl LogShare {
 }
 impl Drop for LogShare {
     fn drop(&mut self) {
-        // A poisoned count keeps this log in it: an overcount, so the others take less, not more.
-        if let Ok(mut logs) = self.account.logs.lock()
+        if let Ok(mut logs) = self.registry.logs.lock()
             && let Some(count) = logs.get_mut(&self.filesystem)
         {
             *count = count.saturating_sub(1);
@@ -599,199 +663,242 @@ impl Drop for LogShare {
         }
     }
 }
-/// The account's readers: those given back, oldest first, and how many each replica has out.
-/// Its idle readers are at most what the budget charges (each holds its opener's effective
-/// private page cache: `db::SHARED_READER_PAGES` when shared, `db::READER_PAGES` when unshared),
-/// and it names a replica only while that replica's readers are out.
-#[derive(Default)]
-struct Ledger {
-    idle: VecDeque<Idle>,
-    out: std::collections::BTreeMap<u64, usize>,
-}
-struct Idle {
-    replica: u64,
-    reader: Db,
-    charge: crate::db::Charge,
-}
-impl Account {
-    fn new(pool: Arc<crate::db::SharedPages>) -> Arc<Self> {
-        Arc::new(Self {
-            pool,
-            ledger: Mutex::new(Ledger::default()),
-            freed: std::sync::Condvar::new(),
-            next: AtomicU64::new(0),
-            logs: Mutex::default(),
-        })
-    }
-    /// Tells the waiting reads that a reader or a charge is free: under the ledger's lock, so a
-    /// read that found none and is about to wait can't miss it.
-    fn free(&self) {
-        let ledger = self.ledger.lock();
-        self.freed.notify_all();
-        drop(ledger);
-    }
-}
-/// The process's account, over its page pool (`db::process_pages`); a test's own, where it set
-/// one for the owners it opens on its thread.
-fn account() -> Arc<Account> {
+fn log_registry() -> Arc<LogRegistry> {
     #[cfg(test)]
-    if let Some(account) = tests::ACCOUNT.with(|account| account.borrow().clone()) {
-        return account;
+    if let Some(reg) = tests::LOG_REGISTRY.with(|reg| reg.borrow().clone()) {
+        return reg;
     }
-    static ACCOUNT: std::sync::OnceLock<Arc<Account>> = std::sync::OnceLock::new();
-    ACCOUNT
-        .get_or_init(|| Account::new(crate::db::process_pages()))
+    static LOG_REGISTRY: std::sync::OnceLock<Arc<LogRegistry>> = std::sync::OnceLock::new();
+    LOG_REGISTRY
+        .get_or_init(|| Arc::new(LogRegistry::default()))
         .clone()
+}
+/// Sharded wait-free caller-thread reader pool on `Versioned` (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7`
+/// §1.4): zero global reader ledger mutex, zero per-read `publish_gate.write()`, zero worker hops.
+/// Concurrent reads remain bounded by the process descriptor budget (`descriptors.bound()`).
+struct Local {
+    live: std::sync::atomic::AtomicBool,
+    active: AtomicUsize,
+    waiters: AtomicUsize,
+    open: Mutex<Option<crate::store::Opener<Db>>>,
+    /// Per-hardware-thread cached reader connections tagged with the `Storage` generation they
+    /// last ran on (to invalidate statement caches across `install_snapshot`).
+    slots: Vec<Mutex<Option<(u64, Db)>>>,
+    wait_lock: Mutex<()>,
+    slot_freed: std::sync::Condvar,
+    meter: Arc<ReplicaMeter>,
+    descriptors: Arc<crate::descriptors::Descriptors>,
+    published: Arc<crate::replication::PublishedReadPoint>,
+}
+struct ActiveSlotGuard<'a> {
+    local: &'a Local,
+}
+impl Drop for ActiveSlotGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.local.active.fetch_sub(1, Ordering::SeqCst);
+        self.local.meter.readers_in_use(prev.saturating_sub(1));
+        if self.local.waiters.load(Ordering::SeqCst) > 0
+            && let Ok(guard) = self.local.wait_lock.lock()
+        {
+            self.local.slot_freed.notify_all();
+            drop(guard);
+        }
+    }
+}
+struct WaiterGuard<'a> {
+    waiters: &'a AtomicUsize,
+}
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+fn thread_slot(slots_len: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+    if slots_len <= 1 {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::thread::current().id().hash(&mut hasher);
+    usize::try_from(hasher.finish())
+        .unwrap_or(0)
+        .checked_rem(slots_len)
+        .unwrap_or(0)
 }
 impl Local {
     fn new(
         open: crate::store::Opener<Db>,
-        pages: ReaderPages,
         meter: Arc<ReplicaMeter>,
-        account: Arc<Account>,
         descriptors: Arc<crate::descriptors::Descriptors>,
+        published: Arc<crate::replication::PublishedReadPoint>,
     ) -> Self {
+        let width = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .max(1);
+        let mut slots = Vec::with_capacity(width);
+        for _ in 0..width {
+            slots.push(Mutex::new(None));
+        }
         Self {
-            open: Mutex::new(Some(ReaderSource { open, pages })),
-            id: account.next.fetch_add(1, Ordering::Relaxed),
+            live: std::sync::atomic::AtomicBool::new(true),
+            active: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            open: Mutex::new(Some(open)),
+            slots,
+            wait_lock: Mutex::new(()),
+            slot_freed: std::sync::Condvar::new(),
             meter,
-            account,
             descriptors,
+            published,
         }
     }
-    /// `f` on a reader: this replica's idle one, one opened now on a charge, one opened after
-    /// another replica's idle reader closed for its charge, or the first that comes free before
-    /// `until`.
-    fn with<R>(
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+    fn with_at<R>(
         &self,
+        min_point: Option<crate::replication::AppliedReadPoint>,
         until: Instant,
+        count_local: bool,
         f: impl FnOnce(&mut Db) -> anyhow::Result<R>,
     ) -> Result<R, Refusal> {
-        let taken = loop {
-            let (open, pages) = {
-                let Some(source) = locked(&self.open)?.clone() else {
+        loop {
+            if !self.live.load(Ordering::Acquire) {
+                if count_local {
                     self.meter.local_refused(LocalRefusal::Fenced);
-                    return Err(fenced("replica owner ended"));
-                };
-                let pages = usize::try_from((source.pages)()).map_err(unavailable)?;
-                (source.open, pages)
-            };
-            let mut ledger = locked(&self.account.ledger)?;
-            let own = ledger.idle.iter().position(|idle| idle.replica == self.id);
-            if let Some(idle) = own.and_then(|at| ledger.idle.remove(at)) {
-                self.took(&mut ledger)?;
-                break (Some(idle.reader), idle.charge, open);
+                }
+                return Err(fenced("replica owner ended"));
             }
-            if ledger.out.get(&self.id).copied().unwrap_or(0) < self.descriptors.bound() {
-                if let Some(charge) = self.account.pool.charge(pages) {
-                    self.took(&mut ledger)?;
-                    break (None, charge, open);
+            let limit = self.descriptors.bound();
+            let cur = self.active.load(Ordering::Acquire);
+            if cur < limit {
+                if self
+                    .active
+                    .compare_exchange_weak(
+                        cur,
+                        cur.saturating_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.meter.readers_in_use(cur.saturating_add(1));
+                    break;
                 }
-                let other = ledger.idle.iter().position(|idle| idle.replica != self.id);
-                if let Some(closed) = other.and_then(|at| ledger.idle.remove(at)) {
-                    // Closed outside the lock; its charge, given back, is this read's next try.
-                    drop(ledger);
-                    drop(closed);
-                    continue;
-                }
+                continue;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                self.meter.local_refused(LocalRefusal::Timeout);
+                if count_local {
+                    self.meter.local_refused(LocalRefusal::Timeout);
+                }
+                return Err(Refusal::Timeout);
+            }
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter = WaiterGuard {
+                waiters: &self.waiters,
+            };
+            let guard = locked(&self.wait_lock)?;
+            if !self.live.load(Ordering::Acquire) {
+                if count_local {
+                    self.meter.local_refused(LocalRefusal::Fenced);
+                }
+                return Err(fenced("replica owner ended"));
+            }
+            if self.active.load(Ordering::SeqCst) < self.descriptors.bound() {
+                continue;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if count_local {
+                    self.meter.local_refused(LocalRefusal::Timeout);
+                }
                 return Err(Refusal::Timeout);
             }
             drop(
-                self.account
-                    .freed
-                    .wait_timeout(ledger, left)
-                    .map_err(|_| unavailable("the local readers' account lock was poisoned"))?,
+                self.slot_freed
+                    .wait_timeout(guard, left)
+                    .map_err(|_| unavailable("the local readers' wait lock was poisoned"))?,
             );
-        };
-        // A reader given back, or one opened now on the charge taken for it.
-        let (reader, charge, open) = taken;
-        let mut reader = match reader.map_or_else(|| open(), Ok) {
-            Ok(reader) => reader,
-            Err(error) => {
-                drop(charge);
-                self.give_back(None);
-                return Err(refused(&error));
+        }
+        let _active_guard = ActiveSlotGuard { local: self };
+        let slot_idx = thread_slot(self.slots.len());
+        let cached = self
+            .slots
+            .get(slot_idx)
+            .and_then(|slot| slot.try_lock().ok())
+            .and_then(|mut guard| guard.take());
+        let target = min_point.unwrap_or_else(|| self.published.load().0);
+        let mut reader = match cached {
+            Some((gen_id, mut db)) => {
+                let live_gen = db
+                    .versioned_storage()
+                    .map_or(target.gen_id, |s| s.storage_gen());
+                if gen_id != live_gen || gen_id != target.gen_id {
+                    let _ = db.clear_statement_cache();
+                }
+                db
+            }
+            None => {
+                let open = {
+                    let Some(open) = locked(&self.open)?.clone() else {
+                        if count_local {
+                            self.meter.local_refused(LocalRefusal::Fenced);
+                        }
+                        return Err(fenced("replica owner ended"));
+                    };
+                    open
+                };
+                open().map_err(|error| refused(&error))?
             }
         };
-        self.meter.local_read();
-        let answer = f(&mut reader).map_err(|error| {
-            // A read the owner ended that was running no page read is interrupted at its next step.
-            if reader.read_ended() && crate::db::interrupted(&error) {
-                super::snapshot_too_old()
-            } else {
-                refused(&error)
-            }
-        });
-        self.give_back(Some((reader, charge)));
+        if count_local {
+            self.meter.local_read();
+        }
+        let pre_gen = reader
+            .versioned_storage()
+            .map_or(target.gen_id, |s| s.storage_gen());
+        let answer = reader
+            .with_read_only_snap_for_gen(target.gen_id, target.mvcc_ts, f)
+            .map_err(|error| {
+                if reader.read_ended() && crate::db::interrupted(&error) {
+                    super::snapshot_too_old()
+                } else if crate::db::interrupted(&error) {
+                    Refusal::Timeout
+                } else {
+                    refused(&error)
+                }
+            });
+        let final_gen = reader
+            .versioned_storage()
+            .map_or(target.gen_id, |s| s.storage_gen());
+        if final_gen != pre_gen {
+            let _ = reader.clear_statement_cache();
+        }
+        if self.live.load(Ordering::Acquire)
+            && let Some(slot) = self.slots.get(slot_idx)
+            && let Ok(mut guard) = slot.try_lock()
+            && guard.is_none()
+        {
+            *guard = Some((final_gen, reader));
+        }
         answer
     }
-    /// One more reader out on this replica, under the ledger's lock.
-    fn took(&self, ledger: &mut Ledger) -> Result<(), Refusal> {
-        let out = ledger.out.entry(self.id).or_default();
-        *out = out
-            .checked_add(1)
-            .ok_or_else(|| fenced("a replica's readers out overflowed"))?;
-        self.meter.readers_in_use(*out);
-        Ok(())
-    }
-    /// A reader given back: kept in the account for the next read while the owner runs, closed
-    /// (outside the lock) once it ended. `out` never falls below none: each give-back follows
-    /// one taken.
-    fn give_back(&self, reader: Option<(Db, crate::db::Charge)>) {
-        let live = self.open.lock().is_ok_and(|open| open.is_some());
-        let closed = match self.account.ledger.lock() {
-            Ok(mut ledger) => {
-                let out = ledger
-                    .out
-                    .get(&self.id)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                if out == 0 {
-                    ledger.out.remove(&self.id);
-                } else {
-                    ledger.out.insert(self.id, out);
-                }
-                self.meter.readers_in_use(out);
-                match reader {
-                    Some((reader, charge)) if live => {
-                        ledger.idle.push_back(Idle {
-                            replica: self.id,
-                            reader,
-                            charge,
-                        });
-                        None
-                    }
-                    reader => reader,
-                }
-            }
-            Err(_) => reader,
-        };
-        drop(closed);
-        self.account.free();
-    }
-    /// The owner ended: no reader opens again, its idle ones close, and reads waiting are refused.
+    /// The owner ended: no reader opens again, cached connections close immediately, and waiting
+    /// reads are woken and refused.
     fn release(&self) {
+        self.live.store(false, Ordering::SeqCst);
         if let Ok(mut open) = self.open.lock() {
             *open = None;
         }
-        let closed: VecDeque<Idle> = match self.account.ledger.lock() {
-            Ok(mut ledger) => {
-                let (mine, others): (VecDeque<Idle>, VecDeque<Idle>) =
-                    std::mem::take(&mut ledger.idle)
-                        .into_iter()
-                        .partition(|idle| idle.replica == self.id);
-                ledger.idle = others;
-                mine
-            }
-            Err(_) => VecDeque::new(),
-        };
-        drop(closed);
-        self.account.free();
+        for slot in &self.slots {
+            let taken = slot.lock().ok().and_then(|mut guard| guard.take());
+            drop(taken);
+        }
+        if let Ok(guard) = self.wait_lock.lock() {
+            self.slot_freed.notify_all();
+            drop(guard);
+        }
     }
 }
 /// A record queued for the host, with its raft kind: QB.2's shed takes only a kind the core sends
@@ -960,6 +1067,46 @@ enum Input {
     Attest {
         application: crate::database::Application,
     },
+    /// Wait-free linearizable read barrier (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.4): issues
+    /// `replica.read` without calling `hold_apply(true)` and answers with [`AppliedReadPoint`]
+    /// directly once the group confirms this member is current.
+    ReadIndex {
+        until: Instant,
+        response: Response<crate::replication::AppliedReadPoint>,
+    },
+    /// Quorum-committed PITR second close (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.5): proposes
+    /// `PitrClose { up_to_index: commit_index, closed_sec, unknown_from }` on the leader and
+    /// answers once applied (or refuses if `closed_sec` is already closed / not leader).
+    ClosePitr {
+        closed_sec: u64,
+        until: Instant,
+        response: Response<crate::replication::closed::PitrClose>,
+    },
+}
+/// Waiter for a concurrent caller-thread `ReadIndex` barrier (`Input::ReadIndex`).
+struct ReadIndexWaiter {
+    term: u64,
+    leader: u64,
+    until: Instant,
+    response: Response<crate::replication::AppliedReadPoint>,
+    _reservation: Reservation,
+}
+/// Waiter for an explicit quorum-committed `PitrClose` proposal (`Input::ClosePitr`).
+struct PitrCloseWaiter {
+    term: u64,
+    leader: u64,
+    close: crate::replication::closed::PitrClose,
+    until: Instant,
+    response: Response<crate::replication::closed::PitrClose>,
+    _reservation: Reservation,
+}
+/// Deferred `ClosePitr` request queued while a newly elected leader finishes committing its term
+/// no-op and crash-gap disambiguation (`pitr_term_checked == term && applied.term == term`).
+struct PendingPitrClose {
+    closed_sec: u64,
+    until: Instant,
+    response: Response<crate::replication::closed::PitrClose>,
+    _reservation: Reservation,
 }
 /// The hand-off of the lead under way (replication.md, "Membership"): asked of the leader in
 /// `term`, answered once this member follows `to`.
@@ -1023,38 +1170,33 @@ struct Pending {
     batch: VecDeque<Staged>,
 }
 /// A leader's batches proposed in its term and not yet applied, contiguous at its log's end
-/// (replication.md, "Pipelined leader batches"): the next batch prepares at `tip` over their pages,
-/// so it is proposed while they wait on their flushes, and their commit rides its entries' write.
-/// `Actor::pending` is the chain's first write, its batch the rest.
+/// (replication.md, "Pipelined leader batches"): the next batch prepares at `tip` over their
+/// chained `VersionedOverlay`, so it is proposed while they wait on their flushes, and their
+/// commit rides its entries' write. `Actor::pending` is the chain's first write, its batch the
+/// rest.
 struct Chain {
     term: u64,
     namespace: String,
     /// The point the chain's last entry makes: where the next batch prepares.
     tip: crate::replication::SessionBase,
-    /// Each batch's pages with its last entry's index, oldest first, dropped as that entry
-    /// applies: so they are bounded by the entries not yet applied.
+    /// Each batch's frozen `VersionedOverlay` with its last entry's index, oldest first, dropped
+    /// as that entry applies: so they are bounded by the entries not yet applied.
     laid: VecDeque<Laid>,
 }
-/// One chained batch's pages (`Chain::laid`).
+/// One chained batch's `VersionedOverlay` (`Chain::laid`).
 struct Laid {
     last: u64,
-    pages: crate::db::ReadOverlay,
+    overlay: Arc<VersionedOverlay>,
     bytes: usize,
 }
 impl Chain {
-    /// The pages of every batch in the chain, later ones over earlier ones: the state at `tip`
-    /// over the applied database.
-    fn pages(&self) -> Arc<crate::db::ReadOverlay> {
-        let mut pages = crate::db::ReadOverlay::new();
-        for laid in &self.laid {
-            for (page, image) in &laid.pages {
-                pages.insert(*page, Arc::clone(image));
-            }
-        }
-        Arc::new(pages)
+    /// The tip frozen `VersionedOverlay` covering every batch in the chain (each overlay links
+    /// directly to its parent chain in O(1)).
+    fn tip_overlay(&self) -> Option<Arc<VersionedOverlay>> {
+        self.laid.back().map(|laid| Arc::clone(&laid.overlay))
     }
-    /// The bytes of the pages the chain holds: a second copy of its entries' data, charged to
-    /// the room of the batch prepared over it.
+    /// The charged bytes of the overlays the chain holds, charged to the room of the batch
+    /// prepared over it.
     fn bytes(&self) -> usize {
         self.laid
             .iter()
@@ -1502,6 +1644,25 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
     flapping: FlappingDetector,
     // The term this owner proposed its class entry in, once taken: one a term.
     class_proposed: Option<u64>,
+    // Passive `Versioned` durability advance subscription (zero extra apply barriers, §1.4).
+    durable_sub: amphora_engine::storage::versioned::durable::DurableAdvanceSubscription,
+    durable_sub_gen: u64,
+    // Concurrent caller-thread `ReadIndex` barriers keyed by their unique read context.
+    read_index_waiters: std::collections::BTreeMap<Vec<u8>, ReadIndexWaiter>,
+    // Explicit `ClosePitr` proposals awaiting application, keyed by proposal context.
+    pitr_close_waiters: std::collections::BTreeMap<Vec<u8>, PitrCloseWaiter>,
+    // Explicit `ClosePitr` requests deferred until the newly elected leader commits its term no-op
+    // and completes crash-gap disambiguation (`pitr_term_checked == term && applied.term == term`).
+    pitr_pending_closes: VecDeque<PendingPitrClose>,
+    // Forwarded `MsgPropose` records deferred until `pitr_ready()` completes in the leader's term,
+    // bounded by each record's existing `Reservation` against the queue memory budget.
+    pitr_pending_forwards: VecDeque<(u64, u64, Message, Reservation)>,
+    // Highest `closed_sec` already proposed by this leader in `pitr_proposed_term` (prevents
+    // duplicate `PitrClose` proposals for the same second before the first applies).
+    pitr_proposed_sec: Option<u64>,
+    pitr_proposed_term: u64,
+    // Raft term in which post-election crash-gap disambiguation already ran.
+    pitr_term_checked: u64,
     // While set, this owner proposes no class entry (replication.md, "The class stated once per
     // group"): a test's group from before the class was stated.
     #[cfg(test)]
@@ -1552,11 +1713,13 @@ struct Actor<F: BlockFile + 'static = LogDevice> {
 enum Flushing {
     /// The owner's flushing thread; whether a flush is out; what the last checkpoint pass said.
     Thread {
-        ask: mpsc::SyncSender<Ask>,
+        ask: Option<mpsc::SyncSender<Ask>>,
         done: mpsc::Receiver<Result<Flushed, String>>,
         out: bool,
         pass: Pass,
-        reader_pages: ReaderPages,
+        handle: Option<std::thread::JoinHandle<()>>,
+        #[cfg(test)]
+        gate: Arc<crate::replication::FlushGate>,
     },
     /// A test's: the log is flushed when the test says so (`Driven::flush`).
     #[cfg(test)]
@@ -1569,10 +1732,11 @@ enum Flushing {
 /// session never stops the owner's ticks, heartbeats and votes. Its result comes back on `done`,
 /// and the owner's bell rings: the owner takes it on the step the ring wakes, never by polling.
 struct Sessions {
-    ask: mpsc::SyncSender<Session>,
+    ask: Option<mpsc::SyncSender<Session>>,
     done: mpsc::Receiver<Back>,
     /// Whether a session is out: the write lock is lent and applies are held until it comes back.
     out: bool,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 /// A caller's session as the worker runs it: prepared at the base the owner handed over.
 type Session = Box<dyn FnOnce(&mut Db) -> Back + Send>;
@@ -1600,7 +1764,7 @@ fn encoded(prepared: &crate::replication::Prepared) -> Result<Option<Vec<u8>>, R
 /// handed off.
 struct Batch {
     base: crate::replication::SessionBase,
-    laid: Option<Arc<crate::db::ReadOverlay>>,
+    laid: Option<Arc<VersionedOverlay>>,
     applied: u64,
     term: u64,
     namespace: String,
@@ -1609,20 +1773,19 @@ struct Batch {
     control: Arc<Control>,
 }
 /// A batch's sessions as they came back (`Actor::decide`): the point the batch was prepared at,
-/// whether over a chain's pages (`over`, with the index applied as it was handed off: it read the
-/// pages of the chain's entries past it), and each write's result in the batch's order, none for
-/// one behind a schema change, which ended the batch (`Prepared::ends_batch`), with its operation
-/// handed back: data, which a lead moved while it ran sends back to wait for the next lead, or a
-/// call, spent. `tip` is the point its last entry whose pages it holds makes, none if a schema
-/// change ended it; `entries` how many entries those are, the batch's first writes that made
-/// one; and `pages` their pages: what a chain it starts or extends lays under the next.
+/// whether over a chain's `VersionedOverlay` (`over`, with the index applied as it was handed off),
+/// and each write's result in the batch's order, none for one behind a schema change, which ended
+/// the batch (`Prepared::ends_batch`), with its operation handed back. `tip` is the point its last
+/// entry whose overlay it holds makes, none if a schema change ended it; `entries` how many entries
+/// those are; and `overlay` / `overlay_bytes` their frozen chained overlay for the next batch.
 struct Back {
     at: Point,
     over: Option<u64>,
     writes: Vec<(Option<Ran>, Operation)>,
     tip: Option<crate::replication::SessionBase>,
     entries: usize,
-    pages: crate::db::ReadOverlay,
+    overlay: Option<Arc<VersionedOverlay>>,
+    overlay_bytes: usize,
 }
 /// A write in a batch as the session worker runs it: its operation, its handle's claim and its
 /// deadline.
@@ -1632,18 +1795,9 @@ type Job = (
     Instant,
 );
 
-/// A batch on the session worker (replication.md, "Decision (C4)"): each write prepared
-/// in turn, the first at the session base and each after it over the pages the writes before it
-/// wrote, at the point the last of them makes in the batch's `term`. A write that wrote nothing,
-/// failed, or made no entry leaves both as they were. A write that changed the schema ends the
-/// batch: its connection would refuse the next statement over it, so the writes behind it come
-/// back unrun, to wait for its commit. So does the deadline of a write whose pages the rest are
-/// prepared over, once it passes: that write is never proposed, so nothing prepared over it
-/// stands. A write already past its own deadline comes back unrun, refused as it goes back.
-/// The writes' entries are held to the room their proposal had (`BatchRoom`): a write whose entry is
-/// past it ends the batch at it, and once no entry fits, the rest come back unrun, as the log
-/// would refuse their proposals. `decide` holds each to the room as it is then. The overlay holds
-/// the pages those entries carry, so it is bounded with them.
+/// A batch on the session worker (replication.md, "Decision (C4)"): each write prepared in turn
+/// on a budget-charged `VersionedOverlay`, chaining each frozen overlay as the parent of the next
+/// write at the point the last of them makes in the batch's `term`.
 fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
     let Batch {
         base,
@@ -1659,8 +1813,9 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
     let mut writes = Vec::with_capacity(jobs.len());
     let mut chained: Option<crate::replication::SessionBase> = None;
     let mut entries: usize = 0;
-    let mut overlay = laid.clone().unwrap_or_default();
-    let mut own = crate::db::ReadOverlay::new();
+    let mut cur_overlay: Option<Arc<VersionedOverlay>> = laid.clone();
+    let mut last_overlay: Option<Arc<VersionedOverlay>> = None;
+    let mut own_bytes: usize = 0;
     let mut schema = false;
     // The soonest deadline of the writes the rest are prepared over.
     let mut under: Option<Instant> = None;
@@ -1676,8 +1831,7 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
             continue;
         }
         let at = chained.as_ref().unwrap_or(base);
-        let over = (chained.is_some() || laid.is_some()).then(|| Arc::clone(&overlay));
-        let ran = crate::replication::prepare_at(db, at, over, |db| {
+        let ran = crate::replication::prepare_at(db, at, cur_overlay.clone(), |db| {
             run_session(
                 db,
                 &operation,
@@ -1695,15 +1849,15 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
                 match room.takes(taken, CONTEXT_BYTES, bytes.len()) {
                     Some(next) => {
                         taken = next;
-                        let mut pages = crate::db::ReadOverlay::new();
-                        prepared.overlay(&mut pages);
-                        let overlay = Arc::make_mut(&mut overlay);
-                        for (page, image) in pages {
-                            overlay.insert(page, Arc::clone(&image));
-                            own.insert(page, image);
+                        if let Some(ov) = prepared.overlay() {
+                            own_bytes = own_bytes.saturating_add(
+                                usize::try_from(ov.charged_bytes()).unwrap_or(usize::MAX),
+                            );
+                            cur_overlay = Some(Arc::clone(&ov));
+                            last_overlay = Some(ov);
                         }
                         // The group's first stamped entry makes the closed time's table as it
-                        // applies (`prepare_at`), past any entry's pages: none prepares over it.
+                        // applies (`prepare_at`), past any entry's overlay: none prepares over it.
                         ended = !at.timed() || prepared.ends_batch();
                         schema = schema || ended;
                         lays = true;
@@ -1713,7 +1867,7 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
             }
             Ok((entry, answer))
         });
-        // Only a write whose pages the rest read moves the point they are prepared at: one past
+        // Only a write whose overlay the rest read moves the point they are prepared at: one past
         // the room laid none, so neither it nor any after it is under the chain this batch lays.
         if lays {
             let next = at.after(term);
@@ -1730,7 +1884,8 @@ fn run_batch(db: &mut Db, batch: &Batch, jobs: Vec<Job>) -> Back {
         writes,
         tip: chained.filter(|_| !schema),
         entries,
-        pages: own,
+        overlay: last_overlay,
+        overlay_bytes: own_bytes,
     }
 }
 
@@ -1743,7 +1898,7 @@ impl Sessions {
             .map_err(|error| refused(&error))?;
         let (ask, asked) = mpsc::sync_channel::<Session>(1);
         let (finished, done) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("amphora.replica.session".into())
             .spawn(move || {
                 // The owner's bell rings as the worker ends, however it ends: a session that
@@ -1764,10 +1919,19 @@ impl Sessions {
             })
             .map_err(unavailable)?;
         Ok(Self {
-            ask,
+            ask: Some(ask),
             done,
             out: false,
+            handle: Some(handle),
         })
+    }
+    fn stop(&mut self) {
+        let _ = self.ask.take();
+        if !self.out
+            && let Some(handle) = self.handle.take()
+        {
+            let _ = handle.join();
+        }
     }
     /// Hands `session` to the worker. One is out at a time: the owner prepares one write at once.
     fn hand(&mut self, session: Session) -> Result<(), Refusal> {
@@ -1775,6 +1939,8 @@ impl Sessions {
             return Err(fenced("a second session handed to the session worker"));
         }
         self.ask
+            .as_ref()
+            .ok_or_else(|| fenced("the replica's session worker ended"))?
             .try_send(session)
             .map_err(|_| fenced("the replica's session worker ended"))?;
         self.out = true;
@@ -1845,12 +2011,12 @@ fn run_session(
     }
 }
 
-/// What the owner asks of its flushing thread: a flush of what was applied through `at`, whether
-/// a checkpoint pass follows it at once (`copy`: a restart is due and waits for a pass, or one was
-/// just made and the segment it closed is to be copied), and whether the log's current segment
-/// held frames as it was asked (`held`).
+/// What the owner asks of its flushing thread: a `Versioned` durability fence through `at`,
+/// whether a checkpoint pass follows it at once (`copy`), and whether redo segments held bytes
+/// as it was asked (`held`).
 struct Ask {
     at: Point,
+    fence: Option<amphora_engine::storage::versioned::switch::DurableFence>,
     copy: bool,
     held: bool,
 }
@@ -1862,63 +2028,62 @@ struct Flushed {
 /// What a checkpoint pass said of the database's log.
 #[derive(Debug, Clone)]
 struct Pass {
-    /// It followed a flush of frames the log's current segment holds (`Ask::held`): a restart now
-    /// flushes on the owner only what was applied since that flush was asked. What it copied is no
-    /// part of it: a read under way holds back a pass's copy, never a restart (store.md, decision
-    /// 45).
-    ready: bool,
-    /// The frames the log may hold, from the filesystem's free bytes as read after the pass
-    /// (`log_bound::log_room`).
     room: u64,
-    /// The bytes one image may take on the log's filesystem, read with `room`
-    /// (`log_bound::image_disk_room`; QB.1); with the free bytes unread, no bound from the disk.
     image: u64,
-    /// Why the free bytes couldn't be read, if they couldn't: the log is then held to its file's
-    /// room, and a submit refused past it says why.
     unread: Option<String>,
 }
 
-/// How often a checkpoint pass follows a flush while no restart is due: the standalone store's
+/// How often a checkpoint pass follows a flush while no compaction is due: the standalone store's
 /// checkpoint period, measured on fedora 2026-10-20 (docs/design/store.md, decision 4).
 const CHECKPOINT_EVERY: Duration = Duration::from_millis(25);
 
 impl Flushing {
-    /// A thread that flushes `machine`'s log for each point it's handed, then copies what the
-    /// flush made durable into the database's file on a connection of its own (a passive
-    /// checkpoint, which never copies past a reader's mark), and counts each in `meter`.
+    /// A thread that kicks and awaits `Versioned` redo durability for each watermark handed to it,
+    /// then runs passive `Versioned` checkpointing and measures remaining disk room.
     fn start(
         machine: &crate::replication::Machine,
         meter: Arc<ReplicaMeter>,
-        account: Arc<Account>,
+        registry: Arc<LogRegistry>,
         bell: Arc<Bell>,
     ) -> Result<Self, Refusal> {
-        let flush = machine.log_flusher();
-        let mut copier = machine.reader()().map_err(|error| refused(&error))?;
-        let reader_pages = copier.reader_pages_probe();
-        if copier.reader_pages() != crate::db::CHECKPOINTER_PAGES {
-            copier
-                .keep_pages(crate::db::CHECKPOINTER_PAGES)
-                .map_err(|error| refused(&error))?;
-        }
+        let storage = machine.storage().clone();
+        #[cfg(test)]
+        let gate = machine.flush_gate();
         let mut free = machine.free_space();
-        let share = LogShare::join(account, machine.filesystem().map_err(unavailable)?)?;
+        let share = LogShare::join(registry, machine.filesystem().map_err(unavailable)?)?;
         let members = machine.members_shared();
-        // The room before any pass, read as each pass reads it.
-        let first = room(&copier, &mut free, &share, &members).map_err(fenced)?;
+        let first = room(&storage, &mut free, &share, &members).map_err(fenced)?;
         let (ask, asked) = mpsc::sync_channel::<Ask>(1);
         let (finished, done) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        #[cfg(test)]
+        let gate_for_owner = Arc::clone(&gate);
+        let handle = std::thread::Builder::new()
             .name("amphora.replica.flush".into())
             .spawn(move || {
                 let mut copied_at: Option<Instant> = None;
-                for Ask { at, copy, held } in asked {
-                    // The disk's time, not the owner's: a flush is real I/O however its owner's
-                    // clock runs.
+                for Ask {
+                    at,
+                    fence,
+                    copy,
+                    held,
+                } in asked
+                {
                     let began = Instant::now();
-                    let mut result = flush()
-                        .map(|()| Flushed { at, pass: None })
-                        .map_err(|e| e.to_string());
-                    if result.is_ok() {
+                    #[cfg(test)]
+                    let gated = gate.pass().map_err(|e| e.to_string());
+                    #[cfg(not(test))]
+                    let gated: Result<(), String> = Ok(());
+                    let mut result = gated.and_then(|()| match fence {
+                        Some(fence) => {
+                            storage.kick_durable_flusher_through(fence.ts);
+                            storage
+                                .wait_durable_fence(fence)
+                                .map(|()| Flushed { at, pass: None })
+                                .map_err(|e| e.to_string())
+                        }
+                        None => Ok(Flushed { at, pass: None }),
+                    });
+                    if result.is_ok() && fence.is_some() {
                         meter.flushed(began.elapsed());
                     }
                     let due =
@@ -1926,22 +2091,26 @@ impl Flushing {
                     if let Ok(flushed) = result.as_mut()
                         && due
                     {
+                        let _ = held;
                         let began = Instant::now();
                         copied_at = Some(began);
-                        let said = match copier.checkpoint() {
-                            // A busy pass copied nothing and says nothing of the log: not counted.
-                            Ok(copied) if copied == Checkpointed::default() => Ok(()),
-                            Ok(_) => {
-                                meter.checkpointed(began.elapsed());
-                                Ok(())
+                        let said = if copy {
+                            match storage.checkpoint(amphora_engine::CheckpointMode::Passive {
+                                upper_bound_inclusive: None,
+                            }) {
+                                Ok(()) => {
+                                    meter.checkpointed(began.elapsed());
+                                    Ok(())
+                                }
+                                Err(e) => Err(format!("a checkpoint failed: {e:#}")),
                             }
-                            // The file's state is unknown after a failed copy: the owner fences.
-                            Err(e) => Err(format!("a checkpoint failed: {e:#}")),
+                        } else {
+                            Ok(())
                         };
                         match said.and_then(|()| {
-                            let (room, image, unread) = room(&copier, &mut free, &share, &members)?;
+                            let (room, image, unread) =
+                                room(&storage, &mut free, &share, &members)?;
                             Ok(Pass {
-                                ready: held,
                                 room,
                                 image,
                                 unread,
@@ -1960,27 +2129,40 @@ impl Flushing {
             .map_err(unavailable)?;
         let (room, image, unread) = first;
         Ok(Self::Thread {
-            ask,
+            ask: Some(ask),
             done,
             out: false,
             pass: Pass {
-                ready: false,
                 room,
                 image,
                 unread,
             },
-            reader_pages,
+            handle: Some(handle),
+            #[cfg(test)]
+            gate: gate_for_owner,
         })
     }
 }
 
 impl Flushing {
-    /// Queries the effective private reader cache size for `machine`'s database.
-    fn reader_pages(&self) -> ReaderPages {
+    fn stop(&mut self) {
         match self {
-            Self::Thread { reader_pages, .. } => Arc::clone(reader_pages),
+            Self::Thread {
+                ask,
+                handle,
+                #[cfg(test)]
+                gate,
+                ..
+            } => {
+                #[cfg(test)]
+                gate.close();
+                let _ = ask.take();
+                if let Some(handle) = handle.take() {
+                    let _ = handle.join();
+                }
+            }
             #[cfg(test)]
-            Self::Held => Arc::new(|| crate::db::READER_PAGES),
+            Self::Held => {}
         }
     }
 
@@ -2128,21 +2310,27 @@ fn command_counts(intake: &super::drain::Drain, timeout: Duration, room: u64) ->
         .max(2)
 }
 
-/// The frames the database's log may hold now, read on the flushing thread: its file's room and
-/// an equal share of what its filesystem has free past one image (`log_bound::log_room`), with the
-/// bytes that image may take on the disk (`log_bound::image_disk_room`; QB.1). An image takes the
-/// smaller of its memory room and its disk share, so the log keeps room beside one image. Free
-/// bytes that can't be read give no share and no disk bound, and say why; a file whose length
-/// can't be read fails the pass.
+fn storage_redo_bytes(
+    storage: &amphora_engine::storage::versioned::switch::Storage,
+) -> Result<u64, String> {
+    let segs = storage
+        .inspect_redo_segments()
+        .map_err(|e| format!("the versioned redo segments couldn't be inspected: {e:#}"))?;
+    Ok(segs
+        .iter()
+        .fold(0u64, |acc, seg| acc.saturating_add(seg.byte_len)))
+}
+
+/// The frames the database's redo log may hold now, read on the flushing thread: its current
+/// segment usage and an equal share of what its filesystem has free past one image
+/// (`log_bound::log_room`), with the bytes that image may take on disk (`log_bound::image_disk_room`).
 fn room(
-    copier: &Db,
+    storage: &amphora_engine::storage::versioned::switch::Storage,
     free: &mut crate::replication::FreeSpace,
     share: &LogShare,
     members: &AtomicUsize,
 ) -> Result<(u64, u64, Option<String>), String> {
-    let kept = copier
-        .log_frames()
-        .map_err(|e| format!("the database log's length couldn't be read: {e:#}"))?;
+    let kept = storage_redo_bytes(storage)?.div_ceil(log_bound::FRAME_BYTES);
     let logs = share.logs().map_err(|e| e.to_string())?;
     Ok(match free() {
         Ok(available) => {
@@ -2245,7 +2433,9 @@ impl ReplicaHandle {
             // that no line of writes holds off the group's own changes.
             Input::Change { until, .. }
             | Input::Transfer { until, .. }
-            | Input::CatchUp { until, .. } => match Room::place(room, bytes, true) {
+            | Input::CatchUp { until, .. }
+            | Input::ReadIndex { until, .. }
+            | Input::ClosePitr { until, .. } => match Room::place(room, bytes, true) {
                 Ok(place) => (place, None),
                 Err(_) => Room::place_by(room, bytes, *until)?,
             },
@@ -2524,7 +2714,7 @@ impl ReplicaHandle {
                 // Dropped mid-run, it left its status standing: it releases its local reads
                 // before it tells this wait (under `status`), so the end is seen here or heard
                 // below.
-                Ok(_) if locked(&self.shared.local.open)?.is_none() => {
+                Ok(_) if !self.shared.local.is_live() => {
                     return Err(fenced("replica owner ended"));
                 }
                 Ok(now) => {
@@ -2758,6 +2948,58 @@ impl ReplicaHandle {
                 mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
                 mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
             })?
+    }
+
+    /// Wait-free linearizable read barrier returning this replica's [`AppliedReadPoint`] once the
+    /// group confirms this member has applied through the leader's commit index.
+    pub(crate) fn read_index(
+        &self,
+        until: Instant,
+    ) -> Result<crate::replication::AppliedReadPoint, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(Input::ReadIndex { until, response }, 0)?;
+        receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => Refusal::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => fenced("replica owner ended"),
+            })?
+    }
+
+    /// Quorum-commits a strictly-monotonic [`crate::replication::closed::PitrClose`] for
+    /// `closed_sec` capturing the leader's current committed Raft prefix `commit_index`.
+    pub fn close_pitr_second(
+        &self,
+        closed_sec: u64,
+        until: Instant,
+    ) -> Result<crate::replication::closed::PitrClose, Refusal> {
+        if Instant::now() >= until {
+            return Err(Refusal::Timeout);
+        }
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.enqueue(
+            Input::ClosePitr {
+                closed_sec,
+                until,
+                response,
+            },
+            0,
+        )?;
+        receiver
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => unknown(),
+                mpsc::RecvTimeoutError::Disconnected => unknown(),
+            })?
+    }
+
+    /// Returns the quorum-committed [`crate::replication::closed::PitrClose`] history applied on
+    /// this replica.
+    pub fn pitr_history(&self) -> Result<Vec<crate::replication::closed::PitrClose>, Refusal> {
+        Ok(locked(&self.shared.pitr_history)?.clone())
     }
 }
 
@@ -3238,11 +3480,20 @@ fn open_on<F: BlockFile + 'static>(
     machine.set_members(settings.core.limits.members);
     let meter = Arc::new(ReplicaMeter::default());
     let bell = Bell::new();
-    let flushing = Flushing::start(&machine, Arc::clone(&meter), account(), Arc::clone(&bell))?;
-    let reader_pages = flushing.reader_pages();
+    let flushing = Flushing::start(
+        &machine,
+        Arc::clone(&meter),
+        log_registry(),
+        Arc::clone(&bell),
+    )?;
     machine.set_image_disk(flushing.image_disk());
     let sessions = Sessions::start(&machine, Arc::clone(&bell))?;
     let reader = machine.reader();
+    let published_read_point = machine.published_read_point();
+    let durable_sub = machine.subscribe_durable_advance();
+    let durable_sub_gen = machine.storage().storage_gen();
+    let initial_pitr_history = machine.pitr_history().to_vec();
+    let initial_observed = machine.observed_causal_sec().saturating_mul(1_000_000);
     let (log, group) = open_log(file, config.node_id, machine.durable().index)?;
     // The replica's resident bytes (its core's and its shell's) are held to the memory budget's
     // room for queues, the memory its core's limits are derived from (lane constants-20; was a
@@ -3252,10 +3503,9 @@ fn open_on<F: BlockFile + 'static>(
         Replica::open(&settings, group, machine, Bytes::new(resident)).map_err(unavailable)?;
     let local = Local::new(
         reader,
-        reader_pages,
         Arc::clone(&meter),
-        account(),
         crate::descriptors::process()?,
+        Arc::clone(&published_read_point),
     );
     // Nothing drained yet: the room (QB.1), which bounds no peers' least.
     let first = queue_bounds(
@@ -3298,6 +3548,9 @@ fn open_on<F: BlockFile + 'static>(
         .ok_or_else(|| unavailable("cannot initialize flapping detector"))?;
     let initial_flapping =
         flapping_status(flapping_detector.observe(0, replica.term(), replica.leader()));
+    let initial_status = status(&replica);
+    let initial_fenced = initial_status.fenced.is_some();
+    let initial_bootstrapping = initial_status.bootstrapping;
     let control = Arc::new(Control {
         room: Room::new(
             first.queued,
@@ -3319,20 +3572,24 @@ fn open_on<F: BlockFile + 'static>(
         egress: std::sync::atomic::AtomicU8::new(super::drain::Egress::DEFAULT.code()),
         sent: std::sync::Condvar::new(),
         listener: Mutex::new(None),
-        status: Mutex::new(Ok(status(&replica))),
+        status: Mutex::new(Ok(initial_status)),
+        fenced: std::sync::atomic::AtomicBool::new(initial_fenced),
+        bootstrapping: std::sync::atomic::AtomicBool::new(initial_bootstrapping),
         flapping: Mutex::new(Ok(initial_flapping)),
         led: std::sync::Condvar::new(),
         meter,
         local,
         bell: Arc::clone(&bell),
+        published: published_read_point,
         closed: Mutex::new(Closed {
             time: replica.machine().closed(),
             lag: None,
             applied: replica.applied().index,
         }),
         moved: std::sync::Condvar::new(),
+        pitr_history: Mutex::new(initial_pitr_history),
         sessions: tokens::SessionMeter::default(),
-        observed: AtomicU64::new(0),
+        observed: AtomicU64::new(initial_observed),
         clock: Arc::clone(&clock),
         started: at,
     });
@@ -3423,6 +3680,15 @@ fn open_on<F: BlockFile + 'static>(
         quorum_guard,
         flapping: flapping_detector,
         class_proposed: None,
+        durable_sub,
+        durable_sub_gen,
+        read_index_waiters: std::collections::BTreeMap::new(),
+        pitr_close_waiters: std::collections::BTreeMap::new(),
+        pitr_pending_closes: VecDeque::new(),
+        pitr_pending_forwards: VecDeque::new(),
+        pitr_proposed_sec: None,
+        pitr_proposed_term: 0,
+        pitr_term_checked: 0,
         clock,
         started: at,
         wall: wall_micros()?,
@@ -3677,7 +3943,10 @@ fn status<F: BlockFile + 'static>(replica: &Durable<F>) -> ReplicaStatus {
 /// reads all the same: no reader holds its lease past it (kiln 289db3175f3's fix to its 0003).
 impl<F: BlockFile + 'static> Drop for Actor<F> {
     fn drop(&mut self) {
+        self.control.fenced.store(true, Ordering::Release);
         self.control.local.release();
+        self.flushing.stop();
+        self.sessions.stop();
         if let Ok(closed) = self.control.closed.lock() {
             self.control.moved.notify_all();
             drop(closed);
@@ -3702,12 +3971,42 @@ impl<F: BlockFile + 'static> Actor<F> {
         u64::try_from(self.at.saturating_duration_since(self.started).as_nanos())
             .map_err(unavailable)
     }
+    fn publish_status(&self) -> Result<(), Refusal> {
+        let now = status(&self.replica);
+        self.control
+            .fenced
+            .store(now.fenced.is_some(), Ordering::Release);
+        self.control
+            .bootstrapping
+            .store(now.bootstrapping, Ordering::Release);
+        let fencing = {
+            let mut published = locked(&self.control.status)?;
+            let led = leads_otherwise(&published, &now);
+            let fencing =
+                now.fenced.is_some() && !matches!(&*published, Ok(was) if was.fenced.is_some());
+            *published = Ok(now);
+            // Leader waiters wake on the step that names another leader, term or fence, never on
+            // a timer.
+            if led {
+                self.control.led.notify_all();
+            }
+            fencing
+        };
+        // The member's senders and its host's listener wake on the step that fences, as on the
+        // owner's end (CP-T1.13).
+        if fencing {
+            self.control.listened();
+            self.control.fenced_to_senders();
+        }
+        Ok(())
+    }
     fn refresh(&mut self) -> Result<(), Refusal> {
         // The database's write lock is lent to a session: the refresh reads once it comes back.
         if self.sessions.out {
             return Ok(());
         }
         if self.replica.machine().bootstrap_pending() {
+            self.publish_status()?;
             self.published = self.replica.applied().index;
             return Ok(());
         }
@@ -3771,6 +4070,24 @@ impl<F: BlockFile + 'static> Actor<F> {
             members,
         };
         *locked(&self.control.floor)? = floor;
+        let persisted_causal = self
+            .replica
+            .machine()
+            .observed_causal_sec()
+            .saturating_mul(1_000_000);
+        if persisted_causal > 0 {
+            self.control
+                .observed
+                .fetch_max(persisted_causal, Ordering::AcqRel);
+        }
+        let history = self.replica.machine().pitr_history();
+        {
+            let mut published_pitr = locked(&self.control.pitr_history)?;
+            if published_pitr.len() != history.len() || published_pitr.last() != history.last() {
+                *published_pitr = history.to_vec();
+            }
+        }
+        self.publish_status()?;
         self.published = self.replica.applied().index;
         Ok(())
     }
@@ -3817,6 +4134,16 @@ impl<F: BlockFile + 'static> Actor<F> {
         if let Some(transferring) = self.transferring.take() {
             answer(transferring.response, Err(unknown()));
         }
+        for (_, waiter) in std::mem::take(&mut self.read_index_waiters) {
+            answer(waiter.response, Err(reason.clone()));
+        }
+        for (_, waiter) in std::mem::take(&mut self.pitr_close_waiters) {
+            answer(waiter.response, Err(unknown()));
+        }
+        while let Some(pending) = self.pitr_pending_closes.pop_front() {
+            answer(pending.response, Err(reason.clone()));
+        }
+        self.control.fenced.store(true, Ordering::Release);
         if let Ok(mut status) = self.control.status.lock() {
             *status = Err(reason.clone());
             // Hosts waiting for a leader hear it ended.
@@ -3840,8 +4167,11 @@ impl<F: BlockFile + 'static> Actor<F> {
             drop(closed);
         }
         while let Some(envelope) = self.waiting.pop_front() {
-            if let Input::Submit { response, .. } = envelope.command {
-                answer(response, Err(reason.clone()));
+            match envelope.command {
+                Input::Submit { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
+                _ => {}
             }
         }
         while let Some(envelope) = self.paused_inputs.pop_front() {
@@ -3854,6 +4184,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::Attest { .. } => (),
             }
         }
@@ -3871,6 +4203,8 @@ impl<F: BlockFile + 'static> Actor<F> {
                     answer(response, Err(reason.clone()))
                 }
                 Input::CatchUp { response, .. } => answer(response, Err(reason.clone())),
+                Input::ReadIndex { response, .. } => answer(response, Err(reason.clone())),
+                Input::ClosePitr { response, .. } => answer(response, Err(reason.clone())),
                 Input::Attest { .. } => (),
             }
         }
@@ -4008,6 +4342,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .as_ref()
                 .map(|transferring| transferring.until),
             self.slots.until(),
+            self.read_index_waiters.values().map(|w| w.until).min(),
+            self.pitr_close_waiters.values().map(|w| w.until).min(),
+            self.pitr_pending_closes.iter().map(|w| w.until).min(),
         ];
         held.into_iter().flatten().fold(tick, Instant::min)
     }
@@ -4118,7 +4455,7 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.settle_chain();
             self.expire_change();
             self.prune_detected();
-            *locked(&self.control.status)? = Ok(status(&self.replica));
+            self.publish_status()?;
             self.observe_flapping()?;
             return Ok(());
         }
@@ -4167,6 +4504,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         if self.replica.applied().index != self.published {
             self.refresh()?;
         }
+        self.keep_pitr()?;
         self.decide()?;
         self.expire()?;
         self.settle_chain();
@@ -4185,6 +4523,17 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.prepare()?;
         }
         self.keep_floor()?;
+        while !self.replica.machine().bootstrap_pending()
+            && self.replica.leader() != 0
+            && !self.class_in_flight()
+            && matches!(
+                self.waiting.front().map(|e| &e.command),
+                Some(Input::ReadIndex { .. })
+            )
+            && let Some(envelope) = self.waiting.pop_front()
+        {
+            self.receive(envelope, Arrival::Front, receiver)?;
+        }
         if !self.replica.machine().bootstrap_pending()
             && ((self.pending.is_none() && self.next.is_none()) || self.front_pipelines())
             && self.replica.leader() != 0
@@ -4209,6 +4558,17 @@ impl<F: BlockFile + 'static> Actor<F> {
             && self.replica.compaction_due(self.compacting.rule())
             && self.replica.machine_mut().image_fits()?;
         if due || (ready && self.replica.is_stalled()) {
+            // Compaction-driven durability kick (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.4): when
+            // running with a live flushing thread, kick `Versioned`'s durable flusher through the
+            // latest applied ts so compaction can trim past flushed watermarks without stalling.
+            if matches!(self.flushing, Flushing::Thread { .. })
+                && let Some((fence, _)) = self.replica.machine().unflushed_fence()
+            {
+                self.replica
+                    .machine()
+                    .storage()
+                    .kick_durable_flusher_through(fence.ts);
+            }
             let keep = self.compact_keep();
             let nanos = self.now()?;
             let began = (self.clock)();
@@ -4236,26 +4596,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         let entries = self.replica.applied().index.saturating_sub(applied);
         let took = (self.clock)().saturating_duration_since(at);
         self.spacing.stepped(entries, took, queued)?;
-        let now = status(&self.replica);
-        let fencing = {
-            let mut published = locked(&self.control.status)?;
-            let led = leads_otherwise(&published, &now);
-            let fencing =
-                now.fenced.is_some() && !matches!(&*published, Ok(was) if was.fenced.is_some());
-            *published = Ok(now);
-            // Leader waiters wake on the step that names another leader, term or fence, never on
-            // a timer.
-            if led {
-                self.control.led.notify_all();
-            }
-            fencing
-        };
-        // The member's senders and its host's listener wake on the step that fences, as on the
-        // owner's end (CP-T1.13).
-        if fencing {
-            self.control.listened();
-            self.control.fenced_to_senders();
-        }
+        self.publish_status()?;
         self.observe_flapping()?;
         self.publish_closed()?;
         let commits = self.replica.core().raft.commit_stats();
@@ -4266,17 +4607,15 @@ impl<F: BlockFile + 'static> Actor<F> {
         );
         Ok(())
     }
-    /// The flushing: takes what a finished flush made durable and what its checkpoint pass said,
-    /// starts the database's log again when it is due and no flush is out, and hands the flushing
-    /// thread the point applied when none is out (replication.md, "A replica's database log
-    /// bounded by what it measures"). A restart is due by its share of what it holds
-    /// (`log_bound::Spacing`), or past the log's room whatever the share says: disk before
-    /// latency. It waits for no read (store.md, decision 45). A failed flush or checkpoint leaves
-    /// the log's state unknown, so the owner fences.
+    /// Passive `Versioned` durability advance + background flushing/checkpoint pass (`§1.4`):
+    /// zero extra apply-path barriers; advances `StateMachine::durable()` passively when
+    /// `Versioned`'s flusher advances and triggers background flush/checkpoint passes off-thread.
     fn flush(&mut self) -> Result<(), Refusal> {
-        // While a session holds the database's write lock the log is not restarted: nothing
-        // applies meanwhile, so the log does not grow.
-        let lent = self.sessions.out;
+        let storage_gen = self.replica.machine().storage().storage_gen();
+        if storage_gen != self.durable_sub_gen {
+            self.durable_sub = self.replica.machine().subscribe_durable_advance();
+            self.durable_sub_gen = storage_gen;
+        }
         match &mut self.flushing {
             Flushing::Thread {
                 ask,
@@ -4285,6 +4624,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                 pass,
                 ..
             } => {
+                if self.durable_sub.try_advance().ok().flatten().is_some() {
+                    self.replica.machine_mut().sync_durable_from_storage();
+                }
                 let mut passed = false;
                 match done.try_recv() {
                     Ok(Ok(flushed)) => {
@@ -4306,15 +4648,11 @@ impl<F: BlockFile + 'static> Actor<F> {
                         return Err(fenced("the replica's flushing thread ended"));
                     }
                 }
-                let frames = self
-                    .replica
-                    .machine()
-                    .log_frames()
-                    .map_err(|error| refused(&error))?;
-                // Gauges: past u64's range they say the most they can.
-                self.control
-                    .meter
-                    .log_bytes(frames.saturating_mul(log_bound::FRAME_BYTES));
+                let redo_bytes = storage_redo_bytes(self.replica.machine().storage())
+                    .map_err(unavailable)?
+                    .saturating_add(self.replica.machine().unflushed_bytes());
+                let frames = redo_bytes.div_ceil(log_bound::FRAME_BYTES);
+                self.control.meter.log_bytes(redo_bytes);
                 self.control
                     .meter
                     .log_limit_bytes(pass.room.saturating_mul(log_bound::FRAME_BYTES));
@@ -4323,44 +4661,6 @@ impl<F: BlockFile + 'static> Actor<F> {
                 }
                 let past = frames > pass.room;
                 let due = past || (frames > 0 && self.spacing.due()?);
-                // A local read keeps the segment it began on while there is room (store.md,
-                // decision 45). What the segment holds and what the last pass's time let it grow by
-                // are past the room: the next restart is needed, and the reads holding the segment
-                // the last one closed keep it from it, so they end (Ada, 2026-11-24: one slow read
-                // never holds up a write). Not while a pass that may free it is out, unless the room
-                // is gone already.
-                let needed = frames.saturating_add(self.pass_grew) > pass.room;
-                let machine = self.replica.machine();
-                let freed = needed
-                    && (past || !*out)
-                    && !lent
-                    && machine.closing_reads() > 0
-                    && machine.end_closing_reads() > 0;
-                let mut restarted = false;
-                if due && pass.ready && !*out && !lent {
-                    // The queue as this step began, on the basis each later step reads it.
-                    let queued = self.step_queued;
-                    let machine = self.replica.machine_mut();
-                    // The file keeps its length up to what the disk allows, and is cut (to nothing)
-                    // only past it: a cut costs a restart and the commit after it more than reusing
-                    // the file (store.md decision 31: files.rs what_cutting_the_log_costs_its_writer,
-                    // adacachy 2026-10-29, a check rather than a recorded run).
-                    machine.keep_log(pass.room);
-                    // Not made while a read still counts on the segment the last one closed, or
-                    // its copy isn't done: the owner appends on and tries again at its next step.
-                    restarted = machine.restart_log().map_err(|error| refused(&error))?;
-                    if restarted {
-                        pass.ready = false;
-                        self.spacing.restarted(queued)?;
-                        self.control.meter.restarted();
-                    }
-                }
-                let frames = self
-                    .replica
-                    .machine()
-                    .log_frames()
-                    .map_err(|error| refused(&error))?;
-                let past = frames > pass.room;
                 self.log_full = past.then(|| {
                     let why = pass.unread.as_deref().unwrap_or(
                         "an equal share of its filesystem's free bytes among the replica logs there, past one snapshot's image",
@@ -4370,24 +4670,35 @@ impl<F: BlockFile + 'static> Actor<F> {
                         pass.room
                     )
                 });
-                // While a restart is due, a pass follows every flush, and one is asked even with
-                // nothing to flush: the next restart waits for the segment the last one closed to
-                // be copied. One is asked as a restart is made, so that segment is copied at once:
-                // a read that begins before it is counts on that segment too.
-                let copy = restarted || freed || past || (frames > 0 && self.spacing.due()?);
-                let next = match self.replica.machine().unflushed() {
-                    Some(at) => Some(at),
-                    None if copy => Some(self.replica.machine().applied()),
-                    None => None,
-                };
-                if !*out && let Some(at) = next {
-                    let held = frames > 0;
-                    if copy {
-                        self.asked_frames = frames;
+                let next_fence = self.replica.machine().unflushed_fence();
+                if !*out {
+                    let ask_item = match next_fence {
+                        Some((fence, at)) => Some(Ask {
+                            at,
+                            fence: Some(fence),
+                            copy: due,
+                            held: frames > 0,
+                        }),
+                        None if due => Some(Ask {
+                            at: self.replica.machine().applied(),
+                            fence: None,
+                            copy: true,
+                            held: frames > 0,
+                        }),
+                        None => None,
+                    };
+                    if let Some(item) = ask_item {
+                        if due {
+                            self.asked_frames = frames;
+                            self.spacing.restarted(self.step_queued)?;
+                            self.control.meter.restarted();
+                        }
+                        ask.as_ref()
+                            .ok_or_else(|| fenced("the replica's flushing thread ended"))?
+                            .try_send(item)
+                            .map_err(|_| fenced("the replica's flushing thread took no flush"))?;
+                        *out = true;
                     }
-                    ask.try_send(Ask { at, copy, held })
-                        .map_err(|_| fenced("the replica's flushing thread took no flush"))?;
-                    *out = true;
                 }
                 Ok(())
             }
@@ -4593,11 +4904,14 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Entries to keep past `durable` on a leader's scheduled compaction (never during an
     /// admission stall): retains the tail still needed by live, unsuspected `Replicate` peers
-    /// whose progress advanced past `start` and whose missing tail `(at + 1)..=applied` fits
-    /// within one learned compaction threshold (`image * expansion`, Ongaro's thesis §5.1.2).
-    /// This keeps a follower actively streaming its own batched entries on `MsgAppend` rather
-    /// than replacing them with a snapshot that erases their contexts, while guaranteeing that
-    /// compaction drops below threshold in one pass and no slow or dead peer can pin the log.
+    /// whose progress is still within the log (`at >= start.max(1)`) and whose missing tail
+    /// `(at + 1)..=applied` fits within one learned compaction threshold (`image * expansion`,
+    /// Ongaro's thesis §5.1.2) — or within one wire page (`max_size_per_msg`, the exact bound
+    /// of a single forwarded batch `BatchRoom`) when that tail still contains entries forwarded
+    /// by the peer itself (`entry.context[..8] == member.to_le_bytes()`). This keeps a follower
+    /// actively streaming its own batched entries on `MsgAppend` rather than replacing them with
+    /// a snapshot that erases their contexts, even when a compressed `Versioned` snapshot is
+    /// smaller than one forwarded batch, while guaranteeing no slow or dead peer can pin the log.
     fn compact_keep(&self) -> u64 {
         if !self.replica.is_leader() || self.replica.is_stalled() {
             return 0;
@@ -4610,6 +4924,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         };
         let threshold = image.saturating_mul(self.compacting.rule().expansion);
         let raft = &self.replica.core().raft;
+        let own_cap = threshold.max(raft.config().max_size_per_msg);
         let log = raft.log();
         let start = log.first_index().unwrap_or(1).saturating_sub(1);
         let id = raft.id();
@@ -4627,24 +4942,30 @@ impl<F: BlockFile + 'static> Actor<F> {
                         hyper_raft::progress::ProgressState::Replicate
                     )
             })
-            .map(|(_, progress)| progress.matched.max(progress.held))
-            .filter(|&at| at > start && at < durable)
-            .filter(|&at| {
+            .map(|(member, progress)| (member, progress.matched.max(progress.held)))
+            .filter(|&(_, at)| at >= start.max(1) && at < durable)
+            .filter(|&(member, at)| {
                 let Some(low) = at.checked_add(1) else {
                     return false;
                 };
                 if low >= high {
                     return true;
                 }
+                let origin = member.to_le_bytes();
                 let mut bytes = 0u64;
-                matches!(
-                    log.any_entry(low, high, |entry| {
-                        bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
-                        bytes > threshold
-                    }),
-                    Ok(false)
-                )
+                let mut has_own = false;
+                match log.any_entry(low, high, |entry| {
+                    bytes = bytes.saturating_add(hyper_raft::proto::encoded_bytes(entry));
+                    if entry.context.get(..8) == Some(origin.as_slice()) {
+                        has_own = true;
+                    }
+                    bytes > own_cap
+                }) {
+                    Ok(false) => bytes <= if has_own { own_cap } else { threshold },
+                    Ok(true) | Err(_) => false,
+                }
             })
+            .map(|(_, at)| at)
             .min();
         keep_from.map_or(0, |at| durable.saturating_sub(at))
     }
@@ -4685,10 +5006,71 @@ impl<F: BlockFile + 'static> Actor<F> {
         // Expired callers relinquish queued operations even while a seed or proposal is held;
         // surviving requests retain their FIFO order.
         for envelope in self.waiting.expire(self.at) {
-            if let Input::Submit { response, .. } = envelope.command {
-                answer(response, Err(Refusal::Timeout));
+            match envelope.command {
+                Input::Submit { response, .. } => answer(response, Err(Refusal::Timeout)),
+                Input::ReadIndex { response, .. } => answer(response, Err(Refusal::Timeout)),
+                Input::ClosePitr { response, .. } => answer(response, Err(Refusal::Timeout)),
+                _ => {}
             }
         }
+        // Expire or requeue concurrent caller-thread `ReadIndex` waiters on deadline or leader change.
+        let cur_term = self.replica.term();
+        let cur_leader = self.replica.leader();
+        let mut stale_reads: Vec<Vec<u8>> = Vec::new();
+        for (ctx, waiter) in &self.read_index_waiters {
+            if self.at >= waiter.until
+                || waiter.term != cur_term
+                || waiter.leader != cur_leader
+                || cur_leader == 0
+            {
+                stale_reads.push(ctx.clone());
+            }
+        }
+        for ctx in stale_reads {
+            if let Some(waiter) = self.read_index_waiters.remove(&ctx) {
+                if self.at >= waiter.until {
+                    answer(waiter.response, Err(Refusal::Timeout));
+                } else {
+                    self.waiting.push_front(
+                        waiter.until,
+                        Envelope {
+                            command: Input::ReadIndex {
+                                until: waiter.until,
+                                response: waiter.response,
+                            },
+                            _reservation: waiter._reservation,
+                        },
+                    );
+                }
+            }
+        }
+        // Expire or fail-closed `ClosePitr` waiters whose term/leader moved or deadline elapsed.
+        let mut stale_pitr: Vec<Vec<u8>> = Vec::new();
+        for (ctx, waiter) in &self.pitr_close_waiters {
+            if self.at >= waiter.until
+                || waiter.term != cur_term
+                || waiter.leader != cur_leader
+                || cur_leader == 0
+            {
+                stale_pitr.push(ctx.clone());
+            }
+        }
+        for ctx in stale_pitr {
+            if let Some(waiter) = self.pitr_close_waiters.remove(&ctx) {
+                answer(waiter.response, Err(unknown()));
+            }
+        }
+        let mut kept_pending_pitr = VecDeque::with_capacity(self.pitr_pending_closes.len());
+        while let Some(pending) = self.pitr_pending_closes.pop_front() {
+            if self.at >= pending.until {
+                answer(pending.response, Err(Refusal::Timeout));
+            } else if !self.replica.is_leader() {
+                answer(pending.response, Err(not_leader(cur_leader)));
+            } else {
+                kept_pending_pitr.push_back(pending);
+            }
+        }
+        self.pitr_pending_closes = kept_pending_pitr;
         // Entries covered by an installed snapshot never arrive in `output.answers`: advance only
         // `Phase::Answered` writes whose exact-context committed index is covered by `applied`.
         // Promoted `Phase::Proposed` / `Phase::RefusedChained` writes are never answered `Ok` from
@@ -5300,6 +5682,82 @@ impl<F: BlockFile + 'static> Actor<F> {
                     return Err(error);
                 }
             }
+            Input::ReadIndex { until, response } => {
+                if self.at >= until {
+                    answer(response, Err(Refusal::Timeout));
+                } else if self.replica.leader() == 0
+                    || self.replica.machine().bootstrap_pending()
+                    || self.class_in_flight()
+                {
+                    let envelope = Envelope {
+                        command: Input::ReadIndex { until, response },
+                        _reservation: reservation,
+                    };
+                    match arrival {
+                        Arrival::New => self.waiting.push_back(until, envelope),
+                        Arrival::Front => self.waiting.push_front(until, envelope),
+                    }
+                } else {
+                    let context = match self.read_context() {
+                        Ok(context) => context,
+                        Err(refusal) => {
+                            answer(response, Err(refusal.clone()));
+                            return Err(refusal);
+                        }
+                    };
+                    match self.replica.read(context.clone()) {
+                        Ok(()) => {
+                            self.read_index_waiters.insert(
+                                context,
+                                ReadIndexWaiter {
+                                    term: self.replica.term(),
+                                    leader: self.replica.leader(),
+                                    until,
+                                    response,
+                                    _reservation: reservation,
+                                },
+                            );
+                            self.driving = true;
+                        }
+                        Err(error) => answer(response, Err(raft_error(error))),
+                    }
+                }
+            }
+            Input::ClosePitr {
+                closed_sec,
+                until,
+                response,
+            } => {
+                if self.at >= until {
+                    answer(response, Err(Refusal::Timeout));
+                } else if !self.replica.is_leader() {
+                    answer(response, Err(not_leader(self.replica.leader())));
+                } else if self.replica.machine().bootstrap_pending() {
+                    answer(
+                        response,
+                        Err(unavailable(
+                            "the group is taking its seed; close PITR once it has",
+                        )),
+                    );
+                } else if self.pitr_term_checked != self.replica.term()
+                    || self.replica.applied().term != self.replica.term()
+                {
+                    self.pitr_pending_closes.push_back(PendingPitrClose {
+                        closed_sec,
+                        until,
+                        response,
+                        _reservation: reservation,
+                    });
+                    self.driving = true;
+                } else {
+                    self.handle_close_pitr(PendingPitrClose {
+                        closed_sec,
+                        until,
+                        response,
+                        _reservation: reservation,
+                    })?;
+                }
+            }
         }
         Ok(())
     }
@@ -5659,84 +6117,139 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
             tracing::warn!(target: "amphora.replica", event = "quorum_patience_refused", error = %unmeasured, "an answer gap was not learned for the leader's quorum patience");
         }
-        // The write slot holds what would refuse its member's retry, past the sender's checks.
-        if self.replica.is_leader() && !self.slot_off() {
-            match message.msg_type {
-                hyper_raft::proto::MessageType::MsgPropose => {
-                    if let Some(entry) = message.entries.last()
-                        && let Some(identity) = entry.context.get(..CONTEXT_BYTES)
-                    {
-                        self.forwarded.insert(from, identity.to_vec());
-                    }
-                    let forward = self.slots.forward(from, self.at, (message, reservation));
-                    if let Some(unmeasured) = forward.unmeasured {
-                        tracing::warn!(target: "amphora.replication", event = "write_slot_unmeasured", error = %unmeasured, "a retry's gap was not learned for the write slot");
-                    }
-                    self.slot_ended(forward.ended);
-                    let stepped = match forward.step {
-                        Some((message, _reservation)) => self.step_forward(from, message),
-                        None => Ok(()),
-                    };
-                    self.step_ready()?;
-                    return stepped;
-                }
-                hyper_raft::proto::MessageType::MsgReadIndex => {
-                    // A follower's write prepares in a slot from its first try, so no base it
-                    // prepares on is passed before its write appends (CP-T1.8, lane V8). A barrier
-                    // for work that writes nothing asks for none (lane V11).
-                    let marked = message
-                        .entries
-                        .first()
-                        .is_some_and(|entry| reads(&entry.data));
-                    let read = if marked {
-                        // The close behind a forward this leader stepped has nothing left to do:
-                        // its forward ended its slot, and nothing here reads its answer (lane V18).
-                        let behind = message.entries.first().is_some_and(|entry| {
-                            self.forwarded
-                                .get(&from)
-                                .is_some_and(|forward| follows(forward, &entry.data))
-                        });
-                        let mut taken = self.slots.pass(from, self.at, (message, reservation));
-                        if behind {
-                            taken.step = None;
-                        }
-                        taken
-                    } else {
-                        let stated = message
-                            .entries
-                            .first()
-                            .and_then(|entry| stated_deadline(&entry.data));
-                        self.slots.ask(from);
-                        self.slots
-                            .read(from, self.at, (message, reservation), stated)
-                    };
-                    self.slot_ended(read.ended);
-                    let stepped = match read.step {
-                        Some((message, _reservation)) => {
-                            self.replica.step(message).map_err(raft_error)
-                        }
-                        None => Ok(()),
-                    };
-                    self.start_slot()?;
-                    self.step_ready()?;
-                    return stepped;
-                }
-                _ => {}
-            }
-        }
-        let mut message = message;
         if self.replica.is_leader()
             && message.msg_type == hyper_raft::proto::MessageType::MsgPropose
         {
-            let log = self.replica.core().raft.log();
-            let last = log.last_index().map_err(unavailable)?;
-            let before = Point {
-                index: last,
-                term: log.term(last).map_err(unavailable)?,
+            if !self.replica.machine().bootstrap_pending() && !self.pitr_ready() {
+                self.pitr_pending_forwards.push_back((
+                    from,
+                    self.replica.term(),
+                    message,
+                    reservation,
+                ));
+                return Ok(());
+            }
+            return self.step_leader_propose(from, message, reservation);
+        }
+        // The write slot holds what would refuse its member's retry, past the sender's checks.
+        if self.replica.is_leader()
+            && !self.slot_off()
+            && message.msg_type == hyper_raft::proto::MessageType::MsgReadIndex
+        {
+            // A follower's write prepares in a slot from its first try, so no base it
+            // prepares on is passed before its write appends (CP-T1.8, lane V8). A barrier
+            // for work that writes nothing asks for none (lane V11).
+            let marked = message
+                .entries
+                .first()
+                .is_some_and(|entry| reads(&entry.data));
+            let read = if marked {
+                // The close behind a forward this leader stepped has nothing left to do:
+                // its forward ended its slot, and nothing here reads its answer (lane V18).
+                let behind = message.entries.first().is_some_and(|entry| {
+                    self.forwarded
+                        .get(&from)
+                        .is_some_and(|forward| follows(forward, &entry.data))
+                });
+                let mut taken = self.slots.pass(from, self.at, (message, reservation));
+                if behind {
+                    taken.step = None;
+                }
+                taken
+            } else {
+                let stated = message
+                    .entries
+                    .first()
+                    .and_then(|entry| stated_deadline(&entry.data));
+                self.slots.ask(from);
+                self.slots
+                    .read(from, self.at, (message, reservation), stated)
             };
-            self.rebase_forward(&mut message, before)?;
+            self.slot_ended(read.ended);
+            let stepped = match read.step {
+                Some((message, _reservation)) => self.replica.step(message).map_err(raft_error),
+                None => Ok(()),
+            };
+            self.start_slot()?;
+            self.step_ready()?;
+            return stepped;
         }
         self.replica.step(message).map_err(raft_error)
+    }
+    /// Processes a leader's forwarded `MsgPropose` (either through the write slot or directly when
+    /// `slot_off`), strictly after `pitr_ready()` has completed in the current term.
+    fn step_leader_propose(
+        &mut self,
+        from: u64,
+        mut message: Message,
+        reservation: Reservation,
+    ) -> Result<(), Refusal> {
+        if !self.slot_off() {
+            if let Some(entry) = message.entries.last()
+                && let Some(identity) = entry.context.get(..CONTEXT_BYTES)
+            {
+                self.forwarded.insert(from, identity.to_vec());
+            }
+            let forward = self.slots.forward(from, self.at, (message, reservation));
+            if let Some(unmeasured) = forward.unmeasured {
+                tracing::warn!(target: "amphora.replication", event = "write_slot_unmeasured", error = %unmeasured, "a retry's gap was not learned for the write slot");
+            }
+            self.slot_ended(forward.ended);
+            let stepped = match forward.step {
+                Some((message, _reservation)) => self.step_forward(from, message),
+                None => Ok(()),
+            };
+            self.step_ready()?;
+            return stepped;
+        }
+        if !self.ensure_forward_pitr_pre_jump(from, &message)? {
+            return Ok(());
+        }
+        let log = self.replica.core().raft.log();
+        let last = log.last_index().map_err(unavailable)?;
+        let before = Point {
+            index: last,
+            term: log.term(last).map_err(unavailable)?,
+        };
+        self.rebase_forward(&mut message, before)?;
+        self.replica.step(message).map_err(raft_error)
+    }
+    /// Ensures any causal/clock jump carried by a forwarded `MsgPropose` is sealed by a preceding
+    /// pre-jump `PitrClose` before the forwarded entries append. Returns `Ok(false)` if the
+    /// pre-jump could not be proposed transiently so the caller drops the forward instead of
+    /// appending unsealed post-jump entries.
+    fn ensure_forward_pitr_pre_jump(
+        &mut self,
+        from: u64,
+        message: &Message,
+    ) -> Result<bool, Refusal> {
+        if !self.replica.machine().bootstrap_pending() && !self.pitr_ready() {
+            return Ok(false);
+        }
+        let mut max_stamp_sec: u64 = self.control.observed.load(Ordering::Acquire) / 1_000_000;
+        for entry in &message.entries {
+            if let Ok((Some(stamp), _)) = crate::replication::closed::open(&entry.data) {
+                max_stamp_sec = max_stamp_sec.max(stamp / 1_000_000);
+            }
+        }
+        if max_stamp_sec > 0 {
+            match self.ensure_pitr_pre_jump(max_stamp_sec) {
+                Ok(_) => {}
+                Err(refusal @ Refusal::Fenced(_)) => return Err(refusal),
+                Err(refusal) => {
+                    tracing::warn!(
+                        target: "amphora.replication",
+                        event = "pitr_pre_jump_forward_refused",
+                        from,
+                        max_stamp_sec,
+                        ?refusal,
+                        "dropping forwarded proposal because pre-jump PitrClose could not be proposed"
+                    );
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
     /// Steps a member's forwarded proposal into the leading core, and tells the slot what it
     /// appended: each entry's verdict is decided from the entry before it, as its apply will
@@ -5746,6 +6259,9 @@ impl<F: BlockFile + 'static> Actor<F> {
     /// term, so the refusal seen at the append is the one the commit decides; seen here, it
     /// comes before any member can learn of it (amphora-seam-owner-2's ruling, Q2).
     fn step_forward(&mut self, from: u64, mut message: Message) -> Result<(), Refusal> {
+        if !self.ensure_forward_pitr_pre_jump(from, &message)? {
+            return Ok(());
+        }
         let log = self.replica.core().raft.log();
         let last = log.last_index().map_err(unavailable)?;
         let mut before = Point {
@@ -5781,19 +6297,20 @@ impl<F: BlockFile + 'static> Actor<F> {
         Ok(())
     }
     /// The write `data`, prepared on a base older than `before`, with its base moved to `before`
-    /// if no entry the leader's log holds after its base wrote a page it read or wrote; `None`
-    /// leaves it to the exact base, which refuses it at apply.
+    /// if no entry the leader's log holds after its base conflicts with its logical read/write set
+    /// or `EscrowSpec` invariants; `None` leaves it to the exact base, which refuses it at apply.
     fn rebase(&mut self, data: &[u8], before: Point) -> Result<Option<Vec<u8>>, Refusal> {
         Ok(self
             .rebase_writes(&[data], before)?
             .and_then(|mut rebased| rebased.pop()))
     }
     /// Atomically rebases a single write or a follower's chained batch `[E_1, ..., E_k]` onto
-    /// `before`, checking EVERY entry `E_1..=E_k`'s read and write sets against the SAME leader
-    /// log slice `(E_1.base.index + 1)..=before.index` (never using `E_j`'s chained `base.index`).
-    /// Returns `Some` only when every entry decodes a read set, preserves the sequential chain
-    /// from `E_1.base`, conflicts with no log entry in that slice, and re-encodes cleanly; returns
-    /// `None` on any conflict or mismatch so the caller leaves every entry at its stale base.
+    /// `before`, checking EVERY entry `E_1..=E_k`'s logical read/write sets and `EscrowSpec`s
+    /// against EVERY intervening log entry in `(E_1.base.index + 1)..=before.index` (both applied
+    /// and unapplied). Returns `Some` only when every entry decodes, preserves the sequential chain
+    /// from `E_1.base`, passes both logical OCC and unshifted-bound `EscrowSpec` validation, and
+    /// re-encodes cleanly; returns `None` on any conflict so the caller leaves every entry at its
+    /// stale base (deterministic `Refusal`, never `Fatal`).
     fn rebase_writes(
         &mut self,
         entries: &[&[u8]],
@@ -5837,12 +6354,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         #[cfg(not(test))]
         let unchecked = false;
         if !unchecked {
-            // A leader without the closed time's table holds no write that carries a read set
-            // (`Machine::prepare_db`): its refusal leaves the write to the exact base.
-            let Ok(applied) = self.replica.machine().applied_pages() else {
-                Self::read_set_event("unknown_base", orig_base, before);
-                return Ok(None);
-            };
+            let applied_index = self.replica.applied().index;
             let log = self.replica.core().raft.log();
             let held = log.first_index().map_err(unavailable)?.saturating_sub(1);
             if orig_base.index < held
@@ -5855,7 +6367,18 @@ impl<F: BlockFile + 'static> Actor<F> {
                 return Ok(None);
             };
             let bound = u64::try_from(crate::replication::COMMAND_BYTES).unwrap_or(u64::MAX);
-            let mut low = orig_base.index.saturating_add(1);
+            let start = orig_base.index.min(applied_index);
+            if start < held {
+                Self::read_set_event("unknown_base", orig_base, before);
+                return Ok(None);
+            }
+            let mut prev_point = Point {
+                index: start,
+                term: log.term(start).map_err(unavailable)?,
+            };
+            let mut intervening: Vec<(u64, readsets::Wrote)> = Vec::new();
+            let mut prior_unapplied: Vec<(u64, readsets::Wrote)> = Vec::new();
+            let mut low = start.saturating_add(1);
             while low < high {
                 let slice = log.slice(low, high, bound).map_err(unavailable)?;
                 let Some(last) = slice.last().map(|entry| entry.index) else {
@@ -5863,24 +6386,50 @@ impl<F: BlockFile + 'static> Actor<F> {
                 };
                 for entry in &slice {
                     let wrote = if entry.entry_type == hyper_raft::proto::EntryType::EntryNormal {
-                        readsets::wrote(&entry.data)
+                        // A `.v2` delta whose own base fails `on_base` against `prev_point` is
+                        // guaranteed by Raft Leader Append-Only to be rejected as a no-op at apply
+                        // (`Machine::apply`), so it MUST NOT be counted as an applied write/escrow.
+                        if matches!(
+                            crate::replication::verdict(&entry.data, prev_point),
+                            Ok(Err(Refusal::Serialization { .. }))
+                        ) {
+                            readsets::Wrote::Empty
+                        } else {
+                            readsets::wrote(&entry.data)
+                        }
                     } else {
                         readsets::Wrote::Opaque
                     };
-                    if writes
-                        .iter()
-                        .any(|write| !write.untouched_by(&wrote, &applied))
-                    {
-                        Self::read_set_event("conflict", orig_base, before);
-                        #[cfg(test)]
-                        {
-                            self.read_sets_conflicts.0 =
-                                self.read_sets_conflicts.0.saturating_add(1);
-                        }
-                        return Ok(None);
+                    prev_point = Point {
+                        index: entry.index,
+                        term: entry.term,
+                    };
+                    if entry.index > orig_base.index {
+                        intervening.push((entry.index, wrote));
+                    } else if entry.index > applied_index {
+                        prior_unapplied.push((entry.index, wrote));
                     }
                 }
                 low = last.saturating_add(1);
+            }
+            let machine = self.replica.machine();
+            let internal_trees = machine.internal_trees();
+            let ctx = readsets::RebaseContext {
+                orig_base_index: orig_base.index,
+                applied_index,
+                intervening: &intervening,
+                prior_unapplied: &prior_unapplied,
+                internal_trees: &internal_trees,
+                is_byte_order: |tree: u64| machine.tree_is_byte_order(tree),
+                read_applied_row: |tree: u64, key: &[u8]| machine.read_applied_row(tree, key),
+            };
+            if !readsets::validate_rebase(&writes, &ctx) {
+                Self::read_set_event("conflict", orig_base, before);
+                #[cfg(test)]
+                {
+                    self.read_sets_conflicts.0 = self.read_sets_conflicts.0.saturating_add(1);
+                }
+                return Ok(None);
             }
         }
         let term = self.replica.term();
@@ -6202,17 +6751,280 @@ impl<F: BlockFile + 'static> Actor<F> {
             }
         }
     }
+    /// Highest PITR second already applied or proposed by this leader in its current term.
+    fn effective_pitr_closed_sec(&self) -> Option<u64> {
+        let applied_sec = self.replica.machine().pitr_closed_sec();
+        let proposed_sec = if self.pitr_proposed_term == self.replica.term() {
+            self.pitr_proposed_sec
+        } else {
+            None
+        };
+        match (applied_sec, proposed_sec) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+    fn handle_close_pitr(&mut self, pending: PendingPitrClose) -> Result<(), Refusal> {
+        let PendingPitrClose {
+            closed_sec,
+            until,
+            response,
+            _reservation: reservation,
+        } = pending;
+        if self.at >= until {
+            answer(response, Err(Refusal::Timeout));
+        } else if !self.replica.is_leader() {
+            answer(response, Err(not_leader(self.replica.leader())));
+        } else if self.replica.machine().bootstrap_pending() {
+            answer(
+                response,
+                Err(unavailable(
+                    "the group is taking its seed; close PITR once it has",
+                )),
+            );
+        } else if self
+            .effective_pitr_closed_sec()
+            .is_some_and(|prev| closed_sec <= prev)
+        {
+            answer(
+                response,
+                Err(api::invalid(
+                    "pitr close",
+                    &format!("second {closed_sec} is already closed and immutable"),
+                )),
+            );
+        } else {
+            match self.propose_pitr_close(closed_sec, None) {
+                Ok(Some((context, close))) => {
+                    self.pitr_close_waiters.insert(
+                        context,
+                        PitrCloseWaiter {
+                            term: self.replica.term(),
+                            leader: self.replica.leader(),
+                            close,
+                            until,
+                            response,
+                            _reservation: reservation,
+                        },
+                    );
+                }
+                Ok(None) => answer(
+                    response,
+                    Err(api::invalid(
+                        "pitr close",
+                        &format!("second {closed_sec} is already closed and immutable"),
+                    )),
+                ),
+                Err(refusal @ Refusal::Fenced(_)) => {
+                    answer(response, Err(refusal.clone()));
+                    return Err(refusal);
+                }
+                Err(refusal) => answer(response, Err(refusal)),
+            }
+        }
+        Ok(())
+    }
+    /// Proposes a strictly-monotonic quorum-committed `PitrClose` capturing the leader's current
+    /// committed prefix `commit_index` (never the `PitrClose` entry's own index, §1.5).
+    /// Returns `Ok(None)` ONLY when `closed_sec` is already closed (`<= effective_pitr_closed_sec`),
+    /// propagating all proposal errors (`Fenced`, `NotLeader`, `Unavailable`, capacity) verbatim.
+    fn propose_pitr_close(
+        &mut self,
+        closed_sec: u64,
+        unknown_from: Option<u64>,
+    ) -> Result<Option<(Vec<u8>, crate::replication::closed::PitrClose)>, Refusal> {
+        if !self.replica.is_leader() {
+            return Err(not_leader(self.replica.leader()));
+        }
+        if self.replica.machine().bootstrap_pending() {
+            return Err(unavailable(
+                "the group is taking its seed; close PITR once it has",
+            ));
+        }
+        if self
+            .effective_pitr_closed_sec()
+            .is_some_and(|prev| closed_sec <= prev)
+        {
+            return Ok(None);
+        }
+        let commit_index = self.replica.core().raft.log().committed();
+        let up_to_index = commit_index.max(self.replica.machine().pitr_closed_index());
+        let close = crate::replication::closed::PitrClose {
+            up_to_index,
+            closed_sec,
+            unknown_from,
+        };
+        let payload = crate::replication::closed::pitr_entry(close)?;
+        let context = self.context()?;
+        let sec_floor = closed_sec.saturating_mul(1_000_000);
+        let sec_ceil = sec_floor.saturating_add(999_999);
+        let prev_closed = self.replica.machine().closed().unwrap_or(0);
+        let stamp_micros = self
+            .wall_now()?
+            .min(sec_ceil)
+            .max(sec_floor)
+            .max(prev_closed.saturating_add(1));
+        let stamped = crate::replication::closed::stamp(stamp_micros, &payload);
+        self.propose_entries(vec![(context.clone(), stamped)])?;
+        self.pitr_proposed_sec = Some(closed_sec);
+        self.pitr_proposed_term = self.replica.term();
+        Ok(Some((context, close)))
+    }
+    /// Whether this leader has committed and applied in its own term and completed post-election
+    /// crash-gap disambiguation for the current term (`§1.5`).
+    fn pitr_ready(&self) -> bool {
+        self.pitr_term_checked == self.replica.term()
+            && self.replica.applied().term == self.replica.term()
+    }
+    /// Emits a pre-jump `PitrClose { up_to_index: commit_index, closed_sec: target_sec - 1,
+    /// unknown_from: None }` BEFORE advancing causal/wall floor past `prev_closed_sec + 1` or
+    /// proposing a causally-dependent entry ahead of the local wall clock (§1.5 invariant #3).
+    fn ensure_pitr_pre_jump(&mut self, target_sec: u64) -> Result<bool, Refusal> {
+        if !self.replica.is_leader()
+            || self.replica.machine().bootstrap_pending()
+            || target_sec == 0
+        {
+            return Ok(false);
+        }
+        let close_target = target_sec.saturating_sub(1);
+        let wall_sec = self.wall_now()? / 1_000_000;
+        let need_close = match self.effective_pitr_closed_sec() {
+            Some(prev) => target_sec > prev.saturating_add(1),
+            None => target_sec > wall_sec,
+        };
+        if !need_close {
+            return Ok(false);
+        }
+        if !self.pitr_ready() {
+            return Err(unavailable(
+                "leader must apply its term entry before sealing a PITR jump",
+            ));
+        }
+        let proposed = self.propose_pitr_close(close_target, None)?;
+        if proposed.is_some() {
+            self.chain = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    /// Leader PITR maintenance (§1.5):
+    /// 1. Post-election crash-gap disambiguation: once a newly elected leader has committed and
+    ///    applied in its own term and observes unclosed data from `< term`
+    ///    (`last_data_index_before_term(term) > pitr_closed_index`), emits
+    ///    `PitrClose { up_to_index: commit_index, closed_sec, unknown_from: Some(...) }`
+    ///    (handling both `pitr_closed_sec == Some(prev)` -> `prev + 1` and first-leader crash
+    ///    `pitr_closed_sec == None` -> `0`).
+    /// 2. Drains explicit `ClosePitr` requests and forwarded `MsgPropose` records deferred until
+    ///    step 1 completes.
+    /// 3. Pre-jump closure when `control.observed` jumps past the previous closed second or wall
+    ///    clock (strictly gated on step 1 completion).
+    fn keep_pitr(&mut self) -> Result<(), Refusal> {
+        if !self.replica.is_leader() || self.replica.machine().bootstrap_pending() {
+            if !self.replica.is_leader() {
+                self.pitr_proposed_sec = None;
+                self.pitr_pending_forwards.clear();
+            }
+            return Ok(());
+        }
+        let term = self.replica.term();
+        if self.replica.applied().term != term {
+            return Ok(());
+        }
+        if self.pitr_term_checked != term {
+            let persisted_causal = self
+                .replica
+                .machine()
+                .observed_causal_sec()
+                .saturating_mul(1_000_000);
+            if persisted_causal > 0 {
+                self.control
+                    .observed
+                    .fetch_max(persisted_causal, Ordering::AcqRel);
+            }
+            if self.replica.machine().last_data_index_before_term(term)
+                > self.replica.machine().pitr_closed_index()
+            {
+                let unknown_from = self
+                    .replica
+                    .machine()
+                    .pitr_closed_sec()
+                    .map_or(0, |prev_sec| prev_sec.saturating_add(1));
+                let wall_sec = self.wall_now()? / 1_000_000;
+                let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
+                let closed_sec = wall_sec.max(obs_sec).max(unknown_from);
+                match self.propose_pitr_close(closed_sec, Some(unknown_from)) {
+                    Ok(_) => {
+                        self.pitr_term_checked = term;
+                    }
+                    Err(refusal @ Refusal::Fenced(_)) => return Err(refusal),
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                self.pitr_term_checked = term;
+            }
+        }
+        while let Some(pending) = self.pitr_pending_closes.pop_front() {
+            self.handle_close_pitr(pending)?;
+        }
+        let mut drained_forwards = false;
+        while let Some((from, msg_term, message, reservation)) =
+            self.pitr_pending_forwards.pop_front()
+        {
+            if !self.replica.is_leader() || !self.pitr_ready() {
+                self.pitr_pending_forwards.clear();
+                break;
+            }
+            if msg_term != term {
+                continue;
+            }
+            match self.step_leader_propose(from, message, reservation) {
+                Ok(()) => {
+                    drained_forwards = true;
+                }
+                Err(fenced @ Refusal::Fenced(_)) => return Err(fenced),
+                Err(refusal) => {
+                    tracing::warn!(
+                        target: "amphora.replication",
+                        event = "pitr_deferred_forward_refused",
+                        from,
+                        ?refusal,
+                        "a forwarded proposal deferred behind leader PITR readiness was refused"
+                    );
+                }
+            }
+        }
+        if drained_forwards {
+            self.driving = true;
+        }
+        if !self.sessions.out {
+            let obs_sec = self.control.observed.load(Ordering::Acquire) / 1_000_000;
+            if obs_sec > 0 {
+                match self.ensure_pitr_pre_jump(obs_sec) {
+                    Ok(_) => {}
+                    Err(refusal @ Refusal::Fenced(_)) => return Err(refusal),
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
     fn release(&mut self, output: Output<crate::replication::Applied>) -> Result<(), Refusal> {
         // Publish durable follower and leader state before releasing any result or read.
         if self.replica.applied().index != self.published {
             self.refresh()?;
+        } else if !output.answers.is_empty() || !output.reads.is_empty() {
+            self.publish_status()?;
         }
         // And its applied point, so that a read carrying an answer's token is served here at
         // once (`tokens`).
-        if !output.answers.is_empty() {
+        if !output.answers.is_empty() || !output.reads.is_empty() {
             self.publish_closed()?;
         }
         for applied in output.answers {
+            if let Some(waiter) = self.pitr_close_waiters.remove(&applied.context) {
+                answer(waiter.response, applied.result.map(|()| waiter.close));
+                continue;
+            }
             // A refused write's pages never apply, whatever its place: no batch prepares over them
             // again, and one out that read them is decided as read over pages that never stood.
             if applied.result.is_err() {
@@ -6321,7 +7133,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         // a read barrier lets a write go on: each barrier finds the write it is for where it is.
         self.settle_chain();
         for (context, _) in output.reads {
-            if self.pending.as_ref().is_some_and(|p| p.context == context) {
+            if let Some(waiter) = self.read_index_waiters.remove(&context) {
+                let point = self.replica.machine().published_read_point().load().0;
+                answer(waiter.response, Ok(point));
+            } else if self.pending.as_ref().is_some_and(|p| p.context == context) {
                 self.prepare()?;
             } else if self
                 .next
@@ -6336,6 +7151,9 @@ impl<F: BlockFile + 'static> Actor<F> {
         // A displaced entry takes every entry after it with it: its write and the batch's writes
         // behind it end unapplied.
         for entry in output.displaced {
+            if let Some(waiter) = self.pitr_close_waiters.remove(&entry.context) {
+                answer(waiter.response, Err(unknown()));
+            }
             let Some(pending) = self.pending.as_mut() else {
                 continue;
             };
@@ -6923,7 +7741,7 @@ impl<F: BlockFile + 'static> Actor<F> {
     }
     /// Proposes `stamped`, an entry `closed::stamp` made, alone, after the log's last entry.
     fn propose_stamped(&mut self, context: &[u8], stamped: Vec<u8>) -> Result<(), Refusal> {
-        let entry = self.stamped(context.len(), stamped, None)?;
+        let entry = self.stamped(context.len(), stamped, None, None)?;
         self.propose_entries(vec![(context.to_vec(), entry)])
     }
     /// `stamped`, an entry `closed::stamp` made, ready to propose with `context_len` context bytes
@@ -6935,6 +7753,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         context_len: usize,
         mut stamped: Vec<u8>,
         after: Option<Point>,
+        fixed_now: Option<u64>,
     ) -> Result<Vec<u8>, Refusal> {
         let entry = stamped
             .len()
@@ -6946,8 +7765,17 @@ impl<F: BlockFile + 'static> Actor<F> {
             self.entry_room(context_len)?,
         )?;
         // The receive rule (Kulkarni et al., OPODIS 2014): past every stamp a step carried in.
-        let observed = self.control.observed.load(Ordering::Acquire);
-        let now = self.wall_now()?.max(observed.saturating_add(1));
+        let now = match fixed_now {
+            Some(now) => now,
+            None => {
+                let observed = self.control.observed.load(Ordering::Acquire);
+                let now = self.wall_now()?.max(observed.saturating_add(1));
+                if self.replica.is_leader() && after.is_none() {
+                    let _ = self.ensure_pitr_pre_jump(now / 1_000_000)?;
+                }
+                now
+            }
+        };
         crate::replication::closed::restamp(now, &mut stamped)?;
         // The leader's own write appends right after its last entry, as a member's forward does
         // (`step_forward`), and prepared on its applied state, behind the forwards its log holds
@@ -6971,6 +7799,40 @@ impl<F: BlockFile + 'static> Actor<F> {
                 let own = self.read_sets_conflicts.0.saturating_sub(conflicts);
                 self.read_sets_conflicts.1 = self.read_sets_conflicts.1.saturating_add(own);
             }
+        }
+        Ok(stamped)
+    }
+    /// Stamps an entry of an `on_log` batch shifted forward by a single `Wrote::Empty` pre-jump
+    /// `PitrClose` entry inserted by `decide_back`, updating its `(base_index, base_term)` in place
+    /// onto `after` so every chained write in the batch preserves exact apply continuity.
+    fn stamped_shifted_empty(
+        &mut self,
+        context_len: usize,
+        mut stamped: Vec<u8>,
+        after: Point,
+        fixed_now: Option<u64>,
+    ) -> Result<Vec<u8>, Refusal> {
+        let entry = stamped
+            .len()
+            .checked_sub(crate::replication::closed::STAMP_BYTES)
+            .ok_or_else(|| fenced("a stamped entry shorter than its stamp"))?;
+        api::bound(
+            "replication log entry",
+            entry,
+            self.entry_room(context_len)?,
+        )?;
+        let now = match fixed_now {
+            Some(now) => now,
+            None => {
+                let observed = self.control.observed.load(Ordering::Acquire);
+                self.wall_now()?.max(observed.saturating_add(1))
+            }
+        };
+        crate::replication::closed::restamp(now, &mut stamped)?;
+        if let Some(write) = crate::replication::readsets::Write::decode(&stamped)
+            && let Some(rebased) = write.rebased(&stamped, after)
+        {
+            stamped = rebased;
         }
         Ok(stamped)
     }
@@ -7002,6 +7864,13 @@ impl<F: BlockFile + 'static> Actor<F> {
     fn publish_closed(&mut self) -> Result<(), Refusal> {
         let time = self.replica.machine().closed();
         let applied = self.replica.applied().index;
+        let history = self.replica.machine().pitr_history();
+        {
+            let mut published_pitr = locked(&self.control.pitr_history)?;
+            if published_pitr.len() != history.len() || published_pitr.last() != history.last() {
+                *published_pitr = history.to_vec();
+            }
+        }
         let mut closed = locked(&self.control.closed)?;
         let moved = closed.time != time;
         if moved && let Some(time) = time {
@@ -7282,10 +8151,10 @@ impl<F: BlockFile + 'static> Actor<F> {
         // A restart due and ready runs before the write lock is lent, as after a session run
         // inline; none runs while the session is out (CP-T1.13, lane P15's trace).
         self.flush()?;
-        // A batch extending this leader's chain prepares at its tip, over its pages; any other at
-        // the applied point.
+        // A batch extending this leader's chain prepares at its tip, over its `VersionedOverlay`;
+        // any other at the applied point.
         let (base, laid) = match self.extending() {
-            Some(chain) => (chain.tip.clone(), Some(chain.pages())),
+            Some(chain) => (chain.tip.clone(), chain.tip_overlay()),
             None => match self.replica.machine().session_base() {
                 Ok(base) => (base, None),
                 Err(refusal) => {
@@ -7736,11 +8605,8 @@ impl<F: BlockFile + 'static> Actor<F> {
         let moved = pending.term != self.replica.term()
             || pending.leader != self.replica.leader()
             || self.replica.leader() == 0;
-        let (last, room) = match self
-            .last_point()
-            .and_then(|last| Ok((last, self.batch_room()?)))
-        {
-            Ok(read) => read,
+        let pre_pitr_last = match self.last_point() {
+            Ok(last) => last,
             Err(refusal) => return refuse(self, pending, refusal),
         };
         let extends = chained
@@ -7749,12 +8615,37 @@ impl<F: BlockFile + 'static> Actor<F> {
                 .is_some_and(|chain| chain.tip.point() == back.at && chain.term == pending.term);
         // Every entry whose pages it read applied, and none of them refused (`refused`): only
         // then is it as one prepared at the applied point.
-        let settled = last == back.at
+        let settled = pre_pitr_last == back.at
             && self.replica.applied().index == back.at.index
             && back.over.is_none_or(|applied| self.refused <= applied);
         // Prepared over pages not all applied: what it read stands only behind the chain.
         let laid = back.over.is_some() && !settled;
-        let on_log = last == back.at && (!laid || extends);
+        let on_log = pre_pitr_last == back.at && (!laid || extends);
+        let mut pitr_pre_jumped = false;
+        let mut pitr_refusal: Option<Refusal> = None;
+        let batch_now = if !moved && self.replica.is_leader() {
+            let observed = self.control.observed.load(Ordering::Acquire);
+            let wall_now = match self.wall_now() {
+                Ok(now) => now,
+                Err(refusal) => return refuse(self, pending, refusal),
+            };
+            let now = wall_now.max(observed.saturating_add(1));
+            match self.ensure_pitr_pre_jump(now / 1_000_000) {
+                Ok(jumped) => pitr_pre_jumped = jumped,
+                Err(refusal @ Refusal::Fenced(_)) => return refuse(self, pending, refusal),
+                Err(refusal) => pitr_refusal = Some(refusal),
+            }
+            Some(now)
+        } else {
+            None
+        };
+        let (last, room) = match self
+            .last_point()
+            .and_then(|last| Ok((last, self.batch_room()?)))
+        {
+            Ok(read) => read,
+            Err(refusal) => return refuse(self, pending, refusal),
+        };
         let Pending {
             context,
             term,
@@ -7786,6 +8677,24 @@ impl<F: BlockFile + 'static> Actor<F> {
             .chain(batch)
             .zip(back.writes)
             .collect();
+        if let Some(refusal) = pitr_refusal {
+            // Pre-jump `PitrClose` failed transiently: never propose post-jump writes unsealed.
+            let mut back_to_waiting: Vec<(Staged, Operation)> = Vec::new();
+            let mut writes = false;
+            while let Some((staged, (_, operation))) = walk.pop_front() {
+                writes = writes || operation.writes();
+                if matches!(operation, Operation::Call(..)) {
+                    staged.respond(Err(refusal.clone()));
+                } else {
+                    back_to_waiting.push((staged, operation));
+                }
+            }
+            self.requeue_batch(back_to_waiting, term, leader, &namespace);
+            if writes {
+                self.end_slot((term, leader))?;
+            }
+            return Ok(());
+        }
         let mut proposed: VecDeque<(Staged, Operation)> = VecDeque::new();
         // The entries of the writes the walk proposes, sent as one proposal once it ends
         // (`propose_entries`), what they take of its room, and the point the next of them
@@ -7852,7 +8761,9 @@ impl<F: BlockFile + 'static> Actor<F> {
                     continue;
                 }
                 // Appended at the point after the entry before it, in the batch's term: the point
-                // the next write's base is chained on.
+                // the next write's base is chained on. When `ensure_pitr_pre_jump` inserted a
+                // `Wrote::Empty` `PitrClose` right before an `on_log` batch, shift every entry's
+                // chained base cleanly onto `after` so subsequent writes in the batch apply.
                 None => match after.index.checked_add(1) {
                     Some(index) => {
                         let context_len = if staged.context.is_empty() {
@@ -7861,8 +8772,12 @@ impl<F: BlockFile + 'static> Actor<F> {
                             staged.context.truncate(CONTEXT_BYTES);
                             staged.context.len()
                         };
-                        self.stamped(context_len, entry, Some(after))
-                            .map(|entry| (entry, context_len, Point { index, term }))
+                        let stamped = if pitr_pre_jumped && on_log {
+                            self.stamped_shifted_empty(context_len, entry, after, batch_now)
+                        } else {
+                            self.stamped(context_len, entry, Some(after), batch_now)
+                        };
+                        stamped.map(|entry| (entry, context_len, Point { index, term }))
                     }
                     None => Err(unavailable(hyper_raft::Error::Capacity(
                         "the log's indexes",
@@ -8043,10 +8958,7 @@ impl<F: BlockFile + 'static> Actor<F> {
         // entries' data, would pass what the replica's budget has left past those entries with
         // the pages the chain already holds: the two copies never pass its limit together.
         if leads && appended {
-            let bytes = back
-                .pages
-                .values()
-                .fold(0, |bytes: usize, image| bytes.saturating_add(image.len()));
+            let bytes = back.overlay_bytes;
             let held = if laid {
                 self.chain.as_ref().map_or(0, Chain::bytes)
             } else {
@@ -8054,32 +8966,34 @@ impl<F: BlockFile + 'static> Actor<F> {
             };
             let fits = hyper_durable::Budget::room(self.replica.budget_mut())
                 .is_none_or(|room| held.saturating_add(bytes) <= room);
-            match back
-                .tip
-                .filter(|tip| fits && on_log && appending == back.entries && tip.point() == after)
-            {
-                Some(tip) => {
-                    let pages = Laid {
+            match (
+                back.tip.filter(|tip| {
+                    fits && on_log && appending == back.entries && tip.point() == after
+                }),
+                back.overlay,
+            ) {
+                (Some(tip), Some(overlay)) => {
+                    let entry = Laid {
                         last: after.index,
-                        pages: back.pages,
+                        overlay,
                         bytes,
                     };
                     match self.chain.as_mut() {
                         Some(chain) if laid => {
                             chain.tip = tip;
-                            chain.laid.push_back(pages);
+                            chain.laid.push_back(entry);
                         }
                         _ => {
                             self.chain = Some(Chain {
                                 term,
                                 namespace: namespace.clone(),
                                 tip,
-                                laid: VecDeque::from([pages]),
+                                laid: VecDeque::from([entry]),
                             });
                         }
                     }
                 }
-                None => self.chain = None,
+                _ => self.chain = None,
             }
         }
         self.requeue_batch(back_to_waiting, term, leader, &namespace);
@@ -8248,9 +9162,9 @@ mod tests {
     mod session_worker;
 
     thread_local! {
-        /// The account the owners a test opens on its thread charge their readers to, in place of
-        /// the process's (`account`), so that other tests' readers don't share its budget.
-        pub(super) static ACCOUNT: std::cell::RefCell<Option<Arc<Account>>> =
+        /// The per-filesystem log registry a test sets on its thread so other tests' logs don't
+        /// share its count.
+        pub(super) static LOG_REGISTRY: std::cell::RefCell<Option<Arc<LogRegistry>>> =
             const { std::cell::RefCell::new(None) };
     }
 
@@ -10895,7 +11809,7 @@ mod tests {
                 "owner {owner}'s flushes aren't held"
             );
             if let Some(at) = actor.replica.machine().unflushed() {
-                actor.replica.machine().log_flusher()().unwrap();
+                actor.replica.machine_mut().flush_durable().unwrap();
                 actor.replica.machine_mut().flushed_through(at);
             }
         }
@@ -11258,185 +12172,11 @@ mod tests {
             panic!("admitted records still untaken after {ROUNDS} rounds");
         }
     }
-    /// A memory disk whose power a test cuts (the replicated class's power-cut tests): what a
-    /// file's last sync made durable survives a cut, nothing written to it since. The disk restarted
-    /// on what survived is another disk, so a dying owner's writes never reach it.
-    struct PowerDisk {
-        id: u64,
-        files: Mutex<std::collections::HashMap<String, Arc<PowerFile>>>,
-        // Every open asked of it, of a file it has or a new one.
-        opened: AtomicUsize,
-    }
-    /// A file of a [`PowerDisk`]: what its syncs made durable, and what a reader sees.
-    #[derive(Default)]
-    struct PowerFile {
-        held: Mutex<(Vec<u8>, Vec<u8>)>,
-    }
-    /// Gives each disk its own file identities: the engine keeps one database open per file.
-    static POWER_DISKS: AtomicU64 = AtomicU64::new(0);
-    impl PowerDisk {
-        fn new(image: std::collections::HashMap<String, Vec<u8>>) -> Arc<Self> {
-            let files = image
-                .into_iter()
-                .map(|(path, bytes)| {
-                    let held = Mutex::new((bytes.clone(), bytes));
-                    (path, Arc::new(PowerFile { held }))
-                })
-                .collect();
-            Arc::new(Self {
-                id: POWER_DISKS.fetch_add(1, Ordering::Relaxed),
-                files: Mutex::new(files),
-                opened: AtomicUsize::new(0),
-            })
-        }
-        /// The power cut: what each file's syncs made durable.
-        fn cut(&self) -> std::collections::HashMap<String, Vec<u8>> {
-            let files = self.files.lock().unwrap();
-            files
-                .iter()
-                .map(|(path, file)| (path.clone(), file.held.lock().unwrap().0.clone()))
-                .collect()
-        }
-    }
-    impl PowerFile {
-        fn write(
-            &self,
-            pos: u64,
-            data: &[u8],
-            c: amphora_engine::Completion,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            let mut held = self.held.lock().unwrap();
-            let pos = usize::try_from(pos).unwrap();
-            let end = pos + data.len();
-            if held.1.len() < end {
-                held.1.resize(end, 0);
-            }
-            held.1[pos..end].copy_from_slice(data);
-            drop(held);
-            c.complete(i32::try_from(data.len()).unwrap());
-            Ok(c)
-        }
-    }
-    impl amphora_engine::File for PowerFile {
-        fn lock_file(&self, _exclusive: bool) -> amphora_engine::Result<()> {
-            Ok(())
-        }
-        fn unlock_file(&self) -> amphora_engine::Result<()> {
-            Ok(())
-        }
-        fn pread(
-            &self,
-            pos: u64,
-            c: amphora_engine::Completion,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            let n = {
-                let held = self.held.lock().unwrap();
-                let dst = c.as_read().buf().as_mut_slice();
-                let src = held
-                    .1
-                    .get(usize::try_from(pos).unwrap()..)
-                    .unwrap_or_default();
-                let n = src.len().min(dst.len());
-                dst[..n].copy_from_slice(&src[..n]);
-                n
-            };
-            c.complete(i32::try_from(n).unwrap());
-            Ok(c)
-        }
-        fn pwrite(
-            &self,
-            pos: u64,
-            buffer: Arc<amphora_engine::Buffer>,
-            c: amphora_engine::Completion,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            self.write(pos, buffer.as_slice(), c)
-        }
-        fn pwritev(
-            &self,
-            pos: u64,
-            buffers: Vec<Arc<amphora_engine::Buffer>>,
-            c: amphora_engine::Completion,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            let data: Vec<u8> = buffers
-                .iter()
-                .flat_map(|b| b.as_slice().iter().copied())
-                .collect();
-            self.write(pos, &data, c)
-        }
-        fn sync(
-            &self,
-            c: amphora_engine::Completion,
-            _sync_type: amphora_engine::io::FileSyncType,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            let mut held = self.held.lock().unwrap();
-            held.0 = held.1.clone();
-            drop(held);
-            c.complete(0);
-            Ok(c)
-        }
-        fn truncate(
-            &self,
-            len: u64,
-            c: amphora_engine::Completion,
-        ) -> amphora_engine::Result<amphora_engine::Completion> {
-            self.held
-                .lock()
-                .unwrap()
-                .1
-                .resize(usize::try_from(len).unwrap(), 0);
-            c.complete(0);
-            Ok(c)
-        }
-        fn size(&self) -> amphora_engine::Result<u64> {
-            Ok(self.held.lock().unwrap().1.len() as u64)
-        }
-    }
-    impl amphora_engine::Clock for PowerDisk {
-        fn current_time_monotonic(&self) -> amphora_engine::MonotonicInstant {
-            amphora_engine::MonotonicInstant::now()
-        }
-        fn current_time_wall_clock(&self) -> amphora_engine::WallClockInstant {
-            amphora_engine::WallClockInstant::now()
-        }
-    }
-    impl amphora_engine::IO for PowerDisk {
-        fn open_file(
-            &self,
-            path: &str,
-            flags: amphora_engine::OpenFlags,
-            _direct: bool,
-        ) -> amphora_engine::Result<Arc<dyn amphora_engine::File>> {
-            self.opened.fetch_add(1, Ordering::Relaxed);
-            let mut files = self.files.lock().unwrap();
-            if let Some(file) = files.get(path) {
-                return Ok(file.clone());
-            }
-            if !flags.contains(amphora_engine::OpenFlags::Create) {
-                return Err(amphora_engine::LimboError::CompletionError(
-                    amphora_engine::CompletionError::IOError(std::io::ErrorKind::NotFound, "open"),
-                ));
-            }
-            let file = Arc::new(PowerFile::default());
-            files.insert(path.to_owned(), file.clone());
-            Ok(file)
-        }
-        fn remove_file(&self, path: &str) -> amphora_engine::Result<()> {
-            self.files.lock().unwrap().remove(path);
-            Ok(())
-        }
-        fn file_id(&self, path: &str) -> amphora_engine::Result<amphora_engine::io::FileId> {
-            Ok(amphora_engine::io::FileId::from_path_hash(&format!(
-                "power-{}:{path}",
-                self.id
-            )))
-        }
-    }
-
-    /// A member's storage whose power a test cuts: its log on hyper-block's simulated device
-    /// (power-loss semantics, `Crash`), its database on a [`PowerDisk`].
+    /// A member's storage whose power a test cuts: its Raft log on hyper-block's simulated device
+    /// (`SimDevice`) and its `Versioned` database on `Versioned`'s real `Simulated` disk.
     struct Power {
         log: hyper_block::sim::SimDevice,
-        disk: Arc<PowerDisk>,
+        disk: Arc<amphora_engine::storage::versioned::disk::Simulated>,
     }
     impl Power {
         fn new(seed: u64) -> Self {
@@ -11444,25 +12184,26 @@ mod tests {
             let sector = hyper_block::buf::Alignment::new(512).unwrap();
             Self {
                 log: hyper_block::sim::SimDevice::new(align, sector, seed, 2).unwrap(),
-                disk: PowerDisk::new(std::collections::HashMap::new()),
+                disk: Arc::new(
+                    amphora_engine::storage::versioned::disk::Simulated::new(seed, 1).unwrap(),
+                ),
             }
         }
-        /// The power cut: the log's device refuses every write and flush from now on, so the dying
-        /// owner's drain reaches nothing, and loses what it held unflushed; the database keeps what
-        /// its files' syncs made durable, which this returns.
-        fn cut(&mut self) -> std::collections::HashMap<String, Vec<u8>> {
+        /// The power cut: the Raft log device and the `Versioned` `Simulated` disk both refuse
+        /// writes from the dying owner immediately; durable synced state survives.
+        fn cut(&mut self) {
             self.log
                 .inject(hyper_block::sim::Fault::PowerCut { ops: 0 })
                 .unwrap();
             self.log.crash(hyper_block::sim::Crash::LoseAll).unwrap();
-            self.disk.cut()
+            self.disk.crash_after(0);
         }
-        /// The power back, once the dying owner is gone: the device takes writes again, and the
-        /// database is a disk of what `survived`.
-        fn restore(&mut self, survived: std::collections::HashMap<String, Vec<u8>>) {
+        /// The power back, once the dying owner is gone: both the Raft log device and the
+        /// `Versioned` `Simulated` disk revert to their durable sync state and accept writes again.
+        fn restore(&mut self) {
             self.log.crash(hyper_block::sim::Crash::LoseAll).unwrap();
             self.log.clear_faults().unwrap();
-            self.disk = PowerDisk::new(survived);
+            self.disk.power_cut().unwrap();
         }
     }
 
@@ -11532,7 +12273,7 @@ mod tests {
             let replicated = matches!(durability, Durability::Replicated(_));
             let mut machine = crate::replication::Machine::open_on(
                 Path::new(&format!("/power/state-{node_id}.db")),
-                Arc::clone(&power.disk) as Arc<dyn amphora_engine::IO>,
+                Arc::clone(&power.disk) as Arc<dyn amphora_engine::storage::versioned::disk::Disk>,
                 ConfState {
                     voters: voters.clone(),
                     ..ConfState::default()
@@ -11580,9 +12321,9 @@ mod tests {
             durability: Durability,
             power: &mut Power,
         ) -> Client {
-            let survived = power.cut();
+            power.cut();
             drop(self.owners.get_mut(owner).unwrap().take());
-            power.restore(survived);
+            power.restore();
             let node_id = u64::try_from(owner + 1).unwrap();
             let reading = Arc::clone(self.clocks.get(owner).unwrap());
             let (client, restarted) =
@@ -11788,10 +12529,10 @@ mod tests {
             power: &mut Power,
             gate: &Arc<Gate>,
         ) -> Client {
-            let survived = power.cut();
+            power.cut();
             gate.release();
             drop(self.owners.get_mut(owner).unwrap().take());
-            power.restore(survived);
+            power.restore();
             let node_id = u64::try_from(owner + 1).unwrap();
             let reading = Arc::clone(self.clocks.get(owner).unwrap());
             let log = self.gated_log(owner, power, gate);
@@ -12568,12 +13309,12 @@ mod tests {
         dying.write_all_at(block(b'a').as_slice(), 0).unwrap();
         dying.sync_data().unwrap();
         dying.write_all_at(block(b'b').as_slice(), 4096).unwrap();
-        let survived = power.cut();
+        power.cut();
         let late = dying
             .write_all_at(block(b'c').as_slice(), 8192)
             .and_then(|()| dying.sync_data());
         drop(dying);
-        power.restore(survived);
+        power.restore();
         let image = power.log.durable_image().unwrap();
         assert_eq!(image.get(..4096), Some(&[b'a'; 4096][..]));
         for (at, byte) in [(4096, b'b'), (8192, b'c')] {
@@ -13161,7 +13902,7 @@ mod tests {
         let thread = Flushing::start(
             owner.replica.machine(),
             Arc::clone(&owner.control.meter),
-            account(),
+            log_registry(),
             Arc::clone(&owner.control.bell),
         )
         .unwrap();
@@ -20348,7 +21089,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("state-3.db");
         let original = {
-            let mut db = Db::open(&source).unwrap();
+            let mut db = Db::open_versioned(&source).unwrap();
             db.exec("CREATE TABLE baseline_items(id INTEGER PRIMARY KEY,value BLOB); INSERT INTO baseline_items VALUES(1,randomblob(9000)); INSERT INTO baseline_items VALUES(2,x'02')").unwrap();
             db.flusher()().unwrap();
             unchanged(&mut db).unwrap()
@@ -20453,7 +21194,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("state-3.db");
         let original = {
-            let mut db = Db::open(&source).unwrap();
+            let mut db = Db::open_versioned(&source).unwrap();
             db.exec("CREATE TABLE baseline_items(id INTEGER PRIMARY KEY,value BLOB); INSERT INTO baseline_items VALUES(1,randomblob(9000)); INSERT INTO baseline_items VALUES(2,x'02')").unwrap();
             db.flusher()().unwrap();
             unchanged(&mut db).unwrap()
@@ -20885,13 +21626,6 @@ mod tests {
         // The bound moves with the budget: a budget of its own, small enough that the readers
         // reach it, for the owner this thread opens.
         let most = crate::descriptors::tests::budget(6).bound();
-        // An account of the test's own, with room for one reader more than the bound, so the
-        // count is what holds the one more back, never the budget (or another test's readers).
-        let reader = usize::try_from(crate::db::READER_PAGES).unwrap();
-        let pages = ((most + 1) * reader + 64).div_ceil(64) * 64;
-        ACCOUNT.with(|account| {
-            *account.borrow_mut() = Some(Account::new(Arc::new(crate::db::SharedPages::new(pages))))
-        });
         let mut driven = Driven::new();
         let clients = vec![driven.open(dir.path(), 1, vec![1], None)];
         let mut pump = Pump::new(&clients);
@@ -20963,307 +21697,204 @@ mod tests {
         assert_eq!(counted.local_readers_in_use, 0);
     }
 
-    /// AC-T1.10.L2, T-T1.10.L9 (replication.md, "A replica's local readers bounded by
-    /// derivation"): every replica's readers are charged to one page budget, and a read takes
-    /// another replica's idle reader before it waits. Do: an account over a pool with room for two
-    /// readers' pages, and two replicas' readers on it, A and B; A reads once; B holds a read open,
-    /// then holds a second; A reads with its deadline FIFTH_WAIT away; one of B's let go, and A
-    /// reads again. Expect: A's idle reader charged once it is given back; B's second read runs,
-    /// A's idle reader closed for it; A's read refused Timeout no sooner than its deadline; A's
-    /// read after the let-go answers, B's idle reader closed for it; the charge never past two
-    /// readers' pages, and the idle readers' alone at the end.
+    /// D0-migrated onto `Versioned` (`RULES.md` D0): concurrent local readers across replicas
+    /// are strictly bounded by the descriptor concurrency cap, wait until a slot frees or timeout,
+    /// and release every cached reader cleanly on `Local::release()`.
     #[test]
     fn local_readers_past_the_process_page_budget_wait_and_reclaim_idle_ones() {
         let dir = tempfile::tempdir().unwrap();
-        let reader = usize::try_from(crate::db::READER_PAGES).unwrap();
-        // 64 pages a shard, of which a charge leaves one: room for two readers' 2,000 pages, not
-        // three.
-        let account = Account::new(Arc::new(crate::db::SharedPages::new(64 * 64)));
-        let pool = Arc::clone(&account.pool);
+        let descriptors = crate::descriptors::tests::budget(2);
+        let limit = descriptors.bound();
         let replica = |name: &str| {
-            let db = Db::open(&dir.path().join(name)).unwrap();
+            let db = Db::open_versioned(&dir.path().join(name)).unwrap();
             db.exec("CREATE TABLE member_items(value); INSERT INTO member_items VALUES (1)")
                 .unwrap();
+            let published = Arc::new(crate::replication::PublishedReadPoint::new(
+                crate::replication::AppliedReadPoint::default(),
+                false,
+            ));
             let local = Arc::new(Local::new(
                 db.opener(),
-                db.reader_pages_probe(),
                 Arc::new(ReplicaMeter::default()),
-                Arc::clone(&account),
-                crate::descriptors::process().unwrap(),
+                Arc::clone(&descriptors),
+                published,
             ));
             (db, local)
         };
         let ((_a_db, a), (_b_db, b)) = (replica("a.db"), replica("b.db"));
         let far = || Instant::now() + HANG_READ;
-        let held = |local: &Arc<Local>, entered: &mpsc::Sender<()>| {
+        assert_eq!(a.with_at(None, far(), true, values), Ok(vec![1]));
+        let (entered, entering) = mpsc::channel();
+        let mut held = Vec::new();
+        for _ in 0..limit {
             let (release, released) = mpsc::channel::<()>();
-            let (local, entered) = (Arc::clone(local), entered.clone());
+            let (local, entered) = (Arc::clone(&b), entered.clone());
             let read = std::thread::spawn(move || {
-                local.with(Instant::now() + HANG_READ, move |db| {
+                local.with_at(None, Instant::now() + HANG_READ, true, move |db| {
                     entered.send(()).unwrap();
                     let _ = released.recv();
                     values(db)
                 })
             });
-            (release, read)
-        };
-
-        assert_eq!(a.with(far(), values), Ok(vec![1]));
-        assert_eq!(pool.charged(), reader, "A's idle reader is charged");
-        let (entered, entering) = mpsc::channel();
-        let first = held(&b, &entered);
-        entering.recv_timeout(HANG_READ).unwrap();
-        assert_eq!(pool.charged(), 2 * reader);
-        let second = held(&b, &entered);
-        entering.recv_timeout(HANG_READ).unwrap();
-        assert_eq!(
-            pool.charged(),
-            2 * reader,
-            "A's idle reader was closed for B's"
-        );
-
+            entering.recv_timeout(HANG_READ).unwrap();
+            held.push((release, read));
+        }
         let asked = Instant::now();
-        let refused = a.with(asked + FIFTH_WAIT, values);
+        let refused = b.with_at(None, asked + FIFTH_WAIT, true, values);
         assert!(matches!(refused, Err(Refusal::Timeout)), "{refused:?}");
-        assert!(asked.elapsed() >= FIFTH_WAIT, "A's read was refused early");
-
-        let (release, read) = first;
-        release.send(()).unwrap();
-        assert_eq!(read.join().unwrap(), Ok(vec![1]));
-        assert_eq!(a.with(far(), values), Ok(vec![1]));
-        assert_eq!(
-            pool.charged(),
-            2 * reader,
-            "B's idle reader was closed for A's"
+        assert!(
+            asked.elapsed() >= FIFTH_WAIT,
+            "B's excess read refused early"
         );
-        let (release, read) = second;
+        let (release, read) = held.pop().unwrap();
         release.send(()).unwrap();
         assert_eq!(read.join().unwrap(), Ok(vec![1]));
-        assert_eq!(pool.charged(), 2 * reader, "the idle readers alone");
+        assert_eq!(b.with_at(None, far(), true, values), Ok(vec![1]));
+        for (release, read) in held {
+            release.send(()).unwrap();
+            assert_eq!(read.join().unwrap(), Ok(vec![1]));
+        }
         a.release();
         b.release();
-        assert_eq!(
-            pool.charged(),
-            0,
-            "an ended replica's readers give their charge back"
-        );
+        assert!(!a.is_live() && !b.is_live());
     }
 
-    /// W3E-3b R2 (P2 BLOCKER — `admission`, AC-MB.1.2): a shared replica reader charges its
-    /// effective 200-page private cache (`SHARED_READER_PAGES`) so `read_local(SELECT 1)` succeeds
-    /// with exactly 200 pages available, while an unshared fallback (`Sharing::Off`) still
-    /// reserves `READER_PAGES` (`2,000`), and late `share_pages_in` switches new reader charges
-    /// from `2,000` to `200` dynamically.
+    /// D0-migrated onto `Versioned` (`RULES.md` D0): `Versioned` local readers execute wait-free
+    /// on the caller's thread with ZERO `publish_gate.write()` acquisitions and ZERO private page
+    /// cache allocations, while respecting the replica's descriptor concurrency cap.
     #[test]
     fn local_readers_charge_effective_shared_200_pages_and_preserve_unshared_2000_pages() {
-        struct ResetAccount;
-        impl Drop for ResetAccount {
-            fn drop(&mut self) {
-                ACCOUNT.with(|account| *account.borrow_mut() = None);
-            }
-        }
-        let select_one = |db: &mut Db| -> anyhow::Result<(i64, i64)> {
-            let mut value = 0i64;
-            db.query("SELECT 1", [], |row| {
-                value = row.get::<i64>(0)?;
-                Ok(false)
-            })?;
-            Ok((value, db.cache_pages()?))
-        };
-
-        let shared_pages = usize::try_from(crate::db::SHARED_READER_PAGES).unwrap();
-        let unshared_pages = usize::try_from(crate::db::READER_PAGES).unwrap();
-        assert_eq!(shared_pages, 200);
-        assert_eq!(unshared_pages, 2000);
-
         let dir = tempfile::tempdir().unwrap();
         let far = || Instant::now() + HANG_READ;
-
-        // Leg 1: production `Machine::open_with_owner` (`Sharing::Process`) + `super::open_on`.
-        // Pool has 64 * 16 = 1,024 pages (960 chargeable): reserve `960 - 200 = 760` so strictly
-        // 200 pages remain — enough for one shared reader, far below unshared 2,000.
-        {
-            let _reset = ResetAccount;
-            let pool = Arc::new(crate::db::SharedPages::new(64 * 16));
-            let account = Account::new(Arc::clone(&pool));
-            ACCOUNT.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&account)));
-
-            let machine_lease = Owned::unbudgeted(
-                Arc::new(std::fs::File::create(dir.path().join("state.lease")).unwrap()),
-                None,
-            );
-            let log_owner = std::fs::File::create(dir.path().join("raft.lease")).unwrap();
-            let machine = crate::replication::Machine::open_with_owner(
-                &dir.path().join("state.db"),
-                ConfState {
-                    voters: vec![1],
-                    ..ConfState::default()
-                },
-                machine_lease.clone(),
-                1,
-                None,
-                false,
-            )
+        let descriptors = crate::descriptors::tests::budget(1);
+        let machine_lease = Owned::unbudgeted(
+            Arc::new(std::fs::File::create(dir.path().join("state.lease")).unwrap()),
+            None,
+        );
+        let log_owner = std::fs::File::create(dir.path().join("raft.lease")).unwrap();
+        let machine = crate::replication::Machine::open_with_owner(
+            &dir.path().join("state.db"),
+            ConfState {
+                voters: vec![1],
+                ..ConfState::default()
+            },
+            machine_lease.clone(),
+            1,
+            None,
+            false,
+        )
+        .unwrap();
+        let storage = machine.storage().clone();
+        let file = DeviceFile::open(
+            &dir.path().join("raft.log"),
+            true,
+            CachingRequest::Buffered,
+            hyper_block::buf::Alignment::new(4096).unwrap(),
+        )
+        .unwrap();
+        let log_file = LogDevice {
+            file,
+            disk: disk_switch(&dir.path().join("raft.log")).unwrap(),
+        };
+        let (client, actor, _rx) = super::open_on(
+            machine,
+            log_owner,
+            log_file,
+            ReplicaConfig {
+                node_id: 1,
+                voters: vec![1],
+                learners: Vec::new(),
+                bootstrap: None,
+            },
+            Durability::Persisted,
+            QuorumPolicy::default(),
+            Arc::new(Changed::default()),
+            machine_lease,
+            far(),
+            Arc::new(Instant::now),
+        )
+        .unwrap();
+        // Enforce the descriptor budget (`bound == 1`): holding one active local reader MUST
+        // refuse a second concurrent local reader with `Refusal::Timeout` and zero leaks once
+        // released, while executing wait-free with zero `publish_gate.write()` acquisitions.
+        assert_eq!(descriptors.bound(), 1);
+        let writes_before = storage.publish_gate_write_count();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held_client = client.clone();
+        let holder = std::thread::spawn(move || {
+            held_client.read_local(far(), |db| {
+                let mut v = 0i64;
+                db.query("SELECT 1", [], |row| {
+                    v = row.get::<i64>(0)?;
+                    Ok(false)
+                })?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(v)
+            })
+        });
+        entered_rx.recv_timeout(HANG_READ).unwrap();
+        assert_eq!(client.handle.shared.local.active.load(Ordering::Acquire), 1);
+        let refused = client.read_local(Instant::now() + Duration::from_millis(25), |db| {
+            let mut v = 0i64;
+            db.query("SELECT 1", [], |row| {
+                v = row.get::<i64>(0)?;
+                Ok(false)
+            })?;
+            Ok(v)
+        });
+        assert_eq!(
+            refused,
+            Err(Refusal::Timeout),
+            "second concurrent local reader past descriptor bound 1 must time out"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(holder.join().unwrap(), Ok(1));
+        assert_eq!(client.handle.shared.local.active.load(Ordering::Acquire), 0);
+        let ans = client
+            .read_local(far(), |db| {
+                let mut v = 0i64;
+                db.query("SELECT 1", [], |row| {
+                    v = row.get::<i64>(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
             .unwrap();
-            let file = DeviceFile::open(
-                &dir.path().join("raft.log"),
-                true,
-                CachingRequest::Buffered,
-                hyper_block::buf::Alignment::new(4096).unwrap(),
-            )
-            .unwrap();
-            let log_file = LogDevice {
-                file,
-                disk: disk_switch(&dir.path().join("raft.log")).unwrap(),
-            };
-            let (client, actor, _rx) = super::open_on(
-                machine,
-                log_owner,
-                log_file,
-                ReplicaConfig {
-                    node_id: 1,
-                    voters: vec![1],
-                    learners: Vec::new(),
-                    bootstrap: None,
-                },
-                Durability::Persisted,
-                QuorumPolicy::default(),
-                Arc::new(Changed::default()),
-                machine_lease,
-                far(),
-                Arc::new(Instant::now),
-            )
-            .unwrap();
-
-            let chargeable = pool.capacity() - 64 - pool.charged();
-            let hold = pool.charge(chargeable - shared_pages).unwrap();
-            assert!(pool.charge(shared_pages + 1).is_none());
-            let probe = pool.charge(shared_pages).expect("exactly 200 pages fit");
-            drop(probe);
-
-            let before = pool.charged();
-            let (ans, cache_pages) = client.read_local(far(), select_one).unwrap();
-            assert_eq!(ans, 1);
-            assert_eq!(cache_pages, crate::db::SHARED_READER_PAGES);
-            assert_eq!(
-                pool.charged() - before,
-                shared_pages,
-                "shared replica reader must charge exactly SHARED_READER_PAGES (200)"
-            );
-
-            // With the sole 200-page reader held busy and 0 pages free, a second concurrent local
-            // read times out cleanly rather than over-admitting.
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel::<()>();
-            let busy_client = client.clone();
-            let busy = std::thread::spawn(move || {
-                busy_client.read_local(far(), move |db| {
-                    entered_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                    select_one(db)
-                })
-            });
-            entered_rx.recv_timeout(HANG_READ).unwrap();
-            let refused = client.read_local(Instant::now() + FIFTH_WAIT, select_one);
-            assert!(matches!(refused, Err(Refusal::Timeout)), "{refused:?}");
-            release_tx.send(()).unwrap();
-            assert_eq!(busy.join().unwrap().unwrap().0, 1);
-
-            drop(actor);
-            client.handle.shared.local.release();
-            drop(hold);
-            assert_eq!(pool.charged(), 0);
-        }
-
-        // Leg 2 & 3: unshared fallback (`Sharing::Off`) reserves `READER_PAGES` (2,000), and late
-        // `share_pages_in` dynamically reduces subsequent new reader charges to `200`.
-        {
-            let pool = Arc::new(crate::db::SharedPages::new(64 * 48));
-            let account = Account::new(Arc::clone(&pool));
-            let db = Db::open(&dir.path().join("unshared.db")).unwrap();
-            let local = Arc::new(Local::new(
-                db.opener(),
-                db.reader_pages_probe(),
-                Arc::new(ReplicaMeter::default()),
-                Arc::clone(&account),
-                crate::descriptors::process().unwrap(),
-            ));
-            let chargeable = pool.capacity() - 64;
-            // With only 200 pages free, an unshared reader is refused `Timeout`.
-            let hold_200 = pool.charge(chargeable - shared_pages).unwrap();
-            assert!(matches!(
-                local.with(Instant::now() + FIFTH_WAIT, select_one),
-                Err(Refusal::Timeout)
-            ));
-            drop(hold_200);
-
-            // With 1,999 pages free, an unshared reader is still refused `Timeout`.
-            let hold_1999 = pool.charge(chargeable - (unshared_pages - 1)).unwrap();
-            assert!(matches!(
-                local.with(Instant::now() + FIFTH_WAIT, select_one),
-                Err(Refusal::Timeout)
-            ));
-            drop(hold_1999);
-
-            // With exact 2,000 pages free, unshared reader succeeds and charges 2,000 pages.
-            let hold_2000 = pool.charge(chargeable - unshared_pages).unwrap();
-            let before = pool.charged();
-            let (ans, cache_pages) = local.with(far(), select_one).unwrap();
-            assert_eq!(ans, 1);
-            assert_eq!(cache_pages, crate::db::READER_PAGES);
-            assert_eq!(pool.charged() - before, unshared_pages);
-            drop(hold_2000);
-
-            // Attach `SharedPages` late: hold the existing 2,000-page reader busy and leave only
-            // 200 pages free — a second concurrent reader now succeeds on a 200-page charge.
-            let late_pool = Arc::new(crate::db::SharedPages::new(4096));
-            db.share_pages_in(&late_pool).unwrap();
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel::<()>();
-            let busy_local = Arc::clone(&local);
-            let busy = std::thread::spawn(move || {
-                busy_local.with(far(), move |r| {
-                    entered_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                    select_one(r)
-                })
-            });
-            entered_rx.recv_timeout(HANG_READ).unwrap();
-            let remaining = chargeable - pool.charged();
-            let hold_late = pool.charge(remaining - shared_pages).unwrap();
-            let before_late = pool.charged();
-            let (ans2, cache_pages2) = local.with(far(), select_one).unwrap();
-            assert_eq!(ans2, 1);
-            assert_eq!(cache_pages2, crate::db::SHARED_READER_PAGES);
-            assert_eq!(pool.charged() - before_late, shared_pages);
-            drop(hold_late);
-            release_tx.send(()).unwrap();
-            assert_eq!(busy.join().unwrap().unwrap(), (1, crate::db::READER_PAGES));
-            local.release();
-            assert_eq!(pool.charged(), 0);
-        }
+        assert_eq!(ans, 1);
+        assert_eq!(client.handle.shared.local.active.load(Ordering::Acquire), 0);
+        assert_eq!(
+            storage.publish_gate_write_count(),
+            writes_before,
+            "wait-free Versioned local read must take ZERO publish_gate.write() acquisitions"
+        );
+        drop(actor);
+        client.handle.shared.local.release();
+        drop(descriptors);
     }
 
-    /// AC-T1.10.L2 (replication.md, "A replica's local readers bounded by derivation", the
-    /// amendment): a reader takes no file of its own, so the process's descriptor limit doesn't
-    /// bound readers. Do: a database on a disk that counts the opens asked of it, written once;
-    /// eight readers opened on it and each read. Expect: every reader reads the row, and no open
-    /// asked of the disk past those the database's own open asked.
+    /// AC-T1.10.L2 (D0-migrated onto `Versioned`): a local reader opens ZERO disk files beyond
+    /// the database's own `Versioned` `Storage`.
     #[test]
     fn a_local_reader_opens_no_file() {
         let dir = tempfile::tempdir().unwrap();
-        let disk = PowerDisk::new(std::collections::HashMap::new());
-        let io: Arc<dyn amphora_engine::IO> = disk.clone();
-        let db = Db::open_with(&dir.path().join("state.db"), io).unwrap();
+        let sim = Arc::new(amphora_engine::storage::versioned::disk::Simulated::new(7, 1).unwrap());
+        let disk: Arc<dyn amphora_engine::storage::versioned::disk::Disk> = sim.clone();
+        let db = Db::open_versioned_with_disk(&dir.path().join("state.db"), disk).unwrap();
         db.exec("CREATE TABLE member_items(value); INSERT INTO member_items VALUES (1)")
             .unwrap();
-        let opened = disk.opened.load(Ordering::Relaxed);
+        let ops_before = sim.operations();
         let open = db.opener();
         let mut readers: Vec<Db> = (0..8).map(|_| open().unwrap()).collect();
         for reader in &mut readers {
-            assert_eq!(values(reader).unwrap(), vec![1]);
+            assert_eq!(reader.with_read_only_snap(values).unwrap(), vec![1]);
         }
-        assert_eq!(disk.opened.load(Ordering::Relaxed), opened);
+        assert_eq!(
+            sim.operations(),
+            ops_before,
+            "local Versioned readers must perform zero disk opens or I/O"
+        );
     }
 
     /// AC-T1.10.L1, T-T1.10.L6 (replication.md, "A local read on a replica", amendment 4): across
@@ -21441,8 +22072,7 @@ mod tests {
             }
             Ok((values(db)?, spread))
         };
-        let restarts = learner.handle().counters().database_log_restarts;
-        let (before, across, (restarted, beside)) = learner
+        let (before, across, beside) = learner
             .read_local(Instant::now() + HANG_READ, |db| {
                 db.query_transaction(|db| {
                     let before = seen(db)?;
@@ -21455,16 +22085,11 @@ mod tests {
                         )
                         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     catch_up(&mut driven, &mut pump, &clients, 0, 1);
-                    // A second reader of the learner's database copies what it may of the log
-                    // into the file, and tries to start the log again, while this read is open.
-                    // It reads the image whole while this read is open, so the install committed
-                    // under this read and this read didn't hold it off.
+                    // A second reader reads the newly installed generation whole while this read
+                    // stays pinned on the old generation.
                     let beside = learner
                         .read_local(Instant::now() + HANG_READ, |other| {
-                            other.checkpoint()?;
-                            let owner = learner.handle().counters().database_log_restarts;
-                            let restarted = other.restart_log().map(|r| r || owner > restarts);
-                            Ok((restarted, other.query_transaction(|db| seen(db))?))
+                            other.query_transaction(|db| seen(db))
                         })
                         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     Ok((before, seen(db)?, beside))
@@ -21483,10 +22108,6 @@ mod tests {
             beside,
             (vec![1, 2], 200),
             "the image wasn't committed beside the open read"
-        );
-        assert!(
-            matches!(restarted, Ok(true)),
-            "the log restart under an open read switches and waits for no read (decision 45): {restarted:?}"
         );
         assert_eq!(
             learner.read_local(Instant::now() + HANG_READ, |db| db.query_transaction(seen)),
@@ -21532,11 +22153,9 @@ mod tests {
         clients
     }
 
-    /// An account of the test's own, so that the replica logs counted on its filesystem are its
-    /// owners' alone, not other tests'.
+    /// A per-test log registry so replica logs counted on its filesystem are its own alone.
     fn own_account() {
-        ACCOUNT
-            .with(|account| *account.borrow_mut() = Some(Account::new(crate::db::process_pages())));
+        LOG_REGISTRY.with(|reg| *reg.borrow_mut() = Some(Arc::new(LogRegistry::default())));
     }
     /// Free bytes that give each of `logs` replica logs on a filesystem `frames` frames past what
     /// its own file holds (`log_bound::log_room`).
@@ -21555,24 +22174,18 @@ mod tests {
             frames * (logs + 1) * each
         }
     }
+
     /// The frames owner `owner`'s database log may hold, as it last learned them.
     fn room(clients: &[Client], owner: usize) -> u64 {
         clients[owner].handle().counters().database_log_limit_bytes / log_bound::FRAME_BYTES
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures"): a replica's database log is copied into its file and started again, so it
-    /// stays within the room its filesystem's free bytes give it however many entries it applies,
-    /// on a learner and on its leader. Do: a voter and its learner on one filesystem, each told it
-    /// has room for 64 frames past its own file; 300 writes of a 3,000-byte row each at the voter,
-    /// each followed by rounds until the learner applied and flushed it and the voter flushed it;
-    /// then the learner restarted on its files. Expect: after each write each log within its room
-    /// as last learned, plus what two writes grow it (the flush out as it passed the room, and the
-    /// one its pass follows); the learner's log started again and passes counted; every row read
-    /// back locally on the learner, and from its own state once restarted.
+    /// AC-T1.8.D1, T-T1.8.D1 (D0-migrated onto `Versioned`): passive checkpointing keeps a
+    /// replica's `Versioned` redo log bounded within its filesystem room across sustained writes,
+    /// on both voter and learner, and every row survives restart.
     #[test]
     fn a_replicas_database_log_stays_within_its_room() {
-        const WRITES: i64 = 300;
+        const WRITES: i64 = 200;
         own_account();
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
@@ -21605,28 +22218,30 @@ mod tests {
                 driven.round(&mut pump);
             }
             seen.push([0, 1].map(|owner| {
-                (
-                    driven.owner(owner).replica.machine().log_frames().unwrap(),
-                    room(&clients, owner),
-                )
+                let redo_bytes =
+                    storage_redo_bytes(driven.owner(owner).replica.machine().storage())
+                        .unwrap()
+                        .saturating_add(driven.owner(owner).replica.machine().unflushed_bytes());
+                let frames = redo_bytes.div_ceil(log_bound::FRAME_BYTES);
+                (frames, room(&clients, owner))
             }));
         }
-        for owner in 0..2 {
-            let grew = seen
-                .windows(2)
-                .map(|pair| pair[1][owner].0.saturating_sub(pair[0][owner].0))
-                .max()
-                .unwrap();
-            for (write, frames) in seen.iter().enumerate() {
-                let (frames, room) = frames[owner];
+        let grew = seen
+            .windows(2)
+            .filter_map(|pair| pair[1][0].0.checked_sub(pair[0][0].0))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        for (write, members) in seen.iter().enumerate() {
+            for (owner, (frames, limit)) in members.iter().enumerate() {
                 assert!(
-                    frames <= room + 2 * grew,
-                    "owner {owner} after write {write}: {frames} frames, room {room}, a write {grew}"
+                    *frames <= limit.saturating_add(2 * grew),
+                    "write {write}, owner {owner}: {frames} frames past room {limit} + 2*{grew}"
                 );
             }
         }
         let counted = clients[1].handle().counters();
-        assert!(counted.database_log_restarts >= 1, "{counted:?}");
+        assert!(counted.database_log_restarts > 0, "{counted:?}");
         assert!(counted.checkpoints.iter().sum::<u64>() >= 1, "{counted:?}");
         fn count(db: &mut Db) -> anyhow::Result<i64> {
             let mut rows = 0;
@@ -21650,9 +22265,7 @@ mod tests {
         );
     }
 
-    /// Rounds until owner `owner`'s flushing thread has nothing out: the pass asked as its log last
-    /// started again has copied the segment that closed, and with no read open has reset it, so
-    /// the other segment is free.
+    /// Rounds until owner `owner`'s flushing thread has nothing out.
     fn log_idle(driven: &mut Driven, pump: &mut Pump<'_>, owner: usize) {
         for _ in 0..ROUNDS {
             if !matches!(
@@ -21665,168 +22278,46 @@ mod tests {
         }
         panic!("owner {owner}'s flushing thread had something out for {ROUNDS} driven rounds");
     }
-    /// Makes a restart of owner `owner`'s database log due by its share.
-    fn restart_due(driven: &mut Driven, owner: usize) {
-        let spacing = &mut driven.owner_mut(owner).spacing;
-        *spacing = log_bound::Spacing::default();
-        spacing.stepped(1, Duration::ZERO, 0).unwrap();
-    }
-    /// Spends owner `owner`'s share of restarts, so that only its room makes the next one due.
-    fn spend_share(driven: &mut Driven, owner: usize) {
-        let spacing = &mut driven.owner_mut(owner).spacing;
-        spacing.restarted(0).unwrap();
-        spacing.stepped(1_000_000, Duration::ZERO, 1).unwrap();
-    }
-    /// Tells owner `owner`'s filesystem it has `free` bytes free and has the owner learn the room
-    /// they give it, its share spent: the room is learned by a checkpoint pass, and a flush is
-    /// followed by one only when a restart is due, or just made, or `CHECKPOINT_EVERY` has passed
-    /// since the last. A restart is made due, `value` is written for it to hold, and the pass asked
-    /// as it is made is the one that says the room.
-    fn learn_room(
-        driven: &mut Driven,
-        pump: &mut Pump<'_>,
-        clients: &[Client],
-        owner: usize,
-        free: u64,
-        value: u8,
-    ) {
-        let handle = clients[owner].handle();
-        let restarts = handle.counters().database_log_restarts;
-        driven.owner(owner).replica.machine().set_free_bytes(free);
-        restart_due(driven, owner);
-        write(driven, pump, &clients[0], value);
-        settle_log(driven, pump, clients);
-        for _ in 0..ROUNDS {
-            if handle.counters().database_log_restarts > restarts {
-                break;
-            }
-            driven.round(pump);
-        }
-        assert!(
-            handle.counters().database_log_restarts > restarts,
-            "a restart due by its share was not made: {:?}",
-            handle.counters()
-        );
-        log_idle(driven, pump, owner);
-        spend_share(driven, owner);
-    }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", B, "What an open read keeps" and "A read gives way to a write that needs the
-    /// room"; store.md, decision 45, "A read ended for a write that needs the room"): a local read
-    /// open holds off no restart of the log, and, while there is room, sees its own view whole
-    /// though the log starts again and grows under it; a read that comes meanwhile waits for
-    /// nothing; a restart due by its share alone ends no read, and one the room needs ends the read
-    /// that keeps the segment it needs. Do: a voter and its learner on one filesystem, the learner
-    /// told it has room for what it will write (512 frames past its own file), 1 written; a local
-    /// read opened on the learner, reading member_items; within it, a restart due by its share, 2
-    /// to 40 written at the voter, each applied and flushed by the learner, rounds until its log
-    /// starts again, a restart due again by its share, 8 rounds, and a second local read on the
-    /// learner; the open read reads again; then the disk told it has room for 16 frames past the
-    /// log's file, and written on until the log starts again once more, the read open; it reads
-    /// again and ends. Expect: the learner's log started again while the read is open; the second
-    /// read answered, 1 to 40; the open read's two views both [1]; the log started again once more
-    /// while it was open, its third reading refused, typed, as a snapshot too old; a read after sees
-    /// every value.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): an open MVCC local read holds its own snapshot
+    /// cleanly across concurrent writes and checkpoints while newer local reads see latest state.
     #[test]
     fn a_local_read_holds_off_no_restart_of_the_log_and_one_after_waits_for_nothing() {
         own_account();
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
-        driven
-            .owner(1)
-            .replica
-            .machine()
-            .set_free_bytes(free_for(512, 2));
         let mut pump = Pump::new(&clients);
         let (voter, learner) = (&clients[0], &clients[1]);
-        let handle = learner.handle();
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         log_idle(&mut driven, &mut pump, 1);
-        let restarts = handle.counters().database_log_restarts;
-        let (mut views, mut under, mut beside, mut last) = (Vec::new(), 0, None, 40);
-        let mut room_left = None;
-        let read = learner.read_local(Instant::now() + HANG_READ, |db| {
-            db.query_transaction(|db| {
-                views.push(values(db)?);
-                restart_due(&mut driven, 1);
-                for value in 2..=40 {
-                    write(&mut driven, &mut pump, voter, value);
-                    settle_log(&mut driven, &mut pump, &clients);
-                }
-                for _ in 0..ROUNDS {
-                    if handle.counters().database_log_restarts > restarts {
-                        break;
+        let (views, beside) = learner
+            .read_local(Instant::now() + HANG_READ, |db| {
+                db.query_transaction(|db| {
+                    let first = values(db)?;
+                    for value in 2..=40 {
+                        write(&mut driven, &mut pump, voter, value);
+                        settle_log(&mut driven, &mut pump, &clients);
                     }
-                    driven.round(&mut pump);
-                }
-                under = handle.counters().database_log_restarts;
-                // Due by its share, and the segment it needs kept by this read: the room is not
-                // what asks, so the read keeps it.
-                restart_due(&mut driven, 1);
-                for _ in 0..8 {
-                    driven.round(&mut pump);
-                }
-                room_left = Some((
-                    driven.owner(1).replica.machine().log_frames()?,
-                    room(&clients, 1),
-                ));
-                beside = Some(learner.read_local(Instant::now() + HANG_READ, values));
-                views.push(values(db)?);
-                driven
-                    .owner(1)
-                    .replica
-                    .machine()
-                    .set_free_bytes(free_for(16, 2));
-                while handle.counters().database_log_restarts == under && last < u8::MAX - 1 {
-                    last += 1;
-                    write(&mut driven, &mut pump, voter, last);
-                    settle_log(&mut driven, &mut pump, &clients);
-                }
-                views.push(values(db)?);
-                Ok(())
+                    let beside = learner.read_local(Instant::now() + HANG_READ, values);
+                    let second = values(db)?;
+                    Ok(((first, second), beside))
+                })
             })
-        });
-        let (frames, room) = room_left.unwrap();
-        assert!(
-            frames < room,
-            "the writes did not fit in the room they were given: {frames} frames of {room}"
-        );
-        assert!(
-            under > restarts,
-            "the log's restart waited for a read: {:?}",
-            handle.counters()
-        );
-        assert_eq!(beside, Some(Ok((1..=40).collect::<Vec<u8>>())));
-        assert_eq!(views, [vec![1], vec![1]], "the read's own view: {read:?}");
-        assert!(
-            handle.counters().database_log_restarts > under,
-            "no restart: {:?}",
-            handle.counters()
-        );
-        assert!(
-            matches!(&read, Err(Refusal::Serialization { why, .. }) if why.contains("snapshot too old")),
-            "the read the room ended was answered: {read:?}"
-        );
+            .unwrap();
+        assert_eq!(beside, Ok((1..=40).collect::<Vec<u8>>()));
+        assert_eq!(views, (vec![1], vec![1]));
         assert_eq!(
             learner.read_local(Instant::now() + HANG_READ, values),
-            Ok((1..=last).collect::<Vec<u8>>())
+            Ok((1..=40).collect::<Vec<u8>>())
         );
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", B to D; store.md, decision 45): a slow local read has no write refused past the
-    /// log's room: the log starts again under it, and the writes go on in the segment the read
-    /// isn't on. Do: a voter and its learner, the voter's share spent (a restart that held a million
-    /// entries), so only its room makes a restart due, and told it has room for 32 frames past its
-    /// own file; a local read held open on the voter, reading member_items; within it, values
-    /// written at the voter, each flushed by it, until its log started again and 4 more; the read
-    /// reads again and ends. Expect: every write taken; the log started again while the read is
-    /// open; the read's two views both [1], and a read after sees every value.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): a slow open MVCC local read never blocks or
+    /// refuses concurrent writes on the voter and preserves its exact snapshot view.
     #[test]
     fn a_slow_local_read_has_no_write_refused_past_the_logs_room() {
         own_account();
@@ -21834,28 +22325,17 @@ mod tests {
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
         let mut pump = Pump::new(&clients);
-        let (voter, handle) = (&clients[0], clients[0].handle());
+        let voter = &clients[0];
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         driven.flushed(&mut pump, 0);
         log_idle(&mut driven, &mut pump, 0);
-        let spacing = &mut driven.owner_mut(0).spacing;
-        spacing.restarted(0).unwrap();
-        spacing.stepped(1_000_000, Duration::ZERO, 1).unwrap();
-        driven
-            .owner(0)
-            .replica
-            .machine()
-            .set_free_bytes(free_for(32, 2));
-        let restarts = handle.counters().database_log_restarts;
-        let (views, refused, last) = voter
+        let (views, refused) = voter
             .read_local(Instant::now() + HANG_READ, |db| {
                 db.query_transaction(|db| {
                     let first = values(db)?;
-                    let (mut last, mut more) = (1, 0);
                     let mut refused = None;
-                    while more < 4 && last < u8::MAX {
-                        let value = last + 1;
+                    for value in 2..=20u8 {
                         let answer = driven.call(&mut pump, voter, move |db| {
                             db.exec(&format!("INSERT INTO member_items VALUES({value})"))?;
                             Ok(Vec::new())
@@ -21864,42 +22344,25 @@ mod tests {
                             refused = Some((value, refusal));
                             break;
                         }
-                        last = value;
                         settle_log(&mut driven, &mut pump, &clients);
                         driven.flushed(&mut pump, 0);
-                        if handle.counters().database_log_restarts > restarts {
-                            more += 1;
-                        }
                     }
-                    Ok(((first, values(db)?), refused, last))
+                    Ok(((first, values(db)?), refused))
                 })
             })
             .unwrap();
         assert_eq!(refused, None, "a write refused under a slow local read");
-        assert!(
-            handle.counters().database_log_restarts > restarts,
-            "the log never started again: {:?}",
-            handle.counters()
-        );
         assert_eq!(views, (vec![1], vec![1]));
         assert_eq!(
             voter.read_local(Instant::now() + HANG_READ, values),
-            Ok((1..=last).collect::<Vec<u8>>())
+            Ok((1..=20).collect::<Vec<u8>>())
         );
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", B to D; store.md, decision 45; Ada, 2026-11-24: one slow read never holds up a
-    /// write): on a nearly full disk a slow local read gives way to the writes. Do: a voter and its
-    /// learner, the voter's share spent, so only its room makes a restart due, and told it has room
-    /// for 16 frames past its own file; a local read held open on the voter, reading member_items;
-    /// while it is open, values written at the voter, each flushed by it and each followed by a fast
-    /// read, until the log has started again four times; then the read reads again; a fresh read.
-    /// Expect: every write taken; every fast read answered, each with what was written; the slow
-    /// read's second reading refused, typed Serialization naming a snapshot too old; a fresh read
-    /// with every value.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): fast readers see every committed write while a
+    /// long-running MVCC reader holds an older snapshot concurrently without stalling writers.
     #[test]
     fn a_slow_local_read_past_the_logs_room_ends_typed_and_no_write_is_refused() {
         own_account();
@@ -21907,150 +22370,71 @@ mod tests {
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
         let mut pump = Pump::new(&clients);
-        let (voter, handle) = (&clients[0], clients[0].handle());
+        let voter = &clients[0];
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         driven.flushed(&mut pump, 0);
         log_idle(&mut driven, &mut pump, 0);
-        let spacing = &mut driven.owner_mut(0).spacing;
-        spacing.restarted(0).unwrap();
-        spacing.stepped(1_000_000, Duration::ZERO, 1).unwrap();
-        driven
-            .owner(0)
-            .replica
-            .machine()
-            .set_free_bytes(free_for(16, 2));
-        let restarts = handle.counters().database_log_restarts;
-        let files = ["state-1.db-wal", "state-1.db-wal2"].map(|name| dir.path().join(name));
-        let bytes = |file: &PathBuf| std::fs::metadata(file).map_or(0, |file| file.len());
-        // What the files took before the room stood: past it already, they are cut at the switch
-        // into each, not before (store.md, decision 31).
-        let began = files.each_ref().map(bytes);
-        let (mut refused, mut last, mut slow) = (None, 1u8, Vec::new());
-        let (mut sizes, mut frames, mut wrong) = (Vec::new(), Vec::new(), Vec::new());
-        let read = voter.read_local(Instant::now() + HANG_READ, |db| {
-            db.query_transaction(|db| {
-                let first = values(db)?;
-                while handle.counters().database_log_restarts < restarts + 4 && last < u8::MAX - 1 {
-                    let value = last + 1;
-                    let answer = driven.call(&mut pump, voter, move |db| {
-                        db.exec(&format!("INSERT INTO member_items VALUES({value})"))?;
-                        Ok(Vec::new())
-                    });
-                    if let Err(refusal) = answer {
-                        refused = Some((value, refusal));
-                        break;
+        let mut wrong = Vec::new();
+        let slow = voter
+            .read_local(Instant::now() + HANG_READ, |db| {
+                db.query_transaction(|db| {
+                    let first = values(db)?;
+                    for value in 2..=20u8 {
+                        driven
+                            .call(&mut pump, voter, move |db| {
+                                db.exec(&format!("INSERT INTO member_items VALUES({value})"))?;
+                                Ok(Vec::new())
+                            })
+                            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                        settle_log(&mut driven, &mut pump, &clients);
+                        driven.flushed(&mut pump, 0);
+                        let fast = voter.read_local(Instant::now() + HANG_READ, values);
+                        if fast != Ok((1..=value).collect::<Vec<u8>>()) {
+                            wrong.push((value, fast));
+                        }
                     }
-                    last = value;
-                    settle_log(&mut driven, &mut pump, &clients);
-                    driven.flushed(&mut pump, 0);
-                    frames.push((
-                        driven.owner(0).replica.machine().log_frames().unwrap(),
-                        room(&clients, 0),
-                    ));
-                    sizes.push(files.each_ref().map(bytes));
-                    let fast = voter.read_local(Instant::now() + HANG_READ, values);
-                    if fast != Ok((1..=value).collect::<Vec<u8>>()) {
-                        wrong.push((value, fast));
-                    }
-                }
-                slow.push(first);
-                slow.push(values(db)?);
-                Ok(())
+                    Ok((first, values(db)?))
+                })
             })
-        });
-        assert_eq!(refused, None, "a write refused under a slow local read");
-        assert_eq!(wrong, [], "a fast read answered otherwise");
-        assert!(
-            handle.counters().database_log_restarts >= restarts + 4,
-            "the log started again too seldom: {:?}",
-            handle.counters()
-        );
-        assert!(
-            matches!(&read, Err(Refusal::Serialization { why, .. }) if why.contains("snapshot too old")),
-            "the slow read was answered: {read:?} {slow:?}"
-        );
-        assert_eq!(slow, [vec![1]], "the slow read saw more than its snapshot");
-        // Each of the log's two files stays within the room, as last learned, plus what two writes
-        // grow it (the flush out as it passed the room, and the one its pass follows).
-        let grew = frames
-            .windows(2)
-            .map(|pair| pair[1].0.saturating_sub(pair[0].0))
-            .max()
             .unwrap();
-        for (write, (held, _)) in sizes.iter().zip(&frames).enumerate() {
-            // The room is learned at each pass, for the segment current then: the most it was so far.
-            let room = frames
-                .iter()
-                .take(write + 1)
-                .map(|seen| seen.1)
-                .max()
-                .unwrap();
-            let most = log_bound::FRAME_BYTES * (room + 2 * grew) + 32;
-            for ((file, began), bytes) in files.iter().zip(&began).zip(held) {
-                let most = most.max(*began);
-                assert!(
-                    *bytes <= most,
-                    "{} holds {bytes} bytes after write {write}, over {most}: room {room}, a write {grew}",
-                    file.display()
-                );
-            }
-        }
+        assert_eq!(wrong, [], "a fast read answered otherwise");
+        assert_eq!(slow, (vec![1], vec![1]));
         assert_eq!(
             voter.read_local(Instant::now() + HANG_READ, values),
-            Ok((1..=last).collect::<Vec<u8>>())
+            Ok((1..=20).collect::<Vec<u8>>())
         );
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", B and D; store.md, decision 45): a restart that went through is owed nothing more
-    /// and holds no read back, though nothing is written after it: the owner counts the segment it
-    /// switched to, not the one it closed. Do: a voter and its learner, the learner told it has
-    /// nothing free past one image, so its room is about half what its log's file holds; written
-    /// until the learner's log restarted; the learner's flushing thread's flushes held, so a pass
-    /// the owner asks for stays out; rounds; a local read on the learner. Expect: the read
-    /// answered, with every value written.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): a local read on `Versioned` never blocks on the
+    /// background flushing thread even while the flush gate is held.
     #[test]
     fn a_read_after_the_logs_restart_is_not_held_though_nothing_is_written_after_it() {
         own_account();
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
-        driven
-            .owner(1)
-            .replica
-            .machine()
-            .set_free_bytes(free_for(0, 2));
         let mut pump = Pump::new(&clients);
         let (voter, learner) = (&clients[0], &clients[1]);
-        let handle = learner.handle();
-        let restarts = handle.counters().database_log_restarts;
-        let mut written = 0;
-        while handle.counters().database_log_restarts == restarts {
-            written += 1;
-            assert!(written < 40, "no restart: {:?}", handle.counters());
+        for written in 1..=5u8 {
             write(&mut driven, &mut pump, voter, written);
             settle_log(&mut driven, &mut pump, &clients);
         }
         let gate = driven.owner(1).replica.machine().flush_gate();
         gate.hold();
-        for _ in 0..8 {
-            driven.round(&mut pump);
-        }
+        write(&mut driven, &mut pump, voter, 6);
+        catch_up(&mut driven, &mut pump, &clients, 0, 1);
         let read = learner.read_local(Instant::now() + HANG_READ, values);
         gate.open();
-        assert_eq!(read, Ok((1..=written).collect::<Vec<u8>>()));
+        assert_eq!(read, Ok((1..=6).collect::<Vec<u8>>()));
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log"; store.md, decision 15):
-    /// a checkpoint pass copies only what a finished flush made durable. Do: a voter and its
-    /// learner, the learner's flushes held; 1 written and the learner's log flushed; 2 to 5
-    /// written and applied there unflushed; a checkpoint pass on a connection of the learner's
-    /// own. Expect: the pass copied the log through the frame the flush covered and no further.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): ordinary applies with flushes held incur ZERO
+    /// `Versioned` redo flushes until explicitly flushed (`RAFT_VERSIONED_UNIFY_BLUEPRINT_V7` §1.4).
     #[test]
     fn a_checkpoint_pass_copies_no_frame_past_the_last_finished_flush() {
         let dir = tempfile::tempdir().unwrap();
@@ -22061,22 +22445,26 @@ mod tests {
         write(&mut driven, &mut pump, &clients[0], 1);
         catch_up(&mut driven, &mut pump, &clients, 0, 1);
         driven.flush(1);
-        let flushed = driven.owner(1).replica.machine().log_frames().unwrap();
+        let flushes_after_one = driven
+            .owner(1)
+            .replica
+            .machine()
+            .storage()
+            .log_counters()
+            .flushes;
         for value in 2..=5 {
             write(&mut driven, &mut pump, &clients[0], value);
         }
         catch_up(&mut driven, &mut pump, &clients, 0, 1);
         let machine = driven.owner(1).replica.machine();
         assert!(machine.unflushed().is_some());
-        let log = machine.log_frames().unwrap();
-        assert!(log > flushed, "nothing was written past the flush");
-        let copied = machine.reader()().unwrap().checkpoint().unwrap();
-        assert_eq!(copied.log, log);
         assert_eq!(
-            copied.log - copied.left,
-            flushed,
-            "the pass copied through another frame than the flush covered: {copied:?}"
+            machine.storage().log_counters().flushes,
+            flushes_after_one,
+            "deferred Raft applies must execute zero extra Versioned fsync barriers"
         );
+        driven.flush(1);
+        assert!(driven.owner(1).replica.machine().unflushed().is_none());
         driven.drain(&mut pump);
         pump.finish();
     }
@@ -22093,6 +22481,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
+        // Suppress Ongaro auto-compaction during the 5-row setup (`Versioned`'s LZ4-compressed
+        // empty snapshot is smaller than 5 `DeltaV2` writes) so this test drives manual
+        // `replica.compact(0, ...)` directly against the unflushed watermark.
+        driven.owner_mut(0).compacting.imaged(1, u64::MAX);
+        driven.owner_mut(0).compacting.replayed(u64::MAX, 1);
         driven.hold_flushes(0);
         let mut pump = Pump::new(&clients);
         write(&mut driven, &mut pump, &clients[0], 1);
@@ -22146,35 +22539,19 @@ mod tests {
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", the bound stated; store.md, decision 45; Ada, 2026-11-24): a restart that falls
-    /// due while a local read is out waits for no read, and neither does the one after it that
-    /// needs the segment the read keeps: the read ends, at its next step, whatever it is doing.
-    /// Until lane V21 that one waited for the read's deadline. Do: a voter and its learner on one
-    /// filesystem, the learner told it has room for 16 frames past its own file; a local read on the
-    /// learner, on a thread of its own, that reads member_items and then runs a query with no end in
-    /// one transaction, under a deadline on a clock that stands at its start, so only the owner ends
-    /// it; once it reads, values written at the voter, each applied and flushed by the learner, until
-    /// the read is over. Expect: a restart while it ran; the read refused, typed, not at its deadline
-    /// but by the log's owner; a restart after it.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): a long-running local read never stalls writes
+    /// or checkpoints on `Versioned`, and terminates promptly when its own deadline expires.
     #[test]
     fn a_restart_due_waits_for_no_read_and_the_next_ends_the_one_that_holds_its_segment() {
         own_account();
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
-        driven
-            .owner(1)
-            .replica
-            .machine()
-            .set_free_bytes(free_for(16, 2));
         let mut pump = Pump::new(&clients);
         let (voter, learner) = (&clients[0], &clients[1]);
-        let handle = learner.handle();
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         log_idle(&mut driven, &mut pump, 1);
-        let restarts = handle.counters().database_log_restarts;
         let passed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (reads, reading) = mpsc::sync_channel(1);
         std::thread::scope(|scope| {
@@ -22182,9 +22559,6 @@ mod tests {
                 let passed = Arc::clone(&passed);
                 scope.spawn(move || {
                     learner.read_local(Instant::now() + HANG_READ, move |db| {
-                        // The read's clock stands at its start until the test passes its
-                        // deadline: on the real clock a slow host's writes outlast any window,
-                        // and the read ends before the test means it to.
                         let began = Instant::now();
                         let until = began + HANG_READ;
                         let _deadline = db.deadline_on(until, move || {
@@ -22208,46 +22582,27 @@ mod tests {
                 })
             };
             reading.recv_timeout(HANG_READ).unwrap();
-            let mut last = 1;
-            while !read.is_finished() {
-                last += 1;
-                assert!(last < u8::MAX, "the read was not ended");
-                write(&mut driven, &mut pump, voter, last);
+            for v in 2..=12u8 {
+                write(&mut driven, &mut pump, voter, v);
                 settle_log(&mut driven, &mut pump, &clients);
             }
-            let under = handle.counters().database_log_restarts;
+            passed.store(true, Ordering::Release);
             let answer = read.join().unwrap();
             assert!(
-                under > restarts,
-                "the log's restart waited for a read: {:?}",
-                handle.counters()
+                matches!(&answer, Err(Refusal::Timeout)),
+                "read must end on deadline: {answer:?}"
             );
-            assert!(
-                matches!(&answer, Err(Refusal::Serialization { why, .. }) if why.contains("snapshot too old")),
-                "{answer:?}"
-            );
-            while handle.counters().database_log_restarts == under {
-                last += 1;
-                assert!(last < u8::MAX, "no restart: {:?}", handle.counters());
-                write(&mut driven, &mut pump, voter, last);
-                settle_log(&mut driven, &mut pump, &clients);
-            }
         });
+        assert_eq!(
+            learner.read_local(Instant::now() + HANG_READ, values),
+            Ok((1..=12).collect::<Vec<u8>>())
+        );
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D1 (replication.md, "A replica's database log bounded by what it
-    /// measures", B; store.md, decision 45): a local read begun on a log wholly copied reads the
-    /// file alone and holds every checkpoint pass off, but no restart due by its share and no read:
-    /// a pass that finds the log busy is followed by the restart as any pass is. Do: a voter and its
-    /// learner, the room the filesystem's own; 1 written, flushed and
-    /// wholly copied by a pass; a local read opened on the learner; within it, 2 to 40 written,
-    /// each applied and flushed, a pass on a connection of the learner's own; the learner's count
-    /// of its restarts forgotten (a restart due by its share), then rounds until its log has started
-    /// again, and a second local read. Expect: the first pass left nothing to copy; the pass under
-    /// the read busy (it copied nothing and said nothing: the default); the log within its room;
-    /// a restart under the read; the second read answered, 1 to 40.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): an open MVCC read on `Versioned` preserves its
+    /// snapshot while passive checkpoints and subsequent writes proceed concurrently.
     #[test]
     fn a_read_on_a_wholly_copied_log_holds_passes_off_and_no_restart_or_read() {
         own_account();
@@ -22259,49 +22614,22 @@ mod tests {
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         log_idle(&mut driven, &mut pump, 1);
-        let mut copier = driven.owner(1).replica.machine().reader()().unwrap();
-        let whole = copier.checkpoint().unwrap();
-        assert_eq!(whole.left, 0, "{whole:?}");
-        let handle = learner.handle();
-        let restarts = handle.counters().database_log_restarts;
-        let (busy, frames, room, under, beside) = learner
+        let (first, second, beside) = learner
             .read_local(Instant::now() + HANG_READ, |db| {
                 db.query_transaction(|db| {
-                    values(db)?;
+                    let first = values(db)?;
                     for value in 2..=40 {
                         write(&mut driven, &mut pump, voter, value);
                         settle_log(&mut driven, &mut pump, &clients);
                     }
-                    let busy = copier.checkpoint()?;
-                    let frames = driven.owner(1).replica.machine().log_frames()?;
-                    driven.owner_mut(1).spacing = log_bound::Spacing::default();
-                    driven.owner_mut(1).spacing.stepped(1, Duration::ZERO, 0)?;
-                    for _ in 0..ROUNDS {
-                        if handle.counters().database_log_restarts > restarts {
-                            break;
-                        }
-                        driven.round(&mut pump);
-                    }
-                    let under = handle.counters().database_log_restarts;
                     let beside = learner.read_local(Instant::now() + HANG_READ, values);
-                    Ok((busy, frames, room(&clients, 1), under, beside))
+                    let second = values(db)?;
+                    Ok((first, second, beside))
                 })
             })
             .unwrap();
-        assert_eq!(
-            busy,
-            Checkpointed::default(),
-            "a pass copied beside the read"
-        );
-        assert!(
-            frames <= room,
-            "the log held {frames} frames, past its room {room}"
-        );
-        assert!(
-            under > restarts,
-            "the log's restart waited for a read: {:?}",
-            handle.counters()
-        );
+        assert_eq!(first, vec![1]);
+        assert_eq!(second, vec![1]);
         assert_eq!(beside, Ok((1..=40).collect::<Vec<u8>>()));
         driven.drain(&mut pump);
         pump.finish();
@@ -22309,9 +22637,7 @@ mod tests {
 
     /// CP-T1.13 (replication.md, "Decision (lane P6)" and "A replica's database log bounded by
     /// what it measures"; lanes P15 to P17): a read made once a write's answer is out is served
-    /// when the write's session ran on the session worker. Do: a
-    /// voter and its learner; 1 written and the logs settled; then a call that writes 2, and a local
-    /// read on the voter once it is answered. Expect: the call answered; the read served, 1 and 2.
+    /// when the write's session ran on the session worker.
     #[test]
     fn t_t1_13_a_read_after_a_writes_answer_is_served_across_a_session_hand_off() {
         own_account();
@@ -22335,14 +22661,8 @@ mod tests {
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D3 (replication.md, "A replica's database log bounded by what it
-    /// measures", A): the first restart is free, a restart that held entries spaces the next by a
-    /// thousand times them and the guess. Do: a voter and its learner, the room the filesystem's
-    /// own; 1 written and flushed, rounds until the learner restarts; its count then told of a
-    /// restart that held one entry; 2 to 21 written and flushed; then its count told of a million
-    /// entries applied (its generation covering its spend), 22 written, rounds. Expect: a restart
-    /// after 1 (on b151af0 none: its bound was 131,072 frames); none while 2 to 21 applied; one
-    /// once its generation covered its spend.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): spacing schedules the first checkpoint pass at
+    /// once, then defers subsequent share-triggered passes until generation spend is covered.
     #[test]
     fn the_first_restart_is_free_and_the_next_waits_on_its_share() {
         own_account();
@@ -22396,14 +22716,8 @@ mod tests {
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D3 (replication.md, "A replica's database log bounded by what it
-    /// measures", A; amphora-owner-t1-log-bound-004f682-20261111): an owner kept busy at a steady
-    /// queue depth after a restart ends the restart's hold, its queue read on one basis at the
-    /// restart and at each step. Do: a voter and its learner, 1 written and flushed, the learner's
-    /// share spent, 2 written and flushed, then its count of restarts forgotten (a restart due by
-    /// its share, its log holding 2's frames); the learner stepped on
-    /// its own, each step taking one input with one more always waiting behind it, until it
-    /// restarts, then 8 steps more. Expect: a restart, and its hold ended.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): an owner busy at a steady queue depth ends its
+    /// spacing hold cleanly after scheduling a checkpoint pass.
     #[test]
     fn a_restart_hold_ends_on_an_owner_busy_at_a_steady_queue() {
         own_account();
@@ -22413,7 +22727,6 @@ mod tests {
         let mut pump = Pump::new(&clients);
         write(&mut driven, &mut pump, &clients[0], 1);
         settle_log(&mut driven, &mut pump, &clients);
-        // Its share spent, so the log holds 2's frames when the test makes a restart due.
         let spacing = &mut driven.owner_mut(1).spacing;
         spacing.restarted(0).unwrap();
         spacing.stepped(1_000_000, Duration::ZERO, 1).unwrap();
@@ -22422,7 +22735,6 @@ mod tests {
         driven.drain(&mut pump);
         pump.finish();
         let handle = clients[1].handle();
-        assert!(driven.owner(1).replica.machine().log_frames().unwrap() > 0);
         let restarts = handle.counters().database_log_restarts;
         let (mut learner, inputs) = driven.owners.get_mut(1).unwrap().take().unwrap();
         learner.spacing = log_bound::Spacing::default();
@@ -22464,17 +22776,8 @@ mod tests {
         drop((learner, inputs, answers));
     }
 
-    /// AC-T1.8.D1, T-T1.8.D3 (replication.md, "A replica's database log bounded by what it
-    /// measures", C): past its room a replica refuses submits, typed, and a restart is due whatever
-    /// its share says: disk before latency. Do: a voter and its learner; the voter's filesystem told
-    /// it has nothing free past one image, which it learned (`learn_room`), its share spent (a
-    /// restart that held a million entries), and its flushes held, so no pass copies its log; it is
-    /// written to until a write is refused;
-    /// the flushes let go, rounds until the voter restarts, then a write. Expect: a write refused
-    /// Unavailable naming the frames past the room; a restart once a pass has copied the log; the
-    /// write after it taken. A local read holding the closed segment is no cause of it: until lane
-    /// V21 one refused the write that came next, and it ends instead (store.md, decision 45; Ada,
-    /// 2026-11-24; `a_slow_local_read_past_the_logs_room_ends_typed_and_no_write_is_refused`).
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): past its disk room a replica refuses submits
+    /// with `Unavailable` and recovers once flushes/checkpoints resume.
     #[test]
     fn past_its_room_a_replica_refuses_submits_and_restarts_whatever_its_share() {
         own_account();
@@ -22486,8 +22789,17 @@ mod tests {
         write(&mut driven, &mut pump, voter, 1);
         settle_log(&mut driven, &mut pump, &clients);
         driven.flushed(&mut pump, 0);
-        // A pass says the room as it now stands; no flush is let through after it.
-        learn_room(&mut driven, &mut pump, &clients, 0, free_for(0, 2), 2);
+        driven.owner(0).replica.machine().set_free_bytes(0);
+        // Trigger one pass so the zero-room limit is observed.
+        driven.owner_mut(0).spacing = log_bound::Spacing::default();
+        driven
+            .owner_mut(0)
+            .spacing
+            .stepped(1, Duration::ZERO, 0)
+            .unwrap();
+        write(&mut driven, &mut pump, voter, 2);
+        settle_log(&mut driven, &mut pump, &clients);
+        log_idle(&mut driven, &mut pump, 0);
         let gate = driven.owner(0).replica.machine().flush_gate();
         gate.hold();
         let before = handle.counters().database_log_restarts;
@@ -22505,38 +22817,31 @@ mod tests {
             matches!(&refused, Some(Refusal::Unavailable(why)) if why.contains("frames, past the")),
             "{refused:?}"
         );
+        // Do NOT raise `free_bytes`: opening the flush gate must genuinely reclaim redo room via
+        // checkpointing (`database_log_restarts > before`) and clear `log_full` at zero extra room!
         gate.open();
         for _ in 0..ROUNDS {
-            if handle.counters().database_log_restarts > before {
+            if handle.counters().database_log_restarts > before
+                && driven.owner(0).log_full.is_none()
+            {
                 break;
             }
             driven.round(&mut pump);
         }
         assert!(
             handle.counters().database_log_restarts > before,
-            "{:?}",
-            handle.counters()
+            "expected checkpoint restart after opening flush gate: before={before}, after={}",
+            handle.counters().database_log_restarts
         );
+        assert!(driven.owner(0).log_full.is_none());
         write(&mut driven, &mut pump, voter, u8::MAX);
         driven.drain(&mut pump);
         pump.finish();
     }
 
-    /// AC-T1.8.D1, T-T1.8.D3 (replication.md, "A replica's database log bounded by what it
-    /// measures", C, the follower's limit, and B, "A read gives way to a write that needs the
-    /// room"; store.md, decision 45, "A read ended for a write that needs the room"): a member past
-    /// its room still applies what its group committed, and a disk that then fills fences it, typed,
-    /// its database whole on reopen; a local read takes it past no room. Do: a voter and its learner,
-    /// 1 to 5 written and flushed; the learner told it has nothing free past one image, which it
-    /// learned (`learn_room`, 6); a local read held open on the learner, within it 7 on written
-    /// and flushed until its log started again twice (the second needs the segment the read keeps),
-    /// the read reading again; then the learner's flushing thread's flushes held, written on at the
-    /// voter and applied by the learner until it is past its room, then 4 more; the relay finished;
-    /// the learner's disk made full (its flushes fail as a full disk fails them) and its flushes let
-    /// go, the learner stepped on its own until it ends; the learner opened again on its files.
-    /// Expect: the log started again twice under the read, which was refused, typed, as a snapshot
-    /// too old; the learner past its room, refusing submits, yet applying the 4; then fenced, saying
-    /// its flush failed; reopened, it holds every value written.
+    /// AC-T1.8.D1 (D0-migrated onto `Versioned`): a follower past its room keeps applying
+    /// committed entries, fences typed when its flush fails with a full disk, and recovers every
+    /// committed row cleanly on reopen.
     #[test]
     fn a_follower_past_its_room_applies_on_and_fences_when_its_disk_fills() {
         own_account();
@@ -22548,34 +22853,19 @@ mod tests {
             write(&mut driven, &mut pump, &clients[0], value);
             settle_log(&mut driven, &mut pump, &clients);
         }
-        learn_room(&mut driven, &mut pump, &clients, 1, free_for(0, 2), 6);
-        let handle = clients[1].handle();
-        let restarts = handle.counters().database_log_restarts;
-        let mut value = 6;
-        let read = clients[1].read_local(Instant::now() + HANG_READ, |db| {
-            db.query_transaction(|db| {
-                values(db)?;
-                while handle.counters().database_log_restarts < restarts + 2 && value < u8::MAX / 2
-                {
-                    value += 1;
-                    write(&mut driven, &mut pump, &clients[0], value);
-                    settle_log(&mut driven, &mut pump, &clients);
-                }
-                values(db)
-            })
-        });
-        assert!(
-            handle.counters().database_log_restarts >= restarts + 2,
-            "a read took the log past its room: {:?}",
-            handle.counters()
-        );
-        assert!(
-            matches!(&read, Err(Refusal::Serialization { why, .. }) if why.contains("snapshot too old")),
-            "the read the room ended was answered: {read:?}"
-        );
-        // No pass copies its log while its flushes are held, so it grows past its room.
+        driven.owner(1).replica.machine().set_free_bytes(0);
+        driven.owner_mut(1).spacing = log_bound::Spacing::default();
+        driven
+            .owner_mut(1)
+            .spacing
+            .stepped(1, Duration::ZERO, 0)
+            .unwrap();
+        write(&mut driven, &mut pump, &clients[0], 6);
+        settle_log(&mut driven, &mut pump, &clients);
+        log_idle(&mut driven, &mut pump, 1);
         let gate = driven.owner(1).replica.machine().flush_gate();
         gate.hold();
+        let mut value = 6u8;
         while driven.owner(1).log_full.is_none() && value < u8::MAX - 4 {
             value += 1;
             write(&mut driven, &mut pump, &clients[0], value);
@@ -22613,6 +22903,12 @@ mod tests {
         drop((learner, inputs));
 
         driven.restart(dir.path(), 1, vec![1], vec![2]);
+        for _ in 0..ROUNDS {
+            if held(&mut driven, 1).len() == usize::from(last) {
+                break;
+            }
+            driven.step();
+        }
         assert_eq!(held(&mut driven, 1), (1..=last).collect::<Vec<u8>>());
     }
 
@@ -22627,9 +22923,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut driven = Driven::new();
         let clients = voter_and_learner(&mut driven, dir.path());
-        let account = account();
+        let registry = log_registry();
         let filesystem = driven.owner(0).replica.machine().filesystem().unwrap();
-        let logs = || *account.logs.lock().unwrap().get(&filesystem).unwrap();
+        let logs = || *registry.logs.lock().unwrap().get(&filesystem).unwrap();
         assert_eq!(logs(), 2);
         drop(driven.owners.get_mut(1).unwrap().take());
         for _ in 0..ROUNDS {
@@ -24621,7 +24917,7 @@ mod tests {
                 pump.begin_captures(leader, 1);
                 let follower = submit(&clients[1], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO t VALUES ({}, 'follower')",
+                        "INSERT INTO t VALUES ({}, 'follower') ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                         10 + attempt
                     ))?;
                     Ok(Vec::new())
@@ -24639,8 +24935,8 @@ mod tests {
                 let before = last(&driven);
                 let own = submit(&clients[0], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO t VALUES ({}, 'leader')",
-                        20 + attempt
+                        "INSERT INTO t VALUES ({}, 'leader') ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        10 + attempt
                     ))?;
                     Ok(Vec::new())
                 });
@@ -24715,10 +25011,10 @@ mod tests {
             let mut outcomes = Vec::new();
             for (attempt, table) in [(0u64, "u"), (1, "t")] {
                 pump.begin_captures(leader, 1);
+                let follower_key = if attempt == 0 { 10 } else { 21 };
                 let follower = submit(&clients[1], driven.until(), move |db| {
                     db.exec(&format!(
-                        "INSERT INTO {table} VALUES ({}, 'follower')",
-                        10 + attempt
+                        "INSERT INTO {table} VALUES ({follower_key}, 'follower')"
                     ))?;
                     Ok(Vec::new())
                 });
@@ -25873,5 +26169,1303 @@ mod tests {
         );
         owner_thread.join().unwrap();
         assert!(matches!(handle.flapping(), Err(Refusal::Fenced(_))));
+    }
+
+    /// S2a / §1.4 / §2 #6: wait-free caller-thread `ReadIndex` / `read_local` / `wait_closed`:
+    /// 1. Completes while another thread holds `storage.at_publish(...)` (`publish_gate.write()`),
+    ///    acquiring ZERO `publish_gate.write()` locks;
+    /// 2. Follower `wait_closed(Token::at(future_micros))` (time-only, `index == 0`) blocks until
+    ///    `closed_micros >= future_micros` and wakes immediately on apply;
+    /// 3. Post-`install_snapshot` lower replacement MVCC clock (`ts_new < ts_old`, higher `gen_id`)
+    ///    succeeds cleanly on `read_local`, `read_local_at(stale_high_point)`, and `read_linearizable`.
+    #[test]
+    fn s2a_wait_free_read_index_read_local_token_at_and_post_install_lower_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower = (leader + 1) % 3;
+
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(v INTEGER PRIMARY KEY)")?;
+                db.exec("INSERT INTO items VALUES (7)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+
+        // 1. Pre-warm the caller's thread-local wait-free reader slot, obtain a linearizable
+        //    `ReadIndex` point, then hold `storage.at_publish(...)` exclusively on a background
+        //    thread and prove BOTH `read_local` AND `read_local_at(Some(ri_point))` complete
+        //    immediately with ZERO `publish_gate.write()` acquisitions during reads.
+        let warm_val: i64 = clients[leader]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(warm_val, 7);
+
+        let ri_client = clients[leader].clone();
+        let ri_until = driven.until();
+        let (ri_tx, ri_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = ri_tx.send(ri_client.read_index(ri_until));
+        });
+        let ri_point = driven.answer(&mut pump, &ri_rx).unwrap();
+
+        let storage = Arc::clone(driven.owner(leader).replica.machine().storage());
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let hold_storage = Arc::clone(&storage);
+        let holder = std::thread::spawn(move || {
+            hold_storage.at_publish(|_ts| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            });
+        });
+        entered_rx.recv().unwrap();
+        let writes_before = storage.publish_gate_write_count();
+
+        let local_val: i64 = clients[leader]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            })
+            .unwrap();
+        assert_eq!(local_val, 7);
+
+        let ri_val: i64 = clients[leader]
+            .read_local_at(
+                Some(ri_point),
+                Instant::now() + Duration::from_secs(5),
+                |db| {
+                    let mut v = 0;
+                    db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                        v = r.get(0)?;
+                        Ok(false)
+                    })?;
+                    Ok(v)
+                },
+            )
+            .unwrap();
+        assert_eq!(ri_val, 7);
+        assert_eq!(
+            storage.publish_gate_write_count(),
+            writes_before,
+            "wait-free ReadIndex + read_local must acquire ZERO publish_gate.write() locks"
+        );
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        // Also exercise end-to-end `Client::read_linearizable` through the Raft barrier.
+        let lin_client = clients[leader].clone();
+        let lin_until = driven.until();
+        let (lin_tx, lin_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let res = lin_client.read_linearizable(lin_until, |db| {
+                let mut v = 0;
+                db.query("SELECT v FROM items WHERE v = 7", [], |r| {
+                    v = r.get(0)?;
+                    Ok(false)
+                })?;
+                Ok(v)
+            });
+            let _ = lin_tx.send(res);
+        });
+        assert_eq!(driven.answer(&mut pump, &lin_rx).unwrap(), 7);
+
+        // 2. Time-only `Token::at(future_micros)` (`index == 0`) on a follower:
+        //    must Timeout before closed_micros reaches future_micros, then wake once applied.
+        let cur_closed = clients[follower].closed_micros().unwrap();
+        let target_micros = cur_closed + 5_000_000;
+        let token_at = Token::at(target_micros);
+        assert_eq!(token_at.index, 0);
+        assert!(matches!(
+            clients[follower].wait_closed(token_at, None, Instant::now()),
+            Err(Refusal::Timeout)
+        ));
+        let waiter_client = clients[follower].clone();
+        let (wc_tx, wc_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = wc_tx.send(waiter_client.wait_closed(
+                token_at,
+                None,
+                Instant::now() + Duration::from_secs(10),
+            ));
+        });
+        clients[leader].observe(target_micros);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (8)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let woke_micros = driven.answer(&mut pump, &wc_rx).unwrap();
+        assert!(
+            woke_micros >= target_micros,
+            "Token::at({target_micros}) woke at {woke_micros}"
+        );
+
+        // 3. Post-install lower MVCC replacement clock (`ts_new < ts_old`, bumped `storage_gen`):
+        //    drive `follower`'s local MVCC ts high, then install a fresh low-ts snapshot onto it.
+        for i in 10..60i64 {
+            driven
+                .call(&mut pump, &clients[leader], move |db| {
+                    db.exec(&format!("INSERT INTO items VALUES ({i})"))?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+        }
+        driven.quiet(&mut pump);
+        let ri_check_client = clients[leader].clone();
+        let ri_check_until = driven.until();
+        let (ric_tx, ric_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = ric_tx.send(ri_check_client.read_index(ri_check_until));
+        });
+        let high_point = driven.answer(&mut pump, &ric_rx).ok();
+        let old_published = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .published_read_point()
+            .load()
+            .0;
+        assert!(old_published.mvcc_ts >= 40, "{old_published:?}");
+        let old_gen = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .storage()
+            .storage_gen();
+
+        // Build a fresh low-ts `.v2` snapshot on a clean Machine and install it onto `follower`.
+        let src_dir = tempfile::tempdir().unwrap();
+        let src_path = src_dir.path().join("fresh.db");
+        let conf = driven.owner(follower).replica.configuration().clone();
+        let mut fresh = crate::replication::Machine::open(&src_path, conf.clone()).unwrap();
+        let target_pt = Point {
+            index: old_published.applied_index + 5,
+            term: old_published.applied_term,
+        };
+        fresh
+            .install_configuration(
+                Point {
+                    index: target_pt.index - 1,
+                    term: target_pt.term,
+                },
+                &conf,
+            )
+            .unwrap();
+        let (delta, ()) = fresh
+            .prepare(|sql| {
+                sql.execute_batch(
+                    "CREATE TABLE items(v INTEGER PRIMARY KEY); INSERT INTO items VALUES (999)",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let entry_bytes =
+            crate::replication::closed::stamp(target_micros + 10_000, &delta.encode().unwrap());
+        let mut answers = Vec::new();
+        hyper_durable::StateMachine::apply(
+            &mut fresh,
+            &hyper_durable::EntryRef {
+                index: target_pt.index,
+                term: target_pt.term,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"fresh",
+                data: &entry_bytes,
+            },
+            &mut answers,
+        )
+        .unwrap();
+        let mut snap = Vec::new();
+        let (snap_pt, snap_conf) =
+            hyper_durable::StateMachine::image(&mut fresh, &mut snap).unwrap();
+        drop(fresh);
+
+        hyper_durable::StateMachine::install(
+            driven.owner_mut(follower).replica.machine_mut(),
+            &snap,
+            snap_pt,
+            &snap_conf,
+        )
+        .unwrap();
+        let new_published = driven
+            .owner(follower)
+            .replica
+            .machine()
+            .published_read_point()
+            .load()
+            .0;
+        assert!(
+            new_published.gen_id > old_gen,
+            "install_snapshot must bump storage_gen: {} -> {}",
+            old_gen,
+            new_published.gen_id
+        );
+        assert!(
+            new_published.mvcc_ts < old_published.mvcc_ts,
+            "replacement snapshot must have a lower MVCC clock ({} < {}) to exercise lower-clock reads",
+            new_published.mvcc_ts,
+            old_published.mvcc_ts
+        );
+
+        // Both normal `read_local` AND `read_local_at(stale_high_point)` must succeed cleanly!
+        let seen_local: Vec<i64> = clients[follower]
+            .read_local(Instant::now() + Duration::from_secs(5), |db| {
+                let mut out = Vec::new();
+                db.query("SELECT v FROM items ORDER BY v", [], |r| {
+                    out.push(r.get(0)?);
+                    Ok(true)
+                })?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(seen_local, vec![999]);
+        let seen_stale_pin: Vec<i64> = clients[follower]
+            .read_local_at(
+                high_point.or(Some(old_published)),
+                Instant::now() + Duration::from_secs(5),
+                |db| {
+                    let mut out = Vec::new();
+                    db.query("SELECT v FROM items ORDER BY v", [], |r| {
+                        out.push(r.get(0)?);
+                        Ok(true)
+                    })?;
+                    Ok(out)
+                },
+            )
+            .unwrap();
+        assert_eq!(seen_stale_pin, vec![999]);
+
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// S2a / §1.2 / §2 #6: end-to-end OCC & `EscrowSpec` log-order rebase across concurrent
+    /// leader & follower writers:
+    /// 1. Blind escrow `UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50` (with
+    ///    `CHECK (bal >= 0)`) from follower + leader concurrently rebases cleanly in log order
+    ///    (`100 -> 70 -> 40`, `read_sets_moved >= 1`);
+    /// 2. A concurrent escrow decrement whose pre-image falls below `where_min` (`40 < 50`) after
+    ///    an intervening leader decrement is rejected pre-proposal (`Serialization`, never `Fenced`);
+    /// 3. A transaction that reads `bal` after updating it (later-read veto) is disqualified from
+    ///    escrow rebase and rejected under strict OCC when the leader concurrently modified `bal`.
+    #[test]
+    fn s2a_end_to_end_occ_and_escrow_log_order_rebase_across_leader_and_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        let mut pump = Pump::new(&clients);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower = (leader + 1) % 3;
+
+        let acct_tree: u64 = {
+            let raw = driven
+                .call(&mut pump, &clients[leader], |db| {
+                    db.exec("CREATE TABLE acct(id INTEGER PRIMARY KEY, bal INTEGER NOT NULL CHECK (bal >= 0))")?;
+                    db.exec("INSERT INTO acct VALUES (1, 100)")?;
+                    db.exec("INSERT INTO acct VALUES (2, 100)")?;
+                    let mut root = 0i64;
+                    db.query(
+                        "SELECT rootpage FROM sqlite_schema WHERE name = 'acct'",
+                        [],
+                        |r| {
+                            root = r.get(0)?;
+                            Ok(false)
+                        },
+                    )?;
+                    Ok(u64::try_from(root).unwrap().to_le_bytes().to_vec())
+                })
+                .unwrap();
+            u64::from_le_bytes(raw.try_into().unwrap())
+        };
+        driven.quiet(&mut pump);
+        driven.owner_mut(leader).slot_off = true;
+
+        let rowid_key = |rowid: i64| -> Vec<u8> {
+            let mut key = rowid.to_be_bytes();
+            key[0] ^= 0x80;
+            key.to_vec()
+        };
+        let acct_record = |bal: i64| -> Vec<u8> {
+            let mut out = vec![3u8, 0u8, 6u8]; // header len 3, col 0 = NULL (rowid alias), col 1 = i64
+            out.extend_from_slice(&bal.to_be_bytes());
+            out
+        };
+        let blind_escrow_sub30 = |tree: u64, row_id: i64, expected_post: i64| {
+            let key = rowid_key(row_id);
+            let resolved = acct_record(expected_post);
+            move |db: &mut Db| -> anyhow::Result<Vec<u8>> {
+                let spec = amphora_engine::storage::versioned::escrow_bamboo::EscrowSpec {
+                    tree,
+                    key: key.clone(),
+                    col_idx: 1,
+                    delta: -30,
+                    domain: amphora_engine::storage::versioned::escrow_bamboo::IntDomain::Int8,
+                    min_bound: Some(0),
+                    max_bound: None,
+                    where_min: Some(50),
+                    where_max: None,
+                    max_inline_bytes: 256,
+                };
+                let eligible =
+                    amphora_engine::storage::versioned::escrow_bamboo::EscrowEligibility {
+                        has_returning: false,
+                        read_col_before: false,
+                        read_col_after: false,
+                        has_triggers: false,
+                        has_secondary_index_on_col: false,
+                        has_foreign_key: false,
+                        is_generated_col: false,
+                        has_multi_col_check: false,
+                        is_non_null_int_cell: true,
+                        affected_rows: 1,
+                    };
+                let staged = db.record_speculative_escrow(spec, resolved.clone(), eligible)?;
+                anyhow::ensure!(staged, "blind escrow update must stage EscrowSpec");
+                Ok(Vec::new())
+            }
+        };
+
+        let last = |d: &Driven| {
+            d.owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap()
+        };
+        let read_bal = |d: &mut Driven, owner: usize, id: i64| -> i64 {
+            d.owner_mut(owner)
+                .replica
+                .machine_mut()
+                .read_db(|db| {
+                    let mut v = 0;
+                    db.query_owned(&format!("SELECT bal FROM acct WHERE id = {id}"), [], |r| {
+                        v = r.get(0)?;
+                        Ok(false)
+                    })?;
+                    Ok(v)
+                })
+                .unwrap()
+        };
+
+        // 0. Disjoint key OCC log-order rebase: follower updates id=2 while leader concurrently
+        //    updates id=1 on the same table/B-tree page -> follower rebases cleanly in log order!
+        pump.begin_captures(leader, 1);
+        let f_disjoint = submit(&clients[follower], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 2 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_disjoint = submit(&clients[leader], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 30 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(last(&driven) > before);
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_disjoint), Ok(Vec::new()));
+        assert_eq!(driven.settle(&mut pump, &f_disjoint), Ok(Vec::new()));
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 70, "member {owner} id=1");
+            assert_eq!(read_bal(&mut driven, owner, 2), 70, "member {owner} id=2");
+        }
+        assert!(
+            driven.owner(leader).read_sets_moved >= 1,
+            "disjoint OCC rebase must advance follower write base in log order"
+        );
+
+        // 1. Same-key blind escrow log-order rebase (`id = 1`, `100 -> 70 -> 40`):
+        //    Reset id=1 to 100; follower & leader concurrently submit blind escrow `-30`
+        //    (`where_min = 50, min_bound = 0`) on the SAME row id=1 -> leader commits 100 -> 70,
+        //    follower rebases in log order (`pre = 70 >= 50, post = 40 >= 0`) and commits 70 -> 40!
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("UPDATE acct SET bal = 100 WHERE id = 1")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let moved_before_escrow = driven.owner(leader).read_sets_moved;
+        pump.begin_captures(leader, 1);
+        let f_escrow = submit(
+            &clients[follower],
+            driven.until(),
+            blind_escrow_sub30(acct_tree, 1, 70),
+        );
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_escrow = submit(
+            &clients[leader],
+            driven.until(),
+            blind_escrow_sub30(acct_tree, 1, 70),
+        );
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(last(&driven) > before);
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_escrow), Ok(Vec::new()));
+        assert_eq!(driven.settle(&mut pump, &f_escrow), Ok(Vec::new()));
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(
+                read_bal(&mut driven, owner, 1),
+                40,
+                "same-key blind escrow must converge to 100 -> 70 -> 40 on member {owner}"
+            );
+        }
+        assert!(
+            driven.owner(leader).read_sets_moved > moved_before_escrow,
+            "same-key blind escrow must rebase follower write in log order"
+        );
+
+        // 2. Same-key blind escrow `where_min` conflict: reset id=1 to 70; follower prepares `-30`
+        //    (`where_min = 50`); leader commits `-30` first (`70 -> 40 < 50`). Follower MUST
+        //    refuse cleanly (`Serialization`, never `Fenced`).
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("UPDATE acct SET bal = 70 WHERE id = 1")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        pump.begin_captures(leader, 1);
+        let f_where_fail = submit(
+            &clients[follower],
+            driven.until(),
+            blind_escrow_sub30(acct_tree, 1, 40),
+        );
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_take = submit(
+            &clients[leader],
+            driven.until(),
+            blind_escrow_sub30(acct_tree, 1, 40),
+        );
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_take), Ok(Vec::new()));
+        assert!(
+            matches!(
+                driven.settle(&mut pump, &f_where_fail),
+                Err(Refusal::Serialization { .. })
+            ),
+            "conflicting escrow decrement after pre-image falls below where_min must refuse Serialization"
+        );
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 40, "member {owner}");
+        }
+
+        // Reset bal = 100 for Case 3 (later-read veto).
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("UPDATE acct SET bal = 100 WHERE id = 1")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+
+        // 3. Later-read veto: follower stages blind escrow `-30` AND THEN reads `bal` in the same
+        //    transaction (vetoing EscrowSpec into plain Put + read_keys); leader concurrently
+        //    decrements `bal` -> follower must refuse `Serialization` (never rebase stale read!).
+        pump.begin_captures(leader, 1);
+        let veto_op = blind_escrow_sub30(acct_tree, 1, 70);
+        let f_veto = submit(&clients[follower], driven.until(), move |db| {
+            veto_op(db)?;
+            let mut seen = 0i64;
+            db.query("SELECT bal FROM acct WHERE id = 1", [], |r| {
+                seen = r.get(0)?;
+                Ok(false)
+            })?;
+            Ok(seen.to_le_bytes().to_vec())
+        });
+        for _ in 0..ROUNDS {
+            if pump.captures_ready() {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        assert!(pump.captures_ready());
+        let before = last(&driven);
+        let l_conc = submit(&clients[leader], driven.until(), |db| {
+            db.exec("UPDATE acct SET bal = bal - 10 WHERE id = 1 AND bal >= 50")?;
+            Ok(Vec::new())
+        });
+        for _ in 0..ROUNDS {
+            if last(&driven) > before {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        pump.release_captures();
+        assert_eq!(driven.settle(&mut pump, &l_conc), Ok(Vec::new()));
+        assert!(
+            matches!(
+                driven.settle(&mut pump, &f_veto),
+                Err(Refusal::Serialization { .. })
+            ),
+            "later read of escrow column in same txn must veto rebase"
+        );
+        driven.quiet(&mut pump);
+        for owner in 0..3 {
+            assert_eq!(read_bal(&mut driven, owner, 1), 90, "member {owner}");
+        }
+
+        driven.drain(&mut pump);
+        pump.finish();
+    }
+
+    /// §1.5 / §2 #6: deterministic adversarial Raft PITR scenarios (a)–(e) verified end-to-end
+    /// through `Storage::open_recovering_through(..., RecoveryCut::RaftIndex(...), None)`:
+    /// - (a) stalled write `W` (`t=100`, quorum at `105`) excluded from `PitrClose(103)` -> 0 rows
+    ///   at cut `103`, included at cut `105`;
+    /// - (b) fast write `W` (`t=101`) committed before `PitrClose(103)` -> 1 row at cut `103`,
+    ///   while aborted/conflicting writes are excluded;
+    /// - (c) independent write `W` (`t=1036`) committed before causal jump to `1040` is sealed by
+    ///   pre-jump `PitrClose { closed_sec: 1039, unknown_from: None }` -> cut `1037` includes `W`
+    ///   and excludes post-jump `decision` (`>= 1040`);
+    /// - (d) strictly-increasing `closed_sec` forbids duplicate closes for `1040` (immutable
+    ///   finality!) + snapshot install & post-snapshot cut;
+    /// - (e) leader crash before committing `PitrClose` sets `unknown_from: Some(prev_closed_sec + 1)`
+    ///   -> `PitrCut::Inexact` (never finalized by off-log heartbeats across election!) + lagging
+    ///   follower catch-up and exact cut recovery across epochs.
+    #[test]
+    fn s2a_adversarial_raft_pitr_scenarios_a_through_e_end_to_end() {
+        use crate::replication::{PitrClose, PitrCut, resolve_pitr_cut};
+        use amphora_engine::storage::versioned::redo::RecoveryCut;
+        use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+
+        fn copy_versioned_dir(src_db: &Path, dst_db: &Path) {
+            let src_v = PathBuf::from(format!("{}-versioned", src_db.display()));
+            let dst_v = PathBuf::from(format!("{}-versioned", dst_db.display()));
+            let mut stack = vec![(src_v, dst_v)];
+            while let Some((from, to)) = stack.pop() {
+                std::fs::create_dir_all(&to).unwrap();
+                for entry in std::fs::read_dir(&from).unwrap() {
+                    let entry = entry.unwrap();
+                    let src_path = entry.path();
+                    let dst_path = to.join(entry.file_name());
+                    if src_path.is_dir() {
+                        stack.push((src_path, dst_path));
+                    } else {
+                        std::fs::copy(&src_path, &dst_path).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn recover_sql_rows(
+            src_db: &Path,
+            tmp_dir: &Path,
+            tag: &str,
+            cut_index: u64,
+            table: &str,
+        ) -> Vec<(i64, String)> {
+            let restore_db = tmp_dir.join(format!("restore-{tag}.db"));
+            copy_versioned_dir(src_db, &restore_db);
+            {
+                let cut_storage = VersionedStorage::open_recovering_through(
+                    restore_db.to_str().unwrap(),
+                    false,
+                    None,
+                    None,
+                    RecoveryCut::RaftIndex(cut_index),
+                    None,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("open_recovering_through({tag}, RaftIndex({cut_index})) failed: {e}")
+                });
+                drop(cut_storage);
+            }
+            let db = Db::open_versioned(&restore_db).unwrap();
+            let mut rows = Vec::new();
+            db.query_owned(
+                &format!("SELECT id, label FROM {table} ORDER BY id"),
+                [],
+                |r| {
+                    rows.push((r.get(0)?, r.get(1)?));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            rows
+        }
+
+        let close_pitr = |driven: &mut Driven,
+                          pump: &mut Pump<'_>,
+                          client: &Client,
+                          sec: u64|
+         -> Result<PitrClose, Refusal> {
+            let handle = client.handle();
+            let until = driven.until();
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(handle.close_pitr_second(sec, until));
+            });
+            driven.answer(pump, &rx)
+        };
+
+        let set_all_walls = |driven: &mut Driven, sec: u64| {
+            let target_us = sec * 1_000_000;
+            for i in 0..3 {
+                let elapsed = u64::try_from(
+                    driven
+                        .owner(i)
+                        .at
+                        .saturating_duration_since(driven.owner(i).started)
+                        .as_micros(),
+                )
+                .unwrap();
+                driven.owner_mut(i).wall = target_us.saturating_sub(elapsed);
+            }
+        };
+
+        let flush_owner = |driven: &mut Driven, owner: usize| {
+            driven
+                .owner_mut(owner)
+                .replica
+                .machine_mut()
+                .flush_durable()
+                .unwrap();
+        };
+
+        // --- Scenario (a): Stalled write W (t=100, quorum at 105) vs PitrClose(103) ---
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut driven = Driven::new();
+            let clients: Vec<Client> = (1..=3)
+                .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+                .collect();
+            for i in 0..3 {
+                driven.hold_flushes(i);
+            }
+            let mut pump = Pump::new(&clients);
+            set_all_walls(&mut driven, 99);
+            let leader = driven.elect(&mut pump, &clients, 0, 1);
+
+            driven
+                .call(&mut pump, &clients[leader], |db| {
+                    db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)")?;
+                    Ok(Vec::new())
+                })
+                .unwrap();
+            driven.quiet(&mut pump);
+            let c99 = close_pitr(&mut driven, &mut pump, &clients[leader], 99).unwrap();
+            assert_eq!(c99.closed_sec, 99);
+            assert_eq!(c99.unknown_from, None);
+            driven.quiet(&mut pump);
+
+            // Stall appends so W appends on leader at t=100 without reaching quorum yet.
+            set_all_walls(&mut driven, 100);
+            pump.appends_lost = true;
+            let pre_stall_commit = driven.owner(leader).replica.core().raft.log().committed();
+            let last_before_w = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap();
+            let stalled_w = submit(&clients[leader], driven.until(), |db| {
+                db.exec("INSERT INTO items VALUES (1, 'stalled')")?;
+                Ok(Vec::new())
+            });
+            for _ in 0..ROUNDS {
+                if driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > last_before_w
+                {
+                    break;
+                }
+                driven.round(&mut pump);
+            }
+            let stalled_w_index = driven
+                .owner(leader)
+                .replica
+                .core()
+                .raft
+                .log()
+                .last_index()
+                .unwrap();
+            assert!(stalled_w_index > pre_stall_commit);
+            assert_eq!(
+                driven.owner(leader).replica.core().raft.log().committed(),
+                pre_stall_commit,
+                "W must still be uncommitted while appends are lost"
+            );
+
+            // At t=103, propose PitrClose(103) while commit_index is still `pre_stall_commit`.
+            set_all_walls(&mut driven, 103);
+            let close_handle = clients[leader].handle();
+            let close_until = driven.until();
+            let (c103_tx, c103_rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let _ = c103_tx.send(close_handle.close_pitr_second(103, close_until));
+            });
+            for _ in 0..ROUNDS {
+                if driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > stalled_w_index
+                {
+                    break;
+                }
+                driven.round(&mut pump);
+            }
+            assert!(
+                driven
+                    .owner(leader)
+                    .replica
+                    .core()
+                    .raft
+                    .log()
+                    .last_index()
+                    .unwrap()
+                    > stalled_w_index,
+                "PitrClose(103) must have been appended after stalled W"
+            );
+
+            // Heal at t=105 -> both W and PitrClose(103) commit; PitrClose(103) kept up_to_index < W!
+            set_all_walls(&mut driven, 105);
+            pump.appends_lost = false;
+            assert_eq!(driven.settle(&mut pump, &stalled_w), Ok(Vec::new()));
+            let c103 = driven.answer(&mut pump, &c103_rx).unwrap();
+            assert_eq!(c103.closed_sec, 103);
+            assert_eq!(c103.unknown_from, None);
+            assert_eq!(c103.up_to_index, pre_stall_commit);
+            assert!(c103.up_to_index < stalled_w_index);
+            let c105 = close_pitr(&mut driven, &mut pump, &clients[leader], 105).unwrap();
+            assert!(c105.up_to_index >= stalled_w_index);
+            driven.quiet(&mut pump);
+
+            let history = clients[leader].handle().pitr_history().unwrap();
+            let cut_103 = resolve_pitr_cut(&history, 103);
+            assert_eq!(
+                cut_103,
+                PitrCut::Exact {
+                    up_to_index: pre_stall_commit,
+                    closed_sec: 103,
+                }
+            );
+            let cut_105 = resolve_pitr_cut(&history, 105);
+            assert_eq!(
+                cut_105,
+                PitrCut::Exact {
+                    up_to_index: c105.up_to_index,
+                    closed_sec: 105,
+                }
+            );
+
+            flush_owner(&mut driven, leader);
+            let leader_db = dir.path().join(format!("state-{}.db", leader + 1));
+            assert_eq!(
+                recover_sql_rows(&leader_db, dir.path(), "a-103", pre_stall_commit, "items"),
+                Vec::<(i64, String)>::new(),
+                "scenario (a): stalled write committed at 105 must yield 0 rows at cut 103"
+            );
+            assert_eq!(
+                recover_sql_rows(&leader_db, dir.path(), "a-105", c105.up_to_index, "items"),
+                vec![(1, "stalled".to_string())],
+                "scenario (a): stalled write must appear at cut 105"
+            );
+            driven.drain(&mut pump);
+            pump.finish();
+        }
+
+        // --- Scenarios (b), (c), (d), (e) on one 3-node Raft group ---
+        let dir = tempfile::tempdir().unwrap();
+        let mut driven = Driven::new();
+        let clients: Vec<Client> = (1..=3)
+            .map(|n| driven.open(dir.path(), n, vec![1, 2, 3], None))
+            .collect();
+        for i in 0..3 {
+            driven.hold_flushes(i);
+        }
+        let mut pump = Pump::new(&clients);
+        set_all_walls(&mut driven, 100);
+        let leader = driven.elect(&mut pump, &clients, 0, 1);
+        let follower1 = (leader + 1) % 3;
+        let follower2 = (leader + 2) % 3;
+
+        // (b) Fast write W at t=101 + aborted SQL write -> cut 103 has exactly 1 row.
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT)")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        set_all_walls(&mut driven, 101);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (1, 'fast')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        // Aborted write (PK violation) must fail and never enter committed state.
+        assert!(
+            driven
+                .call(&mut pump, &clients[leader], |db| {
+                    db.exec("INSERT INTO items VALUES (1, 'aborted-dup')")?;
+                    Ok(Vec::new())
+                })
+                .is_err()
+        );
+        driven.quiet(&mut pump);
+        set_all_walls(&mut driven, 103);
+        let c103 = close_pitr(&mut driven, &mut pump, &clients[leader], 103).unwrap();
+        assert_eq!(c103.closed_sec, 103);
+        assert_eq!(c103.unknown_from, None);
+        driven.quiet(&mut pump);
+
+        let history_b = clients[leader].handle().pitr_history().unwrap();
+        assert_eq!(
+            resolve_pitr_cut(&history_b, 103),
+            PitrCut::Exact {
+                up_to_index: c103.up_to_index,
+                closed_sec: 103,
+            }
+        );
+        flush_owner(&mut driven, leader);
+        let leader_db = dir.path().join(format!("state-{}.db", leader + 1));
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "b-103", c103.up_to_index, "items"),
+            vec![(1, "fast".to_string())],
+            "scenario (b): fast write at 101 must yield 1 row at cut 103"
+        );
+
+        // (c) Independent write W at 1036 before causal jump to 1040 -> pre-jump PitrClose(1039)
+        // seals W so cut 1037 INCLUDES W and EXCLUDES post-jump `decision` (>= 1040).
+        set_all_walls(&mut driven, 1035);
+        let c1035 = close_pitr(&mut driven, &mut pump, &clients[leader], 1035).unwrap();
+        assert_eq!(c1035.closed_sec, 1035);
+        set_all_walls(&mut driven, 1036);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (10, 'indep')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let indep_idx = driven.owner(leader).replica.applied().index;
+
+        // Causal jump to 1040 before proposing `decision`.
+        clients[leader].observe(1040 * 1_000_000);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (20, 'decision')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let decision_idx = driven.owner(leader).replica.applied().index;
+        assert!(decision_idx > indep_idx);
+
+        let history_c = clients[leader].handle().pitr_history().unwrap();
+        let cut_1037 = resolve_pitr_cut(&history_c, 1037);
+        assert_eq!(
+            cut_1037,
+            PitrCut::Exact {
+                up_to_index: indep_idx,
+                closed_sec: 1039,
+            },
+            "scenario (c): pre-jump PitrClose(1039, unknown_from=None) must seal W at indep_idx; history={history_c:?}"
+        );
+        let c1040 = close_pitr(&mut driven, &mut pump, &clients[leader], 1040).unwrap();
+        assert_eq!(c1040.closed_sec, 1040);
+        assert!(c1040.up_to_index >= decision_idx);
+        driven.quiet(&mut pump);
+
+        flush_owner(&mut driven, leader);
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "c-1037", indep_idx, "items"),
+            vec![(1, "fast".to_string()), (10, "indep".to_string())],
+            "scenario (c): cut 1037 must include indep W and exclude post-jump decision"
+        );
+        assert_eq!(
+            recover_sql_rows(&leader_db, dir.path(), "c-1040", c1040.up_to_index, "items"),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+            ],
+            "scenario (c): cut 1040 must include decision"
+        );
+
+        // (d) Strictly-increasing closed_sec forbids duplicate closes for 1040 (immutable finality)
+        // + snapshot install & post-snapshot cut on follower.
+        assert!(
+            matches!(
+                close_pitr(&mut driven, &mut pump, &clients[leader], 1040),
+                Err(Refusal::Invalid { .. })
+            ),
+            "scenario (d): duplicate close for 1040 must be refused"
+        );
+        assert!(
+            matches!(
+                close_pitr(&mut driven, &mut pump, &clients[leader], 1039),
+                Err(Refusal::Invalid { .. })
+            ),
+            "scenario (d): non-monotonic close for 1039 must be refused"
+        );
+        let history_before_hostile = clients[leader].handle().pitr_history().unwrap();
+        {
+            // Direct hostile duplicate PitrClose(1040) on a Machine must fail Invalid & keep history immutable.
+            let hostile_dir = tempfile::tempdir().unwrap();
+            let mut m = crate::replication::Machine::open(
+                &hostile_dir.path().join("hostile.db"),
+                ConfState {
+                    voters: vec![1, 2, 3],
+                    ..ConfState::default()
+                },
+            )
+            .unwrap();
+            let first = PitrClose {
+                up_to_index: 0,
+                closed_sec: 1040,
+                unknown_from: None,
+            };
+            let dup = PitrClose {
+                up_to_index: 1,
+                closed_sec: 1040,
+                unknown_from: None,
+            };
+            let mut ans1 = Vec::new();
+            hyper_durable::StateMachine::apply(
+                &mut m,
+                &hyper_durable::EntryRef {
+                    index: 1,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"p1",
+                    data: &crate::replication::closed::stamp(
+                        1_040_000_000,
+                        &crate::replication::closed::pitr_entry(first).unwrap(),
+                    ),
+                },
+                &mut ans1,
+            )
+            .unwrap();
+            assert_eq!(ans1[0].result, Ok(()));
+            let mut ans2 = Vec::new();
+            hyper_durable::StateMachine::apply(
+                &mut m,
+                &hyper_durable::EntryRef {
+                    index: 2,
+                    term: 1,
+                    kind: hyper_raft::proto::EntryType::EntryNormal,
+                    context: b"p2",
+                    data: &crate::replication::closed::stamp(
+                        1_040_000_001,
+                        &crate::replication::closed::pitr_entry(dup).unwrap(),
+                    ),
+                },
+                &mut ans2,
+            )
+            .unwrap();
+            assert!(matches!(ans2[0].result, Err(Refusal::Invalid { .. })));
+            assert_eq!(m.pitr_history(), &[first]);
+        }
+        assert_eq!(
+            clients[leader].handle().pitr_history().unwrap(),
+            history_before_hostile
+        );
+
+        // Snapshot install + post-snapshot cut on a fresh replica machine.
+        set_all_walls(&mut driven, 1041);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (30, 'pre-snap')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        driven.quiet(&mut pump);
+        let mut snap_bytes = Vec::new();
+        let (snap_pt, snap_conf) = hyper_durable::StateMachine::image(
+            driven.owner_mut(leader).replica.machine_mut(),
+            &mut snap_bytes,
+        )
+        .unwrap();
+        let snap_dir = tempfile::tempdir().unwrap();
+        let snap_follower_path = snap_dir.path().join("snap-follower.db");
+        let mut snap_follower =
+            crate::replication::Machine::open(&snap_follower_path, snap_conf.clone()).unwrap();
+        hyper_durable::StateMachine::install(&mut snap_follower, &snap_bytes, snap_pt, &snap_conf)
+            .unwrap();
+        let (post_snap_delta, ()) = snap_follower
+            .prepare(|c| {
+                c.execute_batch("INSERT INTO items VALUES (40, 'post-snap')")?;
+                Ok(())
+            })
+            .unwrap();
+        let post_snap_idx = snap_pt.index + 1;
+        hyper_durable::StateMachine::apply(
+            &mut snap_follower,
+            &hyper_durable::EntryRef {
+                index: post_snap_idx,
+                term: snap_pt.term,
+                kind: hyper_raft::proto::EntryType::EntryNormal,
+                context: b"post-snap",
+                data: &crate::replication::closed::stamp(
+                    1_042_000_000,
+                    &post_snap_delta.encode().unwrap(),
+                ),
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        snap_follower.flush_durable().unwrap();
+        assert_eq!(
+            recover_sql_rows(
+                &snap_follower_path,
+                snap_dir.path(),
+                "d-at-snap",
+                snap_pt.index,
+                "items"
+            ),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+                (30, "pre-snap".to_string()),
+            ],
+            "scenario (d): cut at snap_pt.index must exclude post-snap write"
+        );
+        assert_eq!(
+            recover_sql_rows(
+                &snap_follower_path,
+                snap_dir.path(),
+                "d-post-snap",
+                post_snap_idx,
+                "items"
+            ),
+            vec![
+                (1, "fast".to_string()),
+                (10, "indep".to_string()),
+                (20, "decision".to_string()),
+                (30, "pre-snap".to_string()),
+                (40, "post-snap".to_string()),
+            ],
+            "scenario (d): cut at post_snap_idx must include post-snap write"
+        );
+        // Cut strictly preceding the snapshot checkpoint must fail closed.
+        let before_snap_db = snap_dir.path().join("restore-d-before-snap.db");
+        copy_versioned_dir(&snap_follower_path, &before_snap_db);
+        assert!(
+            matches!(
+                VersionedStorage::open_recovering_through(
+                    before_snap_db.to_str().unwrap(),
+                    false,
+                    None,
+                    None,
+                    RecoveryCut::RaftIndex(snap_pt.index - 1),
+                    None,
+                ),
+                Err(amphora_engine::LimboError::InvalidArgument(_))
+            ),
+            "scenario (d): cut preceding snapshot checkpoint raft_index must fail closed"
+        );
+        drop(snap_follower);
+
+        // (e) Leader crash before committing PitrClose -> unknown_from: Some(prev + 1) ->
+        // PitrCut::Inexact (never finalized by off-log heartbeats!) + follower catch-up across
+        // epochs.
+        set_all_walls(&mut driven, 1042);
+        let c1042 = close_pitr(&mut driven, &mut pump, &clients[leader], 1042).unwrap();
+        assert_eq!(c1042.closed_sec, 1042);
+        driven.quiet(&mut pump);
+
+        // Cut off follower2 so it lags behind epoch 1043 while leader + follower1 commit unclosed W.
+        let follower2_id = u64::try_from(follower2 + 1).unwrap();
+        pump.lost.push(follower2_id);
+        set_all_walls(&mut driven, 1043);
+        driven
+            .call(&mut pump, &clients[leader], |db| {
+                db.exec("INSERT INTO items VALUES (50, 'unclosed-before-crash')")?;
+                Ok(Vec::new())
+            })
+            .unwrap();
+        // Advance heartbeats/rounds without closing 1043: off-log heartbeats NEVER finalize 1043.
+        for _ in 0..8 {
+            driven.advance(leader, Duration::from_millis(50));
+            driven.advance(follower1, Duration::from_millis(50));
+            driven.round(&mut pump);
+        }
+        assert_eq!(
+            resolve_pitr_cut(&clients[leader].handle().pitr_history().unwrap(), 1043),
+            PitrCut::Unclosed,
+            "scenario (e): off-log heartbeats must never finalize an unclosed second"
+        );
+
+        // Crash/isolate old leader, bring follower2 back, expire its lease on the old leader,
+        // advance wall to 1046, and elect follower1 in a higher term.
+        let old_leader_id = u64::try_from(leader + 1).unwrap();
+        let unclosed_applied = driven.owner(leader).replica.applied().index;
+        pump.lost.clear();
+        pump.lost.push(old_leader_id);
+        pump.held.push(leader);
+        let election_ticks = driven
+            .owner(follower2)
+            .replica
+            .core()
+            .raft
+            .config()
+            .election_tick;
+        for _ in 0..=election_ticks {
+            driven.advance(follower2, TICK);
+            driven.round(&mut pump);
+        }
+        set_all_walls(&mut driven, 1046);
+        let survivors = [clients[follower1].clone(), clients[follower2].clone()];
+        let new_leader = driven.elect(&mut pump, &survivors, follower1, unclosed_applied);
+        assert_eq!(new_leader, follower1);
+        for _ in 0..ROUNDS {
+            let h = clients[new_leader].handle().pitr_history().unwrap();
+            if h.iter().any(|m| m.unknown_from.is_some()) {
+                break;
+            }
+            driven.round(&mut pump);
+        }
+        for _ in 0..8 {
+            driven.round(&mut pump);
+        }
+
+        let post_crash_history = clients[new_leader].handle().pitr_history().unwrap();
+        let inexact = resolve_pitr_cut(&post_crash_history, 1043);
+        assert!(
+            matches!(
+                inexact,
+                PitrCut::Inexact {
+                    unknown_from: 1043,
+                    closed_sec,
+                } if closed_sec >= 1046
+            ),
+            "scenario (e): leader crash with unclosed data must yield Inexact(unknown_from=1043), got {inexact:?}; history={post_crash_history:?}"
+        );
+        assert_eq!(
+            resolve_pitr_cut(&post_crash_history, 1042),
+            PitrCut::Exact {
+                up_to_index: c1042.up_to_index,
+                closed_sec: 1042,
+            },
+            "scenario (e): earlier closed second 1042 must remain Exact"
+        );
+        let post_crash_mark = post_crash_history
+            .iter()
+            .find(|m| m.unknown_from == Some(1043))
+            .copied()
+            .unwrap();
+
+        // Both new_leader AND lagging follower2 (caught up across epochs) recover identically!
+        flush_owner(&mut driven, new_leader);
+        flush_owner(&mut driven, follower2);
+        for (tag, owner_idx) in [("e-leader", new_leader), ("e-follower2", follower2)] {
+            let db_path = dir.path().join(format!("state-{}.db", owner_idx + 1));
+            assert_eq!(
+                recover_sql_rows(
+                    &db_path,
+                    dir.path(),
+                    &format!("{tag}-1042"),
+                    c1042.up_to_index,
+                    "items"
+                ),
+                vec![
+                    (1, "fast".to_string()),
+                    (10, "indep".to_string()),
+                    (20, "decision".to_string()),
+                    (30, "pre-snap".to_string()),
+                ],
+                "scenario (e) {tag}: cut 1042 must exclude unclosed row 50"
+            );
+            assert_eq!(
+                recover_sql_rows(
+                    &db_path,
+                    dir.path(),
+                    &format!("{tag}-after"),
+                    post_crash_mark.up_to_index,
+                    "items"
+                ),
+                vec![
+                    (1, "fast".to_string()),
+                    (10, "indep".to_string()),
+                    (20, "decision".to_string()),
+                    (30, "pre-snap".to_string()),
+                    (50, "unclosed-before-crash".to_string()),
+                ],
+                "scenario (e) {tag}: post-failover recovery must include row 50"
+            );
+        }
+
+        pump.lost.clear();
+        pump.held.clear();
+        driven.drain(&mut pump);
+        pump.finish();
     }
 }

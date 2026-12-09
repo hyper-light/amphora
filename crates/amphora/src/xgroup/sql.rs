@@ -981,6 +981,19 @@ fn step_on(
     match member {
         Member::Local(group) => local_step(group, here, carried, envelope, until),
         Member::Node { nodes, node } => {
+            if let super::Step::DecideAt {
+                at,
+                outcome: Outcome::Committed,
+                ..
+            }
+            | super::Step::ResolveAt {
+                at,
+                outcome: Outcome::Committed,
+                ..
+            } = &envelope.step
+            {
+                carried.fetch_max(*at, Ordering::AcqRel);
+            }
             let (reply, latest, micros) = nodes
                 .step(
                     *node,
@@ -4326,5 +4339,322 @@ mod sessions {
             assert_eq!(reader.locked_waits(), 1);
         });
         drop(cluster);
+    }
+
+    /// §1.5 / §2 #6 Scenario (f): skewed two-Raft-group `xgroup` test (`prepare@+40s`,
+    /// `decision@now` -> cut `prepare-3s`) preserves causal floor across publication & failover
+    /// under BOTH `Protocol::TwoPhase` and `Protocol::Parallel`, verified end-to-end via
+    /// `Storage::open_recovering_through(..., RecoveryCut::RaftIndex(...), None)`.
+    #[test]
+    fn s2a_xgroup_skewed_two_raft_groups_pitr_causal_floor_and_failover() {
+        use crate::replication::{PitrCut, resolve_pitr_cut};
+        use amphora_engine::storage::versioned::redo::RecoveryCut;
+        use amphora_engine::storage::versioned::switch::Storage as VersionedStorage;
+
+        fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+            let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+            while let Some((from, to)) = stack.pop() {
+                std::fs::create_dir_all(&to).unwrap();
+                for entry in std::fs::read_dir(&from).unwrap() {
+                    let entry = entry.unwrap();
+                    let src_path = entry.path();
+                    let dst_path = to.join(entry.file_name());
+                    if src_path.is_dir() {
+                        stack.push((src_path, dst_path));
+                    } else {
+                        std::fs::copy(&src_path, &dst_path).unwrap();
+                    }
+                }
+            }
+        }
+
+        fn versioned_dir(db: &std::path::Path) -> std::path::PathBuf {
+            std::path::PathBuf::from(format!("{}-versioned", db.display()))
+        }
+
+        fn active_gen_dir(vdir: &std::path::Path) -> std::path::PathBuf {
+            if let Ok(cur) = std::fs::read_to_string(vdir.join("CURRENT")) {
+                let name = cur.trim();
+                if !name.is_empty() {
+                    let sub = vdir.join(name);
+                    if sub.is_dir() {
+                        return sub;
+                    }
+                }
+            }
+            vdir.to_path_buf()
+        }
+
+        fn recover_group_state(
+            base_vdir: &std::path::Path,
+            live_src_db: &std::path::Path,
+            tmp_dir: &std::path::Path,
+            tag: &str,
+            cut_index: u64,
+        ) -> (usize, usize) {
+            let restore_db = tmp_dir.join(format!("restore-{tag}.db"));
+            let restore_vdir = versioned_dir(&restore_db);
+            // Restore from the pinned pre-cut base backup (`raft_index <= 1`) plus the pinned
+            // archived `redo-*` segments from the live generation so background checkpoints on
+            // the live node can never advance `File::Data` past `cut_index`.
+            copy_dir_recursive(base_vdir, &restore_vdir);
+            let live_gen = active_gen_dir(&versioned_dir(live_src_db));
+            let restore_gen = active_gen_dir(&restore_vdir);
+            for entry in std::fs::read_dir(&live_gen).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("redo-") {
+                    std::fs::copy(entry.path(), restore_gen.join(&name)).unwrap();
+                }
+            }
+            {
+                let cut_storage = VersionedStorage::open_recovering_through(
+                    restore_db.to_str().unwrap(),
+                    false,
+                    None,
+                    None,
+                    RecoveryCut::RaftIndex(cut_index),
+                    None,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("open_recovering_through({tag}, RaftIndex({cut_index})) failed: {e}")
+                });
+                drop(cut_storage);
+            }
+            let db = Db::open_versioned(&restore_db).unwrap();
+            let mut committed_rows: usize = 0;
+            db.query(
+                "SELECT value FROM __amphora_versions WHERE namespace = 'ns' AND family = 'rows' AND value IS NOT NULL",
+                [],
+                |r| {
+                    let bytes = r.get_value(0).to_blob().unwrap_or_default();
+                    if bytes == [77u8] {
+                        committed_rows += 1;
+                    }
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            let mut committed_decisions: usize = 0;
+            db.query(
+                "SELECT status FROM __amphora_xg_record WHERE status = 1",
+                [],
+                |_| {
+                    committed_decisions += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            let mut committed_done: usize = 0;
+            db.query(
+                "SELECT outcome FROM __amphora_xg_done WHERE outcome = 1",
+                [],
+                |_| {
+                    committed_done += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            (committed_rows, committed_decisions + committed_done)
+        }
+
+        for protocol in [Protocol::TwoPhase, Protocol::Parallel] {
+            let dir = tempfile::tempdir().unwrap();
+            let g0 = Replicas::open(dir.path(), "g0", 3);
+            let g1 = Replicas::open(dir.path(), "g1", 3);
+            let l0 = g0.leader();
+            let l1 = g1.leader();
+
+            // Wait for every g0 replica to apply the initial election no-op, flush & checkpoint
+            // cleanly, pin the redo floor from ts = 0 so live background checkpoints never trim
+            // redo segments needed for PITR recovery, and capture each node's base backup dir.
+            for db in &g0.dbs {
+                for _ in 0..200 {
+                    if db
+                        .replica_status(until())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.applied >= 1)
+                    {
+                        break;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(5));
+                }
+            }
+            let mut _g0_redo_pins = Vec::new();
+            let mut g0_base_dirs = Vec::new();
+            for (idx, db) in g0.dbs.iter().enumerate() {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                db.call_internal(until(), AnswerMax::fixed(), move |inner| {
+                    let storage = inner
+                        .versioned_storage()
+                        .ok_or_else(|| anyhow::anyhow!("versioned storage required"))?;
+                    storage.checkpoint(amphora_engine::CheckpointMode::Full)?;
+                    let pin = storage.pin_redo_floor(0);
+                    let _ = tx.send(pin);
+                    Ok(())
+                })
+                .unwrap();
+                _g0_redo_pins.push(rx.recv().unwrap());
+                let base_vdir = dir.path().join(format!("base-{protocol:?}-g0-{idx}"));
+                copy_dir_recursive(&versioned_dir(&g0.paths[idx]), &base_vdir);
+                g0_base_dirs.push(base_vdir);
+            }
+
+            // Skew participant group g1 ahead by +40s (exact analogue of prepare@1040,
+            // decision@1035, cut@1037).
+            let base_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let prepare_sec = base_sec + 40;
+            let cut_sec = prepare_sec - 3;
+            g1.dbs[l1]
+                .observe_clock(until(), prepare_sec * 1_000_000)
+                .unwrap();
+
+            let options = Options {
+                answer_at: AnswerAt::Resolved,
+                ..Options::default()
+            };
+            let members = vec![
+                Member::Local(g0.dbs[l0].clone()),
+                Member::Local(g1.dbs[l1].clone()),
+            ];
+            let cluster =
+                Cluster::open_with(members, route_of(2), 2, protocol, 1, options, until()).unwrap();
+
+            let txn = Txn {
+                reads: Vec::new(),
+                writes: vec![(row(0), Some(vec![77])), (row(1), Some(vec![88]))],
+                conds: Vec::new(),
+            };
+            let answer = cluster.commit(txn, until()).unwrap();
+            let commit_at = match answer {
+                Answer::Committed { at: Some(at), .. } => at,
+                other => panic!("{protocol:?}: expected Committed with stamp, got {other:?}"),
+            };
+            assert!(
+                commit_at >= prepare_sec * 1_000_000,
+                "{protocol:?}: commit stamp {commit_at} must respect prepare floor {}",
+                prepare_sec * 1_000_000
+            );
+
+            // Group 0 (decision/anchor) must have emitted pre-jump PitrClose sealing everything
+            // before the causally-jumped decision (< prepare_sec, unknown_from: None).
+            let g0_history = g0.dbs[l0].replica().unwrap().pitr_history().unwrap();
+            let cut_at_1037 = resolve_pitr_cut(&g0_history, cut_sec);
+            let pre_jump_idx = match cut_at_1037 {
+                PitrCut::Exact {
+                    up_to_index,
+                    closed_sec,
+                } => {
+                    assert!(
+                        closed_sec >= cut_sec && closed_sec < prepare_sec,
+                        "{protocol:?}: pre-jump closed_sec={closed_sec} outside [{cut_sec}, {prepare_sec}); history={g0_history:?}"
+                    );
+                    up_to_index
+                }
+                other => panic!(
+                    "{protocol:?}: expected Exact cut at {cut_sec}, got {other:?}; history={g0_history:?}"
+                ),
+            };
+
+            // Flush g0 leader and verify RecoveryCut::RaftIndex(pre_jump_idx) yields 0 committed
+            // user rows and 0 committed decision records (never decision-alone without prepare!).
+            g0.dbs[l0]
+                .call_internal(until(), AnswerMax::fixed(), |db| {
+                    db.flusher()()?;
+                    Ok(())
+                })
+                .unwrap();
+            let (rows_before, decisions_before) = recover_group_state(
+                &g0_base_dirs[l0],
+                &g0.paths[l0],
+                dir.path(),
+                &format!("{protocol:?}-before"),
+                pre_jump_idx,
+            );
+            assert_eq!(
+                rows_before, 0,
+                "{protocol:?}: cut {cut_sec} must not include post-jump user rows"
+            );
+            assert_eq!(
+                decisions_before, 0,
+                "{protocol:?}: cut {cut_sec} must never show decision-alone without prepare"
+            );
+
+            // Failover group 0 to a follower and verify causal floor, pitr_history, and post-commit
+            // recovery all hold cleanly on the successor leader.
+            let successor = (l0 + 1) % 3;
+            let successor_id = u64::try_from(successor + 1).unwrap();
+            g0.dbs[l0]
+                .replica()
+                .unwrap()
+                .transfer(successor_id, until())
+                .unwrap();
+            let mut led = false;
+            for _ in 0..200 {
+                if g0.dbs[successor]
+                    .replica_status(until())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.leader == successor_id)
+                {
+                    led = true;
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+            }
+            assert!(
+                led,
+                "{protocol:?}: successor {successor_id} never became leader"
+            );
+
+            // Post-failover write on successor must keep closed time >= prepare_sec (causal floor
+            // persisted across failover!) and close second `prepare_sec + 2`.
+            let post_close = g0.dbs[successor]
+                .replica()
+                .unwrap()
+                .close_pitr_second(prepare_sec + 2, until())
+                .unwrap();
+            assert!(post_close.closed_sec == prepare_sec + 2);
+            let successor_closed = g0.dbs[successor].closed_token(until()).unwrap().unwrap();
+            assert!(
+                successor_closed.micros >= prepare_sec * 1_000_000,
+                "{protocol:?}: successor causal floor regressed after failover: {} < {}",
+                successor_closed.micros,
+                prepare_sec * 1_000_000
+            );
+            let successor_history = g0.dbs[successor].replica().unwrap().pitr_history().unwrap();
+            assert_eq!(
+                resolve_pitr_cut(&successor_history, cut_sec),
+                cut_at_1037,
+                "{protocol:?}: pre-jump PitrClose must survive failover"
+            );
+
+            // Flush successor and verify RecoveryCut::RaftIndex(post_close.up_to_index) recovers
+            // the committed user row on group 0.
+            g0.dbs[successor]
+                .call_internal(until(), AnswerMax::fixed(), |db| {
+                    db.flusher()()?;
+                    Ok(())
+                })
+                .unwrap();
+            let (rows_after, _) = recover_group_state(
+                &g0_base_dirs[successor],
+                &g0.paths[successor],
+                dir.path(),
+                &format!("{protocol:?}-after"),
+                post_close.up_to_index,
+            );
+            assert_eq!(
+                rows_after, 1,
+                "{protocol:?}: post-failover cut at {} must include committed row 0",
+                post_close.closed_sec
+            );
+
+            drop(cluster);
+        }
     }
 }
