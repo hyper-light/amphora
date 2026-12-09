@@ -3071,8 +3071,11 @@ fn turn_to_flush(lane: &Lane, current_turn: usize, ceiling: u64) -> Option<usize
     if !buckets().any(|b| flagged(b, other) || flagged(b, current_turn)) {
         return None;
     }
-    let other_due =
-        buckets().any(|b| flagged(b, other) && b.pending.lock().holds_through(other, ceiling));
+    let other_due = buckets().any(|b| {
+        b.dirty_since_ts.load(Ordering::Acquire) <= ceiling
+            && flagged(b, other)
+            && b.pending.lock().holds_through(other, ceiling)
+    });
     Some(if other_due { other } else { current_turn })
 }
 
@@ -3393,6 +3396,12 @@ impl SyncBatch {
         drop(guard);
         self.first_err.lock().take()
     }
+}
+
+struct InlineFlush {
+    lane: usize,
+    ts: u64,
+    seal: Option<(u64, u64)>,
 }
 
 struct SyncTask {
@@ -4770,9 +4779,11 @@ impl Redo {
 
     /// Makes every commit through `ts` durable across all dirty lanes and, when `seal` is
     /// `Some((from_ts, seal_ts))`, atomically appends an [`Op::EpochSeal`] fence at `seal_ts`
-    /// (`T-T1.3.1`). Single-lane flushes fold the 62-byte seal into the same `write_sync` call;
-    /// multi-lane flushes sync all dirty data lanes through `seal_ts - 1` strictly before syncing
-    /// the seal on lane 0.
+    /// (`T-T1.3.1`). Single-lane and multi-lane epochs flush in ONE concurrent wave: lane 0
+    /// writes its records `<= seal_ts - 1` plus the 110-byte `Op::EpochSeal` (carrying
+    /// [`EpochMembers`]) in one barrier concurrently with every other dirty lane flushing
+    /// `<= seal_ts - 1` (`strict_cap = true`). `note_published` advances strictly after every
+    /// dirty lane and lane 0's seal succeed.
     pub(crate) fn sync_all_arc_with_seal(
         self: &Arc<Self>,
         disk: &Arc<dyn Disk>,
@@ -4780,27 +4791,36 @@ impl Redo {
         seal: Option<(u64, u64)>,
     ) -> Result<()> {
         let Some((from_ts, seal_ts)) = seal else {
-            return self.sync_lanes_arc_inner(disk, None, ts, false);
+            return self.sync_lanes_arc(disk, None, ts);
         };
         self.usable()?;
         self.wait_in_flight_through(seal_ts)?;
-        let other_lane_dirty = self
-            .lanes
-            .iter()
-            .enumerate()
-            .skip(1)
-            .any(|(_, lane)| !self.is_clean_for(lane, seal_ts));
-        if other_lane_dirty {
-            // Strictly cap pre-seal multi-lane data flushes at `seal_ts - 1` so no commit with
-            // `ts >= seal_ts` is ever written on lane 0 ahead of `Op::EpochSeal` at `seal_ts`.
-            let data_ts = seal_ts.saturating_sub(1);
-            self.sync_lanes_arc_inner(disk, None, data_ts, true)?;
+        let data_ts = seal_ts.saturating_sub(1);
+        let mut other_dirty: SmallVec<[usize; 16]> = SmallVec::new();
+        for (i, lane) in self.lanes.iter().enumerate().skip(1) {
+            if !self.is_clean_for(lane, data_ts) {
+                other_dirty.push(i);
+            }
         }
-        self.flush_through_with_seal(&**disk, 0, seal_ts, Some((from_ts, seal_ts)), true)?;
-        // The epoch's commits count as published only once the seal sealing them is on disk.
+        if let Err(e) = self.run_wave_arc(
+            disk,
+            InlineFlush {
+                lane: 0,
+                ts: seal_ts,
+                seal: Some((from_ts, seal_ts)),
+            },
+            other_dirty,
+            data_ts,
+            true,
+        ) {
+            self.poison(&e);
+            return Err(e);
+        }
+        // The epoch's commits count as published only once every dirty lane and lane 0's seal are
+        // durable on disk.
         self.note_published(ts.max(seal_ts));
         if ts > seal_ts {
-            self.sync_lanes_arc_inner(disk, None, ts, false)?;
+            self.sync_lanes_arc(disk, None, ts)?;
         }
         Ok(())
     }
@@ -4810,16 +4830,6 @@ impl Redo {
         disk: &Arc<dyn Disk>,
         own_lane: Option<usize>,
         ts: u64,
-    ) -> Result<()> {
-        self.sync_lanes_arc_inner(disk, own_lane, ts, false)
-    }
-
-    fn sync_lanes_arc_inner(
-        self: &Arc<Self>,
-        disk: &Arc<dyn Disk>,
-        own_lane: Option<usize>,
-        ts: u64,
-        strict_cap: bool,
     ) -> Result<()> {
         self.usable()?;
         if let Some(own) = own_lane {
@@ -4842,73 +4852,100 @@ impl Redo {
                 extra_dirty.push(i);
             }
         }
-        match (own_is_dirty, first_dirty, extra_dirty.is_empty()) {
-            (false, None, true) => Ok(()),
-            (true, None, true) => {
-                if let Some(own) = own_lane {
-                    self.flush_through_with_seal(&**disk, own, ts, None, strict_cap)
-                } else {
-                    Ok(())
+        let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) =
+            match (own_is_dirty, first_dirty, extra_dirty.is_empty()) {
+                (false, None, true) => return Ok(()),
+                (true, None, true) => {
+                    let Some(own) = own_lane else {
+                        return Ok(());
+                    };
+                    (own, SmallVec::new())
                 }
-            }
-            (false, Some(only), true) => {
-                self.flush_through_with_seal(&**disk, only, ts, None, strict_cap)
-            }
-            _ => {
-                let (inline_lane, parallel_lanes): (usize, SmallVec<[usize; 16]>) = if own_is_dirty
-                {
+                (false, Some(only), true) => (only, SmallVec::new()),
+                _ if own_is_dirty => {
                     let mut others: SmallVec<[usize; 16]> = SmallVec::new();
                     if let Some(first) = first_dirty {
                         others.push(first);
                     }
                     others.extend(extra_dirty);
                     (own_lane.ok_or_else(missing)?, others)
-                } else {
-                    (first_dirty.ok_or_else(missing)?, extra_dirty)
-                };
-                let max_workers = self.lanes.len().saturating_sub(1).max(1);
-                let pool = self.sync_pool.get_or_init(|| SyncPool::start(max_workers));
-                if pool.worker_count() == 0 {
-                    let mut first_err = self
-                        .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
-                        .err();
-                    for lane_idx in parallel_lanes {
-                        if let Err(e) =
-                            self.flush_through_with_seal(&**disk, lane_idx, ts, None, strict_cap)
-                        {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                    return match first_err {
-                        Some(e) => Err(e),
-                        None => Ok(()),
-                    };
                 }
-                let batch = Arc::new(SyncBatch::new(parallel_lanes.len()));
-                let weak = Arc::downgrade(self);
-                pool.dispatch(parallel_lanes.into_iter().map(|lane_idx| SyncTask {
-                    redo: Weak::clone(&weak),
-                    disk: Arc::clone(disk),
-                    lane: lane_idx,
-                    ts,
-                    strict_cap,
-                    batch: Arc::clone(&batch),
-                }));
-                let mut first_err = self
-                    .flush_through_with_seal(&**disk, inline_lane, ts, None, strict_cap)
-                    .err();
-                if let Some(worker_err) = batch.wait_and_take_err() {
+                _ => (first_dirty.ok_or_else(missing)?, extra_dirty),
+            };
+        self.run_wave_arc(
+            disk,
+            InlineFlush {
+                lane: inline_lane,
+                ts,
+                seal: None,
+            },
+            parallel_lanes,
+            ts,
+            false,
+        )
+    }
+
+    /// Executes one concurrent flush wave: flushes `inline` on the calling thread while
+    /// dispatching `parallel_lanes` onto the reusable [`SyncPool`] through `parallel_ts`, joining
+    /// every lane before returning.
+    fn run_wave_arc(
+        self: &Arc<Self>,
+        disk: &Arc<dyn Disk>,
+        inline: InlineFlush,
+        parallel_lanes: SmallVec<[usize; 16]>,
+        parallel_ts: u64,
+        strict_cap: bool,
+    ) -> Result<()> {
+        if parallel_lanes.is_empty() {
+            return self.flush_through_with_seal(
+                &**disk,
+                inline.lane,
+                inline.ts,
+                inline.seal,
+                strict_cap,
+            );
+        }
+        let max_workers = self.lanes.len().saturating_sub(1).max(1);
+        let pool = self.sync_pool.get_or_init(|| SyncPool::start(max_workers));
+        if pool.worker_count() == 0 {
+            let mut first_err = self
+                .flush_through_with_seal(&**disk, inline.lane, inline.ts, inline.seal, strict_cap)
+                .err();
+            for lane_idx in parallel_lanes {
+                if let Err(e) =
+                    self.flush_through_with_seal(&**disk, lane_idx, parallel_ts, None, strict_cap)
+                {
                     if first_err.is_none() {
-                        first_err = Some(worker_err);
+                        first_err = Some(e);
                     }
-                }
-                match first_err {
-                    Some(e) => Err(e),
-                    None => Ok(()),
                 }
             }
+            return match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+        let batch = Arc::new(SyncBatch::new(parallel_lanes.len()));
+        let weak = Arc::downgrade(self);
+        pool.dispatch(parallel_lanes.into_iter().map(|lane_idx| SyncTask {
+            redo: Weak::clone(&weak),
+            disk: Arc::clone(disk),
+            lane: lane_idx,
+            ts: parallel_ts,
+            strict_cap,
+            batch: Arc::clone(&batch),
+        }));
+        let mut first_err = self
+            .flush_through_with_seal(&**disk, inline.lane, inline.ts, inline.seal, strict_cap)
+            .err();
+        if let Some(worker_err) = batch.wait_and_take_err() {
+            if first_err.is_none() {
+                first_err = Some(worker_err);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -5033,15 +5070,18 @@ impl Redo {
             // then strictly cap drained records at `safe_ceiling = batch_ceiling` so commits
             // published concurrently while scanning stripes (`ts > batch_ceiling`) are NEVER
             // written ahead of a peer commit still in flight (`T-T1.3.1`).
+            // Sealed and strict-cap waves hold `self.appended` back until every lane in the wave
+            // succeeds (`sync_all_arc_with_seal`), so a failed peer lane never advances
+            // `Redo::durable()`.
             let batch_ceiling = if let Some((_, seal_ts)) = pending_seal {
-                self.appended.fetch_max(seal_ts, Ordering::AcqRel);
                 seal_ts
+            } else if strict_cap {
+                ts
             } else {
                 let published = self.appended.fetch_max(ts, Ordering::AcqRel).max(ts);
                 // Lane 0 carries the `Op::EpochSeal` fences, so a plain flush there stops at its
                 // own target: a seal reserved below later commits must reach disk before them.
-                // A strict-cap caller stops at its own target on every lane.
-                if i == 0 || strict_cap {
+                if i == 0 {
                     ts
                 } else {
                     published
@@ -5623,6 +5663,7 @@ impl Redo {
                     for tb in &mut p.turns {
                         tb.clear_reset();
                     }
+                    let _ = bucket.take_members();
                     bucket.dirty_since_ts.store(u64::MAX, Ordering::Release);
                 }
             }
@@ -6163,9 +6204,17 @@ fn extract_epoch_seal(record: &Record) -> Result<Option<(u64, EpochMembers)>> {
 /// Whether the records recovery read after checkpoint `t` vouch for `seal` ([`EpochMembers`]):
 /// those in `(t, seal_ts)` match `above` when `t >= split_ts`, and those in
 /// `(max(floor, t), seal_ts)` match `below` and `above` together when `t < split_ts`. `read` is
-/// every non-seal record's `(ts, digest)`, sorted by timestamp.
+/// every non-seal record's `(ts, digest)`, sorted by timestamp. Rejects malformed bounds
+/// (`floor > split_ts` or `split_ts >= seal_ts`) and any unvouched prefix gap where
+/// `max(from_ts, t) < floor`.
 fn seal_holds(read: &[(u64, u64)], seal: (u64, u64, EpochMembers), t: u64) -> bool {
-    let (_, seal_ts, vouched) = seal;
+    let (from_ts, seal_ts, vouched) = seal;
+    if vouched.floor > vouched.split_ts
+        || vouched.split_ts >= seal_ts
+        || from_ts.max(t) < vouched.floor
+    {
+        return false;
+    }
     let (floor, want) = if t >= vouched.split_ts {
         (t, Some(vouched.above))
     } else {
@@ -7854,5 +7903,497 @@ mod tests {
                 "causal raise >= wall_sec outside guardband must arm coarse deadline immediately"
             );
         }
+    }
+
+    /// Counting/barrier/fault wrapper over `Simulated` for single-round multi-lane seal proofs.
+    struct SealWaveDisk {
+        inner: Simulated,
+        lane_syncs: Vec<AtomicU64>,
+        barrier: Option<std::sync::Barrier>,
+        seal_first_done: AtomicBool,
+        fail_lane_after_lane0: Option<usize>,
+    }
+
+    impl SealWaveDisk {
+        fn new(seed: u64, lanes: usize) -> Self {
+            Self {
+                inner: Simulated::new(seed, lanes).unwrap(),
+                lane_syncs: (0..lanes).map(|_| AtomicU64::new(0)).collect(),
+                barrier: None,
+                seal_first_done: AtomicBool::new(false),
+                fail_lane_after_lane0: None,
+            }
+        }
+
+        fn with_barrier(mut self, count: usize) -> Self {
+            self.barrier = Some(std::sync::Barrier::new(count));
+            self
+        }
+
+        fn fail_after_lane0(mut self, lane: usize) -> Self {
+            self.fail_lane_after_lane0 = Some(lane);
+            self
+        }
+
+        fn lane_syncs(&self, lane: usize) -> u64 {
+            self.lane_syncs[lane].load(Ordering::Acquire)
+        }
+
+        fn record_and_hook(&self, file: File) -> Result<()> {
+            if let File::Redo { lane, .. } = file {
+                self.lane_syncs[lane].fetch_add(1, Ordering::AcqRel);
+                if let Some(ref b) = self.barrier {
+                    b.wait();
+                }
+                if self.fail_lane_after_lane0 == Some(lane) {
+                    let start = std::time::Instant::now();
+                    while !self.seal_first_done.load(Ordering::Acquire) {
+                        assert!(
+                            start.elapsed() < std::time::Duration::from_secs(10),
+                            "lane 0 did not finish syncing its seal before faulted lane {lane}"
+                        );
+                        std::thread::yield_now();
+                    }
+                    return Err(LimboError::CompletionError(
+                        crate::error::CompletionError::IOError(
+                            std::io::ErrorKind::BrokenPipe,
+                            "injected lane write_sync failure after lane 0 seal",
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Disk for SealWaveDisk {
+        fn lanes(&self) -> usize {
+            self.inner.lanes()
+        }
+
+        fn read_at(&self, file: File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(file, offset, buf)
+        }
+
+        fn write_at(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.inner.write_at(file, offset, data)
+        }
+
+        fn sync(&self, file: File) -> Result<()> {
+            if let File::Redo { lane, .. } = file {
+                self.lane_syncs[lane].fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.sync(file)
+        }
+
+        fn write_sync(&self, file: File, offset: u64, data: &[u8]) -> Result<()> {
+            self.record_and_hook(file)?;
+            let res = self.inner.write_sync(file, offset, data);
+            if matches!(file, File::Redo { lane: 0, .. }) {
+                self.seal_first_done.store(true, Ordering::Release);
+            }
+            res
+        }
+
+        fn write_vectored_sync(&self, file: File, offset: u64, slices: &[&[u8]]) -> Result<()> {
+            self.record_and_hook(file)?;
+            let res = self.inner.write_vectored_sync(file, offset, slices);
+            if matches!(file, File::Redo { lane: 0, .. }) {
+                self.seal_first_done.store(true, Ordering::Release);
+            }
+            res
+        }
+
+        fn len(&self, file: File) -> Result<u64> {
+            self.inner.len(file)
+        }
+
+        fn truncate(&self, file: File, len: u64) -> Result<()> {
+            self.inner.truncate(file, len)
+        }
+    }
+
+    /// Do: durable checkpoint at `ts = 3` raises an open epoch's `EpochMembers::floor` to `3`
+    /// (`held_by_checkpoint(3)`) and truncates turn `0`, then commits `5, 6` flush with
+    /// `EpochSeal(0, 7)` (`floor = 3, split_ts = 3`); inspect recovery from `t = 1 < floor`,
+    /// `read_committed_records_from_floor(ckpt = 3, after_ts = 1)`, and malformed `EpochMembers`
+    /// bounds (`T-T1.3.1`).
+    /// Expect: `merge` from `t = 3` admits the seal (`newest = 7`, `[5, 6]`), `merge` from `t = 1`
+    /// rejects the seal (never bridging unvouched `(1, 3]`), `read_committed_records_from_floor`
+    /// returns `Err(InvalidArgument)`, and malformed `floor > split_ts` or `split_ts >= seal_ts`
+    /// seals are rejected.
+    #[test]
+    fn w4_b1a_seal_holds_rejects_unvouched_floor_gap_and_malformed_bounds() {
+        let disk: Arc<dyn Disk> = Arc::new(Simulated::new(101, 2).unwrap());
+        let redo = Arc::new(Redo::new(vec![[0, 0], [0, 0]], 0, 0, 0).unwrap());
+        parallel(&redo, 0, 2, 0);
+        parallel(&redo, 1, 3, 0);
+        redo.sync_all(&*disk, 3).unwrap();
+        let old_turn = redo.switch(3).unwrap();
+        assert_eq!(old_turn, 0);
+        redo.held_by_checkpoint(3);
+        redo.cut(&*disk, old_turn, 3).unwrap();
+        parallel(&redo, 0, 5, 1);
+        parallel(&redo, 1, 6, 1);
+        let _ = redo.flip_epoch_parity(7);
+        redo.sync_all_arc_with_seal(&disk, 7, Some((0, 7))).unwrap();
+
+        let from_ckpt = merge(read(&*disk).unwrap(), 2, 3).unwrap();
+        assert_eq!(from_ckpt.newest, 7);
+        assert_eq!(
+            from_ckpt.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+
+        let from_stale = merge(read(&*disk).unwrap(), 2, 1).unwrap();
+        assert_eq!(
+            from_stale.newest, 1,
+            "seal with floor=3 must never bridge unvouched (1, 3] when recovering from t=1"
+        );
+        assert!(from_stale.records.is_empty());
+
+        let gap_err = read_committed_records_from_floor(&*disk, 3, 1, None);
+        assert!(
+            matches!(gap_err, Err(LimboError::InvalidArgument(_))),
+            "truncated pre-checkpoint history must fail closed, got {gap_err:?}"
+        );
+
+        // Malformed EpochMembers bounds: `floor > split_ts` and `split_ts >= seal_ts`.
+        let m9 = member(9);
+        let bad_floor_disk = Simulated::new(103, 1).unwrap();
+        let bad_floor_seal = encode(
+            10,
+            &[Op::EpochSeal {
+                from_ts: 7,
+                members: EpochMembers {
+                    floor: 9,
+                    split_ts: 8,
+                    below: Tally::default(),
+                    above: tally([m9.as_slice()]).unwrap(),
+                },
+            }],
+        )
+        .unwrap();
+        bad_floor_disk
+            .write_sync(
+                File::Redo { lane: 0, turn: 0 },
+                0,
+                &[m9.clone(), bad_floor_seal].concat(),
+            )
+            .unwrap();
+        assert_eq!(
+            merge(read(&bad_floor_disk).unwrap(), 1, 7).unwrap().newest,
+            7,
+            "seal with floor > split_ts must be rejected"
+        );
+
+        let bad_split_disk = Simulated::new(107, 1).unwrap();
+        let bad_split_seal = encode(
+            10,
+            &[Op::EpochSeal {
+                from_ts: 7,
+                members: EpochMembers {
+                    floor: 7,
+                    split_ts: 10,
+                    below: tally([m9.as_slice()]).unwrap(),
+                    above: Tally::default(),
+                },
+            }],
+        )
+        .unwrap();
+        bad_split_disk
+            .write_sync(
+                File::Redo { lane: 0, turn: 0 },
+                0,
+                &[m9, bad_split_seal].concat(),
+            )
+            .unwrap();
+        assert_eq!(
+            merge(read(&bad_split_disk).unwrap(), 1, 7).unwrap().newest,
+            7,
+            "seal with split_ts >= seal_ts must be rejected"
+        );
+    }
+
+    /// Do: flush a multi-lane parallel epoch across dirty lanes 0, 1, 2 (clean lane 3) with
+    /// post-seal records buffered in parity 1, first on a counting disk, then on a 3-way
+    /// `Barrier` disk, then with lane 0 clean (only lanes 1, 2 holding data) (`T-T1.3.1`).
+    /// Expect: lane 0 issues exactly `1` sync (not `2`), each other dirty lane issues `1` sync,
+    /// clean lane 3 issues `0` syncs, all dirty lanes + lane 0 seal execute concurrently in ONE
+    /// wave, and no post-seal record `> seal_ts` lands ahead of `Op::EpochSeal`.
+    #[test]
+    fn w4_b1a_multilane_sealed_flush_single_round_barrier_count_and_concurrency() {
+        // Part A: exact barrier counts and strict_cap isolation across all lanes.
+        {
+            let wave_disk = Arc::new(SealWaveDisk::new(109, 4));
+            let disk: Arc<dyn Disk> = wave_disk.clone();
+            let redo = Arc::new(Redo::new(vec![[0, 0]; 4], 0, 0, 0).unwrap());
+            parallel(&redo, 0, 2, 0);
+            parallel(&redo, 1, 3, 0);
+            parallel(&redo, 2, 4, 0);
+            let _ = redo.flip_epoch_parity(6);
+            // Post-seal next-epoch commits buffered concurrently on lane 0 and lane 1.
+            parallel(&redo, 0, 7, 0);
+            parallel(&redo, 1, 8, 0);
+
+            redo.sync_all_arc_with_seal(&disk, 6, Some((0, 6))).unwrap();
+            assert_eq!(
+                wave_disk.lane_syncs(0),
+                1,
+                "lane 0 must fuse its epoch data and Op::EpochSeal into 1 barrier (not 2)"
+            );
+            assert_eq!(wave_disk.lane_syncs(1), 1);
+            assert_eq!(wave_disk.lane_syncs(2), 1);
+            assert_eq!(
+                wave_disk.lane_syncs(3),
+                0,
+                "clean lane 3 must issue 0 syncs"
+            );
+            assert_eq!(held(&*disk, 0, 0), vec![2, 6]);
+            assert_eq!(held(&*disk, 1, 0), vec![3]);
+            assert_eq!(held(&*disk, 2, 0), vec![4]);
+            assert!(held(&*disk, 3, 0).is_empty());
+
+            let replay = merge(read(&*disk).unwrap(), 4, 0).unwrap();
+            assert_eq!(replay.newest, 6);
+            assert_eq!(
+                replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+                vec![2, 3, 4]
+            );
+        }
+
+        // Part B: 3-way Barrier proves lane 0 (data + seal) runs CONCURRENTLY with lanes 1 and 2.
+        {
+            let wave_disk = Arc::new(SealWaveDisk::new(113, 4).with_barrier(3));
+            let disk: Arc<dyn Disk> = wave_disk.clone();
+            let redo = Arc::new(Redo::new(vec![[0, 0]; 4], 0, 0, 0).unwrap());
+            parallel(&redo, 0, 2, 0);
+            parallel(&redo, 1, 3, 0);
+            parallel(&redo, 2, 4, 0);
+            let _ = redo.flip_epoch_parity(6);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d_t, r_t) = (disk.clone(), redo.clone());
+            let h = std::thread::spawn(move || {
+                tx.send(r_t.sync_all_arc_with_seal(&d_t, 6, Some((0, 6))))
+                    .unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("3-lane sealed flush must run lane 0 + lanes 1,2 concurrently in 1 wave")
+                .unwrap();
+            h.join().unwrap();
+
+            assert_eq!(wave_disk.lane_syncs(0), 1);
+            assert_eq!(wave_disk.lane_syncs(1), 1);
+            assert_eq!(wave_disk.lane_syncs(2), 1);
+            assert_eq!(wave_disk.lane_syncs(3), 0);
+        }
+
+        // Part C: lane 0 holds no data commits (seal only), lanes 1 & 2 hold data -> still 1 wave.
+        {
+            let wave_disk = Arc::new(SealWaveDisk::new(127, 4).with_barrier(3));
+            let disk: Arc<dyn Disk> = wave_disk.clone();
+            let redo = Arc::new(Redo::new(vec![[0, 0]; 4], 0, 0, 0).unwrap());
+            parallel(&redo, 1, 3, 0);
+            parallel(&redo, 2, 4, 0);
+            let _ = redo.flip_epoch_parity(6);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (d_t, r_t) = (disk.clone(), redo.clone());
+            let h = std::thread::spawn(move || {
+                tx.send(r_t.sync_all_arc_with_seal(&d_t, 6, Some((0, 6))))
+                    .unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("seal-only lane 0 must run concurrently with dirty data lanes 1,2")
+                .unwrap();
+            h.join().unwrap();
+
+            assert_eq!(wave_disk.lane_syncs(0), 1);
+            assert_eq!(wave_disk.lane_syncs(1), 1);
+            assert_eq!(wave_disk.lane_syncs(2), 1);
+            assert_eq!(wave_disk.lane_syncs(3), 0);
+            let replay = merge(read(&*disk).unwrap(), 4, 0).unwrap();
+            assert_eq!(replay.newest, 6);
+            assert_eq!(
+                replay.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+                vec![3, 4]
+            );
+        }
+    }
+
+    /// Do: force lane 0 (carrying data + `Op::EpochSeal(0, 4)`) to finish syncing to disk BEFORE
+    /// lane 1 fails its `write_vectored_sync`, then cut power and recover (`T-T1.3.1`).
+    /// Expect: `sync_all_arc_with_seal` returns typed `CompletionError`, `redo` is poisoned,
+    /// `redo.durable()` stays `0`, lane 0 holds the orphan seal on disk (non-vacuity), and
+    /// recovery rejects the orphan seal with `newest == 0`.
+    #[test]
+    fn w4_b1a_seal_before_data_failure_poisons_never_advances_and_reopen_rejects_orphan_seal() {
+        let wave_disk = Arc::new(SealWaveDisk::new(131, 2).fail_after_lane0(1));
+        let disk: Arc<dyn Disk> = wave_disk.clone();
+        let redo = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+        parallel(&redo, 0, 2, 0);
+        parallel(&redo, 1, 3, 0);
+        let _ = redo.flip_epoch_parity(4);
+
+        let res = redo.sync_all_arc_with_seal(&disk, 4, Some((0, 4)));
+        assert!(
+            matches!(res, Err(LimboError::CompletionError(_))),
+            "lane 1 failure must surface typed CompletionError, got {res:?}"
+        );
+        assert!(matches!(redo.usable(), Err(LimboError::CompletionError(_))));
+        assert_eq!(
+            redo.durable(),
+            0,
+            "redo.durable() must never advance past a failed multi-lane seal wave"
+        );
+        wave_disk.inner.power_cut().unwrap();
+        assert_eq!(
+            held(&*disk, 0, 0),
+            vec![2, 4],
+            "non-vacuity: lane 0's orphan Op::EpochSeal(0, 4) must be on disk"
+        );
+        assert!(
+            held(&*disk, 1, 0).is_empty(),
+            "non-vacuity: lane 1's member 3 was lost"
+        );
+
+        let replay = merge(read(&*disk).unwrap(), 2, 0).unwrap();
+        assert_eq!(replay.newest, 0);
+        assert!(replay.records.is_empty());
+        assert_eq!(replay.ends, vec![[0, 0], [0, 0]]);
+    }
+
+    /// Do: write Wave 0 (serial commit 1), Wave 1 (`EpochSeal(1, 5)` over members 3 on lane 0 and
+    /// 4 on lane 1), and Wave 2 (`EpochSeal(5, 9)` over members 7 on lane 0 and 8 on lane 1); then
+    /// drop Wave 1's lane-1 member 4 OR drop Wave 1's seal while leaving Wave 2 100% intact
+    /// (`T-T1.3.1`).
+    /// Expect: intact recovery replays `[1, 3, 4, 7, 8]` (`newest == 9`); with either Wave 1 hole,
+    /// recovery stops strictly at Wave 0 (`newest == 1`, `[1]`), never bridging into Wave 2.
+    #[test]
+    fn w4_b1a_wave_n_plus_1_before_wave_n_hole_never_bridges() {
+        let make_waves = |seed: u64| -> Arc<Simulated> {
+            let sim = Arc::new(Simulated::new(seed, 2).unwrap());
+            let disk: Arc<dyn Disk> = sim.clone();
+            let redo = Arc::new(Redo::new(vec![[0, 0]; 2], 0, 0, 0).unwrap());
+            // Wave 0: acknowledged serial commit 1.
+            let o1 = ops(1);
+            let mut raw1 = Vec::new();
+            for op in &o1 {
+                encode_op_into(&mut raw1, op).unwrap();
+            }
+            let f1 = PreparedFrame::prepare_raw(&raw1, u32::try_from(o1.len()).unwrap()).unwrap();
+            redo.push_framed_serial(redo.ready_framed(LaneId(0), 1, &f1, &raw1).unwrap(), false)
+                .unwrap();
+            redo.sync_all_arc(&disk, 1).unwrap();
+            // Wave 1: parallel members 3 (lane 0), 4 (lane 1), sealed by EpochSeal(1, 5).
+            parallel(&redo, 0, 3, 0);
+            parallel(&redo, 1, 4, 0);
+            let _ = redo.flip_epoch_parity(5);
+            redo.sync_all_arc_with_seal(&disk, 5, Some((1, 5))).unwrap();
+            // Wave 2: parallel members 7 (lane 0), 8 (lane 1), sealed by EpochSeal(5, 9).
+            parallel(&redo, 0, 7, 0);
+            parallel(&redo, 1, 8, 0);
+            let _ = redo.flip_epoch_parity(9);
+            redo.sync_all_arc_with_seal(&disk, 9, Some((5, 9))).unwrap();
+            sim
+        };
+
+        // Intact control.
+        let intact = make_waves(137);
+        let r_intact = merge(read(&*intact).unwrap(), 2, 0).unwrap();
+        assert_eq!(r_intact.newest, 9);
+        assert_eq!(
+            r_intact.records.iter().map(|r| r.ts).collect::<Vec<_>>(),
+            vec![1, 3, 4, 7, 8]
+        );
+
+        // Case 1: Wave 1 member 4 missing on lane 1, Wave 2 intact (`[8]` on lane 1, `[1,3,5,7,9]` on lane 0).
+        let hole_member = make_waves(139);
+        let lane1 = File::Redo { lane: 1, turn: 0 };
+        let l1_len = usize::try_from(hole_member.len(lane1).unwrap()).unwrap();
+        let mut l1_bytes = vec![0u8; l1_len];
+        hole_member.read_at(lane1, 0, &mut l1_bytes).unwrap();
+        let spans = decode_spans(&l1_bytes).unwrap();
+        assert_eq!(
+            spans.iter().map(|(r, _)| r.ts).collect::<Vec<_>>(),
+            vec![4, 8]
+        );
+        // Keep only Wave 2's commit 8 on lane 1 (simulating Wave 2 hitting disk while Wave 1 lost 4).
+        let wave2_l1 = l1_bytes[spans[0].1..].to_vec();
+        hole_member.truncate(lane1, 0).unwrap();
+        hole_member.write_sync(lane1, 0, &wave2_l1).unwrap();
+        assert_eq!(held(&*hole_member, 1, 0), vec![8]);
+
+        let r_hole_member = merge(read(&*hole_member).unwrap(), 2, 0).unwrap();
+        assert_eq!(
+            r_hole_member.newest, 1,
+            "Wave 2 must never bridge a missing Wave 1 member"
+        );
+        assert_eq!(
+            r_hole_member
+                .records
+                .iter()
+                .map(|r| r.ts)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        // Case 2a (same turn): Wave 1 EpochSeal(1, 5) missing on lane 0 while Wave 1 member 3
+        // precedes Wave 2's EpochSeal(5, 9) in the same file -> fails closed with Corrupt.
+        let hole_seal = make_waves(149);
+        let lane0 = File::Redo { lane: 0, turn: 0 };
+        let l0_len = usize::try_from(hole_seal.len(lane0).unwrap()).unwrap();
+        let mut l0_bytes = vec![0u8; l0_len];
+        hole_seal.read_at(lane0, 0, &mut l0_bytes).unwrap();
+        let spans0 = decode_spans(&l0_bytes).unwrap();
+        assert_eq!(
+            spans0.iter().map(|(r, _)| r.ts).collect::<Vec<_>>(),
+            vec![1, 3, 5, 7, 9]
+        );
+        let mut without_wave1_seal = Vec::new();
+        without_wave1_seal.extend_from_slice(&l0_bytes[..spans0[1].1]);
+        without_wave1_seal.extend_from_slice(&l0_bytes[spans0[2].1..]);
+        hole_seal.truncate(lane0, 0).unwrap();
+        hole_seal.write_sync(lane0, 0, &without_wave1_seal).unwrap();
+        assert_eq!(held(&*hole_seal, 0, 0), vec![1, 3, 7, 9]);
+        assert!(
+            matches!(
+                merge(read(&*hole_seal).unwrap(), 2, 0),
+                Err(LimboError::Corrupt(_))
+            ),
+            "unsealed Wave 1 member preceding Wave 2 seal in same turn must fail closed Corrupt"
+        );
+
+        // Case 2b (cross turn): Wave 1 data `[1, 3]` in turn 0 without EpochSeal(1, 5), and Wave 2
+        // `[7, 9]` intact in turn 1 -> stops strictly at Wave 0 (`newest == 1`, `[1]`).
+        let cross_turn = make_waves(151);
+        let l0_t0 = File::Redo { lane: 0, turn: 0 };
+        let l0_t1 = File::Redo { lane: 0, turn: 1 };
+        let len0 = usize::try_from(cross_turn.len(l0_t0).unwrap()).unwrap();
+        let mut bytes0 = vec![0u8; len0];
+        cross_turn.read_at(l0_t0, 0, &mut bytes0).unwrap();
+        let sp = decode_spans(&bytes0).unwrap();
+        let wave0_and_w1_data = bytes0[..sp[1].1].to_vec();
+        let wave2_l0 = bytes0[sp[2].1..].to_vec();
+        cross_turn.truncate(l0_t0, 0).unwrap();
+        cross_turn.write_sync(l0_t0, 0, &wave0_and_w1_data).unwrap();
+        cross_turn.write_sync(l0_t1, 0, &wave2_l0).unwrap();
+        assert_eq!(held(&*cross_turn, 0, 0), vec![1, 3]);
+        assert_eq!(held(&*cross_turn, 0, 1), vec![7, 9]);
+
+        let r_cross_turn = merge(read(&*cross_turn).unwrap(), 2, 0).unwrap();
+        assert_eq!(
+            r_cross_turn.newest, 1,
+            "Wave 2 in turn 1 must never bridge missing Wave 1 EpochSeal(1, 5) in turn 0"
+        );
+        assert_eq!(
+            r_cross_turn
+                .records
+                .iter()
+                .map(|r| r.ts)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }
