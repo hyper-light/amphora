@@ -3543,3 +3543,482 @@ fn s1b_apply_resolved_initializes_existing_order_slot_in_place_for_late_comparat
         "Part B: split Op::Made then Op::Ordered+Op::Put must store keys in exact DESC comparator order"
     );
 }
+
+#[test]
+fn orderslot_rollback_safety_and_replicated_table_byte_order() {
+    use amphora_engine::storage::versioned::blink::Descender;
+    use amphora_engine::CheckpointMode;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let (_, asc_conn) = open_versioned_sqlite(&dir.path().join("asc.db"), None, None);
+    asc_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    let _ = asc_conn.begin_speculative(None).unwrap();
+    asc_conn
+        .execute("CREATE INDEX idx_v_asc ON t(v ASC)")
+        .unwrap();
+    let cap_asc = asc_conn.finish_speculative().unwrap();
+    let (idx_tree, asc_order) = cap_asc
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Ordered { tree, order } => Some((*tree, order.clone())),
+            _ => None,
+        })
+        .unwrap();
+
+    let (_, desc_conn) = open_versioned_sqlite(&dir.path().join("desc.db"), None, None);
+    desc_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    let _ = desc_conn.begin_speculative(None).unwrap();
+    desc_conn
+        .execute("CREATE INDEX idx_v_desc ON t(v DESC)")
+        .unwrap();
+    desc_conn
+        .execute("INSERT INTO t VALUES (1, 10), (2, 30), (3, 20), (4, 5), (5, 40)")
+        .unwrap();
+    let cap_desc = desc_conn.finish_speculative().unwrap();
+    let desc_order = cap_desc
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Ordered { tree, order } if *tree == idx_tree => Some(order.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let (_dst_db, dst_conn) = open_versioned_sqlite(&dir.path().join("dst.db"), None, None);
+    dst_conn
+        .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")
+        .unwrap();
+    let dst_st = dst_conn.versioned_storage().unwrap();
+
+    // 1. Replicated `Op::Made` without `Op::Ordered` keeps `byte_order = true` (B-link fast path).
+    dst_st
+        .apply_resolved_with_raft_index(
+            &[Op::Made { tree: idx_tree }],
+            CommitDurability::SyncInline,
+            Some(1),
+        )
+        .unwrap();
+    {
+        let gen = dst_st.current_generation();
+        assert!(!gen.db.has_recorded_order(idx_tree));
+        assert!(gen.db.v.verify_tree_structure(idx_tree).is_ok());
+    }
+
+    // 2. Conflicting duplicate `Op::Ordered` in one batch is rejected cleanly.
+    let dup_order_err = dst_st.apply_resolved_with_raft_index(
+        &[
+            Op::Ordered {
+                tree: idx_tree,
+                order: asc_order.clone(),
+            },
+            Op::Ordered {
+                tree: idx_tree,
+                order: desc_order.clone(),
+            },
+        ],
+        CommitDurability::SyncInline,
+        Some(2),
+    );
+    assert!(matches!(dup_order_err, Err(LimboError::Conflict(_))));
+
+    // 3. Failed batch after `Op::Ordered(ASC)` rolls back completely without poisoning `idx_tree`.
+    let fail_res = dst_st.apply_resolved_with_raft_index(
+        &[
+            Op::Ordered {
+                tree: idx_tree,
+                order: asc_order.clone(),
+            },
+            Op::Put {
+                tree: 999_999,
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+            },
+        ],
+        CommitDurability::SyncInline,
+        Some(3),
+    );
+    assert!(fail_res.is_err());
+
+    // 4. Subsequent valid DESC commit succeeds, stays ordered in memory and after checkpoint+reopen.
+    let valid_desc_ops: Vec<Op> = cap_desc
+        .ops
+        .iter()
+        .filter(|op| !matches!(op, Op::Made { tree } if *tree == idx_tree))
+        .cloned()
+        .collect();
+    dst_st
+        .apply_resolved_with_raft_index(&valid_desc_ops, CommitDurability::SyncInline, Some(4))
+        .unwrap();
+
+    // Conflicting `Op::Ordered` on an already-ordered tree must fail closed.
+    let conflict_after = dst_st.apply_resolved_with_raft_index(
+        &[Op::Ordered {
+            tree: idx_tree,
+            order: asc_order,
+        }],
+        CommitDurability::SyncInline,
+        Some(5),
+    );
+    assert!(matches!(conflict_after, Err(LimboError::Conflict(_))));
+
+    let desc_vals: Vec<i64> = query_rows(&dst_conn, "SELECT v FROM t INDEXED BY idx_v_desc")
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect();
+    assert_eq!(desc_vals, vec![40, 30, 20, 10, 5]);
+    assert_eq!(query_text(&dst_conn, "PRAGMA integrity_check"), "ok");
+
+    dst_st
+        .checkpoint(CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        })
+        .unwrap();
+    drop(dst_st);
+    drop(dst_conn);
+    drop(_dst_db);
+
+    let (_reopen_db, reopen_conn) = open_versioned_sqlite(&dir.path().join("dst.db"), None, None);
+    let reopen_vals: Vec<i64> = query_rows(&reopen_conn, "SELECT v FROM t INDEXED BY idx_v_desc")
+        .into_iter()
+        .map(|row| row[0].as_int().unwrap())
+        .collect();
+    assert_eq!(reopen_vals, vec![40, 30, 20, 10, 5]);
+    assert_eq!(
+        query_i64(
+            &reopen_conn,
+            "SELECT v FROM t INDEXED BY idx_v_desc WHERE v = 40"
+        ),
+        40
+    );
+    assert_eq!(
+        query_i64(
+            &reopen_conn,
+            "SELECT v FROM t INDEXED BY idx_v_desc WHERE v = 5"
+        ),
+        5
+    );
+    let _ = Descender::new();
+}
+
+#[test]
+fn fast_rowid_cache_does_not_pin_retired_generations_across_snapshot_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let make_snap = |name: &str, val: &str| -> Vec<u8> {
+        let (_db, conn) = open_versioned_sqlite(&dir.path().join(name), None, None);
+        conn.execute("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn.execute(format!("INSERT INTO kv VALUES (1, '{val}')"))
+            .unwrap();
+        let mut out = Vec::new();
+        conn.versioned_storage()
+            .unwrap()
+            .write_snapshot(&mut out)
+            .unwrap();
+        out
+    };
+    let snap1 = make_snap("s1.db", "gen1-val");
+    let snap2 = make_snap("s2.db", "gen2-val");
+    let snap3 = make_snap("s3.db", "gen3-val");
+
+    let live_path = dir.path().join("live.db");
+    let (_live_db, conn) = open_versioned_sqlite(&live_path, None, None);
+    let storage = conn.versioned_storage().unwrap();
+
+    let (g1, _) = storage.install_snapshot(&snap1[..], None, None).unwrap();
+    assert_eq!(g1, 1);
+    let gen1_dir = dir.path().join("live.db-versioned").join("gen-1");
+    assert!(gen1_dir.exists());
+    let gen1_weak = Arc::downgrade(&storage.current_generation());
+
+    let mut stmt1 = conn.prepare("SELECT v FROM kv WHERE k = 1").unwrap();
+    assert_eq!(
+        stmt1.run_collect_rows().unwrap()[0][0],
+        Value::build_text("gen1-val")
+    );
+    stmt1.reset().unwrap();
+
+    let (g2, _) = storage.install_snapshot(&snap2[..], None, None).unwrap();
+    assert_eq!(g2, 2);
+    assert_eq!(
+        query_text(&conn, "SELECT v FROM kv WHERE k = 1"),
+        "gen2-val"
+    );
+
+    let gen2_dir = dir.path().join("live.db-versioned").join("gen-2");
+    let gen2_weak = Arc::downgrade(&storage.current_generation());
+    let mut stmt2 = conn.prepare("SELECT v FROM kv WHERE k = 1").unwrap();
+    assert_eq!(
+        stmt2.run_collect_rows().unwrap()[0][0],
+        Value::build_text("gen2-val")
+    );
+    stmt2.reset().unwrap();
+
+    let (g3, _) = storage.install_snapshot(&snap3[..], None, None).unwrap();
+    assert_eq!(g3, 3);
+    assert_eq!(
+        query_text(&conn, "SELECT v FROM kv WHERE k = 1"),
+        "gen3-val"
+    );
+
+    // Idle prepared statements MUST NOT pin retired generations or block `gen-N/` unlink.
+    assert_eq!(gen1_weak.strong_count(), 0);
+    assert!(!gen1_dir.exists());
+    assert_eq!(gen2_weak.strong_count(), 0);
+    assert!(!gen2_dir.exists());
+
+    // Re-executing idle statements seamlessly reads gen-3 after reprepare/cache invalidation.
+    assert_eq!(
+        stmt1.run_collect_rows().unwrap()[0][0],
+        Value::build_text("gen3-val")
+    );
+    assert_eq!(
+        stmt2.run_collect_rows().unwrap()[0][0],
+        Value::build_text("gen3-val")
+    );
+}
+
+#[test]
+fn duplicate_op_made_rejects_cleanly_without_poisoning_redo_and_fresh_tree_checkpoint_safe() {
+    use amphora_engine::storage::versioned::blink::Descender;
+    use amphora_engine::storage::versioned::durable::Database as VDatabase;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Barrier,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, conn) = open_versioned_sqlite(&dir.path().join("dup_made.db"), None, None);
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'before')").unwrap();
+    let st = conn.versioned_storage().unwrap();
+
+    let dup_res = st.apply_resolved(&[Op::Made { tree: 3 }], CommitDurability::SyncInline);
+    assert!(matches!(dup_res, Err(LimboError::Conflict(_))));
+    conn.execute("INSERT INTO t VALUES (2, 'after')").unwrap();
+    assert_eq!(query_i64(&conn, "SELECT count(*) FROM t"), 2);
+
+    // Concurrent `FreshTreeSession` push/finish_and_stage under `gate.read()` + `checkpoint()`.
+    let sim = Arc::new(Simulated::new(0, 2).unwrap());
+    let disk: Arc<dyn Disk> = sim.clone();
+    let vdb = Arc::new(
+        VDatabase::open(disk.clone(), 64, 16, || {
+            Box::new(|a: &[u8], b: &[u8]| a.cmp(b))
+        })
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(2));
+    let vdb1 = Arc::clone(&vdb);
+    let stop1 = Arc::clone(&stop);
+    let b1 = Arc::clone(&barrier);
+    let t_fresh = std::thread::spawn(move || {
+        let mut d = Descender::new();
+        b1.wait();
+        for _ in 0..32u64 {
+            if stop1.load(Ordering::Acquire) {
+                break;
+            }
+            let tree = vdb1
+                .make_tree(&mut d, Box::new(|a: &[u8], b: &[u8]| a.cmp(b)))
+                .unwrap();
+            if let Ok(mut txn) = vdb1.begin() {
+                let rows: Vec<(Vec<u8>, Vec<u8>)> = (0..120u32)
+                    .map(|i| (i.to_be_bytes().to_vec(), vec![b'x'; 200]))
+                    .collect();
+                let refs: Vec<(&[u8], &[u8])> = rows
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                let _ = vdb1.build_fresh_tree(&mut d, &mut txn, tree, refs);
+                let _ = vdb1.abort(txn, &mut d);
+            }
+            let _ = vdb1.drop_tree(&mut d, tree);
+        }
+    });
+    barrier.wait();
+    for _ in 0..64 {
+        let _ = vdb.checkpoint();
+        std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Release);
+    t_fresh.join().unwrap();
+    let _ = vdb.checkpoint();
+    drop(vdb);
+    sim.power_cut().unwrap();
+    let reopened = VDatabase::open(disk, 64, 16, || Box::new(|a: &[u8], b: &[u8]| a.cmp(b)));
+    assert!(reopened.is_ok());
+}
+
+#[test]
+fn install_snapshot_validated_rejects_and_cleans_up_or_commits_on_pass() {
+    use amphora_engine::storage::versioned::blink::Descender;
+    use amphora_engine::storage::versioned::switch::AppliedReadPoint;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_src_db, src_conn) = open_versioned_sqlite(&dir.path().join("src.db"), None, None);
+    src_conn
+        .execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+        .unwrap();
+    src_conn
+        .execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO items VALUES (1, 'alpha'), (2, 'beta')")
+        .unwrap();
+    src_conn
+        .execute("INSERT INTO notes VALUES (10, 'hello')")
+        .unwrap();
+    let items_tree = query_i64(
+        &src_conn,
+        "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='items'",
+    ) as u64;
+    let notes_tree = query_i64(
+        &src_conn,
+        "SELECT rootpage FROM sqlite_schema WHERE type='table' AND name='notes'",
+    ) as u64;
+    let mut snap_bytes = Vec::new();
+    src_conn
+        .versioned_storage()
+        .unwrap()
+        .write_snapshot(&mut snap_bytes)
+        .unwrap();
+
+    // Part A: real OS disk (`Files`).
+    let live_path = dir.path().join("live.db");
+    let (_live_db, live_conn) = open_versioned_sqlite(&live_path, None, None);
+    live_conn
+        .execute("CREATE TABLE live_only (id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    live_conn
+        .execute("INSERT INTO live_only VALUES (99, 'kept')")
+        .unwrap();
+    let storage = live_conn.versioned_storage().unwrap();
+    let versioned_root = dir.path().join("live.db-versioned");
+    let current_path = versioned_root.join("CURRENT");
+    assert_eq!(storage.storage_gen(), 0);
+    assert!(!current_path.exists());
+
+    // (a) Failing `validate` callback cleans up `gen-1/` and leaves CURRENT, storage_gen, and live rows untouched.
+    let reject_err = storage.install_snapshot_validated(&snap_bytes[..], None, None, |staged| {
+        assert_eq!(staged.storage_gen(), 1);
+        Err(LimboError::Constraint("rejected by validator".into()))
+    });
+    assert!(matches!(reject_err, Err(LimboError::Constraint(_))));
+    assert_eq!(storage.storage_gen(), 0);
+    assert!(!current_path.exists());
+    assert!(!versioned_root.join("gen-1").exists());
+    assert_eq!(
+        query_text(&live_conn, "SELECT v FROM live_only WHERE id = 99"),
+        "kept"
+    );
+
+    // (b) Passing `validate` callback inspects all tables directly on the staged on-disk Storage
+    // (`1x` snapshot build, `O(page_size)` RAM) and commits CURRENT atomically.
+    let ap = AppliedReadPoint {
+        applied_index: 42,
+        applied_term: 7,
+        closed_micros: 1_000,
+        mvcc_ts: 1,
+        gen_id: 1,
+    };
+    let mut validated_schema_rows = 0usize;
+    let mut validated_items = 0usize;
+    let mut validated_notes = 0usize;
+    let (new_gen, _meta) = storage
+        .install_snapshot_validated(&snap_bytes[..], Some(ap), Some(b"marker"), |staged| {
+            assert_eq!(staged.storage_gen(), 1);
+            assert_eq!(staged.applied_read_point(), Some(ap));
+            assert!(
+                !current_path.exists(),
+                "CURRENT must not publish before validate returns Ok"
+            );
+            let gen = staged.current_generation();
+            let snap = gen.db.snapshot()?;
+            let mut d = Descender::new();
+            validated_schema_rows = gen.db.scan(&mut d, &snap, 1, None, usize::MAX)?.len();
+            validated_items = gen
+                .db
+                .scan(&mut d, &snap, items_tree, None, usize::MAX)?
+                .len();
+            validated_notes = gen
+                .db
+                .scan(&mut d, &snap, notes_tree, None, usize::MAX)?
+                .len();
+            gen.db.close_snapshot(snap);
+            // Staged generation is opened with zero background checkpointer runs.
+            assert_eq!(staged.background_checkpoints(), 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(new_gen, 1);
+    assert_eq!(storage.storage_gen(), 1);
+    assert_eq!(validated_schema_rows, 2);
+    assert_eq!(validated_items, 2);
+    assert_eq!(validated_notes, 1);
+    assert_eq!(std::fs::read_to_string(&current_path).unwrap(), "gen-1\n");
+    assert_eq!(
+        query_text(&live_conn, "SELECT label FROM items WHERE id = 1"),
+        "alpha"
+    );
+    assert_eq!(
+        query_text(&live_conn, "SELECT body FROM notes WHERE id = 10"),
+        "hello"
+    );
+
+    // (c) Failing second validation leaves `CURRENT` pointing at `gen-1` and cleans up `gen-2/`.
+    let reject2 = storage.install_snapshot_validated(&snap_bytes[..], None, None, |staged| {
+        assert_eq!(staged.storage_gen(), 2);
+        Err(LimboError::Constraint("reject gen-2".into()))
+    });
+    assert!(matches!(reject2, Err(LimboError::Constraint(_))));
+    assert_eq!(storage.storage_gen(), 1);
+    assert_eq!(std::fs::read_to_string(&current_path).unwrap(), "gen-1\n");
+    assert!(!versioned_root.join("gen-2").exists());
+    assert_eq!(
+        query_text(&live_conn, "SELECT label FROM items WHERE id = 2"),
+        "beta"
+    );
+
+    // Part B: `Simulated` disk parity.
+    let sim = Arc::new(Simulated::new(0, 2).unwrap());
+    let (_sim_db, sim_conn) =
+        open_versioned_sqlite(&dir.path().join("sim.db"), None, Some(sim.clone()));
+    sim_conn
+        .execute("CREATE TABLE sim_live (id INTEGER PRIMARY KEY)")
+        .unwrap();
+    sim_conn.execute("INSERT INTO sim_live VALUES (7)").unwrap();
+    let sim_storage = sim_conn.versioned_storage().unwrap();
+    let sim_reject =
+        sim_storage.install_snapshot_validated(&snap_bytes[..], None, None, |_staged| {
+            Err(LimboError::Constraint("sim reject".into()))
+        });
+    assert!(matches!(sim_reject, Err(LimboError::Constraint(_))));
+    assert_eq!(sim_storage.storage_gen(), 0);
+    assert_eq!(query_i64(&sim_conn, "SELECT id FROM sim_live"), 7);
+    let (sim_gen, _) = sim_storage
+        .install_snapshot_validated(&snap_bytes[..], None, None, |staged| {
+            let gen = staged.current_generation();
+            let snap = gen.db.snapshot()?;
+            let mut d = Descender::new();
+            let count = gen
+                .db
+                .scan(&mut d, &snap, items_tree, None, usize::MAX)?
+                .len();
+            gen.db.close_snapshot(snap);
+            assert_eq!(count, 2);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sim_gen, 1);
+    assert_eq!(
+        query_text(&sim_conn, "SELECT label FROM items WHERE id = 2"),
+        "beta"
+    );
+}

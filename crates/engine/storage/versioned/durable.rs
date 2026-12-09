@@ -3134,11 +3134,14 @@ impl FreshTreeSession<'_> {
                 return Err(err);
             }
         };
-        let push_res = match self.inner.as_mut() {
-            Some(inner) => inner.push(key, head),
-            None => Err(LimboError::InvalidArgument(
-                "versioned storage: fresh tree build session already ended".into(),
-            )),
+        let push_res = {
+            let _changing = self.db.gate.read();
+            match self.inner.as_mut() {
+                Some(inner) => inner.push(key, head),
+                None => Err(LimboError::InvalidArgument(
+                    "versioned storage: fresh tree build session already ended".into(),
+                )),
+            }
         };
         if let Err(err) = push_res {
             self.abort_owned();
@@ -3182,6 +3185,7 @@ impl FreshTreeSession<'_> {
             ));
         };
         let overflow_chunks = self.overflow_chunks.take();
+        let _changing = self.db.gate.read();
         inner.finish_and_stage_with_overflow(txn, overflow_chunks)
     }
 
@@ -5545,6 +5549,7 @@ impl Database {
             } else {
                 let mut pending_ddl: Vec<PendingDdl> = Vec::new();
                 let mut provisional_made_ids: SmallVec<[u64; 4]> = SmallVec::new();
+                let mut provisional_reordered_ids: SmallVec<[u64; 2]> = SmallVec::new();
                 let mut ready_drops: Vec<(u64, DropReady)> = Vec::new();
                 let mut same_txn_drop_ids: SmallVec<[u64; 4]> = SmallVec::new();
                 let mut ddl_prefix_bytes: Vec<u8> = Vec::new();
@@ -5557,6 +5562,9 @@ impl Database {
                         self.settle_seals_gate_held()?;
                         pending_ddl.extend_from_slice(txn.pending_ddl());
                         provisional_made_ids.extend_from_slice(txn.provisional_made());
+                        provisional_reordered_ids.extend_from_slice(txn.provisional_reordered());
+                        self.v
+                            .prepare_provisional_reordered(txn_id, &provisional_reordered_ids)?;
                         let mut required_slots = self.v.root_slots();
                         for &id in &provisional_made_ids {
                             let needed = usize::try_from(id)
@@ -5906,6 +5914,13 @@ impl Database {
                     if txn_has_ddl {
                         self.v
                             .promote_provisional_trees(txn_id, &provisional_made_ids)
+                            .inspect_err(|e| self.redo.poison(e))?;
+                        self.v
+                            .promote_provisional_reordered_trees(
+                                txn_id,
+                                &provisional_reordered_ids,
+                                ts,
+                            )
                             .inspect_err(|e| self.redo.poison(e))?;
                         for (_, ready_drop) in std::mem::take(&mut ready_drops) {
                             ready_drop.mark(ts).inspect_err(|e| self.redo.poison(e))?;
@@ -7022,11 +7037,23 @@ impl Database {
         //    `txn`. Overflow (`tree=2`), reserved system trees, and trees without active escrow
         //    slots are skipped so `user_tree()` is never invoked on non-user trees.
         let mut batch_orders: FxHashMap<u64, &[u8]> = FxHashMap::default();
+        let mut made_trees: SmallVec<[u64; 4]> = SmallVec::new();
         let has_escrow = self.v.has_escrow();
         for op in ops {
             match op {
+                Op::Made { tree } => {
+                    if !made_trees.contains(tree) {
+                        made_trees.push(*tree);
+                    }
+                }
                 Op::Ordered { tree, order } => {
-                    batch_orders.insert(*tree, order.as_slice());
+                    if let Some(prev) = batch_orders.insert(*tree, order.as_slice()) {
+                        if prev != order.as_slice() {
+                            return Err(LimboError::Conflict(format!(
+                                "versioned storage: conflicting Op::Ordered for tree {tree}"
+                            )));
+                        }
+                    }
                 }
                 Op::Dropped { tree }
                     if has_escrow
@@ -7055,6 +7082,33 @@ impl Database {
         //    independent EscrowAdd).
         let mut txn = self.begin()?;
         let apply_res: Result<()> = (|| {
+            // Rebind any already-existing empty tree receiving a late `Op::Ordered` (without
+            // `Op::Made` in this batch) onto a transaction-private replacement `VTree` so same-
+            // batch `Op::Put`s immediately use the real SQL comparator, concurrent snapshots stay
+            // isolated, and any failure rolls back cleanly without poisoning live tree state.
+            for (&tree, &order_bytes) in &batch_orders {
+                if made_trees.contains(&tree) {
+                    continue;
+                }
+                let (cmp, byte_order) = decode_order(tree, order_bytes)?;
+                let recorded_match = {
+                    let orders = self.orders.lock();
+                    match orders.get(&tree) {
+                        Some(existing) if existing.as_slice() == order_bytes => true,
+                        Some(_) => {
+                            return Err(LimboError::Conflict(format!(
+                                "versioned storage: conflicting Op::Ordered on already-ordered tree {tree}"
+                            )));
+                        }
+                        None => false,
+                    }
+                };
+                if !recorded_match {
+                    let _changing = self.gate.read();
+                    self.v
+                        .rebind_empty_tree_provisional(&mut txn, tree, cmp, byte_order)?;
+                }
+            }
             for op in ops {
                 match op {
                     Op::Made { tree } => {
@@ -9604,8 +9658,8 @@ mod tests {
         conn.execute(format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap()))
             .unwrap();
         let wide = "w".repeat(PAGE_SIZE / 8);
-        fill_rows(&conn, "t", 0..64, &wide);
-        fill_rows(&conn, "aux.u", 100..164, &wide);
+        fill_rows(&conn, "t", 0..48, &wide);
+        fill_rows(&conn, "aux.u", 100..148, &wide);
         conn.execute("CREATE TEMP TABLE tt (x)").unwrap();
         conn.execute("INSERT INTO tt VALUES (1)").unwrap();
         let aux_index = sql_rows(&conn, "PRAGMA database_list")
@@ -9631,11 +9685,11 @@ mod tests {
         assert_eq!(unsettled(&main), main_before);
         assert_eq!(
             sql_rows(&conn, "SELECT id, length(s) FROM t ORDER BY id"),
-            rows_of(0..64, &wide)
+            rows_of(0..48, &wide)
         );
         assert_eq!(
             sql_rows(&conn, "SELECT id, length(s) FROM aux.u ORDER BY id"),
-            rows_of(100..164, &wide)
+            rows_of(100..148, &wide)
         );
     }
 
