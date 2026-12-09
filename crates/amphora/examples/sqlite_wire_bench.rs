@@ -12,8 +12,8 @@
 //!
 //! `cargo run --release -p amphora --example sqlite_wire_bench -- --amphora-bin <amphora>
 //! --data <empty folder> (--duration-s S | --ops N) [--clients 1,8,32,64] [--scale 1]
-//! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb] [--protocol v4]
-//! [--pipeline 1] [--sqlite-engine versioned|store] [--seed 1]`
+//! [--transport tcp,uds] [--workloads select_only,simple_update,tpcb,select_batch,simple_update_batch]
+//! [--protocol v4|v5] [--pipeline 1] [--sqlite-engine versioned|store] [--seed 1]`
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead as _, BufReader, Read, Seek as _, SeekFrom, Write};
@@ -111,6 +111,8 @@ pub enum Workload {
     SelectOnly,
     SimpleUpdate,
     Tpcb,
+    SelectBatch,
+    SimpleUpdateBatch,
 }
 
 impl Workload {
@@ -121,16 +123,31 @@ impl Workload {
             Self::SelectOnly => "select_only",
             Self::SimpleUpdate => "simple_update",
             Self::Tpcb => "tpcb",
+            Self::SelectBatch => "select_batch",
+            Self::SimpleUpdateBatch => "simple_update_batch",
         }
     }
 
+    pub fn is_read_only(self) -> bool {
+        matches!(self, Self::SelectOnly | Self::SelectBatch)
+    }
+
+    pub fn is_batch(self) -> bool {
+        matches!(self, Self::SelectBatch | Self::SimpleUpdateBatch)
+    }
+
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|w| w.name() == text)
-            .ok_or_else(|| {
-                anyhow!("unknown workload {text:?}: expected select_only, simple_update or tpcb")
-            })
+        match text {
+            "select_only" => Ok(Self::SelectOnly),
+            "simple_update" => Ok(Self::SimpleUpdate),
+            "tpcb" => Ok(Self::Tpcb),
+            "select_batch" => Ok(Self::SelectBatch),
+            "simple_update_batch" => Ok(Self::SimpleUpdateBatch),
+            other => bail!(
+                "unknown workload {other:?}: expected select_only, simple_update, tpcb, \
+                 select_batch or simple_update_batch"
+            ),
+        }
     }
 }
 
@@ -726,18 +743,30 @@ impl Server {
     }
 
     pub fn connect(&self, transport: Transport) -> anyhow::Result<Client> {
+        self.connect_version(transport, amphora::serve::SQL_VERSION)
+    }
+
+    pub fn connect_version(
+        &self,
+        transport: Transport,
+        max_version: u32,
+    ) -> anyhow::Result<Client> {
         match transport {
-            Transport::Tcp => {
-                SqlClient::connect(&self.native.to_string(), &self.keys, self.deadline)
-                    .map(|c| Client::Tcp(Box::new(c)))
-            }
+            Transport::Tcp => SqlClient::connect_version(
+                &self.native.to_string(),
+                &self.keys,
+                self.deadline,
+                max_version,
+            )
+            .map(|c| Client::Tcp(Box::new(c))),
             Transport::Uds => {
                 let local = self.local.as_ref().ok_or_else(|| {
                     anyhow!(
                         "the server was started with --local off; local UDS transport is disabled"
                     )
                 })?;
-                LocalOwnerClient::connect(local, self.deadline).map(|c| Client::Uds(Box::new(c)))
+                LocalOwnerClient::connect_version(local, self.deadline, max_version)
+                    .map(|c| Client::Uds(Box::new(c)))
             }
         }
     }
@@ -795,11 +824,19 @@ impl Client {
         }
     }
 
-    /// The connection's protocol 4 requests: prepared statements and pipelines.
+    /// The connection's protocol requests: prepared statements, pipelines, and batches.
     pub fn pipe(&mut self) -> &mut dyn SqlPipe {
         match self {
             Self::Tcp(c) => c.as_mut(),
             Self::Uds(c) => c.as_mut(),
+        }
+    }
+
+    /// The SQL wire protocol version agreed during `Hello`.
+    pub fn agreed_version(&self) -> u32 {
+        match self {
+            Self::Tcp(c) => c.agreed_version(),
+            Self::Uds(c) => c.agreed_version(),
         }
     }
 }
@@ -1191,6 +1228,8 @@ pub struct RunSpec {
 pub struct RunResult {
     pub engine: SqliteEngine,
     pub spec: RunSpec,
+    /// SQL wire protocol version actually negotiated on the wire during `Hello`.
+    pub protocol_version: u32,
     pub ops: u64,
     pub errors: u64,
     pub first_error: Option<String>,
@@ -1214,6 +1253,7 @@ impl RunResult {
 }
 
 struct ClientOutcome {
+    protocol_version: u32,
     ops: u64,
     errors: u64,
     first_error: Option<String>,
@@ -1226,6 +1266,7 @@ struct ClientOutcome {
 impl ClientOutcome {
     fn new() -> Self {
         Self {
+            protocol_version: 0,
             ops: 0,
             errors: 0,
             first_error: None,
@@ -1303,14 +1344,14 @@ fn draw(
         delta: 0,
     };
     Ok(match workload {
-        Workload::SelectOnly => (
+        Workload::SelectOnly | Workload::SelectBatch => (
             SqlRequest::ExecRead {
                 id: ids.select,
                 params: vec![Value::Integer(aid)],
             },
             read,
         ),
-        Workload::SimpleUpdate => {
+        Workload::SimpleUpdate | Workload::SimpleUpdateBatch => {
             let delta = rng.delta()?;
             (
                 SqlRequest::ExecWrite {
@@ -1379,7 +1420,7 @@ fn settle(
     } = drawn;
     let tables = answer.into_tables()?;
     match workload {
-        Workload::SelectOnly => {
+        Workload::SelectOnly | Workload::SelectBatch => {
             let table = tables
                 .first()
                 .ok_or_else(|| anyhow!("account {aid}: no table"))?;
@@ -1390,7 +1431,7 @@ fn settle(
             );
             non_null_integer(table, 0, 0)
         }
-        Workload::SimpleUpdate => {
+        Workload::SimpleUpdate | Workload::SimpleUpdateBatch => {
             affected_one(&tables, 0, "the account update")?;
             credit(&mut ledger.accounts, aid, delta)?;
             ledger.acked_writes = ledger.acked_writes.saturating_add(1);
@@ -1433,13 +1474,19 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
             return out;
         }
     };
-    let depth = u64::try_from(spec.pipeline.max(1)).unwrap_or(1);
+    let depth_usize = if spec.workload.is_batch() {
+        spec.pipeline.clamp(1, amphora_api::TX_MAX)
+    } else {
+        spec.pipeline.max(1)
+    };
+    let depth = u64::try_from(depth_usize).unwrap_or(1);
     let began = Instant::now();
     let end = match spec.stop {
         Stop::For(span) => began.checked_add(span),
         Stop::Ops(_) => None,
     };
     let mut requests = Vec::new();
+    let mut batch_params: Vec<Vec<Value>> = Vec::new();
     let mut drawn = Vec::new();
     'run: loop {
         let want = match spec.stop {
@@ -1449,6 +1496,133 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
         };
         if want == 0 {
             break;
+        }
+        if spec.workload.is_batch() {
+            batch_params.clear();
+            drawn.clear();
+            for _ in 0..want {
+                let aid = match rng.one_to(spec.scale.accounts) {
+                    Ok(aid) => aid,
+                    Err(why) => {
+                        out.errors = out.errors.saturating_add(1);
+                        out.first_error = Some(format!("{why:#}"));
+                        break 'run;
+                    }
+                };
+                match spec.workload {
+                    Workload::SelectBatch => {
+                        batch_params.push(vec![Value::Integer(aid)]);
+                        drawn.push(Drawn {
+                            aid,
+                            tid: 0,
+                            bid: 0,
+                            delta: 0,
+                        });
+                    }
+                    Workload::SimpleUpdateBatch => {
+                        let delta = match rng.delta() {
+                            Ok(delta) => delta,
+                            Err(why) => {
+                                out.errors = out.errors.saturating_add(1);
+                                out.first_error = Some(format!("{why:#}"));
+                                break 'run;
+                            }
+                        };
+                        batch_params.push(vec![Value::Integer(delta), Value::Integer(aid)]);
+                        drawn.push(Drawn {
+                            aid,
+                            tid: 0,
+                            bid: 0,
+                            delta,
+                        });
+                    }
+                    Workload::SelectOnly | Workload::SimpleUpdate | Workload::Tpcb => {}
+                }
+            }
+            let sent = Instant::now();
+            let items = std::mem::take(&mut batch_params);
+            let batch_res = match spec.workload {
+                Workload::SelectBatch => client.pipe().exec_read_batch(ids.select, items),
+                Workload::SimpleUpdateBatch => {
+                    client.pipe().exec_write_batch(ids.update_account, items)
+                }
+                Workload::SelectOnly | Workload::SimpleUpdate | Workload::Tpcb => {
+                    Err(anyhow!("unexpected non-batch workload"))
+                }
+            };
+            let results = match batch_res {
+                Ok(results) => results,
+                Err(why) => {
+                    out.errors = out.errors.saturating_add(want);
+                    if !spec.workload.is_read_only() {
+                        out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
+                    }
+                    out.first_error = Some(format!("{why:#}"));
+                    break;
+                }
+            };
+            let nanos = u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            if results.len() != drawn.len() {
+                out.errors = out.errors.saturating_add(want);
+                if !spec.workload.is_read_only() {
+                    out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
+                }
+                out.first_error = Some(format!(
+                    "{} batch results to {} items",
+                    results.len(),
+                    drawn.len()
+                ));
+                break;
+            }
+            let mut failed = false;
+            for (item_res, op) in results.into_iter().zip(drawn.iter().copied()) {
+                let settled = match item_res {
+                    Ok(table) => match spec.workload {
+                        Workload::SelectBatch => {
+                            if table.rows.len() == 1 {
+                                non_null_integer(&table, 0, 0)
+                            } else {
+                                Err(anyhow!("account {}: {} rows", op.aid, table.rows.len()))
+                            }
+                        }
+                        Workload::SimpleUpdateBatch => {
+                            if table.affected == 1 {
+                                credit(&mut out.ledger.accounts, op.aid, op.delta).map(|()| {
+                                    out.ledger.acked_writes =
+                                        out.ledger.acked_writes.saturating_add(1);
+                                    0
+                                })
+                            } else {
+                                Err(anyhow!(
+                                    "the account update changed {} rows, not 1",
+                                    table.affected
+                                ))
+                            }
+                        }
+                        Workload::SelectOnly | Workload::SimpleUpdate | Workload::Tpcb => Ok(0),
+                    },
+                    Err(refusal) => Err(anyhow::Error::from(refusal)),
+                };
+                match settled {
+                    Ok(balance) => {
+                        out.latency.record(nanos);
+                        out.ops = out.ops.saturating_add(1);
+                        out.read_sum = out.read_sum.wrapping_add(balance);
+                    }
+                    Err(why) => {
+                        out.errors = out.errors.saturating_add(1);
+                        if !spec.workload.is_read_only() {
+                            out.ledger.uncertain = out.ledger.uncertain.saturating_add(1);
+                        }
+                        out.first_error.get_or_insert(format!("{why:#}"));
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+            continue;
         }
         requests.clear();
         drawn.clear();
@@ -1472,7 +1646,7 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
                 // A failed exchange leaves its connection unusable, and its writes' outcomes
                 // unknown: the client stops, and the ledger can no longer be exact.
                 out.errors = out.errors.saturating_add(want);
-                if spec.workload != Workload::SelectOnly {
+                if !spec.workload.is_read_only() {
                     out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
                 }
                 out.first_error = Some(format!("{why:#}"));
@@ -1484,7 +1658,7 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
         if answers.len() != drawn.len() {
             // Answers can't be matched to their requests: the exchange failed, as above.
             out.errors = out.errors.saturating_add(want);
-            if spec.workload != Workload::SelectOnly {
+            if !spec.workload.is_read_only() {
                 out.ledger.uncertain = out.ledger.uncertain.saturating_add(want);
             }
             out.first_error = Some(format!(
@@ -1503,7 +1677,7 @@ fn client_loop(mut client: Client, spec: RunSpec, index: usize) -> ClientOutcome
                 }
                 Err(why) => {
                     out.errors = out.errors.saturating_add(1);
-                    if spec.workload != Workload::SelectOnly {
+                    if !spec.workload.is_read_only() {
                         out.ledger.uncertain = out.ledger.uncertain.saturating_add(1);
                     }
                     out.first_error.get_or_insert(format!("{why:#}"));
@@ -1530,6 +1704,22 @@ pub fn gated<T: Send>(
     clients: usize,
     work: impl Fn(usize, Client) -> T + Sync,
 ) -> anyhow::Result<(Instant, Vec<T>)> {
+    gated_version(
+        server,
+        transport,
+        clients,
+        amphora::serve::SQL_VERSION,
+        work,
+    )
+}
+
+fn gated_version<T: Send>(
+    server: &Server,
+    transport: Transport,
+    clients: usize,
+    max_version: u32,
+    work: impl Fn(usize, Client) -> T + Sync,
+) -> anyhow::Result<(Instant, Vec<T>)> {
     ensure!(clients >= 1, "a run needs at least one client");
     let gate = RwLock::new(false);
     let (connected_tx, connected_rx) = mpsc::channel::<anyhow::Result<()>>();
@@ -1542,7 +1732,7 @@ pub fn gated<T: Send>(
         let mut refused: Option<anyhow::Error> = None;
         for i in 0..clients {
             let (gate, connected) = (&gate, connected_tx.clone());
-            let body = move || match server.connect(transport) {
+            let body = move || match server.connect_version(transport, max_version) {
                 Ok(client) => {
                     let _ = connected.send(Ok(()));
                     drop(connected);
@@ -1603,13 +1793,33 @@ pub fn gated<T: Send>(
 
 /// Runs `spec` against `server`, every client released together once all have connected.
 pub fn run_one(server: &Server, spec: RunSpec) -> anyhow::Result<RunResult> {
-    let outcomes = gated(server, spec.transport, spec.clients, |i, client| {
-        client_loop(client, spec, i)
-    })?;
+    run_one_with_protocol(server, spec, amphora::serve::SQL_VERSION)
+}
+
+/// Runs `spec` against `server`, negotiating at most `max_version` during `Hello`.
+pub fn run_one_with_protocol(
+    server: &Server,
+    spec: RunSpec,
+    max_version: u32,
+) -> anyhow::Result<RunResult> {
+    let outcomes = gated_version(
+        server,
+        spec.transport,
+        spec.clients,
+        max_version,
+        |i, client| {
+            let agreed = client.agreed_version();
+            let mut outcome = client_loop(client, spec, i);
+            outcome.protocol_version = agreed;
+            outcome
+        },
+    )?;
     let (began, outcomes) = outcomes;
+    let protocol_version = outcomes.first().map_or(max_version, |o| o.protocol_version);
     let mut result = RunResult {
         engine: server.engine(),
         spec,
+        protocol_version,
         ops: 0,
         errors: 0,
         first_error: None,
@@ -1661,6 +1871,10 @@ fn list<T>(text: &str, parse: impl Fn(&str) -> anyhow::Result<T>) -> anyhow::Res
 }
 
 pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
+    parse_args_with_protocol(args).map(|(config, _)| config)
+}
+
+pub fn parse_args_with_protocol(args: &[String]) -> anyhow::Result<(Config, u32)> {
     let mut flags: HashMap<&str, &str> = HashMap::new();
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -1701,12 +1915,11 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .copied()
             .unwrap_or(SqliteEngine::Versioned.name()),
     )?;
-    let protocol = flags.get("--protocol").copied().unwrap_or("v4");
-    ensure!(
-        protocol == "v4",
-        "--protocol {protocol}: only v4 (statements prepared once and run by id, `--pipeline` \
-         requests sent a write) is served"
-    );
+    let max_version = match flags.get("--protocol").copied().unwrap_or("v5") {
+        "v4" => 4u32,
+        "v5" => amphora::serve::SQL_VERSION,
+        other => bail!("--protocol {other}: expected v4 or v5"),
+    };
     let pipeline: usize = flags
         .get("--pipeline")
         .copied()
@@ -1736,7 +1949,7 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             Ok(n)
         },
     )?;
-    Ok(Config {
+    let config = Config {
         amphora_bin: PathBuf::from(required("--amphora-bin")?),
         data: PathBuf::from(required("--data")?),
         engine,
@@ -1754,13 +1967,22 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             flags.get("--transport").copied().unwrap_or("tcp,uds"),
             Transport::parse,
         )?,
-        workloads: list(
-            flags
-                .get("--workloads")
-                .copied()
-                .unwrap_or("select_only,simple_update,tpcb"),
-            Workload::parse,
-        )?,
+        workloads: {
+            let workloads = list(
+                flags
+                    .get("--workloads")
+                    .copied()
+                    .unwrap_or("select_only,simple_update,tpcb"),
+                Workload::parse,
+            )?;
+            if max_version < amphora::serve::SQL_VERSION && workloads.iter().any(|w| w.is_batch()) {
+                bail!(
+                    "--protocol v4 does not support batch workloads (select_batch, \
+                     simple_update_batch); use --protocol v5"
+                );
+            }
+            workloads
+        },
         pipeline,
         seed: flags
             .get("--seed")
@@ -1768,7 +1990,8 @@ pub fn parse_args(args: &[String]) -> anyhow::Result<Config> {
             .unwrap_or("1")
             .parse()
             .context("--seed")?,
-    })
+    };
+    Ok((config, max_version))
 }
 
 /// The ledger checked against the database while the server ran, and again after it was killed
@@ -1818,13 +2041,14 @@ pub fn json_string(text: &str) -> String {
 pub fn run_json(r: &RunResult) -> String {
     let us = |ns: u64| ns as f64 / 1_000.0;
     format!(
-        "{{\"bench\":\"sqlite_wire\",\"engine\":\"{}\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v4\",\
+        "{{\"bench\":\"sqlite_wire\",\"engine\":\"{}\",\"workload\":\"{}\",\"transport\":\"{}\",\"protocol\":\"v{}\",\
          \"pipeline\":{},\"clients\":{},\"scale\":{},\"stop\":\"{}\",\"ops\":{},\"errors\":{},\"elapsed_s\":{:.6},\
          \"per_second\":{:.1},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"p999_us\":{:.1},\
          \"max_us\":{:.1},\"acked_writes\":{},\"read_sum\":{},\"server_rss_bytes\":{}}}",
         r.engine.name(),
         r.spec.workload.name(),
         r.spec.transport.name(),
+        r.protocol_version,
         r.spec.pipeline,
         r.spec.clients,
         r.spec.scale.branches,
@@ -1908,6 +2132,15 @@ pub fn markdown(report: &Report) -> String {
 /// checks the ledger, kills and restarts the server, and checks it again. Each run's JSON line goes
 /// to `jsonl` as it ends.
 pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
+    run_with_protocol(config, amphora::serve::SQL_VERSION, jsonl)
+}
+
+/// Like [`run`], negotiating at most `max_version` during `Hello` on every client connection.
+pub fn run_with_protocol(
+    config: &Config,
+    max_version: u32,
+    jsonl: &mut impl Write,
+) -> anyhow::Result<Report> {
     let admin_transport = config
         .transports
         .first()
@@ -1922,7 +2155,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
     for &transport in &config.transports {
         for &workload in &config.workloads {
             for &clients in &config.clients {
-                let result = run_one(
+                let result = run_one_with_protocol(
                     &server,
                     RunSpec {
                         workload,
@@ -1933,6 +2166,7 @@ pub fn run(config: &Config, jsonl: &mut impl Write) -> anyhow::Result<Report> {
                         scale: config.scale,
                         seed: SplitMix64::seed_of(config.seed, runs.len()),
                     },
+                    max_version,
                 )?;
                 ledger.merge(&result.ledger)?;
                 writeln!(jsonl, "{}", run_json(&result))?;
@@ -1966,8 +2200,10 @@ pub fn main() -> ExitCode {
         .collect();
     let outcome = args
         .ok_or_else(|| anyhow!("an argument that isn't Unicode"))
-        .and_then(|args| parse_args(&args))
-        .and_then(|config| run(&config, &mut std::io::stdout().lock()));
+        .and_then(|args| parse_args_with_protocol(&args))
+        .and_then(|(config, max_version)| {
+            run_with_protocol(&config, max_version, &mut std::io::stdout().lock())
+        });
     let mut stderr = std::io::stderr().lock();
     match outcome {
         Ok(report) => {

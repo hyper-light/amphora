@@ -195,3 +195,61 @@ Falsified by: `a_pipelined_burst_is_answered_in_order_in_at_most_two_writes`
 (`crates/amphora/tests/postgres_listener.rs`; the last three: a statement stopped on a row-lock
 wait is refused with the held answers a refused commit drops, as a COPY FROM STDIN is, and answered
 once).
+
+## 4. SQLite wire wave batching, lock-free credit amortization, and `ExecReadBatch` / `ExecWriteBatch`
+
+Native SQLite wire sessions (`crates/amphora/src/sqlite_wire/{server.rs,session.rs,frames.rs}` and
+`crates/amphora/src/serve.rs`) coalesce buffered frames per socket read burst without locks on the
+hot path:
+
+- **Lock-free AMAC `ExecRead` wave batching.** Consecutive buffered single-`i64` `ExecRead` frames
+  for the same prepared statement inside one read burst scan into a per-connection `AmacScratch`
+  buffer (charged to `Use::Sessions` with `Peaks` hysteresis) and stream through
+  `Statement::try_stream_point_batch_fast_in_burst` inside the session's `ReadBurstGuard`.
+  Eligibility strictly guards `IntOperand::Param(1)` with `parameters_count() == 1` so sparse `?2`
+  and multi-param queries fall through to VDBE with zero parameter fabrication. Pure point reads
+  pin the durable snapshot without taking `storage.newest()` or triggering flushes while a
+  concurrent writer holds an undurable commit. When `Use::Sessions` tightens mid-batch, earlier
+  admitted frames flush cleanly and the exact failing frame returns `Refusal::TooLarge` with zero
+  leaked budget bytes.
+- **Homogeneous `ExecWrite` wave batching.** Consecutive buffered `ExecWrite` frames for the same
+  prepared statement execute as one wave keeping the statement hot, recomputing remaining request
+  deadline per item, preserving per-statement autocommit semantics, transient-conflict retry,
+  per-item error isolation, and one coalesced `DurableFence { gen_id, ts }`
+  (`writer.answered_batch`) so zero ready bytes leave before `durable_published() >= fence_ts`.
+- **Amortized lock-free budget charging and batched-counter metrics.** `FrameReader`,
+  `FrameWriter`, `AmacScratch` (`Use::Sessions`), and `BurstCharge` (`Use::Queues`) charge via
+  non-blocking `Budget::hold`/`Budget::give` (never locking `Budget::leases` or triggering blocking
+  `Budget::reclaim` sweeps on async shard threads). Warm steady-state bursts reuse `Peaks`-settled
+  buffers with zero `Readings::read()` calls, shrunk spike buffers return bytes immediately with
+  zero spare hoarding, `BurstCharge::release_to` releases completed/rejected batch, owned
+  `ReadReq::Sql`, and drained/cleared `params_scratch` payload charges immediately across a burst
+  while keeping amortized credit only for live `params_scratch` slot capacity (`params_floor`),
+  `Use::Queues` refunds to `0` on burst drop, and `Use::Sessions` refunds to `0` on close.
+  `BatchMetrics::flush` records the entire burst's `ok`, `err`, and duration counters through one
+  batched `DaemonMetrics::queries_finished` call (`crates/amphora/src/metrics_http.rs`).
+- **Protocol v5 `ExecReadBatch` / `ExecWriteBatch`.** Appended at the end of `SqlRequest` (tags
+  `8`, `9`) and `SqlAnswer::Batch` (tag `6`) so existing v1–v4 postcard discriminants stay
+  unchanged (`SQL_VERSION = 5`). Both `sqlite_wire/server.rs` and `serve.rs` require canonical
+  LEB128 variant tags, reject v5 batch requests upfront on pre-`Hello` / `< v5` connections with
+  zero payload allocation, reject trailing bytes across all `SqlRequest` variants, and decode
+  batch payloads through a direct postcard slice cursor (`decode_prepared_batch`) that validates
+  outer/inner counts against remaining bytes, validates UTF-8, and charges exact `Vec`, `String`,
+  and `Value::Blob` capacities (`reserve_exact` + live `MemoryBudget` room) before allocating so
+  hostile varint counts, truncated hints, and 2× `Vec` doubling boundaries refuse cleanly with
+  zero pre-allocation or budget overshoot.
+
+Falsified by: `sparse_param2_and_multi_param_exec_read_pipeline_never_misbinds_or_fabricates_rows`,
+`concurrent_undurable_writer_never_stalls_pipelined_amac_read_and_mid_batch_budget_refuses_cleanly`,
+`exec_write_homogeneous_wave_isolates_mid_batch_error_and_survives_sigkill`,
+`exec_read_batch_and_exec_write_batch_roundtrip_bounds_schema_sigkill_and_compat`, and
+`r3_burst_charge_releases_sql_and_params_blobs_and_batch_charges_blobs_pre_alloc`
+(`crates/amphora/tests/sqlite_wire_versioned.rs`);
+`frame_writer_hold_amortizes_budget_reads_and_refunds_zero_on_idle_and_drop`,
+`batch_frame_matches_postcard_and_decode_prepared_batch_rejects_hostile_varint_count`, and
+`r3_decode_prepared_batch_matches_postcard_and_charges_blobs_before_allocating`
+(`crates/amphora/src/sqlite_wire/frames.rs`);
+`protocol_v4_and_v5_flags_negotiate_and_reject_v4_batch_workloads`
+(`crates/amphora/tests/sqlite_wire_bench_smoke.rs`); and
+`burst_charge_hold_reads_budget_once_and_refunds_zero_and_batch_metrics_flushes_once`
+(`crates/amphora/src/sqlite_wire/server.rs`).

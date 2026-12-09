@@ -473,3 +473,88 @@ fn a_run_of_no_operations_or_no_time_is_refused() {
         Stop::Ops(1)
     );
 }
+
+/// W4-B3 (`T-T1.3.1`): `--protocol v4|v5` parses and negotiates the requested SQL wire version,
+/// rejecting unknown protocol values and refusing v5 batch workloads when pinned to `--protocol v4`.
+#[test]
+fn protocol_v4_and_v5_flags_negotiate_and_reject_v4_batch_workloads() {
+    let args = |extra: &[&str]| {
+        let mut a = vec!["--amphora-bin", "a", "--data", "d", "--ops", "1"];
+        a.extend_from_slice(extra);
+        a.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+
+    let (_, default_ver) = wire::parse_args_with_protocol(&args(&[])).unwrap();
+    assert_eq!(default_ver, amphora::serve::SQL_VERSION);
+
+    let (_, v4) = wire::parse_args_with_protocol(&args(&["--protocol", "v4"])).unwrap();
+    assert_eq!(v4, 4);
+
+    let (v5_cfg, v5) = wire::parse_args_with_protocol(&args(&[
+        "--protocol",
+        "v5",
+        "--workloads",
+        "select_batch,simple_update_batch",
+    ]))
+    .unwrap();
+    assert_eq!(v5, amphora::serve::SQL_VERSION);
+    assert_eq!(
+        v5_cfg.workloads,
+        vec![Workload::SelectBatch, Workload::SimpleUpdateBatch]
+    );
+
+    assert!(wire::parse_args_with_protocol(&args(&["--protocol", "v3"])).is_err());
+    assert!(
+        wire::parse_args_with_protocol(&args(
+            &["--protocol", "v4", "--workloads", "select_batch",]
+        ))
+        .is_err()
+    );
+    assert!(
+        wire::parse_args_with_protocol(&args(&[
+            "--protocol",
+            "v4",
+            "--workloads",
+            "simple_update_batch",
+        ]))
+        .is_err()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _admin, scale) = loaded(&dir.path().join("data"));
+    let v4_res = wire::run_one_with_protocol(
+        &server,
+        RunSpec {
+            workload: Workload::SelectOnly,
+            transport: Transport::Tcp,
+            clients: 1,
+            pipeline: 2,
+            stop: Stop::Ops(10),
+            scale,
+            seed: 13,
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(v4_res.errors, 0, "{:?}", v4_res.first_error);
+    assert_eq!(v4_res.ops, 10);
+    assert_eq!(v4_res.protocol_version, 4);
+
+    let v5_res = wire::run_one_with_protocol(
+        &server,
+        RunSpec {
+            workload: Workload::SelectBatch,
+            transport: Transport::Tcp,
+            clients: 1,
+            pipeline: 2,
+            stop: Stop::Ops(10),
+            scale,
+            seed: 17,
+        },
+        amphora::serve::SQL_VERSION,
+    )
+    .unwrap();
+    assert_eq!(v5_res.errors, 0, "{:?}", v5_res.first_error);
+    assert_eq!(v5_res.ops, 10);
+    assert_eq!(v5_res.protocol_version, amphora::serve::SQL_VERSION);
+}

@@ -13,9 +13,11 @@ use amphora_engine::{
 
 use super::SqliteVersionedDb;
 use super::db::Durable;
-use super::frames::{FrameWriter, TableFrame, encode_columns};
+use super::frames::{
+    FrameWriter, OpenBatchPoint, OpenPoint, PointWriteErr, TableFrame, encode_columns,
+};
 use crate::memory::{Budget, Use};
-use crate::serve::Table;
+use crate::serve::{SQL_VERSION_SERIALIZATION, Table};
 
 /// Cached column metadata for a compiled statement, invalidated whenever the database schema
 /// cookie, the statement's reprepare count, or its compiled `PreparedProgram` identity changes.
@@ -25,6 +27,7 @@ struct ColumnMeta {
     prepared_ptr: usize,
     names: Vec<String>,
     encoded: Vec<u8>,
+    decoded_bytes: usize,
 }
 
 impl ColumnMeta {
@@ -35,12 +38,17 @@ impl ColumnMeta {
             names.push(statement.get_column_name(i).into_owned());
         }
         let encoded = encode_columns(&names);
+        let decoded_bytes = names.iter().fold(0usize, |acc, name| {
+            acc.saturating_add(std::mem::size_of::<String>())
+                .saturating_add(name.len())
+        });
         Self {
             schema_cookie,
             reprepares: statement.stmt_status(StatementStatusCounter::Reprepare),
             prepared_ptr: Arc::as_ptr(statement.get_program().prepared()) as usize,
             names,
             encoded,
+            decoded_bytes,
         }
     }
 
@@ -266,6 +274,36 @@ pub(crate) enum BurstStep {
     Fallback,
 }
 
+/// Outcome of streaming a consecutive homogeneous single-`i64` `ExecRead` wave via
+/// `Statement::try_stream_point_batch_fast_in_burst`.
+pub(crate) enum PointBatchOutcome {
+    /// All keys in the wave were encoded as individual `SqlAnswer::Tables` frames.
+    Completed,
+    /// `FrameWriter` reached its budget doubling limit or could not grow while earlier replies
+    /// occupied the buffer; `0..emitted` are complete frames in `writer`, `emitted..` remain.
+    WriterFull { emitted: usize },
+    /// Key `emitted` exceeded `RESULT_MAX`; `0..emitted` are complete frames and key `emitted` is
+    /// bound on the statement for single-frame fallback.
+    TooLargeFrame { emitted: usize },
+    /// Key `emitted` hit a typed refusal (e.g. `Use::Sessions` budget on an empty writer, row
+    /// decoded size past `RESULT_MAX`, or statement timeout); `0..emitted` are complete frames.
+    Refused { emitted: usize, refusal: Refusal },
+    /// Statement or snapshot was not eligible (e.g. schema changed, active escrow, non-`Param(1)`),
+    /// or a mid-wave engine error occurred after `emitted` complete frames were encoded;
+    /// `0..emitted` are complete frames in `writer`, `emitted..` must fall back individually.
+    Fallback { emitted: usize },
+}
+
+/// Per-batch outcome counters and exact coalesced durability fence for `ExecReadBatch` /
+/// `ExecWriteBatch`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchStats {
+    pub(crate) ok: usize,
+    pub(crate) err: usize,
+    pub(crate) committed: bool,
+    pub(crate) fence: Option<DurableFence>,
+}
+
 /// How a request's transaction ended when it did not commit.
 enum Failed {
     Conflict(LimboError),
@@ -469,6 +507,308 @@ pub(crate) struct ReadBurst<'s> {
 }
 
 impl ReadBurst<'_> {
+    /// Updates the remaining burst deadline before starting the next wave or fallback step so
+    /// every fast-path lookup honors the shared `batch.until` budget.
+    #[inline]
+    pub(crate) fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Returns whether prepared statement `id` is read-only and strictly carries a single `?1`
+    /// (`Param(1)`) point-select direct plan eligible for AMAC batching.
+    pub(crate) fn is_prepared_point_batch_eligible(&mut self, id: u32) -> Result<bool, Refusal> {
+        let prepared = self
+            .statements
+            .prepared_mut(id)
+            .map_err(|ran| ran.refusal(0))?;
+        Ok(prepared.reads && prepared.statement.is_point_select_batch_eligible())
+    }
+
+    /// Streams consecutive homogeneous single-`i64` `ExecRead` lookups for prepared statement `id`
+    /// through `Statement::try_stream_point_batch_fast_in_burst` on the burst's lock-free pinned
+    /// snapshot (zero `storage.newest()` lock, zero flush stalls when a concurrent undurable
+    /// writer is active). Strictly enforces `Param(1)` eligibility, per-frame `RESULT_MAX` /
+    /// `Use::Sessions` bounds, and exact mid-batch truncation on refusal without dropping earlier
+    /// replies.
+    pub(crate) fn try_stream_prepared_point_batch(
+        &mut self,
+        id: u32,
+        keys: &[i64],
+        writer: &mut FrameWriter,
+    ) -> Result<PointBatchOutcome, LimboError> {
+        let prepared = match self.statements.prepared_mut(id) {
+            Ok(p) => p,
+            Err(ran) => {
+                return Ok(PointBatchOutcome::Refused {
+                    emitted: 0,
+                    refusal: ran.refusal(0),
+                });
+            }
+        };
+        if !prepared.reads {
+            return Ok(PointBatchOutcome::Refused {
+                emitted: 0,
+                refusal: amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+            });
+        }
+        if !prepared.statement.is_point_select_batch_eligible() {
+            return Ok(PointBatchOutcome::Fallback { emitted: 0 });
+        }
+        let cookie = self.guard.schema_cookie_at_pin();
+        if let Err(refusal) = Statements::refresh_prepared_columns(prepared, cookie) {
+            return Ok(PointBatchOutcome::Refused {
+                emitted: 0,
+                refusal,
+            });
+        }
+        if prepared.needs_reset {
+            if let Err(err) = prepared.statement.reset() {
+                return Ok(PointBatchOutcome::Refused {
+                    emitted: 0,
+                    refusal: Ran::Engine(err).refusal(0),
+                });
+            }
+            prepared.needs_reset = false;
+        }
+        prepared
+            .statement
+            .set_query_timeout_override(Some(Some(self.timeout)));
+
+        enum Stop {
+            WriterFull,
+            TooLargeFrame,
+            Refused(Refusal),
+        }
+
+        let classify = |err: PointWriteErr, open_at: usize, writer: &mut FrameWriter| -> Stop {
+            match err {
+                PointWriteErr::Budget(Refusal::TooLarge { .. }) if open_at > 0 => {
+                    writer.mark_full();
+                    Stop::WriterFull
+                }
+                other => Stop::Refused(other.into_refusal()),
+            }
+        };
+
+        let encoded_columns = prepared.columns.encoded.as_slice();
+        let col_count = prepared.columns.names.len();
+        let mut emitted = 0usize;
+        let mut committed_pos = writer.len();
+        let mut open: Option<OpenPoint> = None;
+        let mut stop: Option<Stop> = None;
+
+        let outcome = prepared.statement.try_stream_point_batch_fast_in_burst(
+            &self.guard,
+            keys,
+            |key_idx, col_idx, value: ValueRef<'_>| {
+                if let Some(prev) = open.as_ref()
+                    && prev.key_idx != key_idx
+                    && let Some(prev) = open.take()
+                {
+                    let prev_at = prev.at;
+                    match writer.finish_open_point_frame(prev, true) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                stop = Some(Stop::WriterFull);
+                                return Err(LimboError::Interrupt);
+                            }
+                        }
+                        Ok(false) => {
+                            stop = Some(Stop::TooLargeFrame);
+                            return Err(LimboError::Interrupt);
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            stop = Some(classify(err, prev_at, writer));
+                            return Err(LimboError::Interrupt);
+                        }
+                    }
+                }
+                while emitted < key_idx {
+                    let frame_at = writer.len();
+                    match writer.push_miss_point_table_frame(encoded_columns) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                stop = Some(Stop::WriterFull);
+                                return Err(LimboError::Interrupt);
+                            }
+                        }
+                        Ok(false) => {
+                            stop = Some(Stop::TooLargeFrame);
+                            return Err(LimboError::Interrupt);
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            stop = Some(classify(err, frame_at, writer));
+                            return Err(LimboError::Interrupt);
+                        }
+                    }
+                }
+                if open.is_none() {
+                    let frame_at = writer.len();
+                    match writer.open_point_table_frame(key_idx, encoded_columns, col_count) {
+                        Ok(cursor) => open = Some(cursor),
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            stop = Some(classify(err, frame_at, writer));
+                            return Err(LimboError::Interrupt);
+                        }
+                    }
+                }
+                if let Some(cursor) = open.as_mut() {
+                    let frame_at = cursor.at;
+                    if let Err(err) = writer.push_open_point_column(cursor, col_idx, value) {
+                        open = None;
+                        writer.truncate(committed_pos);
+                        stop = Some(classify(err, frame_at, writer));
+                        return Err(LimboError::Interrupt);
+                    }
+                }
+                if col_idx.saturating_add(1) == col_count
+                    && let Some(done) = open.take()
+                {
+                    let done_at = done.at;
+                    match writer.finish_open_point_frame(done, true) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                stop = Some(Stop::WriterFull);
+                                return Err(LimboError::Interrupt);
+                            }
+                        }
+                        Ok(false) => {
+                            stop = Some(Stop::TooLargeFrame);
+                            return Err(LimboError::Interrupt);
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            stop = Some(classify(err, done_at, writer));
+                            return Err(LimboError::Interrupt);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        match outcome {
+            Ok(Some(_found)) => {
+                if let Some(prev) = open.take() {
+                    let prev_at = prev.at;
+                    match writer.finish_open_point_frame(prev, true) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                return Ok(PointBatchOutcome::WriterFull { emitted });
+                            }
+                        }
+                        Ok(false) => {
+                            if let Some(&key) = keys.get(emitted) {
+                                let _ = bind_single_i64(
+                                    &mut prepared.statement,
+                                    &mut prepared.bound_params,
+                                    key,
+                                );
+                            }
+                            return Ok(PointBatchOutcome::TooLargeFrame { emitted });
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            return match classify(err, prev_at, writer) {
+                                Stop::WriterFull => Ok(PointBatchOutcome::WriterFull { emitted }),
+                                Stop::TooLargeFrame => {
+                                    Ok(PointBatchOutcome::TooLargeFrame { emitted })
+                                }
+                                Stop::Refused(refusal) => {
+                                    Ok(PointBatchOutcome::Refused { emitted, refusal })
+                                }
+                            };
+                        }
+                    }
+                }
+                while emitted < keys.len() {
+                    let frame_at = writer.len();
+                    match writer.push_miss_point_table_frame(encoded_columns) {
+                        Ok(true) => {
+                            emitted = emitted.saturating_add(1);
+                            committed_pos = writer.len();
+                            if writer.full() && emitted < keys.len() {
+                                return Ok(PointBatchOutcome::WriterFull { emitted });
+                            }
+                        }
+                        Ok(false) => {
+                            if let Some(&key) = keys.get(emitted) {
+                                let _ = bind_single_i64(
+                                    &mut prepared.statement,
+                                    &mut prepared.bound_params,
+                                    key,
+                                );
+                            }
+                            return Ok(PointBatchOutcome::TooLargeFrame { emitted });
+                        }
+                        Err(err) => {
+                            writer.truncate(committed_pos);
+                            return match classify(err, frame_at, writer) {
+                                Stop::WriterFull => Ok(PointBatchOutcome::WriterFull { emitted }),
+                                Stop::TooLargeFrame => {
+                                    Ok(PointBatchOutcome::TooLargeFrame { emitted })
+                                }
+                                Stop::Refused(refusal) => {
+                                    Ok(PointBatchOutcome::Refused { emitted, refusal })
+                                }
+                            };
+                        }
+                    }
+                }
+                Ok(PointBatchOutcome::Completed)
+            }
+            Ok(None) => {
+                prepared.statement.set_query_timeout_override(None);
+                writer.truncate(committed_pos);
+                Ok(PointBatchOutcome::Fallback { emitted: 0 })
+            }
+            Err(err) => {
+                writer.truncate(committed_pos);
+                finish(&mut prepared.statement);
+                prepared.needs_reset = true;
+                match stop {
+                    Some(Stop::WriterFull) => Ok(PointBatchOutcome::WriterFull { emitted }),
+                    Some(Stop::TooLargeFrame) => {
+                        if let Some(&key) = keys.get(emitted) {
+                            let _ = bind_single_i64(
+                                &mut prepared.statement,
+                                &mut prepared.bound_params,
+                                key,
+                            );
+                        }
+                        Ok(PointBatchOutcome::TooLargeFrame { emitted })
+                    }
+                    Some(Stop::Refused(refusal)) => {
+                        Ok(PointBatchOutcome::Refused { emitted, refusal })
+                    }
+                    None if matches!(err, LimboError::SerializationFailure) => Err(err),
+                    None if matches!(err, LimboError::Interrupt) => {
+                        if emitted >= keys.len() {
+                            Ok(PointBatchOutcome::Completed)
+                        } else {
+                            Ok(PointBatchOutcome::Refused {
+                                emitted,
+                                refusal: Refusal::Timeout,
+                            })
+                        }
+                    }
+                    None => Ok(PointBatchOutcome::Fallback { emitted }),
+                }
+            }
+        }
+    }
+
     /// Streams prepared point lookup `id` directly into `writer` on the burst's pinned snapshot,
     /// draining `params` straight into `Statement::bind_at` so callers reuse `params`' backing
     /// buffer with zero heap allocation on warm bursts.
@@ -629,6 +969,14 @@ impl Session {
     #[inline]
     pub(crate) fn mark(&self) -> DurableFence {
         self.conn.last_versioned_commit_fence()
+    }
+
+    /// Whether this session committed on the active generation after `mark` was captured
+    /// (`after.ts > 0` guards against snapshot generation swaps resetting `ts` to `0`).
+    #[inline]
+    pub(crate) fn committed_since(&self, mark: DurableFence) -> bool {
+        let after = self.mark();
+        after.ts > 0 && after > mark
     }
 
     /// Exact lock-free generation-bound durability fence for a request whose `mark` was captured
@@ -991,7 +1339,42 @@ impl Session {
         params: &mut Vec<Value>,
         until: Instant,
     ) -> Result<WriteReply, Refusal> {
+        self.begin_write_wave(id, until).await?;
+        let res = self.exec_write_wave_item(id, params, until).await;
+        self.finish_write_wave();
+        res
+    }
+
+    /// Validates prepared statement `id`, clears any stray open transaction, and checks the
+    /// deadline before starting a homogeneous `ExecWrite` / `ExecWriteBatch` wave.
+    pub(crate) async fn begin_write_wave(
+        &mut self,
+        id: u32,
+        until: Instant,
+    ) -> Result<(), Refusal> {
         self.roll_back().await?;
+        let _ = self
+            .statements
+            .prepared_mut(id)
+            .map_err(|ran| ran.refusal(0))?;
+        let _ = left(until).map_err(|ran| ran.refusal(0))?;
+        Ok(())
+    }
+
+    /// Executes one autocommit write for prepared statement `id` inside an active homogeneous
+    /// wave, recomputing remaining deadline per item, keeping `prepared.statement` hot, retrying
+    /// transient conflicts until `until`, and isolating SQL errors without disturbing prior or
+    /// subsequent writes.
+    pub(crate) async fn exec_write_wave_item(
+        &mut self,
+        id: u32,
+        params: &mut Vec<Value>,
+        until: Instant,
+    ) -> Result<WriteReply, Refusal> {
+        let item_left = left(until).map_err(|ran| ran.refusal(0))?;
+        if !self.conn.get_auto_commit() {
+            self.roll_back().await?;
+        }
         let returns_rows = {
             let prepared = self
                 .statements
@@ -1001,8 +1384,536 @@ impl Session {
                 .map_err(|ran| ran.refusal(0))?;
             prepared.statement.num_columns() > 0
         };
-        self.retry_single_bound_write(BoundTarget::Prepared(id), returns_rows, until)
+        if returns_rows {
+            return self
+                .retry_single_bound_write_no_cache_drop(BoundTarget::Prepared(id), true, until)
+                .await;
+        }
+        let mut rows = Rows::default();
+        let ran = {
+            let conn = &self.conn;
+            let prepared = self
+                .statements
+                .prepared_mut(id)
+                .map_err(|ran| ran.refusal(0))?;
+            step_statement(
+                conn,
+                &mut prepared.statement,
+                &mut prepared.needs_reset,
+                item_left,
+                &mut rows,
+            )
             .await
+        };
+        match ran {
+            Ok(()) => {
+                if !self.conn.get_auto_commit() {
+                    self.end_open_transaction("SQL write").await?;
+                }
+                Ok(WriteReply::Affected {
+                    affected: u64::try_from(self.conn.changes()).unwrap_or(0),
+                    last_insert_rowid: self.conn.last_insert_rowid(),
+                })
+            }
+            Err(ran) => {
+                self.end_open_transaction("SQL write").await?;
+                match Failed::of(ran, 0) {
+                    Failed::Conflict(error) if Instant::now() < until => {
+                        let first_why = error.to_string();
+                        yield_now().await;
+                        self.retry_single_bound_write_with_prior(
+                            BoundTarget::Prepared(id),
+                            false,
+                            until,
+                            Some(first_why),
+                        )
+                        .await
+                    }
+                    Failed::Conflict(error) => Err(Refusal::Serialization {
+                        what: "SQL write".into(),
+                        why: error.to_string(),
+                    }),
+                    Failed::Refused(refusal) => Err(refusal),
+                }
+            }
+        }
+    }
+
+    /// Drops stale ad-hoc SQL cache entries once at the end of a homogeneous write wave.
+    #[inline]
+    pub(crate) fn finish_write_wave(&mut self) {
+        self.statements.drop_stale_cache(&self.conn);
+    }
+
+    /// Executes an `ExecReadBatch` of single-`i64` keys via ONE lock-free `ReadBurstGuard` +
+    /// `Statement::try_stream_point_batch_fast_in_burst`, streaming directly into one
+    /// `SqlAnswer::Batch` frame with zero `Vec<Table>` allocation. Returns `Ok(None)` when the
+    /// statement/snapshot requires VDBE fallback (e.g. schema change, active escrow, non-`Param(1)`,
+    /// or SSI conflict), leaving `writer` untouched.
+    pub(crate) async fn exec_read_batch_points_into(
+        &mut self,
+        id: u32,
+        keys: &[i64],
+        writer: &mut FrameWriter,
+        until: Instant,
+    ) -> Result<Option<(usize, Option<DurableFence>)>, (Refusal, Option<DurableFence>)> {
+        {
+            let prepared = self
+                .statements
+                .prepared_mut(id)
+                .map_err(|ran| (ran.refusal(0), None))?;
+            if !prepared.reads {
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    None,
+                ));
+            }
+            if !prepared.statement.is_point_select_batch_eligible() {
+                return Ok(None);
+            }
+        }
+        self.roll_back().await.map_err(|r| (r, None))?;
+        let wave_left = left(until).map_err(|ran| (ran.refusal(0), None))?;
+        let start = writer.len();
+        let Some(burst) = self
+            .try_begin_read_burst(wave_left)
+            .map_err(|r| (r, None))?
+        else {
+            return Ok(None);
+        };
+        let streamed = {
+            let prepared = match burst.statements.prepared_mut(id) {
+                Ok(p) => p,
+                Err(ran) => {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((ran.refusal(0), fence));
+                }
+            };
+            let cookie = burst.guard.schema_cookie_at_pin();
+            if let Err(r) = Statements::refresh_prepared_columns(prepared, cookie) {
+                let fence = burst.finish().ok().flatten();
+                return Err((r, fence));
+            }
+            if prepared.needs_reset {
+                if let Err(e) = prepared.statement.reset() {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((Ran::Engine(e).refusal(0), fence));
+                }
+                prepared.needs_reset = false;
+            }
+            prepared
+                .statement
+                .set_query_timeout_override(Some(Some(burst.timeout)));
+            let encoded_columns = prepared.columns.encoded.as_slice();
+            let col_count = prepared.columns.names.len();
+            let col_decoded_bytes = prepared.columns.decoded_bytes;
+            let mut batch_frame = match writer.begin_batch(keys.len()) {
+                Ok(f) => f,
+                Err(r) => {
+                    let fence = burst.finish().ok().flatten();
+                    return Err((r, fence));
+                }
+            };
+            let mut emitted = 0usize;
+            let mut open: Option<OpenBatchPoint> = None;
+            let mut write_refusal: Option<Refusal> = None;
+            let res = prepared.statement.try_stream_point_batch_fast_in_burst(
+                &burst.guard,
+                keys,
+                |key_idx, col_idx, value: ValueRef<'_>| {
+                    if let Some(prev) = open.as_ref()
+                        && prev.key_idx != key_idx
+                        && let Some(prev) = open.take()
+                    {
+                        if let Err(refusal) = batch_frame.finish_point_item(prev) {
+                            write_refusal = Some(refusal);
+                            return Err(LimboError::Interrupt);
+                        }
+                        emitted = emitted.saturating_add(1);
+                    }
+                    while emitted < key_idx {
+                        if let Err(refusal) =
+                            batch_frame.push_miss_point_item(encoded_columns, col_decoded_bytes)
+                        {
+                            write_refusal = Some(refusal);
+                            return Err(LimboError::Interrupt);
+                        }
+                        emitted = emitted.saturating_add(1);
+                    }
+                    if open.is_none() {
+                        match batch_frame.open_point_item(
+                            key_idx,
+                            encoded_columns,
+                            col_count,
+                            col_decoded_bytes,
+                        ) {
+                            Ok(cursor) => open = Some(cursor),
+                            Err(refusal) => {
+                                write_refusal = Some(refusal);
+                                return Err(LimboError::Interrupt);
+                            }
+                        }
+                    }
+                    if let Some(cursor) = open.as_mut()
+                        && let Err(refusal) =
+                            batch_frame.push_point_item_column(cursor, col_idx, value)
+                    {
+                        write_refusal = Some(refusal);
+                        return Err(LimboError::Interrupt);
+                    }
+                    if col_idx.saturating_add(1) == col_count
+                        && let Some(done) = open.take()
+                    {
+                        if let Err(refusal) = batch_frame.finish_point_item(done) {
+                            write_refusal = Some(refusal);
+                            return Err(LimboError::Interrupt);
+                        }
+                        emitted = emitted.saturating_add(1);
+                    }
+                    Ok(())
+                },
+            );
+            match res {
+                Ok(Some(_found)) => {
+                    let mut trailing_err = None;
+                    if let Some(prev) = open.take() {
+                        if let Err(refusal) = batch_frame.finish_point_item(prev) {
+                            trailing_err = Some(refusal);
+                        } else {
+                            emitted = emitted.saturating_add(1);
+                        }
+                    }
+                    while trailing_err.is_none() && emitted < keys.len() {
+                        if let Err(refusal) =
+                            batch_frame.push_miss_point_item(encoded_columns, col_decoded_bytes)
+                        {
+                            trailing_err = Some(refusal);
+                        } else {
+                            emitted = emitted.saturating_add(1);
+                        }
+                    }
+                    if let Some(refusal) = trailing_err {
+                        drop(batch_frame);
+                        Err(refusal)
+                    } else {
+                        match batch_frame.finish() {
+                            Ok(()) => Ok(true),
+                            Err(refusal) => Err(refusal),
+                        }
+                    }
+                }
+                Ok(None) => {
+                    drop(batch_frame);
+                    Ok(false)
+                }
+                Err(err) => {
+                    drop(batch_frame);
+                    finish(&mut prepared.statement);
+                    prepared.needs_reset = true;
+                    if let Some(refusal) = write_refusal {
+                        Err(refusal)
+                    } else if matches!(err, LimboError::SerializationFailure) {
+                        Ok(false)
+                    } else {
+                        Err(Ran::Engine(err).refusal(0))
+                    }
+                }
+            }
+        };
+        match streamed {
+            Ok(true) => match burst.finish() {
+                Ok(fence) => Ok(Some((keys.len(), fence))),
+                Err(LimboError::SerializationFailure) => {
+                    writer.truncate(start);
+                    Ok(None)
+                }
+                Err(err) => {
+                    writer.truncate(start);
+                    Err((Ran::Engine(err).refusal(0), None))
+                }
+            },
+            Ok(false) => {
+                let _ = burst.finish();
+                writer.truncate(start);
+                Ok(None)
+            }
+            Err(refusal) => {
+                let fence = burst.finish().ok().flatten();
+                writer.truncate(start);
+                Err((refusal, fence))
+            }
+        }
+    }
+
+    /// Fallback runner for a single-`i64` `ExecReadBatch` when AMAC declined (e.g. schema change
+    /// or non-`Param(1)` query): reuses one 1-element `Vec<Value>` across all `keys`.
+    pub(crate) async fn exec_read_batch_keys_fallback_into(
+        &mut self,
+        id: u32,
+        keys: &[i64],
+        writer: &mut FrameWriter,
+        until: Instant,
+        version: u32,
+    ) -> Result<BatchStats, (Refusal, BatchStats)> {
+        {
+            let prepared = self
+                .statements
+                .prepared_mut(id)
+                .map_err(|ran| (ran.refusal(0), BatchStats::default()))?;
+            if !prepared.reads {
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    BatchStats::default(),
+                ));
+            }
+        }
+        self.roll_back()
+            .await
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut frame = writer
+            .begin_batch(keys.len())
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut stats = BatchStats::default();
+        let mut scratch = Vec::with_capacity(1);
+        for &key in keys {
+            let item_mark = self.mark();
+            scratch.clear();
+            scratch.push(Value::Integer(key));
+            let item_res = self.read_one_prepared_drain(id, &mut scratch, until).await;
+            stats.fence = max_fence(stats.fence, self.fence(item_mark));
+            match item_res {
+                Ok(table) => {
+                    if let Err(refusal) = frame.push_table(&table) {
+                        drop(frame);
+                        return Err((refusal, stats));
+                    }
+                    stats.ok = stats.ok.saturating_add(1);
+                }
+                Err(refusal) => {
+                    let adapted = if version >= SQL_VERSION_SERIALIZATION {
+                        refusal
+                    } else {
+                        refusal.without_serialization()
+                    };
+                    if let Err(refusal) = frame.push_refusal(&adapted) {
+                        drop(frame);
+                        return Err((refusal, stats));
+                    }
+                    stats.err = stats.err.saturating_add(1);
+                }
+            }
+        }
+        if let Err(refusal) = frame.finish() {
+            return Err((refusal, stats));
+        }
+        Ok(stats)
+    }
+
+    /// Executes a general `ExecReadBatch` (arbitrary parameter lists, empty batches, multi-param,
+    /// or sparse `?2`) with per-item error isolation, streaming straight into `SqlAnswer::Batch`.
+    pub(crate) async fn exec_read_batch_general_into(
+        &mut self,
+        id: u32,
+        batch: &mut [Vec<Value>],
+        writer: &mut FrameWriter,
+        until: Instant,
+        version: u32,
+    ) -> Result<BatchStats, (Refusal, BatchStats)> {
+        {
+            let prepared = self
+                .statements
+                .prepared_mut(id)
+                .map_err(|ran| (ran.refusal(0), BatchStats::default()))?;
+            if !prepared.reads {
+                return Err((
+                    amphora_api::invalid("SQL read", "a read runs no statement that writes"),
+                    BatchStats::default(),
+                ));
+            }
+        }
+        self.roll_back()
+            .await
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut frame = writer
+            .begin_batch(batch.len())
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut stats = BatchStats::default();
+        for params in batch.iter_mut() {
+            let item_mark = self.mark();
+            let item_res = self.read_one_prepared_drain(id, params, until).await;
+            stats.fence = max_fence(stats.fence, self.fence(item_mark));
+            match item_res {
+                Ok(table) => {
+                    if let Err(refusal) = frame.push_table(&table) {
+                        drop(frame);
+                        return Err((refusal, stats));
+                    }
+                    stats.ok = stats.ok.saturating_add(1);
+                }
+                Err(refusal) => {
+                    let adapted = if version >= SQL_VERSION_SERIALIZATION {
+                        refusal
+                    } else {
+                        refusal.without_serialization()
+                    };
+                    if let Err(refusal) = frame.push_refusal(&adapted) {
+                        drop(frame);
+                        return Err((refusal, stats));
+                    }
+                    stats.err = stats.err.saturating_add(1);
+                }
+            }
+        }
+        if let Err(refusal) = frame.finish() {
+            return Err((refusal, stats));
+        }
+        Ok(stats)
+    }
+
+    /// Executes an `ExecWriteBatch` as one homogeneous write wave with per-item autocommit error
+    /// isolation and conflict retries, encoding straight into one `SqlAnswer::Batch` frame.
+    pub(crate) async fn exec_write_batch_into(
+        &mut self,
+        id: u32,
+        batch: &mut [Vec<Value>],
+        writer: &mut FrameWriter,
+        until: Instant,
+        version: u32,
+    ) -> Result<BatchStats, (Refusal, BatchStats)> {
+        self.begin_write_wave(id, until)
+            .await
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut frame = writer
+            .begin_batch(batch.len())
+            .map_err(|r| (r, BatchStats::default()))?;
+        let mut stats = BatchStats::default();
+        for params in batch.iter_mut() {
+            let item_mark = self.mark();
+            let item_res = self.exec_write_wave_item(id, params, until).await;
+            if self.committed_since(item_mark)
+                || matches!(item_res, Err(Refusal::Timeout | Refusal::UnknownOutcome))
+            {
+                stats.committed = true;
+            }
+            stats.fence = max_fence(stats.fence, self.fence(item_mark));
+            let encoded = match item_res {
+                Ok(WriteReply::Affected {
+                    affected,
+                    last_insert_rowid,
+                }) => {
+                    let pushed = frame.push_empty_table(affected, last_insert_rowid);
+                    if pushed.is_ok() {
+                        stats.ok = stats.ok.saturating_add(1);
+                    }
+                    pushed
+                }
+                Ok(WriteReply::Tables(mut tables)) => {
+                    let pushed = match tables.pop() {
+                        Some(table) => frame.push_table(&table),
+                        None => frame.push_empty_table(0, 0),
+                    };
+                    if pushed.is_ok() {
+                        stats.ok = stats.ok.saturating_add(1);
+                    }
+                    pushed
+                }
+                Err(refusal) => {
+                    let adapted = if version >= SQL_VERSION_SERIALIZATION {
+                        refusal
+                    } else {
+                        refusal.without_serialization()
+                    };
+                    let pushed = frame.push_refusal(&adapted);
+                    if pushed.is_ok() {
+                        stats.err = stats.err.saturating_add(1);
+                    }
+                    pushed
+                }
+            };
+            if let Err(err) = encoded {
+                drop(frame);
+                self.finish_write_wave();
+                return Err((err, stats));
+            }
+        }
+        self.finish_write_wave();
+        if let Err(err) = frame.finish() {
+            return Err((err, stats));
+        }
+        Ok(stats)
+    }
+
+    async fn read_one_prepared_drain(
+        &mut self,
+        id: u32,
+        params: &mut Vec<Value>,
+        until: Instant,
+    ) -> Result<Table, Refusal> {
+        if !self.conn.get_auto_commit() {
+            self.roll_back().await?;
+        }
+        let mut rows = Rows::default();
+        let ran = self
+            .step_prepared_drain(id, params, Access::Read, until, &mut rows)
+            .await;
+        if !self.conn.get_auto_commit() {
+            self.end_open_transaction("SQL read").await?;
+        }
+        ran.map_err(|ran| ran.refusal(0))?;
+        let cookie = self.storage.schema_cookie();
+        let prepared = self
+            .statements
+            .prepared_mut(id)
+            .map_err(|ran| ran.refusal(0))?;
+        Statements::refresh_prepared_columns(prepared, cookie)?;
+        Ok(Table {
+            columns: prepared.columns.names.clone(),
+            rows: rows.rows,
+            affected: 0,
+            last_insert_rowid: 0,
+        })
+    }
+
+    async fn retry_single_bound_write_no_cache_drop(
+        &mut self,
+        target: BoundTarget<'_>,
+        returns_rows: bool,
+        until: Instant,
+    ) -> Result<WriteReply, Refusal> {
+        self.retry_single_bound_write_with_prior(target, returns_rows, until, None)
+            .await
+    }
+
+    async fn retry_single_bound_write_with_prior(
+        &mut self,
+        target: BoundTarget<'_>,
+        returns_rows: bool,
+        until: Instant,
+        mut conflicted: Option<String>,
+    ) -> Result<WriteReply, Refusal> {
+        loop {
+            let ran = self
+                .transact_single_bound(target, returns_rows, until)
+                .await;
+            self.end_open_transaction("SQL write").await?;
+            let why = match ran {
+                Ok(reply) => return Ok(reply),
+                Err(Failed::Refused(Refusal::Timeout)) if conflicted.is_some() => {
+                    conflicted.take().unwrap_or_default()
+                }
+                Err(Failed::Refused(refusal)) => return Err(refusal),
+                Err(Failed::Conflict(error)) if Instant::now() < until => {
+                    conflicted = Some(error.to_string());
+                    yield_now().await;
+                    continue;
+                }
+                Err(Failed::Conflict(error)) => error.to_string(),
+            };
+            return Err(Refusal::Serialization {
+                what: "SQL write".into(),
+                why,
+            });
+        }
     }
 
     /// Runs an owned `SqlRequest::Write` moving parameters without cloning when single-statement.
@@ -1535,9 +2446,7 @@ fn stream_in_burst(
         *needs_reset = false;
     }
     bind_drain(statement, bound_params, params).map_err(|ran| ran.refusal(0))?;
-    if timeout < Duration::from_millis(1) {
-        statement.set_query_timeout_override(Some(Some(timeout)));
-    }
+    statement.set_query_timeout_override(Some(Some(timeout)));
     let mut frame = writer.begin_point_table(&columns.encoded, columns.names.len())?;
     let mut visit_refusal: Option<Refusal> = None;
     let outcome = statement.try_stream_point_fast_in_burst(guard, |index, value: ValueRef<'_>| {
@@ -1579,6 +2488,33 @@ fn native_owned(value: Value) -> amphora_engine::Value {
     }
 }
 
+#[inline]
+fn max_fence(a: Option<DurableFence>, b: Option<DurableFence>) -> Option<DurableFence> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn bind_single_i64(
+    statement: &mut Statement,
+    bound_params: &mut usize,
+    key: i64,
+) -> Result<(), Ran> {
+    if *bound_params > 1 {
+        statement.clear_bindings();
+    }
+    let Some(first) = NonZeroUsize::new(1) else {
+        return Err(Ran::Refused(amphora_api::invalid("parameters", "too many")));
+    };
+    statement
+        .bind_at(first, amphora_engine::Value::from_i64(key))
+        .map_err(Ran::Engine)?;
+    *bound_params = 1;
+    Ok(())
+}
+
 fn bind_drain(
     statement: &mut Statement,
     bound_params: &mut usize,
@@ -1587,6 +2523,7 @@ fn bind_drain(
     let count = params.len();
     if *bound_params > count {
         statement.clear_bindings();
+        *bound_params = 0;
     }
     for (at, value) in params.drain(..).enumerate() {
         let index = at
@@ -1596,8 +2533,8 @@ fn bind_drain(
         statement
             .bind_at(index, native_owned(value))
             .map_err(Ran::Engine)?;
+        *bound_params = (*bound_params).max(at.saturating_add(1));
     }
-    *bound_params = count;
     Ok(())
 }
 
@@ -1609,6 +2546,7 @@ fn bind_ref(
     let count = params.len();
     if *bound_params > count {
         statement.clear_bindings();
+        *bound_params = 0;
     }
     for (at, value) in params.iter().enumerate() {
         let index = at
@@ -1623,8 +2561,8 @@ fn bind_ref(
             Value::Blob(bytes) => amphora_engine::Value::from_blob(bytes.clone()),
         };
         statement.bind_at(index, native).map_err(Ran::Engine)?;
+        *bound_params = (*bound_params).max(at.saturating_add(1));
     }
-    *bound_params = count;
     Ok(())
 }
 
@@ -2807,6 +3745,24 @@ mod tests {
         let (sel_id, _) = session.prepare("SELECT v FROM kv WHERE k = ?1").unwrap();
         let got = read_encoded(&mut session, &budget, sel_id, 1);
         assert_eq!(got.rows, [[Value::Text("gen2".into())]]);
+        // Across a generation swap with zero gen-2 commits, `mark() == (2, 0) > high_fence` yet
+        // `committed_since(high_fence)` must be `false` (`after.ts > 0` guard).
+        let swapped_mark = session.mark();
+        assert_eq!(swapped_mark.gen_id, 2);
+        assert_eq!(swapped_mark.ts, 0);
+        assert!(swapped_mark > high_fence);
+        assert!(
+            !session.committed_since(high_fence),
+            "generation swap with ts == 0 must not report committed_since == true"
+        );
+        // Once `session` actually commits on gen-2 (`ts > 0`), `committed_since` turns `true`.
+        let (ins_id, _) = session.prepare("INSERT INTO kv VALUES (?1, ?2)").unwrap();
+        let mut ins_params = vec![Value::Integer(99), Value::Text("gen2-write".into())];
+        let _ = block_on(session.write_exec_owned(ins_id, &mut ins_params, far())).unwrap();
+        assert!(
+            session.committed_since(high_fence),
+            "actual gen-2 commit with ts > 0 must report committed_since == true"
+        );
 
         // 2. `settled()` across lower-clock generation swap:
         //    (a) Pre-commit engine error on gen-2 (no commit on gen-2 -> after.ts == 0) preserves
